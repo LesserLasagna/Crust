@@ -5,8 +5,8 @@ use crust_core::{Canvas, Color, Point, Tool};
 
 use super::{
     ActiveModal, DEFAULT_CANVAS_HEIGHT, DEFAULT_CANVAS_WIDTH, DEFAULT_ZOOM, MAX_BRUSH_SIZE,
-    MAX_ZOOM, MIN_BRUSH_SIZE, MIN_ZOOM, PaintAppState, PointerButton, ShortcutCommand,
-    ZOOM_PRESETS, tool_label,
+    MAX_ZOOM, MIN_BRUSH_SIZE, MIN_ZOOM, PaintAppState, PendingAction, PointerButton,
+    ShortcutCommand, ZOOM_PRESETS, tool_label,
 };
 
 fn small_state(w: u32, h: u32) -> PaintAppState {
@@ -421,6 +421,7 @@ fn shortcuts_and_modal_suppression() {
     assert!(!state.canvas.is_dirty());
     state.handle_shortcut(ShortcutCommand::Redo);
     assert!(state.canvas.is_dirty());
+    state.canvas.mark_clean();
 
     // Modal open suppresses tool/zoom/edit shortcuts, except CancelOrCloseModal
     state.handle_shortcut(ShortcutCommand::SelectTool(Tool::Eyedropper));
@@ -646,4 +647,247 @@ fn selection_crop_and_clear_canvas_with_undo() {
     assert_eq!(state.canvas.get_pixel(1, 1), Some(Color::LIGHT_GRAY));
     assert!(state.undo());
     assert_eq!(state.canvas.get_pixel(1, 1), Some(Color::RED));
+}
+
+fn mark_canvas_dirty(state: &mut PaintAppState) {
+    state.begin_stroke(Point::new(1, 1), PointerButton::Primary);
+    state.end_stroke();
+    assert!(state.canvas.is_dirty());
+}
+
+fn trigger_pending_request(state: &mut PaintAppState, action: PendingAction) {
+    match action {
+        PendingAction::NewCanvas => state.request_new_canvas(),
+        PendingAction::OpenPath => state.request_open_path(),
+        PendingAction::Quit => state.request_quit(),
+    }
+}
+
+fn assert_pending_action_executed(state: &PaintAppState, action: PendingAction) {
+    match action {
+        PendingAction::NewCanvas => {
+            assert!(matches!(state.modal, ActiveModal::NewCanvas { .. }));
+            assert!(!state.should_quit);
+        }
+        PendingAction::OpenPath => {
+            assert!(matches!(state.modal, ActiveModal::OpenPath { .. }));
+            assert!(!state.should_quit);
+        }
+        PendingAction::Quit => {
+            assert_eq!(state.modal, ActiveModal::None);
+            assert!(state.should_quit);
+        }
+    }
+}
+
+#[test]
+fn clean_canvas_bypasses_unsaved_confirmation() {
+    for action in [
+        PendingAction::NewCanvas,
+        PendingAction::OpenPath,
+        PendingAction::Quit,
+    ] {
+        let mut state = small_state(8, 8);
+        assert!(!state.canvas.is_dirty());
+        trigger_pending_request(&mut state, action);
+        assert_eq!(state.pending_after_save, None);
+        assert_pending_action_executed(&state, action);
+    }
+
+    let mut shortcut_state = small_state(8, 8);
+    shortcut_state.handle_shortcut(ShortcutCommand::New);
+    assert!(matches!(
+        shortcut_state.modal,
+        ActiveModal::NewCanvas { .. }
+    ));
+    shortcut_state.close_modal();
+    shortcut_state.handle_shortcut(ShortcutCommand::Open);
+    assert!(matches!(shortcut_state.modal, ActiveModal::OpenPath { .. }));
+}
+
+#[test]
+fn dirty_canvas_confirm_unsaved_cancel_preserves_edits_and_cancels_drag() {
+    for action in [
+        PendingAction::NewCanvas,
+        PendingAction::OpenPath,
+        PendingAction::Quit,
+    ] {
+        let mut state = small_state(8, 8);
+        mark_canvas_dirty(&mut state);
+        state.set_tool(Tool::Rect);
+        state.begin_stroke(Point::new(0, 0), PointerButton::Primary);
+        state.continue_stroke(Point::new(4, 4));
+        assert!(state.drag.is_some());
+
+        trigger_pending_request(&mut state, action);
+        assert!(state.drag.is_none());
+        assert_eq!(state.modal, ActiveModal::ConfirmUnsaved { action });
+        assert_eq!(state.pending_after_save, None);
+
+        state.confirm_unsaved_cancel();
+        assert_eq!(state.modal, ActiveModal::None);
+        assert_eq!(state.pending_after_save, None);
+        assert!(state.canvas.is_dirty());
+        assert!(!state.should_quit);
+    }
+
+    // Escape (CancelOrCloseModal) cancels ConfirmUnsaved and suppresses other shortcuts
+    let mut state = small_state(8, 8);
+    mark_canvas_dirty(&mut state);
+    state.handle_shortcut(ShortcutCommand::New);
+    assert_eq!(
+        state.modal,
+        ActiveModal::ConfirmUnsaved {
+            action: PendingAction::NewCanvas
+        }
+    );
+    state.handle_shortcut(ShortcutCommand::SelectTool(Tool::Eraser));
+    assert_eq!(state.tool, Tool::Pencil);
+    state.handle_shortcut(ShortcutCommand::CancelOrCloseModal);
+    assert_eq!(state.modal, ActiveModal::None);
+    assert!(state.canvas.is_dirty());
+
+    // ConfirmUnsaved handlers no-op when another modal or None is active
+    state.confirm_unsaved_save();
+    state.confirm_unsaved_discard();
+    state.confirm_unsaved_cancel();
+    assert_eq!(state.modal, ActiveModal::None);
+}
+
+#[test]
+fn confirm_unsaved_discard_executes_pending_actions_immediately() {
+    for action in [
+        PendingAction::NewCanvas,
+        PendingAction::OpenPath,
+        PendingAction::Quit,
+    ] {
+        let mut state = small_state(8, 8);
+        mark_canvas_dirty(&mut state);
+        trigger_pending_request(&mut state, action);
+        assert_eq!(state.modal, ActiveModal::ConfirmUnsaved { action });
+
+        state.confirm_unsaved_discard();
+        assert_eq!(state.pending_after_save, None);
+        assert!(state.canvas.is_dirty());
+        assert_pending_action_executed(&state, action);
+    }
+}
+
+#[test]
+fn confirm_unsaved_save_with_active_path_writes_png_and_continues() {
+    for (idx, action) in [
+        PendingAction::NewCanvas,
+        PendingAction::OpenPath,
+        PendingAction::Quit,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = unique_temp_path(&format!("unsaved_saved_{idx}"));
+        let mut state = small_state(6, 6);
+        state.active_path = Some(path.clone());
+        mark_canvas_dirty(&mut state);
+
+        trigger_pending_request(&mut state, action);
+        assert_eq!(state.modal, ActiveModal::ConfirmUnsaved { action });
+
+        state.confirm_unsaved_save();
+        assert!(!state.canvas.is_dirty());
+        assert_eq!(state.pending_after_save, None);
+        assert_pending_action_executed(&state, action);
+        assert!(path.exists());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    // Write failure keeps ConfirmUnsaved open and retains dirty edits + status error
+    let mut bad_state = small_state(6, 6);
+    bad_state.active_path = Some(PathBuf::from("/nonexistent_crust_dir/unwritable.png"));
+    mark_canvas_dirty(&mut bad_state);
+    bad_state.request_quit();
+    bad_state.confirm_unsaved_save();
+    assert_eq!(
+        bad_state.modal,
+        ActiveModal::ConfirmUnsaved {
+            action: PendingAction::Quit
+        }
+    );
+    assert!(bad_state.canvas.is_dirty());
+    assert!(!bad_state.should_quit);
+    assert!(!bad_state.status_message.is_empty());
+}
+
+fn submit_save_as_path(state: &mut PaintAppState, path: &str) {
+    if let ActiveModal::SaveAsPath { path_text, .. } = &mut state.modal {
+        *path_text = path.to_owned();
+    }
+    state.confirm_save_as_path();
+}
+
+#[test]
+fn confirm_unsaved_save_untitled_routes_through_save_as_and_continues() {
+    for (idx, action) in [
+        PendingAction::NewCanvas,
+        PendingAction::OpenPath,
+        PendingAction::Quit,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut state = small_state(6, 6);
+        mark_canvas_dirty(&mut state);
+        trigger_pending_request(&mut state, action);
+        state.confirm_unsaved_save();
+
+        assert!(matches!(state.modal, ActiveModal::SaveAsPath { .. }));
+        assert_eq!(state.pending_after_save, Some(action));
+
+        // Validation error and I/O error both retain pending_after_save
+        for bad_path in ["   ", "/nonexistent_crust_dir/fail.png"] {
+            submit_save_as_path(&mut state, bad_path);
+            assert!(matches!(
+                state.modal,
+                ActiveModal::SaveAsPath { error: Some(_), .. }
+            ));
+            assert_eq!(state.pending_after_save, Some(action));
+        }
+
+        // Valid save executes deferred action and clears pending_after_save
+        let path = unique_temp_path(&format!("unsaved_untitled_{idx}"));
+        submit_save_as_path(&mut state, &path.display().to_string());
+        assert!(!state.canvas.is_dirty());
+        assert_eq!(state.active_path.as_ref(), Some(&path));
+        assert_eq!(state.pending_after_save, None);
+        assert_pending_action_executed(&state, action);
+        assert!(path.exists());
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+#[test]
+fn cancel_save_as_and_direct_modal_openers_clear_pending_after_save() {
+    // Cancelling SaveAsPath clears pending_after_save and does not execute action
+    let mut state = small_state(6, 6);
+    mark_canvas_dirty(&mut state);
+    state.request_quit();
+    state.confirm_unsaved_save();
+    assert_eq!(state.pending_after_save, Some(PendingAction::Quit));
+    state.close_modal();
+    assert_eq!(state.modal, ActiveModal::None);
+    assert_eq!(state.pending_after_save, None);
+    assert!(!state.should_quit);
+    assert!(state.canvas.is_dirty());
+
+    // Direct modal openers clear any stale pending_after_save
+    state.pending_after_save = Some(PendingAction::Quit);
+    state.open_new_modal();
+    assert_eq!(state.pending_after_save, None);
+    state.pending_after_save = Some(PendingAction::Quit);
+    state.open_resize_modal();
+    assert_eq!(state.pending_after_save, None);
+    state.pending_after_save = Some(PendingAction::Quit);
+    state.open_load_modal();
+    assert_eq!(state.pending_after_save, None);
+    state.pending_after_save = Some(PendingAction::Quit);
+    state.open_save_as_modal();
+    assert_eq!(state.pending_after_save, None);
 }
