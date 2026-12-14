@@ -1,8 +1,8 @@
 # WI-004: Minimal Desktop Paint UI
 
-- **Status**: `pending`
+- **Status**: `done`
 - **Crates**: `crust-app`
-- **Target Branch**: `feat/paint-ui`
+- **Branch / Commit**: `feat/paint-ui` (`9897963`, fast-forwarded to `main`)
 
 ## Scope
 Build a fast, responsive, classic Paint-style GUI in `crust-app` using `eframe`
@@ -43,8 +43,8 @@ backed by `crust-core`.
      `Ctrl+=` / `Ctrl+-` / `Ctrl+0` zoom.
 
 ## Acceptance Criteria
-- [ ] Compiles and passes `scripts/in-container just gate` (fmt, taplo, typos,
+- [x] Compiles and passes `scripts/in-container just gate` (fmt, taplo, typos,
       editorconfig, gitleaks, clippy, nextest, doc, deny, machete, >= 90% coverage).
-- [ ] `cargo build --release --locked -p crust-app` succeeds cleanly.
-- [ ] Unit tests thoroughly verify `PaintAppState` tool switching, drawing drags,
+- [x] `cargo build --release --locked -p crust-app` succeeds cleanly.
+- [x] Unit tests thoroughly verify `PaintAppState` tool switching, drawing drags,
       shape previews, undo/redo, zoom clamping, new/resize, and save/load flows.
