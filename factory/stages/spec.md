@@ -11,4 +11,5 @@ begins.
   `#### Scenario: <name>` (`GIVEN`/`WHEN`/`THEN`) in every spec file.
 - Define exact public types, error variants, edge cases, and test plans that
   maintain the >=90% line-coverage floor in `just gate`.
-- Validate strictly with `scripts/openspec validate --all --strict --no-interactive`.
+- Admission gate: must pass `scripts/factory-intake <change-name>` (which runs
+  `openspec validate --strict`) before `implement` may begin.

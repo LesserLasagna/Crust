@@ -57,3 +57,7 @@ hooks:
 # Strictly validate OpenSpec specs and changes.
 openspec-validate:
     scripts/openspec validate --all --strict --no-interactive
+
+# Verify an OpenSpec change is complete and strictly valid before factory dispatch.
+factory-intake change:
+    scripts/factory-intake {{ change }}

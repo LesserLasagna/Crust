@@ -22,20 +22,25 @@ blueprint:
   stages:
     triage:
       worker: architect
-      outputs: Scope classification, affected crates, and dependency constraints.
+      outputs: Scope classification, affected crates, and OpenSpec change slug.
       prompt: file: stages/triage.md
-      to:
-        - stage: spec
-          when: Work item requires architectural or API specification before coding.
-        - stage: implement
-          when: Scope is trivial and already fully specified.
+      to: spec
 
     spec:
       worker: architect
       inputs: Triage assessment and work-item requirements.
-      outputs: OpenSpec change artifacts in openspec/changes/ and technical notes in docs/specs/.
+      outputs: Complete OpenSpec change in openspec/changes/<change-name>/ passing scripts/factory-intake.
       prompt: file: stages/spec.md
-      to: implement
+      gates:
+        openspec_valid:
+          when: Always before advancing any work item from spec to implement.
+          prompt: Run `scripts/factory-intake <change-name>` and confirm all artifacts and strict OpenSpec validation pass.
+          outputs: "'approved' only when scripts/factory-intake exits 0, or 'revise' with validation errors."
+      to:
+        - stage: spec
+          when: Gate returned 'revise' or `scripts/factory-intake` exited non-zero.
+        - stage: implement
+          when: Gate returned 'approved' (`scripts/factory-intake <change-name>` exited 0).
 
     implement:
       worker: implementer
