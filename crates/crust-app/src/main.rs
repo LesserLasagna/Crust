@@ -2,6 +2,7 @@
 
 mod app;
 mod state;
+mod theme;
 
 use app::PaintApp;
 use eframe::egui;
@@ -20,7 +21,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Crust",
         native_options(),
-        Box::new(|_cc| Ok(Box::new(PaintApp::new()))),
+        Box::new(|cc| Ok(Box::new(PaintApp::new_with_ctx(&cc.egui_ctx)))),
     )
 }
 
