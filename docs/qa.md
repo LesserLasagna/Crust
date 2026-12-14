@@ -1,0 +1,35 @@
+# Interactive QA
+
+## Automated GUI checks
+
+The headless egui harness drives the real application render entry point,
+clicks controls, sends keyboard input, and checks the accessibility tree.
+It needs no display server or external service.
+
+```sh
+scripts/in-container cargo test -p crust-app --test gui --locked
+```
+
+Core PNG round trips and malformed input checks run separately:
+
+```sh
+scripts/in-container cargo test -p crust-core --test png_io --locked
+```
+
+## Native desktop smoke test
+
+Run `cargo run -p crust-app --bin crust --locked` in a desktop-capable
+development environment. The isolated gate container has no display.
+
+1. Confirm a white 800x600 canvas, Pencil selected, and 100% zoom.
+2. Draw a stroke, undo it, then redo it. Switch to Eraser and erase part.
+3. Draw each shape, cancel a preview with Escape, then commit another.
+4. Fill an enclosed shape. Pick its color with Eyedropper.
+5. Zoom in and out. Check that the pointer still paints the expected pixel.
+6. Save to a temporary PNG, open it, and compare the drawing.
+7. Open a missing or invalid PNG. Check the error and cancel the dialog.
+8. Create a new canvas and resize it. Try zero and nonnumeric dimensions.
+9. Quit and restart. Confirm telemetry remains disabled without opt-in.
+
+Record the commit, OS/display backend, steps, expected result, actual result,
+and a screenshot for failures. Never attach private drawings or file paths.

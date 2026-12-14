@@ -8,6 +8,10 @@ repository.workspace = true
 description = "Fast, minimal Rust desktop paint application."
 publish = false
 
+[lib]
+name = "crust_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "crust"
 path = "src/main.rs"
@@ -15,6 +19,17 @@ path = "src/main.rs"
 [dependencies]
 crust-core = { workspace = true }
 eframe = { workspace = true }
+egui = { workspace = true }
+sentry = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+ureq = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+egui_kittest = { workspace = true }
+sentry = { workspace = true, features = ["test"] }
 
 [lints]
 workspace = true

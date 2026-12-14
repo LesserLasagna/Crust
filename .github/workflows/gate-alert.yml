@@ -1,0 +1,44 @@
+name: Gate failure alert
+
+on:
+  workflow_run:
+    workflows: [gate]
+    types: [completed]
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: gate-failure-alert
+  cancel-in-progress: false
+
+jobs:
+  alert:
+    if: >-
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            const title = "Gate failing on main";
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, state: "open", creator: "github-actions[bot]", per_page: 100
+            });
+            const run = context.payload.workflow_run;
+            const body = `The required gate failed on main.\n\n` +
+              `[Inspect run ${run.run_number}](${run.html_url}).\n\n` +
+              "Follow docs/runbooks/operations.md. Close this issue after a repaired revision passes.";
+            const existing = issues.find(issue => issue.title === title && !issue.pull_request);
+            if (existing) {
+              await github.rest.issues.update({owner, repo, issue_number: existing.number, body});
+            } else {
+              await github.rest.issues.create({
+                owner, repo, title, body, labels: ["type: bug", "area: ci", "P1"]
+              });
+            }

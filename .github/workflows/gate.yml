@@ -43,6 +43,21 @@ jobs:
         run: |
           scripts/in-container --no-fetch scripts/kit-drift
           scripts/in-container just gate
+      - name: Gate summary
+        if: always()
+        run: |
+          if [ -f .reports/summary.md ]; then
+            cat .reports/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Gate reports
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: gate-reports-${{ github.run_attempt }}
+          path: .reports/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
 
   advisories:
     runs-on: ubuntu-latest
