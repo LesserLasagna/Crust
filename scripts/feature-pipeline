@@ -1,0 +1,717 @@
+#!/usr/bin/env bash
+# End-to-end label-triggered feature pipeline orchestrator for Crust.
+# Manages GitHub issue stage:* labels, mechanical stage guards, board comments,
+# and optional Project sync.
+set -euo pipefail
+
+top=$(cd "$(dirname "$0")/.." && pwd)
+gh_bin=${FACTORY_GH_BIN:-gh}
+worktree=${FACTORY_WORKTREE:-$top}
+intake_bin=${FACTORY_INTAKE_BIN:-$worktree/scripts/factory-intake}
+gate_cmd=${FACTORY_GATE_CMD:-scripts/in-container --no-fetch just gate}
+openspec_bin=${FACTORY_OPENSPEC_BIN:-$worktree/scripts/openspec}
+default_repo=${FACTORY_REPO:-LesserLasagna/Crust}
+project_number=${FACTORY_PROJECT_NUMBER:-}
+
+usage() {
+  cat <<'EOF'
+usage: scripts/feature-pipeline <command> [options]
+
+Commands:
+  sync-labels [--repo OWNER/NAME]
+  start <issue> [--slug SLUG] [--wi WI-NNN] [--apply-label] [--scaffold] [--repo OWNER/NAME]
+  status <issue> [--repo OWNER/NAME]
+  advance <issue> --to <stage> [--slug SLUG] [--reason TEXT] [--code-score N] [--spec-score N] [--repo OWNER/NAME]
+  run <issue> --slug <slug> [--wi WI-NNN] [--code-score N] [--spec-score N] [--apply-label] [--repo OWNER/NAME]
+EOF
+}
+
+die() {
+  printf 'feature-pipeline: %s\n' "$1" >&2
+  exit "${2:-1}"
+}
+
+normalize_issue() {
+  local raw=${1#\#}
+  if [[ ! "$raw" =~ ^[0-9]+$ ]]; then
+    die "invalid issue number: $1" 2
+  fi
+  printf '%s\n' "$raw"
+}
+
+validate_slug() {
+  local slug=$1
+  if [[ ! "$slug" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+    die "invalid OpenSpec slug '$slug' (expected lowercase kebab-case)" 2
+  fi
+}
+
+validate_wi() {
+  local wi=$1
+  if [[ "$wi" =~ ^[0-9]+$ ]]; then
+    printf 'WI-%03d\n' "$((10#$wi))"
+    return 0
+  fi
+  if [[ "$wi" =~ ^WI-[0-9]+$ ]]; then
+    printf '%s\n' "$wi"
+    return 0
+  fi
+  die "invalid work item id '$wi' (expected WI-NNN)" 2
+}
+
+next_wi_id() {
+  local max=0 f base num
+  shopt -s nullglob
+  for f in "$worktree"/factory/work-items/WI-[0-9][0-9][0-9]-*.md; do
+    base=$(basename "$f")
+    num=${base#WI-}
+    num=${num%%-*}
+    if [[ "$num" =~ ^[0-9]+$ ]] && ((10#$num > max)); then
+      max=$((10#$num))
+    fi
+  done
+  shopt -u nullglob
+  printf 'WI-%03d\n' "$((max + 1))"
+}
+
+is_valid_stage() {
+  case "$1" in
+    triage | spec | implement | score | handoff | done | blocked) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+score_passes() {
+  local val=$1
+  [[ "$val" =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]] || return 1
+  awk -v s="$val" 'BEGIN { exit !(s + 0 >= 0.8) }'
+}
+
+fetch_issue_labels() {
+  local issue=$1 repo=$2
+  "$gh_bin" issue view "$issue" --repo "$repo" --json labels --jq '.labels[].name'
+}
+
+has_label() {
+  local labels=$1 target=$2 line
+  while IFS= read -r line; do
+    [ "$line" = "$target" ] && return 0
+  done <<<"$labels"
+  return 1
+}
+
+extract_stage_labels() {
+  local labels=$1 line
+  while IFS= read -r line; do
+    case "$line" in
+      stage:*) printf '%s\n' "$line" ;;
+    esac
+  done <<<"$labels"
+}
+
+sync_project_item() {
+  local issue=$1 repo=$2 owner
+  [ -n "$project_number" ] || return 0
+  owner=${repo%%/*}
+  if ! "$gh_bin" project item-add "$project_number" --owner "$owner" \
+    --url "https://github.com/$repo/issues/$issue" >/dev/null 2>&1; then
+    printf 'feature-pipeline: warning: project #%s sync skipped for #%s\n' \
+      "$project_number" "$issue" >&2
+  fi
+}
+
+scaffold_local_artifacts() {
+  local issue=$1 slug=$2 wi=$3
+  local wi_dir wi_file change_dir spec_dir today
+
+  wi_dir="$worktree/factory/work-items"
+  wi_file="$wi_dir/${wi}-${slug}.md"
+  change_dir="$worktree/openspec/changes/$slug"
+  spec_dir="$change_dir/specs/$slug"
+  today=$(date -u +%Y-%m-%d)
+
+  mkdir -p "$wi_dir" "$spec_dir"
+
+  if [ ! -e "$wi_file" ]; then
+    cat >"$wi_file" <<EOF
+# $wi: $slug
+
+- **Status**: \`triage\`
+- **GitHub Issue**: \`#$issue\`
+- **OpenSpec Change**: [\`openspec/changes/$slug/\`](../../openspec/changes/$slug/proposal.md)
+- **Area**: \`TBD\`
+- **Target Branch**: \`feat/$slug\`
+
+## Admission Prerequisite
+\`\`\`sh
+scripts/factory-intake $slug
+\`\`\`
+
+## Scope
+TBD during \`spec\` stage.
+
+## Acceptance Criteria
+- [ ] \`scripts/factory-intake $slug\` exits \`0\`.
+- [ ] \`scripts/in-container --no-fetch just gate\` passes cleanly.
+EOF
+  fi
+
+  if [ ! -e "$change_dir/.openspec.yaml" ]; then
+    cat >"$change_dir/.openspec.yaml" <<EOF
+schema: spec-driven
+created: $today
+EOF
+  fi
+
+  if [ ! -e "$change_dir/proposal.md" ]; then
+    cat >"$change_dir/proposal.md" <<EOF
+# Proposal: $slug
+
+## Why
+Tracked by GitHub issue \`#$issue\` ($wi).
+
+## What Changes
+- TBD.
+
+## Out of Scope
+- TBD.
+EOF
+  fi
+
+  if [ ! -e "$change_dir/design.md" ]; then
+    cat >"$change_dir/design.md" <<EOF
+# Design: $slug
+
+## Architecture
+TBD.
+EOF
+  fi
+
+  if [ ! -e "$change_dir/tasks.md" ]; then
+    cat >"$change_dir/tasks.md" <<EOF
+# Tasks: $slug
+
+- [ ] Implement \`$slug\`.
+- [ ] Verify \`scripts/in-container --no-fetch just gate\` passes.
+EOF
+  fi
+
+  if [ ! -e "$spec_dir/spec.md" ]; then
+    cat >"$spec_dir/spec.md" <<EOF
+# Delta Specification: $slug
+
+## ADDED Requirements
+
+### Requirement: $slug behavior
+The system SHALL implement \`$slug\`.
+
+#### Scenario: Initial verification
+- GIVEN a valid configuration
+- WHEN \`$slug\` is invoked
+- THEN it behaves according to specification
+EOF
+  fi
+}
+
+run_stage_guard() {
+  local target=$1 slug=$2 code_score=$3 spec_score=$4
+  case "$target" in
+    implement)
+      [ -n "$slug" ] || die "advancing to 'implement' requires --slug <slug>" 2
+      validate_slug "$slug"
+      if ! (cd "$worktree" && "$intake_bin" "$slug"); then
+        die "admission guard failed: factory-intake rejected '$slug'" 1
+      fi
+      ;;
+    score)
+      if ! (cd "$worktree" && bash -c "$gate_cmd"); then
+        die "quality guard failed: gate command failed" 1
+      fi
+      ;;
+    handoff)
+      if [ -z "$code_score" ] || [ -z "$spec_score" ]; then
+        die "advancing to 'handoff' requires --code-score and --spec-score" 2
+      fi
+      score_passes "$code_score" || die "code-quality score '$code_score' is below 0.8" 1
+      score_passes "$spec_score" || die "spec-conformance score '$spec_score' is below 0.8" 1
+      ;;
+    done)
+      if ! (cd "$worktree" && "$openspec_bin" validate --all --strict --no-interactive); then
+        die "archive guard failed: strict OpenSpec validation failed" 1
+      fi
+      ;;
+    triage | spec)
+      ;;
+    *)
+      die "internal error: unexpected guard stage '$target'" 1
+      ;;
+  esac
+}
+
+cmd_sync_labels() {
+  local repo=$default_repo
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --repo)
+        [ "$#" -ge 2 ] || die "--repo requires a value" 2
+        repo=$2
+        shift 2
+        ;;
+      -h | --help)
+        usage
+        return 0
+        ;;
+      *)
+        die "unknown option for sync-labels: $1" 2
+        ;;
+    esac
+  done
+
+  local specs=(
+    "feature-pipeline|fc6183|Trigger Crust Open Factory Spec feature pipeline"
+    "stage:triage|a7a1db|Factory stage: triage"
+    "stage:spec|fee484|Factory stage: spec"
+    "stage:implement|7cabcc|Factory stage: implement"
+    "stage:score|9184d9|Factory stage: score"
+    "stage:handoff|ffa44e|Factory stage: handoff"
+    "stage:done|e1e49e|Factory stage: done"
+    "stage:blocked|ff7a73|Factory stage: blocked"
+  )
+
+  local entry name color desc
+  for entry in "${specs[@]}"; do
+    IFS='|' read -r name color desc <<<"$entry"
+    "$gh_bin" label create "$name" --repo "$repo" --color "$color" --description "$desc" --force
+  done
+}
+
+cmd_start() {
+  local repo=$default_repo issue="" slug="" wi="" apply_label=0 scaffold=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --slug)
+        [ "$#" -ge 2 ] || die "--slug requires a value" 2
+        slug=$2
+        shift 2
+        ;;
+      --wi)
+        [ "$#" -ge 2 ] || die "--wi requires a value" 2
+        wi=$(validate_wi "$2")
+        shift 2
+        ;;
+      --apply-label)
+        apply_label=1
+        shift
+        ;;
+      --scaffold)
+        scaffold=1
+        shift
+        ;;
+      --repo)
+        [ "$#" -ge 2 ] || die "--repo requires a value" 2
+        repo=$2
+        shift 2
+        ;;
+      -h | --help)
+        usage
+        return 0
+        ;;
+      -*)
+        die "unknown option for start: $1" 2
+        ;;
+      *)
+        [ -z "$issue" ] || die "unexpected positional argument: $1" 2
+        issue=$(normalize_issue "$1")
+        shift
+        ;;
+    esac
+  done
+
+  [ -n "$issue" ] || die "start requires <issue>" 2
+  if [ -n "$slug" ]; then
+    validate_slug "$slug"
+  fi
+  if [ "$scaffold" -eq 1 ] && [ -z "$slug" ]; then
+    die "--scaffold requires --slug <slug>" 2
+  fi
+
+  local labels
+  labels=$(fetch_issue_labels "$issue" "$repo")
+
+  if ! has_label "$labels" "feature-pipeline"; then
+    if [ "$apply_label" -eq 1 ]; then
+      :
+    else
+      die "issue #$issue does not carry 'feature-pipeline' label (pass --apply-label to add it)" 1
+    fi
+  fi
+
+  local stage_lines current_stage=""
+  stage_lines=$(extract_stage_labels "$labels")
+  if [ -n "$stage_lines" ]; then
+    current_stage=${stage_lines%%$'\n'*}
+    current_stage=${current_stage#stage:}
+  fi
+
+  local to_add=()
+  if ! has_label "$labels" "feature-pipeline"; then
+    to_add+=("feature-pipeline")
+  fi
+  if [ -z "$current_stage" ]; then
+    to_add+=("stage:triage")
+    current_stage="triage"
+  fi
+
+  if [ "${#to_add[@]}" -gt 0 ]; then
+    local add_csv
+    add_csv=$(IFS=','; printf '%s' "${to_add[*]}")
+    "$gh_bin" issue edit "$issue" --repo "$repo" --add-label "$add_csv" >/dev/null
+  fi
+
+  if [ "$scaffold" -eq 1 ]; then
+    if [ -z "$wi" ]; then
+      wi=$(next_wi_id)
+    fi
+    scaffold_local_artifacts "$issue" "$slug" "$wi"
+  fi
+
+  local meta_lines=""
+  if [ -n "$slug" ]; then
+    meta_lines+="- **Slug**: \`$slug\`"$'\n'
+  fi
+  if [ -n "$wi" ]; then
+    meta_lines+="- **Work Item**: \`$wi\`"$'\n'
+  fi
+
+  local comment
+  comment=$(cat <<EOF
+### Crust Feature Pipeline
+
+- **Issue**: \`#$issue\`
+- **Stage**: \`$current_stage\`
+${meta_lines}
+- [x] \`triage\` — classify scope and OpenSpec slug
+- [ ] \`spec\` — pass \`scripts/factory-intake <slug>\`
+- [ ] \`implement\` — pass \`scripts/in-container --no-fetch just gate\`
+- [ ] \`score\` — \`code-quality >= 0.8\` and \`spec-conformance >= 0.8\`
+- [ ] \`handoff\` — pass \`scripts/openspec validate --all --strict\`
+EOF
+)
+  "$gh_bin" issue comment "$issue" --repo "$repo" --body "$comment" >/dev/null
+
+  sync_project_item "$issue" "$repo"
+  printf 'started #%s (stage:%s)\n' "$issue" "$current_stage"
+}
+
+cmd_status() {
+  local repo=$default_repo issue=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --repo)
+        [ "$#" -ge 2 ] || die "--repo requires a value" 2
+        repo=$2
+        shift 2
+        ;;
+      -h | --help)
+        usage
+        return 0
+        ;;
+      -*)
+        die "unknown option for status: $1" 2
+        ;;
+      *)
+        [ -z "$issue" ] || die "unexpected positional argument: $1" 2
+        issue=$(normalize_issue "$1")
+        shift
+        ;;
+    esac
+  done
+
+  [ -n "$issue" ] || die "status requires <issue>" 2
+
+  local labels stage_lines stage="unassigned" joined="" line
+  labels=$(fetch_issue_labels "$issue" "$repo")
+  stage_lines=$(extract_stage_labels "$labels")
+  if [ -n "$stage_lines" ]; then
+    stage=${stage_lines%%$'\n'*}
+    stage=${stage#stage:}
+  fi
+
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    if [ -z "$joined" ]; then
+      joined=$line
+    else
+      joined="$joined, $line"
+    fi
+  done <<<"$labels"
+  [ -n "$joined" ] || joined="(none)"
+
+  printf 'issue: #%s\nstage: %s\nlabels: %s\n' "$issue" "$stage" "$joined"
+}
+
+cmd_advance() {
+  local repo=$default_repo issue="" target="" slug="" reason="" code_score="" spec_score=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --to)
+        [ "$#" -ge 2 ] || die "--to requires a stage" 2
+        target=$2
+        shift 2
+        ;;
+      --slug)
+        [ "$#" -ge 2 ] || die "--slug requires a value" 2
+        slug=$2
+        shift 2
+        ;;
+      --reason)
+        [ "$#" -ge 2 ] || die "--reason requires a value" 2
+        reason=$2
+        shift 2
+        ;;
+      --code-score)
+        [ "$#" -ge 2 ] || die "--code-score requires a value" 2
+        code_score=$2
+        shift 2
+        ;;
+      --spec-score)
+        [ "$#" -ge 2 ] || die "--spec-score requires a value" 2
+        spec_score=$2
+        shift 2
+        ;;
+      --repo)
+        [ "$#" -ge 2 ] || die "--repo requires a value" 2
+        repo=$2
+        shift 2
+        ;;
+      -h | --help)
+        usage
+        return 0
+        ;;
+      -*)
+        die "unknown option for advance: $1" 2
+        ;;
+      *)
+        [ -z "$issue" ] || die "unexpected positional argument: $1" 2
+        issue=$(normalize_issue "$1")
+        shift
+        ;;
+    esac
+  done
+
+  [ -n "$issue" ] || die "advance requires <issue>" 2
+  [ -n "$target" ] || die "advance requires --to <stage>" 2
+  is_valid_stage "$target" || die "invalid target stage: $target" 2
+
+  local labels stage_lines current_count=0 current="" line remove_csv=""
+  labels=$(fetch_issue_labels "$issue" "$repo")
+  stage_lines=$(extract_stage_labels "$labels")
+
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    current_count=$((current_count + 1))
+    current=${line#stage:}
+    if [ -z "$remove_csv" ]; then
+      remove_csv=$line
+    else
+      remove_csv="$remove_csv,$line"
+    fi
+  done <<<"$stage_lines"
+
+  if [ "$current_count" -eq 0 ]; then
+    die "issue #$issue has no active stage:* label (run 'start' first)" 1
+  fi
+  if [ "$current_count" -gt 1 ]; then
+    die "issue #$issue has multiple stage:* labels ($remove_csv)" 1
+  fi
+
+  [ "$current" != "done" ] || die "issue #$issue is already at terminal stage 'done'" 1
+  [ "$current" != "$target" ] || die "issue #$issue is already at stage '$target'" 1
+
+  if [ "$target" = "blocked" ]; then
+    [ -n "${reason//[[:space:]]/}" ] || die "transitioning to 'blocked' requires non-empty --reason" 2
+  elif [ "$current" = "blocked" ]; then
+    case "$target" in
+      triage | spec | implement | score | handoff)
+        run_stage_guard "$target" "$slug" "$code_score" "$spec_score"
+        ;;
+      *)
+        die "invalid transition from 'blocked' to '$target'" 1
+        ;;
+    esac
+  else
+    case "${current}:${target}" in
+      triage:spec)
+        ;;
+      spec:implement)
+        run_stage_guard "implement" "$slug" "$code_score" "$spec_score"
+        ;;
+      implement:score)
+        run_stage_guard "score" "$slug" "$code_score" "$spec_score"
+        ;;
+      score:implement)
+        [ -n "${reason//[[:space:]]/}" ] || die "transitioning 'score -> implement' requires non-empty --reason" 2
+        ;;
+      score:handoff)
+        run_stage_guard "handoff" "$slug" "$code_score" "$spec_score"
+        ;;
+      handoff:done)
+        run_stage_guard "done" "$slug" "$code_score" "$spec_score"
+        ;;
+      *)
+        die "invalid transition: '$current' -> '$target'" 1
+        ;;
+    esac
+  fi
+
+  "$gh_bin" issue edit "$issue" --repo "$repo" \
+    --remove-label "$remove_csv" \
+    --add-label "stage:$target" >/dev/null
+
+  local comment="Pipeline stage: \`stage:$current\` -> \`stage:$target\`"
+  if [ -n "$slug" ]; then
+    comment="$comment | slug: \`$slug\`"
+  fi
+  if [ -n "$code_score" ] && [ -n "$spec_score" ]; then
+    comment="$comment | scores: code=$code_score, spec=$spec_score"
+  fi
+  if [ -n "$reason" ]; then
+    comment="$comment | reason: $reason"
+  fi
+
+  "$gh_bin" issue comment "$issue" --repo "$repo" --body "$comment" >/dev/null
+  sync_project_item "$issue" "$repo"
+  printf 'advanced #%s: %s -> %s\n' "$issue" "$current" "$target"
+}
+
+cmd_run() {
+  local repo=$default_repo issue="" slug="" wi="" code_score="" spec_score="" apply_label=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --slug)
+        [ "$#" -ge 2 ] || die "--slug requires a value" 2
+        slug=$2
+        shift 2
+        ;;
+      --wi)
+        [ "$#" -ge 2 ] || die "--wi requires a value" 2
+        wi=$(validate_wi "$2")
+        shift 2
+        ;;
+      --code-score)
+        [ "$#" -ge 2 ] || die "--code-score requires a value" 2
+        code_score=$2
+        shift 2
+        ;;
+      --spec-score)
+        [ "$#" -ge 2 ] || die "--spec-score requires a value" 2
+        spec_score=$2
+        shift 2
+        ;;
+      --apply-label)
+        apply_label=1
+        shift
+        ;;
+      --repo)
+        [ "$#" -ge 2 ] || die "--repo requires a value" 2
+        repo=$2
+        shift 2
+        ;;
+      -h | --help)
+        usage
+        return 0
+        ;;
+      -*)
+        die "unknown option for run: $1" 2
+        ;;
+      *)
+        [ -z "$issue" ] || die "unexpected positional argument: $1" 2
+        issue=$(normalize_issue "$1")
+        shift
+        ;;
+    esac
+  done
+
+  [ -n "$issue" ] || die "run requires <issue>" 2
+  [ -n "$slug" ] || die "run requires --slug <slug>" 2
+  validate_slug "$slug"
+
+  local labels stage_lines current=""
+  labels=$(fetch_issue_labels "$issue" "$repo")
+  stage_lines=$(extract_stage_labels "$labels")
+
+  if [ -z "$stage_lines" ]; then
+    local start_args=("$issue" --slug "$slug" --repo "$repo")
+    if [ -n "$wi" ]; then
+      start_args+=(--wi "$wi")
+    fi
+    if [ "$apply_label" -eq 1 ] || ! has_label "$labels" "feature-pipeline"; then
+      start_args+=(--apply-label)
+    fi
+    cmd_start "${start_args[@]}"
+    current="triage"
+  else
+    current=${stage_lines%%$'\n'*}
+    current=${current#stage:}
+  fi
+
+  case "$current" in
+    blocked)
+      die "cannot run issue #$issue from 'blocked' stage; unblock first" 1
+      ;;
+    done)
+      printf 'issue #%s is already at stage:done\n' "$issue"
+      return 0
+      ;;
+  esac
+
+  if [ "$current" = "triage" ]; then
+    cmd_advance "$issue" --to spec --slug "$slug" --repo "$repo"
+    current="spec"
+  fi
+  if [ "$current" = "spec" ]; then
+    cmd_advance "$issue" --to implement --slug "$slug" --repo "$repo"
+    current="implement"
+  fi
+  if [ "$current" = "implement" ]; then
+    cmd_advance "$issue" --to score --slug "$slug" --repo "$repo"
+    current="score"
+  fi
+  if [ "$current" = "score" ]; then
+    local handoff_args=("$issue" --to handoff --slug "$slug" --repo "$repo")
+    if [ -n "$code_score" ]; then
+      handoff_args+=(--code-score "$code_score")
+    fi
+    if [ -n "$spec_score" ]; then
+      handoff_args+=(--spec-score "$spec_score")
+    fi
+    cmd_advance "${handoff_args[@]}"
+    current="handoff"
+  fi
+  if [ "$current" = "handoff" ]; then
+    cmd_advance "$issue" --to "done" --slug "$slug" --repo "$repo"
+  fi
+}
+
+main() {
+  if [ "$#" -lt 1 ]; then
+    usage >&2
+    exit 2
+  fi
+  local cmd=$1
+  shift
+  case "$cmd" in
+    sync-labels) cmd_sync_labels "$@" ;;
+    start) cmd_start "$@" ;;
+    status) cmd_status "$@" ;;
+    advance) cmd_advance "$@" ;;
+    run) cmd_run "$@" ;;
+    -h | --help) usage ;;
+    *)
+      usage >&2
+      die "unknown command: $cmd" 2
+      ;;
+  esac
+}
+
+main "$@"
