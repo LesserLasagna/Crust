@@ -1,7 +1,11 @@
 name: PR risk review
 
+# pull_request, not pull_request_target: every pull_request_target run of this
+# workflow ended in startup_failure. Nothing here checks out or runs
+# pull-request code. Fork and Dependabot runs get a read-only token, so the
+# checklist always goes to the job summary and the comment is best effort.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
@@ -50,13 +54,19 @@ jobs:
               (checks.join("\n") || "- Run the repository gate and review documentation references.") +
               "\n\nThis is a deterministic risk checklist, not a correctness or AI review. " +
               "The gate and CodeQL provide executable checks; a human must review the diff.";
-            const comments = await github.paginate(github.rest.issues.listComments, {
-              owner, repo, issue_number, per_page: 100
-            });
-            const previous = comments.find(comment =>
-              comment.user.login === "github-actions[bot]" && comment.body.startsWith(marker));
-            if (previous) {
-              await github.rest.issues.updateComment({owner, repo, comment_id: previous.id, body});
-            } else {
-              await github.rest.issues.createComment({owner, repo, issue_number, body});
+            await core.summary.addRaw(body).write();
+            try {
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner, repo, issue_number, per_page: 100
+              });
+              const previous = comments.find(comment =>
+                comment.user.login === "github-actions[bot]" && comment.body.startsWith(marker));
+              if (previous) {
+                await github.rest.issues.updateComment({owner, repo, comment_id: previous.id, body});
+              } else {
+                await github.rest.issues.createComment({owner, repo, issue_number, body});
+              }
+            } catch (error) {
+              if (error.status !== 403) throw error;
+              core.notice("Read-only token (fork or Dependabot): checklist is in the job summary only.");
             }
