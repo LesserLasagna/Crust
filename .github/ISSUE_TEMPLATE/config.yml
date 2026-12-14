@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Runbooks
+    url: https://github.com/LesserLasagna/Crust/tree/main/docs/runbooks
+    about: CI red, a crash spike or a bad release? Start with the runbook.

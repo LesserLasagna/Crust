@@ -96,6 +96,14 @@ impl Canvas {
             .ok_or(CanvasError::DimensionsOverflow { width, height })
     }
 
+    pub(crate) fn validate_rgba(width: u32, height: u32, actual: usize) -> Result<(), CanvasError> {
+        let expected = Self::checked_byte_len(width, height)?;
+        if actual != expected {
+            return Err(CanvasError::BufferLengthMismatch { expected, actual });
+        }
+        Ok(())
+    }
+
     /// Allocates an RGBA buffer of `byte_len` bytes filled with `fill`.
     fn filled_buffer(byte_len: usize, fill: Color) -> Vec<u8> {
         let mut pixels = vec![0_u8; byte_len];
@@ -128,13 +136,7 @@ impl Canvas {
     /// Returns [`CanvasError::ZeroDimension`], [`CanvasError::DimensionsOverflow`], or
     /// [`CanvasError::BufferLengthMismatch`] if `pixels.len() != width * height * 4`.
     pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, CanvasError> {
-        let expected = Self::checked_byte_len(width, height)?;
-        if pixels.len() != expected {
-            return Err(CanvasError::BufferLengthMismatch {
-                expected,
-                actual: pixels.len(),
-            });
-        }
+        Self::validate_rgba(width, height, pixels.len())?;
         Ok(Self {
             width,
             height,

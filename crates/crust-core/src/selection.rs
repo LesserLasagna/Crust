@@ -110,13 +110,7 @@ impl SelectionBuffer {
     /// Returns [`CanvasError::ZeroDimension`], [`CanvasError::DimensionsOverflow`], or
     /// [`CanvasError::BufferLengthMismatch`] if `pixels.len() != width * height * 4`.
     pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, CanvasError> {
-        let expected = Canvas::checked_byte_len(width, height)?;
-        if pixels.len() != expected {
-            return Err(CanvasError::BufferLengthMismatch {
-                expected,
-                actual: pixels.len(),
-            });
-        }
+        Canvas::validate_rgba(width, height, pixels.len())?;
         Ok(Self {
             width,
             height,

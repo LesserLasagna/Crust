@@ -1,3 +1,28 @@
+# Build output and the gate's reports.
 /target/
 /.reports/
 /.local/
+build/
+dist/
+*.profraw
+*.profdata
+
+# Secrets: local environment files. A committed template is .env.example.
+.env
+.env.*
+!.env.example
+
+# Editors and IDEs.
+.idea/
+.vscode/
+*.iml
+*.swp
+*.swo
+*~
+
+# Operating systems.
+.DS_Store
+Thumbs.db
+
+# Other ecosystems' dependency trees (tools run against the repository).
+node_modules/
