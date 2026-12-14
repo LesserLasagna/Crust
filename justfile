@@ -69,3 +69,7 @@ test-pipeline:
 # Run the Crust feature-pipeline orchestrator CLI.
 feature-pipeline *args:
     scripts/feature-pipeline {{ args }}
+
+# Audit Crust GitHub issues against the required label taxonomy.
+audit-labels *args:
+    scripts/feature-pipeline audit-labels {{ args }}
