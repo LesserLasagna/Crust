@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 
 use crate::telemetry::{self, Event};
-use crust_core::{Canvas, Color, History, Point, StrokeStyle, Tool};
+use crust_core::{
+    Canvas, Color, History, Point, SelectionBuffer, SelectionRect, StrokeStyle, Tool,
+};
 
 /// Default canvas width in pixels on startup.
 #[expect(
@@ -98,6 +100,48 @@ pub(crate) enum DragState {
         /// Color used for the shape preview and final commit.
         color: Color,
     },
+    /// Marquee drag defining a new [`SelectionRect`].
+    SelectMarquee {
+        /// Drag origin in canvas coordinates.
+        start: Point,
+        /// Current pointer endpoint in canvas coordinates.
+        current: Point,
+        /// Whether an earlier selection existed when this marquee drag started.
+        had_selection: bool,
+    },
+    /// Drag moving an active selection (lifting pixels on first movement).
+    MoveSelection {
+        /// Previous pointer coordinate in canvas space.
+        last_point: Point,
+    },
+}
+
+/// Uncommitted floating pixel patch being moved or pasted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) struct FloatingSelection {
+    /// Pre-lift canvas snapshot for single-step undo and `Escape` restore (`None` for paste).
+    pub(crate) origin_snapshot: Option<Canvas>,
+    /// Floating RGBA8 pixel patch.
+    pub(crate) patch: SelectionBuffer,
+    /// Current top-left canvas coordinate of `patch`.
+    pub(crate) offset: Point,
+}
+
+/// Active rectangular selection bounds and optional floating pixel payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) struct ActiveSelection {
+    /// Clamped bounding rectangle on the canvas.
+    pub(crate) bounds: SelectionRect,
+    /// Floating pixel buffer while lifted or pasted prior to commit.
+    pub(crate) floating: Option<FloatingSelection>,
 }
 
 /// Currently open modal dialog.
@@ -174,7 +218,17 @@ pub(crate) enum ShortcutCommand {
     ZoomOut,
     /// Reset zoom to `100%`.
     ResetZoom,
-    /// Close an open modal, or cancel an active shape drag.
+    /// Cut the active selection to the in-app clipboard.
+    Cut,
+    /// Copy the active selection to the in-app clipboard.
+    Copy,
+    /// Paste the in-app clipboard as a floating selection at `(0, 0)`.
+    Paste,
+    /// Delete the active selection (fills stationary region with `secondary_color`).
+    DeleteSelection,
+    /// Confirm and commit any active floating selection (`Enter`).
+    ConfirmSelection,
+    /// Close an open modal, or cancel an active shape drag or floating selection.
     CancelOrCloseModal,
 }
 
@@ -225,6 +279,7 @@ pub(crate) const fn tool_label(tool: Tool) -> &'static str {
         Tool::Rect => "Rect",
         Tool::Ellipse => "Ellipse",
         Tool::Eyedropper => "Eyedropper",
+        Tool::Select => "Select",
     }
 }
 
@@ -259,6 +314,10 @@ pub(crate) struct PaintAppState {
     pub(crate) modal: ActiveModal,
     /// Active drag interaction, if any.
     pub(crate) drag: Option<DragState>,
+    /// Active rectangular selection (and optional floating payload), if any.
+    pub(crate) selection: Option<ActiveSelection>,
+    /// In-app RGBA8 clipboard buffer populated by `Copy` / `Cut`.
+    pub(crate) clipboard: Option<SelectionBuffer>,
     /// Whether the GPU canvas texture needs re-upload.
     pub(crate) texture_dirty: bool,
     /// Set to `true` when the user triggers Quit.
@@ -302,15 +361,21 @@ impl PaintAppState {
             cursor_pos: None,
             modal: ActiveModal::None,
             drag: None,
+            selection: None,
+            clipboard: None,
             texture_dirty: true,
             should_quit: false,
             preview_buf: Vec::new(),
         }
     }
 
-    /// Switches the active tool, cancelling any active shape preview or stroke drag.
+    /// Switches the active tool, committing any active floating selection when leaving `Select`
+    /// and cancelling any active drag preview.
     pub(crate) fn set_tool(&mut self, tool: Tool) {
         self.cancel_stroke();
+        if tool != self.tool {
+            self.commit_floating_selection();
+        }
         self.tool = tool;
         self.status_message = format!("Tool: {}", tool_label(tool));
         telemetry::record(Event::Tool, true, std::time::Duration::ZERO);
@@ -460,6 +525,140 @@ impl PaintAppState {
                 });
                 self.texture_dirty = true;
             }
+            Tool::Select => {
+                self.begin_select_stroke(point, button);
+            }
+        }
+    }
+
+    /// Starts a selection marquee or floating-move drag when `Tool::Select` is active.
+    fn begin_select_stroke(&mut self, point: Point, button: PointerButton) {
+        if button != PointerButton::Primary {
+            return;
+        }
+        if self.selection_contains(point) {
+            self.drag = Some(DragState::MoveSelection { last_point: point });
+            return;
+        }
+        let had_selection = self.selection.is_some();
+        self.commit_floating_selection();
+        self.drag = Some(DragState::SelectMarquee {
+            start: point,
+            current: point,
+            had_selection,
+        });
+        self.texture_dirty = true;
+    }
+
+    /// Returns `true` when `point` lies inside the active selection (or floating patch bounds).
+    #[must_use]
+    pub(crate) fn selection_contains(&self, point: Point) -> bool {
+        let Some(active) = &self.selection else {
+            return false;
+        };
+        active.floating.as_ref().map_or_else(
+            || active.bounds.contains(point),
+            |floating| {
+                let px = i64::from(point.x);
+                let py = i64::from(point.y);
+                let x0 = i64::from(floating.offset.x);
+                let y0 = i64::from(floating.offset.y);
+                let x1 = x0 + i64::from(floating.patch.width());
+                let y1 = y0 + i64::from(floating.patch.height());
+                px >= x0 && px < x1 && py >= y0 && py < y1
+            },
+        )
+    }
+
+    /// Returns the selection outline rectangle `(x, y, width, height)` in canvas coordinates
+    /// for rendering the dashed overlay during marquee drag or active selection.
+    #[must_use]
+    pub(crate) fn selection_outline_rect(&self) -> Option<(i64, i64, u32, u32)> {
+        if let Some(DragState::SelectMarquee { start, current, .. }) = self.drag {
+            let rect = SelectionRect::from_points_clamped(
+                start,
+                current,
+                self.canvas.width(),
+                self.canvas.height(),
+            )?;
+            return Some((
+                i64::from(rect.x),
+                i64::from(rect.y),
+                rect.width,
+                rect.height,
+            ));
+        }
+        let active = self.selection.as_ref()?;
+        Some(active.floating.as_ref().map_or_else(
+            || {
+                (
+                    i64::from(active.bounds.x),
+                    i64::from(active.bounds.y),
+                    active.bounds.width,
+                    active.bounds.height,
+                )
+            },
+            |floating| {
+                (
+                    i64::from(floating.offset.x),
+                    i64::from(floating.offset.y),
+                    floating.patch.width(),
+                    floating.patch.height(),
+                )
+            },
+        ))
+    }
+
+    /// Lifts pixels on first movement (clearing origin with `secondary_color`) and shifts
+    /// the floating selection by `(dx, dy)`.
+    fn move_active_selection_by(&mut self, dx: i32, dy: i32) {
+        let Some(active) = &mut self.selection else {
+            return;
+        };
+        if active.floating.is_none() {
+            let origin_snapshot = self.canvas.clone();
+            let Some(patch) = self.canvas.copy_region(active.bounds) else {
+                return;
+            };
+            let _ = self
+                .canvas
+                .clear_region(active.bounds, self.secondary_color);
+            let Ok(ox) = i32::try_from(active.bounds.x) else {
+                return;
+            };
+            let Ok(oy) = i32::try_from(active.bounds.y) else {
+                return;
+            };
+            active.floating = Some(FloatingSelection {
+                origin_snapshot: Some(origin_snapshot),
+                patch,
+                offset: Point::new(ox, oy),
+            });
+        }
+
+        if let Some(floating) = &mut active.floating {
+            floating.offset = Point::new(
+                floating.offset.x.saturating_add(dx),
+                floating.offset.y.saturating_add(dy),
+            );
+            if let (Ok(pw), Ok(ph)) = (
+                i32::try_from(floating.patch.width()),
+                i32::try_from(floating.patch.height()),
+            ) {
+                let end = Point::new(
+                    floating.offset.x.saturating_add(pw - 1),
+                    floating.offset.y.saturating_add(ph - 1),
+                );
+                if let Some(clamped) = SelectionRect::from_points_clamped(
+                    floating.offset,
+                    end,
+                    self.canvas.width(),
+                    self.canvas.height(),
+                ) {
+                    active.bounds = clamped;
+                }
+            }
+            self.texture_dirty = true;
         }
     }
 
@@ -474,42 +673,262 @@ impl PaintAppState {
                     self.texture_dirty = true;
                 }
             }
-            Some(DragState::Shape { current, .. }) if *current != point => {
+            Some(DragState::Shape { current, .. } | DragState::SelectMarquee { current, .. })
+                if *current != point =>
+            {
                 *current = point;
                 self.texture_dirty = true;
             }
-            Some(DragState::Shape { .. }) | None => {}
+            Some(DragState::MoveSelection { last_point }) => {
+                let dx = point.x.saturating_sub(last_point.x);
+                let dy = point.y.saturating_sub(last_point.y);
+                if dx != 0 || dy != 0 {
+                    *last_point = point;
+                    self.move_active_selection_by(dx, dy);
+                }
+            }
+            Some(DragState::Shape { .. } | DragState::SelectMarquee { .. }) | None => {}
         }
     }
 
-    /// Completes the active drag interaction, committing any live shape preview.
+    /// Completes the active drag interaction, committing any live shape preview or finalizing
+    /// a selection marquee. Floating moves stay floating until deselected or confirmed.
     pub(crate) fn end_stroke(&mut self) {
-        if let Some(DragState::Shape {
-            tool,
-            start,
-            current,
-            color,
-        }) = self.drag.take()
-        {
-            self.history.push(&self.canvas);
-            match tool {
-                Tool::Line => self.canvas.draw_line(start, current, color, self.style),
-                Tool::Rect => self.canvas.draw_rect(start, current, color, self.style),
-                Tool::Ellipse => self.canvas.draw_ellipse(start, current, color, self.style),
-                Tool::Pencil | Tool::Eraser | Tool::Fill | Tool::Eyedropper => {}
+        match self.drag.take() {
+            Some(DragState::Shape {
+                tool,
+                start,
+                current,
+                color,
+            }) => {
+                self.history.push(&self.canvas);
+                match tool {
+                    Tool::Line => self.canvas.draw_line(start, current, color, self.style),
+                    Tool::Rect => self.canvas.draw_rect(start, current, color, self.style),
+                    Tool::Ellipse => self.canvas.draw_ellipse(start, current, color, self.style),
+                    Tool::Pencil | Tool::Eraser | Tool::Fill | Tool::Eyedropper | Tool::Select => {}
+                }
+                self.texture_dirty = true;
+            }
+            Some(DragState::SelectMarquee {
+                start,
+                current,
+                had_selection,
+            }) => {
+                if had_selection && start == current {
+                    self.selection = None;
+                } else {
+                    self.selection = SelectionRect::from_points_clamped(
+                        start,
+                        current,
+                        self.canvas.width(),
+                        self.canvas.height(),
+                    )
+                    .map(|bounds| ActiveSelection {
+                        bounds,
+                        floating: None,
+                    });
+                }
+                self.texture_dirty = true;
+            }
+            Some(DragState::Stroke { .. } | DragState::MoveSelection { .. }) | None => {}
+        }
+    }
+
+    /// Cancels an active drag interaction; discards live shape or marquee previews without
+    /// mutating the canvas.
+    pub(crate) const fn cancel_stroke(&mut self) {
+        if matches!(
+            self.drag.take(),
+            Some(DragState::Shape { .. } | DragState::SelectMarquee { .. })
+        ) {
+            self.texture_dirty = true;
+        }
+    }
+
+    /// Cancels any active drag, or cancels/restores an active selection on `Escape`.
+    pub(crate) fn cancel_selection_or_drag(&mut self) {
+        if matches!(
+            self.drag,
+            Some(DragState::Shape { .. } | DragState::SelectMarquee { .. })
+        ) {
+            self.cancel_stroke();
+            return;
+        }
+        self.drag = None;
+        if let Some(active) = self.selection.take() {
+            if let Some(floating) = active.floating
+                && let Some(origin) = floating.origin_snapshot
+            {
+                self.canvas = origin;
             }
             self.texture_dirty = true;
+            "Canceled selection".clone_into(&mut self.status_message);
         }
     }
 
-    /// Cancels an active drag interaction; discards live shape previews without mutating canvas.
-    pub(crate) const fn cancel_stroke(&mut self) {
-        if matches!(self.drag.take(), Some(DragState::Shape { .. })) {
+    /// Commits any active floating selection onto the canvas as a single undoable step
+    /// and clears `self.selection`.
+    pub(crate) fn commit_floating_selection(&mut self) {
+        self.drag = None;
+        let Some(active) = self.selection.take() else {
+            return;
+        };
+        let Some(floating) = active.floating else {
             self.texture_dirty = true;
+            return;
+        };
+        let snapshot = floating
+            .origin_snapshot
+            .unwrap_or_else(|| self.canvas.clone());
+        self.history.push(&snapshot);
+        let _ = self.canvas.blit_region(floating.offset, &floating.patch);
+        self.canvas.mark_dirty();
+        self.texture_dirty = true;
+        "Committed selection".clone_into(&mut self.status_message);
+    }
+
+    /// Copies the active selection (or floating patch) into the in-app clipboard.
+    pub(crate) fn copy_selection(&mut self) {
+        let Some(active) = &self.selection else {
+            return;
+        };
+        let copied = match &active.floating {
+            Some(floating) => Some(floating.patch.clone()),
+            None => self.canvas.copy_region(active.bounds),
+        };
+        if let Some(patch) = copied {
+            self.clipboard = Some(patch);
+            "Copied selection".clone_into(&mut self.status_message);
         }
     }
 
-    /// Returns the RGBA8 bytes to display in the viewport (including live shape preview if dragging).
+    /// Deletes the active selection: fills stationary bounds with `secondary_color` (undoable),
+    /// records pre-move history for lifted moves, or discards uncommitted pastes.
+    pub(crate) fn delete_selection(&mut self) {
+        self.drag = None;
+        let Some(active) = self.selection.take() else {
+            return;
+        };
+        if let Some(floating) = active.floating {
+            if let Some(origin) = floating.origin_snapshot {
+                self.history.push(&origin);
+                self.canvas.mark_dirty();
+            }
+        } else {
+            self.history.push(&self.canvas);
+            let _ = self
+                .canvas
+                .clear_region(active.bounds, self.secondary_color);
+        }
+        self.texture_dirty = true;
+        "Deleted selection".clone_into(&mut self.status_message);
+    }
+
+    /// Copies the active selection into the clipboard and deletes it from the canvas.
+    pub(crate) fn cut_selection(&mut self) {
+        if self.selection.is_none() {
+            return;
+        }
+        self.copy_selection();
+        self.delete_selection();
+        "Cut selection".clone_into(&mut self.status_message);
+    }
+
+    /// Pastes the in-app clipboard as a floating selection at `(0, 0)` ready to position.
+    pub(crate) fn paste_selection(&mut self) {
+        let Some(patch) = self.clipboard.clone() else {
+            return;
+        };
+        self.cancel_stroke();
+        self.commit_floating_selection();
+        let Ok(pw) = i32::try_from(patch.width()) else {
+            return;
+        };
+        let Ok(ph) = i32::try_from(patch.height()) else {
+            return;
+        };
+        let Some(bounds) = SelectionRect::from_points_clamped(
+            Point::new(0, 0),
+            Point::new(pw - 1, ph - 1),
+            self.canvas.width(),
+            self.canvas.height(),
+        ) else {
+            return;
+        };
+        self.tool = Tool::Select;
+        self.selection = Some(ActiveSelection {
+            bounds,
+            floating: Some(FloatingSelection {
+                origin_snapshot: None,
+                patch,
+                offset: Point::new(0, 0),
+            }),
+        });
+        self.texture_dirty = true;
+        "Pasted selection".clone_into(&mut self.status_message);
+    }
+
+    /// Crops the canvas to the active selection (committing floating pixels if present)
+    /// as a single undoable edit.
+    pub(crate) fn crop_to_selection(&mut self) {
+        let Some(active) = self.selection.as_ref() else {
+            return;
+        };
+        if let Some(floating) = &active.floating {
+            let Ok(pw) = i32::try_from(floating.patch.width()) else {
+                return;
+            };
+            let Ok(ph) = i32::try_from(floating.patch.height()) else {
+                return;
+            };
+            let Some(clamped) = SelectionRect::from_points_clamped(
+                floating.offset,
+                Point::new(
+                    floating.offset.x.saturating_add(pw - 1),
+                    floating.offset.y.saturating_add(ph - 1),
+                ),
+                self.canvas.width(),
+                self.canvas.height(),
+            ) else {
+                return;
+            };
+            let before = floating
+                .origin_snapshot
+                .clone()
+                .unwrap_or_else(|| self.canvas.clone());
+            let mut next = self.canvas.clone();
+            let _ = next.blit_region(floating.offset, &floating.patch);
+            if next.crop(clamped).is_ok() {
+                let w = next.width();
+                let h = next.height();
+                self.history.push(&before);
+                self.canvas = next;
+                self.selection = None;
+                self.drag = None;
+                self.texture_dirty = true;
+                self.status_message = format!("Cropped canvas to {w}x{h}");
+            }
+            return;
+        }
+
+        let bounds = active.bounds;
+        let before = self.canvas.clone();
+        if self.canvas.crop(bounds).is_ok() {
+            self.history.push(&before);
+            self.selection = None;
+            self.drag = None;
+            self.texture_dirty = true;
+            self.status_message = format!(
+                "Cropped canvas to {}x{}",
+                self.canvas.width(),
+                self.canvas.height()
+            );
+        }
+    }
+
+    /// Returns the RGBA8 bytes to display in the viewport (including live shape or floating
+    /// selection previews).
     #[must_use]
     pub(crate) fn display_rgba(&mut self) -> &[u8] {
         if let Some(DragState::Shape {
@@ -528,6 +947,13 @@ impl PaintAppState {
                 self.style,
             );
             &self.preview_buf
+        } else if let Some(floating) = self.selection.as_ref().and_then(|s| s.floating.as_ref()) {
+            self.canvas.copy_rgba_with_selection_preview(
+                &mut self.preview_buf,
+                floating.offset,
+                &floating.patch,
+            );
+            &self.preview_buf
         } else {
             self.canvas.as_rgba()
         }
@@ -536,6 +962,15 @@ impl PaintAppState {
     /// Undoes the most recent edit, returning `true` if state changed.
     pub(crate) fn undo(&mut self) -> bool {
         self.cancel_stroke();
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.floating.is_some())
+        {
+            self.commit_floating_selection();
+        } else {
+            self.selection = None;
+        }
         if self.history.undo(&mut self.canvas) {
             self.texture_dirty = true;
             "Undid last edit".clone_into(&mut self.status_message);
@@ -548,6 +983,7 @@ impl PaintAppState {
     /// Redoes the most recently undone edit, returning `true` if state changed.
     pub(crate) fn redo(&mut self) -> bool {
         self.cancel_stroke();
+        self.selection = None;
         if self.history.redo(&mut self.canvas) {
             self.texture_dirty = true;
             "Redid edit".clone_into(&mut self.status_message);
@@ -560,6 +996,14 @@ impl PaintAppState {
     /// Clears the entire canvas with `secondary_color` (undoable).
     pub(crate) fn clear_canvas(&mut self) {
         self.cancel_stroke();
+        if let Some(origin) = self
+            .selection
+            .take()
+            .and_then(|s| s.floating)
+            .and_then(|f| f.origin_snapshot)
+        {
+            self.canvas = origin;
+        }
         self.history.push(&self.canvas);
         self.canvas.clear(self.secondary_color);
         self.texture_dirty = true;
@@ -601,6 +1045,7 @@ impl PaintAppState {
                 self.history.clear();
                 self.active_path = None;
                 self.drag = None;
+                self.selection = None;
                 self.texture_dirty = true;
                 self.modal = ActiveModal::None;
                 self.status_message = format!("Created {w}x{h} canvas");
@@ -650,6 +1095,7 @@ impl PaintAppState {
             Ok(()) => {
                 self.history.push(&before);
                 self.drag = None;
+                self.selection = None;
                 self.texture_dirty = true;
                 self.modal = ActiveModal::None;
                 self.status_message = format!("Resized canvas to {new_w}x{new_h}");
@@ -697,6 +1143,7 @@ impl PaintAppState {
                 self.history.clear();
                 self.active_path = Some(PathBuf::from(&trimmed));
                 self.drag = None;
+                self.selection = None;
                 self.texture_dirty = true;
                 self.modal = ActiveModal::None;
                 self.status_message = format!("Opened {trimmed} ({w}x{h})");
@@ -716,6 +1163,7 @@ impl PaintAppState {
             return;
         };
 
+        self.commit_floating_selection();
         let started = std::time::Instant::now();
         let result = self.canvas.save_png(&path);
         telemetry::record(Event::Save, result.is_ok(), started.elapsed());
@@ -745,16 +1193,19 @@ impl PaintAppState {
 
     /// Validates and confirms saving a PNG to the path in the Save As modal.
     pub(crate) fn confirm_save_as_path(&mut self) {
-        let ActiveModal::SaveAsPath { path_text, error } = &mut self.modal else {
-            return;
+        let trimmed = {
+            let ActiveModal::SaveAsPath { path_text, error } = &mut self.modal else {
+                return;
+            };
+            let trimmed = path_text.trim().to_owned();
+            if trimmed.is_empty() {
+                *error = Some("Enter a file path".to_owned());
+                return;
+            }
+            trimmed
         };
 
-        let trimmed = path_text.trim().to_owned();
-        if trimmed.is_empty() {
-            *error = Some("Enter a file path".to_owned());
-            return;
-        }
-
+        self.commit_floating_selection();
         let started = std::time::Instant::now();
         let result = self.canvas.save_png(&trimmed);
         telemetry::record(Event::Save, result.is_ok(), started.elapsed());
@@ -766,7 +1217,9 @@ impl PaintAppState {
                 self.status_message = format!("Saved {trimmed}");
             }
             Err(err) => {
-                *error = Some(err.to_string());
+                if let ActiveModal::SaveAsPath { error, .. } = &mut self.modal {
+                    *error = Some(err.to_string());
+                }
             }
         }
     }
@@ -803,7 +1256,12 @@ impl PaintAppState {
             ShortcutCommand::ZoomIn => self.zoom_in(),
             ShortcutCommand::ZoomOut => self.zoom_out(),
             ShortcutCommand::ResetZoom => self.reset_zoom(),
-            ShortcutCommand::CancelOrCloseModal => self.cancel_stroke(),
+            ShortcutCommand::Cut => self.cut_selection(),
+            ShortcutCommand::Copy => self.copy_selection(),
+            ShortcutCommand::Paste => self.paste_selection(),
+            ShortcutCommand::DeleteSelection => self.delete_selection(),
+            ShortcutCommand::ConfirmSelection => self.commit_floating_selection(),
+            ShortcutCommand::CancelOrCloseModal => self.cancel_selection_or_drag(),
         }
     }
 
@@ -817,9 +1275,13 @@ impl PaintAppState {
             .active_path
             .as_ref()
             .map_or_else(|| "Untitled".to_owned(), |p| p.display().to_string());
-        let dirty = if self.canvas.is_dirty() { "*" } else { "" };
+        let state_label = if self.canvas.is_dirty() {
+            "◆ modified"
+        } else {
+            "✔ clean"
+        };
         format!(
-            "{coords} | {}x{} | {} ({} px) | {:.0}% | {path_label}{dirty}",
+            "{coords} · {}x{} · {} ({} px) · {:.0}% · {path_label} · {state_label}",
             self.canvas.width(),
             self.canvas.height(),
             tool_label(self.tool),
@@ -845,435 +1307,4 @@ impl PaintAppState {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    use crust_core::{Canvas, Color, Point, Tool};
-
-    use super::{
-        ActiveModal, DEFAULT_CANVAS_HEIGHT, DEFAULT_CANVAS_WIDTH, DEFAULT_ZOOM, MAX_BRUSH_SIZE,
-        MAX_ZOOM, MIN_BRUSH_SIZE, MIN_ZOOM, PaintAppState, PointerButton, ShortcutCommand,
-        ZOOM_PRESETS, tool_label,
-    };
-
-    fn small_state(w: u32, h: u32) -> PaintAppState {
-        PaintAppState::with_canvas(Canvas::new(w, h, Color::WHITE).unwrap())
-    }
-
-    fn unique_temp_path(name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "crust_wi004_{name}_{}_{nanos}.png",
-            std::process::id()
-        ))
-    }
-
-    #[test]
-    fn defaults_and_initialization() {
-        let state = PaintAppState::default();
-        assert_eq!(state.canvas.width(), DEFAULT_CANVAS_WIDTH);
-        assert_eq!(state.canvas.height(), DEFAULT_CANVAS_HEIGHT);
-        assert!(!state.canvas.is_dirty());
-        assert_eq!(state.tool, Tool::Pencil);
-        assert_eq!(state.style.size, 1);
-        assert!(!state.style.filled);
-        assert_eq!(state.primary_color, Color::BLACK);
-        assert_eq!(state.secondary_color, Color::WHITE);
-        assert!((state.zoom - DEFAULT_ZOOM).abs() < f32::EPSILON);
-        assert_eq!(state.modal, ActiveModal::None);
-        assert!(state.texture_dirty);
-        assert!(!state.should_quit);
-    }
-
-    #[test]
-    fn tool_switching_brush_clamping_and_colors() {
-        let mut state = small_state(16, 16);
-
-        // Switching tool cancels active shape preview cleanly
-        state.set_tool(Tool::Rect);
-        state.begin_stroke(Point::new(1, 1), PointerButton::Primary);
-        state.continue_stroke(Point::new(8, 8));
-        assert!(state.drag.is_some());
-        state.set_tool(Tool::Pencil);
-        assert!(state.drag.is_none());
-        assert!(!state.canvas.is_dirty());
-
-        // Brush clamping
-        state.set_brush_size(0);
-        assert_eq!(state.style.size, MIN_BRUSH_SIZE);
-        state.decrement_brush_size();
-        assert_eq!(state.style.size, MIN_BRUSH_SIZE);
-        state.set_brush_size(999);
-        assert_eq!(state.style.size, MAX_BRUSH_SIZE);
-        state.increment_brush_size();
-        assert_eq!(state.style.size, MAX_BRUSH_SIZE);
-        state.decrement_brush_size();
-        assert_eq!(state.style.size, MAX_BRUSH_SIZE - 1);
-        state.increment_brush_size();
-        assert_eq!(state.style.size, MAX_BRUSH_SIZE);
-
-        // Fill & colors
-        state.set_filled(true);
-        assert!(state.style.filled);
-        state.set_primary_color(Color::RED);
-        state.set_secondary_color(Color::BLUE);
-        state.swap_colors();
-        assert_eq!(state.primary_color, Color::BLUE);
-        assert_eq!(state.secondary_color, Color::RED);
-    }
-
-    #[test]
-    fn zoom_clamping_and_coordinate_mapping() {
-        let mut state = small_state(16, 16);
-
-        // Zoom clamping & stepping
-        state.set_zoom(f32::NAN);
-        assert!((state.zoom - DEFAULT_ZOOM).abs() < f32::EPSILON);
-        state.set_zoom(f32::INFINITY);
-        assert!((state.zoom - DEFAULT_ZOOM).abs() < f32::EPSILON);
-        state.set_zoom(0.01);
-        assert!((state.zoom - MIN_ZOOM).abs() < f32::EPSILON);
-        state.set_zoom(99.0);
-        assert!((state.zoom - MAX_ZOOM).abs() < f32::EPSILON);
-
-        state.reset_zoom();
-        assert!((state.zoom - 1.0).abs() < f32::EPSILON);
-        state.zoom_in();
-        assert!((state.zoom - 2.0).abs() < f32::EPSILON);
-        state.zoom_out();
-        assert!((state.zoom - 1.0).abs() < f32::EPSILON);
-        for _ in 0..ZOOM_PRESETS.len() {
-            state.zoom_in();
-        }
-        assert!((state.zoom - MAX_ZOOM).abs() < f32::EPSILON);
-        for _ in 0..ZOOM_PRESETS.len() {
-            state.zoom_out();
-        }
-        assert!((state.zoom - MIN_ZOOM).abs() < f32::EPSILON);
-
-        // Coordinate mapping
-        state.set_zoom(2.0);
-        assert_eq!(
-            state.canvas_point_from_offset(5.9, 3.1),
-            Some(Point::new(2, 1))
-        );
-        assert_eq!(
-            state.canvas_point_from_offset(-1.0, 0.0),
-            Some(Point::new(-1, 0))
-        );
-        assert_eq!(state.canvas_point_from_offset(f32::NAN, 0.0), None);
-        assert_eq!(state.canvas_point_from_offset(0.0, f32::INFINITY), None);
-        assert_eq!(state.canvas_point_from_offset(1e12, 0.0), None);
-
-        state.set_cursor_pos(Some(Point::new(3, 4)));
-        assert_eq!(state.cursor_pos, Some(Point::new(3, 4)));
-        state.set_cursor_pos(Some(Point::new(16, 4)));
-        assert_eq!(state.cursor_pos, None);
-    }
-
-    #[test]
-    fn drawing_drags_fill_eyedropper_and_deferred_shape_previews() {
-        let mut state = small_state(12, 12);
-
-        // Pencil drag commits continuous line and pushes 1 undo snapshot
-        state.begin_stroke(Point::new(1, 1), PointerButton::Primary);
-        state.continue_stroke(Point::new(4, 1));
-        state.end_stroke();
-        assert_eq!(state.history.undo_len(), 1);
-        for x in 1..=4 {
-            assert_eq!(state.canvas.get_pixel(x, 1), Some(Color::BLACK));
-        }
-
-        // Secondary button paints with secondary_color
-        state.set_secondary_color(Color::RED);
-        state.begin_stroke(Point::new(0, 0), PointerButton::Secondary);
-        state.end_stroke();
-        assert_eq!(state.canvas.get_pixel(0, 0), Some(Color::RED));
-
-        // Eraser paints with secondary_color even on primary button
-        state.set_tool(Tool::Eraser);
-        state.begin_stroke(Point::new(1, 1), PointerButton::Primary);
-        state.end_stroke();
-        assert_eq!(state.canvas.get_pixel(1, 1), Some(Color::RED));
-
-        // Eyedropper samples primary & secondary without mutating canvas or history
-        let hist_before = state.history.undo_len();
-        state.set_tool(Tool::Eyedropper);
-        state.begin_stroke(Point::new(2, 1), PointerButton::Primary);
-        assert_eq!(state.primary_color, Color::BLACK);
-        state.begin_stroke(Point::new(0, 0), PointerButton::Secondary);
-        assert_eq!(state.secondary_color, Color::RED);
-        assert_eq!(state.history.undo_len(), hist_before);
-
-        // Fill: same-color & out-of-bounds are no-ops; different color pushes history
-        state.set_tool(Tool::Fill);
-        state.set_primary_color(Color::WHITE);
-        state.begin_stroke(Point::new(10, 10), PointerButton::Primary);
-        state.begin_stroke(Point::new(99, 99), PointerButton::Primary);
-        assert_eq!(state.history.undo_len(), hist_before);
-
-        state.set_primary_color(Color::GREEN);
-        state.begin_stroke(Point::new(10, 10), PointerButton::Primary);
-        assert_eq!(state.history.undo_len(), hist_before + 1);
-        assert_eq!(state.canvas.get_pixel(10, 10), Some(Color::GREEN));
-
-        // Shape previews (Line, Rect, Ellipse) do not mutate canvas until end_stroke
-        state.canvas.mark_clean();
-        for shape_tool in [Tool::Line, Tool::Rect, Tool::Ellipse] {
-            state.set_tool(shape_tool);
-            state.set_primary_color(Color::BLUE);
-            state.begin_stroke(Point::new(2, 2), PointerButton::Primary);
-            state.continue_stroke(Point::new(8, 8));
-
-            assert!(!state.canvas.is_dirty());
-            let before_rgba = state.canvas.as_rgba().to_vec();
-            let preview_rgba = state.display_rgba().to_vec();
-            assert_ne!(preview_rgba, before_rgba);
-
-            // Cancel discards preview without mutating canvas
-            state.cancel_stroke();
-            assert!(!state.canvas.is_dirty());
-            assert_eq!(state.display_rgba(), before_rgba.as_slice());
-
-            // Commit writes shape and pushes 1 undo snapshot
-            let undo_before = state.history.undo_len();
-            state.begin_stroke(Point::new(2, 2), PointerButton::Primary);
-            state.continue_stroke(Point::new(8, 8));
-            state.end_stroke();
-            assert!(state.canvas.is_dirty());
-            assert_eq!(state.history.undo_len(), undo_before + 1);
-            state.canvas.mark_clean();
-        }
-    }
-
-    #[test]
-    fn undo_redo_clear_and_new_resize_modals() {
-        let mut state = small_state(4, 4);
-        state.set_secondary_color(Color::YELLOW);
-        state.clear_canvas();
-        assert_eq!(state.canvas.get_pixel(0, 0), Some(Color::YELLOW));
-        assert!(state.undo());
-        assert_eq!(state.canvas.get_pixel(0, 0), Some(Color::WHITE));
-        assert!(state.redo());
-        assert_eq!(state.canvas.get_pixel(0, 0), Some(Color::YELLOW));
-        assert!(!state.redo());
-
-        // NewCanvas invalid then valid
-        state.open_new_modal();
-        if let ActiveModal::NewCanvas {
-            width_text,
-            height_text,
-            ..
-        } = &mut state.modal
-        {
-            *width_text = "0".to_owned();
-            *height_text = "abc".to_owned();
-        }
-        state.confirm_new_canvas();
-        assert!(matches!(
-            state.modal,
-            ActiveModal::NewCanvas { error: Some(_), .. }
-        ));
-
-        if let ActiveModal::NewCanvas {
-            width_text,
-            height_text,
-            ..
-        } = &mut state.modal
-        {
-            *width_text = "6".to_owned();
-            *height_text = "5".to_owned();
-        }
-        state.confirm_new_canvas();
-        assert_eq!(state.modal, ActiveModal::None);
-        assert_eq!(state.canvas.width(), 6);
-        assert_eq!(state.canvas.height(), 5);
-        assert!(!state.history.can_undo());
-    }
-
-    #[test]
-    fn resize_modal_noop_invalid_and_undoable() {
-        let mut state = small_state(6, 5);
-
-        // ResizeCanvas: same-size no-op, invalid error, valid undoable resize
-        state.open_resize_modal();
-        state.confirm_resize_canvas();
-        assert_eq!(state.modal, ActiveModal::None);
-        assert!(!state.history.can_undo());
-
-        state.open_resize_modal();
-        if let ActiveModal::ResizeCanvas { width_text, .. } = &mut state.modal {
-            *width_text = "0".to_owned();
-        }
-        state.confirm_resize_canvas();
-        assert!(matches!(
-            state.modal,
-            ActiveModal::ResizeCanvas { error: Some(_), .. }
-        ));
-        assert!(!state.history.can_undo());
-
-        if let ActiveModal::ResizeCanvas {
-            width_text,
-            height_text,
-            ..
-        } = &mut state.modal
-        {
-            *width_text = "8".to_owned();
-            *height_text = "7".to_owned();
-        }
-        state.confirm_resize_canvas();
-        assert_eq!(state.modal, ActiveModal::None);
-        assert_eq!(state.canvas.width(), 8);
-        assert_eq!(state.canvas.height(), 7);
-        assert!(state.undo());
-        assert_eq!(state.canvas.width(), 6);
-    }
-
-    #[test]
-    fn save_as_save_and_open_png_modal_flows() {
-        let mut state = small_state(6, 5);
-
-        // Save when active_path is None opens SaveAsPath modal
-        state.save();
-        assert!(matches!(state.modal, ActiveModal::SaveAsPath { .. }));
-        if let ActiveModal::SaveAsPath { path_text, .. } = &mut state.modal {
-            *path_text = "   ".to_owned();
-        }
-        state.confirm_save_as_path();
-        assert!(matches!(
-            state.modal,
-            ActiveModal::SaveAsPath { error: Some(_), .. }
-        ));
-
-        let path = unique_temp_path("flow");
-        if let ActiveModal::SaveAsPath { path_text, .. } = &mut state.modal {
-            *path_text = path.display().to_string();
-        }
-        state.confirm_save_as_path();
-        assert_eq!(state.modal, ActiveModal::None);
-        assert_eq!(state.active_path.as_ref(), Some(&path));
-        assert!(!state.canvas.is_dirty());
-
-        // Edit marks dirty (*), direct save clears dirty
-        state.begin_stroke(Point::new(1, 1), PointerButton::Primary);
-        state.end_stroke();
-        assert!(state.canvas.is_dirty());
-        assert!(state.status_bar_summary().contains('*'));
-        assert!(state.window_title().contains('*'));
-        state.save();
-        assert!(!state.canvas.is_dirty());
-
-        // OpenPath modal error cases & valid load
-        state.open_load_modal();
-        if let ActiveModal::OpenPath { path_text, .. } = &mut state.modal {
-            *path_text = String::new();
-        }
-        state.confirm_open_path();
-        assert!(matches!(
-            state.modal,
-            ActiveModal::OpenPath { error: Some(_), .. }
-        ));
-
-        let missing = unique_temp_path("missing");
-        if let ActiveModal::OpenPath { path_text, .. } = &mut state.modal {
-            *path_text = missing.display().to_string();
-        }
-        state.confirm_open_path();
-        assert!(matches!(
-            state.modal,
-            ActiveModal::OpenPath { error: Some(_), .. }
-        ));
-
-        if let ActiveModal::OpenPath { path_text, .. } = &mut state.modal {
-            *path_text = path.display().to_string();
-        }
-        state.confirm_open_path();
-        assert_eq!(state.modal, ActiveModal::None);
-        assert_eq!(state.canvas.get_pixel(1, 1), Some(Color::BLACK));
-        assert!(!state.history.can_undo());
-
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn status_bar_and_tool_labels() {
-        let mut state = small_state(10, 20);
-        state.set_cursor_pos(Some(Point::new(3, 7)));
-        let summary = state.status_bar_summary();
-        assert!(summary.contains("(3, 7)"));
-        assert!(summary.contains("10x20"));
-        assert!(summary.contains("Pencil"));
-        assert!(summary.contains("100%"));
-        assert!(summary.contains("Untitled"));
-        assert!(!summary.contains('*'));
-        assert_eq!(state.window_title(), "Untitled - Crust");
-
-        state.set_cursor_pos(None);
-        assert!(state.status_bar_summary().contains("(-, -)"));
-
-        for (tool, expected) in [
-            (Tool::Pencil, "Pencil"),
-            (Tool::Eraser, "Eraser"),
-            (Tool::Fill, "Fill"),
-            (Tool::Line, "Line"),
-            (Tool::Rect, "Rect"),
-            (Tool::Ellipse, "Ellipse"),
-            (Tool::Eyedropper, "Eyedropper"),
-        ] {
-            assert_eq!(tool_label(tool), expected);
-            state.handle_shortcut(ShortcutCommand::SelectTool(tool));
-            assert_eq!(state.tool, tool);
-        }
-    }
-
-    #[test]
-    fn shortcuts_and_modal_suppression() {
-        let mut state = small_state(10, 20);
-        state.handle_shortcut(ShortcutCommand::SelectTool(Tool::Eyedropper));
-
-        state.handle_shortcut(ShortcutCommand::IncreaseBrushSize);
-        assert_eq!(state.style.size, 2);
-        state.handle_shortcut(ShortcutCommand::DecreaseBrushSize);
-        assert_eq!(state.style.size, 1);
-
-        state.handle_shortcut(ShortcutCommand::ZoomIn);
-        assert!((state.zoom - 2.0).abs() < f32::EPSILON);
-        state.handle_shortcut(ShortcutCommand::ZoomOut);
-        assert!((state.zoom - 1.0).abs() < f32::EPSILON);
-        state.handle_shortcut(ShortcutCommand::ZoomIn);
-        state.handle_shortcut(ShortcutCommand::ResetZoom);
-        assert!((state.zoom - 1.0).abs() < f32::EPSILON);
-
-        state.handle_shortcut(ShortcutCommand::SelectTool(Tool::Pencil));
-        state.begin_stroke(Point::new(0, 0), PointerButton::Primary);
-        state.end_stroke();
-        state.handle_shortcut(ShortcutCommand::Undo);
-        assert!(!state.canvas.is_dirty());
-        state.handle_shortcut(ShortcutCommand::Redo);
-        assert!(state.canvas.is_dirty());
-
-        // Modal open suppresses tool/zoom/edit shortcuts, except CancelOrCloseModal
-        state.handle_shortcut(ShortcutCommand::SelectTool(Tool::Eyedropper));
-        state.handle_shortcut(ShortcutCommand::New);
-        assert!(matches!(state.modal, ActiveModal::NewCanvas { .. }));
-        state.handle_shortcut(ShortcutCommand::SelectTool(Tool::Pencil));
-        assert_eq!(state.tool, Tool::Eyedropper);
-        state.handle_shortcut(ShortcutCommand::ZoomIn);
-        assert!((state.zoom - 1.0).abs() < f32::EPSILON);
-        state.handle_shortcut(ShortcutCommand::CancelOrCloseModal);
-        assert_eq!(state.modal, ActiveModal::None);
-
-        state.handle_shortcut(ShortcutCommand::Open);
-        assert!(matches!(state.modal, ActiveModal::OpenPath { .. }));
-        state.close_modal();
-        state.handle_shortcut(ShortcutCommand::SaveAs);
-        assert!(matches!(state.modal, ActiveModal::SaveAsPath { .. }));
-        state.close_modal();
-        state.handle_shortcut(ShortcutCommand::Save);
-        assert!(matches!(state.modal, ActiveModal::SaveAsPath { .. }));
-    }
-}
+mod tests;

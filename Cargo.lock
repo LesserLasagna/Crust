@@ -648,6 +648,7 @@ version = "0.1.0"
 dependencies = [
  "crust-core",
  "eframe",
+ "egui",
  "egui_kittest",
  "sentry",
  "serde_json",

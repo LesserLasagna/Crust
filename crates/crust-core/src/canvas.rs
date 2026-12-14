@@ -85,7 +85,7 @@ pub struct Canvas {
 
 impl Canvas {
     /// Computes the exact RGBA byte count for `width x height`, rejecting zero or overflowing sizes.
-    fn checked_byte_len(width: u32, height: u32) -> Result<usize, CanvasError> {
+    pub(crate) fn checked_byte_len(width: u32, height: u32) -> Result<usize, CanvasError> {
         if width == 0 || height == 0 {
             return Err(CanvasError::ZeroDimension { width, height });
         }
@@ -94,6 +94,14 @@ impl Canvas {
             .and_then(|px| px.checked_mul(4))
             .and_then(|bytes| usize::try_from(bytes).ok())
             .ok_or(CanvasError::DimensionsOverflow { width, height })
+    }
+
+    pub(crate) fn validate_rgba(width: u32, height: u32, actual: usize) -> Result<(), CanvasError> {
+        let expected = Self::checked_byte_len(width, height)?;
+        if actual != expected {
+            return Err(CanvasError::BufferLengthMismatch { expected, actual });
+        }
+        Ok(())
     }
 
     /// Allocates an RGBA buffer of `byte_len` bytes filled with `fill`.
@@ -128,13 +136,7 @@ impl Canvas {
     /// Returns [`CanvasError::ZeroDimension`], [`CanvasError::DimensionsOverflow`], or
     /// [`CanvasError::BufferLengthMismatch`] if `pixels.len() != width * height * 4`.
     pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, CanvasError> {
-        let expected = Self::checked_byte_len(width, height)?;
-        if pixels.len() != expected {
-            return Err(CanvasError::BufferLengthMismatch {
-                expected,
-                actual: pixels.len(),
-            });
-        }
+        Self::validate_rgba(width, height, pixels.len())?;
         Ok(Self {
             width,
             height,
@@ -181,6 +183,20 @@ impl Canvas {
     #[must_use]
     pub(crate) fn into_rgba(self) -> Vec<u8> {
         self.pixels
+    }
+
+    /// Returns mutable access to the underlying RGBA8 pixel buffer.
+    #[must_use]
+    pub(crate) fn pixels_mut(&mut self) -> &mut [u8] {
+        &mut self.pixels
+    }
+
+    /// Replaces the canvas dimensions and pixel buffer, marking the canvas dirty.
+    pub(crate) fn replace_rgba(&mut self, width: u32, height: u32, pixels: Vec<u8>) {
+        self.width = width;
+        self.height = height;
+        self.pixels = pixels;
+        self.dirty = true;
     }
 
     /// Returns `true` when `(x, y)` lies inside `[0, width) x [0, height)`.
