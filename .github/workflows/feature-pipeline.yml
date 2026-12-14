@@ -1,0 +1,58 @@
+name: feature-pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  issues:
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "GitHub issue number to initialize on the feature pipeline board"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: feature-pipeline-${{ github.event_name }}-${{ github.event.issue.number || inputs.issue_number || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test-pipeline:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run offline feature-pipeline tests
+        run: scripts/test-feature-pipeline
+
+  board-intake:
+    if: (github.event_name == 'issues' && github.event.label.name == 'feature-pipeline') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Sync labels and initialize issue stage
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FACTORY_REPO: ${{ github.repository }}
+          EVENT_ISSUE: ${{ github.event.issue.number }}
+          DISPATCH_ISSUE: ${{ inputs.issue_number }}
+        run: |
+          set -euo pipefail
+          issue="${EVENT_ISSUE:-$DISPATCH_ISSUE}"
+          scripts/feature-pipeline sync-labels --repo "$FACTORY_REPO"
+          scripts/feature-pipeline start "$issue" --apply-label --repo "$FACTORY_REPO"
