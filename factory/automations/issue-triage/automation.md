@@ -11,9 +11,11 @@ blueprint:
   start: triage
 ---
 
-When a GitHub issue receives the `factory` label in `LesserLasagna/Crust`:
-1. Dispatch `foreman` to create or link a `factory/work-items/WI-*.md` entry.
+When a GitHub issue receives the `factory` or `feature-pipeline` label in `LesserLasagna/Crust`:
+1. Dispatch `foreman` (or `scripts/feature-pipeline start <issue> --scaffold`) to
+   create or link a `factory/work-items/WI-*.md` entry and set `stage:triage`.
 2. Require a strictly validated OpenSpec change (`scripts/factory-intake <change-name>`)
    during `spec` before entering `implement`.
-3. Route through `triage -> spec -> implement -> score -> handoff`.
+3. Route through `triage -> spec -> implement -> score -> handoff -> done` using
+   the board guards documented in `factory/automations/feature-pipeline/automation.md`.
 4. Open a pull request or merge onto `main` only after both scorers score `>= 0.8`.
