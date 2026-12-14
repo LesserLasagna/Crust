@@ -5,10 +5,15 @@
 #
 #   scripts/gate [full|check]
 #
-# full   fmt taplo typos editorconfig gitleaks clippy test doc deny machete
-#        coverage, then shellcheck, actionlint and hadolint when the tree has
-#        files for them
-# check  fmt taplo typos gitleaks clippy test (no coverage instrumentation)
+# full   fmt taplo typos editorconfig gitleaks clippy repo-checks test doc
+#        deny machete coverage, then shellcheck, actionlint and hadolint when
+#        the tree has files for them
+# check  fmt taplo typos gitleaks clippy repo-checks test (no coverage
+#        instrumentation)
+#
+# repo-checks is `cargo xtask check` (crates/xtask): file sizes, duplicate
+# code, the commands and links in the docs, dead or expired feature flags and
+# test names.
 #
 # Exit status: 0 every step passed; 1 a step failed; 3 the gate is
 # incomplete (a step could not run, e.g. its tool is missing). A skipped step
@@ -17,6 +22,9 @@
 # Environment:
 #   GATE_COVERAGE_MIN  line-coverage floor in percent (default 90)
 #   GATE_KEEP_GOING=1  run every step even after a failure
+#   GATE_REPORTS_DIR   where the reports go (default <target>/gate-reports):
+#                      junit.xml, lcov.info, coverage.txt, timings.tsv and,
+#                      in full mode, summary.md
 #   GATE_SNAPSHOT=1    the tree is an export (hooks, CI): serialize on the
 #                      target directory's lock and rebuild the workspace's own
 #                      crates, so another tree's build is never taken as fresh
@@ -52,8 +60,12 @@ if [ "${GATE_SNAPSHOT:-0}" = 1 ] && [ -z "${GATE_LOCKED:-}" ]; then
   exec flock -w "${GATE_LOCK_WAIT:-1800}" "$target/.gate.lock" "$0" "$@"
 fi
 
-reports=$target/gate-reports
+reports=${GATE_REPORTS_DIR:-$target/gate-reports}
 mkdir -p "$reports"
+# Reports belong to this invocation, including when a later step cannot run.
+rm -f -- "$reports/junit.xml" "$reports/lcov.info" "$reports/coverage.txt" "$reports/summary.md"
+timings=$reports/timings.tsv
+: >"$timings"
 target_abs=$(cd "$target" && pwd)
 
 # nextest keeps its store (and the JUnit report) under the workspace's
@@ -68,6 +80,13 @@ failed=
 incomplete=
 
 record() { results+=("$(printf '%-13s %s' "$1" "$2")"); }
+
+# timed NAME START STATUS: append the step's wall-clock seconds to timings.tsv.
+timed() {
+  local seconds
+  seconds=$(awk -v s="$2" -v e="$EPOCHREALTIME" 'BEGIN { printf "%.2f", e - s }')
+  printf '%s\t%s\t%s\n' "$1" "$3" "$seconds" >>"$timings"
+}
 
 # step NAME TOOL... -- COMMAND...: run COMMAND unless an earlier step failed
 # (and GATE_KEEP_GOING is unset); a missing TOOL makes the gate incomplete.
@@ -90,12 +109,15 @@ step() {
     return
   fi
   printf '\n==> gate: %s\n' "$name"
+  local start=$EPOCHREALTIME status
   if "$@"; then
-    record "$name" PASS
+    status=PASS
   else
-    record "$name" "FAIL (exit $?)"
+    status="FAIL (exit $?)"
     failed="$failed $name"
   fi
+  record "$name" "$status"
+  timed "$name" "$start" "$status"
 }
 
 # na NAME REASON: a step with nothing to check in this tree.
@@ -160,6 +182,7 @@ tests_covered() {
     cp "$target_abs/nextest/ci/junit.xml" "$reports/junit.xml"
     if grep -q '<flakyFailure' "$reports/junit.xml"; then
       printf 'gate: flaky tests (passed only on a retry), see %s/junit.xml\n' "$reports" >&2
+      status=1
     fi
   fi
   [ "$status" -eq 0 ] || return "$status"
@@ -190,6 +213,7 @@ fi
 step gitleaks gitleaks -- gitleaks "${gitleaks_args[@]}"
 step clippy cargo cargo-clippy -- \
   cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+step repo-checks cargo -- cargo xtask check
 
 if [ "$mode" = check ]; then
   step test cargo cargo-nextest jq -- tests_plain
@@ -222,6 +246,9 @@ fi
 
 printf '\n==> gate (%s) summary\n' "$mode"
 printf '  %s\n' "${results[@]}"
+if [ "$mode" = full ] && ! cargo xtask gate-summary "$reports" >/dev/null; then
+  printf 'gate: could not write %s/summary.md (the gate result stands)\n' "$reports" >&2
+fi
 if [ -n "$failed" ]; then
   printf 'gate: FAILED:%s\n' "$failed" >&2
   exit 1

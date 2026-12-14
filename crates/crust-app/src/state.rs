@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::telemetry::{self, Event};
 use crust_core::{Canvas, Color, History, Point, StrokeStyle, Tool};
 
 /// Default canvas width in pixels on startup.
@@ -312,6 +313,7 @@ impl PaintAppState {
         self.cancel_stroke();
         self.tool = tool;
         self.status_message = format!("Tool: {}", tool_label(tool));
+        telemetry::record(Event::Tool, true, std::time::Duration::ZERO);
     }
 
     /// Sets brush/stroke diameter clamped to `[MIN_BRUSH_SIZE, MAX_BRUSH_SIZE]`.
@@ -684,7 +686,10 @@ impl PaintAppState {
             return;
         }
 
-        match Canvas::load_png(&trimmed) {
+        let started = std::time::Instant::now();
+        let result = Canvas::load_png(&trimmed);
+        telemetry::record(Event::Open, result.is_ok(), started.elapsed());
+        match result {
             Ok(loaded) => {
                 let w = loaded.width();
                 let h = loaded.height();
@@ -711,7 +716,10 @@ impl PaintAppState {
             return;
         };
 
-        match self.canvas.save_png(&path) {
+        let started = std::time::Instant::now();
+        let result = self.canvas.save_png(&path);
+        telemetry::record(Event::Save, result.is_ok(), started.elapsed());
+        match result {
             Ok(()) => {
                 self.canvas.mark_clean();
                 self.status_message = format!("Saved {}", path.display());
@@ -747,7 +755,10 @@ impl PaintAppState {
             return;
         }
 
-        match self.canvas.save_png(&trimmed) {
+        let started = std::time::Instant::now();
+        let result = self.canvas.save_png(&trimmed);
+        telemetry::record(Event::Save, result.is_ok(), started.elapsed());
+        match result {
             Ok(()) => {
                 self.canvas.mark_clean();
                 self.active_path = Some(PathBuf::from(&trimmed));

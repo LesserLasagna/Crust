@@ -34,3 +34,14 @@ Run the application:
 ```sh
 cargo run --release -p crust-app
 ```
+
+## Quality and operations
+
+- [Architecture](docs/architecture.md) and generated Rust API docs (`cargo doc`).
+- [Interactive QA](docs/qa.md), including the headless egui harness.
+- [Operations and CI recovery](docs/runbooks/operations.md).
+- [Observability](docs/observability.md) and [privacy](PRIVACY.md).
+
+Remote telemetry is opt-in and off by default. Configuration names and safe
+defaults are in [.env.example](.env.example); Crust reads process environment
+variables and does not automatically load that file.

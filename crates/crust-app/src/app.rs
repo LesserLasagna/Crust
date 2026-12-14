@@ -29,12 +29,8 @@ fn from_color32(color: egui::Color32) -> Color {
     Color::rgba(r, g, b, a)
 }
 
-/// Top-level `eframe` application wrapper holding [`PaintAppState`] and GPU texture handle.
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) struct PaintApp {
+/// Top-level `eframe` application wrapper holding document state and GPU textures.
+pub struct PaintApp {
     state: PaintAppState,
     texture: Option<egui::TextureHandle>,
     checker_texture: Option<egui::TextureHandle>,
@@ -57,7 +53,7 @@ impl Default for PaintApp {
 impl PaintApp {
     /// Creates a new [`PaintApp`] with default state.
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
@@ -242,11 +238,12 @@ impl PaintApp {
                 }
 
                 ui.separator();
-                ui.label("Brush Size");
                 let mut size = self.state.style.size;
                 if ui
                     .add(
-                        egui::Slider::new(&mut size, MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE).suffix(" px"),
+                        egui::Slider::new(&mut size, MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE)
+                            .suffix(" px")
+                            .text("Brush Size"),
                     )
                     .changed()
                 {
@@ -429,12 +426,12 @@ impl PaintApp {
                         error,
                     } => {
                         ui.horizontal(|ui| {
-                            ui.label("Width:");
-                            ui.text_edit_singleline(width_text);
+                            let label = ui.label("Width:");
+                            ui.text_edit_singleline(width_text).labelled_by(label.id);
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Height:");
-                            ui.text_edit_singleline(height_text);
+                            let label = ui.label("Height:");
+                            ui.text_edit_singleline(height_text).labelled_by(label.id);
                         });
                         if let Some(msg) = error {
                             ui.colored_label(egui::Color32::RED, msg.as_str());
@@ -442,8 +439,8 @@ impl PaintApp {
                     }
                     ActiveModal::OpenPath { path_text, error }
                     | ActiveModal::SaveAsPath { path_text, error } => {
-                        ui.label("PNG file path:");
-                        ui.text_edit_singleline(path_text);
+                        let label = ui.label("PNG file path:");
+                        ui.text_edit_singleline(path_text).labelled_by(label.id);
                         if let Some(msg) = error {
                             ui.colored_label(egui::Color32::RED, msg.as_str());
                         }
@@ -475,7 +472,7 @@ impl PaintApp {
     }
 
     /// Renders the full UI tree for one frame (called by `eframe::App::ui` and headless tests).
-    pub(crate) fn render_ui(&mut self, ui: &mut egui::Ui) {
+    pub fn render_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.handle_shortcuts(&ctx);
         self.ui_menu_bar(ui);

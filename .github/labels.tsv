@@ -1,0 +1,20 @@
+# The repository's issue labels: name, colour, description (tab-separated).
+# scripts/sync-labels applies this file; edit here, never in the web UI.
+P0	b60205	Priority: drop everything (crash, data loss, CI broken on main)
+P1	d93f0b	Priority: next up
+P2	fbca04	Priority: planned
+P3	c2e0c6	Priority: nice to have
+type: bug	d73a4a	Type: something is broken
+type: feature	a2eeef	Type: new capability
+type: chore	ededed	Type: maintenance, dependencies, tooling
+type: docs	0075ca	Type: documentation only
+type: incident	5319e7	Type: an alert fired (CI, crash spike); see docs/runbooks
+area: core	1d76db	Area: crust-core canvas, tools, history
+area: io	1d76db	Area: PNG load and save
+area: ui	1d76db	Area: crust-app window, panels, shortcuts
+area: telemetry	1d76db	Area: logging, Sentry, PostHog, feature flags
+area: ci	1d76db	Area: gate, workflows, devcontainer
+area: deps	1d76db	Area: dependency updates
+needs-triage	e4e669	Not yet prioritised
+good first issue	7057ff	Good for newcomers
+help wanted	008672	Extra attention is needed
