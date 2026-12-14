@@ -4,8 +4,8 @@ use crust_core::{Color, PALETTE_16, Tool};
 use eframe::egui;
 
 use crate::state::{
-    ActiveModal, BRUSH_PRESETS, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, PaintAppState, PointerButton,
-    ShortcutCommand, tool_label,
+    ActiveModal, BRUSH_PRESETS, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, PaintAppState, PendingAction,
+    PointerButton, ShortcutCommand, tool_label,
 };
 use crate::theme;
 
@@ -59,6 +59,53 @@ fn from_color32(color: egui::Color32) -> Color {
     Color::rgba(r, g, b, a)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenModalKind {
+    None,
+    ConfirmUnsaved,
+    NewCanvas,
+    ResizeCanvas,
+    OpenPath,
+    SaveAsPath,
+}
+
+const fn modal_kind(modal: &ActiveModal) -> OpenModalKind {
+    match modal {
+        ActiveModal::None => OpenModalKind::None,
+        ActiveModal::ConfirmUnsaved { .. } => OpenModalKind::ConfirmUnsaved,
+        ActiveModal::NewCanvas { .. } => OpenModalKind::NewCanvas,
+        ActiveModal::ResizeCanvas { .. } => OpenModalKind::ResizeCanvas,
+        ActiveModal::OpenPath { .. } => OpenModalKind::OpenPath,
+        ActiveModal::SaveAsPath { .. } => OpenModalKind::SaveAsPath,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModalOutcome {
+    None,
+    Confirm,
+    Discard,
+    Cancel,
+}
+
+fn forge_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let btn = egui::Button::new(egui::RichText::new(label).color(theme::VIEWPORT))
+        .fill(theme::ACCENT_CORAL)
+        .stroke(egui::Stroke::new(
+            theme::HAIRLINE_WIDTH,
+            theme::ACCENT_CORAL,
+        ))
+        .corner_radius(theme::RADIUS_FRAME);
+    ui.add(btn)
+}
+
+fn forge_secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let btn = egui::Button::new(egui::RichText::new(label).color(theme::TEXT))
+        .stroke(theme::hairline_stroke())
+        .corner_radius(theme::RADIUS_FRAME);
+    ui.add(btn)
+}
+
 /// Top-level `eframe` application wrapper holding document state and GPU textures.
 pub struct PaintApp {
     state: PaintAppState,
@@ -66,7 +113,7 @@ pub struct PaintApp {
     checker_texture: Option<egui::TextureHandle>,
     last_title: String,
     theme_applied: bool,
-    modal_was_open: bool,
+    last_modal_kind: OpenModalKind,
 }
 
 impl Default for PaintApp {
@@ -79,7 +126,7 @@ impl Default for PaintApp {
             checker_texture: None,
             last_title,
             theme_applied: false,
-            modal_was_open: false,
+            last_modal_kind: OpenModalKind::None,
         }
     }
 }
@@ -213,11 +260,11 @@ impl PaintApp {
     fn ui_file_menu(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("File", |ui| {
             if ui.button("New... (Ctrl+N)").clicked() {
-                self.state.open_new_modal();
+                self.state.request_new_canvas();
                 ui.close();
             }
             if ui.button("Open... (Ctrl+O)").clicked() {
-                self.state.open_load_modal();
+                self.state.request_open_path();
                 ui.close();
             }
             if ui.button("Save (Ctrl+S)").clicked() {
@@ -230,7 +277,7 @@ impl PaintApp {
             }
             ui.separator();
             if ui.button("Quit").clicked() {
-                self.state.should_quit = true;
+                self.state.request_quit();
                 ui.close();
             }
         });
@@ -606,20 +653,125 @@ impl PaintApp {
             });
     }
 
+    fn ui_modal_body(&mut self, ui: &mut egui::Ui, just_opened: bool) {
+        match &mut self.state.modal {
+            ActiveModal::ConfirmUnsaved { action } => {
+                let prompt = match action {
+                    PendingAction::NewCanvas => {
+                        "You have unsaved changes. Save before creating a new canvas?"
+                    }
+                    PendingAction::OpenPath => {
+                        "You have unsaved changes. Save before opening another file?"
+                    }
+                    PendingAction::Quit => "You have unsaved changes. Save before quitting?",
+                };
+                ui.label(prompt);
+            }
+            ActiveModal::NewCanvas {
+                width_text,
+                height_text,
+                error,
+            }
+            | ActiveModal::ResizeCanvas {
+                width_text,
+                height_text,
+                error,
+            } => {
+                ui.horizontal(|ui| {
+                    let label = ui.label("Width:");
+                    let field = ui.text_edit_singleline(width_text).labelled_by(label.id);
+                    if just_opened {
+                        field.request_focus();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let label = ui.label("Height:");
+                    ui.text_edit_singleline(height_text).labelled_by(label.id);
+                });
+                if let Some(msg) = error {
+                    ui.colored_label(theme::STATUS_ERROR, msg.as_str());
+                }
+            }
+            ActiveModal::OpenPath { path_text, error }
+            | ActiveModal::SaveAsPath { path_text, error } => {
+                let label = ui.label("PNG file path:");
+                let field = ui.text_edit_singleline(path_text).labelled_by(label.id);
+                if just_opened {
+                    field.request_focus();
+                }
+                if let Some(msg) = error {
+                    ui.colored_label(theme::STATUS_ERROR, msg.as_str());
+                }
+            }
+            ActiveModal::None => {}
+        }
+    }
+
+    fn ui_modal_buttons(&self, ui: &mut egui::Ui, enter_pressed: bool) -> ModalOutcome {
+        let is_confirm_unsaved = matches!(self.state.modal, ActiveModal::ConfirmUnsaved { .. });
+        ui.horizontal(|ui| {
+            if is_confirm_unsaved {
+                let save_clicked = forge_primary_button(ui, "Save").clicked();
+                let discard_clicked = forge_secondary_button(ui, "Discard").clicked();
+                let cancel_clicked = forge_secondary_button(ui, "Cancel").clicked();
+                if cancel_clicked {
+                    ModalOutcome::Cancel
+                } else if discard_clicked {
+                    ModalOutcome::Discard
+                } else if save_clicked || enter_pressed {
+                    ModalOutcome::Confirm
+                } else {
+                    ModalOutcome::None
+                }
+            } else {
+                let ok_clicked = forge_primary_button(ui, "OK").clicked();
+                let cancel_clicked = forge_secondary_button(ui, "Cancel").clicked();
+                if cancel_clicked {
+                    ModalOutcome::Cancel
+                } else if ok_clicked || enter_pressed {
+                    ModalOutcome::Confirm
+                } else {
+                    ModalOutcome::None
+                }
+            }
+        })
+        .inner
+    }
+
+    fn apply_modal_outcome(&mut self, outcome: ModalOutcome) {
+        match outcome {
+            ModalOutcome::None => {}
+            ModalOutcome::Cancel => match self.state.modal {
+                ActiveModal::ConfirmUnsaved { .. } => self.state.confirm_unsaved_cancel(),
+                _ => self.state.close_modal(),
+            },
+            ModalOutcome::Discard => self.state.confirm_unsaved_discard(),
+            ModalOutcome::Confirm => match self.state.modal {
+                ActiveModal::ConfirmUnsaved { .. } => self.state.confirm_unsaved_save(),
+                ActiveModal::NewCanvas { .. } => self.state.confirm_new_canvas(),
+                ActiveModal::ResizeCanvas { .. } => self.state.confirm_resize_canvas(),
+                ActiveModal::OpenPath { .. } => self.state.confirm_open_path(),
+                ActiveModal::SaveAsPath { .. } => self.state.confirm_save_as_path(),
+                ActiveModal::None => {}
+            },
+        }
+    }
+
     fn ui_modals(&mut self, ctx: &egui::Context) {
-        if self.state.modal == ActiveModal::None {
-            self.modal_was_open = false;
+        let kind = modal_kind(&self.state.modal);
+        if kind == OpenModalKind::None {
+            self.last_modal_kind = OpenModalKind::None;
             return;
         }
-        let just_opened = !self.modal_was_open;
-        self.modal_was_open = true;
+        let just_opened = self.last_modal_kind != kind;
+        self.last_modal_kind = kind;
 
         let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
-        let mut confirm = false;
-        let mut cancel = false;
+        let mut outcome = ModalOutcome::None;
 
         let title = match &self.state.modal {
             ActiveModal::None => return,
+            ActiveModal::ConfirmUnsaved { .. } => "Unsaved Changes",
             ActiveModal::NewCanvas { .. } => "New Canvas",
             ActiveModal::ResizeCanvas { .. } => "Resize Canvas",
             ActiveModal::OpenPath { .. } => "Open PNG",
@@ -632,79 +784,11 @@ impl PaintApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                match &mut self.state.modal {
-                    ActiveModal::NewCanvas {
-                        width_text,
-                        height_text,
-                        error,
-                    }
-                    | ActiveModal::ResizeCanvas {
-                        width_text,
-                        height_text,
-                        error,
-                    } => {
-                        ui.horizontal(|ui| {
-                            let label = ui.label("Width:");
-                            let field = ui.text_edit_singleline(width_text).labelled_by(label.id);
-                            if just_opened {
-                                field.request_focus();
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            let label = ui.label("Height:");
-                            ui.text_edit_singleline(height_text).labelled_by(label.id);
-                        });
-                        if let Some(msg) = error {
-                            ui.colored_label(theme::STATUS_ERROR, msg.as_str());
-                        }
-                    }
-                    ActiveModal::OpenPath { path_text, error }
-                    | ActiveModal::SaveAsPath { path_text, error } => {
-                        let label = ui.label("PNG file path:");
-                        let field = ui.text_edit_singleline(path_text).labelled_by(label.id);
-                        if just_opened {
-                            field.request_focus();
-                        }
-                        if let Some(msg) = error {
-                            ui.colored_label(theme::STATUS_ERROR, msg.as_str());
-                        }
-                    }
-                    ActiveModal::None => {}
-                }
-
-                ui.horizontal(|ui| {
-                    let ok_btn =
-                        egui::Button::new(egui::RichText::new("OK").color(theme::VIEWPORT))
-                            .fill(theme::ACCENT_CORAL)
-                            .stroke(egui::Stroke::new(
-                                theme::HAIRLINE_WIDTH,
-                                theme::ACCENT_CORAL,
-                            ))
-                            .corner_radius(theme::RADIUS_FRAME);
-                    if ui.add(ok_btn).clicked() || enter_pressed {
-                        confirm = true;
-                    }
-                    let cancel_btn =
-                        egui::Button::new(egui::RichText::new("Cancel").color(theme::TEXT))
-                            .stroke(theme::hairline_stroke())
-                            .corner_radius(theme::RADIUS_FRAME);
-                    if ui.add(cancel_btn).clicked() {
-                        cancel = true;
-                    }
-                });
+                self.ui_modal_body(ui, just_opened);
+                outcome = self.ui_modal_buttons(ui, enter_pressed);
             });
 
-        if cancel {
-            self.state.close_modal();
-        } else if confirm {
-            match self.state.modal {
-                ActiveModal::NewCanvas { .. } => self.state.confirm_new_canvas(),
-                ActiveModal::ResizeCanvas { .. } => self.state.confirm_resize_canvas(),
-                ActiveModal::OpenPath { .. } => self.state.confirm_open_path(),
-                ActiveModal::SaveAsPath { .. } => self.state.confirm_save_as_path(),
-                ActiveModal::None => {}
-            }
-        }
+        self.apply_modal_outcome(outcome);
     }
 
     /// Renders the full UI tree for one frame (called by `eframe::App::ui` and headless tests).
@@ -713,6 +797,14 @@ impl PaintApp {
         if !self.theme_applied {
             theme::apply_forge_theme(&ctx);
             self.theme_applied = true;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.state.should_quit {
+            if self.state.canvas.is_dirty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.state.request_quit();
+            } else {
+                self.state.should_quit = true;
+            }
         }
         self.handle_shortcuts(&ctx);
         self.ui_menu_bar(ui);
@@ -744,8 +836,8 @@ mod tests {
     use crust_core::{Color, Point, Tool};
     use eframe::egui;
 
-    use super::{PaintApp, from_color32, to_color32};
-    use crate::state::{ActiveModal, PointerButton};
+    use super::{OpenModalKind, PaintApp, from_color32, to_color32};
+    use crate::state::{ActiveModal, PendingAction, PointerButton};
 
     fn key_press(key: egui::Key, ctrl: bool, shift: bool) -> egui::RawInput {
         let modifiers = egui::Modifiers {
@@ -1020,5 +1112,82 @@ mod tests {
             ctx_lazy.global_style().visuals.panel_fill,
             crate::theme::GROUND
         );
+    }
+
+    fn close_request_input() -> egui::RawInput {
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        input
+    }
+
+    fn run_frame_commands(
+        ctx: &egui::Context,
+        app: &mut PaintApp,
+        input: egui::RawInput,
+    ) -> Vec<egui::ViewportCommand> {
+        let mut output = ctx.run_ui(input, |ui| app.render_ui(ui));
+        output.textures_delta.clear();
+        output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn headless_viewport_close_interception_and_confirm_unsaved() {
+        // Clean canvas allows close immediately without opening ConfirmUnsaved
+        let clean_ctx = egui::Context::default();
+        let mut clean_app = PaintApp::new();
+        let clean_cmds = run_frame_commands(&clean_ctx, &mut clean_app, close_request_input());
+        assert!(clean_app.state.should_quit);
+        assert_eq!(clean_app.state.modal, ActiveModal::None);
+        assert!(clean_cmds.contains(&egui::ViewportCommand::Close));
+        assert!(!clean_cmds.contains(&egui::ViewportCommand::CancelClose));
+
+        // Dirty canvas cancels OS close and prompts ConfirmUnsaved { Quit }
+        let ctx = egui::Context::default();
+        let mut app = PaintApp::new();
+        app.state
+            .begin_stroke(Point::new(1, 1), PointerButton::Primary);
+        app.state.end_stroke();
+        assert!(app.state.canvas.is_dirty());
+
+        let dirty_cmds = run_frame_commands(&ctx, &mut app, close_request_input());
+        assert!(dirty_cmds.contains(&egui::ViewportCommand::CancelClose));
+        assert!(!dirty_cmds.contains(&egui::ViewportCommand::Close));
+        assert!(!app.state.should_quit);
+        assert_eq!(
+            app.state.modal,
+            ActiveModal::ConfirmUnsaved {
+                action: PendingAction::Quit
+            }
+        );
+        assert_eq!(app.last_modal_kind, OpenModalKind::ConfirmUnsaved);
+
+        // Escape cancels ConfirmUnsaved
+        run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
+        assert_eq!(app.state.modal, ActiveModal::None);
+        assert_eq!(app.last_modal_kind, OpenModalKind::None);
+        assert!(!app.state.should_quit);
+
+        // Ctrl+N on dirty untitled canvas -> ConfirmUnsaved -> Enter -> SaveAsPath tracks variant
+        run_frame(&ctx, &mut app, key_press(egui::Key::N, true, false));
+        assert_eq!(
+            app.state.modal,
+            ActiveModal::ConfirmUnsaved {
+                action: PendingAction::NewCanvas
+            }
+        );
+        run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
+        assert!(matches!(app.state.modal, ActiveModal::SaveAsPath { .. }));
+        assert_eq!(app.state.pending_after_save, Some(PendingAction::NewCanvas));
+        run_frame(&ctx, &mut app, egui::RawInput::default());
+        assert_eq!(app.last_modal_kind, OpenModalKind::SaveAsPath);
     }
 }
