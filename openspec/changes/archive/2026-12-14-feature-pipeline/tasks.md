@@ -12,4 +12,4 @@
 - [x] Verify `scripts/test-feature-pipeline` exits `0`.
 - [x] Verify `scripts/factory-intake feature-pipeline` prints `APPROVED`.
 - [x] Verify `scripts/in-container --no-fetch just gate` prints `gate: PASSED, every step ran` (including `shellcheck` and `actionlint`).
-- [ ] On handoff, archive `feature-pipeline` into `openspec/specs/factory-pipeline/spec.md` via `scripts/openspec archive feature-pipeline --yes` and mark `WI-007` done.
+- [x] On handoff, archive `feature-pipeline` into `openspec/specs/factory-pipeline/spec.md` via `scripts/openspec archive feature-pipeline --yes` and mark `WI-007` done.
