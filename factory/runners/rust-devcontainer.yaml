@@ -1,0 +1,12 @@
+platform:
+  os: linux
+  arch: x86_64
+
+compute:
+  sizing: standard
+
+environment:
+  containerImage: ghcr.io/lesserlasagna/rust-devcontainer@sha256:d4b21af89652e5c9159d38c82bede1ab7640d4fb7d475b76ffb0a99cf0478d8b
+
+setup:
+  - scripts/in-container just preflight
