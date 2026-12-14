@@ -23,6 +23,7 @@ Commands:
   status <issue> [--repo OWNER/NAME]
   advance <issue> --to <stage> [--slug SLUG] [--reason TEXT] [--code-score N] [--spec-score N] [--repo OWNER/NAME]
   run <issue> --slug <slug> [--wi WI-NNN] [--code-score N] [--spec-score N] [--apply-label] [--repo OWNER/NAME]
+  audit-labels [<issue> | --all] [--state open|all] [--repo OWNER/NAME]
 EOF
 }
 
@@ -693,6 +694,129 @@ cmd_run() {
   fi
 }
 
+check_issue_label_policy() {
+  local issue=$1 labels=$2
+  local type_count=0 area_count=0 prio_count=0 needs_triage=0
+  local line reasons=()
+
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      "type: feature" | "type: bug" | "type: chore" | "type: docs" | "type: incident")
+        type_count=$((type_count + 1))
+        ;;
+      "area: core" | "area: io" | "area: ui" | "area: ci" | "area: deps" | "area: telemetry")
+        area_count=$((area_count + 1))
+        ;;
+      P0 | P1 | P2 | P3)
+        prio_count=$((prio_count + 1))
+        ;;
+      needs-triage)
+        needs_triage=$((needs_triage + 1))
+        ;;
+    esac
+  done <<<"$labels"
+
+  if [ "$type_count" -eq 0 ]; then
+    reasons+=("missing type:* label (type: feature|bug|chore|docs|incident)")
+  elif [ "$type_count" -gt 1 ]; then
+    reasons+=("multiple type:* labels ($type_count; expected 1)")
+  fi
+
+  if [ "$area_count" -eq 0 ]; then
+    reasons+=("missing area:* label (area: core|io|ui|ci|deps|telemetry)")
+  fi
+
+  if [ "$prio_count" -eq 0 ] && [ "$needs_triage" -eq 0 ]; then
+    reasons+=("missing priority label (P0|P1|P2|P3) or needs-triage")
+  elif [ "$prio_count" -gt 1 ]; then
+    reasons+=("multiple priority labels ($prio_count; expected 1)")
+  elif [ "$prio_count" -ge 1 ] && [ "$needs_triage" -ge 1 ]; then
+    reasons+=("cannot combine P* priority with needs-triage")
+  fi
+
+  if [ "${#reasons[@]}" -gt 0 ]; then
+    local joined
+    joined=$(IFS='; '; printf '%s' "${reasons[*]}")
+    printf 'audit-labels: #%s FAIL — %s\n' "$issue" "$joined" >&2
+    return 1
+  fi
+  return 0
+}
+
+cmd_audit_labels() {
+  local repo=$default_repo issue="" all=0 state="open"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --all)
+        all=1
+        shift
+        ;;
+      --state)
+        [ "$#" -ge 2 ] || die "--state requires a value (open|all)" 2
+        case "$2" in
+          open | all) state=$2 ;;
+          *) die "invalid --state '$2' (expected open|all)" 2 ;;
+        esac
+        shift 2
+        ;;
+      --repo)
+        [ "$#" -ge 2 ] || die "--repo requires a value" 2
+        repo=$2
+        shift 2
+        ;;
+      -h | --help)
+        usage
+        return 0
+        ;;
+      -*)
+        die "unknown option for audit-labels: $1" 2
+        ;;
+      *)
+        [ -z "$issue" ] || die "unexpected positional argument: $1" 2
+        issue=$(normalize_issue "$1")
+        shift
+        ;;
+    esac
+  done
+
+  if [ "$all" -eq 1 ] && [ -n "$issue" ]; then
+    die "audit-labels accepts either <issue> or --all, not both" 2
+  fi
+  if [ "$all" -eq 0 ] && [ -z "$issue" ]; then
+    die "audit-labels requires <issue> or --all" 2
+  fi
+
+  local checked=0 failures=0
+  if [ "$all" -eq 1 ]; then
+    local rows row num csv labels
+    rows=$("$gh_bin" issue list --repo "$repo" --state "$state" --limit 200 \
+      --json number,labels --jq '.[] | "\(.number)|" + ([.labels[].name] | join(","))')
+    while IFS= read -r row; do
+      [ -n "$row" ] || continue
+      num=${row%%|*}
+      csv=${row#*|}
+      labels=$(printf '%s' "$csv" | tr ',' '\n')
+      checked=$((checked + 1))
+      if ! check_issue_label_policy "$num" "$labels"; then
+        failures=$((failures + 1))
+      fi
+    done <<<"$rows"
+  else
+    local labels
+    labels=$(fetch_issue_labels "$issue" "$repo")
+    checked=1
+    if ! check_issue_label_policy "$issue" "$labels"; then
+      failures=1
+    fi
+  fi
+
+  if [ "$failures" -gt 0 ]; then
+    die "audit-labels failed: $failures of $checked issue(s) non-compliant" 1
+  fi
+  printf 'audit-labels: OK (%d issue(s) compliant)\n' "$checked"
+}
+
 main() {
   if [ "$#" -lt 1 ]; then
     usage >&2
@@ -706,6 +830,7 @@ main() {
     status) cmd_status "$@" ;;
     advance) cmd_advance "$@" ;;
     run) cmd_run "$@" ;;
+    audit-labels) cmd_audit_labels "$@" ;;
     -h | --help) usage ;;
     *)
       usage >&2
