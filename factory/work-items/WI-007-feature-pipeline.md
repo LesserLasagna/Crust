@@ -2,7 +2,7 @@
 
 - **Status**: `done`
 - **GitHub Issue**: `#10` (`feat(factory): add end-to-end feature-pipeline triggered by label`)
-- **OpenSpec Change**: Archived from `openspec/changes/feature-pipeline/` into `openspec/specs/factory-pipeline/spec.md`
+- **OpenSpec Change**: Archived at `openspec/changes/archive/2026-12-14-feature-pipeline/`; requirements synced into `openspec/specs/factory-pipeline/spec.md`
 - **Area**: `scripts/`, `.github/workflows/`, `factory/`, `openspec/`
 - **Branch / Commit**: `feat/feature-pipeline` (`5db9ab1`)
 

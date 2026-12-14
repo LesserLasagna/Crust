@@ -1,7 +1,5 @@
 //! Centralized Factory UI (`forge` over `nocturne`, dark-only) design tokens and `egui` visuals.
 
-use eframe::egui;
-
 /// Base ground surface (`#202538`) used for top menu bar, status bar, and primary shell chrome.
 #[expect(
     clippy::redundant_pub_crate,
@@ -265,6 +263,14 @@ pub(crate) fn forge_visuals() -> egui::Visuals {
     reason = "binary crate enforces rustc unreachable_pub"
 )]
 pub(crate) fn apply_forge_theme(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    // The modified-state diamond is in Hack, not the proportional or emoji fonts.
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .push("Hack".to_owned());
+    ctx.set_fonts(fonts);
     ctx.set_theme(egui::Theme::Dark);
     ctx.all_styles_mut(|style| {
         style.visuals = forge_visuals();

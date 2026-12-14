@@ -1,0 +1,54 @@
+name: Feature request
+description: Propose a new capability or a change to an existing one.
+title: "feat: "
+labels: ["type: feature", "needs-triage"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behaviour
+      description: How it should work from the user's point of view, including shortcuts and edge cases.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Checkable statements that decide when this is done.
+      placeholder: |
+        - [ ] Holding Shift while drawing a line snaps it to 45 degrees
+        - [ ] Covered by a test in crates/crust-core
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - core (canvas, drawing tools, history)
+        - io (PNG load/save)
+        - ui (window, panels, shortcuts)
+        - telemetry (logging, crash reports, analytics)
+        - build / CI
+    validations:
+      required: true
+  - type: dropdown
+    id: flag
+    attributes:
+      label: Ship behind a feature flag?
+      description: New user-visible behaviour normally starts behind a flag in crates/crust-app/src/flags.rs.
+      options:
+        - "Yes"
+        - "No"
+        - Not sure
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
