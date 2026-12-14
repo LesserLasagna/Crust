@@ -27,6 +27,15 @@ All quality checks run inside the pinned `rust-devcontainer` environment:
 scripts/in-container just preflight
 scripts/in-container just gate
 scripts/openspec validate --all --strict --no-interactive
+scripts/test-feature-pipeline
+```
+
+Manage label-triggered factory issues (`feature-pipeline` -> `stage:triage`
+through `stage:done`):
+
+```sh
+scripts/feature-pipeline sync-labels
+scripts/feature-pipeline start <issue> --slug <slug> --apply-label
 ```
 
 Run the application:
