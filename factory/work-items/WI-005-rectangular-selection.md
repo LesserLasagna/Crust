@@ -1,9 +1,9 @@
 # WI-005: Rectangular Selection (Move, Cut, Copy, Paste, Delete, Crop)
 
-- **Status**: `ready`
-- **OpenSpec Change**: [`openspec/changes/rectangular-selection/`](../../openspec/changes/rectangular-selection/proposal.md)
+- **Status**: `done`
+- **OpenSpec Change**: Archived from `openspec/changes/rectangular-selection/` into `openspec/specs/`
 - **Crates**: `crust-core`, `crust-app`
-- **Target Branch**: `feat/rectangular-selection`
+- **Branch / Commit**: `feat/rectangular-selection` (`eee71d0`, fast-forwarded to `main`)
 
 ## Admission Prerequisite
 Must pass the factory OpenSpec admission gate before entering `implement`:
@@ -21,7 +21,7 @@ Add classic MS Paint rectangular selection to Crust:
   `Paste` (`Ctrl+V`), `Delete` (`Delete`/`Backspace`), `Crop to Selection`.
 
 ## Acceptance Criteria
-- [ ] `scripts/factory-intake rectangular-selection` exits `0`.
-- [ ] All requirements and scenarios in `openspec/changes/rectangular-selection/specs/` are implemented and unit-tested.
-- [ ] `scripts/in-container just gate` passes cleanly (`>= 90%` coverage).
-- [ ] OpenSpec change archived into `openspec/specs/` on handoff.
+- [x] `scripts/factory-intake rectangular-selection` exits `0`.
+- [x] All requirements and scenarios in `openspec/changes/rectangular-selection/specs/` are implemented and unit-tested.
+- [x] `scripts/in-container just gate` passes cleanly (`>= 90%` coverage).
+- [x] OpenSpec change archived into `openspec/specs/` on handoff.
