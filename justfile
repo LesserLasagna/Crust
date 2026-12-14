@@ -53,3 +53,7 @@ kit-status:
 # Use the repository's git hooks (refuses to replace another hooks setup).
 hooks:
     scripts/install-hooks
+
+# Strictly validate OpenSpec specs and changes.
+openspec-validate:
+    scripts/openspec validate --all --strict --no-interactive

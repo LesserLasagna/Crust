@@ -1,0 +1,26 @@
+schema: spec-driven
+
+context: |
+  Language: en
+  All specifications, code, comments, and commits are written in English.
+  Project: Crust — a fast, minimal desktop paint application written in Rust 2024.
+  Workspace crates:
+    - crates/crust-core: pure-Rust headless pixel canvas, raster tools, bounded undo/redo history, and PNG load/save (`png` crate).
+    - crates/crust-app: minimal desktop GUI (`eframe` with `glow`/`x11`/`wayland`, `PaintAppState` isolated in `state.rs` for headless testing).
+  Quality & governance:
+    - `Cargo.lints.toml`: `unsafe_code = "forbid"`, no `unwrap`/`expect`/`panic`/unchecked `[i]` indexing in non-test code, full doc comments (`missing_docs`).
+    - Verification gate: `scripts/in-container just gate` (fmt, taplo, typos, editorconfig, gitleaks, clippy `-D warnings`, nextest, doc, deny, machete, llvm-cov >= 90%, shellcheck, actionlint).
+    - Software factory: `factory/factory.yaml` (Open Factory Spec `schemaVersion: "0.1"`).
+
+rules:
+  proposal:
+    - Keep proposals concise and explicitly state what is out of scope of the minimal Paint feature set.
+    - Note affected crates (`crust-core`, `crust-app`) and any `deny.toml` license impact.
+  specs:
+    - Use `### Requirement: <name>` with normative `SHALL` or `MUST` statements under 500 characters.
+    - Every requirement must include at least one `#### Scenario: <name>` using `- GIVEN`, `- WHEN`, and `- THEN`.
+  design:
+    - Keep architectures free of `unsafe` code and C-library build dependencies inside `rust-devcontainer`.
+    - Isolate GUI logic in headless-testable state modules to preserve the >= 90% workspace coverage floor.
+  tasks:
+    - Include unit/integration tests for every requirement and edge case plus `scripts/in-container just gate` and `scripts/openspec validate --all --strict`.

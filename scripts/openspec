@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Run OpenSpec CLI locally if installed, or inside the containerized
+# OpenSpec image (`OPENSPEC_IMAGE`) mounted on the repository root.
+set -euo pipefail
+top=$(cd "$(dirname "$0")/.." && pwd)
+
+if command -v openspec >/dev/null 2>&1; then
+  cd "$top"
+  exec openspec "$@"
+fi
+
+command -v docker >/dev/null 2>&1 || {
+  printf 'openspec: neither openspec nor docker found in PATH.\n' >&2
+  exit 1
+}
+
+image=${OPENSPEC_IMAGE:-pictcaster-openspec:3645c5561a27}
+exec docker run --rm -u "$(id -u):$(id -g)" -v "$top:/work" -w /work "$image" "$@"

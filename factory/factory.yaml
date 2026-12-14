@@ -33,13 +33,13 @@ blueprint:
     spec:
       worker: architect
       inputs: Triage assessment and work-item requirements.
-      outputs: Technical specification in docs/specs/ and acceptance criteria.
+      outputs: OpenSpec change artifacts in openspec/changes/ and technical notes in docs/specs/.
       prompt: file: stages/spec.md
       to: implement
 
     implement:
       worker: implementer
-      inputs: Approved spec and work-item acceptance criteria.
+      inputs: Approved OpenSpec change/specs and work-item acceptance criteria.
       outputs: Feature branch commits, unit/integration tests, and passing gate output.
       prompt: file: stages/implement.md
       to: score
@@ -58,5 +58,5 @@ blueprint:
     handoff:
       worker: foreman
       inputs: Approved feature branch and passing scorer evaluations.
-      outputs: Merged main commit, updated work-item status, and pushed GitHub branch.
+      outputs: Merged main commit, archived OpenSpec change into openspec/specs/, updated work-item, and pushed GitHub branch.
       prompt: file: stages/handoff.md

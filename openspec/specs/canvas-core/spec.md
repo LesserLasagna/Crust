@@ -1,0 +1,111 @@
+# Specification: Canvas Core
+
+## Purpose
+
+Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools, non-mutating shape preview helpers, and bounded undo/redo history in `crust-core`.
+
+## Requirements
+
+### Requirement: Color Representation and Classic 16-Color Palette
+`crust-core` SHALL provide an RGBA8 `Color` type with named standard constants, `[u8; 4]` byte conversions, and a `PALETTE_16` constant containing 16 classic Paint colors.
+
+#### Scenario: Color constructors and byte round-trip
+- GIVEN an RGBA color constructed via `Color::rgba(r, g, b, a)` or `Color::rgb(r, g, b)`
+- WHEN `to_rgba_bytes()` and `Color::from_rgba_bytes()` are called
+- THEN the color channels round-trip identically and `Color::rgb` defaults alpha to `255`
+
+#### Scenario: Classic 16-color palette completeness
+- GIVEN the `PALETTE_16` constant
+- WHEN inspected by callers or UI palettes
+- THEN it contains exactly 16 distinct opaque colors
+
+### Requirement: Canvas Dimension Validation and Buffer Invariants
+`Canvas` SHALL store a tightly packed RGBA8 buffer of `width * height * 4` bytes, rejecting zero dimensions, arithmetic overflows, and mismatched buffer lengths without modifying dirty state on construction.
+
+#### Scenario: Reject zero or overflowing dimensions
+- GIVEN a width or height of `0` or dimensions whose `width * height * 4` overflows `u32` or `usize`
+- WHEN `Canvas::new` or `Canvas::resize` is called
+- THEN it returns `CanvasError::ZeroDimension` or `CanvasError::DimensionsOverflow` without mutating existing state
+
+#### Scenario: Construct canvas from validated RGBA buffer
+- GIVEN valid dimensions `(width, height)` and a byte vector
+- WHEN `Canvas::from_rgba` is called with exact length `width * height * 4`
+- THEN construction succeeds with `is_dirty() == false`, whereas any other length returns `CanvasError::BufferLengthMismatch`
+
+### Requirement: Pixel Access, Dirty Tracking, Clear, and Resize
+`Canvas` SHALL support bounds-safe pixel reads and writes, explicit `dirty` tracking, full-canvas `clear`, and top-left-preserving `resize`.
+
+#### Scenario: Out-of-bounds pixel writes are safe no-ops
+- GIVEN an initialized clean canvas
+- WHEN `set_pixel` is called with negative coordinates or coordinates `>= width` or `>= height`
+- THEN `set_pixel` returns `false` and leaves `is_dirty()` unchanged
+
+#### Scenario: Resize preserves overlapping pixels and fills exposed area
+- GIVEN a canvas with painted pixels and a target `(new_width, new_height)`
+- WHEN `Canvas::resize` is called with different valid dimensions
+- THEN overlapping top-left pixels are preserved, newly exposed pixels equal `fill`, and `is_dirty()` becomes `true`
+
+#### Scenario: Same-dimension resize is a no-op
+- GIVEN a clean canvas of size `(w, h)`
+- WHEN `Canvas::resize(w, h, fill)` is called
+- THEN it returns `Ok(())` and leaves `is_dirty()` unchanged
+
+### Requirement: Smooth Brush, Eraser, and Line Rasterization
+`Canvas` SHALL rasterize circular brush stamps of clamped diameter `size.max(1)` along integer Bresenham segments with bounds clipping so fast pointer drags leave no gaps and extreme coordinates remain bounded.
+
+#### Scenario: Continuous stroke along line segment
+- GIVEN a canvas and a `StrokeStyle` with `size >= 1`
+- WHEN `draw_line` renders between two points
+- THEN every integer step on the segment receives a circular brush stamp without gaps in any direction
+
+#### Scenario: Extreme off-canvas coordinates terminate cleanly
+- GIVEN coordinates at `i32::MIN` and `i32::MAX`
+- WHEN `draw_line` or `draw_brush_stamp` executes
+- THEN bounds clipping prevents overflow and finishes in bounded time
+
+### Requirement: Rectangle and Ellipse Rasterization
+`Canvas` SHALL draw axis-aligned `Rect` and bounding-box `Ellipse` primitives supporting arbitrary drag directions (`start > end`), both outline and filled modes, and degenerate `1x1` or `1xN` bounds.
+
+#### Scenario: Arbitrary drag direction produces symmetric shapes
+- GIVEN `start` coordinates greater than `end` coordinates
+- WHEN `draw_rect` or `draw_ellipse` is invoked in outline or filled mode
+- THEN the resulting raster matches the normalized `(min_x..=max_x, min_y..=max_y)` bounding box
+
+### Requirement: Iterative Flood Fill and Color Picking
+`Canvas` SHALL provide an iterative scanline `flood_fill` that avoids recursion stack overflow and returns `false` without dirtying when `origin` is out of bounds or already equals the replacement color, alongside `pick_color`.
+
+#### Scenario: Flood fill stops at enclosing boundary
+- GIVEN an enclosed region on a canvas
+- WHEN `flood_fill(origin, replacement)` runs inside the region
+- THEN only the connected component matching the origin color changes to `replacement` and `is_dirty()` becomes `true`
+
+#### Scenario: Same-color flood fill is a clean no-op
+- GIVEN a clean canvas where `origin` already has `replacement` color
+- WHEN `flood_fill(origin, replacement)` is called
+- THEN it returns `false` and `is_dirty()` stays `false`
+
+#### Scenario: Eyedropper color picking
+- GIVEN a canvas with known pixel colors
+- WHEN `pick_color(point)` is called inside or outside bounds
+- THEN it returns `Some(color)` in bounds and `None` out of bounds
+
+### Requirement: Non-Mutating Shape Previews
+`Canvas` SHALL provide `preview_shape` and `copy_rgba_with_preview` to render live `Line`, `Rect`, and `Ellipse` previews without mutating the underlying canvas pixels or `dirty` state.
+
+#### Scenario: Shape preview leaves committed canvas untouched
+- GIVEN a clean canvas and `Tool::Line`, `Tool::Rect`, or `Tool::Ellipse`
+- WHEN `preview_shape` or `copy_rgba_with_preview` is called
+- THEN the returned output shows the previewed shape while the source canvas pixels and `is_dirty()` remain unchanged
+
+### Requirement: Bounded Undo and Redo History
+`History` SHALL retain up to `max_snapshots` pre-edit `Canvas` snapshots (`DEFAULT_MAX_SNAPSHOTS = 50`), drop the oldest snapshot at capacity, clear the redo stack on new pushes, and restore dimensions and pixels on `undo` and `redo`.
+
+#### Scenario: Redo stack clears on new edit after undo
+- GIVEN a canvas where one edit was undone onto the redo stack
+- WHEN `History::push` records a new edit
+- THEN `can_redo()` becomes `false` and `undo` restores the latest pre-edit state
+
+#### Scenario: Capacity truncation drops oldest snapshot
+- GIVEN a `History` with capacity `N`
+- WHEN `N + 1` snapshots are pushed
+- THEN `undo_len()` stays `N` and the oldest snapshot is evicted
