@@ -56,6 +56,18 @@ case "$sub" in
   issue)
     action=${1:-}
     shift || true
+    if [ "$action" = "list" ]; then
+      for dir in "$state"/issues/*; do
+        [ -d "$dir" ] || continue
+        num=$(basename "$dir")
+        csv=""
+        if [ -f "$dir/labels" ]; then
+          csv=$(tr '\n' ',' <"$dir/labels" | sed 's/,$//')
+        fi
+        printf '%s|%s\n' "$num" "$csv"
+      done
+      exit 0
+    fi
     issue=${1:-}
     shift || true
     issue=${issue#\#}
@@ -395,5 +407,44 @@ if MOCK_GATE_FAIL=1 "$pipeline" run 14 --slug fail-gate --code-score 0.9 --spec-
 fi
 assert_stage_is 14 "implement"
 pass "run executes end-to-end happy path and halts on guard failure"
+
+# 14. audit-labels validates compliant P* / needs-triage issues and rejects violations.
+init_issue 15 "type: feature" "area: ui" "P2"
+"$pipeline" audit-labels 15 >/dev/null
+init_issue 16 "type: bug" "area: core" "needs-triage"
+"$pipeline" audit-labels 16 >/dev/null
+
+init_issue 17 "area: ui" "P2"
+if "$pipeline" audit-labels 17 >/dev/null 2>&1; then
+  fail "audit-labels should reject missing type:*"
+fi
+init_issue 18 "type: feature" "type: bug" "area: ui" "P2"
+if "$pipeline" audit-labels 18 >/dev/null 2>&1; then
+  fail "audit-labels should reject duplicate type:*"
+fi
+init_issue 19 "type: feature" "P2"
+if "$pipeline" audit-labels 19 >/dev/null 2>&1; then
+  fail "audit-labels should reject missing area:*"
+fi
+init_issue 20 "type: feature" "area: ui"
+if "$pipeline" audit-labels 20 >/dev/null 2>&1; then
+  fail "audit-labels should reject missing priority or needs-triage"
+fi
+init_issue 21 "type: feature" "area: ui" "P1" "needs-triage"
+if "$pipeline" audit-labels 21 >/dev/null 2>&1; then
+  fail "audit-labels should reject combining P* with needs-triage"
+fi
+pass "audit-labels enforces type, area, and priority/needs-triage rules"
+
+# 15. audit-labels --all scans multiple issues cleanly and reports non-compliant ones.
+if "$pipeline" audit-labels --all --state all >/dev/null 2>&1; then
+  fail "audit-labels --all should fail when non-compliant issues exist"
+fi
+rm -rf "$state_dir/issues"
+mkdir -p "$state_dir/issues"
+init_issue 30 "type: chore" "area: ci" "P1"
+init_issue 31 "type: docs" "area: io" "needs-triage"
+"$pipeline" audit-labels --all --state all >/dev/null
+pass "audit-labels --all audits multiple issues cleanly"
 
 printf 'test-feature-pipeline: all %d tests passed\n' "$tests_run"
