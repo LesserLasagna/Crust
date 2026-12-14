@@ -1264,9 +1264,13 @@ impl PaintAppState {
             .active_path
             .as_ref()
             .map_or_else(|| "Untitled".to_owned(), |p| p.display().to_string());
-        let dirty = if self.canvas.is_dirty() { "*" } else { "" };
+        let state_label = if self.canvas.is_dirty() {
+            "◆ modified"
+        } else {
+            "✔ clean"
+        };
         format!(
-            "{coords} | {}x{} | {} ({} px) | {:.0}% | {path_label}{dirty}",
+            "{coords} · {}x{} · {} ({} px) · {:.0}% · {path_label} · {state_label}",
             self.canvas.width(),
             self.canvas.height(),
             tool_label(self.tool),
@@ -1580,6 +1584,27 @@ mod tests {
         assert_eq!(state.canvas.width(), 6);
     }
 
+    fn verify_open_modal_errors(state: &mut PaintAppState, missing: &std::path::Path) {
+        state.open_load_modal();
+        if let ActiveModal::OpenPath { path_text, .. } = &mut state.modal {
+            *path_text = String::new();
+        }
+        state.confirm_open_path();
+        assert!(matches!(
+            state.modal,
+            ActiveModal::OpenPath { error: Some(_), .. }
+        ));
+
+        if let ActiveModal::OpenPath { path_text, .. } = &mut state.modal {
+            *path_text = missing.display().to_string();
+        }
+        state.confirm_open_path();
+        assert!(matches!(
+            state.modal,
+            ActiveModal::OpenPath { error: Some(_), .. }
+        ));
+    }
+
     #[test]
     fn save_as_save_and_open_png_modal_flows() {
         let mut state = small_state(6, 5);
@@ -1605,35 +1630,19 @@ mod tests {
         assert_eq!(state.active_path.as_ref(), Some(&path));
         assert!(!state.canvas.is_dirty());
 
-        // Edit marks dirty (*), direct save clears dirty
+        // Edit marks dirty (◆ modified in status bar, * in window title), direct save clears dirty
         state.begin_stroke(Point::new(1, 1), PointerButton::Primary);
         state.end_stroke();
         assert!(state.canvas.is_dirty());
-        assert!(state.status_bar_summary().contains('*'));
+        assert!(state.status_bar_summary().contains("◆ modified"));
         assert!(state.window_title().contains('*'));
         state.save();
         assert!(!state.canvas.is_dirty());
+        assert!(state.status_bar_summary().contains("✔ clean"));
 
         // OpenPath modal error cases & valid load
-        state.open_load_modal();
-        if let ActiveModal::OpenPath { path_text, .. } = &mut state.modal {
-            *path_text = String::new();
-        }
-        state.confirm_open_path();
-        assert!(matches!(
-            state.modal,
-            ActiveModal::OpenPath { error: Some(_), .. }
-        ));
-
         let missing = unique_temp_path("missing");
-        if let ActiveModal::OpenPath { path_text, .. } = &mut state.modal {
-            *path_text = missing.display().to_string();
-        }
-        state.confirm_open_path();
-        assert!(matches!(
-            state.modal,
-            ActiveModal::OpenPath { error: Some(_), .. }
-        ));
+        verify_open_modal_errors(&mut state, &missing);
 
         if let ActiveModal::OpenPath { path_text, .. } = &mut state.modal {
             *path_text = path.display().to_string();
@@ -1651,16 +1660,24 @@ mod tests {
         let mut state = small_state(10, 20);
         state.set_cursor_pos(Some(Point::new(3, 7)));
         let summary = state.status_bar_summary();
-        assert!(summary.contains("(3, 7)"));
-        assert!(summary.contains("10x20"));
-        assert!(summary.contains("Pencil"));
-        assert!(summary.contains("100%"));
-        assert!(summary.contains("Untitled"));
+        assert_eq!(
+            summary,
+            "(3, 7) · 10x20 · Pencil (1 px) · 100% · Untitled · ✔ clean"
+        );
         assert!(!summary.contains('*'));
+        assert!(!summary.contains(" | "));
         assert_eq!(state.window_title(), "Untitled - Crust");
 
         state.set_cursor_pos(None);
-        assert!(state.status_bar_summary().contains("(-, -)"));
+        assert!(state.status_bar_summary().contains("(-, -) · 10x20"));
+
+        state.begin_stroke(Point::new(0, 0), PointerButton::Primary);
+        state.end_stroke();
+        assert_eq!(
+            state.status_bar_summary(),
+            "(-, -) · 10x20 · Pencil (1 px) · 100% · Untitled · ◆ modified"
+        );
+        assert_eq!(state.window_title(), "Untitled* - Crust");
 
         for (tool, expected) in [
             (Tool::Pencil, "Pencil"),
