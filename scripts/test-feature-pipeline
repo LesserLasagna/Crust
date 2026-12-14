@@ -1,0 +1,399 @@
+#!/usr/bin/env bash
+# Offline deterministic test suite for scripts/feature-pipeline.
+# Uses a temporary workdir and stubbed gh, factory-intake, openspec, and gate
+# binaries so no network access or GitHub tokens are required.
+set -euo pipefail
+
+top=$(cd "$(dirname "$0")/.." && pwd)
+pipeline="$top/scripts/feature-pipeline"
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+state_dir="$tmpdir/state"
+bin_dir="$tmpdir/bin"
+worktree="$tmpdir/worktree"
+mkdir -p "$state_dir/issues" "$state_dir/labels" "$bin_dir" \
+  "$worktree/factory/work-items" "$worktree/openspec/changes"
+
+# Stub gh CLI persisting issue labels, comments, repo labels, and project calls.
+cat >"$bin_dir/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+state=${MOCK_STATE_DIR:?}
+sub=${1:-}
+shift || true
+
+case "$sub" in
+  label)
+    action=${1:-}
+    shift || true
+    [ "$action" = "create" ] || exit 2
+    name=${1:-}
+    shift || true
+    color="" desc=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --color) color=$2; shift 2 ;;
+        --description) desc=$2; shift 2 ;;
+        --repo) shift 2 ;;
+        --force) shift ;;
+        *) shift ;;
+      esac
+    done
+    printf '%s|%s\n' "$color" "$desc" >"$state/labels/$name"
+    ;;
+  project)
+    action=${1:-}
+    shift || true
+    [ "$action" = "item-add" ] || exit 2
+    if [ "${MOCK_PROJECT_FAIL:-0}" = "1" ]; then
+      exit 1
+    fi
+    printf '%s\n' "$*" >>"$state/project_adds.log"
+    ;;
+  issue)
+    action=${1:-}
+    shift || true
+    issue=${1:-}
+    shift || true
+    issue=${issue#\#}
+    issue_dir="$state/issues/$issue"
+    if [ ! -d "$issue_dir" ]; then
+      printf 'issue #%s not found\n' "$issue" >&2
+      exit 1
+    fi
+    labels_file="$issue_dir/labels"
+    comments_file="$issue_dir/comments"
+    touch "$labels_file" "$comments_file"
+
+    case "$action" in
+      view)
+        cat "$labels_file"
+        ;;
+      edit)
+        add_csv="" remove_csv=""
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --add-label) add_csv=$2; shift 2 ;;
+            --remove-label) remove_csv=$2; shift 2 ;;
+            --repo) shift 2 ;;
+            *) shift ;;
+          esac
+        done
+        if [ -n "$remove_csv" ]; then
+          IFS=',' read -r -a rem_arr <<<"$remove_csv"
+          tmp_labels=$(mktemp)
+          while IFS= read -r existing; do
+            [ -n "$existing" ] || continue
+            keep=1
+            for r in "${rem_arr[@]}"; do
+              if [ "$existing" = "$r" ]; then
+                keep=0
+                break
+              fi
+            done
+            [ "$keep" -eq 1 ] && printf '%s\n' "$existing" >>"$tmp_labels"
+          done <"$labels_file"
+          mv "$tmp_labels" "$labels_file"
+        fi
+        if [ -n "$add_csv" ]; then
+          IFS=',' read -r -a add_arr <<<"$add_csv"
+          for a in "${add_arr[@]}"; do
+            [ -n "$a" ] || continue
+            if ! grep -Fxq "$a" "$labels_file"; then
+              printf '%s\n' "$a" >>"$labels_file"
+            fi
+          done
+        fi
+        ;;
+      comment)
+        body=""
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --body) body=$2; shift 2 ;;
+            --repo) shift 2 ;;
+            *) shift ;;
+          esac
+        done
+        {
+          printf -- '---COMMENT---\n'
+          printf '%s\n' "$body"
+        } >>"$comments_file"
+        ;;
+      *)
+        exit 2
+        ;;
+    esac
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+EOF
+
+# Stub factory-intake controllable via MOCK_INTAKE_FAIL and logging args.
+cat >"$bin_dir/factory-intake" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"${MOCK_STATE_DIR:?}/intake.log"
+if [ "${MOCK_INTAKE_FAIL:-0}" = "1" ]; then
+  printf 'factory-intake: REJECTED (%s)\n' "${1:-}" >&2
+  exit 1
+fi
+printf 'factory-intake: APPROVED (%s)\n' "${1:-}"
+EOF
+
+# Stub gate command controllable via MOCK_GATE_FAIL.
+cat >"$bin_dir/mock-gate" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'gate\n' >>"${MOCK_STATE_DIR:?}/gate.log"
+if [ "${MOCK_GATE_FAIL:-0}" = "1" ]; then
+  printf 'gate: FAILED\n' >&2
+  exit 1
+fi
+printf 'gate: PASSED, every step ran\n'
+EOF
+
+# Stub openspec controllable via MOCK_OPENSPEC_FAIL.
+cat >"$bin_dir/openspec" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >>"${MOCK_STATE_DIR:?}/openspec.log"
+if [ "${MOCK_OPENSPEC_FAIL:-0}" = "1" ]; then
+  printf 'openspec: validation failed\n' >&2
+  exit 1
+fi
+printf 'Totals: 4 passed, 0 failed (4 items)\n'
+EOF
+
+chmod +x "$bin_dir/gh" "$bin_dir/factory-intake" "$bin_dir/mock-gate" "$bin_dir/openspec"
+
+export MOCK_STATE_DIR="$state_dir"
+export FACTORY_GH_BIN="$bin_dir/gh"
+export FACTORY_INTAKE_BIN="$bin_dir/factory-intake"
+export FACTORY_GATE_CMD="$bin_dir/mock-gate"
+export FACTORY_OPENSPEC_BIN="$bin_dir/openspec"
+export FACTORY_WORKTREE="$worktree"
+export FACTORY_REPO="LesserLasagna/Crust"
+
+tests_run=0
+
+fail() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+pass() {
+  tests_run=$((tests_run + 1))
+  printf 'ok %d - %s\n' "$tests_run" "$1"
+}
+
+init_issue() {
+  local num=$1
+  shift || true
+  mkdir -p "$state_dir/issues/$num"
+  : >"$state_dir/issues/$num/labels"
+  : >"$state_dir/issues/$num/comments"
+  local lbl
+  for lbl in "$@"; do
+    printf '%s\n' "$lbl" >>"$state_dir/issues/$num/labels"
+  done
+}
+
+assert_has_label() {
+  local num=$1 lbl=$2
+  grep -Fxq "$lbl" "$state_dir/issues/$num/labels" || \
+    fail "issue #$num expected label '$lbl' (got: $(tr '\n' ',' <"$state_dir/issues/$num/labels"))"
+}
+
+assert_lacks_label() {
+  local num=$1 lbl=$2
+  if grep -Fxq "$lbl" "$state_dir/issues/$num/labels"; then
+    fail "issue #$num should not have label '$lbl'"
+  fi
+}
+
+assert_stage_is() {
+  local num=$1 expected=$2 actual
+  actual=$(grep '^stage:' "$state_dir/issues/$num/labels" || true)
+  [ "$actual" = "stage:$expected" ] || \
+    fail "issue #$num expected stage '$expected', got '$actual'"
+}
+
+# 1. sync-labels creates feature-pipeline (fc6183) and all 7 stage:* labels.
+"$pipeline" sync-labels
+expected_labels=(
+  "feature-pipeline|fc6183"
+  "stage:triage|a7a1db"
+  "stage:spec|fee484"
+  "stage:implement|7cabcc"
+  "stage:score|9184d9"
+  "stage:handoff|ffa44e"
+  "stage:done|e1e49e"
+  "stage:blocked|ff7a73"
+)
+for spec in "${expected_labels[@]}"; do
+  IFS='|' read -r name color <<<"$spec"
+  [ -f "$state_dir/labels/$name" ] || fail "missing synced label '$name'"
+  grep -q "^${color}|" "$state_dir/labels/$name" || \
+    fail "label '$name' wrong color (got: $(cat "$state_dir/labels/$name"))"
+done
+pass "sync-labels provisions feature-pipeline and all 7 stage:* labels"
+
+# 2. start fails without feature-pipeline unless --apply-label is passed.
+init_issue 10
+if "$pipeline" start 10 >/dev/null 2>&1; then
+  fail "start without --apply-label should fail on unlabeled issue"
+fi
+status_out=$("$pipeline" status 10)
+grep -q 'issue: #10' <<<"$status_out" || fail "status missing issue number"
+grep -q 'stage: unassigned' <<<"$status_out" || fail "status should report unassigned"
+
+# Non-fatal project sync check.
+FACTORY_PROJECT_NUMBER=4 MOCK_PROJECT_FAIL=1 \
+  "$pipeline" start 10 --slug demo-feat --wi WI-010 --apply-label >/dev/null
+assert_has_label 10 "feature-pipeline"
+assert_stage_is 10 "triage"
+grep -q 'Crust Feature Pipeline' "$state_dir/issues/10/comments" || \
+  fail "start should post board checklist comment"
+if grep -qiE 'Co-Authored-By|Generated with|Claude|Antigravity' "$state_dir/issues/10/comments"; then
+  fail "start comment must not contain AI attribution"
+fi
+pass "start verifies or applies trigger label, sets stage:triage, posts checklist"
+
+# 3. start --scaffold creates work-item and OpenSpec change without overwriting existing files.
+init_issue 11 "feature-pipeline"
+mkdir -p "$worktree/openspec/changes/scaffold-test"
+printf 'keep-existing\n' >"$worktree/openspec/changes/scaffold-test/proposal.md"
+"$pipeline" start 11 --slug scaffold-test --wi WI-011 --scaffold >/dev/null
+[ -f "$worktree/factory/work-items/WI-011-scaffold-test.md" ] || \
+  fail "scaffold should create work-item markdown"
+[ -f "$worktree/openspec/changes/scaffold-test/specs/scaffold-test/spec.md" ] || \
+  fail "scaffold should create delta spec"
+grep -Fxq 'keep-existing' "$worktree/openspec/changes/scaffold-test/proposal.md" || \
+  fail "scaffold must never overwrite existing files"
+pass "start --scaffold creates artifacts without overwriting existing files"
+
+# 4. status reports issue, current stage, and labels.
+status_out=$("$pipeline" status 10)
+grep -q 'issue: #10' <<<"$status_out" || fail "status missing issue"
+grep -q 'stage: triage' <<<"$status_out" || fail "status missing triage stage"
+grep -q 'feature-pipeline' <<<"$status_out" || fail "status missing feature-pipeline label"
+pass "status prints issue number, current stage, and labels"
+
+# 5. triage -> implement is rejected without changing labels.
+if "$pipeline" advance 10 --to implement --slug demo-feat >/dev/null 2>&1; then
+  fail "triage -> implement should be rejected"
+fi
+assert_stage_is 10 "triage"
+pass "triage -> implement jump rejected"
+
+# 6. triage -> spec succeeds.
+"$pipeline" advance 10 --to spec --slug demo-feat >/dev/null
+assert_stage_is 10 "spec"
+assert_lacks_label 10 "stage:triage"
+pass "triage -> spec succeeds"
+
+# 7. spec -> implement blocked on failing factory-intake, then succeeds when passing.
+if MOCK_INTAKE_FAIL=1 "$pipeline" advance 10 --to implement --slug demo-feat >/dev/null 2>&1; then
+  fail "spec -> implement should fail when factory-intake fails"
+fi
+assert_stage_is 10 "spec"
+
+"$pipeline" advance 10 --to implement --slug demo-feat >/dev/null
+assert_stage_is 10 "implement"
+grep -Fxq 'demo-feat' "$state_dir/intake.log" || fail "factory-intake not called with slug"
+pass "spec -> implement guarded by factory-intake"
+
+# 8. implement -> score blocked on failing gate, then succeeds when passing.
+if MOCK_GATE_FAIL=1 "$pipeline" advance 10 --to score >/dev/null 2>&1; then
+  fail "implement -> score should fail when gate fails"
+fi
+assert_stage_is 10 "implement"
+
+"$pipeline" advance 10 --to score >/dev/null
+assert_stage_is 10 "score"
+pass "implement -> score guarded by gate command"
+
+# 9. score -> implement loop-back requires --reason and succeeds with it.
+if "$pipeline" advance 10 --to implement >/dev/null 2>&1; then
+  fail "score -> implement without --reason should fail"
+fi
+assert_stage_is 10 "score"
+
+"$pipeline" advance 10 --to implement --reason "reviewer requested fixes" >/dev/null
+assert_stage_is 10 "implement"
+grep -q 'reviewer requested fixes' "$state_dir/issues/10/comments" || \
+  fail "loop-back comment missing reason"
+"$pipeline" advance 10 --to score >/dev/null
+assert_stage_is 10 "score"
+pass "score -> implement loop-back requires reason and succeeds"
+
+# 10. score -> handoff blocked when either score < 0.8, then succeeds when both >= 0.8.
+if "$pipeline" advance 10 --to handoff --code-score 0.5 --spec-score 1.0 >/dev/null 2>&1; then
+  fail "score -> handoff should fail when code-score < 0.8"
+fi
+if "$pipeline" advance 10 --to handoff --code-score 0.9 --spec-score 0.79 >/dev/null 2>&1; then
+  fail "score -> handoff should fail when spec-score < 0.8"
+fi
+assert_stage_is 10 "score"
+
+"$pipeline" advance 10 --to handoff --code-score 0.8 --spec-score 0.95 >/dev/null
+assert_stage_is 10 "handoff"
+pass "score -> handoff enforces code-score >= 0.8 and spec-score >= 0.8"
+
+# 11. handoff -> done blocked on failing openspec validate, then succeeds when passing.
+if MOCK_OPENSPEC_FAIL=1 "$pipeline" advance 10 --to "done" >/dev/null 2>&1; then
+  fail "handoff -> done should fail when openspec validate fails"
+fi
+assert_stage_is 10 "handoff"
+
+"$pipeline" advance 10 --to "done" >/dev/null
+assert_stage_is 10 "done"
+grep -Fxq 'validate --all --strict --no-interactive' "$state_dir/openspec.log" || \
+  fail "openspec validate not invoked with --all --strict --no-interactive"
+if "$pipeline" advance 10 --to blocked --reason "cannot block done" >/dev/null 2>&1; then
+  fail "done should be terminal"
+fi
+pass "handoff -> done guarded by openspec validate and done is terminal"
+
+# 12. blocked requires --reason and unblocks cleanly with target guard enforcement.
+init_issue 12 "feature-pipeline" "stage:spec"
+if "$pipeline" advance 12 --to blocked >/dev/null 2>&1; then
+  fail "advance --to blocked without --reason should fail"
+fi
+assert_stage_is 12 "spec"
+
+"$pipeline" advance 12 --to blocked --reason "waiting on upstream fixture" >/dev/null
+assert_stage_is 12 "blocked"
+grep -q 'waiting on upstream fixture' "$state_dir/issues/12/comments" || \
+  fail "blocked comment missing reason"
+
+if MOCK_INTAKE_FAIL=1 "$pipeline" advance 12 --to implement --slug demo-feat >/dev/null 2>&1; then
+  fail "unblocking to implement should enforce factory-intake guard"
+fi
+assert_stage_is 12 "blocked"
+
+"$pipeline" advance 12 --to implement --slug demo-feat >/dev/null
+assert_stage_is 12 "implement"
+pass "blocked requires reason and enforces target guard on unblock"
+
+# 13. run end-to-end happy path and stop-on-guard-failure check.
+init_issue 13
+FACTORY_PROJECT_NUMBER=4 "$pipeline" run 13 --slug e2e-feat --wi WI-013 --code-score 0.9 --spec-score 0.9 >/dev/null
+assert_has_label 13 "feature-pipeline"
+assert_stage_is 13 "done"
+grep -q '4 --owner LesserLasagna --url https://github.com/LesserLasagna/Crust/issues/13' \
+  "$state_dir/project_adds.log" || fail "run should sync project item when FACTORY_PROJECT_NUMBER is set"
+
+init_issue 14
+if MOCK_GATE_FAIL=1 "$pipeline" run 14 --slug fail-gate --code-score 0.9 --spec-score 0.9 >/dev/null 2>&1; then
+  fail "run should stop with error when gate guard fails"
+fi
+assert_stage_is 14 "implement"
+pass "run executes end-to-end happy path and halts on guard failure"
+
+printf 'test-feature-pipeline: all %d tests passed\n' "$tests_run"

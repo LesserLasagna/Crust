@@ -65,3 +65,15 @@ blueprint:
       inputs: Approved feature branch and passing scorer evaluations.
       outputs: Merged main commit, archived OpenSpec change into openspec/specs/, updated work-item, and pushed GitHub branch.
       prompt: file: stages/handoff.md
+
+board:
+  projectNumber: 4
+  triggerLabel: feature-pipeline
+  stages:
+    triage: stage:triage
+    spec: stage:spec
+    implement: stage:implement
+    score: stage:score
+    handoff: stage:handoff
+    done: stage:done
+    blocked: stage:blocked
