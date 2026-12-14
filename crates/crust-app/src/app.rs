@@ -1,0 +1,714 @@
+//! Thin `eframe::App` declarative view rendering [`PaintAppState`].
+
+use crust_core::{Color, PALETTE_16, Tool};
+use eframe::egui;
+
+use crate::state::{
+    ActiveModal, BRUSH_PRESETS, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, PaintAppState, PointerButton,
+    ShortcutCommand, tool_label,
+};
+
+const TOOLS: [Tool; 7] = [
+    Tool::Pencil,
+    Tool::Eraser,
+    Tool::Fill,
+    Tool::Line,
+    Tool::Rect,
+    Tool::Ellipse,
+    Tool::Eyedropper,
+];
+
+/// Converts a [`Color`] to [`egui::Color32`].
+fn to_color32(color: Color) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a)
+}
+
+/// Converts an [`egui::Color32`] to [`Color`].
+fn from_color32(color: egui::Color32) -> Color {
+    let [r, g, b, a] = color.to_srgba_unmultiplied();
+    Color::rgba(r, g, b, a)
+}
+
+/// Top-level `eframe` application wrapper holding [`PaintAppState`] and GPU texture handle.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) struct PaintApp {
+    state: PaintAppState,
+    texture: Option<egui::TextureHandle>,
+    checker_texture: Option<egui::TextureHandle>,
+    last_title: String,
+}
+
+impl Default for PaintApp {
+    fn default() -> Self {
+        let state = PaintAppState::default();
+        let last_title = state.window_title();
+        Self {
+            state,
+            texture: None,
+            checker_texture: None,
+            last_title,
+        }
+    }
+}
+
+impl PaintApp {
+    /// Creates a new [`PaintApp`] with default state.
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn sync_texture(&mut self, ctx: &egui::Context) {
+        if !self.state.texture_dirty && self.texture.is_some() {
+            return;
+        }
+        let w = usize::try_from(self.state.canvas.width()).unwrap_or(1);
+        let h = usize::try_from(self.state.canvas.height()).unwrap_or(1);
+        let rgba = self.state.display_rgba();
+        let image = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba);
+        match &mut self.texture {
+            Some(handle) => handle.set(image, egui::TextureOptions::NEAREST),
+            None => {
+                self.texture =
+                    Some(ctx.load_texture("crust_canvas", image, egui::TextureOptions::NEAREST));
+            }
+        }
+        self.state.texture_dirty = false;
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let modal_open = self.state.modal != ActiveModal::None;
+        let text_focus = ctx.egui_wants_keyboard_input();
+
+        let cmd = ctx.input(|i| {
+            if i.key_pressed(egui::Key::Escape) {
+                return Some(ShortcutCommand::CancelOrCloseModal);
+            }
+            if modal_open || text_focus {
+                return None;
+            }
+            let ctrl = i.modifiers.command;
+            let shift = i.modifiers.shift;
+            if ctrl && shift && i.key_pressed(egui::Key::Z) {
+                return Some(ShortcutCommand::Redo);
+            }
+            if ctrl && shift && i.key_pressed(egui::Key::S) {
+                return Some(ShortcutCommand::SaveAs);
+            }
+            if ctrl {
+                if i.key_pressed(egui::Key::Z) {
+                    return Some(ShortcutCommand::Undo);
+                }
+                if i.key_pressed(egui::Key::Y) {
+                    return Some(ShortcutCommand::Redo);
+                }
+                if i.key_pressed(egui::Key::S) {
+                    return Some(ShortcutCommand::Save);
+                }
+                if i.key_pressed(egui::Key::O) {
+                    return Some(ShortcutCommand::Open);
+                }
+                if i.key_pressed(egui::Key::N) {
+                    return Some(ShortcutCommand::New);
+                }
+                if i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus) {
+                    return Some(ShortcutCommand::ZoomIn);
+                }
+                if i.key_pressed(egui::Key::Minus) {
+                    return Some(ShortcutCommand::ZoomOut);
+                }
+                if i.key_pressed(egui::Key::Num0) {
+                    return Some(ShortcutCommand::ResetZoom);
+                }
+                return None;
+            }
+
+            if i.key_pressed(egui::Key::B) {
+                Some(ShortcutCommand::SelectTool(Tool::Pencil))
+            } else if i.key_pressed(egui::Key::E) {
+                Some(ShortcutCommand::SelectTool(Tool::Eraser))
+            } else if i.key_pressed(egui::Key::G) {
+                Some(ShortcutCommand::SelectTool(Tool::Fill))
+            } else if i.key_pressed(egui::Key::L) {
+                Some(ShortcutCommand::SelectTool(Tool::Line))
+            } else if i.key_pressed(egui::Key::R) {
+                Some(ShortcutCommand::SelectTool(Tool::Rect))
+            } else if i.key_pressed(egui::Key::O) {
+                Some(ShortcutCommand::SelectTool(Tool::Ellipse))
+            } else if i.key_pressed(egui::Key::I) {
+                Some(ShortcutCommand::SelectTool(Tool::Eyedropper))
+            } else if i.key_pressed(egui::Key::OpenBracket) {
+                Some(ShortcutCommand::DecreaseBrushSize)
+            } else if i.key_pressed(egui::Key::CloseBracket) {
+                Some(ShortcutCommand::IncreaseBrushSize)
+            } else {
+                None
+            }
+        });
+
+        if let Some(command) = cmd {
+            self.state.handle_shortcut(command);
+        }
+    }
+
+    fn ui_menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("menu_bar").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("New... (Ctrl+N)").clicked() {
+                        self.state.open_new_modal();
+                        ui.close();
+                    }
+                    if ui.button("Open... (Ctrl+O)").clicked() {
+                        self.state.open_load_modal();
+                        ui.close();
+                    }
+                    if ui.button("Save (Ctrl+S)").clicked() {
+                        self.state.save();
+                        ui.close();
+                    }
+                    if ui.button("Save As... (Ctrl+Shift+S)").clicked() {
+                        self.state.open_save_as_modal();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Quit").clicked() {
+                        self.state.should_quit = true;
+                        ui.close();
+                    }
+                });
+
+                ui.menu_button("Edit", |ui| {
+                    let can_undo = self.state.history.can_undo();
+                    if ui
+                        .add_enabled(can_undo, egui::Button::new("Undo (Ctrl+Z)"))
+                        .clicked()
+                    {
+                        let _ = self.state.undo();
+                        ui.close();
+                    }
+                    let can_redo = self.state.history.can_redo();
+                    if ui
+                        .add_enabled(can_redo, egui::Button::new("Redo (Ctrl+Y)"))
+                        .clicked()
+                    {
+                        let _ = self.state.redo();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Clear Canvas").clicked() {
+                        self.state.clear_canvas();
+                        ui.close();
+                    }
+                    if ui.button("Resize...").clicked() {
+                        self.state.open_resize_modal();
+                        ui.close();
+                    }
+                });
+
+                ui.menu_button("View", |ui| {
+                    if ui.button("Zoom In (Ctrl+=)").clicked() {
+                        self.state.zoom_in();
+                        ui.close();
+                    }
+                    if ui.button("Zoom Out (Ctrl+-)").clicked() {
+                        self.state.zoom_out();
+                        ui.close();
+                    }
+                    if ui.button("Reset Zoom 100% (Ctrl+0)").clicked() {
+                        self.state.reset_zoom();
+                        ui.close();
+                    }
+                });
+            });
+        });
+    }
+
+    fn ui_tool_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::left("tool_panel")
+            .resizable(false)
+            .exact_size(176.0)
+            .show(ui, |ui| {
+                ui.heading("Tools");
+                for tool in TOOLS {
+                    let selected = self.state.tool == tool;
+                    if ui.selectable_label(selected, tool_label(tool)).clicked() {
+                        self.state.set_tool(tool);
+                    }
+                }
+
+                ui.separator();
+                ui.label("Brush Size");
+                let mut size = self.state.style.size;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut size, MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE).suffix(" px"),
+                    )
+                    .changed()
+                {
+                    self.state.set_brush_size(size);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for preset in BRUSH_PRESETS {
+                        if ui
+                            .selectable_label(self.state.style.size == preset, format!("{preset}"))
+                            .clicked()
+                        {
+                            self.state.set_brush_size(preset);
+                        }
+                    }
+                });
+
+                let mut filled = self.state.style.filled;
+                ui.add_enabled_ui(
+                    matches!(self.state.tool, Tool::Rect | Tool::Ellipse),
+                    |ui| {
+                        if ui.checkbox(&mut filled, "Filled shape").changed() {
+                            self.state.set_filled(filled);
+                        }
+                    },
+                );
+
+                ui.separator();
+                ui.label("Colors");
+                ui.horizontal(|ui| {
+                    let (fg_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(fg_rect, 2.0, to_color32(self.state.primary_color));
+                    let (bg_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(bg_rect, 2.0, to_color32(self.state.secondary_color));
+                    if ui.button("Swap").clicked() {
+                        self.state.swap_colors();
+                    }
+                });
+
+                let mut fg = to_color32(self.state.primary_color);
+                if ui.color_edit_button_srgba(&mut fg).changed() {
+                    self.state.set_primary_color(from_color32(fg));
+                }
+
+                egui::Grid::new("palette_16")
+                    .spacing([3.0, 3.0])
+                    .show(ui, |ui| {
+                        for (idx, color) in PALETTE_16.iter().copied().enumerate() {
+                            let (rect, resp) = ui
+                                .allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                            ui.painter().rect_filled(rect, 2.0, to_color32(color));
+                            if resp.clicked_by(egui::PointerButton::Primary) {
+                                self.state.set_primary_color(color);
+                            } else if resp.clicked_by(egui::PointerButton::Secondary) {
+                                self.state.set_secondary_color(color);
+                            }
+                            if idx % 8 == 7 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+    }
+
+    fn ui_status_bar(&self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("status_bar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(self.state.status_bar_summary());
+                ui.separator();
+                ui.label(&self.state.status_message);
+            });
+        });
+    }
+
+    fn ui_viewport(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::both().show(ui, |ui| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "canvas dimensions are <= 16_384 and fit exactly in f32"
+                )]
+                let canvas_size = egui::vec2(
+                    self.state.canvas.width() as f32 * self.state.zoom,
+                    self.state.canvas.height() as f32 * self.state.zoom,
+                );
+                let (rect, response) =
+                    ui.allocate_exact_size(canvas_size, egui::Sense::click_and_drag());
+
+                let painter = ui.painter_at(rect);
+                let checker = self.checker_texture.get_or_insert_with(|| {
+                    let img = egui::ColorImage::from_rgba_unmultiplied(
+                        [2, 2],
+                        &[
+                            224, 224, 224, 255, 192, 192, 192, 255, 192, 192, 192, 255, 224, 224,
+                            224, 255,
+                        ],
+                    );
+                    ui.ctx().load_texture(
+                        "crust_checker",
+                        img,
+                        egui::TextureOptions::NEAREST_REPEAT,
+                    )
+                });
+                let uv =
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), (rect.size() / 16.0).to_pos2());
+                painter.image(checker.id(), rect, uv, egui::Color32::WHITE);
+
+                if let Some(tex) = &self.texture {
+                    painter.image(
+                        tex.id(),
+                        rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                }
+
+                let point = response
+                    .hover_pos()
+                    .or_else(|| response.interact_pointer_pos())
+                    .and_then(|pos| {
+                        let rel = pos - rect.min;
+                        self.state.canvas_point_from_offset(rel.x, rel.y)
+                    });
+                self.state.set_cursor_pos(point);
+
+                if let Some(p) = point {
+                    if response.drag_started_by(egui::PointerButton::Primary)
+                        || response.clicked_by(egui::PointerButton::Primary)
+                    {
+                        self.state.begin_stroke(p, PointerButton::Primary);
+                    } else if response.drag_started_by(egui::PointerButton::Secondary)
+                        || response.clicked_by(egui::PointerButton::Secondary)
+                    {
+                        self.state.begin_stroke(p, PointerButton::Secondary);
+                    } else if response.dragged() {
+                        self.state.continue_stroke(p);
+                    }
+                }
+                if response.drag_stopped() {
+                    self.state.end_stroke();
+                }
+            });
+        });
+    }
+
+    fn ui_modals(&mut self, ctx: &egui::Context) {
+        if self.state.modal == ActiveModal::None {
+            return;
+        }
+
+        let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let mut confirm = false;
+        let mut cancel = false;
+
+        let title = match &self.state.modal {
+            ActiveModal::None => return,
+            ActiveModal::NewCanvas { .. } => "New Canvas",
+            ActiveModal::ResizeCanvas { .. } => "Resize Canvas",
+            ActiveModal::OpenPath { .. } => "Open PNG",
+            ActiveModal::SaveAsPath { .. } => "Save PNG As",
+        };
+
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                match &mut self.state.modal {
+                    ActiveModal::NewCanvas {
+                        width_text,
+                        height_text,
+                        error,
+                    }
+                    | ActiveModal::ResizeCanvas {
+                        width_text,
+                        height_text,
+                        error,
+                    } => {
+                        ui.horizontal(|ui| {
+                            ui.label("Width:");
+                            ui.text_edit_singleline(width_text);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Height:");
+                            ui.text_edit_singleline(height_text);
+                        });
+                        if let Some(msg) = error {
+                            ui.colored_label(egui::Color32::RED, msg.as_str());
+                        }
+                    }
+                    ActiveModal::OpenPath { path_text, error }
+                    | ActiveModal::SaveAsPath { path_text, error } => {
+                        ui.label("PNG file path:");
+                        ui.text_edit_singleline(path_text);
+                        if let Some(msg) = error {
+                            ui.colored_label(egui::Color32::RED, msg.as_str());
+                        }
+                    }
+                    ActiveModal::None => {}
+                }
+
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() || enter_pressed {
+                        confirm = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if cancel {
+            self.state.close_modal();
+        } else if confirm {
+            match self.state.modal {
+                ActiveModal::NewCanvas { .. } => self.state.confirm_new_canvas(),
+                ActiveModal::ResizeCanvas { .. } => self.state.confirm_resize_canvas(),
+                ActiveModal::OpenPath { .. } => self.state.confirm_open_path(),
+                ActiveModal::SaveAsPath { .. } => self.state.confirm_save_as_path(),
+                ActiveModal::None => {}
+            }
+        }
+    }
+
+    /// Renders the full UI tree for one frame (called by `eframe::App::ui` and headless tests).
+    pub(crate) fn render_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.handle_shortcuts(&ctx);
+        self.ui_menu_bar(ui);
+        self.ui_tool_panel(ui);
+        self.ui_status_bar(ui);
+        self.sync_texture(&ctx);
+        self.ui_viewport(ui);
+        self.ui_modals(&ctx);
+
+        let title = self.state.window_title();
+        if title != self.last_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
+        if self.state.should_quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+impl eframe::App for PaintApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_ui(ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crust_core::{Color, Point, Tool};
+    use eframe::egui;
+
+    use super::{PaintApp, from_color32, to_color32};
+    use crate::state::{ActiveModal, PointerButton};
+
+    fn key_press(key: egui::Key, ctrl: bool, shift: bool) -> egui::RawInput {
+        let modifiers = egui::Modifiers {
+            ctrl,
+            command: ctrl,
+            shift,
+            ..Default::default()
+        };
+        egui::RawInput {
+            events: vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn run_frame(ctx: &egui::Context, app: &mut PaintApp, input: egui::RawInput) {
+        let mut output = ctx.run_ui(input, |ui| app.render_ui(ui));
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn color32_conversions_round_trip() {
+        let opaque = Color::rgb(12, 34, 56);
+        assert_eq!(from_color32(to_color32(opaque)), opaque);
+        let semi = Color::rgba(200, 100, 50, 200);
+        let round = from_color32(to_color32(semi));
+        assert_eq!(round.a, 200);
+    }
+
+    #[test]
+    fn headless_render_frames_modals_and_shortcuts() {
+        let ctx = egui::Context::default();
+        let mut app = PaintApp::new();
+
+        // Frame 1: builds textures and renders all panels
+        run_frame(&ctx, &mut app, egui::RawInput::default());
+        assert!(!app.state.texture_dirty);
+        assert!(app.texture.is_some());
+        assert!(app.checker_texture.is_some());
+
+        // Frame 2: dirty texture re-upload + title update + quit command
+        app.state
+            .begin_stroke(Point::new(2, 2), PointerButton::Primary);
+        app.state.end_stroke();
+        app.state.should_quit = true;
+        run_frame(&ctx, &mut app, egui::RawInput::default());
+        assert!(!app.state.texture_dirty);
+
+        // Single-key tool & brush shortcuts
+        for (key, expected) in [
+            (egui::Key::E, Tool::Eraser),
+            (egui::Key::G, Tool::Fill),
+            (egui::Key::L, Tool::Line),
+            (egui::Key::R, Tool::Rect),
+            (egui::Key::O, Tool::Ellipse),
+            (egui::Key::I, Tool::Eyedropper),
+            (egui::Key::B, Tool::Pencil),
+        ] {
+            run_frame(&ctx, &mut app, key_press(key, false, false));
+            assert_eq!(app.state.tool, expected);
+        }
+        run_frame(
+            &ctx,
+            &mut app,
+            key_press(egui::Key::CloseBracket, false, false),
+        );
+        assert_eq!(app.state.style.size, 2);
+        run_frame(
+            &ctx,
+            &mut app,
+            key_press(egui::Key::OpenBracket, false, false),
+        );
+        assert_eq!(app.state.style.size, 1);
+
+        // Ctrl shortcuts (zoom, undo/redo, modals)
+        run_frame(&ctx, &mut app, key_press(egui::Key::Equals, true, false));
+        assert!((app.state.zoom - 2.0).abs() < f32::EPSILON);
+        run_frame(&ctx, &mut app, key_press(egui::Key::Minus, true, false));
+        run_frame(&ctx, &mut app, key_press(egui::Key::Num0, true, false));
+        run_frame(&ctx, &mut app, key_press(egui::Key::Z, true, false));
+        run_frame(&ctx, &mut app, key_press(egui::Key::Y, true, false));
+        run_frame(&ctx, &mut app, key_press(egui::Key::Z, true, true));
+        run_frame(&ctx, &mut app, key_press(egui::Key::S, true, false));
+        assert!(matches!(app.state.modal, ActiveModal::SaveAsPath { .. }));
+        run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
+        assert_eq!(app.state.modal, ActiveModal::None);
+
+        for (key, shift) in [
+            (egui::Key::S, true),
+            (egui::Key::O, false),
+            (egui::Key::N, false),
+        ] {
+            run_frame(&ctx, &mut app, key_press(key, true, shift));
+            assert_ne!(app.state.modal, ActiveModal::None);
+            run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
+        }
+    }
+
+    #[test]
+    fn headless_viewport_pointer_drag() {
+        let ctx = egui::Context::default();
+        let mut app = PaintApp::new();
+        let screen = Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1024.0, 768.0),
+        ));
+        let p1 = egui::pos2(260.0, 120.0);
+        let p2 = egui::pos2(275.0, 135.0);
+        run_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![
+                    egui::Event::PointerMoved(p1),
+                    egui::Event::PointerButton {
+                        pos: p1,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        run_frame(
+            &ctx,
+            &mut app,
+            egui::RawInput {
+                screen_rect: screen,
+                events: vec![
+                    egui::Event::PointerMoved(p2),
+                    egui::Event::PointerButton {
+                        pos: p2,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+    }
+
+    #[test]
+    fn headless_render_modals_confirm_and_cancel() {
+        let ctx = egui::Context::default();
+        let mut app = PaintApp::new();
+
+        app.state.modal = ActiveModal::NewCanvas {
+            width_text: "16".to_owned(),
+            height_text: "16".to_owned(),
+            error: Some("test err".to_owned()),
+        };
+        run_frame(&ctx, &mut app, egui::RawInput::default());
+        run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
+        assert_eq!(app.state.modal, ActiveModal::None);
+        assert_eq!(app.state.canvas.width(), 16);
+
+        app.state.modal = ActiveModal::ResizeCanvas {
+            width_text: "20".to_owned(),
+            height_text: "20".to_owned(),
+            error: Some("resize err".to_owned()),
+        };
+        run_frame(&ctx, &mut app, egui::RawInput::default());
+        run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
+        assert_eq!(app.state.canvas.width(), 20);
+
+        app.state.modal = ActiveModal::OpenPath {
+            path_text: "/nonexistent_crust_test.png".to_owned(),
+            error: Some("err".to_owned()),
+        };
+        run_frame(&ctx, &mut app, egui::RawInput::default());
+        run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
+        assert!(matches!(
+            app.state.modal,
+            ActiveModal::OpenPath { error: Some(_), .. }
+        ));
+        run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
+        assert_eq!(app.state.modal, ActiveModal::None);
+
+        app.state.modal = ActiveModal::SaveAsPath {
+            path_text: String::new(),
+            error: Some("err".to_owned()),
+        };
+        run_frame(&ctx, &mut app, egui::RawInput::default());
+        run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
+        assert!(matches!(
+            app.state.modal,
+            ActiveModal::SaveAsPath { error: Some(_), .. }
+        ));
+        run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
+        assert_eq!(app.state.modal, ActiveModal::None);
+    }
+}
