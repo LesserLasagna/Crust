@@ -61,3 +61,11 @@ openspec-validate:
 # Verify an OpenSpec change is complete and strictly valid before factory dispatch.
 factory-intake change:
     scripts/factory-intake {{ change }}
+
+# Run the offline feature-pipeline CLI test suite.
+test-pipeline:
+    scripts/test-feature-pipeline
+
+# Run the Crust feature-pipeline orchestrator CLI.
+feature-pipeline *args:
+    scripts/feature-pipeline {{ args }}
