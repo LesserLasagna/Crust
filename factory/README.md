@@ -27,5 +27,9 @@ Antigravity Swarm acts as the local runtime for this factory:
 3. Work items progress through `triage -> spec -> implement -> score -> handoff`
    with isolated feature branches merged into `main` only after both scorers
    approve (`>= 0.8`) and `scripts/in-container just gate` passes.
-4. Living capability specs live in `../openspec/specs/` and new feature deltas
+4. No work item may enter `implement` without passing
+   `scripts/factory-intake <change-name>` (enforcing complete `proposal.md`,
+   `design.md`, `tasks.md`, delta `specs/*/spec.md`, and
+   `openspec validate --strict`).
+5. Living capability specs live in `../openspec/specs/` and new feature deltas
    use `../openspec/changes/` validated by `scripts/openspec validate --all --strict`.

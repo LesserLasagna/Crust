@@ -1,0 +1,46 @@
+name: openspec
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openspec-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check active OpenSpec change completeness
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          for dir in openspec/changes/*/; do
+            name=$(basename "$dir")
+            [ "$name" != "archive" ] || continue
+            for artifact in proposal.md design.md tasks.md; do
+              if [ ! -s "${dir}${artifact}" ]; then
+                printf 'Missing or empty %s%s\n' "$dir" "$artifact" >&2
+                exit 1
+              fi
+            done
+            specs=("${dir}"specs/*/spec.md)
+            if [ "${#specs[@]}" -eq 0 ]; then
+              printf 'No delta specs found under %sspecs/*/spec.md\n' "$dir" >&2
+              exit 1
+            fi
+          done
+      - name: Strictly validate all OpenSpec specs and changes
+        run: npx --yes @fission-ai/openspec@2.1.1 validate --all --strict --no-interactive
