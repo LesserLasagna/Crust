@@ -1,8 +1,8 @@
 # WI-002: Headless Pixel Canvas, Drawing Tools, and Undo/Redo Core
 
-- **Status**: `pending`
+- **Status**: `done`
 - **Crates**: `crust-core`
-- **Target Branch**: `feat/canvas-core`
+- **Branch / Commit**: `feat/canvas-core` (`2ea98d3`, fast-forwarded to `main`)
 
 ## Scope
 Implement the pure-Rust headless painting engine in `crust-core` with zero GUI
@@ -37,8 +37,8 @@ dependencies so all raster logic is fast, deterministic, and thoroughly unit-tes
      new edit, and resetting on new/load canvas.
 
 ## Acceptance Criteria
-- [ ] All public types and functions documented (`missing_docs` clean).
-- [ ] Zero `unsafe`, zero panics/unwraps/unchecked indexing in non-test code.
-- [ ] Unit tests cover every tool, edge cases (out-of-bounds, 1x1 canvas, reverse
+- [x] All public types and functions documented (`missing_docs` clean).
+- [x] Zero `unsafe`, zero panics/unwraps/unchecked indexing in non-test code.
+- [x] Unit tests cover every tool, edge cases (out-of-bounds, 1x1 canvas, reverse
       drag, flood fill boundary, undo/redo capacity & truncation, resize).
-- [ ] `scripts/in-container just gate` passes cleanly.
+- [x] `scripts/in-container just gate` passes cleanly.
