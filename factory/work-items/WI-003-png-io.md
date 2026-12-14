@@ -1,8 +1,8 @@
 # WI-003: Pure-Rust PNG Load and Save
 
-- **Status**: `pending`
+- **Status**: `done`
 - **Crates**: `crust-core`
-- **Target Branch**: `feat/png-io`
+- **Branch / Commit**: `feat/png-io` (`54d6043`, fast-forwarded to `main`)
 
 ## Scope
 Add fast, pure-Rust PNG encoding and decoding to `crust-core` using the `png`
@@ -23,6 +23,6 @@ crate (MIT / Apache-2.0 compatible with `deny.toml`).
    `miniz_oxide` or deflate compression crates) is genuinely required by `png` and documented.
 
 ## Acceptance Criteria
-- [ ] Round-trip encode/decode preserves exact RGBA pixels and dimensions.
-- [ ] RGB8, Grayscale8, RGBA8, and corrupt/empty PNG inputs are tested.
-- [ ] `cargo deny --offline check bans licenses sources` and `just gate` pass.
+- [x] Round-trip encode/decode preserves exact RGBA pixels and dimensions.
+- [x] RGB8, Grayscale8, RGBA8, and corrupt/empty PNG inputs are tested.
+- [x] `cargo deny --offline check bans licenses sources` and `just gate` pass.
