@@ -25,6 +25,8 @@ pub enum Tool {
     Ellipse,
     /// Samples the pixel color under the pointer.
     Eyedropper,
+    /// Rectangular region selection and floating move.
+    Select,
 }
 
 /// Stroke thickness and fill parameters for rasterization tools.
@@ -616,7 +618,7 @@ impl Canvas {
             Tool::Line => target.draw_line(start, end, color, style),
             Tool::Rect => target.draw_rect(start, end, color, style),
             Tool::Ellipse => target.draw_ellipse(start, end, color, style),
-            Tool::Pencil | Tool::Eraser | Tool::Fill | Tool::Eyedropper => {}
+            Tool::Pencil | Tool::Eraser | Tool::Fill | Tool::Eyedropper | Tool::Select => {}
         }
     }
 

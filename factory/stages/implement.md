@@ -3,6 +3,8 @@
 Implement the work item on a dedicated feature branch created from `main`.
 
 ## Rules
+- Admission check: verify `scripts/factory-intake <change-name>` passes before
+  writing implementation code; never implement an unvalidated work item.
 - Follow the approved OpenSpec change artifacts (`openspec/changes/`), living
   capabilities (`openspec/specs/`), `docs/specs/`, and work-item criteria.
 - Obey `Cargo.lints.toml` strictly (`unsafe_code = "forbid"`, no `unwrap`,

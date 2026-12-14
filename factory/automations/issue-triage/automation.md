@@ -13,5 +13,7 @@ blueprint:
 
 When a GitHub issue receives the `factory` label in `LesserLasagna/Crust`:
 1. Dispatch `foreman` to create or link a `factory/work-items/WI-*.md` entry.
-2. Route through `triage -> spec -> implement -> score -> handoff`.
-3. Open a pull request or merge onto `main` only after both scorers score `>= 0.8`.
+2. Require a strictly validated OpenSpec change (`scripts/factory-intake <change-name>`)
+   during `spec` before entering `implement`.
+3. Route through `triage -> spec -> implement -> score -> handoff`.
+4. Open a pull request or merge onto `main` only after both scorers score `>= 0.8`.
