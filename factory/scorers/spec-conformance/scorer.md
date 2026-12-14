@@ -19,9 +19,10 @@ samplingRate: 100
 
 # Rubric
 
-Evaluate the feature branch against `docs/specs/` and `factory/work-items/`:
-1. Every public API, tool, error type, and UI control specified in the work item
-   is implemented as designed.
+Evaluate the feature branch against `openspec/specs/`, `openspec/changes/`,
+`docs/specs/`, and `factory/work-items/`:
+1. Every public API, tool, error type, and UI control specified in the OpenSpec
+   scenarios and work item is implemented as designed.
 2. Edge cases (bounds, empty/zero-area shapes, flood-fill termination, undo/redo
    truncation, corrupt PNG errors) have explicit passing unit tests.
 3. No features outside the minimal Paint feature set were bolted on unrequested.

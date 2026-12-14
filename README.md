@@ -16,6 +16,8 @@ interface modeled after classic Paint:
 - `factory/` — declarative software factory following the
   [Open Factory Spec](https://github.com/warpdotdev/open-factory-spec)
   (`schemaVersion: "0.1"`).
+- `openspec/` — living OpenSpec capability specifications (`openspec/specs/`)
+  and change workflow configuration (`openspec/config.yaml`).
 
 ## Development
 
@@ -24,6 +26,7 @@ All quality checks run inside the pinned `rust-devcontainer` environment:
 ```sh
 scripts/in-container just preflight
 scripts/in-container just gate
+scripts/openspec validate --all --strict --no-interactive
 ```
 
 Run the application:

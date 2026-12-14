@@ -1,12 +1,14 @@
 # Stage: Spec
 
-Produce a concise, unambiguous technical specification under `docs/specs/` for
-the work item before any implementation begins.
+Produce an OpenSpec change proposal under `openspec/changes/<change-name>/`
+(plus any supplementary Rust API detail in `docs/specs/`) before implementation
+begins.
 
 ## Requirements
-- Define exact public types, function signatures, error variants, and invariants.
-- Specify edge cases (zero-size inputs, out-of-bounds coordinates, history caps,
-  unsupported pixel formats).
-- Define concrete unit and integration tests required to verify behavior and
+- Author `proposal.md`, delta `specs/<capability>/spec.md`, `design.md`, and
+  `tasks.md` following `openspec/config.yaml`.
+- Use `### Requirement: <name>` (`SHALL`/`MUST`, <= 500 characters) and
+  `#### Scenario: <name>` (`GIVEN`/`WHEN`/`THEN`) in every spec file.
+- Define exact public types, error variants, edge cases, and test plans that
   maintain the >=90% line-coverage floor in `just gate`.
-- Keep designs minimal, idiomatic Rust 2024, and free of `unsafe` code.
+- Validate strictly with `scripts/openspec validate --all --strict --no-interactive`.

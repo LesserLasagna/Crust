@@ -3,7 +3,8 @@
 Implement the work item on a dedicated feature branch created from `main`.
 
 ## Rules
-- Follow the approved spec in `docs/specs/` and the work item acceptance criteria.
+- Follow the approved OpenSpec change artifacts (`openspec/changes/`), living
+  capabilities (`openspec/specs/`), `docs/specs/`, and work-item criteria.
 - Obey `Cargo.lints.toml` strictly (`unsafe_code = "forbid"`, no `unwrap`,
   `expect`, `panic`, `todo`, `dbg!`, `println!`, `eprintln!`, or unchecked
   indexing/slicing `[i]` in non-test code; document every public item).
