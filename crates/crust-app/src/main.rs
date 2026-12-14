@@ -1,10 +1,6 @@
 //! Desktop GUI entry point for Crust.
 
-mod app;
-mod state;
-mod theme;
-
-use app::PaintApp;
+use crust_app::PaintApp;
 use eframe::egui;
 
 fn native_options() -> eframe::NativeOptions {
@@ -18,11 +14,16 @@ fn native_options() -> eframe::NativeOptions {
 }
 
 fn main() -> eframe::Result {
-    eframe::run_native(
-        "Crust",
-        native_options(),
-        Box::new(|cc| Ok(Box::new(PaintApp::new_with_ctx(&cc.egui_ctx)))),
-    )
+    crust_app::telemetry::initialize();
+    let result = crust_app::telemetry::run(|| {
+        eframe::run_native(
+            "Crust",
+            native_options(),
+            Box::new(|cc| Ok(Box::new(PaintApp::new_with_ctx(&cc.egui_ctx)))),
+        )
+    });
+    crust_app::telemetry::shutdown();
+    result
 }
 
 #[cfg(test)]

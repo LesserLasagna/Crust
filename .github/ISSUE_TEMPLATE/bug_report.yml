@@ -1,0 +1,71 @@
+name: Bug report
+description: Something in Crust behaves wrongly, crashes or corrupts an image.
+title: "bug: "
+labels: ["type: bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Please give enough detail that someone (or an agent)
+        can reproduce the problem without asking follow-up questions.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: The behaviour you saw, including any error text in the status bar.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Numbered steps from launching Crust. Include the tool, brush size and canvas size.
+      placeholder: |
+        1. cargo run --release -p crust-app
+        2. Select the Fill tool (G)
+        3. Click inside the canvas
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - core (canvas, drawing tools, history)
+        - io (PNG load/save)
+        - ui (window, panels, shortcuts)
+        - telemetry (logging, crash reports, analytics)
+        - build / CI
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Crust version or commit
+      placeholder: v0.1.0 or f292f24
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system and display server
+      placeholder: Arch Linux, Wayland (Hyprland)
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Run with `CRUST_LOG=debug` and paste the relevant lines. Paths under your home directory are already redacted to `~`.
+      render: text
+  - type: input
+    id: sentry
+    attributes:
+      label: Sentry event or session ID (optional)
+      description: Printed in the log line `session started` when telemetry is enabled.

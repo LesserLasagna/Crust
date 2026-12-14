@@ -1,0 +1,303 @@
+//! Explicitly consented, content-free application telemetry.
+
+pub use crate::logging::RedactingWriter;
+use crate::{
+    analytics::Worker,
+    flags::{self, Flag},
+};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+/// Telemetry configuration. Missing or unrecognized consent disables everything.
+#[derive(Default)]
+pub struct Config {
+    consent: bool,
+    session: uuid::Uuid,
+    analytics: Option<(String, String)>,
+    dsn: Option<sentry::types::Dsn>,
+}
+
+impl Config {
+    /// Reads settings without mutating the process environment.
+    #[must_use]
+    pub fn from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> Self {
+        let consent = lookup("CRUST_TELEMETRY").as_deref() == Some("1");
+        let session = uuid::Uuid::new_v4();
+        let analytics = if consent && flags::enabled(Flag::Analytics, session, &mut lookup) {
+            let host = lookup("CRUST_POSTHOG_HOST")
+                .unwrap_or_else(|| "https://us.i.posthog.com".to_owned());
+            let valid_host = host.starts_with("https://")
+                || host
+                    .strip_prefix("http://127.0.0.1:")
+                    .is_some_and(|port| port.parse::<u16>().is_ok());
+            lookup("CRUST_POSTHOG_KEY")
+                .filter(|key| !key.is_empty() && valid_host)
+                .map(|key| (host, key))
+        } else {
+            None
+        };
+        Self {
+            consent,
+            session,
+            analytics,
+            dsn: consent
+                .then(|| lookup("CRUST_SENTRY_DSN").and_then(|value| value.parse().ok()))
+                .flatten(),
+        }
+    }
+
+    /// Whether the user explicitly consented to outbound telemetry.
+    #[must_use]
+    pub const fn enabled(&self) -> bool {
+        self.consent
+    }
+
+    /// Builds privacy-restricted SDK options only with consent and a valid DSN.
+    #[must_use]
+    pub fn sentry_options(&self) -> Option<sentry::ClientOptions> {
+        let session = self.session.to_string();
+        Some(
+            sentry::ClientOptions::new()
+                .dsn(&self.dsn.as_ref()?.to_string())
+                .release(concat!("crust@", env!("CARGO_PKG_VERSION")))
+                .environment("desktop")
+                .server_name("crust-desktop")
+                .default_integrations(false)
+                .add_integration(sentry::integrations::panic::PanicIntegration::default())
+                .send_default_pii(false)
+                .max_breadcrumbs(0)
+                .traces_sample_rate(0.1)
+                .shutdown_timeout(Duration::from_secs(2))
+                .before_send(move |event| {
+                    let unhandled = event.exception.iter().any(|exception| {
+                        exception
+                            .mechanism
+                            .as_ref()
+                            .is_some_and(|mechanism| mechanism.handled == Some(false))
+                    });
+                    let mut clean = sentry::protocol::Event {
+                        event_id: event.event_id,
+                        timestamp: event.timestamp,
+                        level: event.level,
+                        message: Some("application failure".to_owned()),
+                        release: Some(concat!("crust@", env!("CARGO_PKG_VERSION")).into()),
+                        environment: Some("desktop".into()),
+                        ..Default::default()
+                    };
+                    if unhandled {
+                        clean.exception = vec![sentry::protocol::Exception {
+                            ty: "Panic".to_owned(),
+                            mechanism: Some(sentry::protocol::Mechanism {
+                                handled: Some(false),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }]
+                        .into();
+                    }
+                    clean.tags.insert("session_id".to_owned(), session.clone());
+                    if let Some(operation) = event
+                        .tags
+                        .get("operation")
+                        .filter(|name| matches!(name.as_str(), "save" | "open" | "tool"))
+                    {
+                        clean.tags.insert("operation".to_owned(), operation.clone());
+                    }
+                    Some(clean)
+                })
+                .before_send_log(|mut log| {
+                    "application activity".clone_into(&mut log.body);
+                    log.attributes.clear();
+                    Some(log)
+                })
+                .before_send_metric(|mut metric| {
+                    metric
+                        .attributes
+                        .retain(|key, _| matches!(key.as_ref(), "operation" | "success"));
+                    Some(metric)
+                }),
+        )
+    }
+}
+
+/// Closed vocabulary prevents paths, drawing content, or arbitrary text in events.
+#[derive(Clone, Copy, Debug)]
+pub enum Event {
+    /// Saving a PNG document.
+    Save,
+    /// Opening a PNG document.
+    Open,
+    /// Selecting a drawing tool.
+    Tool,
+}
+
+impl Event {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Save => "save",
+            Self::Open => "open",
+            Self::Tool => "tool",
+        }
+    }
+}
+
+/// Owns telemetry resources for one application session.
+pub struct Telemetry {
+    session: uuid::Uuid,
+    analytics: Option<Worker>,
+    key: String,
+    hub: Option<Arc<sentry::Hub>>,
+}
+
+impl Telemetry {
+    /// Starts a telemetry session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a background worker cannot start.
+    pub fn new(config: Config) -> std::io::Result<Self> {
+        let hub = config.sentry_options().map(|options| {
+            let client = Arc::new(sentry::Client::from(sentry::apply_defaults(options)));
+            let hub = Arc::new(sentry::Hub::new(
+                Some(client),
+                Arc::new(sentry::Scope::default()),
+            ));
+            hub.start_session();
+            hub
+        });
+        let (analytics, key) = if let Some((host, key)) = config.analytics {
+            (Some(Worker::new(host)?), key)
+        } else {
+            (None, String::new())
+        };
+        tracing::info!(session_id = %config.session, telemetry = config.consent, "session started");
+        Ok(Self {
+            session: config.session,
+            analytics,
+            key,
+            hub,
+        })
+    }
+
+    /// Records a content-free operation result.
+    pub fn record(&self, event: Event, success: bool, elapsed: Duration) {
+        let event = event.name();
+        tracing::info!(
+            operation = event,
+            success,
+            duration_ms = elapsed.as_secs_f64() * 1000.0,
+            "operation completed"
+        );
+        if let Some(hub) = &self.hub {
+            sentry::Hub::run(Arc::clone(hub), || {
+                sentry::metrics::counter("crust.operations", 1)
+                    .attribute("operation", event)
+                    .attribute("success", success)
+                    .capture();
+                sentry::metrics::distribution(
+                    "crust.operation.duration",
+                    elapsed.as_secs_f64() * 1000.0,
+                )
+                .unit(sentry::protocol::Unit::Millisecond)
+                .attribute("operation", event)
+                .capture();
+                let now = std::time::SystemTime::now();
+                let transaction = sentry::start_transaction_with_timestamp(
+                    sentry::TransactionContext::new(event, "desktop.operation"),
+                    now.checked_sub(elapsed).unwrap_or(now),
+                );
+                transaction.finish();
+                if !success {
+                    sentry::with_scope(
+                        |scope| scope.set_tag("operation", event),
+                        || {
+                            sentry::capture_message("application failure", sentry::Level::Error);
+                        },
+                    );
+                }
+            });
+        }
+        if let Some(worker) = &self.analytics {
+            worker.record(
+                serde_json::json!({
+                    "api_key": self.key,
+                    "event": event,
+                    "properties": {
+                        "distinct_id": self.session.to_string(),
+                        "$process_person_profile": false,
+                        "$geoip_disable": true,
+                        "success": success,
+                        "duration_ms": elapsed.as_secs_f64() * 1000.0,
+                        "release": env!("CARGO_PKG_VERSION")
+                    }
+                })
+                .to_string(),
+            );
+        }
+    }
+
+    /// Waits at most `timeout` for queued events.
+    #[must_use]
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let started = std::time::Instant::now();
+        let analytics = self
+            .analytics
+            .as_ref()
+            .is_none_or(|worker| worker.flush(timeout));
+        let sentry = self
+            .hub
+            .as_ref()
+            .and_then(|hub| hub.client())
+            .is_none_or(|client| client.flush(Some(timeout.saturating_sub(started.elapsed()))));
+        analytics && sentry
+    }
+}
+
+impl Drop for Telemetry {
+    fn drop(&mut self) {
+        if let Some(hub) = &self.hub {
+            hub.end_session();
+            if let Some(client) = hub.client() {
+                client.close(Some(Duration::from_secs(2)));
+            }
+        }
+    }
+}
+
+static GLOBAL: OnceLock<Telemetry> = OnceLock::new();
+
+/// Initializes process telemetry once. Configuration errors leave the app usable.
+pub fn initialize() {
+    crate::logging::initialize();
+    if let Ok(telemetry) = Telemetry::new(Config::from_lookup(|key| std::env::var(key).ok())) {
+        let _ = GLOBAL.set(telemetry);
+    } else {
+        tracing::warn!("telemetry initialization failed");
+    }
+}
+
+/// Runs the desktop event loop with its session's Sentry hub.
+pub fn run<T>(operation: impl FnOnce() -> T) -> T {
+    if let Some(hub) = GLOBAL.get().and_then(|telemetry| telemetry.hub.as_ref()) {
+        sentry::Hub::run(Arc::clone(hub), operation)
+    } else {
+        operation()
+    }
+}
+
+/// Records an operation in the process session, if initialized.
+pub fn record(event: Event, success: bool, elapsed: Duration) {
+    if let Some(telemetry) = GLOBAL.get() {
+        telemetry.record(event, success, elapsed);
+    }
+}
+
+/// Flushes queued events with a bounded wait before process exit.
+pub fn shutdown() {
+    if let Some(telemetry) = GLOBAL.get() {
+        if let Some(hub) = &telemetry.hub {
+            hub.end_session();
+        }
+        let _ = telemetry.flush(Duration::from_secs(2));
+    }
+}

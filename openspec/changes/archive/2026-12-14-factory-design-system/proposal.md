@@ -4,7 +4,8 @@
 
 GitHub Issue #8 requests aligning Crust with the **Factory UI** design system
 (`forge` theme over `nocturne` base, dark-only) documented in
-`LesserLasagna/foundry` (`docs/design-system.md`) so Crust shares the exact
+[Foundry's design-system documentation](https://github.com/LesserLasagna/foundry/blob/main/docs/design-system.md)
+so Crust shares the exact
 surfaces, hairlines, accent tokens, geometry, and terse status vocabulary of the
 rest of the Foundry/agent-factory ecosystem.
 

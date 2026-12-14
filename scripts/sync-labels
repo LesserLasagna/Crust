@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Create or update the repository's labels from .github/labels.tsv.
+#
+#   scripts/sync-labels [OWNER/REPO]
+#
+# Needs an authenticated gh. Existing labels with the same name are updated
+# (--force); labels absent from the file are left alone.
+set -euo pipefail
+cd "$(dirname "$0")/.." || exit 2
+
+repo=${1:-}
+args=()
+[ -z "$repo" ] || args=(--repo "$repo")
+
+while IFS=$'\t' read -r name color description; do
+  case "$name" in '' | '#'*) continue ;; esac
+  gh label create "$name" --color "$color" --description "$description" --force "${args[@]}"
+done <.github/labels.tsv

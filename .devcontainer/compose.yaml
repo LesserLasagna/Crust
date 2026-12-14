@@ -86,6 +86,7 @@ services:
       # workspace's own crates, never trusting a build of another tree.
       GATE_SNAPSHOT: ${GATE_SNAPSHOT:-0}
       GATE_KEEP_GOING: ${GATE_KEEP_GOING:-0}
+      GATE_REPORTS_DIR: /reports
       KIT_DRIFT: ${KIT_DRIFT:-warn}
     volumes:
       - type: bind
@@ -94,6 +95,11 @@ services:
         read_only: true
       - cargo-home:/cache/cargo
       - gate-target:/cache/target
+      # The gate's reports (JUnit, coverage, timings, summary.md), the one
+      # writable path: scripts/in-container creates it as the host user.
+      - type: bind
+        source: ${RDC_REPORTS:-../.reports}
+        target: /reports
     command: ["just", "gate"]
 
   rust-lsp:

@@ -1,0 +1,9 @@
+# Owners review every change to the paths below. The last matching rule wins.
+* @LesserLasagna
+
+# The gate, CI and the dependency policy decide what may merge.
+/scripts/ @LesserLasagna
+/.github/ @LesserLasagna
+/deny.toml @LesserLasagna
+/clippy.toml @LesserLasagna
+/Cargo.lints.toml @LesserLasagna
