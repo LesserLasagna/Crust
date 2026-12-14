@@ -9,10 +9,10 @@ fn tool_selection_updates_the_status_bar() {
     let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
     harness.get_by_label("Eraser").click();
     harness.run();
-    harness.get_by_label("(-, -) | 800x600 | Eraser (1 px) | 100% | Untitled");
+    harness.get_by_label("(-, -) · 800x600 · Eraser (1 px) · 100% · Untitled · ");
     harness.key_press(Key::B);
     harness.run();
-    harness.get_by_label("(-, -) | 800x600 | Pencil (1 px) | 100% | Untitled");
+    harness.get_by_label("(-, -) · 800x600 · Pencil (1 px) · 100% · Untitled · ");
 }
 
 #[test]

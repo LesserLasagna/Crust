@@ -10,4 +10,5 @@ capabilities in `openspec/specs/`, and repository state (`Cargo.toml`,
   against `deny.toml`.
 - Key risks (e.g., `Cargo.lints.toml` strictness, headless coverage floor,
   C-library avoidance inside `rust-devcontainer`).
-- Routing recommendation: `spec` or `implement`.
+- Assigned OpenSpec change slug; always routes to `spec` (no work item may
+  bypass `spec` directly into `implement`).
