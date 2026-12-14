@@ -9,6 +9,7 @@ description = "Headless pixel canvas, drawing tools, undo history, and PNG I/O f
 publish = false
 
 [dependencies]
+png.workspace = true
 
 [lints]
 workspace = true

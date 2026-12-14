@@ -11,6 +11,7 @@ repository = "https://github.com/LesserLasagna/Crust"
 
 [workspace.dependencies]
 crust-core = { path = "crates/crust-core" }
+png = "0.18.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
