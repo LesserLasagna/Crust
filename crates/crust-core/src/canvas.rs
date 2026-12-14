@@ -85,7 +85,7 @@ pub struct Canvas {
 
 impl Canvas {
     /// Computes the exact RGBA byte count for `width x height`, rejecting zero or overflowing sizes.
-    fn checked_byte_len(width: u32, height: u32) -> Result<usize, CanvasError> {
+    pub(crate) fn checked_byte_len(width: u32, height: u32) -> Result<usize, CanvasError> {
         if width == 0 || height == 0 {
             return Err(CanvasError::ZeroDimension { width, height });
         }
@@ -181,6 +181,20 @@ impl Canvas {
     #[must_use]
     pub(crate) fn into_rgba(self) -> Vec<u8> {
         self.pixels
+    }
+
+    /// Returns mutable access to the underlying RGBA8 pixel buffer.
+    #[must_use]
+    pub(crate) fn pixels_mut(&mut self) -> &mut [u8] {
+        &mut self.pixels
+    }
+
+    /// Replaces the canvas dimensions and pixel buffer, marking the canvas dirty.
+    pub(crate) fn replace_rgba(&mut self, width: u32, height: u32, pixels: Vec<u8>) {
+        self.width = width;
+        self.height = height;
+        self.pixels = pixels;
+        self.dirty = true;
     }
 
     /// Returns `true` when `(x, y)` lies inside `[0, width) x [0, height)`.
