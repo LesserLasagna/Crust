@@ -4,6 +4,8 @@ on:
   workflow_run:
     workflows: [gate]
     types: [completed]
+  # Manual run: exercises the same issue path; close the issue it opens.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,9 +18,10 @@ concurrency:
 jobs:
   alert:
     if: >-
+      github.event_name == 'workflow_dispatch' || (
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.conclusion == 'failure'
+      github.event.workflow_run.conclusion == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -26,12 +29,17 @@ jobs:
         with:
           script: |
             const {owner, repo} = context.repo;
-            const title = "Gate failing on main";
+            const test = context.eventName === "workflow_dispatch";
+            const title = test ? "Gate failure alert test" : "Gate failing on main";
             const issues = await github.paginate(github.rest.issues.listForRepo, {
               owner, repo, state: "open", creator: "github-actions[bot]", per_page: 100
             });
-            const run = context.payload.workflow_run;
-            const body = `The required gate failed on main.\n\n` +
+            const run = context.payload.workflow_run ?? {
+              run_number: context.runNumber,
+              html_url: `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`
+            };
+            const body = (test ? "Manual test of the gate failure alert; close this issue.\n\n" :
+              `The required gate failed on main.\n\n`) +
               `[Inspect run ${run.run_number}](${run.html_url}).\n\n` +
               "Follow docs/runbooks/operations.md. Close this issue after a repaired revision passes.";
             const existing = issues.find(issue => issue.title === title && !issue.pull_request);
