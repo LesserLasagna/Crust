@@ -1,8 +1,29 @@
 //! User-facing GUI checks through the rendered accessibility tree.
 
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use crust_app::PaintApp;
 use eframe::egui::{Event, Key, Modifiers};
 use egui_kittest::{Harness, kittest::Queryable};
+
+fn unique_temp_png(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    std::env::temp_dir().join(format!(
+        "crust_gui_{name}_{}_{nanos}.png",
+        std::process::id()
+    ))
+}
+
+fn mark_dirty_via_menu(harness: &mut Harness<'_, PaintApp>) {
+    harness.get_by_label("Edit").click();
+    harness.run();
+    harness.get_by_label("Clear Canvas").click();
+    harness.run();
+    harness.get_by_label("◆ modified");
+}
 
 #[test]
 fn tool_selection_updates_the_status_bar() {
@@ -58,4 +79,76 @@ fn opening_a_dialog_focuses_its_first_text_field() {
         harness.get_by_label("Width:").value().as_deref(),
         Some("8004")
     );
+}
+
+#[test]
+fn unsaved_changes_modal_cancel_and_discard_flow() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    mark_dirty_via_menu(&mut harness);
+
+    // Ctrl+N opens ConfirmUnsaved; Cancel preserves dirty state and suppresses New Canvas
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    harness.run();
+    harness.get_by_label("Unsaved Changes");
+    harness.get_by_label("Save");
+    harness.get_by_label("Discard");
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert!(harness.query_by_label("Unsaved Changes").is_none());
+    assert!(harness.query_by_label("New Canvas").is_none());
+    harness.get_by_label("◆ modified");
+
+    // Ctrl+O opens ConfirmUnsaved; Discard proceeds to Open PNG
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::O);
+    harness.run();
+    harness.get_by_label("Unsaved Changes");
+    harness.get_by_label("Discard").click();
+    harness.run();
+    assert!(harness.query_by_label("Unsaved Changes").is_none());
+    harness.get_by_label("Open PNG");
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    // File -> Quit opens ConfirmUnsaved; Discard closes modal and triggers quit
+    harness.get_by_label("File").click();
+    harness.run();
+    harness.get_by_label("Quit").click();
+    harness.run();
+    harness.get_by_label("Unsaved Changes");
+    harness.get_by_label("Discard").click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Unsaved Changes").is_none());
+}
+
+#[test]
+fn unsaved_changes_save_routes_through_save_as_with_focus_and_continues() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    mark_dirty_via_menu(&mut harness);
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    harness.run();
+    harness.get_by_label("Unsaved Changes");
+    harness.get_by_label("Save").click();
+    harness.run();
+    harness.get_by_label("Save PNG As");
+
+    // Verify transitioning from ConfirmUnsaved -> SaveAsPath automatically focuses the path field
+    harness.event(Event::Text("_focused".to_owned()));
+    harness.run();
+    assert_eq!(
+        harness.get_by_label("PNG file path:").value().as_deref(),
+        Some("untitled.png_focused")
+    );
+
+    let path = unique_temp_png("unsaved_save_continue");
+    harness
+        .get_by_label("PNG file path:")
+        .set_text_value_accesskit(&path.display().to_string());
+    harness.run();
+
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert!(path.exists());
+    harness.get_by_label("New Canvas");
+    assert!(std::fs::remove_file(&path).is_ok());
 }
