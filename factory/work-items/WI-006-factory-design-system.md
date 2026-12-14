@@ -1,10 +1,10 @@
 # WI-006: Factory UI Design System (`forge` over `nocturne`)
 
-- **Status**: `ready`
+- **Status**: `done`
 - **GitHub Issue**: `#8` (`feat(ui): apply Factory UI design system (forge over nocturne)`)
-- **OpenSpec Change**: [`openspec/changes/factory-design-system/`](../../openspec/changes/factory-design-system/proposal.md)
+- **OpenSpec Change**: Archived from `openspec/changes/factory-design-system/` into `openspec/specs/`
 - **Crates**: `crust-app`
-- **Target Branch**: `feat/factory-design-system`
+- **Branch / Commit**: `feat/factory-design-system` (`1d3fb8f`)
 
 ## Admission Prerequisite
 Must pass the factory OpenSpec admission gate before entering `implement`:
@@ -19,7 +19,7 @@ Apply the Factory UI design system (`forge` over `nocturne`, dark-only) to
 glyph-with-word state indicators (`◆ modified` / `✔ clean`).
 
 ## Acceptance Criteria
-- [ ] `scripts/factory-intake factory-design-system` exits `0`.
-- [ ] All requirements and scenarios in `openspec/changes/factory-design-system/specs/paint-ui/spec.md` are implemented and unit-tested.
-- [ ] `scripts/in-container --no-fetch just gate` passes cleanly (`>= 90%` coverage).
-- [ ] OpenSpec change archived into `openspec/specs/` on handoff.
+- [x] `scripts/factory-intake factory-design-system` exits `0`.
+- [x] All requirements and scenarios in `openspec/changes/factory-design-system/specs/paint-ui/spec.md` are implemented and unit-tested.
+- [x] `scripts/in-container --no-fetch just gate` passes cleanly (`>= 90%` coverage).
+- [x] OpenSpec change archived into `openspec/specs/` on handoff.

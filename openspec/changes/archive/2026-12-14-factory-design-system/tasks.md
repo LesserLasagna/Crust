@@ -11,4 +11,4 @@
 ## 3. Verification & OpenSpec Archive
 - [x] Verify `scripts/factory-intake factory-design-system` passes.
 - [x] Verify `scripts/in-container --no-fetch just gate` prints `gate: PASSED, every step ran` (>= 90% coverage) and `cargo build --release --locked --offline -p crust-app` succeeds.
-- [ ] On handoff, archive `factory-design-system` into `openspec/specs/` via `scripts/openspec archive factory-design-system --yes` and mark `WI-006` done.
+- [x] On handoff, archive `factory-design-system` into `openspec/specs/` via `scripts/openspec archive factory-design-system --yes` and mark `WI-006` done.
