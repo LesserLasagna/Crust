@@ -33,6 +33,26 @@ there is no persistent queue to recover.
 
 ## Releases and rollback
 
+### Release cadence
+
+Crust follows a regular **biweekly** release cadence for planned minor and patch
+releases (or whenever a planned milestone completes), plus ad-hoc patch releases
+for critical regressions or security fixes.
+
+### Cutting the next release
+
+1. Verify `[workspace.package].version` in `Cargo.toml` matches the target
+   `vX.Y.Z` tag (`.github/workflows/release.yml` enforces an exact match).
+2. Confirm `main` is up to date and passes `scripts/in-container --no-fetch just gate`.
+3. Create and push an annotated tag on `main`:
+   `git tag -a vX.Y.Z -m "Release vX.Y.Z" && git push origin vX.Y.Z`.
+4. Wait for the `Draft release` workflow to verify the gate, build the Linux
+   artifact (`crust-linux-x86_64.tar.gz` and `SHA256SUMS`), generate changelog
+   notes with `git-cliff`, and create the draft release.
+5. Inspect the draft release notes and assets, run the automated and native
+   desktop QA checks in [QA](../qa.md), then publish with
+   `gh release edit vX.Y.Z --draft=false`.
+
 The release workflow verifies the gate before creating a draft release.
 Review its generated changelog and artifact, run desktop QA, then explicitly
 publish it. Draft releases are not automatically promoted to stable.
