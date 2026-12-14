@@ -8,7 +8,8 @@ use crate::state::{
     ShortcutCommand, tool_label,
 };
 
-const TOOLS: [Tool; 7] = [
+const TOOLS: [Tool; 8] = [
+    Tool::Select,
     Tool::Pencil,
     Tool::Eraser,
     Tool::Fill,
@@ -115,6 +116,15 @@ impl PaintApp {
                 if i.key_pressed(egui::Key::N) {
                     return Some(ShortcutCommand::New);
                 }
+                if i.key_pressed(egui::Key::X) {
+                    return Some(ShortcutCommand::Cut);
+                }
+                if i.key_pressed(egui::Key::C) {
+                    return Some(ShortcutCommand::Copy);
+                }
+                if i.key_pressed(egui::Key::V) {
+                    return Some(ShortcutCommand::Paste);
+                }
                 if i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus) {
                     return Some(ShortcutCommand::ZoomIn);
                 }
@@ -141,6 +151,12 @@ impl PaintApp {
                 Some(ShortcutCommand::SelectTool(Tool::Ellipse))
             } else if i.key_pressed(egui::Key::I) {
                 Some(ShortcutCommand::SelectTool(Tool::Eyedropper))
+            } else if i.key_pressed(egui::Key::S) {
+                Some(ShortcutCommand::SelectTool(Tool::Select))
+            } else if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
+                Some(ShortcutCommand::DeleteSelection)
+            } else if i.key_pressed(egui::Key::Enter) {
+                Some(ShortcutCommand::ConfirmSelection)
             } else if i.key_pressed(egui::Key::OpenBracket) {
                 Some(ShortcutCommand::DecreaseBrushSize)
             } else if i.key_pressed(egui::Key::CloseBracket) {
@@ -155,61 +171,105 @@ impl PaintApp {
         }
     }
 
+    fn ui_file_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("File", |ui| {
+            if ui.button("New... (Ctrl+N)").clicked() {
+                self.state.open_new_modal();
+                ui.close();
+            }
+            if ui.button("Open... (Ctrl+O)").clicked() {
+                self.state.open_load_modal();
+                ui.close();
+            }
+            if ui.button("Save (Ctrl+S)").clicked() {
+                self.state.save();
+                ui.close();
+            }
+            if ui.button("Save As... (Ctrl+Shift+S)").clicked() {
+                self.state.open_save_as_modal();
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Quit").clicked() {
+                self.state.should_quit = true;
+                ui.close();
+            }
+        });
+    }
+
+    fn ui_edit_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Edit", |ui| {
+            let can_undo = self.state.history.can_undo();
+            if ui
+                .add_enabled(can_undo, egui::Button::new("Undo (Ctrl+Z)"))
+                .clicked()
+            {
+                let _ = self.state.undo();
+                ui.close();
+            }
+            let can_redo = self.state.history.can_redo();
+            if ui
+                .add_enabled(can_redo, egui::Button::new("Redo (Ctrl+Y)"))
+                .clicked()
+            {
+                let _ = self.state.redo();
+                ui.close();
+            }
+            ui.separator();
+            let has_selection = self.state.selection.is_some();
+            let has_clipboard = self.state.clipboard.is_some();
+            if ui
+                .add_enabled(has_selection, egui::Button::new("Cut (Ctrl+X)"))
+                .clicked()
+            {
+                self.state.cut_selection();
+                ui.close();
+            }
+            if ui
+                .add_enabled(has_selection, egui::Button::new("Copy (Ctrl+C)"))
+                .clicked()
+            {
+                self.state.copy_selection();
+                ui.close();
+            }
+            if ui
+                .add_enabled(has_clipboard, egui::Button::new("Paste (Ctrl+V)"))
+                .clicked()
+            {
+                self.state.paste_selection();
+                ui.close();
+            }
+            if ui
+                .add_enabled(has_selection, egui::Button::new("Delete (Del)"))
+                .clicked()
+            {
+                self.state.delete_selection();
+                ui.close();
+            }
+            if ui
+                .add_enabled(has_selection, egui::Button::new("Crop to Selection"))
+                .clicked()
+            {
+                self.state.crop_to_selection();
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Clear Canvas").clicked() {
+                self.state.clear_canvas();
+                ui.close();
+            }
+            if ui.button("Resize...").clicked() {
+                self.state.open_resize_modal();
+                ui.close();
+            }
+        });
+    }
+
     fn ui_menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("menu_bar").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("File", |ui| {
-                    if ui.button("New... (Ctrl+N)").clicked() {
-                        self.state.open_new_modal();
-                        ui.close();
-                    }
-                    if ui.button("Open... (Ctrl+O)").clicked() {
-                        self.state.open_load_modal();
-                        ui.close();
-                    }
-                    if ui.button("Save (Ctrl+S)").clicked() {
-                        self.state.save();
-                        ui.close();
-                    }
-                    if ui.button("Save As... (Ctrl+Shift+S)").clicked() {
-                        self.state.open_save_as_modal();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Quit").clicked() {
-                        self.state.should_quit = true;
-                        ui.close();
-                    }
-                });
-
-                ui.menu_button("Edit", |ui| {
-                    let can_undo = self.state.history.can_undo();
-                    if ui
-                        .add_enabled(can_undo, egui::Button::new("Undo (Ctrl+Z)"))
-                        .clicked()
-                    {
-                        let _ = self.state.undo();
-                        ui.close();
-                    }
-                    let can_redo = self.state.history.can_redo();
-                    if ui
-                        .add_enabled(can_redo, egui::Button::new("Redo (Ctrl+Y)"))
-                        .clicked()
-                    {
-                        let _ = self.state.redo();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Clear Canvas").clicked() {
-                        self.state.clear_canvas();
-                        ui.close();
-                    }
-                    if ui.button("Resize...").clicked() {
-                        self.state.open_resize_modal();
-                        ui.close();
-                    }
-                });
-
+                self.ui_file_menu(ui);
+                self.ui_edit_menu(ui);
                 ui.menu_button("View", |ui| {
                     if ui.button("Zoom In (Ctrl+=)").clicked() {
                         self.state.zoom_in();
@@ -366,6 +426,34 @@ impl PaintApp {
                     );
                 }
 
+                if let Some((sx, sy, sw, sh)) = self.state.selection_outline_rect() {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "canvas coordinates and selection sizes fit within f32 precision"
+                    )]
+                    let (min_x, min_y, max_x, max_y) = (
+                        (sx as f32).mul_add(self.state.zoom, rect.min.x),
+                        (sy as f32).mul_add(self.state.zoom, rect.min.y),
+                        ((sx + i64::from(sw)) as f32).mul_add(self.state.zoom, rect.min.x),
+                        ((sy + i64::from(sh)) as f32).mul_add(self.state.zoom, rect.min.y),
+                    );
+                    let tl = egui::pos2(min_x, min_y);
+                    let tr = egui::pos2(max_x, min_y);
+                    let br = egui::pos2(max_x, max_y);
+                    let bl = egui::pos2(min_x, max_y);
+                    let outline = [tl, tr, br, bl, tl];
+                    painter.add(egui::Shape::line(
+                        outline.to_vec(),
+                        egui::Stroke::new(1.0, egui::Color32::WHITE),
+                    ));
+                    painter.add(egui::Shape::dashed_line(
+                        &outline,
+                        egui::Stroke::new(1.0, egui::Color32::BLACK),
+                        4.0,
+                        4.0,
+                    ));
+                }
+
                 let point = response
                     .hover_pos()
                     .or_else(|| response.interact_pointer_pos())
@@ -376,14 +464,22 @@ impl PaintApp {
                 self.state.set_cursor_pos(point);
 
                 if let Some(p) = point {
-                    if response.drag_started_by(egui::PointerButton::Primary)
-                        || response.clicked_by(egui::PointerButton::Primary)
-                    {
+                    if response.drag_started_by(egui::PointerButton::Primary) {
                         self.state.begin_stroke(p, PointerButton::Primary);
-                    } else if response.drag_started_by(egui::PointerButton::Secondary)
-                        || response.clicked_by(egui::PointerButton::Secondary)
-                    {
+                    } else if response.clicked_by(egui::PointerButton::Primary) {
+                        if self.state.tool == Tool::Select {
+                            if !self.state.selection_contains(p) {
+                                self.state.commit_floating_selection();
+                            }
+                        } else {
+                            self.state.begin_stroke(p, PointerButton::Primary);
+                            self.state.end_stroke();
+                        }
+                    } else if response.drag_started_by(egui::PointerButton::Secondary) {
                         self.state.begin_stroke(p, PointerButton::Secondary);
+                    } else if response.clicked_by(egui::PointerButton::Secondary) {
+                        self.state.begin_stroke(p, PointerButton::Secondary);
+                        self.state.end_stroke();
                     } else if response.dragged() {
                         self.state.continue_stroke(p);
                     }
@@ -573,6 +669,7 @@ mod tests {
             (egui::Key::R, Tool::Rect),
             (egui::Key::O, Tool::Ellipse),
             (egui::Key::I, Tool::Eyedropper),
+            (egui::Key::S, Tool::Select),
             (egui::Key::B, Tool::Pencil),
         ] {
             run_frame(&ctx, &mut app, key_press(key, false, false));
@@ -710,5 +807,49 @@ mod tests {
         ));
         run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
         assert_eq!(app.state.modal, ActiveModal::None);
+    }
+
+    #[test]
+    fn headless_render_active_selection_and_shortcuts() {
+        let ctx = egui::Context::default();
+        let mut app = PaintApp::new();
+        assert!(app.state.canvas.set_pixel(2, 2, Color::RED));
+        assert!(app.state.canvas.set_pixel(3, 3, Color::BLUE));
+
+        // Select via S shortcut and create selection
+        run_frame(&ctx, &mut app, key_press(egui::Key::S, false, false));
+        assert_eq!(app.state.tool, Tool::Select);
+        app.state
+            .begin_stroke(Point::new(2, 2), PointerButton::Primary);
+        app.state.continue_stroke(Point::new(3, 3));
+        // Frame while marquee drag is active renders dashed outline
+        run_frame(&ctx, &mut app, egui::RawInput::default());
+        app.state.end_stroke();
+        assert!(app.state.selection.is_some());
+
+        // Copy (Ctrl+C), Paste (Ctrl+V), Enter commit, Cut (Ctrl+X), Delete
+        run_frame(&ctx, &mut app, key_press(egui::Key::C, true, false));
+        assert!(app.state.clipboard.is_some());
+        run_frame(&ctx, &mut app, key_press(egui::Key::V, true, false));
+        assert!(app.state.selection.as_ref().unwrap().floating.is_some());
+        // Render frame with floating selection preview and dashed overlay
+        run_frame(&ctx, &mut app, egui::RawInput::default());
+        run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
+        assert!(app.state.selection.is_none());
+        assert_eq!(app.state.canvas.get_pixel(0, 0), Some(Color::RED));
+
+        app.state
+            .begin_stroke(Point::new(0, 0), PointerButton::Primary);
+        app.state.continue_stroke(Point::new(1, 1));
+        app.state.end_stroke();
+        run_frame(&ctx, &mut app, key_press(egui::Key::X, true, false));
+        assert!(app.state.selection.is_none());
+
+        app.state
+            .begin_stroke(Point::new(2, 2), PointerButton::Primary);
+        app.state.continue_stroke(Point::new(3, 3));
+        app.state.end_stroke();
+        run_frame(&ctx, &mut app, key_press(egui::Key::Delete, false, false));
+        assert!(app.state.selection.is_none());
     }
 }
