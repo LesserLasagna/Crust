@@ -1,0 +1,62 @@
+schemaVersion: "0.1"
+name: crust-factory
+description: Software factory for Crust, a fast minimal Rust paint application.
+
+codeForges:
+  - github
+
+repositories:
+  - owner: LesserLasagna
+    name: Crust
+
+workerDefaults:
+  runner: rust-devcontainer
+
+scorerDefaults:
+  runner: rust-devcontainer
+
+blueprint:
+  worker: foreman
+  start:
+    to: triage
+  stages:
+    triage:
+      worker: architect
+      outputs: Scope classification, affected crates, and dependency constraints.
+      prompt: file: stages/triage.md
+      to:
+        - stage: spec
+          when: Work item requires architectural or API specification before coding.
+        - stage: implement
+          when: Scope is trivial and already fully specified.
+
+    spec:
+      worker: architect
+      inputs: Triage assessment and work-item requirements.
+      outputs: Technical specification in docs/specs/ and acceptance criteria.
+      prompt: file: stages/spec.md
+      to: implement
+
+    implement:
+      worker: implementer
+      inputs: Approved spec and work-item acceptance criteria.
+      outputs: Feature branch commits, unit/integration tests, and passing gate output.
+      prompt: file: stages/implement.md
+      to: score
+
+    score:
+      worker: reviewer
+      inputs: Feature branch diff and verification evidence from implement stage.
+      outputs: Scorer verdicts (code-quality and spec-conformance) with scores.
+      prompt: file: stages/score.md
+      to:
+        - stage: implement
+          when: Either scorer returned revise or block (score < 0.8).
+        - stage: handoff
+          when: All scorers returned approve (score >= 0.8).
+
+    handoff:
+      worker: foreman
+      inputs: Approved feature branch and passing scorer evaluations.
+      outputs: Merged main commit, updated work-item status, and pushed GitHub branch.
+      prompt: file: stages/handoff.md
