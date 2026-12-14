@@ -16,4 +16,4 @@
 ## 3. Verification & OpenSpec Archive
 - [x] Verify `scripts/factory-intake rectangular-selection` passes.
 - [x] Verify `scripts/in-container just gate` prints `gate: PASSED, every step ran` and `cargo build --release --locked -p crust-app` succeeds.
-- [ ] On handoff, archive `rectangular-selection` into `openspec/specs/` via `scripts/openspec archive rectangular-selection` and update `WI-005` status to `done`.
+- [x] On handoff, archive `rectangular-selection` into `openspec/specs/` via `scripts/openspec archive rectangular-selection` and update `WI-005` status to `done`.
