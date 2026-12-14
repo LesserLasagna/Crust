@@ -81,6 +81,9 @@ trailer, no "Generated with" line. Turn the hooks on once per clone with
 `scripts/install-hooks`: `pre-commit` runs `just check` over exactly what is
 staged, `pre-push` runs `just gate` over each pushed tip.
 
+Pull requests get a Droid review (`.github/workflows/droid-review.yml`).
+Answer every review comment: fix it, or reply with the reason it stands.
+
 ## Code intelligence (LSP)
 
 The `rust-lsp` MCP server (`.mcp.json`) gives `definition`, `references`,
