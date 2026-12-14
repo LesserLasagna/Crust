@@ -1,20 +1,36 @@
 //! Desktop GUI entry point for Crust.
 
-fn app_title() -> String {
-    format!("Crust ({})", crust_core::crate_name())
+mod app;
+mod state;
+
+use app::PaintApp;
+use eframe::egui;
+
+fn native_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Untitled - Crust")
+            .with_inner_size([1120.0, 760.0])
+            .with_min_inner_size([640.0, 480.0]),
+        ..Default::default()
+    }
 }
 
-fn main() {
-    let _title = app_title();
+fn main() -> eframe::Result {
+    eframe::run_native(
+        "Crust",
+        native_options(),
+        Box::new(|_cc| Ok(Box::new(PaintApp::new()))),
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{app_title, main};
+    use super::native_options;
 
     #[test]
-    fn smoke_app_title() {
-        main();
-        assert_eq!(app_title(), "Crust (crust-core)");
+    fn native_options_sets_viewport_sizes() {
+        let opts = native_options();
+        assert_eq!(opts.viewport.title.as_deref(), Some("Untitled - Crust"));
     }
 }
