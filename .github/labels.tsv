@@ -15,6 +15,11 @@ area: ui	1d76db	Area: crust-app window, panels, shortcuts
 area: telemetry	1d76db	Area: logging, Sentry, PostHog, feature flags
 area: ci	1d76db	Area: gate, workflows, devcontainer
 area: deps	1d76db	Area: dependency updates
+readiness	0e8a16	Agent readiness gap from the readiness report
+readiness: build	bfdadc	Readiness category: build, CI and release
+readiness: task-discovery	bfdadc	Readiness category: issues, labels and backlog
+readiness: observability	bfdadc	Readiness category: errors, alerts and dashboards
+readiness: product	bfdadc	Readiness category: product analytics and error insight
 needs-triage	e4e669	Not yet prioritised
 good first issue	7057ff	Good for newcomers
 help wanted	008672	Extra attention is needed
