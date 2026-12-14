@@ -144,6 +144,21 @@ pub(crate) struct ActiveSelection {
     pub(crate) floating: Option<FloatingSelection>,
 }
 
+/// Deferred document action waiting on unsaved-changes confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) enum PendingAction {
+    /// Open the New Canvas modal.
+    NewCanvas,
+    /// Open the Open PNG modal.
+    OpenPath,
+    /// Close the application window.
+    Quit,
+}
+
 /// Currently open modal dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
@@ -153,6 +168,11 @@ pub(crate) struct ActiveSelection {
 pub(crate) enum ActiveModal {
     /// No modal dialog open.
     None,
+    /// Confirmation prompt shown before discarding unsaved edits.
+    ConfirmUnsaved {
+        /// Deferred action to execute after saving or discarding.
+        action: PendingAction,
+    },
     /// New canvas dimension prompt.
     NewCanvas {
         /// Width input text.
@@ -312,6 +332,8 @@ pub(crate) struct PaintAppState {
     pub(crate) cursor_pos: Option<Point>,
     /// Currently visible modal dialog.
     pub(crate) modal: ActiveModal,
+    /// Deferred action waiting for an untitled `Save As` completion.
+    pub(crate) pending_after_save: Option<PendingAction>,
     /// Active drag interaction, if any.
     pub(crate) drag: Option<DragState>,
     /// Active rectangular selection (and optional floating payload), if any.
@@ -360,6 +382,7 @@ impl PaintAppState {
             status_message: "Ready".to_owned(),
             cursor_pos: None,
             modal: ActiveModal::None,
+            pending_after_save: None,
             drag: None,
             selection: None,
             clipboard: None,
@@ -1012,12 +1035,18 @@ impl PaintAppState {
 
     /// Opens the New Canvas modal initialized with current canvas dimensions.
     pub(crate) fn open_new_modal(&mut self) {
+        self.pending_after_save = None;
         self.cancel_stroke();
         self.modal = ActiveModal::NewCanvas {
             width_text: self.canvas.width().to_string(),
             height_text: self.canvas.height().to_string(),
             error: None,
         };
+    }
+
+    /// Requests creating a new canvas, prompting first if unsaved changes exist.
+    pub(crate) fn request_new_canvas(&mut self) {
+        self.request_guarded_action(PendingAction::NewCanvas);
     }
 
     /// Validates and confirms the New Canvas modal, resetting canvas, history, and path.
@@ -1058,6 +1087,7 @@ impl PaintAppState {
 
     /// Opens the Resize Canvas modal initialized with current canvas dimensions.
     pub(crate) fn open_resize_modal(&mut self) {
+        self.pending_after_save = None;
         self.cancel_stroke();
         self.modal = ActiveModal::ResizeCanvas {
             width_text: self.canvas.width().to_string(),
@@ -1108,6 +1138,7 @@ impl PaintAppState {
 
     /// Opens the Open PNG modal prefilled with `active_path` (or empty string).
     pub(crate) fn open_load_modal(&mut self) {
+        self.pending_after_save = None;
         self.cancel_stroke();
         let path_text = self
             .active_path
@@ -1118,6 +1149,69 @@ impl PaintAppState {
             path_text,
             error: None,
         };
+    }
+
+    /// Requests opening a PNG file, prompting first if unsaved changes exist.
+    pub(crate) fn request_open_path(&mut self) {
+        self.request_guarded_action(PendingAction::OpenPath);
+    }
+
+    /// Requests quitting the application, prompting first if unsaved changes exist.
+    pub(crate) fn request_quit(&mut self) {
+        self.request_guarded_action(PendingAction::Quit);
+    }
+
+    fn request_guarded_action(&mut self, action: PendingAction) {
+        self.cancel_stroke();
+        self.pending_after_save = None;
+        if self.canvas.is_dirty() {
+            self.modal = ActiveModal::ConfirmUnsaved { action };
+        } else {
+            self.execute_pending_action(action);
+        }
+    }
+
+    fn execute_pending_action(&mut self, action: PendingAction) {
+        match action {
+            PendingAction::NewCanvas => self.open_new_modal(),
+            PendingAction::OpenPath => self.open_load_modal(),
+            PendingAction::Quit => self.should_quit = true,
+        }
+    }
+
+    /// Saves the document from the unsaved-changes confirmation modal and continues the
+    /// pending action, routing untitled canvases through Save As first.
+    pub(crate) fn confirm_unsaved_save(&mut self) {
+        let ActiveModal::ConfirmUnsaved { action } = self.modal else {
+            return;
+        };
+        if self.active_path.is_some() {
+            self.save();
+            if !self.canvas.is_dirty() {
+                self.pending_after_save = None;
+                self.modal = ActiveModal::None;
+                self.execute_pending_action(action);
+            }
+        } else {
+            self.open_save_as_with_pending(Some(action));
+        }
+    }
+
+    /// Discards unsaved changes in the confirmation modal and executes the pending action.
+    pub(crate) fn confirm_unsaved_discard(&mut self) {
+        let ActiveModal::ConfirmUnsaved { action } = self.modal else {
+            return;
+        };
+        self.pending_after_save = None;
+        self.modal = ActiveModal::None;
+        self.execute_pending_action(action);
+    }
+
+    /// Cancels the unsaved-changes confirmation modal without discarding edits.
+    pub(crate) fn confirm_unsaved_cancel(&mut self) {
+        if matches!(self.modal, ActiveModal::ConfirmUnsaved { .. }) {
+            self.close_modal();
+        }
     }
 
     /// Validates and confirms loading a PNG from the path in the Open modal.
@@ -1180,7 +1274,12 @@ impl PaintAppState {
 
     /// Opens the Save As modal prefilled with `active_path` or `"untitled.png"`.
     pub(crate) fn open_save_as_modal(&mut self) {
+        self.open_save_as_with_pending(None);
+    }
+
+    fn open_save_as_with_pending(&mut self, pending: Option<PendingAction>) {
         self.cancel_stroke();
+        self.pending_after_save = pending;
         let path_text = self
             .active_path
             .as_ref()
@@ -1215,6 +1314,9 @@ impl PaintAppState {
                 self.active_path = Some(PathBuf::from(&trimmed));
                 self.modal = ActiveModal::None;
                 self.status_message = format!("Saved {trimmed}");
+                if let Some(action) = self.pending_after_save.take() {
+                    self.execute_pending_action(action);
+                }
             }
             Err(err) => {
                 if let ActiveModal::SaveAsPath { error, .. } = &mut self.modal {
@@ -1226,6 +1328,7 @@ impl PaintAppState {
 
     /// Closes any active modal without applying changes.
     pub(crate) fn close_modal(&mut self) {
+        self.pending_after_save = None;
         self.modal = ActiveModal::None;
     }
 
@@ -1248,8 +1351,8 @@ impl PaintAppState {
             }
             ShortcutCommand::Save => self.save(),
             ShortcutCommand::SaveAs => self.open_save_as_modal(),
-            ShortcutCommand::Open => self.open_load_modal(),
-            ShortcutCommand::New => self.open_new_modal(),
+            ShortcutCommand::Open => self.request_open_path(),
+            ShortcutCommand::New => self.request_new_canvas(),
             ShortcutCommand::SelectTool(tool) => self.set_tool(tool),
             ShortcutCommand::DecreaseBrushSize => self.decrement_brush_size(),
             ShortcutCommand::IncreaseBrushSize => self.increment_brush_size(),
