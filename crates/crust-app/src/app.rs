@@ -66,6 +66,7 @@ pub struct PaintApp {
     checker_texture: Option<egui::TextureHandle>,
     last_title: String,
     theme_applied: bool,
+    modal_was_open: bool,
 }
 
 impl Default for PaintApp {
@@ -78,6 +79,7 @@ impl Default for PaintApp {
             checker_texture: None,
             last_title,
             theme_applied: false,
+            modal_was_open: false,
         }
     }
 }
@@ -606,8 +608,11 @@ impl PaintApp {
 
     fn ui_modals(&mut self, ctx: &egui::Context) {
         if self.state.modal == ActiveModal::None {
+            self.modal_was_open = false;
             return;
         }
+        let just_opened = !self.modal_was_open;
+        self.modal_was_open = true;
 
         let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
         let mut confirm = false;
@@ -640,7 +645,10 @@ impl PaintApp {
                     } => {
                         ui.horizontal(|ui| {
                             let label = ui.label("Width:");
-                            ui.text_edit_singleline(width_text).labelled_by(label.id);
+                            let field = ui.text_edit_singleline(width_text).labelled_by(label.id);
+                            if just_opened {
+                                field.request_focus();
+                            }
                         });
                         ui.horizontal(|ui| {
                             let label = ui.label("Height:");
@@ -653,7 +661,10 @@ impl PaintApp {
                     ActiveModal::OpenPath { path_text, error }
                     | ActiveModal::SaveAsPath { path_text, error } => {
                         let label = ui.label("PNG file path:");
-                        ui.text_edit_singleline(path_text).labelled_by(label.id);
+                        let field = ui.text_edit_singleline(path_text).labelled_by(label.id);
+                        if just_opened {
+                            field.request_focus();
+                        }
                         if let Some(msg) = error {
                             ui.colored_label(theme::STATUS_ERROR, msg.as_str());
                         }
