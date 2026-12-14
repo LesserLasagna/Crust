@@ -1,0 +1,19 @@
+[package]
+name = "crust-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fast, minimal Rust desktop paint application."
+publish = false
+
+[[bin]]
+name = "crust"
+path = "src/main.rs"
+
+[dependencies]
+crust-core = { workspace = true }
+
+[lints]
+workspace = true
