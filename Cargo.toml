@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = ["crates/crust-core", "crates/crust-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98.1"
+license = "MIT"
+repository = "https://github.com/LesserLasagna/Crust"
+
+[workspace.dependencies]
+crust-core = { path = "crates/crust-core" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+unwrap_in_result = "deny"
+indexing_slicing = "warn"
+
+undocumented_unsafe_blocks = "warn"
+allow_attributes_without_reason = "warn"
+exit = "warn"
+mem_forget = "warn"
+cognitive_complexity = "warn"
+
+multiple_crate_versions = "allow"
+module_name_repetitions = "allow"

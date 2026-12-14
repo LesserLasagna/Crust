@@ -1,0 +1,33 @@
+# Crust
+
+A fast, minimal desktop paint application written in Rust.
+
+## Overview
+
+Crust aims for instant startup, crisp pixel editing, and a distraction-free
+interface modeled after classic Paint:
+
+- `crates/crust-core` — pure-Rust headless pixel canvas, raster drawing tools
+  (pencil/brush, eraser, flood fill, line, rectangle, ellipse, eyedropper),
+  bounded undo/redo history, and PNG load/save.
+- `crates/crust-app` — lightweight native GUI built on `eframe`/`egui` with
+  zoom/pan, live shape preview, keyboard shortcuts, and classic 16-color +
+  custom RGB picker.
+- `factory/` — declarative software factory following the
+  [Open Factory Spec](https://github.com/warpdotdev/open-factory-spec)
+  (`schemaVersion: "0.1"`).
+
+## Development
+
+All quality checks run inside the pinned `rust-devcontainer` environment:
+
+```sh
+scripts/in-container just preflight
+scripts/in-container just gate
+```
+
+Run the application:
+
+```sh
+cargo run --release -p crust-app
+```
