@@ -14,8 +14,18 @@ This directory defines Crust's software factory according to the
   `reviewer`).
 - `stages/` — Stage-level prompt contracts referenced by the blueprint.
 - `scorers/` — Quality and spec-conformance rubrics with a `0.8` passing bar.
-- `automations/` — Declarative GitHub issue triage trigger.
-- `work-items/` — Ordered backlog items built by the factory (`WI-001`..`WI-004`).
+- `automations/` — Declarative GitHub issue triage and `feature-pipeline`
+  board triggers.
+- `work-items/` — Ordered backlog items built by the factory (`WI-001`..`WI-007`).
+
+## Label-Triggered Board Pipeline
+
+`scripts/feature-pipeline` synchronizes GitHub issue `stage:*` labels (`triage`,
+`spec`, `implement`, `score`, `handoff`, `done`, `blocked`), enforces stage
+guards (`factory-intake`, `just gate`, scorer bars `>= 0.8`, strict OpenSpec
+validation), posts terse board status comments, and optionally syncs Project #4
+(`FACTORY_PROJECT_NUMBER=4`). Run its offline test suite with
+`scripts/test-feature-pipeline` (or `just test-pipeline`).
 
 ## Local Execution via Swarm
 
