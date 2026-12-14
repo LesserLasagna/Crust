@@ -1,0 +1,62 @@
+name: probe A exact
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: risk-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # No checkout or execution of pull-request code with the write token.
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            const issue_number = context.payload.pull_request.number;
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner, repo, pull_number: issue_number, per_page: 100
+            });
+            const names = files.map(file => file.filename);
+            const checks = [];
+            if (names.some(name => /Cargo\.(toml|lock)$/.test(name))) {
+              checks.push("- Dependencies: verify seven-day release age, licenses, and the locked graph.");
+            }
+            if (names.some(name => name.startsWith(".github/"))) {
+              checks.push("- Automation: inspect token permissions, SHA pins, and untrusted input handling.");
+            }
+            if (names.some(name => /telemetry|analytics|logging|flags/.test(name))) {
+              checks.push("- Privacy: verify default-off consent, payload scrubbing, and local-only tests.");
+            }
+            if (names.some(name => name.startsWith("crates/crust-app/"))) {
+              checks.push("- GUI: run the harness and document native desktop QA.");
+            }
+            if (names.some(name => name.startsWith("crates/crust-core/"))) {
+              checks.push("- Core: check PNG compatibility, bounds, and undo/redo behavior.");
+            }
+            const marker = "<!-- crust-risk-review -->";
+            const body = `${marker}\n## Automated risk review\n\n` +
+              `Reviewed change categories for ${files.length} files at ` +
+              `${context.payload.pull_request.head.sha.slice(0, 12)}.\n\n` +
+              (checks.join("\n") || "- Run the repository gate and review documentation references.") +
+              "\n\nThis is a deterministic risk checklist, not a correctness or AI review. " +
+              "The gate and CodeQL provide executable checks; a human must review the diff.";
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number, per_page: 100
+            });
+            const previous = comments.find(comment =>
+              comment.user.login === "github-actions[bot]" && comment.body.startsWith(marker));
+            if (previous) {
+              await github.rest.issues.updateComment({owner, repo, comment_id: previous.id, body});
+            } else {
+              await github.rest.issues.createComment({owner, repo, issue_number, body});
+            }
