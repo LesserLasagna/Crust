@@ -1,0 +1,213 @@
+//! Bounded undo/redo snapshot history for [`Canvas`].
+
+use std::collections::VecDeque;
+
+use crate::canvas::Canvas;
+
+/// Default maximum number of undo snapshots retained by [`History`].
+pub const DEFAULT_MAX_SNAPSHOTS: usize = 50;
+
+/// Bounded undo/redo history storing full [`Canvas`] snapshots.
+#[derive(Debug, Clone)]
+pub struct History {
+    max_snapshots: usize,
+    undo_stack: VecDeque<Canvas>,
+    redo_stack: VecDeque<Canvas>,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_SNAPSHOTS)
+    }
+}
+
+impl History {
+    /// Creates an empty [`History`] retaining at most `max_snapshots` undo entries.
+    #[must_use]
+    pub const fn new(max_snapshots: usize) -> Self {
+        Self {
+            max_snapshots,
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
+        }
+    }
+
+    /// Returns the configured maximum undo stack capacity.
+    #[must_use]
+    pub const fn max_snapshots(&self) -> usize {
+        self.max_snapshots
+    }
+
+    /// Returns `true` if at least one undo snapshot is available.
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// Returns `true` if at least one redo snapshot is available.
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Returns the number of stored undo snapshots.
+    #[must_use]
+    pub fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// Returns the number of stored redo snapshots.
+    #[must_use]
+    pub fn redo_len(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    /// Records a pre-edit snapshot and clears the redo stack.
+    /// If `max_snapshots == 0`, this is a no-op (still clears `redo_stack`).
+    /// When at capacity, drops the oldest undo snapshot first.
+    pub fn push(&mut self, snapshot: &Canvas) {
+        self.redo_stack.clear();
+        if self.max_snapshots == 0 {
+            return;
+        }
+        if self.undo_stack.len() == self.max_snapshots {
+            let _ = self.undo_stack.pop_front();
+        }
+        self.undo_stack.push_back(snapshot.clone());
+    }
+
+    /// Restores the most recent undo snapshot into `current`, pushing `current`
+    /// onto the redo stack. Returns `false` if the undo stack is empty.
+    pub fn undo(&mut self, current: &mut Canvas) -> bool {
+        let Some(prev) = self.undo_stack.pop_back() else {
+            return false;
+        };
+        let next_redo = std::mem::replace(current, prev);
+        self.redo_stack.push_back(next_redo);
+        true
+    }
+
+    /// Re-applies the most recent redo snapshot into `current`, pushing `current`
+    /// onto the undo stack. Returns `false` if the redo stack is empty.
+    pub fn redo(&mut self, current: &mut Canvas) -> bool {
+        let Some(next) = self.redo_stack.pop_back() else {
+            return false;
+        };
+        let next_undo = std::mem::replace(current, next);
+        if self.max_snapshots > 0 {
+            self.undo_stack.push_back(next_undo);
+        }
+        true
+    }
+
+    /// Clears both undo and redo stacks (called on New or Load).
+    pub fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_MAX_SNAPSHOTS, History};
+    use crate::canvas::Canvas;
+    use crate::color::Color;
+
+    #[test]
+    fn empty_history_undo_redo_return_false() {
+        let mut history = History::default();
+        assert_eq!(history.max_snapshots(), DEFAULT_MAX_SNAPSHOTS);
+        assert!(!history.can_undo());
+        assert!(!history.can_redo());
+        assert_eq!(history.undo_len(), 0);
+        assert_eq!(history.redo_len(), 0);
+
+        let mut canvas = Canvas::new(2, 2, Color::WHITE).unwrap();
+        assert!(!history.undo(&mut canvas));
+        assert!(!history.redo(&mut canvas));
+    }
+
+    #[test]
+    fn push_undo_redo_across_resize_and_clear_redo_on_new_push() {
+        let mut history = History::default();
+        let mut canvas = Canvas::new(2, 2, Color::WHITE).unwrap();
+
+        history.push(&canvas);
+        canvas.set_pixel(0, 0, Color::RED);
+
+        history.push(&canvas);
+        canvas.resize(4, 3, Color::BLUE).unwrap();
+
+        assert_eq!(history.undo_len(), 2);
+        assert_eq!(history.redo_len(), 0);
+
+        // Undo resize
+        assert!(history.undo(&mut canvas));
+        assert_eq!(canvas.width(), 2);
+        assert_eq!(canvas.height(), 2);
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::RED));
+        assert_eq!(history.undo_len(), 1);
+        assert_eq!(history.redo_len(), 1);
+
+        // Redo resize
+        assert!(history.redo(&mut canvas));
+        assert_eq!(canvas.width(), 4);
+        assert_eq!(canvas.height(), 3);
+        assert_eq!(canvas.get_pixel(3, 2), Some(Color::BLUE));
+
+        // Undo both, then push a new edit which must clear redo
+        assert!(history.undo(&mut canvas));
+        assert!(history.undo(&mut canvas));
+        assert!(history.can_redo());
+        history.push(&canvas);
+        assert!(!history.can_redo());
+        assert_eq!(history.redo_len(), 0);
+    }
+
+    #[test]
+    fn capacity_truncation_drops_oldest_and_clear_empties() {
+        let mut small = History::new(3);
+        let mut canvas = Canvas::new(1, 1, Color::WHITE).unwrap();
+
+        for step in 1..=5_u8 {
+            history_push_color(&mut small, &mut canvas, Color::rgb(step, 0, 0));
+        }
+
+        assert_eq!(small.undo_len(), 3);
+        // Current has r=5; undo stack should have r=2, r=3, r=4 (r=0 and r=1 dropped)
+        assert!(small.undo(&mut canvas));
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::rgb(4, 0, 0)));
+        assert!(small.undo(&mut canvas));
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::rgb(3, 0, 0)));
+        assert!(small.undo(&mut canvas));
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::rgb(2, 0, 0)));
+        assert!(!small.undo(&mut canvas));
+
+        small.clear();
+        assert!(!small.can_undo());
+        assert!(!small.can_redo());
+
+        // Default capacity (50) drops oldest past 50
+        let mut default_hist = History::default();
+        let mut c50 = Canvas::new(1, 1, Color::BLACK).unwrap();
+        for step in 0..55_u8 {
+            history_push_color(&mut default_hist, &mut c50, Color::rgb(step, 0, 0));
+        }
+        assert_eq!(default_hist.undo_len(), DEFAULT_MAX_SNAPSHOTS);
+    }
+
+    #[test]
+    fn zero_capacity_history_is_noop_except_clearing_redo() {
+        let mut zero = History::new(0);
+        let mut canvas = Canvas::new(2, 2, Color::WHITE).unwrap();
+        zero.push(&canvas);
+        assert!(!zero.can_undo());
+        assert_eq!(zero.undo_len(), 0);
+        assert!(!zero.undo(&mut canvas));
+    }
+
+    fn history_push_color(history: &mut History, canvas: &mut Canvas, color: Color) {
+        history.push(canvas);
+        canvas.set_pixel(0, 0, color);
+    }
+}

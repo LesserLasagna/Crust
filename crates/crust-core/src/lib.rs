@@ -1,5 +1,15 @@
 //! Core headless pixel-painting engine for Crust.
 
+pub mod canvas;
+pub mod color;
+pub mod history;
+pub mod tools;
+
+pub use canvas::{Canvas, CanvasError, Point};
+pub use color::{Color, PALETTE_16};
+pub use history::{DEFAULT_MAX_SNAPSHOTS, History};
+pub use tools::{StrokeStyle, Tool};
+
 /// Returns the crate name for smoke verification during bootstrap.
 #[must_use]
 pub const fn crate_name() -> &'static str {

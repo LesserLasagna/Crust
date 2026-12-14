@@ -1,0 +1,494 @@
+//! Pixel canvas buffer, coordinate type, and canvas validation errors.
+
+use std::fmt;
+
+use crate::color::Color;
+
+/// Signed 2D integer pixel coordinate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Point {
+    /// Horizontal coordinate (`0` is the left edge).
+    pub x: i32,
+    /// Vertical coordinate (`0` is the top edge).
+    pub y: i32,
+}
+
+impl Point {
+    /// Creates a new [`Point`] at `(x, y)`.
+    #[must_use]
+    pub const fn new(x: i32, y: i32) -> Self {
+        Self { x, y }
+    }
+}
+
+/// Errors returned when constructing or resizing a [`Canvas`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CanvasError {
+    /// Width or height is zero.
+    ZeroDimension {
+        /// Requested width in pixels.
+        width: u32,
+        /// Requested height in pixels.
+        height: u32,
+    },
+    /// Pixel count or RGBA byte length overflows `u32` or `usize`.
+    DimensionsOverflow {
+        /// Requested width in pixels.
+        width: u32,
+        /// Requested height in pixels.
+        height: u32,
+    },
+    /// Provided RGBA buffer length does not match `width * height * 4`.
+    BufferLengthMismatch {
+        /// Expected byte length (`width * height * 4`).
+        expected: usize,
+        /// Actual byte length supplied.
+        actual: usize,
+    },
+}
+
+impl fmt::Display for CanvasError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroDimension { width, height } => {
+                write!(
+                    f,
+                    "canvas dimensions must be non-zero, got {width}x{height}"
+                )
+            }
+            Self::DimensionsOverflow { width, height } => {
+                write!(
+                    f,
+                    "canvas dimensions overflow buffer size: {width}x{height}"
+                )
+            }
+            Self::BufferLengthMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "RGBA buffer length mismatch: expected {expected} bytes, got {actual}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for CanvasError {}
+
+/// Tightly-packed RGBA8 pixel buffer with dirty tracking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Canvas {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    dirty: bool,
+}
+
+impl Canvas {
+    /// Computes the exact RGBA byte count for `width x height`, rejecting zero or overflowing sizes.
+    fn checked_byte_len(width: u32, height: u32) -> Result<usize, CanvasError> {
+        if width == 0 || height == 0 {
+            return Err(CanvasError::ZeroDimension { width, height });
+        }
+        width
+            .checked_mul(height)
+            .and_then(|px| px.checked_mul(4))
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .ok_or(CanvasError::DimensionsOverflow { width, height })
+    }
+
+    /// Allocates an RGBA buffer of `byte_len` bytes filled with `fill`.
+    fn filled_buffer(byte_len: usize, fill: Color) -> Vec<u8> {
+        let mut pixels = vec![0_u8; byte_len];
+        let rgba = fill.to_rgba_bytes();
+        for chunk in pixels.as_chunks_mut::<4>().0 {
+            *chunk = rgba;
+        }
+        pixels
+    }
+
+    /// Creates a new canvas filled with `fill` (`is_dirty() == false`).
+    ///
+    /// # Errors
+    /// Returns [`CanvasError::ZeroDimension`] if `width == 0` or `height == 0`,
+    /// or [`CanvasError::DimensionsOverflow`] if `width * height * 4` overflows.
+    pub fn new(width: u32, height: u32, fill: Color) -> Result<Self, CanvasError> {
+        let byte_len = Self::checked_byte_len(width, height)?;
+        let pixels = Self::filled_buffer(byte_len, fill);
+        Ok(Self {
+            width,
+            height,
+            pixels,
+            dirty: false,
+        })
+    }
+
+    /// Constructs a canvas from an existing tightly-packed RGBA8 buffer (`is_dirty() == false`).
+    ///
+    /// # Errors
+    /// Returns [`CanvasError::ZeroDimension`], [`CanvasError::DimensionsOverflow`], or
+    /// [`CanvasError::BufferLengthMismatch`] if `pixels.len() != width * height * 4`.
+    pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, CanvasError> {
+        let expected = Self::checked_byte_len(width, height)?;
+        if pixels.len() != expected {
+            return Err(CanvasError::BufferLengthMismatch {
+                expected,
+                actual: pixels.len(),
+            });
+        }
+        Ok(Self {
+            width,
+            height,
+            pixels,
+            dirty: false,
+        })
+    }
+
+    /// Returns the canvas width in pixels.
+    #[must_use]
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Returns the canvas height in pixels.
+    #[must_use]
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Returns `true` if the canvas has unsaved edits.
+    #[must_use]
+    pub const fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Clears the dirty flag (for example, after saving to disk).
+    pub const fn mark_clean(&mut self) {
+        self.dirty = false;
+    }
+
+    /// Sets the dirty flag.
+    pub const fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Returns the tightly-packed RGBA8 pixel buffer in row-major top-to-bottom order.
+    #[must_use]
+    pub fn as_rgba(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    /// Consumes the canvas and returns the underlying RGBA8 byte buffer.
+    #[must_use]
+    pub(crate) fn into_rgba(self) -> Vec<u8> {
+        self.pixels
+    }
+
+    /// Returns `true` when `(x, y)` lies inside `[0, width) x [0, height)`.
+    #[must_use]
+    pub fn in_bounds(&self, x: i32, y: i32) -> bool {
+        u32::try_from(x).is_ok_and(|ux| ux < self.width)
+            && u32::try_from(y).is_ok_and(|uy| uy < self.height)
+    }
+
+    /// Computes the starting byte offset of `(x, y)` in `self.pixels` if in bounds.
+    fn pixel_offset(&self, x: i32, y: i32) -> Option<usize> {
+        let ux = u32::try_from(x).ok()?;
+        let uy = u32::try_from(y).ok()?;
+        if ux >= self.width || uy >= self.height {
+            return None;
+        }
+        let width_usize = usize::try_from(self.width).ok()?;
+        let row = usize::try_from(uy).ok()?.checked_mul(width_usize)?;
+        let pixel_idx = row.checked_add(usize::try_from(ux).ok()?)?;
+        pixel_idx.checked_mul(4)
+    }
+
+    /// Reads the pixel color at `(x, y)`, returning `None` if out of bounds.
+    #[must_use]
+    pub fn get_pixel(&self, x: i32, y: i32) -> Option<Color> {
+        let start = self.pixel_offset(x, y)?;
+        let end = start.checked_add(4)?;
+        let slice = self.pixels.get(start..end)?;
+        let bytes: [u8; 4] = slice.try_into().ok()?;
+        Some(Color::from_rgba_bytes(bytes))
+    }
+
+    /// Sets the pixel at `(x, y)` if in bounds; returns `true` if modified.
+    /// Out-of-bounds coordinates are a no-op (`false`) and leave `dirty` unchanged.
+    pub fn set_pixel(&mut self, x: i32, y: i32, color: Color) -> bool {
+        let Some(start) = self.pixel_offset(x, y) else {
+            return false;
+        };
+        let Some(end) = start.checked_add(4) else {
+            return false;
+        };
+        let Some(slice) = self.pixels.get_mut(start..end) else {
+            return false;
+        };
+        slice.copy_from_slice(&color.to_rgba_bytes());
+        self.dirty = true;
+        true
+    }
+
+    /// Fills every pixel with `color` and marks the canvas dirty.
+    pub fn clear(&mut self, color: Color) {
+        let rgba = color.to_rgba_bytes();
+        for chunk in self.pixels.as_chunks_mut::<4>().0 {
+            *chunk = rgba;
+        }
+        self.dirty = true;
+    }
+
+    /// Resizes the canvas, preserving overlapping top-left pixels and filling
+    /// newly exposed regions with `fill`. No-op (leaves `dirty` unchanged) if
+    /// dimensions are identical.
+    ///
+    /// # Errors
+    /// Returns [`CanvasError::ZeroDimension`] or [`CanvasError::DimensionsOverflow`]
+    /// if the new dimensions are invalid.
+    pub fn resize(
+        &mut self,
+        new_width: u32,
+        new_height: u32,
+        fill: Color,
+    ) -> Result<(), CanvasError> {
+        if new_width == self.width && new_height == self.height {
+            return Ok(());
+        }
+
+        let new_byte_len = Self::checked_byte_len(new_width, new_height)?;
+        let mut new_pixels = Self::filled_buffer(new_byte_len, fill);
+
+        let copy_w = usize::try_from(self.width.min(new_width)).map_err(|_| {
+            CanvasError::DimensionsOverflow {
+                width: new_width,
+                height: new_height,
+            }
+        })?;
+        let copy_h = usize::try_from(self.height.min(new_height)).map_err(|_| {
+            CanvasError::DimensionsOverflow {
+                width: new_width,
+                height: new_height,
+            }
+        })?;
+        let copy_row_bytes = copy_w
+            .checked_mul(4)
+            .ok_or(CanvasError::DimensionsOverflow {
+                width: new_width,
+                height: new_height,
+            })?;
+        let old_stride = usize::try_from(self.width)
+            .ok()
+            .and_then(|w| w.checked_mul(4))
+            .ok_or(CanvasError::DimensionsOverflow {
+                width: self.width,
+                height: self.height,
+            })?;
+        let new_stride = usize::try_from(new_width)
+            .ok()
+            .and_then(|w| w.checked_mul(4))
+            .ok_or(CanvasError::DimensionsOverflow {
+                width: new_width,
+                height: new_height,
+            })?;
+
+        for row in 0..copy_h {
+            let src_start = row * old_stride;
+            let src_end = src_start + copy_row_bytes;
+            let dst_start = row * new_stride;
+            let dst_end = dst_start + copy_row_bytes;
+
+            if let (Some(src), Some(dst)) = (
+                self.pixels.get(src_start..src_end),
+                new_pixels.get_mut(dst_start..dst_end),
+            ) {
+                dst.copy_from_slice(src);
+            }
+        }
+
+        self.width = new_width;
+        self.height = new_height;
+        self.pixels = new_pixels;
+        self.dirty = true;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Canvas, CanvasError, Point};
+    use crate::color::Color;
+
+    #[test]
+    fn point_new_and_default() {
+        assert_eq!(Point::new(3, -5), Point { x: 3, y: -5 });
+        assert_eq!(Point::default(), Point { x: 0, y: 0 });
+    }
+
+    #[test]
+    fn canvas_new_rejects_zero_and_overflow() {
+        assert_eq!(
+            Canvas::new(0, 10, Color::WHITE),
+            Err(CanvasError::ZeroDimension {
+                width: 0,
+                height: 10
+            })
+        );
+        assert_eq!(
+            Canvas::new(10, 0, Color::WHITE),
+            Err(CanvasError::ZeroDimension {
+                width: 10,
+                height: 0
+            })
+        );
+        assert_eq!(
+            Canvas::new(0, 0, Color::WHITE),
+            Err(CanvasError::ZeroDimension {
+                width: 0,
+                height: 0
+            })
+        );
+        assert_eq!(
+            Canvas::new(u32::MAX, 2, Color::WHITE),
+            Err(CanvasError::DimensionsOverflow {
+                width: u32::MAX,
+                height: 2
+            })
+        );
+    }
+
+    #[test]
+    fn canvas_error_display_messages() {
+        let zero = CanvasError::ZeroDimension {
+            width: 0,
+            height: 4,
+        };
+        assert!(zero.to_string().contains("0x4"));
+
+        let overflow = CanvasError::DimensionsOverflow {
+            width: u32::MAX,
+            height: 2,
+        };
+        assert!(overflow.to_string().contains("overflow"));
+
+        let mismatch = CanvasError::BufferLengthMismatch {
+            expected: 16,
+            actual: 12,
+        };
+        assert!(mismatch.to_string().contains("16"));
+        assert!(mismatch.to_string().contains("12"));
+    }
+
+    #[test]
+    fn from_rgba_validates_length_and_sets_clean() {
+        assert_eq!(
+            Canvas::from_rgba(2, 2, vec![0; 12]),
+            Err(CanvasError::BufferLengthMismatch {
+                expected: 16,
+                actual: 12
+            })
+        );
+
+        let bytes = [
+            Color::RED.to_rgba_bytes(),
+            Color::GREEN.to_rgba_bytes(),
+            Color::BLUE.to_rgba_bytes(),
+            Color::WHITE.to_rgba_bytes(),
+        ]
+        .concat();
+        let canvas = Canvas::from_rgba(2, 2, bytes.clone()).unwrap();
+        assert!(!canvas.is_dirty());
+        assert_eq!(canvas.width(), 2);
+        assert_eq!(canvas.height(), 2);
+        assert_eq!(canvas.as_rgba(), bytes.as_slice());
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::RED));
+        assert_eq!(canvas.get_pixel(1, 0), Some(Color::GREEN));
+        assert_eq!(canvas.get_pixel(0, 1), Some(Color::BLUE));
+        assert_eq!(canvas.get_pixel(1, 1), Some(Color::WHITE));
+    }
+
+    #[test]
+    fn one_by_one_bounds_set_get_and_dirty_flags() {
+        let mut canvas = Canvas::new(1, 1, Color::WHITE).unwrap();
+        assert!(!canvas.is_dirty());
+        assert!(canvas.in_bounds(0, 0));
+        assert!(!canvas.in_bounds(-1, 0));
+        assert!(!canvas.in_bounds(0, -1));
+        assert!(!canvas.in_bounds(1, 0));
+        assert!(!canvas.in_bounds(0, 1));
+
+        assert!(!canvas.set_pixel(-1, 0, Color::RED));
+        assert!(!canvas.set_pixel(1, 0, Color::RED));
+        assert!(!canvas.set_pixel(0, 1, Color::RED));
+        assert!(!canvas.is_dirty());
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::WHITE));
+        assert_eq!(canvas.get_pixel(-1, 0), None);
+        assert_eq!(canvas.get_pixel(1, 1), None);
+
+        assert!(canvas.set_pixel(0, 0, Color::RED));
+        assert!(canvas.is_dirty());
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::RED));
+
+        canvas.mark_clean();
+        assert!(!canvas.is_dirty());
+
+        canvas.mark_dirty();
+        assert!(canvas.is_dirty());
+
+        canvas.mark_clean();
+        canvas.clear(Color::BLUE);
+        assert!(canvas.is_dirty());
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::BLUE));
+    }
+
+    #[test]
+    fn resize_grow_shrink_noop_and_invalid() {
+        let mut canvas = Canvas::new(2, 2, Color::WHITE).unwrap();
+        assert!(canvas.set_pixel(0, 0, Color::RED));
+        assert!(canvas.set_pixel(1, 1, Color::BLUE));
+        canvas.mark_clean();
+
+        // Identical dimensions: no-op, leaves dirty == false
+        canvas.resize(2, 2, Color::BLACK).unwrap();
+        assert!(!canvas.is_dirty());
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::RED));
+
+        // Invalid dimensions: returns error and leaves canvas intact
+        assert_eq!(
+            canvas.resize(0, 5, Color::BLACK),
+            Err(CanvasError::ZeroDimension {
+                width: 0,
+                height: 5
+            })
+        );
+        assert_eq!(
+            canvas.resize(u32::MAX, 2, Color::BLACK),
+            Err(CanvasError::DimensionsOverflow {
+                width: u32::MAX,
+                height: 2
+            })
+        );
+        assert!(!canvas.is_dirty());
+        assert_eq!(canvas.width(), 2);
+        assert_eq!(canvas.height(), 2);
+
+        // Grow: preserves top-left, fills new region
+        canvas.resize(4, 3, Color::GREEN).unwrap();
+        assert!(canvas.is_dirty());
+        assert_eq!(canvas.width(), 4);
+        assert_eq!(canvas.height(), 3);
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::RED));
+        assert_eq!(canvas.get_pixel(1, 1), Some(Color::BLUE));
+        assert_eq!(canvas.get_pixel(2, 0), Some(Color::GREEN));
+        assert_eq!(canvas.get_pixel(3, 2), Some(Color::GREEN));
+
+        // Shrink: crops bottom-right
+        canvas.mark_clean();
+        canvas.resize(1, 2, Color::BLACK).unwrap();
+        assert!(canvas.is_dirty());
+        assert_eq!(canvas.width(), 1);
+        assert_eq!(canvas.height(), 2);
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::RED));
+        assert_eq!(canvas.get_pixel(0, 1), Some(Color::WHITE));
+    }
+}
