@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
   issues:
-    types: [labeled]
+    types: [opened, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       issue_number:
@@ -34,8 +34,26 @@ jobs:
       - name: Run offline feature-pipeline tests
         run: scripts/test-feature-pipeline
 
+  label-policy:
+    if: github.event_name == 'issues'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Audit issue label taxonomy
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FACTORY_REPO: ${{ github.repository }}
+          EVENT_ISSUE: ${{ github.event.issue.number }}
+        run: scripts/feature-pipeline audit-labels "$EVENT_ISSUE" --repo "$FACTORY_REPO"
+
   board-intake:
-    if: (github.event_name == 'issues' && github.event.label.name == 'feature-pipeline') || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'issues' && github.event.action == 'labeled' && github.event.label.name == 'feature-pipeline') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
