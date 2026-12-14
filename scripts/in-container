@@ -55,6 +55,10 @@ command -v docker >/dev/null 2>&1 || {
 }
 export HOST_UID=${HOST_UID:-$(id -u)} HOST_GID=${HOST_GID:-$(id -g)}
 export RDC_TREE=$tree
+# The gate service writes its reports here; created now so it belongs to the
+# host user rather than to the Docker daemon.
+export RDC_REPORTS=${RDC_REPORTS:-$top/.reports}
+mkdir -p "$RDC_REPORTS"
 compose=(docker compose --ansi never -f "$top/.devcontainer/compose.yaml")
 
 image=$("${compose[@]}" config --images dev | head -n1)

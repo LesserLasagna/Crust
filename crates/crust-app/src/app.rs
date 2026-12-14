@@ -21,8 +21,9 @@ const TOOLS: [Tool; 8] = [
 ];
 
 /// Renders an uppercase section header in `theme::SPARK`.
-fn section_header(ui: &mut egui::Ui, title: &str) {
-    ui.label(egui::RichText::new(title).color(theme::SPARK).strong());
+fn section_header(ui: &mut egui::Ui, title: &str) -> egui::Id {
+    ui.label(egui::RichText::new(title).color(theme::SPARK).strong())
+        .id
 }
 
 /// Renders a tool or preset toggle button with high-contrast `VIEWPORT` text on `ACCENT_CORAL`
@@ -58,12 +59,8 @@ fn from_color32(color: egui::Color32) -> Color {
     Color::rgba(r, g, b, a)
 }
 
-/// Top-level `eframe` application wrapper holding [`PaintAppState`] and GPU texture handle.
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) struct PaintApp {
+/// Top-level `eframe` application wrapper holding document state and GPU textures.
+pub struct PaintApp {
     state: PaintAppState,
     texture: Option<egui::TextureHandle>,
     checker_texture: Option<egui::TextureHandle>,
@@ -86,16 +83,15 @@ impl Default for PaintApp {
 }
 
 impl PaintApp {
-    /// Creates a new [`PaintApp`] with default state (used in headless tests).
-    #[cfg(test)]
+    /// Creates a new [`PaintApp`] with default state.
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
     /// Creates a new [`PaintApp`] and immediately applies the `forge` theme to `ctx`.
     #[must_use]
-    pub(crate) fn new_with_ctx(ctx: &egui::Context) -> Self {
+    pub fn new_with_ctx(ctx: &egui::Context) -> Self {
         theme::apply_forge_theme(ctx);
         Self {
             theme_applied: true,
@@ -342,10 +338,11 @@ impl PaintApp {
     }
 
     fn ui_brush_size_section(&mut self, ui: &mut egui::Ui) {
-        section_header(ui, "SIZE");
+        let label = section_header(ui, "SIZE");
         let mut size = self.state.style.size;
         if ui
             .add(egui::Slider::new(&mut size, MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE).suffix(" px"))
+            .labelled_by(label)
             .changed()
         {
             self.state.set_brush_size(size);
@@ -642,12 +639,12 @@ impl PaintApp {
                         error,
                     } => {
                         ui.horizontal(|ui| {
-                            ui.label("Width:");
-                            ui.text_edit_singleline(width_text);
+                            let label = ui.label("Width:");
+                            ui.text_edit_singleline(width_text).labelled_by(label.id);
                         });
                         ui.horizontal(|ui| {
-                            ui.label("Height:");
-                            ui.text_edit_singleline(height_text);
+                            let label = ui.label("Height:");
+                            ui.text_edit_singleline(height_text).labelled_by(label.id);
                         });
                         if let Some(msg) = error {
                             ui.colored_label(theme::STATUS_ERROR, msg.as_str());
@@ -655,8 +652,8 @@ impl PaintApp {
                     }
                     ActiveModal::OpenPath { path_text, error }
                     | ActiveModal::SaveAsPath { path_text, error } => {
-                        ui.label("PNG file path:");
-                        ui.text_edit_singleline(path_text);
+                        let label = ui.label("PNG file path:");
+                        ui.text_edit_singleline(path_text).labelled_by(label.id);
                         if let Some(msg) = error {
                             ui.colored_label(theme::STATUS_ERROR, msg.as_str());
                         }
@@ -700,7 +697,7 @@ impl PaintApp {
     }
 
     /// Renders the full UI tree for one frame (called by `eframe::App::ui` and headless tests).
-    pub(crate) fn render_ui(&mut self, ui: &mut egui::Ui) {
+    pub fn render_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if !self.theme_applied {
             theme::apply_forge_theme(&ctx);

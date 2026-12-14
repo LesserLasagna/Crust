@@ -52,6 +52,14 @@ combination compiles), `just semver BASELINE` (public API breakage),
 
 ## Code rules the lints enforce
 
+- Tests use descriptive `snake_case` names without a `test_` prefix.
+  Integration test files live under each crate's `tests/` directory.
+- For GUI, PNG I/O, or telemetry changes, follow [QA](docs/qa.md).
+  The `crust-qa` project skill captures the same evidence workflow.
+- `cargo xtask check` validates repository size, duplication, test naming,
+  documentation references, and feature-flag usage and expiry. Update the
+  relevant documentation when changing a referenced command or path.
+
 - No `unsafe` (`unsafe_code = "forbid"`).
 - No `unwrap`, `expect`, `panic!`, `todo!`, `unimplemented!`, `dbg!`,
   `println!` or `eprintln!` in shipping code; tests may use them
