@@ -6,6 +6,7 @@ pub mod history;
 pub mod io;
 pub mod selection;
 pub mod tools;
+pub mod transforms;
 
 pub use canvas::{Canvas, CanvasError, Point};
 pub use color::{Color, PALETTE_16};
@@ -13,6 +14,7 @@ pub use history::{DEFAULT_MAX_SNAPSHOTS, History};
 pub use io::{IoError, MAX_PNG_DIMENSION};
 pub use selection::{SelectionBuffer, SelectionRect};
 pub use tools::{StrokeStyle, Tool};
+pub use transforms::ImageTransform;
 
 /// Returns the crate name for smoke verification during bootstrap.
 #[must_use]

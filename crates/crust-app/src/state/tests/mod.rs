@@ -3,6 +3,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crust_core::{Canvas, Color, Point, Tool};
 
+mod transforms;
+
 use super::{
     ActiveModal, DEFAULT_CANVAS_HEIGHT, DEFAULT_CANVAS_WIDTH, DEFAULT_ZOOM, MAX_BRUSH_SIZE,
     MAX_ZOOM, MIN_BRUSH_SIZE, MIN_ZOOM, PaintAppState, PendingAction, PointerButton,
