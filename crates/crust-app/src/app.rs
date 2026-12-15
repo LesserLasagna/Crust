@@ -602,9 +602,40 @@ impl PaintApp {
         ));
     }
 
+    /// Returns whether `Shift` was held on the pointer-release event that stopped the drag.
+    fn drag_stop_shift(response: &egui::Response, fallback: bool) -> bool {
+        let stopped_button = [egui::PointerButton::Primary, egui::PointerButton::Secondary]
+            .into_iter()
+            .find(|&button| response.drag_stopped_by(button));
+        let Some(button) = stopped_button else {
+            return fallback;
+        };
+        response.ctx.input(|i| {
+            i.events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        button: event_button,
+                        pressed: false,
+                        modifiers,
+                        ..
+                    } if *event_button == button => Some(modifiers.shift),
+                    _ => None,
+                })
+                .unwrap_or(fallback)
+        })
+    }
+
     fn handle_viewport_pointer(&mut self, response: &egui::Response, rect: egui::Rect) {
         let shift = response.ctx.input(|i| i.modifiers.shift);
-        if self.state.set_shape_constraint(shift) {
+        let drag_stopped = response.drag_stopped();
+        let active_shift = if drag_stopped {
+            Self::drag_stop_shift(response, shift)
+        } else {
+            shift
+        };
+        if self.state.set_shape_constraint(active_shift) {
             response.ctx.request_repaint();
         }
         let point = response
@@ -637,8 +668,9 @@ impl PaintApp {
                 self.state.continue_stroke(p);
             }
         }
-        if response.drag_stopped() {
+        if drag_stopped {
             self.state.end_stroke();
+            let _ = self.state.set_shape_constraint(shift);
         }
     }
 
@@ -1026,28 +1058,29 @@ mod tests {
         );
     }
 
-    #[test]
-    fn headless_viewport_shift_drag_commits_a_square() {
+    fn viewport_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1024.0, 768.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn begin_non_square_shift_rect_drag() -> (egui::Context, PaintApp, egui::Pos2) {
         let ctx = egui::Context::default();
         let mut app = PaintApp::new();
         app.state.set_tool(Tool::Rect);
-        let screen = Some(egui::Rect::from_min_size(
-            egui::pos2(0.0, 0.0),
-            egui::vec2(1024.0, 768.0),
-        ));
         let shift = egui::Modifiers::SHIFT;
-        let frame = |events: Vec<egui::Event>| egui::RawInput {
-            screen_rect: screen,
-            events,
-            ..Default::default()
-        };
         let p1 = egui::pos2(260.0, 120.0);
         let p2 = egui::pos2(270.0, 124.0);
         let p3 = egui::pos2(300.0, 134.0);
         run_frame(
             &ctx,
             &mut app,
-            frame(vec![
+            viewport_input(vec![
                 egui::Event::ModifiersChanged(shift),
                 egui::Event::PointerMoved(p1),
             ]),
@@ -1055,29 +1088,29 @@ mod tests {
         run_frame(
             &ctx,
             &mut app,
-            frame(vec![egui::Event::PointerButton {
+            viewport_input(vec![egui::Event::PointerButton {
                 pos: p1,
                 button: egui::PointerButton::Primary,
                 pressed: true,
                 modifiers: shift,
             }]),
         );
-        run_frame(&ctx, &mut app, frame(vec![egui::Event::PointerMoved(p2)]));
-        run_frame(&ctx, &mut app, frame(vec![egui::Event::PointerMoved(p3)]));
-        assert!(app.state.constrain_shapes);
-        assert!(!app.state.canvas.is_dirty());
         run_frame(
             &ctx,
             &mut app,
-            frame(vec![egui::Event::PointerButton {
-                pos: p3,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: shift,
-            }]),
+            viewport_input(vec![egui::Event::PointerMoved(p2)]),
         );
+        run_frame(
+            &ctx,
+            &mut app,
+            viewport_input(vec![egui::Event::PointerMoved(p3)]),
+        );
+        assert!(app.state.constrain_shapes);
+        assert!(!app.state.canvas.is_dirty());
+        (ctx, app, p3)
+    }
 
-        let canvas = &app.state.canvas;
+    fn black_pixel_bounds(canvas: &crust_core::Canvas) -> (i32, i32, i32, i32) {
         let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
         for y in 0..i32::try_from(canvas.height()).unwrap() {
             for x in 0..i32::try_from(canvas.width()).unwrap() {
@@ -1089,15 +1122,80 @@ mod tests {
                 }
             }
         }
-        assert!(canvas.is_dirty());
+        (min_x, min_y, max_x, max_y)
+    }
+
+    #[test]
+    fn headless_viewport_shift_drag_commits_a_square() {
+        let (ctx, mut app, p3) = begin_non_square_shift_rect_drag();
+        run_frame(
+            &ctx,
+            &mut app,
+            viewport_input(vec![egui::Event::PointerButton {
+                pos: p3,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }]),
+        );
+
+        let (min_x, min_y, max_x, max_y) = black_pixel_bounds(&app.state.canvas);
+        assert!(app.state.canvas.is_dirty());
         assert!(max_x - min_x >= 10, "rect too small: {min_x}..{max_x}");
         assert_eq!(max_x - min_x, max_y - min_y);
 
         run_frame(
             &ctx,
             &mut app,
-            frame(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]),
+            viewport_input(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]),
         );
+        assert!(!app.state.constrain_shapes);
+    }
+
+    #[test]
+    fn headless_shift_released_after_mouseup_commits_square() {
+        let (ctx, mut app, p3) = begin_non_square_shift_rect_drag();
+        run_frame(
+            &ctx,
+            &mut app,
+            viewport_input(vec![
+                egui::Event::PointerButton {
+                    pos: p3,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::SHIFT,
+                },
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            ]),
+        );
+
+        let (min_x, min_y, max_x, max_y) = black_pixel_bounds(&app.state.canvas);
+        assert!(app.state.canvas.is_dirty());
+        assert!(max_x - min_x >= 10, "rect too small: {min_x}..{max_x}");
+        assert_eq!(max_x - min_x, max_y - min_y);
+        assert!(!app.state.constrain_shapes);
+    }
+
+    #[test]
+    fn headless_shift_released_before_mouseup_commits_unconstrained() {
+        let (ctx, mut app, p3) = begin_non_square_shift_rect_drag();
+        run_frame(
+            &ctx,
+            &mut app,
+            viewport_input(vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                egui::Event::PointerButton {
+                    pos: p3,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+        );
+
+        let (min_x, min_y, max_x, max_y) = black_pixel_bounds(&app.state.canvas);
+        assert!(app.state.canvas.is_dirty());
+        assert!(max_x - min_x > max_y - min_y);
         assert!(!app.state.constrain_shapes);
     }
 
