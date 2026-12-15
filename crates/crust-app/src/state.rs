@@ -344,6 +344,8 @@ pub(crate) struct PaintAppState {
     pub(crate) texture_dirty: bool,
     /// Set to `true` when the user triggers Quit.
     pub(crate) should_quit: bool,
+    /// Whether `Shift` is held, constraining `Line`, `Rect`, and `Ellipse` drags.
+    pub(crate) constrain_shapes: bool,
     /// Reusable scratch buffer for live shape previews.
     preview_buf: Vec<u8>,
 }
@@ -388,6 +390,7 @@ impl PaintAppState {
             clipboard: None,
             texture_dirty: true,
             should_quit: false,
+            constrain_shapes: false,
             preview_buf: Vec::new(),
         }
     }
@@ -741,11 +744,12 @@ impl PaintAppState {
                 current,
                 color,
             }) => {
+                let end = self.shape_end(tool, start, current);
                 self.history.push(&self.canvas);
                 match tool {
-                    Tool::Line => self.canvas.draw_line(start, current, color, self.style),
-                    Tool::Rect => self.canvas.draw_rect(start, current, color, self.style),
-                    Tool::Ellipse => self.canvas.draw_ellipse(start, current, color, self.style),
+                    Tool::Line => self.canvas.draw_line(start, end, color, self.style),
+                    Tool::Rect => self.canvas.draw_rect(start, end, color, self.style),
+                    Tool::Ellipse => self.canvas.draw_ellipse(start, end, color, self.style),
                     Tool::Pencil | Tool::Eraser | Tool::Fill | Tool::Eyedropper | Tool::Select => {}
                 }
                 self.texture_dirty = true;
@@ -978,11 +982,12 @@ impl PaintAppState {
             color,
         }) = self.drag
         {
+            let end = self.shape_end(tool, start, current);
             self.canvas.copy_rgba_with_preview(
                 &mut self.preview_buf,
                 tool,
                 start,
-                current,
+                end,
                 color,
                 self.style,
             );
@@ -1426,6 +1431,7 @@ impl PaintAppState {
     }
 }
 
+mod constrain;
 #[cfg(test)]
 mod tests;
 mod transforms;
