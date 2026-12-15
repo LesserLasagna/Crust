@@ -11,8 +11,9 @@ interface modeled after classic Paint:
   (pencil/brush, eraser, flood fill, line, rectangle, ellipse, eyedropper),
   bounded undo/redo history, and PNG load/save.
 - `crates/crust-app` — lightweight native GUI built on `eframe`/`egui` with
-  zoom/pan, live shape preview, keyboard shortcuts, and classic 16-color +
-  custom RGB picker.
+  zoom/pan, live shape preview (hold Shift for squares, circles, and
+  45-degree lines), keyboard shortcuts, and classic 16-color + custom RGB
+  picker.
 - `factory/` — declarative software factory following the
   [Open Factory Spec](https://github.com/warpdotdev/open-factory-spec)
   (`schemaVersion: "0.1"`).

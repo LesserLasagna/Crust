@@ -24,6 +24,9 @@ development environment. The isolated gate container has no display.
 1. Confirm a white 800x600 canvas, Pencil selected, and 100% zoom.
 2. Draw a stroke, undo it, then redo it. Switch to Eraser and erase part.
 3. Draw each shape, cancel a preview with Escape, then commit another.
+   Hold Shift while dragging a Rect, Ellipse, and Line: the preview and the
+   committed shape are a square, a circle, and a 45-degree line. Press and
+   release Shift mid-drag and check that the preview follows.
 4. Fill an enclosed shape. Pick its color with Eyedropper.
 5. Zoom in and out. Check that the pointer still paints the expected pixel.
 6. Save to a temporary PNG, open it, and compare the drawing.
