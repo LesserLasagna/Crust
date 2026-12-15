@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crust_core::{Canvas, Color, Point, Tool};
 
 mod constrain;
+mod text;
 mod transforms;
 
 use super::{
@@ -392,6 +393,7 @@ fn status_bar_and_tool_labels() {
         (Tool::Ellipse, "Ellipse"),
         (Tool::Eyedropper, "Eyedropper"),
         (Tool::Select, "Select"),
+        (Tool::Text, "Text"),
     ] {
         assert_eq!(tool_label(tool), expected);
         state.handle_shortcut(ShortcutCommand::SelectTool(tool));
