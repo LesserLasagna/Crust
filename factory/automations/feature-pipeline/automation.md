@@ -11,10 +11,19 @@ blueprint:
 ---
 
 When a GitHub issue receives the `feature-pipeline` label in `LesserLasagna/Crust`:
-1. `.github/workflows/feature-pipeline.yml` runs `scripts/feature-pipeline sync-labels`
-   and `scripts/feature-pipeline start <issue>` to assign `stage:triage` and post
+1. `.github/workflows/feature-pipeline.yml` runs `board-intake` (`scripts/feature-pipeline sync-labels`
+   and `scripts/feature-pipeline start <issue>`) to assign `stage:triage` and post
    the structured board checklist comment.
-2. Advance issues through `triage -> spec -> implement -> score -> handoff -> done`
+2. When `FACTORY_API_KEY` is configured as a repository secret and the triggering actor has
+   `admin` or `write` repository permission (or via `workflow_dispatch`), the `droid-pipeline`
+   job runs `scripts/run-droid-pipeline` (`droid exec --auto high`) to advance the issue
+   through `spec -> implement -> score -> handoff`, run `just gate`, archive the OpenSpec
+   change, push a feature branch, and open a **Draft PR** for maintainer review and merge.
+   - If `FACTORY_API_KEY` is unset, `droid-pipeline` emits a notice and skips cleanly.
+   - Optionally configure `PIPELINE_GH_TOKEN` if Draft PRs opened by the workflow should
+     automatically trigger downstream PR CI workflows (`GITHUB_TOKEN` suppresses recursive
+     `pull_request` events by GitHub Actions design).
+3. Advance issues locally through `triage -> spec -> implement -> score -> handoff -> done`
    via `scripts/feature-pipeline advance <issue> --to <stage>` (or `run`):
    - `spec -> implement`: guarded by `scripts/factory-intake <slug>`.
    - `implement -> score`: guarded by `scripts/in-container --no-fetch just gate`.
@@ -23,4 +32,4 @@ When a GitHub issue receives the `feature-pipeline` label in `LesserLasagna/Crus
    - `handoff -> done`: guarded by `scripts/openspec validate --all --strict --no-interactive`.
    - `<non-done> -> blocked` and `blocked -> <stage>`: requires `--reason` to
      block and re-checks target stage guards when unblocking.
-3. Set `FACTORY_PROJECT_NUMBER=4` when syncing issues to GitHub Project #4.
+4. Set `FACTORY_PROJECT_NUMBER=4` when syncing issues to GitHub Project #4.

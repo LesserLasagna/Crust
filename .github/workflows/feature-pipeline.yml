@@ -74,3 +74,84 @@ jobs:
           issue="${EVENT_ISSUE:-$DISPATCH_ISSUE}"
           scripts/feature-pipeline sync-labels --repo "$FACTORY_REPO"
           scripts/feature-pipeline start "$issue" --apply-label --repo "$FACTORY_REPO"
+
+  droid-pipeline:
+    needs: [board-intake]
+    if: (github.event_name == 'issues' && github.event.action == 'labeled' && github.event.label.name == 'feature-pipeline') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      packages: read
+    steps:
+      - name: Check maintainer permission and FACTORY_API_KEY
+        id: preflight
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FACTORY_API_KEY: ${{ secrets.FACTORY_API_KEY }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTOR: ${{ github.actor }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            perm=$(gh api "repos/$REPO/collaborators/$ACTOR/permission" --jq .permission 2>/dev/null || echo "none")
+            case "$perm" in
+              admin | write) ;;
+              *)
+                echo "::notice::Actor '$ACTOR' has permission '$perm'; skipping autonomous Droid run."
+                echo "ready=false" >>"$GITHUB_OUTPUT"
+                exit 0
+                ;;
+            esac
+          fi
+          if [ -z "$FACTORY_API_KEY" ]; then
+            echo "::notice::FACTORY_API_KEY is not set; skipping autonomous Droid feature pipeline."
+            echo "ready=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ready=true" >>"$GITHUB_OUTPUT"
+      - name: Checkout repository
+        if: steps.preflight.outputs.ready == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.PIPELINE_GH_TOKEN || secrets.GITHUB_TOKEN }}
+      - name: Setup Node.js
+        if: steps.preflight.outputs.ready == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Install OpenSpec CLI
+        if: steps.preflight.outputs.ready == 'true'
+        run: npm install -g @fission-ai/openspec@2.1.1
+      - name: Log in to ghcr.io
+        if: steps.preflight.outputs.ready == 'true'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+      - name: Install Factory Droid CLI
+        if: steps.preflight.outputs.ready == 'true'
+        run: |
+          curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL https://app.factory.ai/cli | sh
+          echo "$HOME/.local/bin" >>"$GITHUB_PATH"
+          "$HOME/.local/bin/droid" --version
+      - name: Run autonomous Droid feature pipeline
+        if: steps.preflight.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PIPELINE_GH_TOKEN || secrets.GITHUB_TOKEN }}
+          FACTORY_API_KEY: ${{ secrets.FACTORY_API_KEY }}
+          FACTORY_REPO: ${{ github.repository }}
+          FACTORY_PROJECT_NUMBER: "4"
+          FACTORY_GATE_CMD: scripts/in-container just gate
+          EVENT_ISSUE: ${{ github.event.issue.number }}
+          DISPATCH_ISSUE: ${{ inputs.issue_number }}
+        run: |
+          set -euo pipefail
+          git config user.name "LesserLasagna"
+          git config user.email "lesserlasagna@pm.me"
+          issue="${EVENT_ISSUE:-$DISPATCH_ISSUE}"
+          scripts/run-droid-pipeline "$issue" --repo "$FACTORY_REPO"
