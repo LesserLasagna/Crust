@@ -136,6 +136,13 @@ impl SelectionBuffer {
         &self.pixels
     }
 
+    /// Replaces the patch dimensions and pixel buffer.
+    pub(crate) fn replace_rgba(&mut self, width: u32, height: u32, pixels: Vec<u8>) {
+        self.width = width;
+        self.height = height;
+        self.pixels = pixels;
+    }
+
     /// Reads the pixel color at `(x, y)` inside the patch, or `None` if out of bounds.
     #[must_use]
     pub fn get_pixel(&self, x: u32, y: u32) -> Option<Color> {

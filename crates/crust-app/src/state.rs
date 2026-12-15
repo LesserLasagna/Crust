@@ -632,55 +632,72 @@ impl PaintAppState {
         ))
     }
 
-    /// Lifts pixels on first movement (clearing origin with `secondary_color`) and shifts
-    /// the floating selection by `(dx, dy)`.
-    fn move_active_selection_by(&mut self, dx: i32, dy: i32) {
+    /// Lifts a stationary active selection into a [`FloatingSelection`] on first move or
+    /// transform, cloning the pre-lift canvas and clearing the origin region with `secondary_color`.
+    pub(crate) fn lift_selection_if_stationary(&mut self) {
         let Some(active) = &mut self.selection else {
             return;
         };
-        if active.floating.is_none() {
-            let origin_snapshot = self.canvas.clone();
-            let Some(patch) = self.canvas.copy_region(active.bounds) else {
-                return;
-            };
-            let _ = self
-                .canvas
-                .clear_region(active.bounds, self.secondary_color);
-            let Ok(ox) = i32::try_from(active.bounds.x) else {
-                return;
-            };
-            let Ok(oy) = i32::try_from(active.bounds.y) else {
-                return;
-            };
-            active.floating = Some(FloatingSelection {
-                origin_snapshot: Some(origin_snapshot),
-                patch,
-                offset: Point::new(ox, oy),
-            });
+        if active.floating.is_some() {
+            return;
         }
+        let origin_snapshot = self.canvas.clone();
+        let Some(patch) = self.canvas.copy_region(active.bounds) else {
+            return;
+        };
+        let _ = self
+            .canvas
+            .clear_region(active.bounds, self.secondary_color);
+        let Ok(ox) = i32::try_from(active.bounds.x) else {
+            return;
+        };
+        let Ok(oy) = i32::try_from(active.bounds.y) else {
+            return;
+        };
+        active.floating = Some(FloatingSelection {
+            origin_snapshot: Some(origin_snapshot),
+            patch,
+            offset: Point::new(ox, oy),
+        });
+    }
 
-        if let Some(floating) = &mut active.floating {
+    /// Recomputes clamped `active.bounds` from `floating.offset` and `floating.patch` size.
+    pub(crate) fn update_floating_selection_bounds(&mut self) {
+        let Some(active) = &mut self.selection else {
+            return;
+        };
+        let Some(floating) = &active.floating else {
+            return;
+        };
+        if let (Ok(pw), Ok(ph)) = (
+            i32::try_from(floating.patch.width()),
+            i32::try_from(floating.patch.height()),
+        ) {
+            let end = Point::new(
+                floating.offset.x.saturating_add(pw - 1),
+                floating.offset.y.saturating_add(ph - 1),
+            );
+            if let Some(clamped) = SelectionRect::from_points_clamped(
+                floating.offset,
+                end,
+                self.canvas.width(),
+                self.canvas.height(),
+            ) {
+                active.bounds = clamped;
+            }
+        }
+    }
+
+    /// Lifts pixels on first movement (clearing origin with `secondary_color`) and shifts
+    /// the floating selection by `(dx, dy)`.
+    fn move_active_selection_by(&mut self, dx: i32, dy: i32) {
+        self.lift_selection_if_stationary();
+        if let Some(floating) = self.selection.as_mut().and_then(|s| s.floating.as_mut()) {
             floating.offset = Point::new(
                 floating.offset.x.saturating_add(dx),
                 floating.offset.y.saturating_add(dy),
             );
-            if let (Ok(pw), Ok(ph)) = (
-                i32::try_from(floating.patch.width()),
-                i32::try_from(floating.patch.height()),
-            ) {
-                let end = Point::new(
-                    floating.offset.x.saturating_add(pw - 1),
-                    floating.offset.y.saturating_add(ph - 1),
-                );
-                if let Some(clamped) = SelectionRect::from_points_clamped(
-                    floating.offset,
-                    end,
-                    self.canvas.width(),
-                    self.canvas.height(),
-                ) {
-                    active.bounds = clamped;
-                }
-            }
+            self.update_floating_selection_bounds();
             self.texture_dirty = true;
         }
     }
@@ -1411,3 +1428,4 @@ impl PaintAppState {
 
 #[cfg(test)]
 mod tests;
+mod transforms;
