@@ -152,3 +152,39 @@ fn unsaved_changes_save_routes_through_save_as_with_focus_and_continues() {
     harness.get_by_label("New Canvas");
     assert!(std::fs::remove_file(&path).is_ok());
 }
+
+#[test]
+fn image_menu_rotates_canvas_and_inverts_colors() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    harness.get_by_label("Image").click();
+    harness.run();
+    harness.get_by_label("Rotate 90° CW").click();
+    harness.run();
+    harness.get_by_label("(-, -) · 600x800 · Pencil (1 px) · 100% · Untitled · ");
+    harness.get_by_label("◆ modified");
+    harness.get_by_label("Rotated 90° CW (600x800)");
+
+    harness.get_by_label("Image").click();
+    harness.run();
+    harness.get_by_label("Invert Colors").click();
+    harness.run();
+    harness.get_by_label("(-, -) · 600x800 · Pencil (1 px) · 100% · Untitled · ");
+    harness.get_by_label("Inverted colors");
+
+    for (item, dims, status) in [
+        ("Rotate 90° CCW", "800x600", "Rotated 90° CCW (800x600)"),
+        ("Rotate 180°", "800x600", "Rotated 180°"),
+        ("Flip Horizontal", "800x600", "Flipped horizontally"),
+        ("Flip Vertical", "800x600", "Flipped vertically"),
+    ] {
+        harness.get_by_label("Image").click();
+        harness.run();
+        harness.get_by_label(item).click();
+        harness.run();
+        harness.get_by_label(&format!(
+            "(-, -) · {dims} · Pencil (1 px) · 100% · Untitled · "
+        ));
+        harness.get_by_label(status);
+    }
+}
