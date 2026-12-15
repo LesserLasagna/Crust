@@ -1,6 +1,6 @@
 //! Thin `eframe::App` declarative view rendering [`PaintAppState`].
 
-use crust_core::{Color, ImageTransform, PALETTE_16, Tool};
+use crust_core::{Color, ImageTransform, PALETTE_16, Point, Tool};
 use eframe::egui;
 
 use crate::state::{
@@ -9,7 +9,9 @@ use crate::state::{
 };
 use crate::theme;
 
-const TOOLS: [Tool; 8] = [
+mod text_overlay;
+
+const TOOLS: [Tool; 9] = [
     Tool::Select,
     Tool::Pencil,
     Tool::Eraser,
@@ -18,6 +20,7 @@ const TOOLS: [Tool; 8] = [
     Tool::Rect,
     Tool::Ellipse,
     Tool::Eyedropper,
+    Tool::Text,
 ];
 
 /// Renders an uppercase section header in `theme::SPARK`.
@@ -114,6 +117,10 @@ pub struct PaintApp {
     last_title: String,
     theme_applied: bool,
     last_modal_kind: OpenModalKind,
+    /// Screen rectangle of the canvas image from the latest frame.
+    canvas_rect: Option<egui::Rect>,
+    /// Origin of the text entry the `Place Text` overlay showed last frame.
+    text_overlay_origin: Option<Point>,
 }
 
 impl Default for PaintApp {
@@ -127,6 +134,8 @@ impl Default for PaintApp {
             last_title,
             theme_applied: false,
             last_modal_kind: OpenModalKind::None,
+            canvas_rect: None,
+            text_overlay_origin: None,
         }
     }
 }
@@ -239,6 +248,8 @@ impl PaintApp {
                 Some(ShortcutCommand::SelectTool(Tool::Eyedropper))
             } else if i.key_pressed(egui::Key::S) {
                 Some(ShortcutCommand::SelectTool(Tool::Select))
+            } else if i.key_pressed(egui::Key::T) {
+                Some(ShortcutCommand::SelectTool(Tool::Text))
             } else if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
                 Some(ShortcutCommand::DeleteSelection)
             } else if i.key_pressed(egui::Key::Enter) {
@@ -571,8 +582,13 @@ impl PaintApp {
         })
     }
 
+    /// Paints a dashed outline around the selection or the text placement box.
     fn paint_selection_outline(&self, painter: &egui::Painter, rect: egui::Rect) {
-        let Some((sx, sy, sw, sh)) = self.state.selection_outline_rect() else {
+        let Some((sx, sy, sw, sh)) = self
+            .state
+            .text_entry_outline_rect()
+            .or_else(|| self.state.selection_outline_rect())
+        else {
             return;
         };
         #[expect(
@@ -689,6 +705,7 @@ impl PaintApp {
                     );
                     let (rect, response) =
                         ui.allocate_exact_size(canvas_size, egui::Sense::click_and_drag());
+                    self.canvas_rect = Some(rect);
 
                     let painter = ui.painter_at(rect);
                     let ctx = ui.ctx().clone();
@@ -879,6 +896,7 @@ impl PaintApp {
         self.ui_status_bar(ui);
         self.sync_texture(&ctx);
         self.ui_viewport(ui);
+        self.ui_text_overlay(&ctx);
         self.ui_modals(&ctx);
 
         let title = self.state.window_title();
@@ -970,6 +988,7 @@ mod tests {
             (egui::Key::O, Tool::Ellipse),
             (egui::Key::I, Tool::Eyedropper),
             (egui::Key::S, Tool::Select),
+            (egui::Key::T, Tool::Text),
             (egui::Key::B, Tool::Pencil),
         ] {
             run_frame(&ctx, &mut app, key_press(key, false, false));

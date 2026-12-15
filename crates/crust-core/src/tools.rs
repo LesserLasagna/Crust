@@ -27,6 +27,8 @@ pub enum Tool {
     Eyedropper,
     /// Rectangular region selection and floating move.
     Select,
+    /// Places bitmap text at a clicked point (see [`Canvas::draw_text`]).
+    Text,
 }
 
 /// Stroke thickness and fill parameters for rasterization tools.
@@ -618,7 +620,12 @@ impl Canvas {
             Tool::Line => target.draw_line(start, end, color, style),
             Tool::Rect => target.draw_rect(start, end, color, style),
             Tool::Ellipse => target.draw_ellipse(start, end, color, style),
-            Tool::Pencil | Tool::Eraser | Tool::Fill | Tool::Eyedropper | Tool::Select => {}
+            Tool::Pencil
+            | Tool::Eraser
+            | Tool::Fill
+            | Tool::Eyedropper
+            | Tool::Select
+            | Tool::Text => {}
         }
     }
 
@@ -1133,7 +1140,13 @@ mod tests {
         assert_eq!(ellipse_canvas.get_pixel(3, 1), Some(Color::GREEN));
 
         // Non-shape tools leave buffer identical to canvas
-        for tool in [Tool::Pencil, Tool::Eraser, Tool::Fill, Tool::Eyedropper] {
+        for tool in [
+            Tool::Pencil,
+            Tool::Eraser,
+            Tool::Fill,
+            Tool::Eyedropper,
+            Tool::Text,
+        ] {
             canvas.copy_rgba_with_preview(
                 &mut buf,
                 tool,
