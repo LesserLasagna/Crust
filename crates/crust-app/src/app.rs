@@ -1,6 +1,6 @@
 //! Thin `eframe::App` declarative view rendering [`PaintAppState`].
 
-use crust_core::{Color, PALETTE_16, Tool};
+use crust_core::{Color, ImageTransform, PALETTE_16, Tool};
 use eframe::egui;
 
 use crate::state::{
@@ -351,6 +351,36 @@ impl PaintApp {
         });
     }
 
+    fn ui_image_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Image", |ui| {
+            for (label, transform) in [
+                ("Rotate 90° CW", ImageTransform::Rotate90Cw),
+                ("Rotate 90° CCW", ImageTransform::Rotate90Ccw),
+                ("Rotate 180°", ImageTransform::Rotate180),
+            ] {
+                if ui.button(label).clicked() {
+                    self.state.apply_transform(transform);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            for (label, transform) in [
+                ("Flip Horizontal", ImageTransform::FlipHorizontal),
+                ("Flip Vertical", ImageTransform::FlipVertical),
+            ] {
+                if ui.button(label).clicked() {
+                    self.state.apply_transform(transform);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button("Invert Colors").clicked() {
+                self.state.apply_transform(ImageTransform::InvertColors);
+                ui.close();
+            }
+        });
+    }
+
     fn ui_menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("menu_bar")
             .frame(theme::ground_panel_frame())
@@ -358,6 +388,7 @@ impl PaintApp {
                 egui::MenuBar::new().ui(ui, |ui| {
                     self.ui_file_menu(ui);
                     self.ui_edit_menu(ui);
+                    self.ui_image_menu(ui);
                     ui.menu_button("View", |ui| {
                         if ui.button("Zoom In (Ctrl+=)").clicked() {
                             self.state.zoom_in();
