@@ -2,6 +2,7 @@
 
 pub mod canvas;
 pub mod color;
+pub mod constrain;
 pub mod history;
 pub mod io;
 pub mod selection;
@@ -10,6 +11,7 @@ pub mod transforms;
 
 pub use canvas::{Canvas, CanvasError, Point};
 pub use color::{Color, PALETTE_16};
+pub use constrain::constrain_shape_end;
 pub use history::{DEFAULT_MAX_SNAPSHOTS, History};
 pub use io::{IoError, MAX_PNG_DIMENSION};
 pub use selection::{SelectionBuffer, SelectionRect};
