@@ -15,8 +15,8 @@ pub const MIN_FONT_SIZE: u32 = 8;
 pub const MAX_FONT_SIZE: u32 = 128;
 pub const DEFAULT_FONT_SIZE: u32 = 16;
 
-#[must_use] pub const fn font_scale(font_size: u32) -> u32;          // clamp to [MIN, MAX], then / GLYPH_HEIGHT
-#[must_use] pub const fn normalize_font_size(font_size: u32) -> u32; // font_scale * GLYPH_HEIGHT
+#[must_use] pub fn font_scale(font_size: u32) -> u32;          // clamp to [MIN, MAX], then / GLYPH_HEIGHT
+#[must_use] pub fn normalize_font_size(font_size: u32) -> u32; // font_scale * GLYPH_HEIGHT
 #[must_use] pub fn text_extent(text: &str, font_size: u32) -> (u32, u32);
 
 impl Canvas {
