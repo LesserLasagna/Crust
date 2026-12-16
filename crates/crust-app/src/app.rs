@@ -1,14 +1,13 @@
 //! Thin `eframe::App` declarative view rendering [`PaintAppState`].
 
-use crust_core::{Color, ImageTransform, PALETTE_16, Tool};
+use crust_core::{Color, ImageTransform, Tool};
 use eframe::egui;
 
-use crate::state::{
-    ActiveModal, BRUSH_PRESETS, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, PaintAppState, PendingAction,
-    PointerButton, ShortcutCommand, tool_label,
-};
+use crate::state::{ActiveModal, PaintAppState, PendingAction, PointerButton, ShortcutCommand};
 use crate::theme;
 
+mod chrome;
+mod pixel_icons;
 mod text_overlay;
 
 const TOOLS: [Tool; 9] = [
@@ -22,34 +21,6 @@ const TOOLS: [Tool; 9] = [
     Tool::Eyedropper,
     Tool::Text,
 ];
-
-/// Renders an uppercase section header in `theme::SPARK`.
-fn section_header(ui: &mut egui::Ui, title: &str) -> egui::Id {
-    ui.label(egui::RichText::new(title).color(theme::SPARK).strong())
-        .id
-}
-
-/// Renders a tool or preset toggle button with high-contrast `VIEWPORT` text on `ACCENT_CORAL`
-/// when active, and `TEXT` with `BORDER_VIOLET` hairline framing when inactive.
-fn forge_selectable_button(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
-    let text_color = if selected {
-        theme::VIEWPORT
-    } else {
-        theme::TEXT
-    };
-    let mut button =
-        egui::Button::selectable(selected, egui::RichText::new(label).color(text_color))
-            .corner_radius(theme::RADIUS_FRAME);
-    if selected {
-        button = button.fill(theme::ACCENT_CORAL).stroke(egui::Stroke::new(
-            theme::HAIRLINE_WIDTH,
-            theme::ACCENT_CORAL,
-        ));
-    } else {
-        button = button.stroke(theme::hairline_stroke());
-    }
-    ui.add(button)
-}
 
 /// Converts a [`Color`] to [`egui::Color32`].
 fn to_color32(color: Color) -> egui::Color32 {
@@ -406,181 +377,33 @@ impl PaintApp {
         });
     }
 
+    fn ui_view_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("View", |ui| {
+            if ui.button("Zoom In (Ctrl+=)").clicked() {
+                self.state.zoom_in();
+                ui.close();
+            }
+            if ui.button("Zoom Out (Ctrl+-)").clicked() {
+                self.state.zoom_out();
+                ui.close();
+            }
+            if ui.button("Reset Zoom 100% (Ctrl+0)").clicked() {
+                self.state.reset_zoom();
+                ui.close();
+            }
+        });
+    }
+
     fn ui_menu_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("menu_bar")
-            .frame(theme::ground_panel_frame())
-            .show(ui, |ui| {
-                egui::MenuBar::new().ui(ui, |ui| {
-                    self.ui_file_menu(ui);
-                    self.ui_edit_menu(ui);
-                    self.ui_image_menu(ui);
-                    ui.menu_button("View", |ui| {
-                        if ui.button("Zoom In (Ctrl+=)").clicked() {
-                            self.state.zoom_in();
-                            ui.close();
-                        }
-                        if ui.button("Zoom Out (Ctrl+-)").clicked() {
-                            self.state.zoom_out();
-                            ui.close();
-                        }
-                        if ui.button("Reset Zoom 100% (Ctrl+0)").clicked() {
-                            self.state.reset_zoom();
-                            ui.close();
-                        }
-                    });
-                });
-            });
-    }
-
-    fn ui_tools_section(&mut self, ui: &mut egui::Ui) {
-        section_header(ui, "TOOLS");
-        for tool in TOOLS {
-            let selected = self.state.tool == tool;
-            if forge_selectable_button(ui, selected, tool_label(tool)).clicked() {
-                self.state.set_tool(tool);
-            }
-        }
-    }
-
-    fn ui_brush_size_section(&mut self, ui: &mut egui::Ui) {
-        let label = section_header(ui, "SIZE");
-        let mut size = self.state.style.size;
-        if ui
-            .add(egui::Slider::new(&mut size, MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE).suffix(" px"))
-            .labelled_by(label)
-            .changed()
-        {
-            self.state.set_brush_size(size);
-        }
-        ui.horizontal_wrapped(|ui| {
-            for preset in BRUSH_PRESETS {
-                if forge_selectable_button(
-                    ui,
-                    self.state.style.size == preset,
-                    &format!("{preset}"),
-                )
-                .clicked()
-                {
-                    self.state.set_brush_size(preset);
-                }
-            }
-        });
-
-        let mut filled = self.state.style.filled;
-        ui.add_enabled_ui(
-            matches!(self.state.tool, Tool::Rect | Tool::Ellipse),
-            |ui| {
-                if ui.checkbox(&mut filled, "Filled shape").changed() {
-                    self.state.set_filled(filled);
-                }
-            },
-        );
-    }
-
-    fn ui_colors_section(&mut self, ui: &mut egui::Ui) {
-        section_header(ui, "COLORS");
-        ui.horizontal(|ui| {
-            let swatch_radius = egui::CornerRadius::same(theme::RADIUS_FRAME);
-            let (fg_rect, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
-            ui.painter()
-                .rect_filled(fg_rect, swatch_radius, to_color32(self.state.primary_color));
-            ui.painter().rect_stroke(
-                fg_rect,
-                swatch_radius,
-                egui::Stroke::new(theme::HAIRLINE_WIDTH, theme::ACCENT_CORAL),
-                egui::StrokeKind::Inside,
-            );
-            let (bg_rect, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
-            ui.painter().rect_filled(
-                bg_rect,
-                swatch_radius,
-                to_color32(self.state.secondary_color),
-            );
-            ui.painter().rect_stroke(
-                bg_rect,
-                swatch_radius,
-                theme::hairline_stroke(),
-                egui::StrokeKind::Inside,
-            );
-            if ui.button("Swap").clicked() {
-                self.state.swap_colors();
-            }
-        });
-
-        let mut fg = to_color32(self.state.primary_color);
-        if ui.color_edit_button_srgba(&mut fg).changed() {
-            self.state.set_primary_color(from_color32(fg));
-        }
-
-        egui::Grid::new("palette_16")
-            .spacing([3.0, 3.0])
-            .show(ui, |ui| {
-                for (idx, color) in PALETTE_16.iter().copied().enumerate() {
-                    let (rect, resp) =
-                        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
-                    let border = if color == self.state.primary_color {
-                        egui::Stroke::new(theme::HAIRLINE_WIDTH, theme::ACCENT_CORAL)
-                    } else if color == self.state.secondary_color {
-                        egui::Stroke::new(theme::HAIRLINE_WIDTH, theme::ACCENT_LAVENDER)
-                    } else {
-                        theme::hairline_stroke()
-                    };
-                    ui.painter().rect_filled(rect, 2.0, to_color32(color));
-                    ui.painter()
-                        .rect_stroke(rect, 2.0, border, egui::StrokeKind::Inside);
-                    if resp.clicked_by(egui::PointerButton::Primary) {
-                        self.state.set_primary_color(color);
-                    } else if resp.clicked_by(egui::PointerButton::Secondary) {
-                        self.state.set_secondary_color(color);
-                    }
-                    if idx % 8 == 7 {
-                        ui.end_row();
-                    }
-                }
-            });
+        self.render_top_bar(ui);
     }
 
     fn ui_tool_panel(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::left("tool_panel")
-            .resizable(false)
-            .exact_size(176.0)
-            .frame(theme::side_panel_frame())
-            .show(ui, |ui| {
-                self.ui_tools_section(ui);
-                ui.separator();
-                self.ui_brush_size_section(ui);
-                ui.separator();
-                self.ui_colors_section(ui);
-            });
+        self.render_left_sidebar(ui);
     }
 
     fn ui_status_bar(&self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("status_bar")
-            .frame(theme::ground_panel_frame())
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let summary = self.state.status_bar_summary();
-                    if let Some((facts, state_label)) = summary.rsplit_once(" · ") {
-                        let state_color = if self.state.canvas.is_dirty() {
-                            theme::STATUS_WAITING
-                        } else {
-                            theme::STATUS_LIVE
-                        };
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.label(egui::RichText::new(format!("{facts} · ")).color(theme::TEXT));
-                            ui.label(egui::RichText::new(state_label).color(state_color));
-                        });
-                    } else {
-                        ui.label(egui::RichText::new(summary).color(theme::TEXT));
-                    }
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new(&self.state.status_message)
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                });
-            });
+        self.render_status_bar(ui);
     }
 
     fn checker_texture(&mut self, ctx: &egui::Context) -> &egui::TextureHandle {

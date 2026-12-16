@@ -255,3 +255,43 @@ fn text_tool_cancel_and_escape_leave_the_canvas_clean() {
     assert!(harness.query_by_label("Place Text").is_none());
     harness.get_by_label("✔ clean");
 }
+
+#[test]
+fn pixel_chrome_quick_controls_and_palette_swap() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    harness.get_by_label("CRUST");
+    harness.get_by_label("Fill").click();
+    harness.run();
+    harness.get_by_label("8").click();
+    harness.run();
+    harness.get_by_label("(-, -) · 800x600 · Fill (8 px) · 100% · Untitled · ");
+
+    harness.get_by_label("+").click();
+    harness.run();
+    harness.get_by_label("(-, -) · 800x600 · Fill (8 px) · 200% · Untitled · ");
+    harness.get_by_label("-").click();
+    harness.run();
+    harness.get_by_label("(-, -) · 800x600 · Fill (8 px) · 100% · Untitled · ");
+    harness.get_by_label("+").click();
+    harness.run();
+    harness.get_by_label("200%").click();
+    harness.run();
+    harness.get_by_label("(-, -) · 800x600 · Fill (8 px) · 100% · Untitled · ");
+
+    harness.get_by_label("Swap").click();
+    harness.run();
+    harness.get_by_label("#FFFFFF");
+    harness.get_by_label("Swap").click();
+    harness.run();
+    harness.get_by_label("#000000");
+
+    click_canvas(&mut harness);
+    harness.get_by_label("◆ modified");
+    harness.get_by_label("Quick Undo").click();
+    harness.run();
+    harness.get_by_label("✔ clean");
+    harness.get_by_label("Quick Redo").click();
+    harness.run();
+    harness.get_by_label("◆ modified");
+}
