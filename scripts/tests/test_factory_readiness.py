@@ -189,8 +189,8 @@ class FactoryReadinessTests(unittest.TestCase):
             "repos/LesserLasagna/Crust/actions/secrets": {
                 "secrets": [{"name": "FACTORY_API_KEY"}]},
         }
-        for name in ("gate", "droid-review"):
-            responses[f"repos/LesserLasagna/Crust/contents/.github/workflows/{name}.yml?ref=main"] = {
+        for name, ref in (("gate", "main"), ("droid-review", "main"), ("droid-review", head)):
+            responses[f"repos/LesserLasagna/Crust/contents/.github/workflows/{name}.yml?ref={ref}"] = {
                 "encoding": "base64", "content": base64.b64encode(
                     (self.tree / f".github/workflows/{name}.yml").read_bytes()).decode()}
         response_path = self.bin / "responses.json"

@@ -65,6 +65,10 @@ def completed_review(forge, comments, head, pr_number=None):
             if pr_number is not None and not any(
                     pr.get("number") == pr_number for pr in run.get("pull_requests", [])):
                 continue
+            # A head that edits the review workflow could attest to its own review.
+            workflow = ".github/workflows/droid-review.yml"
+            if forge.file(workflow, ref=head) != forge.file(workflow):
+                continue
             jobs = forge.api(f"actions/runs/{marker[2]}/jobs?per_page=100")["jobs"]
             if len(jobs) >= 100:
                 continue
