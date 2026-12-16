@@ -20,6 +20,24 @@ Alternatively the owner may choose to make the package public.
 Rerun the failed workflow after changing access. Do not copy personal tokens
 into the workflow or replace the pinned digest with a mutable tag.
 
+## Feature matrix
+
+The [Feature matrix](../../.github/workflows/feature-matrix.yml) workflow runs
+`scripts/in-container just hack`
+(`cargo hack check --workspace --feature-powerset --all-targets --locked`)
+weekly (`cron: "23 6 * * 1"`), on manual `workflow_dispatch`, and on pull requests
+that touch `Cargo.toml`, `Cargo.lock`, `crates/**/Cargo.toml`, or the workflow
+itself.
+
+To reproduce a failure locally inside the pinned devcontainer:
+
+```sh
+scripts/in-container just hack
+```
+
+Fix any feature-combination compilation error before adding or changing crate
+features in `Cargo.toml`.
+
 ## Sentry alerts
 
 Two Sentry metric monitors watch the `crust-desktop` project (#16) in the
