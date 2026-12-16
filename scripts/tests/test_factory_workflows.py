@@ -62,6 +62,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
     def rejects_review_without_synchronize_permissions_or_container_preflight(self):
         review = (WORKFLOWS / "droid-review.yml").read_text()
         self.assertRegex(review, r"types: \[[^]]*synchronize[^]]*\]")
+        self.assertRegex(review, r"types: \[[^]]*edited[^]]*\]")
         body = job(review, "droid-review")
         self.assertIn("checks: write", body)
         self.assertIn("packages: read", body)

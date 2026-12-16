@@ -40,4 +40,5 @@ done
 [ -n "$issue" ] || die "missing <issue> argument" 2
 [ -n "${FACTORY_API_KEY:-}" ] || die "FACTORY_API_KEY must be set" 1
 factory_issue_lock "$repo" "$issue"
+factory_repository_lock "$repo"
 exec python3 -B "$top/scripts/factory-controller" "$issue" --repo "$repo"

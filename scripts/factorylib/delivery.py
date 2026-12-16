@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import time
 
 from .forge import completed_review
@@ -25,7 +26,7 @@ def finalized(body):
     """The only metadata change finalization may deliver."""
     if body.splitlines().count(HANDOFF) != 1 or re.findall(r"^- \*\*Status\*\*:", body, re.M) != ["- **Status**:"]:
         raise ValueError("code merged; finalization requires one handoff work-item status on main")
-    return body.replace(HANDOFF, DONE)
+    return re.sub(r"(?m)^" + re.escape(HANDOFF) + r"(?=\r?$)", DONE, body, count=1)
 
 
 def verify_done(tree, repository, issue, slug, execute=None):
@@ -66,6 +67,11 @@ def verify_done(tree, repository, issue, slug, execute=None):
     main = forge.api("branches/main")["commit"]["sha"]
     if code or head.strip() != main:
         raise ValueError("done requires strict validation of the current main checkout")
+    code, _ = (execute or run)([str(ROOT / "scripts/openspec"), "--tree", str(tree),
+                                "validate", "--all", "--strict", "--no-interactive"],
+                               cwd=tree, timeout=60, env=env)
+    if code:
+        raise ValueError("done requires strict OpenSpec validation of current main")
     local = list((Path(tree) / "factory/work-items").glob(f"WI-*-{slug}.md"))
     if len(local) != 1 or local[0].is_symlink():
         raise ValueError("done requires one work-item with this issue identity")
@@ -91,12 +97,12 @@ class Delivery:
     def view(self, number):
         return self.c.forge.read(
             "pr", "view", str(number), "--repo", self.c.repository, "--json",
-            "number,title,headRefName,headRefOid,baseRefName,isDraft,state,mergedAt,mergeCommit,body,url")
+            "number,title,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,state,mergedAt,mergeCommit,body,url")
 
     def prs(self, branch):
         values = self.c.forge.read("pr", "list", "--repo", self.c.repository, "--state", "all",
                                    "--head", branch, "--base", "main", "--limit", "100",
-                                   "--json", "number,title,headRefName,headRefOid,baseRefName,isDraft,state,"
+                                   "--json", "number,title,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,state,"
                                    "mergedAt,mergeCommit,body,url,isCrossRepository")
         if len(values) >= 100:
             raise ValueError("PR recovery exceeds bounded readback")
@@ -144,6 +150,11 @@ class Delivery:
         self.strict()
         if self.c.git("status", "--porcelain"):
             self.c.commit(f"docs(factory): archive issue-{self.c.issue_number} for handoff")
+
+    def require_delivery_marker(self, pr, kind):
+        marker = f"<!-- crust-factory-delivery:v1 issue={self.c.issue_number} kind={kind} -->"
+        if marker not in (pr.get("body") or ""):
+            raise ValueError(f"merged {kind} PR is missing its factory delivery marker")
 
     def quality(self):
         self.c.quality().gate()
@@ -227,7 +238,8 @@ class Delivery:
         if len(comments) >= 100:
             raise ValueError("review comment readback exceeds its bound")
         try:
-            run_id = completed_review(c.forge, comments, head, pr["number"])
+            run_id = completed_review(c.forge, comments, head, pr["number"],
+                                          pr["baseRefName"], pr["baseRefOid"])
         except ValueError:
             raise Pending("trusted current-head code/security review is pending") from None
         c.state["evidence"] = [f"https://github.com/{c.repository}/actions/runs/{run_id}"]
@@ -330,6 +342,7 @@ class Delivery:
                 not existing or existing[0].get("state") != "MERGED"):
             raise ValueError("done labels cannot substitute for verified implementation delivery")
         if existing and existing[0].get("state") == "MERGED":
+            self.require_delivery_marker(existing[0], "implementation")
             implementation = self.merged(existing[0]["number"], existing[0]["headRefOid"])
             c.state["delivery_pr"] = implementation["number"]
         else:
@@ -373,12 +386,10 @@ class Delivery:
             metadata = self.merge(metadata_branch, self.ensure_pr(metadata_branch, "metadata"),
                                   "metadata_pr", "metadata")
         c.git("checkout", "--detach", "origin/main")
-        self.strict()
         if (c.checkout / self.work).read_text().splitlines().count("- **Status**: `done`") != 1:
             raise ValueError("metadata merged but main work-item readback is not done")
         c.state["delivery_pr"] = implementation["number"]
         c.state["metadata_pr"] = metadata["number"]
-        verify_done(c.checkout, c.repository, c.issue_number, c.state["slug"], execute=c.execute)
         c.pipeline("advance", "--to", "done", "--slug", c.state["slug"],
                    "--reason", "Both protected PR merges and current-main metadata are verified")
         _, stage = c.stage()
@@ -393,4 +404,13 @@ class Delivery:
             value = c.forge.read("issue", "view", str(c.issue_number), "--repo", c.repository, "--json", "state")
         if value.get("state") != "CLOSED":
             raise ValueError("issue closure readback failed; code and metadata remain delivered")
+        env = {**os.environ, "FACTORY_WORKTREE": str(c.checkout),
+               "FACTORY_INTAKE_BIN": os.environ.get("FACTORY_INTAKE_BIN",
+                                                   str(ROOT / "scripts/factory-intake")),
+               "FACTORY_PROJECT_NUMBER": str(c.contract["project"])}
+        c.call([c.pipeline_binary, "audit-labels", str(c.issue_number), "--state", "all",
+                "--repo", c.repository], env=env)
+        owner = c.repository.split("/")[0]
+        c.call([c.pipeline_binary, "audit-project", "--owner", owner,
+                "--project", str(c.contract["project"])], env=env)
         c.save()

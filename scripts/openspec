@@ -3,10 +3,24 @@
 # OpenSpec image (`OPENSPEC_IMAGE`) mounted on the repository root.
 set -euo pipefail
 top=$(cd "$(dirname "$0")/.." && pwd)
+image=${OPENSPEC_IMAGE:-pictcaster-openspec:3645c5561a27}
+if [ "${1:-}" = --print-image ]; then
+  printf "%s\\n" "$image"
+  exit 0
+fi
 # --tree DIR validates another checkout with this trusted launcher.
 if [ "${1:-}" = --tree ]; then
   top=$(cd "${2:?--tree needs a directory}" && pwd)
   shift 2
+fi
+
+if [ -n "${FACTORY_OPENSPEC_BIN:-}" ]; then
+  command -v "$FACTORY_OPENSPEC_BIN" >/dev/null 2>&1 || {
+    printf "openspec: configured FACTORY_OPENSPEC_BIN is not executable.\\n" >&2
+    exit 1
+  }
+  cd "$top"
+  exec "$FACTORY_OPENSPEC_BIN" "$@"
 fi
 
 if command -v openspec >/dev/null 2>&1; then
@@ -19,7 +33,6 @@ command -v docker >/dev/null 2>&1 || {
   exit 1
 }
 
-image=${OPENSPEC_IMAGE:-pictcaster-openspec:3645c5561a27}
 run_args=(--rm --pull never)
 if [ -n "${RDC_OWNER:-}" ]; then
   [[ "$RDC_OWNER" =~ ^[a-f0-9]{32}$ ]] || {

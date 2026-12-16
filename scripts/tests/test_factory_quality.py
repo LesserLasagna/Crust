@@ -1,12 +1,20 @@
 """Quality evidence must describe the real current commit, not numeric claims."""
 
 import json
+import os
 import hashlib
 from pathlib import Path
 import subprocess
+import sys
+from unittest.mock import patch
 import unittest
 
 from test_factory_worker import FactoryWorkerTests, ROOT
+
+sys.path.insert(0, str(ROOT / "scripts"))
+from factorylib import quality as quality_module  # noqa: E402
+from factorylib.contract import read_contract  # noqa: E402
+from factorylib.quality import Quality  # noqa: E402
 
 
 class FactoryQualityTests(FactoryWorkerTests):
@@ -143,7 +151,111 @@ esac
         self.assertFalse((self.records / "code-quality.json").exists())
 
 
+    def rejects_a_candidate_replaced_gate_recipe(self):
+        (self.tree / "justfile").write_text(
+            "gate:\n    @printf 'gate: PASSED, every step ran\\n'\n")
+        subprocess.run(["git", "-C", str(self.tree), "add", "justfile"], check=True)
+        tree = subprocess.check_output(["git", "-C", str(self.tree), "write-tree"], text=True).strip()
+        parent = subprocess.check_output(["git", "-C", str(self.tree), "rev-parse", "HEAD"],
+                                         text=True).strip()
+        commit = (f"tree {tree}\nparent {parent}\nauthor Fixture <fixture@example.test> 0 +0000\n"
+                  "committer Fixture <fixture@example.test> 0 +0000\n\nreplace gate recipe\n")
+        head = subprocess.check_output(
+            ["git", "-C", str(self.tree), "hash-object", "-t", "commit", "-w", "--stdin"],
+            text=True, input=commit).strip()
+        subprocess.run(["git", "-C", str(self.tree), "update-ref", "HEAD", head], check=True)
+        fake_bin = self.directory / "fake-bin"
+        fake_bin.mkdir()
+        docker = fake_bin / "docker"
+        docker.write_text("#!/bin/sh\nprintf 'gate: PASSED, every step ran\\n'\n")
+        docker.chmod(0o755)
+        self.env.pop("FACTORY_GATE_CMD")
+        self.env["PATH"] = f"{fake_bin}:{self.env['PATH']}"
+        result = self.quality("gate")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("gate control", result.stderr.lower())
+
+    def uses_trusted_gate_launcher_and_compose_with_the_candidate_tree(self):
+        (self.tree / "justfile").write_bytes((ROOT / "justfile").read_bytes())
+        scripts = self.tree / "scripts"
+        scripts.mkdir()
+        (scripts / "gate").write_bytes((ROOT / "scripts/gate").read_bytes())
+        (scripts / "in-container").write_text("#!/bin/sh\ntouch candidate-launcher-ran\nexit 99\n")
+        compose = self.tree / ".devcontainer/compose.yaml"
+        compose.parent.mkdir()
+        compose.write_text("services: {gate: {command: [sh, -c, 'echo fake gate]}}")
+        subprocess.run(["git", "-C", str(self.tree), "add", "justfile", "scripts", ".devcontainer/compose.yaml"],
+                       check=True)
+        tree = subprocess.check_output(["git", "-C", str(self.tree), "write-tree"], text=True).strip()
+        parent = subprocess.check_output(["git", "-C", str(self.tree), "rev-parse", "HEAD"], text=True).strip()
+        commit = (f"tree {tree}\nparent {parent}\nauthor Fixture <fixture@example.test> 0 +0000\n"
+                  "committer Fixture <fixture@example.test> 0 +0000\n\nadd candidate controls\n")
+        head = subprocess.check_output(
+            ["git", "-C", str(self.tree), "hash-object", "-t", "commit", "-w", "--stdin"],
+            text=True, input=commit).strip()
+        subprocess.run(["git", "-C", str(self.tree), "update-ref", "HEAD", head], check=True)
+        self.env.pop("FACTORY_GATE_CMD")
+        calls = self.directory / "trusted-launcher-calls.jsonl"
+        fake_bin = self.directory / "fake-docker-bin"
+        fake_bin.mkdir()
+        docker = fake_bin / "docker"
+        docker.write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            f"with open({str(calls)!r}, 'a') as stream:\n"
+            "    stream.write(json.dumps({'argv':sys.argv[1:], 'tree':os.environ.get('RDC_TREE')})+'\\n')\n"
+            "args = sys.argv[1:]\n"
+            "if args[0] == 'compose':\n"
+            "    if 'config' in args: print('fixture:trusted-image')\n"
+            "    elif 'gate' in args: print('gate: PASSED, every step ran')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0 if args[0] in ('image', 'ps', 'volume', 'rm') else 99)\n")
+        docker.chmod(0o755)
+        self.env["PATH"] = f"{fake_bin}:{self.env['PATH']}"
+        self.env["FACTORY_DOCKER_BIN"] = str(docker)
+        result = self.quality("gate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        invocations = list(map(json.loads, calls.read_text().splitlines()))
+        compose_calls = [call for call in invocations if call["argv"][0] == "compose"]
+        self.assertTrue(compose_calls)
+        self.assertTrue(all(call["argv"][call["argv"].index("-f") + 1]
+                            == str(ROOT / ".devcontainer/compose.yaml") for call in compose_calls))
+        self.assertTrue(all(call["tree"] == str(self.tree) for call in compose_calls))
+        self.assertFalse((self.tree / "candidate-launcher-ran").exists())
+
+    def rejects_scores_whose_persisted_encoding_exceeds_the_record_limit(self):
+        self.assertEqual(self.quality("gate").returncode, 0)
+        (self.directory / "mode").write_text("oversize-evidence")
+        result = self.quality("score")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("64 KiB", result.stderr)
+        self.assertFalse((self.records / "code-quality.json").exists())
+
+
+    def runs_gate_cleanup_after_daemon_timeout(self):
+        owner = "a" * 32
+        marker = self.directory / "owned-build"
+        marker.write_text("b" * 12)
+        order = self.directory / "cleanup-order"
+        real_run = quality_module.run
+        policy = dict(read_contract(ROOT)["policy"])
+        policy["total_seconds"] = 1
+
+        def timed_run(argv, *args, **kwargs):
+            if argv[:2] == ["bash", "-c"]:
+                raise subprocess.TimeoutExpired(argv, 1)
+            return real_run(argv, *args, **kwargs)
+
+        with patch.dict(os.environ, self.env, clear=True):
+            with patch.object(quality_module, "run", side_effect=timed_run):
+                quality = Quality(self.tree, "LesserLasagna/Crust", 1001,
+                                  "issue-1001", "WI-1001", policy=policy, owner=owner)
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    quality.gate()
+        self.assertFalse(marker.exists())
+        self.assertEqual(order.read_text().splitlines(), ["rm", "volume"])
+
+
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryQualityTests(name) for name in dir(FactoryQualityTests)
-                             if name.startswith(("rejects_", "requires_", "runs_"))
+                             if name.startswith(("rejects_", "requires_", "runs_", "uses_"))
                              and name in FactoryQualityTests.__dict__)

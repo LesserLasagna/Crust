@@ -2,7 +2,7 @@ name: Droid Auto Review
 
 on:
   pull_request:
-    types: [opened, ready_for_review, reopened, synchronize]
+    types: [opened, edited, ready_for_review, reopened, synchronize]
 
 permissions:
   contents: read

@@ -60,10 +60,14 @@ if args and args[0] == 'ps':
     if (root/'owned-build').exists(): print((root/'owned-build').read_text())
     sys.exit(0)
 if args[:2] == ['volume', 'rm']:
+    with (root/'cleanup-order').open('a') as stream:
+        stream.write('volume\\n')
     with (root/'volume-calls.jsonl').open('a') as stream:
         stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
     sys.exit(1 if (root/'volume-cleanup-fail').exists() else 0)
 if args and args[0] == 'rm':
+    with (root/'cleanup-order').open('a') as stream:
+        stream.write('rm\\n')
     with (root/'cleanup-calls.jsonl').open('a') as stream:
         stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
     if (root/'mode').exists() and (root/'mode').read_text() == 'cleanup-fail':
@@ -202,7 +206,9 @@ if context['stage'] == 'score':
     if mode in ('scorer-revise','revision-loop'): result['verdict'] = 'revise'
     if mode == 'scorer-finding': result['findings'] = ['Unresolved finding.']
     if mode == 'raw-issue': result['evidence'] = [context['issue_payload']['body']]
-body = json.dumps(result)
+if mode == 'oversize-evidence':
+    result['evidence'] = ['😀' * 2048 for _ in range(5)]
+body = json.dumps(result, ensure_ascii=mode != 'oversize-evidence')
 if mode == 'leak-duplicate':
     body = body[:-1] + ', "' + os.environ['FACTORY_API_KEY'] + '": 1, "' + os.environ['FACTORY_API_KEY'] + '": 2}'
 (tree/'.factory/result.json').write_text(body)
