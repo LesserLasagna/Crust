@@ -84,6 +84,9 @@ print(json.dumps(value))
         preflight = self.directory / "preflight"
         preflight.write_text("#!/bin/sh\nprintf 'preflight: ready\\n'\n")
         preflight.chmod(0o755)
+        openspec = self.directory / "openspec"
+        openspec.write_text("#!/bin/sh\nexit 0\n")
+        openspec.chmod(0o755)
         self.droid.write_text(f"#!/bin/sh\nprintf 'launch\\n' >>'{self.directory}/privileged-launches'\nexit 1\n")
         # Answers the identity probe so fixtures never depend on, or change, the host identity.
         git = self.directory / "identity-git"
@@ -98,6 +101,7 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
         self.env.update(FACTORY_GH_BIN=str(self.forge), FACTORY_WORKTREE=str(self.tree),
                         FACTORY_REMOTE_URL=str(self.tree), FACTORY_GIT_BIN=str(git),
                         FACTORY_ACTOR="maintainer",
+                        FACTORY_OPENSPEC_BIN=str(openspec),
                         FACTORY_PREFLIGHT_CMD=str(preflight))
 
     def controller(self):
