@@ -42,7 +42,7 @@ scripts/feature-pipeline start <issue> --slug <slug> --apply-label
 Run the application:
 
 ```sh
-cargo run --release -p crust-app
+cargo run --release -p crust-app --bin crust --locked
 ```
 
 ## Quality and operations

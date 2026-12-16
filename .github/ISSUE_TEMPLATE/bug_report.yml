@@ -27,7 +27,7 @@ body:
       label: Steps to reproduce
       description: Numbered steps from launching Crust. Include the tool, brush size and canvas size.
       placeholder: |
-        1. cargo run --release -p crust-app
+        1. cargo run --release -p crust-app --bin crust --locked
         2. Select the Fill tool (G)
         3. Click inside the canvas
     validations:
