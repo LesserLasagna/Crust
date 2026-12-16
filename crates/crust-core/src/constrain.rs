@@ -20,7 +20,9 @@ pub fn constrain_shape_end(tool: Tool, start: Point, end: Point) -> Point {
     match tool {
         Tool::Rect | Tool::Ellipse => square_end(start, end),
         Tool::Line => snap_line_end(start, end),
-        Tool::Pencil | Tool::Eraser | Tool::Fill | Tool::Eyedropper | Tool::Select => end,
+        Tool::Pencil | Tool::Eraser | Tool::Fill | Tool::Eyedropper | Tool::Select | Tool::Text => {
+            end
+        }
     }
 }
 
@@ -147,6 +149,7 @@ mod tests {
             Tool::Fill,
             Tool::Eyedropper,
             Tool::Select,
+            Tool::Text,
         ] {
             assert_eq!(constrain_shape_end(tool, ORIGIN, end), end);
         }
