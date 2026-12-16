@@ -36,7 +36,8 @@ SENTRY_AUTH_TOKEN=... SENTRY_ORG=... SENTRY_DASHBOARD_ID=... scripts/sentry-dash
 
 The token needs the `org:write` scope. `SENTRY_URL` selects a self-hosted
 Sentry. The script prints the live dashboard URL. Pick the Crust project in
-the dashboard's project filter.
+the dashboard's project filter; re-running with `SENTRY_DASHBOARD_ID` reapplies
+the committed definition (`"filters": {}`), so re-apply any UI filter afterward.
 
 ## Release notifications
 
@@ -45,7 +46,7 @@ which calls `scripts/release-notify` with:
 
 | Setting | Kind | Effect |
 | --- | --- | --- |
-| `SENTRY_AUTH_TOKEN` | secret | with `SENTRY_ORG` and `SENTRY_PROJECT`: create release `crust@<version>` and a `desktop` deploy marker |
+| `SENTRY_AUTH_TOKEN` | secret | needs `project:releases` (or `org:ci`); with `SENTRY_ORG` and `SENTRY_PROJECT`: create release `crust@<version>` and a `desktop` deploy marker |
 | `SENTRY_ORG`, `SENTRY_PROJECT`, `SENTRY_URL` | variables | Sentry organization, project slug, optional base URL |
 | `RELEASE_WEBHOOK_URL` | secret | post `Crust <tag> released: <url>` to a Slack- or Discord-compatible incoming webhook |
 
@@ -56,8 +57,8 @@ tests the dashboard definition and both scripts offline.
 
 ## Other remote charts
 
-Alert destinations require operator provisioning. No alert rule is installed
-by this repository.
+Service projects and alert destinations require operator provisioning.
+Provision Sentry with the [Sentry project runbook](runbooks/sentry.md).
 
 After enabling consent and configuring a project:
 
@@ -70,11 +71,15 @@ After enabling consent and configuring a project:
 6. In PostHog, chart `open`, `save`, and `tool` events by release and success.
    Do not enable person profiling or add document properties.
 
-Suggested initial alerts: gate failures on main (automated GitHub issue),
-new Sentry error groups after a release, a sustained drop in crash-free
-sessions, and a save-failure rate above the prior release. Choose minimum
-event counts and thresholds from real baselines before enabling alerts.
-Provider alert rules are not installed automatically.
+Alerts: gate failures on main open a GitHub issue
+(`.github/workflows/gate-alert.yml`). Sentry monitors for a
+crash-free-session drop and an error spike, and the alert that posts their
+issues to the Slack channel `#crust-alerts`, are defined in
+`crates/xtask/src/alerts.rs` and applied by an operator with
+`scripts/sentry-alerts apply`; see the
+[operations runbook](runbooks/operations.md#sentry-alerts) for setup and
+response steps. Tune their thresholds from real baselines, in code. No
+save-failure-rate alert is defined yet.
 
 For slow editing, use a release build, fixed canvas dimensions, and the same
 input sequence. Compare operation-duration distributions before profiling.

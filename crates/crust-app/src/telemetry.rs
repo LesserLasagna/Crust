@@ -321,6 +321,13 @@ mod tests {
             .filter_map(|item| match item {
                 sentry::protocol::EnvelopeItem::Transaction(transaction) => {
                     let json = serde_json::to_value(transaction).expect("transaction JSON");
+                    assert!(json["extra"].is_null(), "unexpected extra: {json}");
+                    assert!(json["tags"].is_null(), "unexpected tags: {json}");
+                    assert!(json["user"].is_null(), "unexpected user: {json}");
+                    assert!(
+                        json["contexts"]["trace"]["data"].is_null(),
+                        "unexpected trace data: {json}"
+                    );
                     Some((
                         json["transaction"].as_str().expect("name").to_owned(),
                         json["contexts"]["trace"]["status"]
