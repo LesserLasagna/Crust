@@ -31,6 +31,21 @@ must remain usable. Check endpoint configuration, service status, and consent
 before re-enabling. The analytics circuit automatically probes after backoff;
 there is no persistent queue to recover.
 
+## Sentry error issue
+
+Issues titled `bug: Sentry error group <short id>` come from
+`scripts/sentry-issues` (see [observability](../observability.md)).
+
+1. Open the linked Sentry group and event. Treat anything there as private:
+   do not paste stack frames, messages or tags into GitHub.
+2. Triage as usual: replace `needs-triage` with a priority and add an area.
+3. When the fix ships, close the issue and resolve the group in Sentry. If the
+   group gets new events after the close, the sync reopens the issue.
+4. If the workflow fails, read its log, then check the token's `event:read`
+   scope and the `SENTRY_ORG`/`SENTRY_PROJECT` variables. With the same
+   environment, `scripts/sentry-issues --repo OWNER/NAME --dry-run` previews
+   the changes without making them. The next successful run repairs any
+   issue a failed run left out of date.
 ## Releases and rollback
 
 ### Release cadence
