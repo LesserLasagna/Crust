@@ -30,6 +30,8 @@ use a random session identifier, not a persistent installation or user ID.
   Panic reports use a generic message, discarding the panic payload.
 - Services necessarily receive the connecting IP address at the network layer.
   A proxy or hosting provider may retain access logs independently.
+  The PostHog project provisioned by `scripts/posthog-provision` discards
+  client IP data (`anonymize_ips`), so events are stored without it.
 
 Default analytics delivery is to PostHog's US ingestion service. Set
 `CRUST_POSTHOG_HOST=https://eu.i.posthog.com` for an EU-hosted project.
@@ -53,5 +55,6 @@ five minutes. Telemetry failure never prevents document operations.
 The configured service operator controls server-side retention and access.
 Before distributing an opted-in configuration, the operator must set a retention
 period, restrict project access, and publish contact/deletion procedures.
-This repository does not provision service accounts or set their policies.
+This repository defines the PostHog project and dashboard as code but holds no
+service credentials, and does not set retention or access policies.
 Do not treat this document as a claim of regulatory certification.
