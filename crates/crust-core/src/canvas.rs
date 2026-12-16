@@ -328,6 +328,81 @@ impl Canvas {
         self.dirty = true;
         Ok(())
     }
+
+    /// Fills the axis-aligned rectangle `[x0, x1) x [y0, y1)` clipped to the canvas bounds.
+    /// Marks `dirty` and returns `true` when at least one pixel lies within bounds.
+    pub(crate) fn fill_clipped_rect(
+        &mut self,
+        x0: i64,
+        y0: i64,
+        x1: i64,
+        y1: i64,
+        fill: Color,
+    ) -> bool {
+        let cx0 = x0.max(0);
+        let cy0 = y0.max(0);
+        let cx1 = x1.min(i64::from(self.width));
+        let cy1 = y1.min(i64::from(self.height));
+        if cx0 >= cx1 || cy0 >= cy1 {
+            return false;
+        }
+
+        let Some(stride) = usize::try_from(self.width)
+            .ok()
+            .and_then(|w| w.checked_mul(4))
+        else {
+            return false;
+        };
+        let Some(row_bytes) = usize::try_from(cx1 - cx0)
+            .ok()
+            .and_then(|w| w.checked_mul(4))
+        else {
+            return false;
+        };
+        let Some(x_bytes) = usize::try_from(cx0).ok().and_then(|x| x.checked_mul(4)) else {
+            return false;
+        };
+        let Ok(start_row) = usize::try_from(cy0) else {
+            return false;
+        };
+        let Ok(rows) = usize::try_from(cy1 - cy0) else {
+            return false;
+        };
+
+        let rgba = fill.to_rgba_bytes();
+        for row in 0..rows {
+            let Some(row_start) = start_row
+                .checked_add(row)
+                .and_then(|r| r.checked_mul(stride))
+                .and_then(|s| s.checked_add(x_bytes))
+            else {
+                return false;
+            };
+            let Some(row_end) = row_start.checked_add(row_bytes) else {
+                return false;
+            };
+            if let Some(dst_row) = self.pixels.get_mut(row_start..row_end) {
+                for chunk in dst_row.as_chunks_mut::<4>().0 {
+                    *chunk = rgba;
+                }
+            }
+        }
+
+        self.dirty = true;
+        true
+    }
+
+    /// Copies `self.as_rgba()` into `out`, runs `draw` against a temporary [`Canvas`] backed
+    /// by `out`, and moves the buffer back into `out` without mutating `self`.
+    pub(crate) fn copy_rgba_with_scratch(&self, out: &mut Vec<u8>, draw: impl FnOnce(&mut Self)) {
+        out.clear();
+        out.extend_from_slice(self.as_rgba());
+        let buf = std::mem::take(out);
+        if let Ok(mut preview) = Self::from_rgba(self.width, self.height(), buf) {
+            draw(&mut preview);
+            *out = preview.into_rgba();
+        }
+    }
 }
 
 #[cfg(test)]

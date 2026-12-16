@@ -657,15 +657,13 @@ impl Canvas {
         color: Color,
         style: StrokeStyle,
     ) {
-        out.clear();
-        out.extend_from_slice(self.as_rgba());
-
         if matches!(tool, Tool::Line | Tool::Rect | Tool::Ellipse) {
-            let buf = std::mem::take(out);
-            if let Ok(mut preview) = Self::from_rgba(self.width(), self.height(), buf) {
-                Self::apply_preview_shape(&mut preview, tool, start, end, color, style);
-                *out = preview.into_rgba();
-            }
+            self.copy_rgba_with_scratch(out, |preview| {
+                Self::apply_preview_shape(preview, tool, start, end, color, style);
+            });
+        } else {
+            out.clear();
+            out.extend_from_slice(self.as_rgba());
         }
     }
 }

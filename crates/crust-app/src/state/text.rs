@@ -2,15 +2,17 @@
 
 use crust_core::{GLYPH_HEIGHT, GLYPH_WIDTH, Point, font_scale, normalize_font_size, text_extent};
 
-use super::{PaintAppState, PointerButton};
+use super::{ActiveModal, PaintAppState, PointerButton};
 
 /// Uncommitted text being typed with the Text tool.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
 pub(crate) struct TextEntry {
+    /// Monotonic identity assigned when opening the entry.
+    pub(crate) id: u64,
     /// Top-left canvas coordinate of the text block.
     pub(crate) origin: Point,
     /// Text typed so far (previewed live, rasterized on commit).
@@ -19,13 +21,16 @@ pub(crate) struct TextEntry {
 
 impl PaintAppState {
     /// Opens an empty text entry at `point` on a primary click, first committing any entry
-    /// that is already open. Secondary clicks are ignored.
+    /// that is already open. Secondary clicks and clicks while a modal is active are ignored.
     pub(crate) fn begin_text_entry(&mut self, point: Point, button: PointerButton) {
-        if button != PointerButton::Primary {
+        if button != PointerButton::Primary || self.modal != ActiveModal::None {
             return;
         }
         self.confirm_text_entry();
+        let id = self.next_text_entry_id;
+        self.next_text_entry_id = self.next_text_entry_id.wrapping_add(1);
         self.text_entry = Some(TextEntry {
+            id,
             origin: point,
             text: String::new(),
         });
@@ -69,7 +74,8 @@ impl PaintAppState {
             &entry.text,
             self.primary_color,
             self.font_size,
-        ) {
+        ) && next.as_rgba() != self.canvas.as_rgba()
+        {
             self.history.push(&self.canvas);
             self.canvas = next;
             "Placed text".clone_into(&mut self.status_message);

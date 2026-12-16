@@ -296,54 +296,15 @@ impl Canvas {
         let Some(clamped) = rect.clamp_to_canvas(self.width(), self.height()) else {
             return false;
         };
-
-        let Some(stride) = usize::try_from(self.width())
-            .ok()
-            .and_then(|w| w.checked_mul(4))
-        else {
-            return false;
-        };
-        let Some(row_bytes) = usize::try_from(clamped.width)
-            .ok()
-            .and_then(|w| w.checked_mul(4))
-        else {
-            return false;
-        };
-        let Some(x_bytes) = usize::try_from(clamped.x)
-            .ok()
-            .and_then(|x| x.checked_mul(4))
-        else {
-            return false;
-        };
-        let Ok(start_row) = usize::try_from(clamped.y) else {
-            return false;
-        };
-        let Ok(rows) = usize::try_from(clamped.height) else {
-            return false;
-        };
-
-        let rgba = fill.to_rgba_bytes();
-        let buf = self.pixels_mut();
-        for row in 0..rows {
-            let Some(row_start) = start_row
-                .checked_add(row)
-                .and_then(|r| r.checked_mul(stride))
-                .and_then(|s| s.checked_add(x_bytes))
-            else {
-                return false;
-            };
-            let Some(row_end) = row_start.checked_add(row_bytes) else {
-                return false;
-            };
-            if let Some(dst_row) = buf.get_mut(row_start..row_end) {
-                for chunk in dst_row.as_chunks_mut::<4>().0 {
-                    *chunk = rgba;
-                }
-            }
-        }
-
-        self.mark_dirty();
-        true
+        let x0 = i64::from(clamped.x);
+        let y0 = i64::from(clamped.y);
+        self.fill_clipped_rect(
+            x0,
+            y0,
+            x0 + i64::from(clamped.width),
+            y0 + i64::from(clamped.height),
+            fill,
+        )
     }
 
     /// Blits `patch` onto the canvas with top-left corner at `top_left`, clipping safely

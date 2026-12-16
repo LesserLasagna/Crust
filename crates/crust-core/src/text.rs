@@ -23,16 +23,19 @@ pub const DEFAULT_FONT_SIZE: u32 = 16;
 const ADVANCE: u32 = GLYPH_WIDTH + 1;
 /// Distance between the tops of consecutive lines in font pixels.
 const LINE_HEIGHT: u32 = GLYPH_HEIGHT + 2;
+/// Bitmap row array for a single glyph, derived from [`GLYPH_HEIGHT`].
+type GlyphBitmap = [u8; GLYPH_HEIGHT as usize];
+
 /// First character stored in [`FONT_TABLE`].
 const FIRST_GLYPH: char = ' ';
 /// Hollow box drawn for characters outside [`FONT_TABLE`].
-const FALLBACK_GLYPH: [u8; 8] = [
+const FALLBACK_GLYPH: GlyphBitmap = [
     0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111, 0b00000,
 ];
 
 /// Glyph rows for `' '..='~'`; bit `4` of each row is the leftmost column.
 #[rustfmt::skip]
-const FONT_TABLE: [[u8; 8]; 95] = [
+const FONT_TABLE: [GlyphBitmap; 95] = [
     [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000], // ' '
     [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100, 0b00000], // '!'
     [0b01010, 0b01010, 0b01010, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000], // '"'
@@ -180,7 +183,7 @@ pub fn text_extent(text: &str, font_size: u32) -> (u32, u32) {
 }
 
 /// Returns the bitmap rows for `c`, or [`FALLBACK_GLYPH`] when it has no glyph.
-fn glyph(c: char) -> [u8; 8] {
+fn glyph(c: char) -> GlyphBitmap {
     u32::from(c)
         .checked_sub(u32::from(FIRST_GLYPH))
         .and_then(|offset| usize::try_from(offset).ok())
@@ -224,30 +227,21 @@ impl Canvas {
     }
 
     /// Draws one glyph bitmap with its top-left corner at `(left, top)`.
-    fn draw_glyph(&mut self, rows: [u8; 8], left: i64, top: i64, scale: i64, color: Color) -> bool {
+    fn draw_glyph(
+        &mut self,
+        rows: GlyphBitmap,
+        left: i64,
+        top: i64,
+        scale: i64,
+        color: Color,
+    ) -> bool {
         let mut wrote = false;
         for (row, bits) in (0_i64..).zip(rows) {
+            let py = top + row * scale;
             for col in 0..GLYPH_WIDTH {
                 if bits & (1 << (GLYPH_WIDTH - 1 - col)) != 0 {
-                    let x = left + i64::from(col) * scale;
-                    wrote |= self.fill_block(x, top + row * scale, scale, color);
-                }
-            }
-        }
-        wrote
-    }
-
-    /// Fills the `size x size` block at `(x, y)`, clipped to the canvas.
-    fn fill_block(&mut self, x: i64, y: i64, size: i64, color: Color) -> bool {
-        let x0 = x.max(0);
-        let y0 = y.max(0);
-        let x1 = (x + size).min(i64::from(self.width()));
-        let y1 = (y + size).min(i64::from(self.height()));
-        let mut wrote = false;
-        for py in y0..y1 {
-            for px in x0..x1 {
-                if let (Ok(px), Ok(py)) = (i32::try_from(px), i32::try_from(py)) {
-                    wrote |= self.set_pixel(px, py, color);
+                    let px = left + i64::from(col) * scale;
+                    wrote |= self.fill_clipped_rect(px, py, px + scale, py + scale, color);
                 }
             }
         }
@@ -265,13 +259,9 @@ impl Canvas {
         color: Color,
         font_size: u32,
     ) {
-        out.clear();
-        out.extend_from_slice(self.as_rgba());
-        let buf = std::mem::take(out);
-        if let Ok(mut preview) = Self::from_rgba(self.width(), self.height(), buf) {
+        self.copy_rgba_with_scratch(out, |preview| {
             let _ = preview.draw_text(origin, text, color, font_size);
-            *out = preview.into_rgba();
-        }
+        });
     }
 }
 
