@@ -285,6 +285,7 @@ EOF
 export FACTORY_DELIVERY_BIN="$bin_dir/delivery.py"
 export FACTORY_WORKTREE="$worktree"
 export FACTORY_REPO="LesserLasagna/Crust"
+export FACTORY_ACTOR="repository-owner"
 
 tests_run=0
 
