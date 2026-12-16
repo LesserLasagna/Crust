@@ -7,8 +7,10 @@ import re
 import time
 
 from .forge import completed_review
+from .quality import SECRETS
 from .forge import Forge
 from .process import run
+from .worker import ROOT
 
 
 CLOSING = re.compile(
@@ -51,7 +53,8 @@ def verify_done(tree, repository, issue, slug, execute=None):
         if comparison.get("status") not in ("identical", "ahead"):
             raise ValueError(f"done requires {kind} merge readback on main")
     code, head = (execute or run)([os.environ.get("FACTORY_GIT_BIN", "git"), "rev-parse", "HEAD"],
-                                 cwd=tree, timeout=30)
+                                 cwd=tree, timeout=30,
+                                 env={k: v for k, v in os.environ.items() if k not in SECRETS})
     main = forge.api("branches/main")["commit"]["sha"]
     if code or head.strip() != main:
         raise ValueError("done requires strict validation of the current main checkout")
@@ -96,9 +99,14 @@ class Delivery:
                 raise ValueError("delivery PR identity does not match the owned branch")
         return values
 
+    def openspec(self, *args):
+        """Run the controller's OpenSpec launcher over the checkout, never the candidate's."""
+        configured = os.environ.get("FACTORY_OPENSPEC_BIN")
+        argv = [configured] if configured else [str(ROOT / "scripts/openspec"), "--tree", str(self.c.checkout)]
+        self.c.call([*argv, *args], cwd=self.c.checkout, env=self.c.clean_env())
+
     def strict(self):
-        binary = os.environ.get("FACTORY_OPENSPEC_BIN", str(self.c.checkout / "scripts/openspec"))
-        self.c.call([binary, "validate", "--all", "--strict", "--no-interactive"], cwd=self.c.checkout)
+        self.openspec("validate", "--all", "--strict", "--no-interactive")
 
     def prepare_implementation(self, adopting=False):
         change = self.c.checkout / "openspec/changes" / self.c.state["slug"]
@@ -106,8 +114,7 @@ class Delivery:
             tasks = change / "tasks.md"
             if not tasks.is_file() or re.search(r"^\s*- \[ \]", tasks.read_text(), re.M):
                 raise ValueError("implementation tasks remain incomplete; finish this change before handoff")
-            binary = os.environ.get("FACTORY_OPENSPEC_BIN", str(self.c.checkout / "scripts/openspec"))
-            self.c.call([binary, "archive", self.c.state["slug"], "--yes"], cwd=self.c.checkout)
+            self.openspec("archive", self.c.state["slug"], "--yes")
             if change.exists():
                 raise ValueError("OpenSpec archive postcondition failed")
         archives = list((self.c.checkout / "openspec/changes/archive").glob(f"*-{self.c.state['slug']}"))
@@ -245,7 +252,7 @@ class Delivery:
         c = self.c
         c.git("fetch", "origin", "main")
         code, _ = c.execute([c.git_binary, "merge-base", "--is-ancestor", "origin/main", "HEAD"],
-                            cwd=c.checkout)
+                            cwd=c.checkout, env=c.clean_env())
         if code == 0:
             return False
         if code != 1:

@@ -221,6 +221,7 @@ EOF
 cat >"$bin_dir/factory-intake" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+[ "${1:-}" != --tree ] || shift 2
 printf '%s\n' "$*" >>"${MOCK_STATE_DIR:?}/intake.log"
 if [ "${MOCK_INTAKE_FAIL:-0}" = "1" ]; then
   printf 'factory-intake: REJECTED (%s)\n' "${1:-}" >&2

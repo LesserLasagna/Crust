@@ -11,7 +11,9 @@ hooks_fail() {
   exit 1
 }
 
-HOOKS_TOP=$(git rev-parse --show-toplevel)
+# The launcher comes from the hooks' own checkout, so hooks pointed at another
+# clone (core.hooksPath) never execute that clone's scripts on the host.
+HOOKS_SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 HOOKS_TMP=
 trap 'if [ -n "$HOOKS_TMP" ]; then rm -rf "$HOOKS_TMP"; fi' EXIT
 trap 'exit 129' HUP
@@ -33,5 +35,5 @@ hooks_new_tree() {
 hooks_gate() {
   [ -x "$HOOKS_TREE/scripts/gate" ] \
     || hooks_fail 'the tree has no scripts/gate, so the hooks cannot gate it.'
-  GATE_SNAPSHOT=1 "$HOOKS_TOP/scripts/in-container" --tree "$HOOKS_TREE" just "$1"
+  GATE_SNAPSHOT=1 "$HOOKS_SELF/scripts/in-container" --tree "$HOOKS_TREE" just "$1"
 }

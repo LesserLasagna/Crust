@@ -13,6 +13,9 @@ import time
 from test_factory_worker import FactoryWorkerTests, ROOT
 
 
+HARNESS = Path(__file__).resolve().parent / "controller_harness.py"
+
+
 class FactoryControllerTests(FactoryWorkerTests):
     def setUp(self):
         super().setUp()
@@ -98,6 +101,9 @@ if sys.argv[-2:] in (['var','GIT_AUTHOR_IDENT'], ['var','GIT_COMMITTER_IDENT']):
 os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
 """)
         git.chmod(0o755)
+        hooks = self.directory / "hooks"
+        hooks.mkdir()
+        self.env.update(FACTORY_HOOKS_DIR=str(hooks))
         self.env.update(FACTORY_GH_BIN=str(self.forge), FACTORY_WORKTREE=str(self.tree),
                         FACTORY_REMOTE_URL=str(self.tree), FACTORY_GIT_BIN=str(git),
                         FACTORY_ACTOR="maintainer",
@@ -105,8 +111,18 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
                         FACTORY_PREFLIGHT_CMD=str(preflight))
 
     def controller(self):
-        return subprocess.run([str(ROOT / "scripts/run-droid-pipeline"), "1001"],
+        return subprocess.run(["python3", "-B", str(HARNESS), "1001"],
                               env=self.env, capture_output=True, text=True, timeout=15)
+
+    def blocks_the_real_entry_point_before_any_worker_holds_the_inference_key(self):
+        result = subprocess.run([str(ROOT / "scripts/run-droid-pipeline"), "1001"],
+                                env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("prerequisites", result.stderr)
+        self.assertFalse((self.directory / "calls.jsonl").exists())
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertEqual(state["comments"], [])
+        self.assertNotIn("inference-test-value", result.stdout + result.stderr)
 
     def rejects_unauthorized_admission_before_secret_bearing_execution(self):
         (self.directory / "unauthorized").touch()
@@ -190,7 +206,7 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
 """)
         git.chmod(0o755)
         intake = self.directory / "intake"
-        intake.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{self.directory}/intake-calls'\n")
+        intake.write_text(f"#!/bin/sh\nprintf '%s %s\\n' \"${{GH_TOKEN:-none}}\" \"$*\" >>'{self.directory}/intake-calls'\n")
         intake.chmod(0o755)
         self.env.update(FACTORY_GIT_BIN=str(git), FACTORY_INTAKE_BIN=str(intake))
         (self.directory / "mode").write_text("implement-valid")
@@ -200,11 +216,34 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
         result = self.controller()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("commit postcondition", result.stderr)
-        self.assertEqual((self.directory / "intake-calls").read_text().strip(), "issue-1001")
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual((self.directory / "intake-calls").read_text().strip(),
+                         f"none --tree {report['checkout']} issue-1001")
         report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
         self.assertEqual((Path(report["checkout"]) / "README.md").stat().st_mode & 0o777, 0o755)
         state = json.loads((self.directory / "forge-state.json").read_text())
         self.assertNotIn({"name":"stage:score"}, state["labels"])
+
+    def admits_from_a_source_already_on_the_issue_branch(self):
+        branch = "refs/heads/feat/issue-1001-issue-1001"
+        subprocess.run(["git", "-C", str(self.tree), "update-ref", branch, self.head], check=True, timeout=30)
+        subprocess.run(["git", "-C", str(self.tree), "symbolic-ref", "HEAD", branch], check=True, timeout=30)
+        (self.directory / "mode").write_text("missing")
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("result file", result.stderr)
+
+    def recovers_a_surviving_work_item_identity_from_main(self):
+        item = self.tree / "factory/work-items/WI-007-bounded-history.md"
+        item.parent.mkdir(parents=True, exist_ok=True)
+        item.write_text("- **Status**: `spec`\n- **GitHub Issue**: `#1001`\n")
+        (self.directory / "mode").write_text("missing")
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual((report["checkpoint"]["slug"], report["checkpoint"]["work_item"]),
+                         ("bounded-history", "WI-007"))
+        self.assertEqual(report["checkpoint"]["branch"], "feat/issue-1001-bounded-history")
 
     def rejects_implement_recovery_without_verified_specs_before_worker_launch(self):
         (self.directory / "forge-state.json").write_text(json.dumps({
@@ -232,7 +271,7 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
         unrelated = subprocess.Popen(["sleep", "30"], start_new_session=True)
         self.addCleanup(unrelated.wait, timeout=5)
         self.addCleanup(unrelated.kill)
-        child = subprocess.Popen([str(ROOT / "scripts/run-droid-pipeline"), "1001"],
+        child = subprocess.Popen(["python3", "-B", str(HARNESS), "1001"],
                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                  text=True, start_new_session=True)
         self.addCleanup(child.wait, timeout=5)
@@ -264,10 +303,13 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryControllerTests(name) for name in (
         "rejects_unauthorized_admission_before_secret_bearing_execution",
+        "blocks_the_real_entry_point_before_any_worker_holds_the_inference_key",
         "cancels_during_admission_before_any_mutation_or_worker_spawn",
         "rejects_zero_exit_worker_without_artifacts_before_advancement",
         "cleans_only_owned_build_containers_and_rejects_unverified_cleanup",
         "rejects_zero_exit_commit_without_a_new_head_before_score",
         "rejects_implement_recovery_without_verified_specs_before_worker_launch",
+        "admits_from_a_source_already_on_the_issue_branch",
+        "recovers_a_surviving_work_item_identity_from_main",
         "rejects_an_exhausted_total_deadline_without_advancing",
         "cancels_owned_worker_without_late_advancement_or_unrelated_cleanup"))

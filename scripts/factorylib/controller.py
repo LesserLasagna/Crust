@@ -18,7 +18,7 @@ from .forge import Forge
 from .process import Budget, Cancelled, run
 from .readiness import offline, Report
 from .worker import execute_worker, ROOT, verify_spec
-from .quality import Quality, RevisionNeeded
+from .quality import Quality, RevisionNeeded, SECRETS
 
 
 class Controller:
@@ -39,6 +39,9 @@ class Controller:
         self.completed = False
         self.authorized = False
         self.owner = uuid.uuid4().hex
+        # Hook gates share the per-run caches that quality creates; close() removes both.
+        self.volumes = [f"crust-factory-cargo-{self.owner}", f"crust-factory-target-{self.owner}"]
+        self.credentials = None
         self.report_path = self.tree / f".reports/factory/controller-{issue}.json"
         self.durations = {}
         self.git_binary = os.environ.get("FACTORY_GIT_BIN", "git")
@@ -63,8 +66,31 @@ class Controller:
             raise ValueError(f"controller command failed ({name}); remote mutation or postcondition is unverified")
         return output
 
+    def clean_env(self):
+        """Candidate-facing programs and hooks never see forge or inference credentials."""
+        env = {key: value for key, value in os.environ.items() if key not in SECRETS}
+        env["RDC_CARGO_HOME_VOLUME"], env["RDC_GATE_TARGET_VOLUME"] = self.volumes
+        return env
+
     def git(self, *args, timeout=60):
-        return self.call([self.git_binary, *args], cwd=self.checkout, timeout=timeout).strip()
+        return self.call([self.git_binary, *args], cwd=self.checkout, env=self.clean_env(),
+                         timeout=timeout).strip()
+
+    def configure_credentials(self):
+        """Only Git's credential helper can read the push token, from a private file."""
+        self.credentials = Path(tempfile.mkdtemp(prefix="crust-factory-credentials-"))
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        self.git("config", "--local", "--replace-all", "credential.helper", "")
+        if not token:
+            return
+        secret = self.credentials / "token"
+        with os.fdopen(os.open(secret, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
+            stream.write(token)
+        helper = self.credentials / "helper"
+        with os.fdopen(os.open(helper, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700), "w") as stream:
+            stream.write("#!/bin/sh\n[ \"$1\" = get ] || exit 0\n"
+                         f"printf 'username=x-access-token\\npassword=%s\\n' \"$(cat '{secret}')\"\n")
+        self.git("config", "--local", "--add", "credential.helper", str(helper))
 
     def authorize(self):
         user = self.forge.read("api", "user")
@@ -82,6 +108,8 @@ class Controller:
 
     def pipeline(self, command, *args):
         env = {**os.environ, "FACTORY_WORKTREE": str(self.checkout),
+               "FACTORY_INTAKE_BIN": os.environ.get("FACTORY_INTAKE_BIN",
+                                                    str(ROOT / "scripts/factory-intake")),
                "FACTORY_PROJECT_NUMBER": str(self.contract["project"])}
         self.call([self.pipeline_binary, command, str(self.issue_number), *args,
                    "--repo", self.repository], env=env, inherit_lock=True,
@@ -164,20 +192,25 @@ class Controller:
         directory = Path(tempfile.mkdtemp(prefix=f"crust-issue-{self.issue_number}-",
                                          dir=os.environ.get("FACTORY_SCRATCH_DIR")))
         self.checkout = directory / "checkout"
-        self.call([self.git_binary, "clone", "--no-hardlinks", str(self.tree), str(self.checkout)])
+        self.call([self.git_binary, "clone", "--no-hardlinks", str(self.tree), str(self.checkout)],
+                  env=self.clean_env())
         self.git("remote", "set-url", "origin", os.environ.get(
             "FACTORY_REMOTE_URL", f"https://github.com/{self.repository}.git"))
         self.verify_identity()
-        self.call([self.forge.binary, "auth", "setup-git"])
+        # Hooks come from the controller's own source; a candidate branch cannot replace them.
+        self.git("config", "--local", "core.hooksPath",
+                 os.environ.get("FACTORY_HOOKS_DIR", str(ROOT / ".githooks")))
+        self.configure_credentials()
         remote = self.git("ls-remote", "--heads", "origin", f"refs/heads/{branch}").split()
         self.git("fetch", "origin", "main")
         if remote:
             if len(remote) != 2 or not re.fullmatch(r"[a-f0-9]{40}", remote[0]):
                 raise ValueError("remote branch identity is malformed")
             self.git("fetch", "origin", branch)
-            self.git("checkout", "-b", branch, "FETCH_HEAD")
+            # The clone is disposable: resetting a branch copied from the source loses nothing there.
+            self.git("checkout", "-B", branch, "FETCH_HEAD")
         else:
-            self.git("checkout", "-b", branch, "origin/main")
+            self.git("checkout", "-B", branch, "origin/main")
         with (self.checkout / ".git/info/exclude").open("a") as stream:
             stream.write("\n/.reports/\n")
         head = self.git("rev-parse", "HEAD")
@@ -262,7 +295,7 @@ class Controller:
         if any(not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug) for slug in slugs) or len(slugs) > 1:
             raise ValueError("legacy issue branches are ambiguous; verify same-issue recovery")
         if not slugs:
-            return "-", "-"
+            return self.main_identity()
         entries = self.forge.api(f"contents/factory/work-items?ref=feat/issue-{self.issue_number}-{slugs[0]}")
         items = [match[1] for entry in entries if isinstance(entry, dict)
                  for match in [re.fullmatch(rf"(WI-[0-9]+)-{re.escape(slugs[0])}\.md", entry.get("name", ""))]
@@ -270,6 +303,18 @@ class Controller:
         if len(items) > 1:
             raise ValueError("legacy branch has multiple work-items for its slug")
         return slugs[0], items[0] if items else "-"
+
+    def main_identity(self):
+        """A work-item already on the trusted main tree keeps its slug and identifier."""
+        line = re.compile(rf"^- \*\*GitHub Issue\*\*: `#{self.issue_number}`$", re.M)
+        found = []
+        for path in sorted((self.tree / "factory/work-items").glob("WI-*.md")):
+            match = re.fullmatch(r"(WI-[0-9]+)-([a-z0-9][a-z0-9-]*)\.md", path.name)
+            if match and not path.is_symlink() and line.search(path.read_text()):
+                found.append((match[2], match[1]))
+        if len(found) > 1:
+            raise ValueError("main has multiple work-items for this issue; verify same-issue recovery")
+        return found[0] if found else ("-", "-")
 
     def worker(self, issue, stage, scorer="", feedback="", scope=None):
         expected = {key: self.state[key] for key in ("repository", "issue", "slug", "head")}
@@ -302,7 +347,6 @@ class Controller:
         if not self.git("status", "--porcelain"):
             raise ValueError("worker did not produce a meaningful committed change")
         self.verify_identity()
-        self.call([str(self.checkout / "scripts/install-hooks")], cwd=self.checkout)
         self.git("add", "--all")
         self.git("diff", "--cached", "--check")
         self.git("commit", "-m", message, timeout=self.budget.remaining(600))
@@ -357,8 +401,9 @@ class Controller:
 
     def intake(self):
         verify_spec(self.checkout, self.state, self.state["work_item"])
-        binary = os.environ.get("FACTORY_INTAKE_BIN", str(self.checkout / "scripts/factory-intake"))
-        self.call([binary, self.state["slug"]], cwd=self.checkout)
+        binary = os.environ.get("FACTORY_INTAKE_BIN", str(ROOT / "scripts/factory-intake"))
+        self.call([binary, "--tree", str(self.checkout), self.state["slug"]], cwd=self.checkout,
+                  env=self.clean_env())
 
     def run(self):
         actor = self.authorize()
@@ -429,9 +474,14 @@ class Controller:
                        policy=self.policy, owner=self.owner, contract_root=self.tree)
 
     def close(self):
+        if self.credentials:
+            shutil.rmtree(self.credentials, ignore_errors=True)
         if not self.authorized:
             return
         docker = os.environ.get("FACTORY_DOCKER_BIN", "docker")
+        code, _ = run([docker, "volume", "rm", "--force", *self.volumes], timeout=60)
+        if code:
+            raise ValueError("per-run build volume cleanup failed")
         code, output = run([docker, "ps", "--all", "--quiet", "--filter",
                             f"label=crust.factory.run={self.owner}"], timeout=15)
         ids = output.split()

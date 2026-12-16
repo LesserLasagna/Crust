@@ -7,8 +7,11 @@ set -euo pipefail
 top=$(cd "$(dirname "$0")/.." && pwd)
 gh_bin=${FACTORY_GH_BIN:-gh}
 worktree=$(cd "${FACTORY_WORKTREE:-$top}" && pwd)
-intake_bin=${FACTORY_INTAKE_BIN:-$worktree/scripts/factory-intake}
-openspec_bin=${FACTORY_OPENSPEC_BIN:-$worktree/scripts/openspec}
+# Admission programs come from this trusted source and read the worktree as data.
+intake_bin=${FACTORY_INTAKE_BIN:-$top/scripts/factory-intake}
+openspec_cmd=("$top/scripts/openspec" --tree "$worktree")
+[ -z "${FACTORY_OPENSPEC_BIN:-}" ] || openspec_cmd=("$FACTORY_OPENSPEC_BIN")
+no_secrets=(env -u GH_TOKEN -u GITHUB_TOKEN -u PIPELINE_GH_TOKEN -u FACTORY_API_KEY)
 default_repo=${FACTORY_REPO:-LesserLasagna/Crust}
 project_number=${FACTORY_PROJECT_NUMBER:-}
 # shellcheck source=scripts/factorylib/issue-lock.sh
@@ -231,7 +234,7 @@ run_stage_guard() {
     implement)
       [ -n "$slug" ] || die "advancing to 'implement' requires --slug <slug>" 2
       validate_slug "$slug"
-      if ! (cd "$worktree" && "$intake_bin" "$slug"); then
+      if ! (cd "$worktree" && "${no_secrets[@]}" "$intake_bin" --tree "$worktree" "$slug"); then
         die "admission guard failed: factory-intake rejected '$slug'" 1
       fi
       ;;
@@ -253,7 +256,7 @@ run_stage_guard() {
       python3 -B "${FACTORY_DELIVERY_BIN:-$top/scripts/factory-delivery}" "done" \
         --tree "$worktree" --repo "$repo" --issue "$issue" --slug "$slug" ||
         die "delivery guard failed: implementation and metadata must be merged on main" 1
-      if ! (cd "$worktree" && "$openspec_bin" validate --all --strict --no-interactive); then
+      if ! (cd "$worktree" && "${no_secrets[@]}" "${openspec_cmd[@]}" validate --all --strict --no-interactive); then
         die "archive guard failed: strict OpenSpec validation failed" 1
       fi
       ;;

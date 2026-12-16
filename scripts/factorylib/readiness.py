@@ -34,9 +34,16 @@ def offline(tree, report, budget=None, env=None):
         report.add(f"command-{name}", "passed" if present else "blocked",
                    "command available" if present else "command missing",
                    "" if present else "Use the configured runner; do not install an environment repair.")
-    openspec = shutil.which(os.environ.get("FACTORY_OPENSPEC_BIN", "openspec"))
-    if openspec:
-        report.add("command-openspec", "passed", "Configured OpenSpec command available.")
+    configured = os.environ.get("FACTORY_OPENSPEC_BIN")
+    if configured:
+        # Execution uses an explicit override as given, so readiness must not fall back.
+        present = shutil.which(configured) is not None
+        report.add("command-openspec", "passed" if present else "blocked",
+                   "Configured OpenSpec command available." if present
+                   else "Configured FACTORY_OPENSPEC_BIN does not resolve to an executable.",
+                   "" if present else "Fix or unset FACTORY_OPENSPEC_BIN; do not install a repair.")
+    elif shutil.which("openspec") and (tree / "scripts/openspec").is_file():
+        report.add("command-openspec", "passed", "scripts/openspec resolves an installed OpenSpec command.")
     else:
         try:
             code, _ = run([os.environ.get("FACTORY_DOCKER_BIN", "docker"), "image", "inspect",
@@ -70,7 +77,16 @@ def offline(tree, report, budget=None, env=None):
     except (OSError, ValueError, subprocess.TimeoutExpired):
         report.add("preflight", "not-run", "Preflight could not finish.",
                    "Check runner availability and the bounded preflight command.")
+    inference_isolation(report)
     return contract
+
+
+def inference_isolation(report):
+    """Tool-capable workers hold the reusable upstream key until inference is brokered."""
+    report.add("worker-inference-isolation", "blocked",
+               "Workers would receive the reusable FACTORY_API_KEY alongside shell tools and open "
+               "egress; no brokered inference proxy exists.",
+               "Provide brokered inference with restricted worker egress before autonomous execution.")
 
 
 def sandbox(image, droid, *extra, name=None):

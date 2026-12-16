@@ -33,7 +33,8 @@ class FactoryReadinessTests(unittest.TestCase):
         preflight.write_text("#!/bin/sh\nprintf 'preflight: ready\\n'\n")
         preflight.chmod(0o755)
         self.env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
-                    "FACTORY_PREFLIGHT_CMD": str(preflight)}
+                    "FACTORY_PREFLIGHT_CMD": str(preflight),
+                    "FACTORY_OPENSPEC_BIN": str(self.bin / "openspec")}
 
     def readiness(self, *args, human=False):
         return subprocess.run(
@@ -42,9 +43,35 @@ class FactoryReadinessTests(unittest.TestCase):
             env=self.env, capture_output=True, text=True, timeout=10,
         )
 
+    def blockers(self, result):
+        """Required checks that did not pass; worker inference isolation always blocks today."""
+        self.assertEqual(result.returncode, 1)
+        return {check["id"] for check in json.loads(result.stdout)["checks"]
+                if check["required"] and check["state"] != "passed"}
+
+    def blocks_autonomy_until_worker_inference_is_brokered(self):
+        result = self.readiness("--offline")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["worker-inference-isolation"]["state"], "blocked")
+        self.assertTrue(checks["worker-inference-isolation"]["required"])
+        self.env["FACTORY_API_KEY"] = "fk-secret-test-value"
+        result = self.readiness("--offline")
+        self.assertEqual(self.blockers(result), {"worker-inference-isolation"})
+        self.assertNotIn("fk-secret-test-value", result.stdout + result.stderr)
+
+    def blocks_an_explicit_openspec_override_that_does_not_resolve(self):
+        (self.bin / "docker").write_text("#!/bin/sh\nexit 0\n")
+        (self.tree / "scripts").mkdir()
+        shutil.copy(ROOT / "scripts/openspec", self.tree / "scripts/openspec")
+        self.env["FACTORY_OPENSPEC_BIN"] = str(self.bin / "missing-openspec")
+        result = self.readiness()
+        self.assertIn("command-openspec", self.blockers(result))
+        self.env["FACTORY_OPENSPEC_BIN"] = str(self.bin / "openspec")
+        self.assertEqual(self.blockers(self.readiness()), {"worker-inference-isolation"})
+
     def reports_offline_integrity_without_touching_remote_services(self):
         result = self.readiness("--offline")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.blockers(result), {"worker-inference-isolation"}, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["mode"], "offline")
         checks = {check["id"]: check for check in report["checks"]}
@@ -88,7 +115,7 @@ class FactoryReadinessTests(unittest.TestCase):
             "printf '%s\\n' '{\"type\":\"result\",\"is_error\":false,\"result\":\"FACTORY_KEY_OK\"}'\n")
         self.env["FACTORY_API_KEY"] = "fk-secret-test-value"
         result = self.readiness()
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.blockers(result), {"worker-inference-isolation"}, result.stderr)
         self.assertNotIn("FACTORY_API_KEY", calls.read_text())
         self.assertIn("--network\nnone", calls.read_text())
         calls.unlink()
@@ -96,7 +123,7 @@ class FactoryReadinessTests(unittest.TestCase):
         self.assertEqual(checks["key-validity"]["state"], "not-run")
         self.assertEqual(checks["droid-in-image"]["state"], "passed")
         result = self.readiness("--key-smoke")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.blockers(result), {"worker-inference-isolation"}, result.stderr)
         checks = {c["id"]: c for c in json.loads(result.stdout)["checks"]}
         self.assertEqual(checks["key-validity"]["state"], "passed")
         self.assertEqual(checks["end-to-end-delivery"]["state"], "not-run")
@@ -181,7 +208,7 @@ class FactoryReadinessTests(unittest.TestCase):
             "print(json.dumps(data[key]))\n")
         (self.bin / "gh").write_text(f'#!/bin/sh\nexec python3 "{script}" "$@"\n')
         result = self.readiness("--online")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.blockers(result), {"worker-inference-isolation"}, result.stderr)
         checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
         self.assertEqual(checks["branch-protection"]["state"], "passed")
         self.assertEqual(checks["review-evidence"]["state"], "passed")

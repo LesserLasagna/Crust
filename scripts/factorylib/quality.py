@@ -73,7 +73,8 @@ class Quality:
         self.git_binary = os.environ.get("FACTORY_GIT_BIN", "git")
 
     def git(self, *args):
-        code, output = run([self.git_binary, *args], cwd=self.tree, timeout=30, budget=self.budget)
+        env = {key: value for key, value in os.environ.items() if key not in SECRETS}
+        code, output = run([self.git_binary, *args], cwd=self.tree, env=env, timeout=30, budget=self.budget)
         if code:
             raise ValueError("quality cannot verify the current Git commit")
         return output.strip()
@@ -137,9 +138,12 @@ class Quality:
         reports = Path(tempfile.mkdtemp(prefix="crust-factory-gate-reports-",
                                         dir=os.environ.get("FACTORY_SCRATCH_DIR")))
         env["RDC_REPORTS"] = str(reports)
-        command = os.environ.get("FACTORY_GATE_CMD", "scripts/in-container just gate")
+        command = os.environ.get("FACTORY_GATE_CMD")
+        # The default launcher and Compose file come from the controller, never the candidate.
+        argv = ["bash", "-c", command] if command else [
+            str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "just", "gate"]
         try:
-            code, output = run(["bash", "-c", command], cwd=self.tree, env=env,
+            code, output = run(argv, cwd=self.tree, env=env,
                                timeout=self.policy["total_seconds"], budget=self.budget)
         finally:
             shutil.rmtree(reports, ignore_errors=True)
