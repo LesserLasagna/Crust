@@ -261,6 +261,11 @@ fn pixel_chrome_quick_controls_and_palette_swap() {
     let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
 
     harness.get_by_label("CRUST");
+    let doc_chip_rect = harness.get_by_label("Untitled · 800×600").rect();
+    assert!(
+        doc_chip_rect.max.x <= 800.0 && doc_chip_rect.min.x >= 0.0,
+        "document chip clipped outside viewport: {doc_chip_rect:?}"
+    );
     harness.get_by_label("Fill").click();
     harness.run();
     harness.get_by_label("8").click();
@@ -292,6 +297,16 @@ fn pixel_chrome_quick_controls_and_palette_swap() {
     harness.run();
     harness.get_by_label("✔ clean");
     harness.get_by_label("Quick Redo").click();
+    harness.run();
+    harness.get_by_label("◆ modified");
+
+    // Quick controls must not mutate canvas behind an open confirmation modal.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    harness.run();
+    harness.get_by_label("Unsaved Changes");
+    harness.get_by_label("Quick Undo").click();
+    harness.run();
+    harness.get_by_label("Cancel").click();
     harness.run();
     harness.get_by_label("◆ modified");
 }

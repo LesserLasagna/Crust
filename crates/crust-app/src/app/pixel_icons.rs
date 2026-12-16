@@ -3,20 +3,30 @@
 use crust_core::Tool;
 use eframe::egui;
 
+use crate::theme;
+
+const BASE_CELL_POINTS: f32 = 2.0;
+
+/// Canonical single-key shortcut table shared by keyboard dispatch and tool badges.
+pub(super) const TOOL_BINDINGS: [(Tool, egui::Key, &str); 9] = [
+    (Tool::Pencil, egui::Key::B, "B"),
+    (Tool::Eraser, egui::Key::E, "E"),
+    (Tool::Fill, egui::Key::G, "G"),
+    (Tool::Line, egui::Key::L, "L"),
+    (Tool::Rect, egui::Key::R, "R"),
+    (Tool::Ellipse, egui::Key::O, "O"),
+    (Tool::Eyedropper, egui::Key::I, "I"),
+    (Tool::Select, egui::Key::S, "S"),
+    (Tool::Text, egui::Key::T, "T"),
+];
+
 /// Returns the single-key shortcut label displayed in tool tiles and tooltips.
 #[must_use]
-pub(super) const fn tool_hotkey(tool: Tool) -> &'static str {
-    match tool {
-        Tool::Select => "S",
-        Tool::Pencil => "B",
-        Tool::Eraser => "E",
-        Tool::Fill => "G",
-        Tool::Line => "L",
-        Tool::Rect => "R",
-        Tool::Ellipse => "O",
-        Tool::Eyedropper => "I",
-        Tool::Text => "T",
-    }
+pub(super) fn tool_hotkey(tool: Tool) -> &'static str {
+    TOOL_BINDINGS
+        .iter()
+        .find_map(|&(t, _, key)| (t == tool).then_some(key))
+        .unwrap_or("")
 }
 
 const SELECT_BMP: [&str; 10] = [
@@ -168,12 +178,11 @@ pub(super) const fn action_bitmap(glyph: ActionGlyph) -> [&'static str; 7] {
     }
 }
 
-/// Renders a crisp pixel-snapped bitmap inside `bounds` centered on integer coordinates.
+/// Renders a crisp bitmap inside `bounds` snapped to physical-pixel cells.
 pub(super) fn paint_bitmap(
     painter: &egui::Painter,
     bounds: egui::Rect,
     rows: &[&str],
-    pixel_size: f32,
     color: egui::Color32,
 ) {
     let row_count = rows.len();
@@ -181,19 +190,18 @@ pub(super) fn paint_bitmap(
     if row_count == 0 || col_count == 0 {
         return;
     }
+    let ppp = painter.pixels_per_point().max(1.0);
+    let phys_cell = (BASE_CELL_POINTS * ppp).round().max(1.0);
+    let cell = phys_cell / ppp;
+
     #[expect(
         clippy::cast_precision_loss,
         reason = "icon grid dimensions are <= 16 pixels"
     )]
-    let (grid_w, grid_h) = (col_count as f32 * pixel_size, row_count as f32 * pixel_size);
-    let origin_x = grid_w
-        .mul_add(-0.5, bounds.center().x)
-        .round()
-        .max(bounds.min.x);
-    let origin_y = grid_h
-        .mul_add(-0.5, bounds.center().y)
-        .round()
-        .max(bounds.min.y);
+    let (grid_w, grid_h) = (col_count as f32 * cell, row_count as f32 * cell);
+    let snap = |val: f32| (val * ppp).round() / ppp;
+    let origin_x = snap(grid_w.mul_add(-0.5, bounds.center().x)).max(bounds.min.x);
+    let origin_y = snap(grid_h.mul_add(-0.5, bounds.center().y)).max(bounds.min.y);
 
     for (r, row) in rows.iter().enumerate() {
         for (c, byte) in row.bytes().enumerate() {
@@ -202,31 +210,32 @@ pub(super) fn paint_bitmap(
                     clippy::cast_precision_loss,
                     reason = "icon grid coordinates are <= 16 pixels"
                 )]
-                let min = egui::pos2(
-                    (c as f32).mul_add(pixel_size, origin_x),
-                    (r as f32).mul_add(pixel_size, origin_y),
+                let (x0, y0, x1, y1) = (
+                    (c as f32).mul_add(cell, origin_x),
+                    (r as f32).mul_add(cell, origin_y),
+                    ((c + 1) as f32).mul_add(cell, origin_x),
+                    ((r + 1) as f32).mul_add(cell, origin_y),
                 );
-                let cell = egui::Rect::from_min_size(min, egui::vec2(pixel_size, pixel_size));
-                painter.rect_filled(cell, 0.0, color);
+                let cell_rect = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
+                painter.rect_filled(cell_rect, 0.0, color);
             }
         }
     }
 }
 
 /// Renders the cute 5x5 pixel Crust brand mark in `bounds`.
-pub(super) fn paint_brand_mark(
-    painter: &egui::Painter,
-    bounds: egui::Rect,
-    primary: egui::Color32,
-    spark: egui::Color32,
-) {
+pub(super) fn paint_brand_mark(painter: &egui::Painter, bounds: egui::Rect) {
     const LOGO: [&str; 5] = [".###.", "##..#", "#...#", "##..#", ".###."];
-    paint_bitmap(painter, bounds, &LOGO, 2.0, primary);
-    let dot = egui::Rect::from_min_size(
-        egui::pos2(bounds.center().x - 1.0, bounds.center().y - 1.0),
-        egui::vec2(2.0, 2.0),
+    paint_bitmap(painter, bounds, &LOGO, theme::ACCENT_CORAL);
+    let ppp = painter.pixels_per_point().max(1.0);
+    let cell = (BASE_CELL_POINTS * ppp).round().max(1.0) / ppp;
+    let snap = |val: f32| (val * ppp).round() / ppp;
+    let dot_min = egui::pos2(
+        snap(bounds.center().x - cell * 0.5),
+        snap(bounds.center().y - cell * 0.5),
     );
-    painter.rect_filled(dot, 0.0, spark);
+    let dot = egui::Rect::from_min_size(dot_min, egui::vec2(cell, cell));
+    painter.rect_filled(dot, 0.0, theme::SPARK);
 }
 
 #[cfg(test)]
@@ -237,7 +246,8 @@ mod tests {
     use eframe::egui;
 
     use super::{
-        ActionGlyph, action_bitmap, paint_bitmap, paint_brand_mark, tool_bitmap, tool_hotkey,
+        ActionGlyph, TOOL_BINDINGS, action_bitmap, paint_bitmap, paint_brand_mark, tool_bitmap,
+        tool_hotkey,
     };
 
     const ALL_TOOLS: [Tool; 9] = [
@@ -255,9 +265,16 @@ mod tests {
     #[test]
     fn tool_bitmaps_and_hotkeys_are_distinct_and_uniform() {
         let mut seen_keys = HashSet::new();
+        let mut seen_egui_keys = HashSet::new();
         let mut seen_maps = HashSet::new();
+        for (tool, egui_key, label) in TOOL_BINDINGS {
+            assert_eq!(tool_hotkey(tool), label);
+            assert!(seen_egui_keys.insert(egui_key));
+        }
         for tool in ALL_TOOLS {
-            assert!(seen_keys.insert(tool_hotkey(tool)));
+            let key = tool_hotkey(tool);
+            assert!(!key.is_empty());
+            assert!(seen_keys.insert(key));
             let map = tool_bitmap(tool);
             assert!(seen_maps.insert(map));
             let mut active_pixels = 0_usize;
@@ -270,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn action_bitmaps_and_painter_handle_empty_and_valid_grids() {
+    fn action_bitmaps_and_painter_handle_empty_and_fractional_dpi() {
         for glyph in [ActionGlyph::Undo, ActionGlyph::Redo, ActionGlyph::Swap] {
             let map = action_bitmap(glyph);
             for row in map {
@@ -279,27 +296,28 @@ mod tests {
             }
         }
 
-        let ctx = egui::Context::default();
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(20.0, 20.0));
-            let painter = ui.painter();
-            paint_bitmap(painter, rect, &[], 2.0, egui::Color32::WHITE);
-            paint_bitmap(
-                painter,
-                rect,
-                &tool_bitmap(Tool::Pencil),
-                1.5,
-                egui::Color32::WHITE,
-            );
-            paint_bitmap(
-                painter,
-                rect,
-                &action_bitmap(ActionGlyph::Undo),
-                1.5,
-                egui::Color32::WHITE,
-            );
-            paint_brand_mark(painter, rect, egui::Color32::RED, egui::Color32::YELLOW);
-        });
-        output.textures_delta.clear();
+        for scale in [1.0_f32, 1.25_f32] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(24.0, 24.0));
+                let painter = ui.painter();
+                paint_bitmap(painter, rect, &[], egui::Color32::WHITE);
+                paint_bitmap(
+                    painter,
+                    rect,
+                    &tool_bitmap(Tool::Pencil),
+                    egui::Color32::WHITE,
+                );
+                paint_bitmap(
+                    painter,
+                    rect,
+                    &action_bitmap(ActionGlyph::Undo),
+                    egui::Color32::WHITE,
+                );
+                paint_brand_mark(painter, rect);
+            });
+            output.textures_delta.clear();
+        }
     }
 }
