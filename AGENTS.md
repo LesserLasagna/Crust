@@ -86,6 +86,23 @@ Answer every review comment: fix it, or reply with the reason it stands.
 [Code review](docs/code-review.md) says how to read and answer its comments,
 when it skips, and the trust rules `cargo xtask check` enforces on workflows.
 
+## Board delivery
+
+Run [Crust factory](factory/factory.yaml) work items serially from end to end:
+
+- **One item at a time (`WIP = 1`)**: finish the active issue completely
+  (PR merged into `main`, local `main` synced, `stage:done`, issue `CLOSED`,
+  `audit-labels` passing) before starting the next.
+- **Ready by default**: open PRs ready for review unless unresolved uncertainty
+  requires `--draft`.
+- **Independent review before merge**: verify Droid Auto Review; if Droid skips
+  or hits quota, run an independent reviewer agent or harness across Standards
+  and Spec axes, fix valid findings, pass `just gate` and CI, and post a
+  summary comment on the PR before merging.
+- **Full handoff checklist**: follow [handoff](factory/stages/handoff.md) and
+  [Code review](docs/code-review.md) for `WI-NNN` uniqueness, OpenSpec
+  validation, merge, and board closeout.
+
 ## Code intelligence (LSP)
 
 The `rust-lsp` MCP server (`.mcp.json`) gives `definition`, `references`,

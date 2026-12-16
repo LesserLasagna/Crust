@@ -24,11 +24,16 @@ post the command).
 The job finishes green with a notice, and posts nothing, when:
 
 - the pull request is a draft (it runs when you mark it ready);
-- `FACTORY_API_KEY` is not configured as a repository secret;
+- `FACTORY_API_KEY` is not configured as a repository secret, or Droid hits its
+  usage limit / fails to run;
 - the pull request comes from a fork or from Dependabot: GitHub gives those
   runs no secrets.
 
-A skipped review is not an approval. A maintainer reviews the diff by hand.
+A skipped or quota-blocked review is not an approval. Run an independent
+reviewer agent or harness along both the repo standards (`AGENTS.md`, this file)
+and the originating spec (issue, OpenSpec, work item), fix every valid finding
+with `just gate` green, and post a concise review summary comment on the pull
+request before merging (never self-approve without an independent review).
 
 ## Reading Droid comments
 
