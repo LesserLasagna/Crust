@@ -22,7 +22,7 @@ use a random session identifier, not a persistent installation or user ID.
   application version, and a random identifier regenerated every launch.
   Person profiles and GeoIP enrichment are explicitly disabled.
 - Sentry: generic error events with operation and random session ID, release,
-  sampled operation traces (10%), operation counts and durations, sanitized
+  sampled operation traces (10%) with their success status, operation counts and durations, sanitized
   activity logs, and release-health session outcomes.
 - No drawing pixels, PNG bytes, filenames, file paths, error text, email,
   account identity, hostnames, or local variables are intentionally sent.
@@ -32,6 +32,10 @@ use a random session identifier, not a persistent installation or user ID.
   A proxy or hosting provider may retain access logs independently.
   The PostHog project provisioned by `scripts/posthog-provision` discards
   client IP data (`anonymize_ips`), so events are stored without it.
+
+When the repository syncs Sentry errors to GitHub issues, an issue holds
+only the error group ID, level, event count, first and last seen times, and
+links back to Sentry. Event contents are never copied into GitHub.
 
 Default analytics delivery is to PostHog's US ingestion service. Set
 `CRUST_POSTHOG_HOST=https://eu.i.posthog.com` for an EU-hosted project.
@@ -55,6 +59,9 @@ five minutes. Telemetry failure never prevents document operations.
 The configured service operator controls server-side retention and access.
 Before distributing an opted-in configuration, the operator must set a retention
 period, restrict project access, and publish contact/deletion procedures.
-This repository defines the PostHog project and dashboard as code but holds no
-service credentials, and does not set retention or access policies.
+This repository defines the PostHog project and dashboard as code, does not
+provision service accounts or hold credentials, and does not set retention or
+access policies. The [Sentry project runbook](docs/runbooks/sentry.md) lists
+the required project settings (data scrubbing on, IP address storage off) and
+how to verify them with one test event.
 Do not treat this document as a claim of regulatory certification.
