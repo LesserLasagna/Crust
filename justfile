@@ -70,6 +70,10 @@ test-pipeline:
 test-release-health:
     scripts/test-release-health
 
+# Run the offline Sentry-to-GitHub issue sync test suite.
+test-sentry-issues:
+    scripts/test-sentry-issues
+
 # Run the Crust feature-pipeline orchestrator CLI.
 feature-pipeline *args:
     scripts/feature-pipeline {{ args }}
