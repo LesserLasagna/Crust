@@ -63,12 +63,29 @@ blueprint:
     handoff:
       worker: foreman
       inputs: Approved feature branch and passing scorer evaluations.
-      outputs: Protected implementation and metadata PR merges, archived specs, verified done metadata on main, and issue closure.
+      outputs: >-
+        Ready implementation and metadata PRs merged by protected squash,
+        resolved independent review, current-head CI and full-gate evidence,
+        archived specs, verified done metadata on main, issue closure, and
+        passing audit-labels and audit-project.
       prompt: file: stages/handoff.md
+      gates:
+        independent_review:
+          when: Always before merging any feature PR into main and advancing to done.
+          prompt: >-
+            Verify Droid Auto Review (or run an independent reviewer agent or
+            harness along Standards and Spec axes when Droid skips or hits quota),
+            resolve every valid finding, and wait for all CI checks and just gate
+            to pass.
+          outputs: >-
+            'approved' only after independent review threads are resolved and CI
+            and just gate pass cleanly.
 
 board:
   projectNumber: 4
   triggerLabel: feature-pipeline
+  maxInFlight: 1
+  prDefaultState: ready
   stages:
     triage: stage:triage
     spec: stage:spec

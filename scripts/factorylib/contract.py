@@ -17,13 +17,31 @@ TRANSITIONS = {
 
 def literal_manifest(path):
     lines = []
-    for number, raw in enumerate(path.read_text().splitlines(), 1):
+    source = path.read_text().splitlines()
+    index = 0
+    while index < len(source):
+        number, raw = index + 1, source[index]
+        index += 1
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
         indent = len(raw) - len(raw.lstrip(" "))
         if "\t" in raw or indent % 2:
             raise ValueError(f"{path.name}:{number}: unsupported indentation")
         value = raw.strip()
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*: >-", value):
+            folded = []
+            while index < len(source):
+                continuation = source[index]
+                depth = len(continuation) - len(continuation.lstrip(" "))
+                if not continuation.strip() or depth <= indent:
+                    break
+                if "\t" in continuation or depth != indent + 2:
+                    raise ValueError(f"{path.name}:{index + 1}: unsupported folded indentation")
+                folded.append(continuation.strip())
+                index += 1
+            if not folded:
+                raise ValueError(f"{path.name}:{number}: missing folded literal")
+            value = value[:-2] + json.dumps(" ".join(folded))
         if value.startswith("- ") and re.match(r"[\w-]+: ", value[2:]):
             lines.extend([(indent, "-", number), (indent + 2, value[2:], number)])
         else:
@@ -147,7 +165,7 @@ def read_contract(tree):
             required.add("inputs")
         if stage != "handoff":
             required.add("to")
-        if stage == "spec":
+        if stage in ("spec", "handoff"):
             required.add("gates")
         fields(config, required)
         reference(factory, f"workers/{identifier(config['worker'])}/worker.md")
@@ -159,6 +177,9 @@ def read_contract(tree):
         if stage == "spec":
             fields(config["gates"], {"openspec_valid"})
             fields(config["gates"]["openspec_valid"], {"when", "prompt", "outputs"})
+        if stage == "handoff":
+            fields(config["gates"], {"independent_review"})
+            fields(config["gates"]["independent_review"], {"when", "prompt", "outputs"})
         if stage in TRANSITIONS:
             transitions = config["to"]
             if not isinstance(transitions, list) or len(transitions) != 2:
@@ -169,8 +190,11 @@ def read_contract(tree):
                 raise ValueError(f"{stage}: unsupported transition targets or conditions")
         elif stage != "handoff" and config["to"] != STAGES[STAGES.index(stage) + 1]:
             raise ValueError(f"{stage}: invalid transition target")
-    fields(manifest["board"], {"projectNumber", "triggerLabel", "stages"})
+    fields(manifest["board"], {"projectNumber", "triggerLabel", "maxInFlight",
+                               "prDefaultState", "stages"})
     board = manifest["board"]
+    if board["maxInFlight"] != "1" or board["prDefaultState"] != "ready":
+        raise ValueError("delivery requires WIP=1 and ready PRs by default")
     if board["triggerLabel"] != "feature-pipeline" or board["projectNumber"] != "4":
         raise ValueError("unsupported project or trigger label")
     if board["stages"] != {stage: f"stage:{stage}" for stage in STAGES + ["done", "blocked"]}:

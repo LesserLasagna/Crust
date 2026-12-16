@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Create or update the release health dashboard in Sentry from
+# docs/dashboards/release-health.json and print its URL. See
+# docs/observability.md.
+#
+# Environment:
+#   SENTRY_AUTH_TOKEN, SENTRY_ORG  required (token scope: org:write)
+#   SENTRY_DASHBOARD_ID            update this dashboard instead of creating one
+#   SENTRY_URL                     Sentry base URL (default https://sentry.io)
+#   RELEASE_HEALTH_DASHBOARD       definition file (default the committed one)
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/http.sh
+. "$here/lib/http.sh"
+
+token=${SENTRY_AUTH_TOKEN:-}
+org=${SENTRY_ORG:-}
+id=${SENTRY_DASHBOARD_ID:-}
+sentry=${SENTRY_URL:-https://sentry.io}
+sentry=${sentry%/}
+file=${RELEASE_HEALTH_DASHBOARD:-$here/../docs/dashboards/release-health.json}
+
+[ -n "$token" ] && [ -n "$org" ] || die 'SENTRY_AUTH_TOKEN and SENTRY_ORG are required'
+body=$(jq -c . "$file") || die "cannot read dashboard definition $file"
+
+dashboards="$sentry/api/0/organizations/$(uri "$org")/dashboards/"
+if [ -n "$id" ]; then
+  response=$(request PUT "$dashboards$(uri "$id")/" "$body" "$token")
+else
+  response=$(request POST "$dashboards" "$body" "$token")
+fi
+created=$(jq -r '.id // empty' <<<"$response" 2>/dev/null) || created=
+[ -n "$created" ] || die 'the Sentry response has no dashboard id'
+printf '%s/organizations/%s/dashboard/%s/\n' "$sentry" "$(uri "$org")" "$created"

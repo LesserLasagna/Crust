@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# Offline tests for scripts/posthog-provision: a fake curl on PATH answers
+# from response files beside it and records every request, its argv and its
+# auth header. Run with `just test-posthog`.
+set -euo pipefail
+shopt -s inherit_errexit
+cd "$(dirname "$0")/.."
+unset POSTHOG_PERSONAL_API_KEY POSTHOG_PROJECT_ID POSTHOG_ORG_ID POSTHOG_API_HOST
+
+token=phx_test-secret-token
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+failures=0
+fake=
+
+fail() {
+  printf 'FAIL %s: %s\n' "$current" "$1" >&2
+  failures=$((failures + 1))
+}
+
+# A fresh fake curl directory for one case.
+setup() {
+  current=$1
+  fake=$work/$1
+  mkdir -p "$fake/bin" "$fake/responses"
+  : >"$fake/requests"
+  : >"$fake/argv"
+  : >"$fake/auth"
+  cat >"$fake/bin/curl" <<'CURL'
+#!/usr/bin/env bash
+here=$(cd "$(dirname "$0")/.." && pwd)
+printf '%s\n' "$*" >>"$here/argv"
+method=GET body=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --request) method=$2; shift 2 ;;
+    --data-binary) body=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+config=$(cat)
+url=$(sed -n 's/^url = "\(.*\)"$/\1/p' <<<"$config")
+sed -n 's/^header = "\(.*\)"$/\1/p' <<<"$config" >>"$here/auth"
+path=/${url#https://*/}
+path=${path%%\?*}
+printf '%s %s %s\n' "$method" "$path" "$body" >>"$here/requests"
+name=$(printf '%s %s' "$method" "$path" | tr ' /' '__')
+if [ -f "$here/responses/$name" ]; then
+  cat "$here/responses/$name"
+else
+  printf '{"detail":"not found"}'
+  exit 22
+fi
+CURL
+  chmod +x "$fake/bin/curl"
+}
+
+# respond METHOD PATH BODY: the fake's answer to one request.
+respond() {
+  printf '%s' "$3" >"$fake/responses/$(printf '%s %s' "$1" "$2" | tr ' /' '__')"
+}
+
+# provision MODE [VAR=VALUE...]: run the script; sets status, out and err.
+provision() {
+  local mode=$1
+  shift
+  status=0
+  env "$@" PATH="$fake/bin:$PATH" scripts/posthog-provision "$mode" \
+    >"$fake/out" 2>"$fake/err" || status=$?
+  out=$(cat "$fake/out")
+  err=$(cat "$fake/err")
+}
+
+expect_status() {
+  [ "$status" -eq "$1" ] || fail "exit $status, expected $1 (stderr: $err)"
+}
+
+# lines: the request log without bodies.
+lines() {
+  cut -d' ' -f1-2 "$fake/requests"
+}
+
+expect_secret_kept() {
+  if grep -qF "$token" "$fake/argv" "$fake/out" "$fake/err" "$fake/requests"; then
+    fail 'the API key appeared in argv, output or a request body'
+  fi
+}
+
+setup first-run
+respond GET /api/organizations/org-1/projects/ '{"next":null,"results":[{"id":5,"name":"Other"}]}'
+respond POST /api/organizations/org-1/projects/ '{"id":42}'
+respond PATCH /api/projects/42/ '{"id":42,"anonymize_ips":true}'
+respond GET /api/projects/42/dashboards/ '{"next":null,"results":[]}'
+respond POST /api/projects/42/dashboards/ '{"id":7}'
+respond GET /api/projects/42/dashboards/7/ '{"id":7,"tiles":[]}'
+respond POST /api/projects/42/insights/ '{"id":11}'
+provision apply POSTHOG_PERSONAL_API_KEY="$token" POSTHOG_ORG_ID=org-1
+expect_status 0
+expected='GET /api/organizations/org-1/projects/
+POST /api/organizations/org-1/projects/
+PATCH /api/projects/42/
+GET /api/projects/42/dashboards/
+POST /api/projects/42/dashboards/
+GET /api/projects/42/dashboards/7/
+POST /api/projects/42/insights/
+POST /api/projects/42/insights/
+POST /api/projects/42/insights/'
+[ "$(lines)" = "$expected" ] || fail "requests were: $(lines)"
+grep -qxF 'POST /api/organizations/org-1/projects/ {"name":"Crust"}' "$fake/requests" ||
+  fail 'project not created with the name Crust'
+grep -qxF 'PATCH /api/projects/42/ {"anonymize_ips":true}' "$fake/requests" ||
+  fail 'IP capture not turned off'
+grep -q '^POST /api/projects/42/dashboards/ {"name":"Crust opt-in usage",' "$fake/requests" ||
+  fail 'dashboard not created with its name'
+insights=$(grep '^POST /api/projects/42/insights/ ' "$fake/requests" | cut -d' ' -f3-)
+[ "$(jq -sc 'map(.name)' <<<"$insights")" = '["Tool usage","Save success rate","Open success rate"]' ] ||
+  fail "insight names: $insights"
+jq -se 'all(.saved == true and .dashboards == [7] and .query.kind == "InsightVizNode")' \
+  <<<"$insights" >/dev/null || fail 'insights not attached to dashboard 7'
+[ "$(sort -u "$fake/auth")" = "Authorization: Bearer $token" ] || fail 'auth header missing on a request'
+[ "$out" = 'project: 42 (client IP data discarded)
+dashboard: https://us.posthog.com/project/42/dashboard/7' ] || fail "output: $out"
+expect_secret_kept
+
+setup rerun
+respond PATCH /api/projects/42/ '{"id":42,"anonymize_ips":true}'
+respond GET /api/projects/42/dashboards/ '{"next":null,"results":[{"id":8,"name":"Crust opt-in usage","deleted":true},{"id":7,"name":"Crust opt-in usage","deleted":false}]}'
+respond PATCH /api/projects/42/dashboards/7/ '{"id":7}'
+respond GET /api/projects/42/dashboards/7/ '{"id":7,"tiles":[{"insight":{"id":3,"name":"Tool usage"}},{"insight":null,"text":{"body":"note"}},{"insight":{"id":4,"name":"Unrelated"}}]}'
+respond PATCH /api/projects/42/insights/3/ '{"id":3}'
+respond POST /api/projects/42/insights/ '{"id":12}'
+provision apply POSTHOG_PERSONAL_API_KEY="$token" POSTHOG_PROJECT_ID=42 POSTHOG_API_HOST=https://eu.posthog.com/
+expect_status 0
+expected='PATCH /api/projects/42/
+GET /api/projects/42/dashboards/
+PATCH /api/projects/42/dashboards/7/
+GET /api/projects/42/dashboards/7/
+PATCH /api/projects/42/insights/3/
+POST /api/projects/42/insights/
+POST /api/projects/42/insights/'
+[ "$(lines)" = "$expected" ] || fail "requests were: $(lines)"
+grep -q '^PATCH /api/projects/42/insights/3/ {"name":"Tool usage",' "$fake/requests" ||
+  fail 'existing insight not updated by name'
+[ "$out" = 'project: 42 (client IP data discarded)
+dashboard: https://eu.posthog.com/project/42/dashboard/7' ] || fail "output: $out"
+expect_secret_kept
+
+setup ip-capture-refused
+respond PATCH /api/projects/42/ '{"id":42,"anonymize_ips":false}'
+provision apply POSTHOG_PERSONAL_API_KEY="$token" POSTHOG_PROJECT_ID=42
+expect_status 1
+[ "$(lines)" = 'PATCH /api/projects/42/' ] || fail "requests were: $(lines)"
+[[ $err == *'does not confirm anonymize_ips'* ]] || fail "stderr: $err"
+
+setup http-failure
+provision apply POSTHOG_PERSONAL_API_KEY="$token" POSTHOG_PROJECT_ID=42
+expect_status 1
+[ "$(lines)" = 'PATCH /api/projects/42/' ] || fail "requests were: $(lines)"
+expect_secret_kept
+
+setup partial-listing
+respond PATCH /api/projects/42/ '{"id":42,"anonymize_ips":true}'
+respond GET /api/projects/42/dashboards/ '{"next":"https://us.posthog.com/next","results":[]}'
+provision apply POSTHOG_PERSONAL_API_KEY="$token" POSTHOG_PROJECT_ID=42
+expect_status 1
+[[ $err == *'more than one page'* ]] || fail "stderr: $err"
+! grep -q '^POST' "$fake/requests" || fail 'created a dashboard after a partial listing'
+
+setup listing-failure
+respond GET /api/organizations/org-1/projects/ 'not json'
+provision apply POSTHOG_PERSONAL_API_KEY="$token" POSTHOG_ORG_ID=org-1
+[ "$status" -ne 0 ] || fail 'a malformed listing succeeded'
+[ "$(lines)" = 'GET /api/organizations/org-1/projects/' ] || fail "requests were: $(lines)"
+
+setup invalid-settings
+for settings in \
+  'POSTHOG_PROJECT_ID=42' \
+  "POSTHOG_PERSONAL_API_KEY=$token" \
+  "POSTHOG_PERSONAL_API_KEY=$token POSTHOG_PROJECT_ID=4a" \
+  "POSTHOG_PERSONAL_API_KEY=$token POSTHOG_PROJECT_ID=42 POSTHOG_API_HOST=http://posthog.example"; do
+  # shellcheck disable=SC2086 # each word is one VAR=VALUE
+  provision apply $settings
+  current="invalid-settings ($settings)"
+  expect_status 2
+done
+current=invalid-settings
+provision apply 'POSTHOG_PERSONAL_API_KEY=a"b' POSTHOG_PROJECT_ID=42
+expect_status 2
+provision bogus
+expect_status 2
+[ ! -s "$fake/requests" ] || fail "requests were sent: $(lines)"
+expect_secret_kept
+
+setup plan
+provision plan
+expect_status 0
+[ ! -s "$fake/requests" ] || fail 'plan sent a request'
+jq -e '.settings.anonymize_ips == true and .project.name == "Crust"
+  and .dashboard.name == "Crust opt-in usage" and (.insights | length) == 3' \
+  <<<"$out" >/dev/null || fail "plan: $out"
+
+if [ "$failures" -ne 0 ]; then
+  printf 'test-posthog-provision: %d failure(s)\n' "$failures" >&2
+  exit 1
+fi
+printf 'test-posthog-provision: all cases passed\n'

@@ -61,15 +61,19 @@
 
 ## Verification evidence
 
-- Offline pipeline CLI: 35 tests passed, including five concurrent admission
+- Offline pipeline CLI: 36 tests passed, including five concurrent admission
   pairs, rejection of unauthorized actors, closed issues, and PR targets,
   dangling scaffold links, repository case variants, and preservation of the
-  controller recovery record across stage updates.
-- Python factory suite: 63 tests, 62 passed and one opt-in container smoke
+  controller recovery record across stage updates, plus the merged project
+  workflow audit.
+- Python factory suite: 64 tests, 63 passed and one opt-in container smoke
   skipped in the default run. It covers fork PRs with the same branch name,
   forged review workflows, closing-issue links, dirty done checkouts, split
   protection rules, and the always-blocked worker inference isolation check. The real-container worker module was then run
   with `FACTORY_REAL_WORKER_SMOKE=1`: all 12 tests passed, no model request.
+- The merged literal manifest accepts folded text, WIP=1, ready-by-default
+  PRs, and the independent review gate; regression fixtures reject unsupported
+  fields, folded indentation, parallel delivery, and draft defaults.
 - Five owned-process cancellation/deadline cases ran five times: all 25 passed.
 - Full pinned-container gate printed `gate: PASSED, every step ran`; Rust tests
   passed and line coverage exceeded the unchanged 90% floor.
