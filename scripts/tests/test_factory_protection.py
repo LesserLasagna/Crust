@@ -30,6 +30,12 @@ class FactoryProtectionTests(unittest.TestCase):
                 required_checks(rules)
 
 
+    def rejects_required_merge_queue_for_immediate_squash_delivery(self):
+        queue = {"type": "merge_queue", "parameters": {}}
+        with self.assertRaisesRegex(ValueError, "merge queue"):
+            required_checks([PULL, FRESH, GATE, queue])
+
+
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryProtectionTests(name) for name in dir(FactoryProtectionTests)
                               if name.startswith(("accepts_", "rejects_")))

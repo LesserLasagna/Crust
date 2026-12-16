@@ -61,22 +61,23 @@
 
 ## Verification evidence
 
-- Offline pipeline CLI: 36 tests passed, including five concurrent admission
-  pairs, rejection of unauthorized actors, closed issues, and PR targets,
-  dangling scaffold links, repository case variants, and preservation of the
-  controller recovery record across stage updates, plus the merged project
-  workflow audit.
-- Python factory suite: 64 tests, 63 passed and one opt-in container smoke
-  skipped in the default run. It covers fork PRs with the same branch name,
-  forged review workflows, closing-issue links, dirty done checkouts, split
-  protection rules, and the always-blocked worker inference isolation check. The real-container worker module was then run
-  with `FACTORY_REAL_WORKER_SMOKE=1`: all 12 tests passed, no model request.
+- Offline pipeline CLI: 39 tests passed in each of five repetitions (195 cases).
+  Coverage includes concurrent same-issue and repository-wide admission,
+  inherited issue/repository locks, audited WIP=1 closeout, the real jq scan
+  bound, sequential identifiers beyond WI-999, and terminal replay.
+- Python factory suite: 83 tests, 82 passed and one opt-in container smoke
+  skipped in the default run. Review regressions cover trusted launchers and
+  gate controls, base-bound review, recovered delivery markers, partial
+  score/handoff transitions, strict standalone done validation, closeout audit
+  retry, stored gh authentication, and persisted scorer encoding limits.
+  The opt-in real-container smoke passed separately with
+  `FACTORY_REAL_WORKER_SMOKE=1`, without a model request.
 - The merged literal manifest accepts folded text, WIP=1, ready-by-default
   PRs, and the independent review gate; regression fixtures reject unsupported
   fields, folded indentation, parallel delivery, and draft defaults.
 - Five owned-process cancellation/deadline cases ran five times: all 25 passed.
 - Full pinned-container gate printed `gate: PASSED, every step ran`; Rust tests
-  passed and line coverage exceeded the unchanged 90% floor.
+  all 224 passed and line coverage was 96.15%, above the unchanged 90% floor.
 - Strict OpenSpec validation and `scripts/factory-intake harden-factory-autonomy`
   passed.
 - Task 9.4 is not run. Offline delivery fakes and real-container isolation do

@@ -13,6 +13,9 @@ trap 'rm -rf "$tmpdir"' EXIT
 state_dir="$tmpdir/state"
 bin_dir="$tmpdir/bin"
 worktree="$tmpdir/worktree"
+runtime_dir="$tmpdir/runtime"
+mkdir -m 700 -p "$runtime_dir"
+export XDG_RUNTIME_DIR="$runtime_dir"
 mkdir -p "$state_dir/issues" "$state_dir/labels" "$bin_dir" \
   "$worktree/factory/work-items" "$worktree/openspec/changes"
 
@@ -146,14 +149,57 @@ case "$sub" in
     action=${1:-}
     shift || true
     if [ "$action" = "list" ]; then
+      filter="" limit=1000 count=0 query=""
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --label) filter=$2; shift 2 ;;
+          --limit) limit=$2; shift 2 ;;
+          --jq) query=$2; shift 2 ;;
+          *) shift ;;
+        esac
+      done
+      if [ "$filter" = "feature-pipeline" ] && [ "${MOCK_WIP_SCAN:-0}" != "1" ]; then exit 0; fi
+      if [ "$filter" = "feature-pipeline" ]; then
+        python3 - "$state" "$limit" "$query" <<'PY_WIP'
+import json
+from pathlib import Path
+import subprocess
+import sys
+rows = []
+for directory in sorted((Path(sys.argv[1]) / "issues").iterdir()):
+    labels = (directory / "labels").read_text().splitlines()
+    if "feature-pipeline" not in labels:
+        continue
+    state = directory / "state"
+    rows.append({"number": int(directory.name), "labels": [{"name": label} for label in labels],
+                 "state": state.read_text().strip() if state.exists() else "OPEN"})
+    if len(rows) >= int(sys.argv[2]):
+        break
+result = subprocess.run(["jq", "-r", sys.argv[3]], input=json.dumps(rows), text=True)
+sys.exit(result.returncode)
+PY_WIP
+        exit 0
+      fi
       for dir in "$state"/issues/*; do
         [ -d "$dir" ] || continue
         num=$(basename "$dir")
+        if [ -n "$filter" ] && ! grep -Fxq "$filter" "$dir/labels" 2>/dev/null; then
+          continue
+        fi
         csv=""
         if [ -f "$dir/labels" ]; then
           csv=$(tr '\n' ',' <"$dir/labels" | sed 's/,$//')
         fi
+        if [ "$filter" = "feature-pipeline" ]; then
+          active=0
+          while IFS= read -r label; do
+            case "$label" in stage:*) [ "$label" = "stage:done" ] || active=1 ;; esac
+          done <"$dir/labels"
+          [ "$active" -eq 1 ] || continue
+        fi
         printf '%s|%s\n' "$num" "$csv"
+        count=$((count + 1))
+        [ "$count" -lt "$limit" ] || break
       done
       exit 0
     fi
@@ -504,20 +550,19 @@ scorer_fixtures 10 demo-feat
 assert_stage_is 10 "handoff"
 pass "score -> handoff enforces code-score >= 0.8 and spec-score >= 0.8"
 
-# 11. handoff -> done blocked on failing openspec validate, then succeeds when passing.
-if MOCK_OPENSPEC_FAIL=1 "$pipeline" advance 10 --to "done" >/dev/null 2>&1; then
-  fail "handoff -> done should fail when openspec validate fails"
+# 11. handoff -> done is guarded by the independent remote delivery verifier.
+if MOCK_DELIVERY_FAIL=1 "$pipeline" advance 10 --to "done" >/dev/null 2>&1; then
+  fail "handoff -> done should fail when remote delivery verification fails"
 fi
 assert_stage_is 10 "handoff"
 
 "$pipeline" advance 10 --to "done" >/dev/null
 assert_stage_is 10 "done"
-grep -Fxq 'validate --all --strict --no-interactive' "$state_dir/openspec.log" || \
-  fail "openspec validate not invoked with --all --strict --no-interactive"
+grep -q '^done ' "$state_dir/delivery.log" || fail "strict delivery verifier not invoked"
 if "$pipeline" advance 10 --to blocked --reason "cannot block done" >/dev/null 2>&1; then
   fail "done should be terminal"
 fi
-pass "handoff -> done guarded by openspec validate and done is terminal"
+pass "handoff -> done requires verified delivery and done is terminal"
 
 # 12. blocked requires --reason and unblocks cleanly with target guard enforcement.
 init_issue 12 "feature-pipeline" "stage:spec"
@@ -770,13 +815,14 @@ import sys
 result = subprocess.run(
     ["bash", "-c",
      'die() { printf "%s\\n" "$1" >&2; exit 1; }; source "$1"; '
-     'factory_issue_lock LesserLasagna/Crust 51; "$2" start 51 --slug stage-replay',
+     'factory_issue_lock LesserLasagna/Crust 51; factory_repository_lock LesserLasagna/Crust; '
+     '"$2" start 51 --slug stage-replay',
      "inherited-lock", sys.argv[1], sys.argv[2]],
     capture_output=True, text=True, timeout=5)
 if result.returncode:
     raise RuntimeError(result.stderr)
 PY
-pass "controller children reuse the inherited issue lock without deadlock"
+pass "controller children reuse both inherited factory locks without deadlock"
 
 init_issue 56 "feature-pipeline"
 printf 'reader\n' >"$state_dir/issues/56/checkpoint-author"
@@ -931,5 +977,114 @@ rc=0
 "$pipeline" audit-project --bogus >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] || fail "audit-project should exit 2 on an unknown option (got $rc)"
 pass "audit-project enforces auto-add, item added, item closed, and pull request merged"
+
+# Repository-wide WIP=1 admission is serialized, recoverable, and read-only when closed.
+rm -rf "$state_dir/issues"
+mkdir -p "$state_dir/issues"
+init_issue 70 "feature-pipeline"
+init_issue 71 "feature-pipeline"
+MOCK_WIP_SCAN=1 "$pipeline" start 70 --slug wip-first >/dev/null
+before=$(cksum "$state_dir/issues/71/labels" "$state_dir/issues/71/comments")
+if MOCK_WIP_SCAN=1 "$pipeline" start 71 --slug wip-second >/dev/null 2>&1; then
+  fail "a second issue must not enter WIP while another issue is active"
+fi
+after=$(cksum "$state_dir/issues/71/labels" "$state_dir/issues/71/comments")
+[ "$before" = "$after" ] || fail "WIP rejection must precede all issue writes"
+MOCK_WIP_SCAN=1 "$pipeline" start 70 --slug wip-first >/dev/null ||
+  fail "same-issue recovery must remain admissible"
+printf 'feature-pipeline\nstage:unknown\n' >"$state_dir/issues/70/labels"
+if MOCK_WIP_SCAN=1 "$pipeline" start 71 --slug wip-second >/dev/null 2>&1; then
+  fail "unknown nonterminal stage labels must still occupy the WIP slot"
+fi
+printf 'feature-pipeline\nstage:done\n' >"$state_dir/issues/70/labels"
+if MOCK_WIP_SCAN=1 "$pipeline" start 71 --slug wip-second >/dev/null 2>&1; then
+  fail "stage:done must still occupy WIP until the issue is closed"
+fi
+printf 'CLOSED\n' >"$state_dir/issues/70/state"
+if MOCK_WIP_SCAN=1 "$pipeline" start 71 --slug wip-second >/dev/null 2>&1; then
+  fail "a failed terminal label audit must prevent admission of another issue"
+fi
+printf 'feature-pipeline\nstage:done\ntype: feature\narea: core\nP2\n' >"$state_dir/issues/70/labels"
+printf 'true|Auto-add to project\ntrue|Item added to project\nfalse|Item closed\ntrue|Pull request merged\n' \
+  >"$state_dir/project_workflows"
+if FACTORY_PROJECT_NUMBER=4 MOCK_WIP_SCAN=1 "$pipeline" start 71 --slug wip-second >/dev/null 2>&1; then
+  fail "a failed terminal project audit must prevent admission of another issue"
+fi
+printf 'true|Auto-add to project\ntrue|Item added to project\ntrue|Item closed\ntrue|Pull request merged\n' \
+  >"$state_dir/project_workflows"
+init_issue 72 "feature-pipeline"
+init_issue 73 "feature-pipeline"
+python3 - "$pipeline" <<'PYCHILD'
+import os
+import subprocess
+import sys
+children = [
+    subprocess.Popen([sys.argv[1], "start", str(issue), "--slug", f"parallel-{issue}"],
+                     env={**os.environ, "MOCK_WIP_SCAN":"1", "FACTORY_PROJECT_NUMBER":"4"},
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    for issue in (72, 73)
+]
+results = [child.communicate(timeout=15) + (child.returncode,) for child in children]
+if sum(code == 0 for _, _, code in results) != 1:
+    raise RuntimeError(f"repository admission did not admit exactly one issue: {results!r}")
+if not any("WIP=1" in error for _, error, code in results if code):
+    raise RuntimeError(f"losing concurrent admission did not report active WIP: {results!r}")
+PYCHILD
+for target in 72 73; do
+  printf 'feature-pipeline\nstage:done\n' >"$state_dir/issues/$target/labels"
+done
+init_issue 74 "feature-pipeline" "stage:triage"
+"$pipeline" start 74 --slug closed-advance >/dev/null
+before=$(cksum "$state_dir/issues/74/labels" "$state_dir/issues/74/comments" "$state_dir/issues/74/checkpoint")
+for state in closed pr; do
+  if [ "$state" = closed ]; then
+    if MOCK_ISSUE_STATE=closed "$pipeline" advance 74 --to spec --slug closed-advance >/dev/null 2>&1; then
+      fail "direct advancement must reject a closed issue"
+    fi
+  else
+    if MOCK_IS_PR=true "$pipeline" advance 74 --to spec --slug closed-advance >/dev/null 2>&1; then
+      fail "direct advancement must reject a pull request target"
+    fi
+  fi
+done
+after=$(cksum "$state_dir/issues/74/labels" "$state_dir/issues/74/comments" "$state_dir/issues/74/checkpoint")
+[ "$before" = "$after" ] || fail "closed/PR advancement rejection must not mutate issue state"
+init_issue 75 "feature-pipeline" "stage:done"
+printf '<!-- crust-factory-checkpoint:v1 issue=75 stage=done slug=terminal wi=WI-075 -->\n' \
+  >"$state_dir/issues/75/checkpoint"
+before=$(cksum "$state_dir/issues/75/labels" "$state_dir/issues/75/comments" "$state_dir/issues/75/checkpoint")
+MOCK_ISSUE_STATE=closed "$pipeline" advance 75 --to done --slug terminal >/dev/null ||
+  fail "read-only terminal verification must permit a closed completed issue"
+after=$(cksum "$state_dir/issues/75/labels" "$state_dir/issues/75/comments" "$state_dir/issues/75/checkpoint")
+[ "$before" = "$after" ] || fail "terminal verification must remain read-only"
+pass "WIP=1 admission is serialized and closed/PR advances are rejected without blocking terminal replay"
+
+init_issue 76 "feature-pipeline"
+before=$(cksum "$state_dir/issues/76/labels" "$state_dir/issues/76/comments")
+python3 - "$state_dir" <<'PY_BOUND'
+from pathlib import Path
+import sys
+for number in range(2000, 3000):
+    directory = Path(sys.argv[1]) / "issues" / str(number)
+    directory.mkdir()
+    (directory / "labels").write_text("feature-pipeline\n")
+    (directory / "comments").touch()
+PY_BOUND
+if MOCK_WIP_SCAN=1 "$pipeline" start 76 --slug bounded-scan >"$tmpdir/bound-output" 2>&1; then
+  fail "a truncated WIP scan must not admit work"
+fi
+grep -q "WIP scan reached its bound" "$tmpdir/bound-output" ||
+  fail "the real jq filter must reject the scan bound"
+after=$(cksum "$state_dir/issues/76/labels" "$state_dir/issues/76/comments")
+[ "$before" = "$after" ] || fail "a bounded scan rejection must not mutate the target"
+pass "repository WIP scan fails closed at its real jq bound"
+
+sequence_tree="$tmpdir/sequence"
+mkdir -p "$sequence_tree/factory/work-items"
+printf '' >"$sequence_tree/factory/work-items/WI-999-previous.md"
+printf '' >"$sequence_tree/factory/work-items/WI-1000-latest.md"
+next=$(FACTORY_WORKTREE="$sequence_tree" "$pipeline" next-wi-id)
+[ "$next" = WI-1001 ] || fail "WI allocation must follow the highest identifier beyond three digits (got $next)"
+pass "sequential WI allocation follows identifiers beyond three digits"
 
 printf 'test-feature-pipeline: all %d tests passed\n' "$tests_run"

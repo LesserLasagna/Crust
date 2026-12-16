@@ -12,6 +12,8 @@ from .contract import read_contract
 from .process import run
 from .forge import completed_review, Forge
 from .protection import required_checks
+from .quality import SECRETS
+from .worker import ROOT
 
 
 class Report:
@@ -29,6 +31,8 @@ class Report:
 
 
 def offline(tree, report, budget=None, env=None):
+    env = {key: value for key, value in (os.environ if env is None else env).items()
+           if key not in SECRETS}
     for name in ("python3", "git", "gh", "docker", "jq", "droid"):
         executable = os.environ.get(f"FACTORY_{name.upper()}_BIN", name)
         present = shutil.which(executable) is not None
@@ -43,14 +47,17 @@ def offline(tree, report, budget=None, env=None):
                    "Configured OpenSpec command available." if present
                    else "Configured FACTORY_OPENSPEC_BIN does not resolve to an executable.",
                    "" if present else "Fix or unset FACTORY_OPENSPEC_BIN; do not install a repair.")
-    elif shutil.which("openspec") and (tree / "scripts/openspec").is_file():
-        report.add("command-openspec", "passed", "scripts/openspec resolves an installed OpenSpec command.")
+    elif shutil.which("openspec"):
+        report.add("command-openspec", "passed", "OpenSpec command available.")
     else:
         try:
+            code, image = run([str(ROOT / "scripts/openspec"), "--print-image"],
+                              timeout=30, budget=budget, env=env)
+            if code or not image.strip():
+                raise ValueError("trusted OpenSpec launcher did not resolve its fallback image")
             code, _ = run([os.environ.get("FACTORY_DOCKER_BIN", "docker"), "image", "inspect",
-                           os.environ.get("OPENSPEC_IMAGE", "pictcaster-openspec:3645c5561a27")],
-                          timeout=30, budget=budget, env=env)
-            present = code == 0 and (tree / "scripts/openspec").is_file()
+                           image.strip()], timeout=30, budget=budget, env=env)
+            present = code == 0
         except (OSError, ValueError, subprocess.TimeoutExpired):
             present = False
         report.add("command-openspec", "passed" if present else "blocked",
@@ -67,8 +74,8 @@ def offline(tree, report, budget=None, env=None):
                    "Run python3 scripts/factory-contract <repository-path> for the exact local failure.")
     droid_in_image(report, contract, budget, env)
     command = os.environ.get("FACTORY_PREFLIGHT_CMD")
-    argv = shlex.split(command) if command else [str(tree / "scripts/in-container"),
-                                                "--no-fetch", "just", "preflight"]
+    argv = shlex.split(command) if command else [str(ROOT / "scripts/in-container"),
+                                                "--tree", str(tree), "--no-fetch", "just", "preflight"]
     try:
         code, output = run(argv, cwd=tree, timeout=90, budget=budget, env=env)
         passed = code == 0 and "preflight: ready" in output.splitlines()
@@ -90,7 +97,7 @@ def inference_isolation(report):
                "Provide brokered inference with restricted worker egress before autonomous execution.")
 
 
-def sandbox(image, droid, *extra, name=None):
+def sandbox(droid, *extra, name=None):
     argv = [os.environ.get("FACTORY_DOCKER_BIN", "docker"), "run", "--rm", "--pull", "never"]
     if name:
         argv += ["--name", name]
@@ -110,7 +117,7 @@ def droid_in_image(report, contract, budget, env):
         report.add("droid-in-image", "not-run", "Pinned image or Droid binary unavailable.",
                    "Resolve the manifest and command blockers first.")
         return
-    argv = sandbox(contract["image"], droid, "--network", "none", "--env", "HOME=/tmp") + [
+    argv = sandbox(droid, "--network", "none", "--env", "HOME=/tmp") + [
         "--entrypoint", "/opt/droid", contract["image"], "--version"]
     try:
         code, _ = run(argv, timeout=60, budget=budget, env=env)
@@ -123,7 +130,7 @@ def droid_in_image(report, contract, budget, env):
                "" if passed else "Use a Droid build compatible with the pinned image; do not install a repair.")
 
 
-def online(tree, report, contract):
+def online(report, contract):
     forge = Forge(contract["repository"])
 
     def check(name, operation, remediation):
@@ -169,7 +176,7 @@ def online(tree, report, contract):
                 raise ValueError("required workflow inactive")
         review = forge.file(".github/workflows/droid-review.yml")
         match = re.search(r"^\s+types:\s*\[([^\]]+)\]", review, re.M)
-        expected = {"opened", "reopened", "ready_for_review", "synchronize"}
+        expected = {"opened", "edited", "reopened", "ready_for_review", "synchronize"}
         if not match or not expected.issubset({v.strip() for v in match[1].split(",")}):
             raise ValueError("review trigger missing")
         gate = forge.file(".github/workflows/gate.yml")
@@ -179,13 +186,14 @@ def online(tree, report, contract):
 
     def reviews():
         prs = forge.read("pr", "list", "--repo", contract["repository"], "--state", "all",
-                         "--limit", "10", "--json", "number,headRefOid")
+                         "--limit", "10", "--json", "number,headRefOid,baseRefName,baseRefOid")
         for pr in prs:
             comments = forge.api(f"issues/{pr['number']}/comments?per_page=100")
             if len(comments) >= 100:
                 continue
             try:
-                run_id = completed_review(forge, comments, pr["headRefOid"], pr["number"])
+                run_id = completed_review(forge, comments, pr["headRefOid"], pr["number"],
+                                               pr["baseRefName"], pr["baseRefOid"])
                 return f"Actual trusted code/security review: https://github.com/{contract['repository']}/actions/runs/{run_id}"
             except ValueError:
                 continue
@@ -222,7 +230,7 @@ def key_smoke(report, contract):
     # no repository is mounted, so the request cannot change project state.
     docker = os.environ.get("FACTORY_DOCKER_BIN", "docker")
     container = f"crust-factory-key-smoke-{uuid.uuid4().hex}"
-    argv = sandbox(contract["image"], droid,
+    argv = sandbox(droid,
                    "--env", "HOME=/tmp/factory-smoke-home", "--env", "FACTORY_API_KEY",
                    "--env", "FACTORY_DROID_AUTO_UPDATE_ENABLED=false", name=container) + [
         "--entrypoint", "/bin/sh", contract["image"], "-c",
@@ -255,7 +263,7 @@ def assess(tree, mode, smoke=False):
     contract = offline(tree, report)
     if mode == "online":
         if contract:
-            online(tree, report, contract)
+            online(report, contract)
         else:
             report.add("remote-checks", "not-run", "Local contract unavailable.",
                        "Resolve the local contract before remote checks.")

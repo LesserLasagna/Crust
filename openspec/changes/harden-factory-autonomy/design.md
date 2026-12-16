@@ -93,8 +93,9 @@ checkpoint comment. Never store keys, full issue payloads, or raw prompts.
 
 The same issue always reuses its identity. Remote PR/head/merge readback is
 authoritative after restart; restored JSON is validated and cannot manufacture
-completed gates. A process lock and one CI concurrency key per repo/issue cover
-manual and issue-label events together.
+completed gates. An issue lock and repository admission lock propagate through
+controller children; one CI concurrency key per repo/issue covers manual and issue-label
+events together. WIP=1 admission requires audited closeout of other staged work.
 
 Push only verified checkpoint commits through normal hooks. On hosted runner
 loss, unpublished partial implementation may be retried from the last verified
@@ -132,13 +133,14 @@ publication failure remains a nonzero, unverified mutation requiring recovery.
 The implementation PR is non-draft, references the issue without closing it,
 contains archived capability specs, and leaves its work-item at handoff.
 Automatic Droid review must run on opened, reopened, ready-for-review, and
-synchronize events.
+synchronize events, plus edited events for base retargeting.
 
 Before merging, verify local exact-tip full-gate evidence, successful required
 CI checks, both scorer records, resolved findings, and a trusted Droid
 completion summary identifying the current head and review run with code and
-security results. The observed author may be `github-actions[bot]`; do not
-require a formal approval review or a separate check creation that the action
+security results. Bind the run to the PR number, base ref, and base SHA; a review
+of another base is not evidence for the current diff. The observed author may be
+`github-actions[bot]`; do not require a formal approval review or a separate check creation that the action
 cannot always confirm.
 Give that workflow the minimal check/package permissions, authenticated GHCR
 access, and an explicit container preflight so these observed failures are not

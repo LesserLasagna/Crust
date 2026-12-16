@@ -135,7 +135,7 @@ def remove_worker_git(path):
 
 
 def execute_worker(source, expected, issue, work_item, scorer="", feedback="", budget=None,
-                   worker_seconds=None, gate=None, contract_root=None, scope=None):
+                   gate=None, contract_root=None, scope=None):
     root = Path(contract_root or ROOT).resolve()
     contract = read_contract(root)
     binary = shutil.which(os.environ.get("FACTORY_DROID_BIN", "droid"))
@@ -235,8 +235,7 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
                 'mkdir -m 700 "$HOME" && exec /opt/droid exec --auto high -o json '
                 '"Read .factory/prompt.md and perform only its current-stage contract."']
         try:
-            timeout = min(contract["policy"]["worker_seconds"], worker_seconds or 600)
-            code, _ = run(argv, env=docker_env, timeout=timeout,
+            code, _ = run(argv, env=docker_env, timeout=contract["policy"]["worker_seconds"],
                           budget=budget)
         finally:
             # Killing a Docker client does not stop its daemon-owned container.

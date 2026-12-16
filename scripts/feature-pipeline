@@ -9,8 +9,6 @@ gh_bin=${FACTORY_GH_BIN:-gh}
 worktree=$(cd "${FACTORY_WORKTREE:-$top}" && pwd)
 # Admission programs come from this trusted source and read the worktree as data.
 intake_bin=${FACTORY_INTAKE_BIN:-$top/scripts/factory-intake}
-openspec_cmd=("$top/scripts/openspec" --tree "$worktree")
-[ -z "${FACTORY_OPENSPEC_BIN:-}" ] || openspec_cmd=("$FACTORY_OPENSPEC_BIN")
 no_secrets=(env -u GH_TOKEN -u GITHUB_TOKEN -u PIPELINE_GH_TOKEN -u FACTORY_API_KEY)
 default_repo=${FACTORY_REPO:-LesserLasagna/Crust}
 project_number=${FACTORY_PROJECT_NUMBER:-}
@@ -25,6 +23,7 @@ Commands:
   sync-labels [--repo OWNER/NAME]
   start <issue> [--slug SLUG] [--wi WI-NNN] [--apply-label] [--scaffold] [--repo OWNER/NAME]
   status <issue> [--repo OWNER/NAME]
+  next-wi-id
   advance <issue> --to <stage> [--slug SLUG] [--reason TEXT] [--code-score N] [--spec-score N] [--repo OWNER/NAME]
   run <issue> --slug <slug> [--wi WI-NNN] [--code-score N] [--spec-score N] [--apply-label] [--repo OWNER/NAME]
   audit-labels [<issue> | --all] [--state open|all] [--repo OWNER/NAME]
@@ -70,7 +69,7 @@ validate_wi() {
 next_wi_id() {
   local max=0 f base num
   shopt -s nullglob
-  for f in "$worktree"/factory/work-items/WI-[0-9][0-9][0-9]-*.md; do
+  for f in "$worktree"/factory/work-items/WI-[0-9]*-*.md; do
     base=$(basename "$f")
     num=${base#WI-}
     num=${num%%-*}
@@ -273,9 +272,6 @@ run_stage_guard() {
       python3 -B "${FACTORY_DELIVERY_BIN:-$top/scripts/factory-delivery}" "done" \
         --tree "$worktree" --repo "$repo" --issue "$issue" --slug "$slug" ||
         die "delivery guard failed: implementation and metadata must be merged on main" 1
-      if ! (cd "$worktree" && "${no_secrets[@]}" "${openspec_cmd[@]}" validate --all --strict --no-interactive); then
-        die "archive guard failed: strict OpenSpec validation failed" 1
-      fi
       ;;
     triage | spec)
       ;;
@@ -473,6 +469,33 @@ require_open_issue() {
   [ "$value" = $'open\tfalse' ] || die "#$issue is not an open issue; admission requires an open issue" 1
 }
 
+require_wip_slot() {
+  local issue=$1 repo=$2 rows row number state labels completed=0
+  rows=$("$gh_bin" issue list --repo "$repo" --state all --label feature-pipeline --limit 1000 \
+    --json number,labels,state --jq 'if length >= 1000 then error("WIP scan reached its bound") else .[] | select(any(.labels[].name; startswith("stage:"))) | "\(.number)|\(.state)|" + ([.labels[].name] | join(",")) end') ||
+    die "cannot verify repository WIP=1 admission; no mutation performed" 1
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    number=${row%%|*}
+    [[ "$number" =~ ^[0-9]+$ ]] ||
+      die "repository WIP readback is malformed; no mutation performed" 1
+    [ "$number" != "$issue" ] || continue
+    row=${row#*|}
+    state=${row%%|*}
+    labels=$(printf '%s' "${row#*|}" | tr ',' '\n')
+    if [ "$(extract_stage_labels "$labels")" != "stage:done" ] || [ "$state" != "CLOSED" ]; then
+      die "WIP=1: issue #$number is already active; finish or recover it before starting #$issue" 1
+    fi
+    check_issue_label_policy "$number" "$labels" ||
+      die "WIP=1: issue #$number closeout label audit failed; recover it before starting #$issue" 1
+    completed=1
+  done <<<"$rows"
+  if [ "$completed" -eq 1 ] && [ -n "$project_number" ]; then
+    cmd_audit_project --owner "${repo%%/*}" --project "$project_number" >/dev/null ||
+      die "WIP=1: project closeout audit failed; recover completed work before starting #$issue" 1
+  fi
+}
+
 existing_wi_for_issue() {
   local issue=$1 f base found=""
   shopt -s nullglob
@@ -535,6 +558,7 @@ cmd_start() {
   fi
   require_maintainer "$repo"
   require_open_issue "$issue" "$repo"
+  require_wip_slot "$issue" "$repo"
   local labels
   labels=$(fetch_issue_labels "$issue" "$repo")
 
@@ -578,7 +602,7 @@ cmd_start() {
   if [ "$scaffold" -eq 1 ] && [ -z "$slug" ]; then
     die "--scaffold requires --slug <slug>" 2
   fi
-  if [ "$scaffold" -eq 1 ] && [ -z "$wi" ]; then wi=$(next_wi_id); fi
+  if [ -z "$wi" ]; then wi=$(next_wi_id); fi
   if [ -n "$wi" ]; then
     for f in "$worktree/factory/work-items/$wi-"*.md; do
       [ -e "$f" ] || continue
@@ -622,9 +646,6 @@ cmd_start() {
   fi
 
   if [ "$scaffold" -eq 1 ]; then
-    if [ -z "$wi" ]; then
-      wi=$(next_wi_id)
-    fi
     scaffold_local_artifacts "$issue" "$slug" "$wi"
   fi
 
@@ -763,6 +784,7 @@ cmd_advance() {
     die "issue #$issue has multiple stage:* labels ($remove_csv)" 1
   fi
   is_valid_stage "$current" || die "issue #$issue has an invalid active stage" 1
+  [ "$current" = "done" ] || require_open_issue "$issue" "$repo"
 
   read_checkpoint "$issue" "$repo"
   if [ -n "$cp_slug" ]; then
@@ -1243,6 +1265,7 @@ main() {
       done
       if [ -n "$lock_issue" ]; then
         factory_issue_lock "$lock_repo" "$lock_issue"
+        factory_repository_lock "$lock_repo"
       fi
       ;;
   esac
@@ -1250,6 +1273,7 @@ main() {
     sync-labels) cmd_sync_labels "$@" ;;
     start) cmd_start "$@" ;;
     status) cmd_status "$@" ;;
+    next-wi-id) [ "$#" -eq 0 ] || die "next-wi-id takes no arguments" 2; next_wi_id ;;
     advance) cmd_advance "$@" ;;
     run) cmd_run "$@" ;;
     audit-labels) cmd_audit_labels "$@" ;;
