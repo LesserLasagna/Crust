@@ -67,3 +67,40 @@ rollback; installed users must choose which version to run.
 Analytics rollout can progress from 0 to a small percentage to 100 through
 `CRUST_ANALYTICS_PERCENT`, with consent still required. Set it back to 0 for
 an immediate operator-controlled kill switch on the next launch.
+
+## Project board
+
+Every issue and pull request in `LesserLasagna/Crust` should land on the
+[Crust project](https://github.com/users/LesserLasagna/projects/4) (Project
+`#4`) without anyone adding it. GitHub's built-in project workflows do this,
+and they can only be changed in the project settings UI.
+
+### Settings
+
+As the project owner, open Project `#4`, choose **...** then **Workflows**,
+and set:
+
+1. **Auto-add to project**: choose the repository `LesserLasagna/Crust`, set
+   the filter to `is:issue,pr` (the full filter reads
+   `repo:LesserLasagna/Crust is:issue,pr`), then save and turn it on. It adds
+   items created or updated after it is on; add older items by hand once.
+2. **Item added to project**: set Status to **Todo** and turn it on. Without
+   it, auto-added items have no Status and do not show in the Todo column.
+3. **Item closed**: set Status to **Done** and turn it on.
+4. **Pull request merged**: set Status to **Done** and turn it on.
+
+### Verification
+
+1. Run `just audit-project` with a token that has the `read:project` scope
+   (`gh auth refresh -s read:project`). It exits `0` only when the four
+   workflows above are on, `1` naming each one that is off or missing, and
+   `2` when it cannot read the project. The Actions `GITHUB_TOKEN` cannot read
+   a user-owned project, so CI does not run it.
+2. The API does not expose the auto-add filter or the Status a workflow sets,
+   so confirm those with a test issue: open one in `LesserLasagna/Crust`, check
+   that it appears in **Todo** without manual action, close it, and check that
+   it moves to **Done**. Delete the test item from the project afterwards.
+
+`scripts/feature-pipeline` still adds the issues it advances when
+`FACTORY_PROJECT_NUMBER` is set; with auto-add on, that call is a harmless
+duplicate.
