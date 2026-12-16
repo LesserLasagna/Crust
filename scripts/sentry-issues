@@ -66,6 +66,7 @@ done
 
 [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "invalid or missing --repo OWNER/NAME: '$repo'" 2
 [ -n "${SENTRY_AUTH_TOKEN:-}" ] || die 'SENTRY_AUTH_TOKEN is not set' 2
+[[ "$SENTRY_AUTH_TOKEN" != *[$'\n'$'\r']* ]] || die 'SENTRY_AUTH_TOKEN must not contain newlines' 2
 org=${SENTRY_ORG:-}
 project=${SENTRY_PROJECT:-}
 [[ "$org" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "invalid or missing SENTRY_ORG: '$org'" 2
@@ -74,7 +75,12 @@ project=${SENTRY_PROJECT:-}
 [[ "$lookback" =~ ^[0-9]+[mhdw]$ ]] || die "invalid SENTRY_LOOKBACK: '$lookback'" 2
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+cleanup() {
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # sentry_get URL OUT HEADERS: GET a Sentry API URL. The token travels through
 # a pipe, never the command line or a file on disk.
@@ -90,7 +96,7 @@ next_cursor() {
     | awk 'tolower($0) ~ /^link:/ { sub(/^[^:]*:[ \t]*/, ""); print }' \
     | tr ',' '\n' \
     | awk '/rel="next"/ && /results="true"/' \
-    | sed -n 's/.*cursor="\([0-9:-]*\)".*/\1/p' \
+    | sed -n 's/.*cursor="\([^"]*\)".*/\1/p' \
     | head -n 1
 }
 
@@ -121,7 +127,7 @@ fi
 jq -rs '
   def ts: if type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$")
     then . else "unknown" end;
-  unique_by(.id | tostring) | .[]
+  group_by(.id | tostring) | map(sort_by(.lifetime.lastSeen // .lastSeen // "") | last) | .[]
   | (.id | tostring) as $id
   | if ($id | test("^[0-9]+$")) | not then "skip"
     else [
@@ -144,8 +150,31 @@ jq -rs '
      number, state, closed_at, body}
 ' >"$tmp/known.jsonl" || die 'listing GitHub issues failed'
 
-epoch() {
-  date -u -d "$1" +%s 2>/dev/null || printf '0\n'
+ts_gt() {
+  jq -en --arg a "$1" --arg b "$2" '
+    def ts_parts:
+      capture("^(?<base>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\\.(?<frac>[0-9]+))?(?<tz>Z|[+-][0-9]{2}:[0-9]{2})$")
+      | ((.base | strptime("%Y-%m-%dT%H:%M:%S") | mktime) - (
+          if .tz == "Z" then 0
+          else ((.tz[1:3] | tonumber) * 3600 + (.tz[4:6] | tonumber) * 60) * (if .tz[0:1] == "-" then -1 else 1 end)
+          end)) as $sec
+      | ((.frac // "") + "000000000")[0:9] as $ns
+      | [$sec, ($ns | tonumber)];
+    (try ($a | ts_parts) catch null) as $ap
+    | (try ($b | ts_parts) catch null) as $bp
+    | $ap != null and $bp != null
+      and ($ap[0] > $bp[0] or ($ap[0] == $bp[0] and $ap[1] > $bp[1]))
+  ' >/dev/null
+}
+
+gh_mutate() {
+  local dry_msg=$1 err_msg=$2
+  shift 2
+  if [ "$dry_run" = 1 ]; then
+    printf 'dry-run: %s\n' "$dry_msg"
+  else
+    "$gh_bin" "$@" >/dev/null || die "$err_msg"
+  fi
 }
 
 render_body() {
@@ -181,13 +210,10 @@ while IFS=$'\t' read -r -u 3 id short level count first last; do
   body=$(render_body "$id" "$short" "$level" "$count" "$first" "$last" "$event")
   known=$(jq -cs --arg id "$id" 'map(select(.id == $id)) | sort_by(.number) | first // empty' "$tmp/known.jsonl")
   if [ -z "$known" ]; then
-    if [ "$dry_run" = 1 ]; then
-      printf 'dry-run: would open an issue for Sentry group %s\n' "$id"
-    else
-      "$gh_bin" issue create --repo "$repo" --title "bug: Sentry error group $short" \
-        --body "$body" --label "${labels[0]}" --label "${labels[1]}" >/dev/null \
-        || die "opening an issue for Sentry group $id failed"
-    fi
+    gh_mutate "would open an issue for Sentry group $id" \
+      "opening an issue for Sentry group $id failed" \
+      issue create --repo "$repo" --title "bug: Sentry error group $short" \
+      --body "$body" --label "${labels[0]}" --label "${labels[1]}"
     created=$((created + 1))
     continue
   fi
@@ -195,26 +221,20 @@ while IFS=$'\t' read -r -u 3 id short level count first last; do
   state=$(jq -r '.state' <<<"$known")
   closed_at=$(jq -r '.closed_at // empty' <<<"$known")
   old_body=$(jq -r '.body' <<<"$known")
-  if [ "$old_body" = "$body" ]; then
+  if [ "${old_body//$'\r'/}" = "$body" ]; then
     unchanged=$((unchanged + 1))
   else
-    if [ "$dry_run" = 1 ]; then
-      printf 'dry-run: would update issue #%s for Sentry group %s\n' "$number" "$id"
-    else
-      "$gh_bin" issue edit "$number" --repo "$repo" --body "$body" >/dev/null \
-        || die "updating issue #$number failed"
-    fi
+    gh_mutate "would update issue #$number for Sentry group $id" \
+      "updating issue #$number failed" \
+      issue edit "$number" --repo "$repo" --body "$body"
     updated=$((updated + 1))
   fi
   if [ "$state" = closed ] && [ -n "$closed_at" ] && [ "$last" != unknown ] \
-    && [ "$(epoch "$last")" -gt "$(epoch "$closed_at")" ]; then
-    if [ "$dry_run" = 1 ]; then
-      printf 'dry-run: would reopen issue #%s for Sentry group %s\n' "$number" "$id"
-    else
-      "$gh_bin" issue reopen "$number" --repo "$repo" \
-        --comment 'Sentry recorded new events in this error group after the issue was closed.' >/dev/null \
-        || die "reopening issue #$number failed"
-    fi
+    && ts_gt "$last" "$closed_at"; then
+    gh_mutate "would reopen issue #$number for Sentry group $id" \
+      "reopening issue #$number failed" \
+      issue reopen "$number" --repo "$repo" \
+      --comment 'Sentry recorded new events in this error group after the issue was closed.'
     reopened=$((reopened + 1))
   fi
 done 3<"$tmp/groups.tsv"

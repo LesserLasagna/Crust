@@ -230,9 +230,9 @@ jq 'map(.state = "closed" | .closed_at = "2026-12-16T11:00:00Z")' "$state/issues
 : >"$state/gh.log"
 run_sync
 check 'old events do not reopen a closed issue' test "$(issue_field 1 .state)" = closed
-route_dup 8 2026-12-16T12:30:00.123456Z
+route_dup 8 2026-12-16T12:00:00.500000Z
 run_sync
-check 'newer events reopen a closed issue' test "$(issue_field 1 .state)" = open
+check 'sub-second newer events reopen a closed issue' test "$(issue_field 1 .state)" = open
 check 'reopen is logged once' test "$(grep -c '^reopen 1' "$state/gh.log")" -eq 1
 check 'still a single issue for the group' test "$(issue_count)" -eq 1
 

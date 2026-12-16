@@ -3,6 +3,7 @@
 //!
 //! Each check returns [`Finding`]s; the gate fails when any check reports one.
 
+pub mod alerts;
 pub mod date;
 pub mod docs;
 pub mod dupes;
