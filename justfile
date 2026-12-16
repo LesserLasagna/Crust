@@ -66,6 +66,10 @@ factory-intake change:
 test-pipeline:
     scripts/test-feature-pipeline
 
+# Run the offline release health dashboard and notification tests.
+test-release-health:
+    scripts/test-release-health
+
 # Run the Crust feature-pipeline orchestrator CLI.
 feature-pipeline *args:
     scripts/feature-pipeline {{ args }}

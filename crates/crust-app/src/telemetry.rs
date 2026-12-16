@@ -189,33 +189,7 @@ impl Telemetry {
             "operation completed"
         );
         if let Some(hub) = &self.hub {
-            sentry::Hub::run(Arc::clone(hub), || {
-                sentry::metrics::counter("crust.operations", 1)
-                    .attribute("operation", event)
-                    .attribute("success", success)
-                    .capture();
-                sentry::metrics::distribution(
-                    "crust.operation.duration",
-                    elapsed.as_secs_f64() * 1000.0,
-                )
-                .unit(sentry::protocol::Unit::Millisecond)
-                .attribute("operation", event)
-                .capture();
-                let now = std::time::SystemTime::now();
-                let transaction = sentry::start_transaction_with_timestamp(
-                    sentry::TransactionContext::new(event, "desktop.operation"),
-                    now.checked_sub(elapsed).unwrap_or(now),
-                );
-                transaction.finish();
-                if !success {
-                    sentry::with_scope(
-                        |scope| scope.set_tag("operation", event),
-                        || {
-                            sentry::capture_message("application failure", sentry::Level::Error);
-                        },
-                    );
-                }
-            });
+            sentry::Hub::run(Arc::clone(hub), || record_sentry(event, success, elapsed));
         }
         if let Some(worker) = &self.analytics {
             worker.record(
@@ -264,6 +238,39 @@ impl Drop for Telemetry {
     }
 }
 
+/// Sends one operation's metrics, transaction, and failure event to the current hub.
+fn record_sentry(event: &'static str, success: bool, elapsed: Duration) {
+    sentry::metrics::counter("crust.operations", 1)
+        .attribute("operation", event)
+        .attribute("success", success)
+        .capture();
+    sentry::metrics::distribution("crust.operation.duration", elapsed.as_secs_f64() * 1000.0)
+        .unit(sentry::protocol::Unit::Millisecond)
+        .attribute("operation", event)
+        .capture();
+    let now = std::time::SystemTime::now();
+    let transaction = sentry::start_transaction_with_timestamp(
+        sentry::TransactionContext::new(event, "desktop.operation"),
+        now.checked_sub(elapsed).unwrap_or(now),
+    );
+    // The release-health dashboard derives the success rate from
+    // `1 - failure_rate()`, which reads this status.
+    transaction.set_status(if success {
+        sentry::protocol::SpanStatus::Ok
+    } else {
+        sentry::protocol::SpanStatus::InternalError
+    });
+    transaction.finish();
+    if !success {
+        sentry::with_scope(
+            |scope| scope.set_tag("operation", event),
+            || {
+                sentry::capture_message("application failure", sentry::Level::Error);
+            },
+        );
+    }
+}
+
 static GLOBAL: OnceLock<Telemetry> = OnceLock::new();
 
 /// Initializes process telemetry once. Configuration errors leave the app usable.
@@ -299,5 +306,58 @@ pub fn shutdown() {
             hub.end_session();
         }
         let _ = telemetry.flush(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, record_sentry};
+    use std::time::Duration;
+
+    fn transaction_statuses(envelopes: &[sentry::Envelope]) -> Vec<(String, String)> {
+        envelopes
+            .iter()
+            .flat_map(sentry::Envelope::items)
+            .filter_map(|item| match item {
+                sentry::protocol::EnvelopeItem::Transaction(transaction) => {
+                    let json = serde_json::to_value(transaction).expect("transaction JSON");
+                    Some((
+                        json["transaction"].as_str().expect("name").to_owned(),
+                        json["contexts"]["trace"]["status"]
+                            .as_str()
+                            .expect("status")
+                            .to_owned(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn operation_transactions_carry_success_status() {
+        let config = Config::from_lookup(|key| match key {
+            "CRUST_TELEMETRY" => Some("1".to_owned()),
+            "CRUST_SENTRY_DSN" => Some("https://public@sentry.invalid/1".to_owned()),
+            _ => None,
+        });
+        let options = config
+            .sentry_options()
+            .expect("opted-in Sentry")
+            .traces_sample_rate(1.0);
+        let envelopes = sentry::test::with_captured_envelopes_options(
+            || {
+                record_sentry("save", true, Duration::from_millis(5));
+                record_sentry("open", false, Duration::from_millis(7));
+            },
+            options,
+        );
+        assert_eq!(
+            transaction_statuses(&envelopes),
+            vec![
+                ("save".to_owned(), "ok".to_owned()),
+                ("open".to_owned(), "internal_error".to_owned()),
+            ]
+        );
     }
 }

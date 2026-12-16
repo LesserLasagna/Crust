@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Announce a published release: Sentry release and deploy markers and a chat
+# webhook message, each only when configured. The release-notify.yml workflow
+# runs it on `release: published`; see docs/observability.md.
+#
+# Environment:
+#   RELEASE_TAG, RELEASE_URL   required: the tag (vX.Y.Z) and its release page
+#   SENTRY_AUTH_TOKEN, SENTRY_ORG, SENTRY_PROJECT
+#                              all three for Sentry markers, or none
+#   SENTRY_URL                 Sentry base URL (default https://sentry.io)
+#   RELEASE_WEBHOOK_URL        Slack- or Discord-compatible incoming webhook
+#   GITHUB_STEP_SUMMARY        optional: one line per action taken
+#
+# Exit status: 0 done or nothing configured; 1 invalid tag, partial Sentry
+# settings, or a failed request.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/http.sh
+. "$here/lib/http.sh"
+
+note() {
+  printf '%s\n' "$*"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    printf -- '- %s\n' "$*" >>"$GITHUB_STEP_SUMMARY"
+  fi
+}
+
+tag=${RELEASE_TAG:-}
+url=${RELEASE_URL:-}
+semver='^v([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?)$'
+[[ $tag =~ $semver ]] || die "not a release tag: '$tag'"
+# Must match the release the app reports (crates/crust-app/src/telemetry.rs).
+version="crust@${BASH_REMATCH[1]}"
+[ -n "$url" ] || die 'RELEASE_URL is required'
+
+token=${SENTRY_AUTH_TOKEN:-}
+org=${SENTRY_ORG:-}
+project=${SENTRY_PROJECT:-}
+sentry=${SENTRY_URL:-https://sentry.io}
+sentry=${sentry%/}
+webhook=${RELEASE_WEBHOOK_URL:-}
+
+if [ -n "$token$org$project" ] && { [ -z "$token" ] || [ -z "$org" ] || [ -z "$project" ]; }; then
+  die 'set all of SENTRY_AUTH_TOKEN, SENTRY_ORG and SENTRY_PROJECT, or none'
+fi
+if [ -z "$token" ] && [ -z "$webhook" ]; then
+  printf '::notice::release-notify: no Sentry settings or RELEASE_WEBHOOK_URL; nothing sent for %s\n' "$tag"
+  exit 0
+fi
+
+if [ -n "$token" ]; then
+  releases="$sentry/api/0/organizations/$(uri "$org")/releases/"
+  body=$(jq -cn --arg v "$version" --arg p "$project" --arg u "$url" \
+    '{version: $v, projects: [$p], url: $u}')
+  request POST "$releases" "$body" "$token" >/dev/null
+  body=$(jq -cn --arg t "$tag" --arg u "$url" \
+    '{environment: "desktop", name: $t, url: $u}')
+  request POST "$releases$(uri "$version")/deploys/" "$body" "$token" >/dev/null
+  note "Sentry: release $version and its desktop deploy marker created"
+fi
+
+if [ -n "$webhook" ]; then
+  message="Crust $tag released: $url"
+  body=$(jq -cn --arg m "$message" '{text: $m, content: $m}')
+  request POST "$webhook" "$body" >/dev/null
+  note "Webhook: announced $tag"
+fi

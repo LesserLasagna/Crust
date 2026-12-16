@@ -1,0 +1,65 @@
+{
+  "title": "Crust release health",
+  "environment": ["desktop"],
+  "period": "30d",
+  "filters": {},
+  "widgets": [
+    {
+      "title": "Crash-free sessions by release",
+      "description": "Share of desktop sessions per release that ended without a crash.",
+      "displayType": "table",
+      "widgetType": "metrics",
+      "interval": "1d",
+      "limit": 20,
+      "queries": [
+        {
+          "name": "",
+          "fields": ["release", "crash_free_rate(session)", "sum(session)"],
+          "aggregates": ["crash_free_rate(session)", "sum(session)"],
+          "columns": ["release"],
+          "conditions": "",
+          "orderby": "-sum(session)"
+        }
+      ],
+      "layout": { "x": 0, "y": 0, "w": 2, "h": 2, "minH": 2 }
+    },
+    {
+      "title": "Errors by release",
+      "description": "Error events (failed operations and crashes) per release.",
+      "displayType": "table",
+      "widgetType": "error-events",
+      "interval": "1d",
+      "limit": 20,
+      "queries": [
+        {
+          "name": "",
+          "fields": ["release", "count()"],
+          "aggregates": ["count()"],
+          "columns": ["release"],
+          "conditions": "",
+          "orderby": "-count()"
+        }
+      ],
+      "layout": { "x": 2, "y": 0, "w": 2, "h": 2, "minH": 2 }
+    },
+    {
+      "title": "Operation success rate by release",
+      "description": "Sampled open, save and tool operations per release; success rate is 1 - failure_rate().",
+      "displayType": "table",
+      "widgetType": "transaction-like",
+      "interval": "1d",
+      "limit": 20,
+      "queries": [
+        {
+          "name": "",
+          "fields": ["release", "transaction", "count()", "failure_rate()", "equation|1 - failure_rate()"],
+          "aggregates": ["count()", "failure_rate()", "equation|1 - failure_rate()"],
+          "columns": ["release", "transaction"],
+          "conditions": "transaction.op:desktop.operation",
+          "orderby": "-count()"
+        }
+      ],
+      "layout": { "x": 4, "y": 0, "w": 2, "h": 2, "minH": 2 }
+    }
+  ]
+}
