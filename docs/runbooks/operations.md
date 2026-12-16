@@ -26,8 +26,8 @@ The [Feature matrix](../../.github/workflows/feature-matrix.yml) workflow runs
 `scripts/in-container just hack`
 (`cargo hack check --workspace --feature-powerset --all-targets --locked`)
 weekly (`cron: "23 6 * * 1"`), on manual `workflow_dispatch`, and on pull requests
-that touch `Cargo.toml`, `Cargo.lock`, `crates/**/Cargo.toml`, or the workflow
-itself.
+that touch `Cargo.toml`, `Cargo.lock`, `crates/**/Cargo.toml`, `justfile`, or the
+workflow itself.
 
 To reproduce a failure locally inside the pinned devcontainer:
 

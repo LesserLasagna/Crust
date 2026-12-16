@@ -6,6 +6,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/**/Cargo.toml"
+      - "justfile"
       - ".github/workflows/feature-matrix.yml"
   schedule:
     - cron: "23 6 * * 1"
