@@ -91,7 +91,9 @@ pub fn declared(registry: &str) -> Vec<Declared> {
         flag.review = spec.and_then(|s| field(s, "review")).and_then(Date::parse);
         flag.owner = spec
             .and_then(|s| field(s, "owner"))
-            .filter(|owner| owner.len() > 1 && owner.starts_with('@'))
+            .filter(|owner| {
+                owner.len() > 1 && owner.starts_with('@') && !owner.chars().any(char::is_whitespace)
+            })
             .map(str::to_owned);
     }
     flags
