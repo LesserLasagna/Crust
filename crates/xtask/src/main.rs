@@ -3,15 +3,20 @@
 //! ```text
 //! cargo xtask check            every repository check; exit 1 on a finding
 //! cargo xtask gate-summary DIR write DIR/summary.md from the gate's reports
+//! cargo xtask sentry-alerts OPTIONS
+//!                              print the Sentry monitors, then their alert, one JSON body per line
 //! ```
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use xtask::{Finding, date::Date, docs, dupes, files, flags, report, size, test_names, workflows};
+use xtask::{
+    Finding, alerts, date::Date, docs, dupes, files, flags, report, size, test_names, workflows,
+};
 
-const USAGE: &str = "usage: cargo xtask check | cargo xtask gate-summary DIR\n";
+const USAGE: &str =
+    "usage: cargo xtask check | cargo xtask gate-summary DIR | cargo xtask sentry-alerts OPTIONS\n";
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -28,6 +33,7 @@ fn check(root: &Path) -> io::Result<Vec<Finding>> {
     findings.extend(flags::check(root, &tree, Date::today())?);
     findings.extend(test_names::check(root, &tree)?);
     findings.extend(workflows::check(root, &tree)?);
+    findings.extend(alerts::check(root, &tree)?);
     Ok(findings)
 }
 
@@ -41,7 +47,7 @@ fn run(args: &[String], out: &mut impl Write) -> io::Result<bool> {
             if findings.is_empty() {
                 writeln!(
                     out,
-                    "xtask check: passed (file-size, dupes, docs, flags, test-names, workflows)"
+                    "xtask check: passed (file-size, dupes, docs, flags, test-names, workflows, alerts)"
                 )?;
             } else {
                 writeln!(out, "xtask check: {} finding(s)", findings.len())?;
@@ -52,6 +58,20 @@ fn run(args: &[String], out: &mut impl Write) -> io::Result<bool> {
             out.write_all(report::summarise(Path::new(dir))?.as_bytes())?;
             Ok(true)
         }
+        [cmd, options @ ..] if cmd == "sentry-alerts" => match alerts::Target::from_args(options) {
+            Ok(target) => {
+                for monitor in &alerts::MONITORS {
+                    writeln!(out, "{}", alerts::render_monitor(monitor, &target))?;
+                }
+                writeln!(out, "{}", alerts::render_alert(&target))?;
+                Ok(true)
+            }
+            Err(message) => {
+                writeln!(out, "sentry-alerts: {message}")?;
+                out.write_all(alerts::USAGE.as_bytes())?;
+                Ok(false)
+            }
+        },
         _ => {
             out.write_all(USAGE.as_bytes())?;
             Ok(false)
@@ -96,6 +116,30 @@ mod tests {
         let (result, out) = run_args(&["nope"]);
         assert!(!result.expect("usage"));
         assert!(out.starts_with("usage:"));
+    }
+
+    #[test]
+    fn sentry_alerts_prints_the_monitors_then_the_alert() {
+        let (result, out) = run_args(&["sentry-alerts", "--integration-id", "42"]);
+        assert!(result.expect("renders"), "{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(
+            lines[0]
+                .starts_with(r#"{"name":"Crust crash-free sessions drop","type":"metric_issue""#)
+        );
+        assert!(lines[1].starts_with(r#"{"name":"Crust error spike","type":"metric_issue""#));
+        assert!(lines[2].starts_with(r#"{"name":"Crust alert notifications""#));
+    }
+
+    #[test]
+    fn sentry_alerts_reports_option_errors_with_usage() {
+        let (result, out) = run_args(&["sentry-alerts", "--channel", "ops"]);
+        assert!(!result.expect("usage"));
+        assert_eq!(
+            out,
+            "sentry-alerts: `--integration-id` is required\nusage: cargo xtask sentry-alerts --integration-id N [--project SLUG] [--environment NAME] [--channel #NAME]\n"
+        );
     }
 
     #[test]
