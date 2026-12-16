@@ -350,6 +350,8 @@ pub(crate) struct PaintAppState {
     pub(crate) constrain_shapes: bool,
     /// Open Text tool entry awaiting commit or cancel, if any.
     pub(crate) text_entry: Option<text::TextEntry>,
+    /// Monotonic counter used to assign distinct IDs to each [`text::TextEntry`].
+    next_text_entry_id: u64,
     /// Text tool font size in pixels (a multiple of 8 in `8..=128`).
     pub(crate) font_size: u32,
     /// Reusable scratch buffer for live shape previews.
@@ -398,17 +400,18 @@ impl PaintAppState {
             should_quit: false,
             constrain_shapes: false,
             text_entry: None,
+            next_text_entry_id: 1,
             font_size: DEFAULT_FONT_SIZE,
             preview_buf: Vec::new(),
         }
     }
 
     /// Switches the active tool, committing any open text entry and any active floating
-    /// selection when leaving `Select`, and cancelling any active drag preview.
+    /// selection when switching to another tool, and cancelling any active drag preview.
     pub(crate) fn set_tool(&mut self, tool: Tool) {
-        self.confirm_text_entry();
-        self.cancel_stroke();
         if tool != self.tool {
+            self.confirm_text_entry();
+            self.cancel_stroke();
             self.commit_floating_selection();
         }
         self.tool = tool;
@@ -436,9 +439,16 @@ impl PaintAppState {
         self.style.filled = filled;
     }
 
-    /// Sets the primary (foreground) color.
+    /// Sets the primary (foreground) color, refreshing any open text preview if it changed.
     pub(crate) const fn set_primary_color(&mut self, color: Color) {
+        let changed = self.primary_color.r != color.r
+            || self.primary_color.g != color.g
+            || self.primary_color.b != color.b
+            || self.primary_color.a != color.a;
         self.primary_color = color;
+        if changed && self.text_entry.is_some() {
+            self.texture_dirty = true;
+        }
     }
 
     /// Sets the secondary (background / eraser) color.
@@ -446,9 +456,16 @@ impl PaintAppState {
         self.secondary_color = color;
     }
 
-    /// Swaps primary and secondary colors.
+    /// Swaps primary and secondary colors, refreshing any open text preview if primary changed.
     pub(crate) const fn swap_colors(&mut self) {
+        let changed = self.primary_color.r != self.secondary_color.r
+            || self.primary_color.g != self.secondary_color.g
+            || self.primary_color.b != self.secondary_color.b
+            || self.primary_color.a != self.secondary_color.a;
         std::mem::swap(&mut self.primary_color, &mut self.secondary_color);
+        if changed && self.text_entry.is_some() {
+            self.texture_dirty = true;
+        }
     }
 
     /// Sets the viewport zoom, resetting non-finite values to `DEFAULT_ZOOM`
@@ -1129,6 +1146,7 @@ impl PaintAppState {
                 self.active_path = None;
                 self.drag = None;
                 self.selection = None;
+                self.text_entry = None;
                 self.texture_dirty = true;
                 self.modal = ActiveModal::None;
                 self.status_message = format!("Created {w}x{h} canvas");
@@ -1180,6 +1198,7 @@ impl PaintAppState {
                 self.history.push(&before);
                 self.drag = None;
                 self.selection = None;
+                self.text_entry = None;
                 self.texture_dirty = true;
                 self.modal = ActiveModal::None;
                 self.status_message = format!("Resized canvas to {new_w}x{new_h}");
@@ -1292,6 +1311,7 @@ impl PaintAppState {
                 self.active_path = Some(PathBuf::from(&trimmed));
                 self.drag = None;
                 self.selection = None;
+                self.text_entry = None;
                 self.texture_dirty = true;
                 self.modal = ActiveModal::None;
                 self.status_message = format!("Opened {trimmed} ({w}x{h})");
@@ -1307,12 +1327,12 @@ impl PaintAppState {
     /// Commits any open text entry, then saves to `active_path` if set, otherwise opens the
     /// Save As modal.
     pub(crate) fn save(&mut self) {
-        self.confirm_text_entry();
         let Some(path) = self.active_path.clone() else {
             self.open_save_as_modal();
             return;
         };
 
+        self.confirm_text_entry();
         self.commit_floating_selection();
         let started = std::time::Instant::now();
         let result = self.canvas.save_png(&path);
