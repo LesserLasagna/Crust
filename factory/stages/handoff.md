@@ -8,10 +8,12 @@ Never start the next item until the active item is merged into `main`, synced,
 
 1. **Enforce serial delivery (`board.maxInFlight: 1`)**: finish the current work
    item completely to `stage:done` and `CLOSED` before starting another.
-2. **Sync with `origin/main`**: merge `origin/main` into the feature branch,
-   resolve conflicts cleanly without dropping upstream changes, and verify the
-   `factory/work-items/WI-NNN-*.md` ID is unique sequentially on `main` (and any
-   PR-supplied workflow edits are present).
+2. **Prepare completion artifacts and sync with `origin/main`**: merge
+   `origin/main` into the feature branch cleanly, verify
+   `factory/work-items/WI-NNN-*.md` has a unique sequential ID and `done` status,
+   ensure any active OpenSpec change is archived (`scripts/openspec archive`) and
+   strictly validated, and include any PR-supplied workflow files before final
+   checks.
 3. **Run the gate locally**: verify `scripts/in-container --no-fetch just gate`
    prints `gate: PASSED, every step ran` along with any feature-specific offline
    test suite.
@@ -26,12 +28,15 @@ Never start the next item until the active item is merged into `main`, synced,
      then post a concise review summary comment on the PR. Never self-approve
      without an independent review.
 6. **Resolve findings and CI**: fix every valid finding in a Conventional Commit
-   with zero AI attribution, re-run `just gate`, push, reply to and resolve all
-   review threads, and wait for CI (`gate`, `CodeQL`, `openspec`, offline tests)
-   to pass.
-7. **Merge and sync `main`**: merge the PR (`gh pr merge <PR> --merge --delete-branch`),
-   archive/validate OpenSpec if needed, fast-forward local `main`, and delete
-   the local feature branch.
+   with zero AI attribution, re-run `just gate`, and push. Reply to every
+   review thread following `docs/code-review.md` (resolving fixed or
+   out-of-scope threads while leaving disputed threads for the maintainer), and
+   wait for CI (`gate`, `CodeQL`, `openspec`, and offline test workflows) plus
+   any remaining thread resolution before merging.
+7. **Merge and sync `main`**: confirm the PR already carries the OpenSpec
+   archive (when applicable) and `done` work item, merge the PR
+   (`gh pr merge <PR> --merge --delete-branch`), fast-forward local `main`, and
+   delete the local feature branch.
 8. **Close out the board**:
    - Run `FACTORY_PROJECT_NUMBER=4 scripts/feature-pipeline advance <issue> --to done --slug <slug> --reason "Merged PR #<PR>"`.
    - Ensure the issue is `CLOSED` (recording any external SaaS or UI follow-up
