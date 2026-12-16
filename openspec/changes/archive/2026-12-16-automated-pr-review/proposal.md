@@ -18,7 +18,8 @@ pull-request code without any check failing.
   out code without `persist-credentials: false`, or when no
   `pull_request` workflow runs an automatic code review
   (`automatic_review: true`).
-- **Workflow (`.github/workflows/droid-review.yml`)**: document why it uses
+- **Workflow (`.github/workflows/droid-review.yml`)**: unchanged; it already
+  passes the new check. `docs/code-review.md` explains why it uses
   `pull_request` and what a fork, Dependabot, or draft pull request gets.
 - **Documentation**: add `docs/code-review.md` (reviewers, reading comments,
   responding, skipped reviews) and link it from `AGENTS.md` and `README.md`.
