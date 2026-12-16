@@ -91,6 +91,7 @@ are back at or under double.
    `crates/xtask/src/alerts.rs` through a PR and rerun
    `scripts/sentry-alerts apply`.
 6. Close the incident issue with the cause and the action taken.
+
 ## Document or telemetry failures
 
 Preserve the original PNG before investigating. Reproduce using a disposable
