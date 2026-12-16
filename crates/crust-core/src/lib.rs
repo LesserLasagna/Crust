@@ -6,6 +6,7 @@ pub mod constrain;
 pub mod history;
 pub mod io;
 pub mod selection;
+pub mod text;
 pub mod tools;
 pub mod transforms;
 
@@ -15,6 +16,10 @@ pub use constrain::constrain_shape_end;
 pub use history::{DEFAULT_MAX_SNAPSHOTS, History};
 pub use io::{IoError, MAX_PNG_DIMENSION};
 pub use selection::{SelectionBuffer, SelectionRect};
+pub use text::{
+    DEFAULT_FONT_SIZE, GLYPH_HEIGHT, GLYPH_WIDTH, MAX_FONT_SIZE, MIN_FONT_SIZE, font_scale,
+    normalize_font_size, text_extent,
+};
 pub use tools::{StrokeStyle, Tool};
 pub use transforms::ImageTransform;
 

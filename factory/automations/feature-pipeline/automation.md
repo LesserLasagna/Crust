@@ -18,9 +18,11 @@ When a GitHub issue receives the `feature-pipeline` label in `LesserLasagna/Crus
    `admin` or `write` repository permission (or via `workflow_dispatch`), the `droid-pipeline`
    job runs `scripts/run-droid-pipeline` (`droid exec --auto high`) to advance the issue
    through `spec -> implement -> score -> handoff`, run `just gate`, archive the OpenSpec
-   change, push a feature branch, and open a **Draft PR** for maintainer review and merge.
+   change, push a feature branch, and open a PR for maintainer review and merge
+   (ready for review by default when the gate and scorers pass cleanly; Draft only when
+   unresolved uncertainty must be flagged for the maintainer).
    - If `FACTORY_API_KEY` is unset, `droid-pipeline` emits a notice and skips cleanly.
-   - Optionally configure `PIPELINE_GH_TOKEN` if Draft PRs opened by the workflow should
+   - Optionally configure `PIPELINE_GH_TOKEN` if PRs opened by the workflow should
      automatically trigger downstream PR CI workflows (`GITHUB_TOKEN` suppresses recursive
      `pull_request` events by GitHub Actions design).
 3. Advance issues locally through `triage -> spec -> implement -> score -> handoff -> done`

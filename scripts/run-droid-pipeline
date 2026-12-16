@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run Factory Droid headlessly (`droid exec`) to advance a Crust issue through
-# triage -> spec -> implement -> score -> handoff and open a Draft PR.
+# triage -> spec -> implement -> score -> handoff and open a PR (ready by default; Draft only if uncertain).
 set -euo pipefail
 
 top=$(cd "$(dirname "$0")/.." && pwd)
@@ -79,7 +79,7 @@ cat "$issue_file" >>"$prompt_file"
 cat >>"$prompt_file" <<EOF
 </github_issue_json>
 
-Execution steps (follow strictly, stopping at a Draft PR):
+Execution steps (follow strictly, stopping at a PR without merging):
 1. Determine a short lowercase kebab-case slug and the next work-item ID WI-NNN (check factory/work-items/). Do NOT modify Cargo.toml, Cargo.lock, or deny.toml unless the repository already allows it — if the issue genuinely requires new Cargo dependencies, advance #$issue to stage:blocked explaining why and exit 1.
 2. Create and checkout a feature branch from main: git checkout -b feat/issue-$issue-<slug>. NEVER commit or push directly to main.
 3. Advance #$issue from triage -> spec using scripts/feature-pipeline advance $issue --to spec --slug <slug> --reason "..." --repo "$repo". Create factory/work-items/WI-NNN-<slug>.md and complete OpenSpec artifacts under openspec/changes/<slug>/ (proposal.md, design.md, specs/<cap>/spec.md, tasks.md). Verify scripts/factory-intake <slug> exits 0.
@@ -88,7 +88,7 @@ Execution steps (follow strictly, stopping at a Draft PR):
 6. Evaluate your changes strictly against factory/scorers/code-quality/scorer.md and factory/scorers/spec-conformance/scorer.md. Fix any issues and re-run just gate until both scores are >= 0.8.
 7. Advance #$issue from score -> handoff using scripts/feature-pipeline advance $issue --to handoff --slug <slug> --code-score <score> --spec-score <score> --reason "Scorers passed" --repo "$repo".
 8. Archive the OpenSpec change (scripts/openspec archive <slug> --yes), fix any TBD Purpose line if created, verify scripts/openspec validate --all --strict --no-interactive exits 0, mark factory/work-items/WI-NNN-<slug>.md as done, and re-run scripts/in-container just gate.
-9. Commit with Conventional Commits (type(scope): subject with single-word alphanumeric scope, NO Co-Authored-By or AI attribution trailers anywhere), push feat/issue-$issue-<slug> to origin, and open a DRAFT PR (gh pr create --draft --repo "$repo" --base main) whose body includes "Closes #$issue". Do NOT merge the PR; leave final review and merge to the maintainer.
+9. Commit with Conventional Commits (type(scope): subject with single-word alphanumeric scope, NO Co-Authored-By or AI attribution trailers anywhere) and push feat/issue-$issue-<slug> to origin. Open a PR ready for review (gh pr create --repo "$repo" --base main) whose body includes "Closes #$issue" when just gate passed, both scores are >= 0.8, and you are confident the implementation completely and accurately satisfies the issue and specs with no unresolved ambiguity. Pass --draft ONLY when you are not confident the result is complete or correct (e.g., ambiguous requirements, unverified visual/platform behavior, or partial handoff), and clearly explain the uncertainty at the top of the PR body. Do NOT merge the PR; leave final review and merge to the maintainer.
 EOF
 
 prompt=$(<"$prompt_file")

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crust_app::PaintApp;
-use eframe::egui::{Event, Key, Modifiers};
+use eframe::egui::{Event, Key, Modifiers, PointerButton};
 use egui_kittest::{Harness, kittest::Queryable};
 
 fn unique_temp_png(name: &str) -> PathBuf {
@@ -187,4 +187,71 @@ fn image_menu_rotates_canvas_and_inverts_colors() {
         ));
         harness.get_by_label(status);
     }
+}
+
+fn click_canvas(harness: &mut Harness<'_, PaintApp>) {
+    let pos = eframe::egui::pos2(320.0, 160.0);
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    harness.event(Event::PointerMoved(pos));
+    harness.event(button(true));
+    harness.run();
+    harness.event(button(false));
+    harness.run();
+}
+
+#[test]
+fn text_tool_places_typed_text_with_the_place_button() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.key_press(Key::T);
+    harness.run();
+    harness.get_by_label("(-, -) · 800x600 · Text (16 px) · 100% · Untitled · ");
+    click_canvas(&mut harness);
+    harness.get_by_label("Place Text");
+    harness
+        .query_all_by_label("Font size:")
+        .next()
+        .unwrap()
+        .set_value_accesskit(24.0);
+    harness.run();
+    harness.get_by_label_contains(" · Text (24 px) · ");
+    harness.event(Event::Text("Hello".to_owned()));
+    harness.run();
+    assert_eq!(
+        harness.get_by_label("Text:").value().as_deref(),
+        Some("Hello")
+    );
+    harness.get_by_label("✔ clean");
+
+    harness.get_by_label("Place").click();
+    harness.run();
+    assert!(harness.query_by_label("Place Text").is_none());
+    harness.get_by_label("◆ modified");
+    harness.get_by_label("Placed text");
+}
+
+#[test]
+fn text_tool_cancel_and_escape_leave_the_canvas_clean() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.get_by_label("Text").click();
+    harness.run();
+    click_canvas(&mut harness);
+    harness.event(Event::Text("Draft".to_owned()));
+    harness.run();
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert!(harness.query_by_label("Place Text").is_none());
+    harness.get_by_label("Canceled text");
+
+    click_canvas(&mut harness);
+    harness.event(Event::Text("Draft".to_owned()));
+    harness.run();
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Place Text").is_none());
+    harness.get_by_label("✔ clean");
 }
