@@ -11,6 +11,7 @@ pub mod flags;
 pub mod report;
 pub mod size;
 pub mod test_names;
+pub mod workflows;
 
 #[cfg(test)]
 mod tests_support;

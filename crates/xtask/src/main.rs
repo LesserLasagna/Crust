@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use xtask::{Finding, date::Date, docs, dupes, files, flags, report, size, test_names};
+use xtask::{Finding, date::Date, docs, dupes, files, flags, report, size, test_names, workflows};
 
 const USAGE: &str = "usage: cargo xtask check | cargo xtask gate-summary DIR\n";
 
@@ -27,6 +27,7 @@ fn check(root: &Path) -> io::Result<Vec<Finding>> {
     findings.extend(docs::check(root, &tree)?);
     findings.extend(flags::check(root, &tree, Date::today())?);
     findings.extend(test_names::check(root, &tree)?);
+    findings.extend(workflows::check(root, &tree)?);
     Ok(findings)
 }
 
@@ -40,7 +41,7 @@ fn run(args: &[String], out: &mut impl Write) -> io::Result<bool> {
             if findings.is_empty() {
                 writeln!(
                     out,
-                    "xtask check: passed (file-size, dupes, docs, flags, test-names)"
+                    "xtask check: passed (file-size, dupes, docs, flags, test-names, workflows)"
                 )?;
             } else {
                 writeln!(out, "xtask check: {} finding(s)", findings.len())?;
