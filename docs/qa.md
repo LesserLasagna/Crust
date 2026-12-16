@@ -28,6 +28,9 @@ development environment. The isolated gate container has no display.
    committed shape are a square, a circle, and a 45-degree line. Press and
    release Shift mid-drag and check that the preview follows.
 4. Fill an enclosed shape. Pick its color with Eyedropper.
+   Press T, click the canvas, type text, change the font size, and check the
+   live preview. Press Enter: the text appears in the primary color and one
+   undo removes it. Place another text and press Escape: nothing changes.
 5. Zoom in and out. Check that the pointer still paints the expected pixel.
 6. Save to a temporary PNG, open it, and compare the drawing.
 7. Open a missing or invalid PNG. Check the error and cancel the dialog.
