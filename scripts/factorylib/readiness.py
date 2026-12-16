@@ -11,6 +11,7 @@ import uuid
 from .contract import read_contract
 from .process import run
 from .forge import completed_review, Forge
+from .protection import required_checks
 
 
 class Report:
@@ -158,17 +159,7 @@ def online(tree, report, contract):
         value, _ = forge.capabilities()
         if value.get("allow_squash_merge") is not True:
             raise ValueError("protected squash unavailable")
-        rules = forge.api("rules/branches/main")
-        pull = [r["parameters"] for r in rules if r["type"] == "pull_request"]
-        checks = [r["parameters"] for r in rules if r["type"] == "required_status_checks"]
-        if not pull or not checks:
-            raise ValueError("required protected delivery rules missing")
-        if any(p.get("required_review_thread_resolution") is not True
-               or "squash" not in p.get("allowed_merge_methods", []) for p in pull):
-            raise ValueError("pull request protection inconsistent")
-        if not any(c.get("strict_required_status_checks_policy") is True
-                   and any(s["context"] == "gate" for s in c["required_status_checks"]) for c in checks):
-            raise ValueError("up-to-date gate not required")
+        required_checks(forge.api("rules/branches/main"))
         return "Protected immediate squash with up-to-date gate and resolved threads verified; queued auto-merge not required."
 
     def workflows():

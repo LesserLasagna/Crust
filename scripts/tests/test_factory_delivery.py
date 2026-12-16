@@ -27,6 +27,9 @@ class FactoryDeliveryTests(FactoryControllerTests):
         (archive / "proposal.md").write_text("Archived fixture.\n")
         (self.tree / "openspec/specs/core").mkdir(parents=True)
         (self.tree / "openspec/specs/core/spec.md").write_text("Living specification fixture.\n")
+        review = self.tree / ".github/workflows/droid-review.yml"
+        review.parent.mkdir(parents=True)
+        shutil.copy(ROOT / ".github/workflows/droid-review.yml", review)
         hooks = self.tree / "scripts/install-hooks"
         hooks.parent.mkdir(exist_ok=True)
         hooks.write_text("#!/bin/sh\nexit 0\n")
@@ -48,13 +51,18 @@ class FactoryDeliveryTests(FactoryControllerTests):
 elif args[:2] == ['pr','list']:
     branch = args[args.index('--head')+1]
     value = [pr for pr in state['prs'] if pr['headRefName'] == branch]
+    if (root/'fork-pr').exists():
+        value = value + [{'number':99, 'headRefName':branch, 'headRefOid':'c'*40, 'baseRefName':'main',
+                          'isDraft':False, 'state':'OPEN', 'mergedAt':None, 'mergeCommit':None,
+                          'body':'<!-- crust-factory-delivery:v1 issue=1001 kind=implementation -->',
+                          'title':'fork', 'url':'', 'isCrossRepository':True}]
 elif args[:2] == ['pr','create']:
     branch = args[args.index('--head')+1]
     head = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),
                                     'rev-parse',branch], text=True).strip()
     pr = {'number':len(state['prs'])+80, 'headRefName':branch, 'headRefOid':head,
           'baseRefName':'main','isDraft':False,'state':'OPEN','mergedAt':None,
-          'mergeCommit':None,'body':args[args.index('--body')+1],
+          'mergeCommit':None,'body':args[args.index('--body')+1],'isCrossRepository':False,
           'title':args[args.index('--title')+1],
           'url':'https://github.com/LesserLasagna/Crust/pull/80'}
     state['prs'].append(pr)
@@ -62,6 +70,7 @@ elif args[:2] == ['pr','create']:
 elif args[:2] == ['pr','view']:
     value = dict(next(pr for pr in state['prs'] if pr['number'] == int(args[2])))
     if (root/'changed-head').exists(): value['headRefOid'] = 'b'*40
+    value['closingIssuesReferences'] = [{'number':1001}] if (root/'manual-link').exists() else []
 elif args[:2] == ['pr','merge']:
     pr = next(pr for pr in state['prs'] if pr['number'] == int(args[2]))
     if (root/'deny-merge').exists() or (root/'deny-metadata').exists() and pr['headRefName'].startswith('meta/'): sys.exit(1)
@@ -122,7 +131,9 @@ elif args[0] == 'api' and '/branches/main' in args[1]:
 elif args[0] == 'api' and '/contents/' in args[1]:
     import base64
     file = args[1].split('/contents/')[1].split('?')[0]
-    content = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),'show','main:'+file])
+    ref = args[1].split('?ref=')[1] if '?ref=' in args[1] else 'main'
+    content = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),'show',ref+':'+file])
+    if ref != 'main' and (root/'forged-workflow').exists(): content += b'# edited by the candidate\\n'
     value = {'encoding':'base64','content':base64.b64encode(content).decode()}
 else:
     sys.exit(1)
@@ -210,6 +221,10 @@ os.execv(real,[real,*args])
         git_calls = list(map(json.loads, (self.directory / "git-calls.jsonl").read_text().splitlines()))
         self.assertFalse(any("--force" in call or "--force-with-lease" in call for call in git_calls))
         self.assertFalse(any(call[0] == "push" and "HEAD:main" in call for call in git_calls))
+        patches = [index for index, call in enumerate(calls)
+                   if call[:3] == ["api", "--method", "PATCH"] and '"delivery_pr": 80' in call[-1]]
+        self.assertTrue(patches)
+        self.assertLess(patches[0], calls.index(merges[0]))
         secrets = list(map(json.loads, (self.directory / "git-secrets.jsonl").read_text().splitlines()))
         self.assertTrue(any(name == "push" for name, _, _ in secrets))
         self.assertEqual([entry for entry in secrets if entry[1]], [])
@@ -221,9 +236,26 @@ os.execv(real,[real,*args])
         self.assertEqual(len(state["prs"]), 2)
         self.assertEqual((self.tree / "README.md").read_text(), "Worker fixture.\n")
 
+    def ignores_same_named_fork_prs_during_delivery(self):
+        (self.directory / "fork-pr").touch()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = list(map(json.loads, (self.directory / "forge-calls.jsonl").read_text().splitlines()))
+        self.assertFalse(any("99" in call for call in calls if call[0] == "pr" and call[1] != "list"))
+
+    def rejects_done_on_a_checkout_with_uncommitted_spec_edits(self):
+        (self.tree / "openspec/specs/core/spec.md").write_text("Local edit.\n")
+        result = subprocess.run(
+            ["python3", "-B", str(ROOT / "scripts/factory-delivery"), "done", "--tree", str(self.tree),
+             "--repo", "LesserLasagna/Crust", "--issue", "1001", "--slug", "issue-1001"],
+            env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("clean checkout", result.stderr)
+
     def rejects_skipped_ci_missing_security_and_protection_failure(self):
         for marker in ("skipped-ci", "missing-security", "skipped-review", "deny-merge",
-                       "changed-head", "unresolved-thread", "stale-review", "forged-review"):
+                       "changed-head", "unresolved-thread", "stale-review", "forged-review",
+                       "forged-workflow", "manual-link"):
             with self.subTest(marker=marker):
                 flag = self.directory / marker
                 flag.touch()
@@ -344,6 +376,8 @@ os.execv(real,[real,*args])
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryDeliveryTests(name) for name in
                              ("delivers_two_protected_prs_before_closing_the_issue",
+                              "ignores_same_named_fork_prs_during_delivery",
+                              "rejects_done_on_a_checkout_with_uncommitted_spec_edits",
                               "rejects_skipped_ci_missing_security_and_protection_failure",
                               "cancels_during_external_wait_without_merge_or_completion",
                               "revalidates_new_heads_after_normal_main_integration",

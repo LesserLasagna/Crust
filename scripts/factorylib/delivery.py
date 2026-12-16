@@ -9,6 +9,7 @@ import time
 from .forge import completed_review
 from .quality import SECRETS
 from .forge import Forge
+from .protection import required_checks
 from .process import run
 from .worker import ROOT
 
@@ -31,15 +32,24 @@ def verify_done(tree, repository, issue, slug, execute=None):
     tree = Path(tree).resolve()
     if type(issue) is not int or issue < 1 or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug):
         raise ValueError("invalid terminal delivery identity")
+    env = {key: value for key, value in os.environ.items() if key not in SECRETS}
+    git = os.environ.get("FACTORY_GIT_BIN", "git")
+    # Strict validation reads working files, so they must be exactly the verified commit.
+    code, status = (execute or run)([git, "status", "--porcelain", "--untracked-files=all"],
+                                    cwd=tree, timeout=30, env=env)
+    if code or status.strip():
+        raise ValueError("done requires a clean checkout of the verified main commit")
     forge = Forge(repository, execute=execute)
     for kind, branch in (("implementation", f"feat/issue-{issue}-{slug}"),
                          ("metadata", f"meta/issue-{issue}-{slug}")):
         prs = forge.read("pr", "list", "--repo", repository, "--state", "all",
                          "--head", branch, "--base", "main", "--limit", "100",
-                         "--json", "number,state,mergedAt,mergeCommit,headRefName,baseRefName,body")
+                         "--json", "number,state,mergedAt,mergeCommit,headRefName,baseRefName,body,"
+                         "isCrossRepository")
         marker = f"<!-- crust-factory-delivery:v1 issue={issue} kind={kind} -->"
         # Closed, unmerged PRs are abandoned attempts, matching delivery recovery.
-        prs = [pr for pr in prs if marker in pr.get("body", "") and pr.get("state") != "CLOSED"]
+        prs = [pr for pr in prs if marker in pr.get("body", "") and pr.get("state") != "CLOSED"
+               and pr.get("isCrossRepository") is False]
         if len(prs) != 1:
             raise ValueError(f"done requires exactly one verified {kind} PR")
         pr = prs[0]
@@ -52,9 +62,7 @@ def verify_done(tree, repository, issue, slug, execute=None):
         comparison = forge.api(f"compare/{oid}...main")
         if comparison.get("status") not in ("identical", "ahead"):
             raise ValueError(f"done requires {kind} merge readback on main")
-    code, head = (execute or run)([os.environ.get("FACTORY_GIT_BIN", "git"), "rev-parse", "HEAD"],
-                                 cwd=tree, timeout=30,
-                                 env={k: v for k, v in os.environ.items() if k not in SECRETS})
+    code, head = (execute or run)([git, "rev-parse", "HEAD"], cwd=tree, timeout=30, env=env)
     main = forge.api("branches/main")["commit"]["sha"]
     if code or head.strip() != main:
         raise ValueError("done requires strict validation of the current main checkout")
@@ -88,10 +96,13 @@ class Delivery:
     def prs(self, branch):
         values = self.c.forge.read("pr", "list", "--repo", self.c.repository, "--state", "all",
                                    "--head", branch, "--base", "main", "--limit", "100",
-                                   "--json", "number,title,headRefName,headRefOid,baseRefName,isDraft,state,mergedAt,mergeCommit,body,url")
+                                   "--json", "number,title,headRefName,headRefOid,baseRefName,isDraft,state,"
+                                   "mergedAt,mergeCommit,body,url,isCrossRepository")
         if len(values) >= 100:
             raise ValueError("PR recovery exceeds bounded readback")
-        values = [value for value in values if value.get("state") != "CLOSED"]
+        # A fork can reuse the branch name; only same-repository PRs belong to this issue.
+        values = [value for value in values if value.get("state") != "CLOSED"
+                  and value.get("isCrossRepository") is False]
         if len(values) > 1:
             raise ValueError("multiple delivery PRs match this issue branch; verify recovery")
         for value in values:
@@ -187,20 +198,9 @@ class Delivery:
         head = c.state["head"]
         if pr.get("headRefOid") != head or pr.get("state") != "OPEN":
             raise ValueError("PR head changed or is not open; invalidate all delivery evidence")
-        rules = c.forge.api("rules/branches/main")
-        pulls = [rule["parameters"] for rule in rules if rule["type"] == "pull_request"]
-        checks = [rule["parameters"] for rule in rules if rule["type"] == "required_status_checks"]
-        if (not pulls or not checks or any(
-                value.get("required_review_thread_resolution") is not True
-                or "squash" not in value.get("allowed_merge_methods", []) for value in pulls)
-                or not any(value.get("strict_required_status_checks_policy") is True for value in checks)):
-            raise ValueError("protected current-head squash policy is unavailable")
-        required = [check for value in checks for check in value["required_status_checks"]]
-        if not any(value["context"] == "gate" for value in required):
-            raise ValueError("protected delivery is missing the required gate")
+        required = required_checks(c.forge.api("rules/branches/main"))
         runs = c.forge.api(f"commits/{head}/check-runs?per_page=100")["check_runs"]
-        statuses = c.forge.api(f"commits/{head}/status?per_page=100")["statuses"]
-        if len(runs) >= 100 or len(statuses) >= 100:
+        if len(runs) >= 100:
             raise ValueError("required CI readback exceeds its bound")
         for requirement in required:
             matching = [run for run in runs if run.get("name") == requirement["context"]
@@ -289,6 +289,8 @@ class Delivery:
         c.save()
         if pr.get("state") == "MERGED":
             return self.merged(pr["number"], pr["headRefOid"])
+        # A squash can delete the head branch, so the PR identity must be recoverable first.
+        c.publish()
         while True:
             self.refresh(branch)
             c.quality().handoff()
@@ -301,6 +303,10 @@ class Delivery:
             if (current.get("baseRefName") != "main" or current.get("isDraft")
                     or current.get("state") != "OPEN"):
                 raise ValueError("PR target or state changed before merge; revalidate before resuming")
+            links = c.forge.read("pr", "view", str(pr["number"]), "--repo", c.repository,
+                                 "--json", "closingIssuesReferences").get("closingIssuesReferences")
+            if not isinstance(links, list) or links:
+                raise ValueError("delivery PR is linked to close an issue; remove the link before merging")
             # Explicit squash text keeps any PR-provided closing reference out of main.
             self.forge("pr", "merge", str(pr["number"]), "--squash",
                        "--match-head-commit", c.state["head"],
