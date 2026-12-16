@@ -9,14 +9,15 @@ answer it. `AGENTS.md` holds the short rule: answer every review comment.
 | Reviewer | Workflow | When it runs | What it posts |
 | --- | --- | --- | --- |
 | Droid review | [droid-review.yml](../.github/workflows/droid-review.yml) | A non-draft pull request is opened, reopened, or marked ready for review | Inline comments on the diff and a summary review, plus security findings |
-| Risk checklist | [pr-review.yml](../.github/workflows/pr-review.yml) | Every push to a pull request | One comment listing what to check for the changed paths |
+| Risk checklist | [pr-review.yml](../.github/workflows/pr-review.yml) | A pull request is opened, updated, reopened, or marked ready for review | A checklist in the Actions job summary, plus a pull request comment when the token can write |
 | `@droid` | [droid.yml](../.github/workflows/droid.yml) | A comment, review, or pull request body mentions `@droid` | A reply, or commits when asked to change code |
 | CodeQL | [codeql.yml](../.github/workflows/codeql.yml) | Pushes to `main` and pull requests | Code scanning alerts on the pull request |
 | The gate | [gate.yml](../.github/workflows/gate.yml) | Pushes to `main` and pull requests | A status check running the same `just gate` you run locally |
 
 Droid review runs once per ready pull request, not on every push. To ask for
 another pass after you push fixes, comment `@droid review` on the pull
-request.
+request (contributors without repository write access must ask a maintainer to
+post the command).
 
 ### When Droid review skips
 
@@ -62,7 +63,8 @@ Answer every comment, human or bot, before asking for merge:
 
 Do not resolve a thread without a reply, and do not weaken a check to make a
 finding go away. To ask Droid a follow-up question about a comment, reply to
-it with `@droid` and your question.
+it with `@droid` and your question (contributors without repository write access
+must ask a maintainer to invoke Droid).
 
 ## Trust boundary
 
