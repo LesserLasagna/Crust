@@ -94,12 +94,16 @@ fetch_issue_labels() {
   "$gh_bin" issue view "$issue" --repo "$repo" --json labels --jq '.labels[].name'
 }
 
-has_label() {
-  local labels=$1 target=$2 line
+has_line() {
+  local lines=$1 target=$2 line
   while IFS= read -r line; do
     [ "$line" = "$target" ] && return 0
-  done <<<"$labels"
+  done <<<"$lines"
   return 1
+}
+
+has_label() {
+  has_line "$@"
 }
 
 extract_stage_labels() {
@@ -862,11 +866,11 @@ cmd_audit_project() {
   )
   local name failures=0
   for name in "${required[@]}"; do
-    if has_label "$rows" "true|$name"; then
+    if has_line "$rows" "true|$name"; then
       continue
     fi
     failures=$((failures + 1))
-    if has_label "$rows" "false|$name"; then
+    if has_line "$rows" "false|$name"; then
       printf "audit-project: FAIL — workflow '%s' is disabled\n" "$name" >&2
     else
       printf "audit-project: FAIL — workflow '%s' not found\n" "$name" >&2

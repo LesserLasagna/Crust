@@ -508,6 +508,12 @@ MOCK_PROJECT_API_FAIL=1 "$pipeline" audit-project >/dev/null 2>&1 || rc=$?
 rc=0
 "$pipeline" audit-project --project abc >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] || fail "audit-project should exit 2 on an invalid project number (got $rc)"
+rc=0
+"$pipeline" audit-project --owner "" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || fail "audit-project should exit 2 on an empty --owner value (got $rc)"
+rc=0
+"$pipeline" audit-project --bogus >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || fail "audit-project should exit 2 on an unknown option (got $rc)"
 pass "audit-project enforces auto-add, item added, item closed, and pull request merged"
 
 printf 'test-feature-pipeline: all %d tests passed\n' "$tests_run"
