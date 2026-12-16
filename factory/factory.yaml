@@ -63,12 +63,29 @@ blueprint:
     handoff:
       worker: foreman
       inputs: Approved feature branch and passing scorer evaluations.
-      outputs: Merged main commit, archived OpenSpec change into openspec/specs/, updated work-item, and pushed GitHub branch.
+      outputs: >-
+        Ready PR by default (Draft only on unresolved uncertainty), resolved
+        independent review, green CI and just gate, merged main commit, archived
+        OpenSpec change in openspec/specs/, updated work-item, stage:done on the
+        board, closed GitHub issue, and passing audit-labels.
       prompt: file: stages/handoff.md
+      gates:
+        independent_review:
+          when: Always before merging any feature PR into main and advancing to done.
+          prompt: >-
+            Verify Droid Auto Review (or run an independent reviewer agent or
+            harness along Standards and Spec axes when Droid skips or hits quota),
+            resolve every valid finding, and wait for all CI checks and just gate
+            to pass.
+          outputs: >-
+            'approved' only after independent review threads are resolved and CI
+            and just gate pass cleanly.
 
 board:
   projectNumber: 4
   triggerLabel: feature-pipeline
+  maxInFlight: 1
+  prDefaultState: ready
   stages:
     triage: stage:triage
     spec: stage:spec

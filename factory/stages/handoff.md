@@ -1,13 +1,44 @@
 # Stage: Handoff
 
-Finalize an approved feature branch onto `main`.
+Finalize one approved feature item end-to-end across the board (`WIP = 1`).
+Never start the next item until the active item is merged into `main`, synced,
+`stage:done`, and closed.
 
 ## Procedure
-1. Merge (or fast-forward / PR-merge) the approved feature branch into `main`.
-2. Archive the completed OpenSpec change into `openspec/specs/` via
-   `scripts/openspec archive <change-name>` (when an active change exists) and
-   verify `scripts/openspec validate --all --strict --no-interactive`.
-3. Re-run `scripts/in-container just gate` on `main` if any conflict or
-   integration adjustment occurred.
-4. Update the corresponding `factory/work-items/WI-*.md` status to `done`.
-5. Push `main` to `origin` on GitHub and report completion on the board.
+
+1. **Enforce serial delivery (`board.maxInFlight: 1`)**: finish the current work
+   item completely to `stage:done` and `CLOSED` before starting another.
+2. **Prepare completion artifacts and sync with `origin/main`**: merge
+   `origin/main` into the feature branch cleanly, verify
+   `factory/work-items/WI-NNN-*.md` has a unique sequential ID and `done` status,
+   ensure any active OpenSpec change is archived (`scripts/openspec archive`) and
+   strictly validated, and include any PR-supplied workflow files before final
+   checks.
+3. **Run the gate locally**: verify `scripts/in-container --no-fetch just gate`
+   prints `gate: PASSED, every step ran` along with any feature-specific offline
+   test suite.
+4. **Open Ready by default (`board.prDefaultState: ready`)**: create or mark the
+   pull request ready for review (`--draft` only when genuine unresolved
+   uncertainty remains).
+5. **Obtain an independent code review (`gates.independent_review`)**:
+   - Check `.github/workflows/droid-review.yml` (`Droid Auto Review`).
+   - If Droid skips or fails on usage quota, run an independent reviewer agent
+     or harness along both **Standards** (`AGENTS.md`, `docs/code-review.md`)
+     and **Spec** (GitHub issue, archived OpenSpec change, work item) axes,
+     then post a concise review summary comment on the PR. Never self-approve
+     without an independent review.
+6. **Resolve findings and CI**: fix every valid finding in a Conventional Commit
+   with zero AI attribution, re-run `just gate`, and push. Reply to every
+   review thread following `docs/code-review.md` (resolving fixed or
+   out-of-scope threads while leaving disputed threads for the maintainer), and
+   wait for CI (`gate`, `CodeQL`, `openspec`, and offline test workflows) plus
+   any remaining thread resolution before merging.
+7. **Merge and sync `main`**: confirm the PR already carries the OpenSpec
+   archive (when applicable) and `done` work item, merge the PR
+   (`gh pr merge <PR> --merge --delete-branch`), fast-forward local `main`, and
+   delete the local feature branch.
+8. **Close out the board**:
+   - Run `FACTORY_PROJECT_NUMBER=4 scripts/feature-pipeline advance <issue> --to done --slug <slug> --reason "Merged PR #<PR>"`.
+   - Ensure the issue is `CLOSED` (recording any external SaaS or UI follow-up
+     steps in its closing comment).
+   - Verify `scripts/feature-pipeline audit-labels --all --state all` exits `0`.
