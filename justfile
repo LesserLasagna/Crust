@@ -66,6 +66,10 @@ factory-intake change:
 test-pipeline:
     scripts/test-feature-pipeline
 
+# Run the offline PostHog provisioning tests.
+test-posthog:
+    scripts/test-posthog-provision
+
 # Run the Crust feature-pipeline orchestrator CLI.
 feature-pipeline *args:
     scripts/feature-pipeline {{ args }}
