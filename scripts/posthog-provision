@@ -52,9 +52,9 @@ if [ "$mode" = apply ]; then
   [ -n "$project" ] || [ -n "$org" ] || die 'POSTHOG_PROJECT_ID or POSTHOG_ORG_ID is required for apply' 2
   case "$project" in *[!0-9]*) die 'POSTHOG_PROJECT_ID must be numeric' 2 ;; esac
   case "$host" in https://*) ;; *) die 'POSTHOG_API_HOST must start with https://' 2 ;; esac
-  # A curl config value may not hold a quote, a backslash or a newline.
+  # A curl config value may not hold a quote, a backslash or a newline/CR.
   for value in "$key" "$host" "$org"; do
-    [[ $value != *[\"\\$'\n']* ]] || die 'a PostHog setting holds a quote, backslash or newline' 2
+    [[ $value != *[\"\\$'\n'$'\r']* ]] || die 'a PostHog setting holds a quote, backslash or newline' 2
   done
 fi
 
@@ -115,7 +115,7 @@ else
   [ -n "$dashboard" ] || die 'the dashboard response has no id'
 fi
 
-tiles=$(request GET "$base/dashboards/$dashboard/" | jq -c '[.tiles[]?.insight | select(. != null) | {id, name}]')
+tiles=$(request GET "$base/dashboards/$dashboard/" | jq -c '[.tiles[]?.insight | select(. != null and (.deleted | not)) | {id, name}]')
 count=$(field '.insights | length')
 for ((i = 0; i < count; i++)); do
   insight=$(field ".insights[$i]")

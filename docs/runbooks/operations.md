@@ -20,6 +20,78 @@ Alternatively the owner may choose to make the package public.
 Rerun the failed workflow after changing access. Do not copy personal tokens
 into the workflow or replace the pinned digest with a mutable tag.
 
+## Sentry alerts
+
+Two Sentry metric monitors watch the `crust-desktop` project (#16) in the
+`desktop` environment. Each opens a high-priority issue when its condition
+holds and resolves it when the value recovers. One alert,
+`Crust alert notifications`, is connected to both and posts those issues, and
+their resolution, to the Slack channel `#crust-alerts`. All three are defined
+in `crates/xtask/src/alerts.rs`, and each monitor's description, which its
+issues carry, links its section below. Change them in code and re-apply,
+never only in the Sentry UI, or the next apply reverts the change.
+
+Applying them needs Sentry organization access, the project, and the
+organization's Slack integration (its id is in the integration's
+configuration URL under **Settings > Integrations > Slack**). Run from a
+checkout with the toolchain:
+
+```sh
+export SENTRY_ORG=<org> SENTRY_SLACK_INTEGRATION_ID=<id>
+scripts/sentry-alerts plan
+read -rs SENTRY_AUTH_TOKEN && export SENTRY_AUTH_TOKEN
+scripts/sentry-alerts apply
+```
+
+The token needs the `alerts:write` scope. Apply creates what is missing and
+updates what has the same name, so it is safe to rerun. On the tracking
+issue, record the ids it printed and a screenshot of the Monitors page, never
+the token. Thresholds are starting values: tune them from real baselines in
+code. With few opted-in sessions a single crash can cross a threshold, so
+check the session and event counts before escalating.
+
+### Crash-free sessions drop
+
+Monitor `Crust crash-free sessions drop`: fewer than 98% of the sessions in
+the last hour ended without a crash. Its issue resolves when the rate is back
+at 99%.
+
+1. Open a `type: incident` issue with `area: telemetry` and a priority
+   (`P0` when the affected release is the recommended download). Link the
+   Sentry issue, and post updates there.
+2. In Sentry, open **Releases**, filter environment `desktop`, and find the
+   release whose crash-free rate dropped. Compare it with the previous one.
+3. Open that release's crash events. The `operation` tag names what failed;
+   `session_id` groups the events of one launch.
+4. Reproduce locally with a release build and that operation, following
+   [QA](../qa.md). Never ask users for drawings or paths.
+5. If the release caused it, roll back as in
+   [Releases and rollback](#releases-and-rollback), then fix through a
+   reviewed PR.
+6. Close the incident issue once the Sentry issue resolved and the fix
+   shipped, naming the cause.
+
+### Error spike
+
+Monitor `Crust error spike`: error events in the last hour are more than
+double those in the same hour one day earlier. Its issue resolves when they
+are back at or under double.
+
+1. Open a `type: incident` issue with `area: telemetry` and a priority. Link
+   the Sentry issue, and post updates there.
+2. In Sentry, open **Issues**, filter environment `desktop` and the last hour,
+   and break the events down by release and `operation` tag.
+3. If one release dominates, treat it as a regression: reproduce it as in
+   [Crash-free sessions drop](#crash-free-sessions-drop) and roll back if
+   needed.
+4. If errors rose across releases, check service status and endpoint
+   configuration as in
+   [Document or telemetry failures](#document-or-telemetry-failures).
+5. If the spike is normal growth or a tiny baseline, raise the threshold in
+   `crates/xtask/src/alerts.rs` through a PR and rerun
+   `scripts/sentry-alerts apply`.
+6. Close the incident issue with the cause and the action taken.
+
 ## Document or telemetry failures
 
 Preserve the original PNG before investigating. Reproduce using a disposable
@@ -29,7 +101,24 @@ uploading filenames, drawings, or unreviewed logs.
 For telemetry errors, disable `CRUST_TELEMETRY` and restart. Drawing and saving
 must remain usable. Check endpoint configuration, service status, and consent
 before re-enabling. The analytics circuit automatically probes after backoff;
-there is no persistent queue to recover.
+there is no persistent queue to recover. To set up, verify, or rotate the
+Sentry project and its DSN, follow the [Sentry project runbook](sentry.md).
+
+## Sentry error issue
+
+Issues titled `bug: Sentry error group <short id>` come from
+`scripts/sentry-issues` (see [observability](../observability.md)).
+
+1. Open the linked Sentry group and event. Treat anything there as private:
+   do not paste stack frames, messages or tags into GitHub.
+2. Triage as usual: replace `needs-triage` with a priority and add an area.
+3. When the fix ships, close the issue and resolve the group in Sentry. If the
+   group gets new events after the close, the sync reopens the issue.
+4. If the workflow fails, read its log, then check the token's `event:read`
+   scope and the `SENTRY_ORG`/`SENTRY_PROJECT` variables. With the same
+   environment, `scripts/sentry-issues --repo OWNER/NAME --dry-run` previews
+   the changes without making them. The next successful run repairs any
+   issue a failed run left out of date.
 
 ## Product analytics (PostHog)
 
@@ -102,6 +191,12 @@ for critical regressions or security fixes.
 5. Inspect the draft release notes and assets, run the automated and native
    desktop QA checks in [QA](../qa.md), then publish with
    `gh release edit vX.Y.Z --draft=false`.
+6. Publishing runs the `release-notify.yml` workflow: it creates Sentry
+   release and deploy markers and posts to the release channel when
+   configured ([observability](../observability.md#release-notifications)).
+   Check its run, then watch the
+   [release health dashboard](../dashboards/release-health.json) for the new
+   release's crash-free sessions and errors.
 
 The release workflow verifies the gate before creating a draft release.
 Review its generated changelog and artifact, run desktop QA, then explicitly
@@ -115,3 +210,40 @@ rollback; installed users must choose which version to run.
 
 Analytics rollout steps are in
 [Rollout owner and review](#rollout-owner-and-review).
+
+## Project board
+
+Every issue and pull request in `LesserLasagna/Crust` should land on the
+[Crust project](https://github.com/users/LesserLasagna/projects/4) (Project
+`#4`) without anyone adding it. GitHub's built-in project workflows do this,
+and they can only be changed in the project settings UI.
+
+### Settings
+
+As the project owner, open Project `#4`, choose **...** then **Workflows**,
+and set:
+
+1. **Auto-add to project**: choose the repository `LesserLasagna/Crust`, set
+   the filter to `is:issue,pr` (the full filter reads
+   `repo:LesserLasagna/Crust is:issue,pr`), then save and turn it on. It adds
+   items created or updated after it is on; add older items by hand once.
+2. **Item added to project**: set Status to **Todo** and turn it on. Without
+   it, auto-added items have no Status and do not show in the Todo column.
+3. **Item closed**: set Status to **Done** and turn it on.
+4. **Pull request merged**: set Status to **Done** and turn it on.
+
+### Verification
+
+1. Run `just audit-project` with a token that has the `read:project` scope
+   (`gh auth refresh -s read:project`). It exits `0` only when the four
+   workflows above are on, `1` naming each one that is off or missing, and
+   `2` when it cannot read the project. The Actions `GITHUB_TOKEN` cannot read
+   a user-owned project, so CI does not run it.
+2. The API does not expose the auto-add filter or the Status a workflow sets,
+   so confirm those with a test issue: open one in `LesserLasagna/Crust`, check
+   that it appears in **Todo** without manual action, close it, and check that
+   it moves to **Done**. Delete the test item from the project afterwards.
+
+`scripts/feature-pipeline` still adds the issues it advances when
+`FACTORY_PROJECT_NUMBER` is set; with auto-add on, that call is a harmless
+duplicate.

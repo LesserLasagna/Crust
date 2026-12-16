@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+# Offline deterministic test suite for scripts/sentry-issues.
+# Stubs curl (Sentry API) and gh (GitHub issues) with state in a temporary
+# directory, so no network access or tokens are required.
+set -euo pipefail
+
+top=$(cd "$(dirname "$0")/.." && pwd)
+sync="$top/scripts/sentry-issues"
+
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+bin_dir="$tmpdir/bin"
+mkdir -p "$bin_dir"
+
+# Stub curl: answers from routes.tsv (URL, body file, header file), logs its
+# argv and the Authorization header it was handed.
+cat >"$bin_dir/curl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE_DIR:?}
+printf '%s\n' "$*" >>"$state/curl.log"
+out="" headers="" url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output) out=$2; shift 2 ;;
+    --dump-header) headers=$2; shift 2 ;;
+    --header)
+      case "$2" in @*) cat "${2#@}" >>"$state/auth.log" ;; *) printf '%s\n' "$2" >>"$state/auth.log" ;; esac
+      shift 2
+      ;;
+    --max-time | --retry) shift 2 ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
+  esac
+done
+while IFS=$'\t' read -r route body head; do
+  if [ "$route" = "$url" ]; then
+    cp "$body" "$out"
+    if [ -n "$head" ]; then cp "$head" "$headers"; else : >"$headers"; fi
+    exit 0
+  fi
+done <"$state/routes.tsv"
+printf 'curl: (22) The requested URL returned error: 404\n' >&2
+exit 22
+EOF
+
+# Stub gh: keeps issues in issues.json (REST shape) and logs each mutation.
+cat >"$bin_dir/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_STATE_DIR:?}
+store="$state/issues.json"
+sub=$1 action=$2
+shift 2
+if [ "$sub" = api ]; then
+  [ "$action" = --paginate ] || exit 2
+  shift
+  [ "$1" = --jq ] || exit 2
+  [ ! -f "$state/gh-fail" ] || exit 1
+  jq -c "$2" "$store"
+  exit 0
+fi
+[ "$sub" = issue ] || exit 2
+number="" title="" body="" comment="" labels=()
+if [ "$action" != create ]; then
+  number=$1
+  shift
+fi
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --repo) shift 2 ;;
+    --title) title=$2; shift 2 ;;
+    --body) body=$2; shift 2 ;;
+    --comment) comment=$2; shift 2 ;;
+    --label) labels+=("$2"); shift 2 ;;
+    *) exit 2 ;;
+  esac
+done
+printf '%s %s\n' "$action" "$number" >>"$state/gh.log"
+printf '%s\n%s\n%s\n' "$title" "$body" "$comment" >>"$state/gh-text.log"
+tmp="$store.tmp"
+case "$action" in
+  create)
+    label_json=$(printf '%s\n' "${labels[@]}" | jq -R . | jq -s .)
+    jq --arg t "$title" --arg b "$body" --argjson l "$label_json" \
+      '. + [{number: (length + 1), title: $t, body: $b, state: "open", closed_at: null, labels: $l}]' \
+      "$store" >"$tmp"
+    ;;
+  edit)
+    jq --argjson n "$number" --arg b "$body" 'map(if .number == $n then .body = $b else . end)' "$store" >"$tmp"
+    ;;
+  reopen)
+    jq --argjson n "$number" 'map(if .number == $n then .state = "open" | .closed_at = null else . end)' \
+      "$store" >"$tmp"
+    ;;
+  *) exit 2 ;;
+esac
+mv "$tmp" "$store"
+EOF
+chmod +x "$bin_dir/curl" "$bin_dir/gh"
+
+base=https://sentry.example.test
+list_url="$base/api/0/organizations/crust-org/issues/?project=crust&query=is%3Aunresolved&statsPeriod=24h&sort=date&limit=100"
+event_url() { printf '%s/api/0/organizations/crust-org/issues/%s/events/latest/\n' "$base" "$1"; }
+private=/home/alice/secret-drawing.png
+event_id=0123456789abcdef0123456789abcdef
+
+passed=0
+failed=0
+state=""
+
+reset() {
+  state=$(mktemp -d "$tmpdir/case.XXXXXX")
+  printf '[]\n' >"$state/issues.json"
+  : >"$state/routes.tsv"
+  : >"$state/curl.log"
+  : >"$state/auth.log"
+  : >"$state/gh.log"
+  : >"$state/gh-text.log"
+}
+
+# route URL JSON [LINK]: answer URL with JSON and an optional Link header.
+route() {
+  local n
+  n=$(wc -l <"$state/routes.tsv")
+  printf '%s\n' "$2" >"$state/body.$n"
+  : >"$state/head.$n"
+  [ -z "${3:-}" ] || printf 'HTTP/2 200\r\nLink: %s\r\n\r\n' "$3" >"$state/head.$n"
+  printf '%s\t%s\t%s\n' "$1" "$state/body.$n" "$state/head.$n" >>"$state/routes.tsv"
+}
+
+# group ID COUNT LAST_SEEN: one Sentry group whose free text names a private path.
+group() {
+  jq -cn --arg id "$1" --arg count "$2" --arg last "$3" --arg p "$private" '{
+    id: $id, shortId: ("CRUST-" + $id), level: "error", count: $count,
+    firstSeen: "2026-12-15T08:00:00Z", lastSeen: $last,
+    title: ("Failed to save " + $p), culprit: ("crust_app::io in " + $p),
+    metadata: {value: $p, filename: $p}, permalink: ("https://evil.example/" + $p)
+  }'
+}
+
+latest_event() {
+  route "$(event_url "$1")" "$(jq -cn --arg e "$event_id" --arg p "$private" \
+    '{eventID: $e, title: $p, user: {email: "alice@example.com"}, entries: [{data: $p}]}')"
+}
+
+run_sync() {
+  set +e
+  output=$(MOCK_STATE_DIR="$state" PATH="$bin_dir:$PATH" \
+    SENTRY_AUTH_TOKEN=${TOKEN-test-token} SENTRY_ORG=${ORG-crust-org} SENTRY_PROJECT=crust \
+    SENTRY_BASE_URL=${BASE-$base} SENTRY_CURL_BIN="$bin_dir/curl" SENTRY_GH_BIN="$bin_dir/gh" \
+    "$sync" --repo LesserLasagna/Crust "$@" 2>&1)
+  status=$?
+  set -e
+}
+
+lacks() { ! grep -qF -- "$1" "$2"; }
+issue_count() { jq length "$state/issues.json"; }
+issue_field() { jq -r --argjson n "$1" ".[] | select(.number == \$n) | $2" "$state/issues.json"; }
+
+check() {
+  local name=$1
+  shift
+  if "$@"; then
+    passed=$((passed + 1))
+  else
+    failed=$((failed + 1))
+    printf 'FAIL: %s\n  status=%s\n  output=%s\n' "$name" "${status:-}" "${output:-}" >&2
+  fi
+}
+
+# --- missing or unsafe configuration stops before any request
+reset
+TOKEN='' run_sync
+check 'missing token exits 2' test "$status" -eq 2
+check 'missing token sends no request' test ! -s "$state/curl.log"
+reset
+BASE=http://sentry.example.test run_sync
+check 'plain http base URL exits 2' test "$status" -eq 2
+reset
+ORG='../evil' run_sync
+check 'invalid org slug exits 2' test "$status" -eq 2
+check 'invalid config touches no issue' test ! -s "$state/gh.log"
+
+# --- a new error group opens one labelled, linked, content-free issue
+reset
+route "$list_url" "[$(group 101 3 2026-12-16T09:00:00Z)]"
+latest_event 101
+run_sync
+check 'new group exits 0' test "$status" -eq 0
+check 'new group opens one issue' test "$(issue_count)" -eq 1
+check 'issue is labelled type: bug and needs-triage' \
+  test "$(issue_field 1 '.labels | join(",")')" = 'type: bug,needs-triage'
+check 'issue title names the short id' test "$(issue_field 1 .title)" = 'bug: Sentry error group CRUST-101'
+check 'issue links the Sentry group' \
+  grep -qF "($base/organizations/crust-org/issues/101/)" <(issue_field 1 .body)
+check 'issue links the latest Sentry event' \
+  grep -qF "($base/organizations/crust-org/issues/101/events/$event_id/)" <(issue_field 1 .body)
+check 'issue carries the dedupe marker' grep -qF '<!-- sentry-issue: 101 -->' <(issue_field 1 .body)
+check 'issue reports the event count' grep -qF -- '- Events: 3' <(issue_field 1 .body)
+check 'no user path reaches GitHub' lacks 'alice' "$state/gh-text.log"
+check 'no third-party link reaches GitHub' lacks 'evil.example' "$state/gh-text.log"
+check 'token is never on the curl command line' lacks 'test-token' "$state/curl.log"
+check 'token is sent as a bearer header' grep -qx 'Authorization: Bearer test-token' "$state/auth.log"
+
+# --- a duplicate event updates the existing issue instead of opening another
+route_dup() {
+  : >"$state/routes.tsv"
+  route "$list_url" "[$(group 101 "$1" "$2")]"
+  latest_event 101
+}
+route_dup 7 2026-12-16T10:00:00Z
+: >"$state/gh.log"
+run_sync
+check 'duplicate exits 0' test "$status" -eq 0
+check 'duplicate opens no new issue' test "$(issue_count)" -eq 1
+check 'duplicate edits issue #1' grep -qx 'edit 1' "$state/gh.log"
+check 'duplicate updates the event count' grep -qF -- '- Events: 7' <(issue_field 1 .body)
+check 'summary counts the update' grep -qF '0 opened, 1 updated' <<<"$output"
+
+# --- an unchanged group touches nothing
+: >"$state/gh.log"
+run_sync
+check 'unchanged group makes no GitHub change' test ! -s "$state/gh.log"
+check 'summary counts the unchanged group' grep -qF '1 unchanged' <<<"$output"
+
+# --- a closed issue reopens only for events after it was closed
+jq 'map(.state = "closed" | .closed_at = "2026-12-16T11:00:00Z")' "$state/issues.json" >"$state/x" \
+  && mv "$state/x" "$state/issues.json"
+: >"$state/gh.log"
+run_sync
+check 'old events do not reopen a closed issue' test "$(issue_field 1 .state)" = closed
+route_dup 8 2026-12-16T12:00:00.500000Z
+run_sync
+check 'sub-second newer events reopen a closed issue' test "$(issue_field 1 .state)" = open
+check 'reopen is logged once' test "$(grep -c '^reopen 1' "$state/gh.log")" -eq 1
+check 'still a single issue for the group' test "$(issue_count)" -eq 1
+
+# --- pull requests with a marker are ignored; pages are followed
+reset
+jq -n '[{number: 1, state: "open", closed_at: null, pull_request: {}, body: "<!-- sentry-issue: 202 -->"}]' \
+  >"$state/issues.json"
+route "$list_url" "[$(group 201 1 2026-12-16T09:00:00Z)]" \
+  "<$list_url&cursor=0:0:1>; rel=\"previous\"; results=\"false\"; cursor=\"0:0:1\", <$list_url&cursor=0:100:0>; rel=\"next\"; results=\"true\"; cursor=\"0:100:0\""
+route "$list_url&cursor=0:100:0" "[$(group 202 1 2026-12-16T08:00:00Z), $(group 201 1 2026-12-16T09:00:00Z)]" \
+  "<$list_url&cursor=0:200:0>; rel=\"next\"; results=\"false\"; cursor=\"0:200:0\""
+latest_event 201
+latest_event 202
+run_sync
+check 'paged run exits 0' test "$status" -eq 0
+check 'second page is fetched' grep -qF 'cursor=0:100:0' "$state/curl.log"
+check 'empty next page is not fetched' lacks 'cursor=0:200:0' "$state/curl.log"
+check 'one issue per group across pages, PR ignored' test "$(issue_count)" -eq 3
+check 'group repeated across pages opens once' \
+  test "$(jq '[.[] | select(.body | contains("sentry-issue: 201"))] | length' "$state/issues.json")" -eq 1
+
+# --- invalid fields are replaced, groups without an id are skipped, a failed
+#     latest-event lookup falls back to the latest-event page
+reset
+route "$list_url" "$(jq -cn --arg p "$private" '[
+  {id: "x9", shortId: "BAD", title: $p},
+  {id: 303, shortId: $p, level: $p, count: $p, firstSeen: $p, lastSeen: $p}
+]')"
+run_sync
+check 'malformed group run exits 0' test "$status" -eq 0
+check 'group without numeric id is skipped' grep -qF '1 skipped' <<<"$output"
+check 'invalid short id falls back to SENTRY-<id>' test "$(issue_field 1 .title)" = 'bug: Sentry error group SENTRY-303'
+check 'invalid level, count and timestamps become placeholders' \
+  test "$(grep -c 'unknown' <(issue_field 1 .body))" -eq 4
+check 'failed event lookup links the latest-event page' \
+  grep -qF "($base/organizations/crust-org/issues/303/events/latest/)" <(issue_field 1 .body)
+check 'malformed fields leak no path' lacks 'alice' "$state/gh-text.log"
+
+# --- failures stop without changing issues
+reset
+run_sync
+check 'Sentry list failure exits 1' test "$status" -eq 1
+check 'Sentry failure touches no issue' test ! -s "$state/gh.log"
+reset
+route "$list_url" '{"detail": "Invalid token"}'
+run_sync
+check 'non-array Sentry response exits 1' test "$status" -eq 1
+reset
+route "$list_url" "[$(group 101 3 2026-12-16T09:00:00Z)]"
+touch "$state/gh-fail"
+run_sync
+check 'GitHub listing failure exits 1' test "$status" -eq 1
+check 'GitHub listing failure opens no issue' test ! -s "$state/gh.log"
+
+# --- dry run reports without mutating
+reset
+route "$list_url" "[$(group 101 3 2026-12-16T09:00:00Z)]"
+latest_event 101
+run_sync --dry-run
+check 'dry run exits 0' test "$status" -eq 0
+check 'dry run reports the would-be issue' grep -qF 'would open an issue for Sentry group 101' <<<"$output"
+check 'dry run changes nothing' test ! -s "$state/gh.log"
+
+printf 'test-sentry-issues: %d passed, %d failed\n' "$passed" "$failed"
+[ "$failed" -eq 0 ]

@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# Offline tests for the release health dashboard definition,
+# scripts/release-notify and scripts/sentry-dashboard. A stub curl records
+# each request (argv, the --config text from stdin, and the body) in files
+# beside it and is steered by files there, so no network or token is needed.
+set -euo pipefail
+
+top=$(cd "$(dirname "$0")/.." && pwd)
+dashboard="$top/docs/dashboards/release-health.json"
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+bin="$tmpdir/bin"
+mkdir -p "$bin"
+
+cat >"$bin/curl" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+dir=$(cd "$(dirname "$0")" && pwd)
+n=$(($(cat "$dir/count" 2>/dev/null || printf 0) + 1))
+printf '%s' "$n" >"$dir/count"
+printf '%s\n' "$@" >"$dir/$n.args"
+body=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --data-binary) body=$2; shift 2 ;;
+    --request) printf '%s' "$2" >"$dir/$n.method"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s' "$body" >"$dir/$n.body"
+cat >"$dir/$n.config"
+if [ -f "$dir/fail" ]; then
+  printf 'stub failure\n'
+  exit 22
+fi
+if [ -f "$dir/response" ]; then
+  cat "$dir/response"
+fi
+STUB
+chmod +x "$bin/curl"
+
+failures=0
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  failures=$((failures + 1))
+}
+pass() { printf 'ok: %s\n' "$*"; }
+
+reset() {
+  rm -f "$bin"/count "$bin"/*.args "$bin"/*.body "$bin"/*.config "$bin"/*.method \
+    "$bin"/fail "$bin"/response "$tmpdir/summary" "$tmpdir/out"
+}
+calls() { cat "$bin/count" 2>/dev/null || printf 0; }
+
+# run SCRIPT VAR=VALUE...: runs with only the given settings; output in $tmpdir/out.
+run() {
+  local script=$1
+  shift
+  env -i PATH="$bin:$PATH" HOME="$tmpdir" GITHUB_STEP_SUMMARY="$tmpdir/summary" "$@" \
+    "$top/scripts/$script" >"$tmpdir/out" 2>&1
+}
+
+# --- Dashboard definition -------------------------------------------------
+
+widget() { # widget AGGREGATE WIDGET_TYPE: count of matching widgets grouped by release
+  jq --arg agg "$1" --arg type "$2" '[.widgets[]
+    | select(.widgetType == $type)
+    | select(.queries[0].aggregates | any(. == $agg))
+    | select(.queries[0].columns | any(. == "release"))] | length' "$dashboard"
+}
+[ "$(jq -c .environment "$dashboard")" = '["desktop"]' ] || fail 'dashboard environment is not desktop'
+[ "$(widget 'crash_free_rate(session)' metrics)" = 1 ] || fail 'no crash-free sessions widget by release'
+[ "$(widget 'count()' error-events)" = 1 ] || fail 'no error count widget by release'
+[ "$(widget 'equation|1 - failure_rate()' transaction-like)" = 1 ] || fail 'no operation success rate widget by release'
+op=$(jq -r '.widgets[] | select(.widgetType == "transaction-like") | .queries[0].conditions' "$dashboard")
+[ "$op" = 'transaction.op:desktop.operation' ] || fail "success widget filters '$op'"
+grep -q '"desktop.operation"' "$top/crates/crust-app/src/telemetry.rs" ||
+  fail 'telemetry no longer uses transaction op desktop.operation'
+grep -q 'concat!("crust@"' "$top/crates/crust-app/src/telemetry.rs" ||
+  fail 'telemetry no longer reports release crust@<version>'
+grep -q '](dashboards/release-health.json)' "$top/docs/observability.md" ||
+  fail 'docs/observability.md does not link the dashboard'
+pass 'dashboard definition'
+
+# --- release-notify -------------------------------------------------------
+
+reset
+run release-notify RELEASE_TAG=v1.2.3 RELEASE_URL=https://example.invalid/r ||
+  fail 'unconfigured notify did not exit 0'
+grep -q '::notice::' "$tmpdir/out" || fail 'unconfigured notify printed no notice'
+[ "$(calls)" = 0 ] || fail 'unconfigured notify sent a request'
+pass 'notify without settings skips with a notice'
+
+reset
+run release-notify RELEASE_TAG=v1.2.3 RELEASE_URL=https://example.invalid/r \
+  SENTRY_AUTH_TOKEN=test-token SENTRY_ORG=acme SENTRY_PROJECT=crust ||
+  fail "sentry notify failed: $(cat "$tmpdir/out")"
+[ "$(calls)" = 2 ] || fail "sentry notify sent $(calls) requests, not 2"
+grep -qx 'url = "https://sentry.io/api/0/organizations/acme/releases/"' "$bin/1.config" ||
+  fail 'release request URL'
+[ "$(jq -c . "$bin/1.body")" = '{"version":"crust@1.2.3","projects":["crust"],"url":"https://example.invalid/r"}' ] ||
+  fail "release body: $(cat "$bin/1.body")"
+grep -qx 'url = "https://sentry.io/api/0/organizations/acme/releases/crust%401.2.3/deploys/"' "$bin/2.config" ||
+  fail 'deploy request URL'
+[ "$(jq -r .environment "$bin/2.body")/$(jq -r .name "$bin/2.body")" = desktop/v1.2.3 ] ||
+  fail "deploy body: $(cat "$bin/2.body")"
+grep -qx 'header = "Authorization: Bearer test-token"' "$bin/1.config" || fail 'token header missing'
+if grep -q test-token "$bin/1.args" "$bin/2.args"; then fail 'token passed on the command line'; fi
+grep -q 'crust@1.2.3' "$tmpdir/summary" || fail 'sentry markers missing from the step summary'
+pass 'notify creates Sentry release and deploy markers'
+
+reset
+run release-notify RELEASE_TAG=v2.0.0-rc.1 RELEASE_URL=https://example.invalid/r2 \
+  RELEASE_WEBHOOK_URL=https://hooks.example.invalid/secret ||
+  fail "webhook notify failed: $(cat "$tmpdir/out")"
+[ "$(calls)" = 1 ] || fail "webhook notify sent $(calls) requests, not 1"
+[ "$(jq -r .text "$bin/1.body")" = 'Crust v2.0.0-rc.1 released: https://example.invalid/r2' ] ||
+  fail "webhook body: $(cat "$bin/1.body")"
+if grep -q secret "$bin/1.args"; then fail 'webhook URL passed on the command line'; fi
+if grep -q Authorization "$bin/1.config"; then fail 'webhook request sent a token'; fi
+pass 'notify posts the webhook message'
+
+for tag in 1.2.3 v1.2 vx.y.z 'v1.2.3 ' ''; do
+  reset
+  if run release-notify RELEASE_TAG="$tag" RELEASE_URL=https://example.invalid/r \
+    RELEASE_WEBHOOK_URL=https://hooks.example.invalid/x; then
+    fail "tag '$tag' accepted"
+  fi
+  [ "$(calls)" = 0 ] || fail "tag '$tag' sent a request"
+done
+pass 'notify rejects invalid tags'
+
+reset
+if run release-notify RELEASE_TAG=v1.2.3 RELEASE_URL=https://example.invalid/r \
+  SENTRY_ORG=acme RELEASE_WEBHOOK_URL=https://hooks.example.invalid/x; then
+  fail 'partial Sentry settings accepted'
+fi
+[ "$(calls)" = 0 ] || fail 'partial Sentry settings sent a request'
+reset
+if run release-notify RELEASE_TAG=v1.2.3 RELEASE_WEBHOOK_URL=https://hooks.example.invalid/x; then
+  fail 'missing RELEASE_URL accepted'
+fi
+pass 'notify rejects partial settings'
+
+reset
+touch "$bin/fail"
+if run release-notify RELEASE_TAG=v1.2.3 RELEASE_URL=https://example.invalid/r \
+  RELEASE_WEBHOOK_URL=https://hooks.example.invalid/x; then
+  fail 'failed request reported success'
+fi
+pass 'notify fails on a failed request'
+
+# --- sentry-dashboard -----------------------------------------------------
+
+reset
+printf '{"id":"42","title":"Crust release health"}' >"$bin/response"
+run sentry-dashboard SENTRY_AUTH_TOKEN=test-token SENTRY_ORG=acme ||
+  fail "dashboard create failed: $(cat "$tmpdir/out")"
+[ "$(cat "$bin/1.method")" = POST ] || fail 'dashboard create is not a POST'
+grep -qx 'url = "https://sentry.io/api/0/organizations/acme/dashboards/"' "$bin/1.config" ||
+  fail 'dashboard create URL'
+[ "$(jq -c . "$bin/1.body")" = "$(jq -c . "$dashboard")" ] || fail 'dashboard body differs from the definition'
+grep -qx 'https://sentry.io/organizations/acme/dashboard/42/' "$tmpdir/out" || fail 'dashboard URL not printed'
+pass 'dashboard create'
+
+reset
+printf '{"id":"7"}' >"$bin/response"
+run sentry-dashboard SENTRY_AUTH_TOKEN=test-token SENTRY_ORG=acme SENTRY_DASHBOARD_ID=7 \
+  SENTRY_URL=https://sentry.example.invalid/ ||
+  fail "dashboard update failed: $(cat "$tmpdir/out")"
+[ "$(cat "$bin/1.method")" = PUT ] || fail 'dashboard update is not a PUT'
+grep -qx 'url = "https://sentry.example.invalid/api/0/organizations/acme/dashboards/7/"' "$bin/1.config" ||
+  fail 'dashboard update URL'
+grep -qx 'https://sentry.example.invalid/organizations/acme/dashboard/7/' "$tmpdir/out" ||
+  fail 'updated dashboard URL not printed'
+pass 'dashboard update'
+
+reset
+if run sentry-dashboard SENTRY_ORG=acme; then fail 'dashboard without a token accepted'; fi
+[ "$(calls)" = 0 ] || fail 'dashboard without a token sent a request'
+reset
+printf '{"detail":"no id here"}' >"$bin/response"
+if run sentry-dashboard SENTRY_AUTH_TOKEN=test-token SENTRY_ORG=acme; then
+  fail 'response without id accepted'
+fi
+reset
+if run sentry-dashboard SENTRY_AUTH_TOKEN=test-token SENTRY_ORG=acme \
+  RELEASE_HEALTH_DASHBOARD="$tmpdir/missing.json"; then
+  fail 'missing definition accepted'
+fi
+[ "$(calls)" = 0 ] || fail 'missing definition sent a request'
+reset
+touch "$bin/fail"
+if run sentry-dashboard SENTRY_AUTH_TOKEN=test-token SENTRY_ORG=acme; then
+  fail 'failed dashboard request reported success'
+fi
+pass 'dashboard rejects missing settings, bad responses and failures'
+
+if [ "$failures" -gt 0 ]; then
+  printf 'test-release-health: %d failure(s)\n' "$failures" >&2
+  exit 1
+fi
+printf 'test-release-health: all passed\n'

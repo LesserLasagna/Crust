@@ -1,4 +1,4 @@
-# WI-013: PostHog Provisioning and Opt-in Usage Dashboard
+# WI-018: PostHog Provisioning and Opt-in Usage Dashboard
 
 - **Status**: `done`
 - **GitHub Issue**: `#20` (`chore(telemetry): provision PostHog and an opt-in usage dashboard`)
