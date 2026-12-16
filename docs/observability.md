@@ -28,11 +28,15 @@ After enabling consent and configuring a project:
 6. In PostHog, chart `open`, `save`, and `tool` events by release and success.
    Do not enable person profiling or add document properties.
 
-Suggested initial alerts: gate failures on main (automated GitHub issue),
-new Sentry error groups after a release, a sustained drop in crash-free
-sessions, and a save-failure rate above the prior release. Choose minimum
-event counts and thresholds from real baselines before enabling alerts.
-Provider alert rules are not installed automatically.
+Alerts: gate failures on main open a GitHub issue
+(`.github/workflows/gate-alert.yml`). Sentry monitors for a
+crash-free-session drop and an error spike, and the alert that posts their
+issues to the Slack channel `#crust-alerts`, are defined in
+`crates/xtask/src/alerts.rs` and applied by an operator with
+`scripts/sentry-alerts apply`; see the
+[operations runbook](runbooks/operations.md#sentry-alerts) for setup and
+response steps. Tune their thresholds from real baselines, in code. No
+save-failure-rate alert is defined yet.
 
 For slow editing, use a release build, fixed canvas dimensions, and the same
 input sequence. Compare operation-duration distributions before profiling.
