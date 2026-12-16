@@ -125,6 +125,12 @@ for critical regressions or security fixes.
 5. Inspect the draft release notes and assets, run the automated and native
    desktop QA checks in [QA](../qa.md), then publish with
    `gh release edit vX.Y.Z --draft=false`.
+6. Publishing runs the `release-notify.yml` workflow: it creates Sentry
+   release and deploy markers and posts to the release channel when
+   configured ([observability](../observability.md#release-notifications)).
+   Check its run, then watch the
+   [release health dashboard](../dashboards/release-health.json) for the new
+   release's crash-free sessions and errors.
 
 The release workflow verifies the gate before creating a draft release.
 Review its generated changelog and artifact, run desktop QA, then explicitly
