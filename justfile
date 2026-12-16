@@ -66,6 +66,10 @@ factory-intake change:
 test-pipeline:
     scripts/test-feature-pipeline
 
+# Run the offline PostHog provisioning tests.
+test-posthog:
+    scripts/test-posthog-provision
+
 # Run the offline release health dashboard and notification tests.
 test-release-health:
     scripts/test-release-health
