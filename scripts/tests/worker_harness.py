@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Run one isolated stage without any forge authority."""
+"""Test-only harness that drives the worker service as one cancellable process."""
 
 import argparse
 import json
 from pathlib import Path
-import sys
 import signal
+import sys
 
-from factorylib.contract import read_contract
-from factorylib.evidence import load_result, sha
-from factorylib.process import Budget
-from factorylib.worker import execute_worker, ROOT
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from factorylib.contract import read_contract  # noqa: E402
+from factorylib.evidence import load_result, sha  # noqa: E402
+from factorylib.process import Budget  # noqa: E402
+from factorylib.worker import execute_worker, ROOT  # noqa: E402
 
 
 def main():
@@ -36,7 +38,7 @@ def main():
         output = execute_worker(args.tree, expected, load_result(args.issue_file),
                                 args.wi, args.scorer, budget=budget)
     except (ValueError, OSError) as error:
-        print(f"factory-worker: blocked: {error}", file=sys.stderr)
+        print(f"worker-harness: blocked: {error}", file=sys.stderr)
         return 1
     finally:
         for sig, handler in previous.items():

@@ -272,6 +272,8 @@ export MOCK_STATE_DIR="$state_dir"
 export FACTORY_GH_BIN="$bin_dir/gh"
 export FACTORY_INTAKE_BIN="$bin_dir/factory-intake"
 export FACTORY_GATE_CMD="$bin_dir/mock-gate"
+export FACTORY_EVIDENCE_DIR="$tmpdir/evidence"
+export FACTORY_DOCKER_BIN=/bin/true
 export FACTORY_GIT_BIN="$bin_dir/mock-git"
 export FACTORY_OPENSPEC_BIN="$bin_dir/openspec"
 cat >"$bin_dir/delivery.py" <<'EOF'
@@ -333,7 +335,8 @@ assert_stage_is() {
 
 scorer_fixtures() {
   local issue=$1 slug=$2 score=${3:-0.8} name directory
-  directory="$worktree/.reports/factory/evidence/LesserLasagna-Crust-$issue"
+  directory=$(PYTHONPATH="$top/scripts" python3 -B -c 'import sys; from factorylib.quality import Quality; print(Quality(*sys.argv[1:3], int(sys.argv[3]), sys.argv[4], "WI-001").directory)' \
+    "$worktree" LesserLasagna/Crust "$issue" "$slug")
   mkdir -p "$directory"
   for name in code-quality spec-conformance; do
     jq -n --arg scorer "$name" --arg slug "$slug" --argjson issue "$issue" --argjson score "$score" '
