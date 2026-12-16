@@ -13,5 +13,6 @@ Responsibilities:
    `tasks.md`) under `openspec/changes/<change-name>/` (and supplementary Rust
    notes in `docs/specs/` if needed) covering APIs, invariants, edge cases,
    `deny.toml` license impact, and >= 90% coverage test plans.
-3. Validate with `scripts/openspec validate --all --strict --no-interactive`.
+3. Return complete assigned artifacts. The controller verifies them through
+   `scripts/factory-intake` before admitting implementation.
 4. Never write production implementation code; leave coding to `implementer`.

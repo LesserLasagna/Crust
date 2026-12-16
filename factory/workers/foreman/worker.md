@@ -1,10 +1,10 @@
 ---
-description: Orchestrates the Crust software factory blueprint and lands approved work onto main.
+description: Describes controller-owned routing and protected two-PR delivery.
 workerRole: foreman
 runner: rust-devcontainer
 ---
 
-You are the Foreman for `crust-factory`. You own top-level triage routing,
-handoff merges onto `main`, GitHub synchronization, and maintaining the Swarm
-overview (`plan.json`). Never bypass the `score` stage before landing a feature
-branch onto `main`.
+`scripts/run-droid-pipeline` runs the non-model controller. It owns admission,
+stage labels, checkpoint publication, quality evidence, and protected delivery.
+Use `factory/stages/handoff.md` for its delivery contract. Model workers only
+return the assigned artifacts and structured results in disposable checkouts.

@@ -26,6 +26,53 @@ sub=${1:-}
 shift || true
 
 case "$sub" in
+  api)
+    printf '%s\n' "$*" >>"$state/api.log"
+    path=${1:-}
+    if [ "$path" = "--method" ]; then
+      [ "$2" = "PATCH" ] || exit 2
+      [ "${MOCK_CHECKPOINT_FAIL:-0}" != "1" ] || exit 1
+      path=$3
+      shift 3
+      id=${path##*/}
+      issue=$((id - 1000))
+      [ "$1" = "-f" ] || exit 2
+      printf '%s\n' "${2#body=}" >"$state/issues/$issue/checkpoint"
+      {
+        printf -- '---COMMENT---\n'
+        printf '%s\n' "${2#body=}"
+      } >"$state/issues/$issue/comments"
+      exit 0
+    fi
+    case "$path" in
+      user)
+        printf 'repository-owner\n'
+        ;;
+      repos/*/issues/*/comments)
+        issue=${path%/comments}
+        issue=${issue##*/}
+        if [ -f "$state/issues/$issue/checkpoint" ]; then
+          marker=$(grep '^<!-- crust-factory-checkpoint:v1 ' "$state/issues/$issue/checkpoint")
+          author=repository-owner
+          if [ -f "$state/issues/$issue/checkpoint-author" ]; then author=$(cat "$state/issues/$issue/checkpoint-author"); fi
+          printf '%s\t%s\t%s\n' "$((1000 + issue))" "$author" "$marker"
+        fi
+        ;;
+      repos/*/collaborators/*/permission)
+        actor=${path#*/collaborators/}
+        actor=${actor%/permission}
+        if [ "$actor" = "repository-owner" ]; then printf 'admin\n'; exit 0; fi
+        [ -f "$state/permissions/$actor" ] || exit 1
+        cat "$state/permissions/$actor"
+        ;;
+      repos/*/issues/*)
+        issue=${path##*/}
+        [ -d "$state/issues/$issue" ] || exit 1
+        printf '%s\t%s\n' "${MOCK_ISSUE_STATE:-open}" "${MOCK_IS_PR:-false}"
+        ;;
+      *) exit 2 ;;
+    esac
+    ;;
   label)
     action=${1:-}
     shift || true
@@ -47,11 +94,32 @@ case "$sub" in
   project)
     action=${1:-}
     shift || true
+    if [ "$action" = "item-list" ]; then
+      [ "${MOCK_PROJECT_READ_FAIL:-0}" != "1" ] || exit 1
+      if [ "${MOCK_PROJECT_POST_READ_FAIL:-0}" = "1" ] && [ -f "$state/added_project_item" ]; then exit 1; fi
+      while [ "$#" -gt 0 ]; do
+        if [ "$1" = "--jq" ]; then
+          query=$2
+          url=${query#*https://github.com/}
+          url="https://github.com/${url%%\"*}"
+          if [ -f "$state/project_items" ]; then grep -Fx "$url" "$state/project_items" || true; fi
+          break
+        fi
+        shift
+      done
+      exit 0
+    fi
     [ "$action" = "item-add" ] || exit 2
     if [ "${MOCK_PROJECT_FAIL:-0}" = "1" ]; then
       exit 1
     fi
     printf '%s\n' "$*" >>"$state/project_adds.log"
+    touch "$state/added_project_item"
+    [ "${MOCK_PROJECT_SKIP_ADD:-0}" != "1" ] || exit 0
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "--url" ]; then printf '%s\n' "$2" >>"$state/project_items"; break; fi
+      shift
+    done
     ;;
   issue)
     action=${1:-}
@@ -129,6 +197,10 @@ case "$sub" in
             *) shift ;;
           esac
         done
+        if [[ "$body" == '<!-- crust-factory-checkpoint:v1 '* ]]; then
+          printf '%s\n' "$body" >"$issue_dir/checkpoint"
+          printf 'repository-owner\n' >"$issue_dir/checkpoint-author"
+        fi
         {
           printf -- '---COMMENT---\n'
           printf '%s\n' "$body"
@@ -166,7 +238,20 @@ if [ "${MOCK_GATE_FAIL:-0}" = "1" ]; then
   printf 'gate: FAILED\n' >&2
   exit 1
 fi
+if [ "${MOCK_GATE_MISSING:-0}" = "1" ]; then
+  printf 'tests passed\n'
+  exit 0
+fi
 printf 'gate: PASSED, every step ran\n'
+EOF
+
+cat >"$bin_dir/mock-git" <<'EOF'
+#!/bin/sh
+case "$1" in
+  rev-parse) printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' ;;
+  status) exit 0 ;;
+  *) exit 1 ;;
+esac
 EOF
 
 # Stub openspec controllable via MOCK_OPENSPEC_FAIL.
@@ -181,13 +266,23 @@ fi
 printf 'Totals: 4 passed, 0 failed (4 items)\n'
 EOF
 
-chmod +x "$bin_dir/gh" "$bin_dir/factory-intake" "$bin_dir/mock-gate" "$bin_dir/openspec"
+chmod +x "$bin_dir/gh" "$bin_dir/factory-intake" "$bin_dir/mock-gate" "$bin_dir/mock-git" "$bin_dir/openspec"
 
 export MOCK_STATE_DIR="$state_dir"
 export FACTORY_GH_BIN="$bin_dir/gh"
 export FACTORY_INTAKE_BIN="$bin_dir/factory-intake"
 export FACTORY_GATE_CMD="$bin_dir/mock-gate"
+export FACTORY_GIT_BIN="$bin_dir/mock-git"
 export FACTORY_OPENSPEC_BIN="$bin_dir/openspec"
+cat >"$bin_dir/delivery.py" <<'EOF'
+import os
+import sys
+from pathlib import Path
+with (Path(os.environ["MOCK_STATE_DIR"]) / "delivery.log").open("a") as stream:
+    stream.write(" ".join(sys.argv[1:]) + "\n")
+sys.exit(1 if os.environ.get("MOCK_DELIVERY_FAIL") == "1" else 0)
+EOF
+export FACTORY_DELIVERY_BIN="$bin_dir/delivery.py"
 export FACTORY_WORKTREE="$worktree"
 export FACTORY_REPO="LesserLasagna/Crust"
 
@@ -235,6 +330,19 @@ assert_stage_is() {
     fail "issue #$num expected stage '$expected', got '$actual'"
 }
 
+scorer_fixtures() {
+  local issue=$1 slug=$2 score=${3:-0.8} name directory
+  directory="$worktree/.reports/factory/evidence/LesserLasagna-Crust-$issue"
+  mkdir -p "$directory"
+  for name in code-quality spec-conformance; do
+    jq -n --arg scorer "$name" --arg slug "$slug" --argjson issue "$issue" --argjson score "$score" '
+      {version:1,repository:"LesserLasagna/Crust",issue:$issue,slug:$slug,
+       head:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",stage:"score",scorer:$scorer,
+       verdict:"approve",score:$score,evidence:["Fixture verified against the current head."],findings:[]}
+    ' >"$directory/$name.json"
+  done
+}
+
 # 1. sync-labels creates feature-pipeline (fc6183) and all 7 stage:* labels.
 "$pipeline" sync-labels
 expected_labels=(
@@ -264,9 +372,12 @@ status_out=$("$pipeline" status 10)
 grep -q 'issue: #10' <<<"$status_out" || fail "status missing issue number"
 grep -q 'stage: unassigned' <<<"$status_out" || fail "status should report unassigned"
 
-# Non-fatal project sync check.
-FACTORY_PROJECT_NUMBER=4 MOCK_PROJECT_FAIL=1 \
-  "$pipeline" start 10 --slug demo-feat --wi WI-010 --apply-label >/dev/null
+# Required project sync blocks admission and resumes after recovery.
+if FACTORY_PROJECT_NUMBER=4 MOCK_PROJECT_FAIL=1 \
+  "$pipeline" start 10 --slug demo-feat --wi WI-010 --apply-label >/dev/null 2>&1; then
+  fail "required project failure must block start"
+fi
+FACTORY_PROJECT_NUMBER=4 "$pipeline" start 10 --slug demo-feat --wi WI-010 --apply-label >/dev/null
 assert_has_label 10 "feature-pipeline"
 assert_stage_is 10 "triage"
 grep -q 'Crust Feature Pipeline' "$state_dir/issues/10/comments" || \
@@ -283,6 +394,8 @@ printf 'keep-existing\n' >"$worktree/openspec/changes/scaffold-test/proposal.md"
 "$pipeline" start 11 --slug scaffold-test --wi WI-011 --scaffold >/dev/null
 [ -f "$worktree/factory/work-items/WI-011-scaffold-test.md" ] || \
   fail "scaffold should create work-item markdown"
+grep -Fq 'feat/issue-11-scaffold-test' "$worktree/factory/work-items/WI-011-scaffold-test.md" || \
+  fail "work item must use deterministic issue branch"
 [ -f "$worktree/openspec/changes/scaffold-test/specs/scaffold-test/spec.md" ] || \
   fail "scaffold should create delta spec"
 grep -Fxq 'keep-existing' "$worktree/openspec/changes/scaffold-test/proposal.md" || \
@@ -353,6 +466,14 @@ if "$pipeline" advance 10 --to handoff --code-score 0.9 --spec-score 0.79 >/dev/
 fi
 assert_stage_is 10 "score"
 
+if "$pipeline" advance 10 --to handoff --code-score 1.0 --spec-score 1.0 >/dev/null 2>&1; then
+  fail "legacy numeric scores must not replace independent scorer evidence"
+fi
+scorer_fixtures 10 demo-feat 1.01
+if "$pipeline" advance 10 --to handoff --code-score 0.8 --spec-score 0.8 >/dev/null 2>&1; then
+  fail "scores above one must not pass"
+fi
+scorer_fixtures 10 demo-feat
 "$pipeline" advance 10 --to handoff --code-score 0.8 --spec-score 0.95 >/dev/null
 assert_stage_is 10 "handoff"
 pass "score -> handoff enforces code-score >= 0.8 and spec-score >= 0.8"
@@ -384,17 +505,23 @@ assert_stage_is 12 "blocked"
 grep -q 'waiting on upstream fixture' "$state_dir/issues/12/comments" || \
   fail "blocked comment missing reason"
 
-if MOCK_INTAKE_FAIL=1 "$pipeline" advance 12 --to implement --slug demo-feat >/dev/null 2>&1; then
+if MOCK_INTAKE_FAIL=1 "$pipeline" advance 12 --to implement --slug demo-feat --reason "upstream fixture ready" >/dev/null 2>&1; then
   fail "unblocking to implement should enforce factory-intake guard"
 fi
 assert_stage_is 12 "blocked"
 
-"$pipeline" advance 12 --to implement --slug demo-feat >/dev/null
+if "$pipeline" advance 12 --to implement --slug demo-feat >/dev/null 2>&1; then
+  fail "blocked recovery without --reason should fail"
+fi
+assert_stage_is 12 "blocked"
+
+"$pipeline" advance 12 --to implement --slug demo-feat --reason "upstream fixture ready" >/dev/null
 assert_stage_is 12 "implement"
 pass "blocked requires reason and enforces target guard on unblock"
 
 # 13. run end-to-end happy path and stop-on-guard-failure check.
 init_issue 13
+scorer_fixtures 13 e2e-feat
 FACTORY_PROJECT_NUMBER=4 "$pipeline" run 13 --slug e2e-feat --wi WI-013 --code-score 0.9 --spec-score 0.9 >/dev/null
 assert_has_label 13 "feature-pipeline"
 assert_stage_is 13 "done"
@@ -456,5 +583,238 @@ rc=0
 FACTORY_API_KEY="" "$runner" 42 >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 1 ] || fail "run-droid-pipeline should exit 1 when FACTORY_API_KEY is unset (got $rc)"
 pass "run-droid-pipeline validates arguments and FACTORY_API_KEY offline"
+
+# 17. authorize admits only maintainers before any issue, label, or board write.
+mkdir -p "$state_dir/permissions"
+printf 'write\n' >"$state_dir/permissions/maintainer"
+printf 'read\n' >"$state_dir/permissions/reader"
+init_issue 40
+before=$(find "$state_dir" -type f -newer "$state_dir/permissions/reader" | sort)
+"$pipeline" authorize --actor maintainer >/dev/null || fail "write actor should be authorized"
+for actor in reader unknown 'bad/actor'; do
+  if "$pipeline" authorize --actor "$actor" >/dev/null 2>&1; then
+    fail "actor '$actor' must not be authorized"
+  fi
+done
+after=$(find "$state_dir" -type f -newer "$state_dir/permissions/reader" ! -name api.log | sort)
+[ "$before" = "$after" ] || fail "authorize must not mutate issue, label, or board state"
+[ ! -s "$state_dir/issues/40/labels" ] || fail "unauthorized admission must not add labels"
+pass "authorize admits maintainers only and performs no writes"
+
+# 18. Repeated and partially scaffolded admission reuse identity and comment.
+init_issue 11 "feature-pipeline"
+rm -f "$state_dir/issues/11/checkpoint"
+"$pipeline" start 11 --slug scaffold-test --wi WI-011 --scaffold >/dev/null
+"$pipeline" start 11 --scaffold >/dev/null
+[ "$(grep -c -- '---COMMENT---' "$state_dir/issues/11/comments")" -eq 1 ] || \
+  fail "repeated start must reuse one checkpoint comment"
+grep -Fxq 'keep-existing' "$worktree/openspec/changes/scaffold-test/proposal.md" || \
+  fail "replay must preserve existing proposal"
+rm "$worktree/openspec/changes/scaffold-test/design.md"
+"$pipeline" start 11 --scaffold >/dev/null
+[ -f "$worktree/openspec/changes/scaffold-test/design.md" ] || fail "replay must complete missing artifacts"
+before=$(cksum "$state_dir/issues/11/labels" "$state_dir/issues/11/comments" "$state_dir/issues/11/checkpoint")
+for args in '--slug conflicting-slug' '--wi WI-099'; do
+  read -r -a replay_args <<<"$args"
+  if "$pipeline" start 11 "${replay_args[@]}" --scaffold >/dev/null 2>&1; then
+    fail "conflicting replay must fail"
+  fi
+done
+after=$(cksum "$state_dir/issues/11/labels" "$state_dir/issues/11/comments" "$state_dir/issues/11/checkpoint")
+[ "$before" = "$after" ] || fail "conflicting replay must not mutate remote state"
+pass "start replay preserves identity, comment, and existing files"
+
+init_issue 41 "feature-pipeline"
+cat >"$worktree/factory/work-items/WI-041-recovered.md" <<'EOF'
+# WI-041: recovered
+
+- **GitHub Issue**: `#41`
+EOF
+"$pipeline" start 41 --scaffold >/dev/null
+grep -q 'slug=recovered wi=WI-041' "$state_dir/issues/41/checkpoint" || fail "recover identity from work item before checkpoint exists"
+init_issue 42 "feature-pipeline"
+if "$pipeline" start 42 --slug recovered --wi WI-041 --scaffold >/dev/null 2>&1; then
+  fail "work item owned by another issue must be rejected"
+fi
+[ ! -s "$state_dir/issues/42/comments" ] || fail "identity conflict must not create checkpoint"
+assert_lacks_label 42 stage:triage
+pass "start recovers local identity and rejects conflicting work-item ownership"
+
+init_issue 43 "feature-pipeline"
+if FACTORY_PROJECT_NUMBER=4 MOCK_PROJECT_READ_FAIL=1 "$pipeline" run 43 --slug project-blocked --code-score 0.9 --spec-score 0.9 >/dev/null 2>&1; then
+  fail "project read failure must block worker pipeline"
+fi
+assert_lacks_label 43 stage:implement
+FACTORY_PROJECT_NUMBER=4 "$pipeline" start 43 --slug project-blocked >/dev/null
+FACTORY_PROJECT_NUMBER=4 "$pipeline" start 43 --slug project-blocked >/dev/null
+[ "$(grep -c '/issues/43$' "$state_dir/project_items")" -eq 1 ] || fail "project retry must not duplicate item"
+pass "required project readback blocks execution and retries without duplicates"
+
+init_issue 44 "feature-pipeline"
+for marker in \
+  '<!-- crust-factory-checkpoint:v1 issue=99 stage=triage slug=safe wi=WI-044 -->' \
+  '<!-- crust-factory-checkpoint:v1 issue=44 stage=done slug=safe wi=WI-044 -->' \
+  '<!-- crust-factory-checkpoint:v1 issue=44 stage=triage slug=safe wi=WI-044 success=true -->' \
+  '<!-- crust-factory-checkpoint:v1 stage=triage slug=safe wi=WI-044 -->'; do
+  printf '%s\n' "$marker" >"$state_dir/issues/44/checkpoint"
+  if "$pipeline" start 44 --slug safe --wi WI-044 >/dev/null 2>&1; then
+    fail "stale or malformed remote checkpoint must fail"
+  fi
+  assert_lacks_label 44 stage:triage
+done
+rm "$state_dir/issues/44/checkpoint"
+"$pipeline" start 44 --slug safe --wi WI-044 >/dev/null
+local_record="$worktree/.reports/factory/LesserLasagna-Crust-44.json"
+[ -f "$local_record" ] || fail "admission must save sanitized local checkpoint"
+jq '. + {gate_passed:true}' "$local_record" >"$tmpdir/forged.json"
+cp "$tmpdir/forged.json" "$local_record"
+if "$pipeline" start 44 --slug safe --wi WI-044 >/dev/null 2>&1; then
+  fail "fabricated local success must fail strict validation"
+fi
+pass "admission rejects stale remote and forged local checkpoints"
+
+for attempt in 46 47 48 49 50; do
+  init_issue "$attempt" "feature-pipeline"
+  python3 - "$pipeline" "$attempt" <<'PY'
+import subprocess
+import sys
+children = []
+try:
+    for _ in range(2):
+        children.append(subprocess.Popen(
+            [sys.argv[1], "start", "--wi", sys.argv[2], sys.argv[2],
+             "--slug", "concurrent-admission-" + sys.argv[2], "--scaffold"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+    for child in children:
+        output, error = child.communicate(timeout=10)
+        if child.returncode:
+            raise RuntimeError(error)
+finally:
+    for child in children:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+PY
+  [ "$(grep -c -- '---COMMENT---' "$state_dir/issues/$attempt/comments")" -eq 1 ] || \
+    fail "concurrent admission must create one checkpoint"
+done
+pass "five concurrent admissions reuse one issue execution and checkpoint"
+
+init_issue 51 "feature-pipeline"
+"$pipeline" start 51 --slug stage-replay >/dev/null
+"$pipeline" advance 51 --to spec --slug stage-replay >/dev/null
+before=$(cksum "$state_dir/issues/51/comments" "$state_dir/issues/51/labels")
+"$pipeline" advance 51 --to spec --slug stage-replay >/dev/null || fail "verified same-stage replay must succeed"
+after=$(cksum "$state_dir/issues/51/comments" "$state_dir/issues/51/labels")
+[ "$before" = "$after" ] || fail "same-stage replay must not write labels or comments"
+"$pipeline" advance 51 --to blocked --reason "waiting for validated spec" >/dev/null
+grep -q 'waiting for validated spec' "$state_dir/issues/51/checkpoint" || fail "blocked reason must be retained in checkpoint"
+"$pipeline" advance 51 --to spec --reason "validated spec ready" >/dev/null
+[ "$(grep -c -- '---COMMENT---' "$state_dir/issues/51/comments")" -eq 1 ] || fail "transitions must update one checkpoint"
+init_issue 52 "feature-pipeline" "stage:triage" "stage:spec"
+before=$(cksum "$state_dir/issues/52/comments" "$state_dir/issues/52/labels")
+if "$pipeline" run 52 --slug conflicting-stages --code-score 0.9 --spec-score 0.9 >/dev/null 2>&1; then
+  fail "run must reject conflicting stage labels"
+fi
+after=$(cksum "$state_dir/issues/52/comments" "$state_dir/issues/52/labels")
+[ "$before" = "$after" ] || fail "conflicting stages must not mutate remote state"
+pass "stage replay, blocked recovery, and conflicting labels preserve exact remote state"
+
+init_issue 53 "feature-pipeline"
+rm -f "$state_dir/added_project_item"
+if FACTORY_PROJECT_NUMBER=4 MOCK_PROJECT_POST_READ_FAIL=1 "$pipeline" start 53 --slug project-partial >/dev/null 2>&1; then
+  fail "unverified project write must block admission"
+fi
+assert_lacks_label 53 stage:triage
+FACTORY_PROJECT_NUMBER=4 "$pipeline" start 53 --slug project-partial >/dev/null
+[ "$(grep -c '/issues/53$' "$state_dir/project_items")" -eq 1 ] || fail "recover partial project write without duplicate item"
+init_issue 54 "feature-pipeline"
+if FACTORY_PROJECT_NUMBER=4 MOCK_PROJECT_SKIP_ADD=1 "$pipeline" start 54 --slug project-missing >/dev/null 2>&1; then
+  fail "zero-exit project add without readback must block"
+fi
+assert_lacks_label 54 stage:triage
+init_issue 55 "feature-pipeline" "stage:unknown"
+if "$pipeline" start 55 --slug unknown-stage >/dev/null 2>&1; then fail "unknown stage must be rejected"; fi
+[ ! -s "$state_dir/issues/55/comments" ] || fail "unknown stage rejection must not mutate comments"
+pass "partial and fabricated project success and unknown stage labels cannot admit work"
+
+python3 - "$top/scripts/factorylib/issue-lock.sh" "$pipeline" <<'PY'
+import subprocess
+import sys
+result = subprocess.run(
+    ["bash", "-c",
+     'die() { printf "%s\\n" "$1" >&2; exit 1; }; source "$1"; '
+     'factory_issue_lock LesserLasagna/Crust 51; "$2" start 51 --slug stage-replay',
+     "inherited-lock", sys.argv[1], sys.argv[2]],
+    capture_output=True, text=True, timeout=5)
+if result.returncode:
+    raise RuntimeError(result.stderr)
+PY
+pass "controller children reuse the inherited issue lock without deadlock"
+
+init_issue 56 "feature-pipeline"
+printf 'reader\n' >"$state_dir/issues/56/checkpoint-author"
+printf '<!-- crust-factory-checkpoint:v1 issue=56 stage=done slug=forged wi=WI-056 -->\n' >"$state_dir/issues/56/checkpoint"
+"$pipeline" start 56 --slug trusted --wi WI-056 >/dev/null
+assert_stage_is 56 triage
+grep -q 'slug=trusted' "$state_dir/issues/56/checkpoint" || fail "read-only collaborator cannot plant checkpoint identity"
+pass "checkpoint recovery requires maintainer authority, not association alone"
+
+init_issue 57 "feature-pipeline" "stage:implement"
+if MOCK_GATE_MISSING=1 "$pipeline" advance 57 --to score --slug missing-gate >/dev/null 2>&1; then
+  fail "zero-exit gate without completion marker must not advance"
+fi
+assert_stage_is 57 implement
+pass "full-gate marker is required before score admission"
+
+init_issue 58 "feature-pipeline"
+"$pipeline" start 58 --slug partial-stage >/dev/null
+if MOCK_CHECKPOINT_FAIL=1 "$pipeline" advance 58 --to spec --slug partial-stage >/dev/null 2>&1; then
+  fail "failed checkpoint write must not report success"
+fi
+assert_stage_is 58 spec
+"$pipeline" advance 58 --to spec --slug partial-stage >/dev/null ||
+  fail "partial label transition must recover its missing checkpoint"
+[ "$(grep -c -- '---COMMENT---' "$state_dir/issues/58/comments")" -eq 1 ] ||
+  fail "partial transition recovery must not duplicate comments"
+pass "partial stage writes resume from authoritative labels without duplicate checkpoints"
+
+init_issue 59 "feature-pipeline" "stage:handoff"
+if MOCK_DELIVERY_FAIL=1 "$pipeline" advance 59 --to done --slug unmerged >/dev/null 2>&1; then
+  fail "strict specs alone must not make unmerged delivery done"
+fi
+assert_stage_is 59 handoff
+pass "done requires independent remote delivery verification"
+
+init_issue 60 "feature-pipeline"
+before=$(cksum "$state_dir/issues/60/comments" "$state_dir/issues/60/labels")
+for command in start advance run; do
+  args=(60 --slug unauthorized)
+  if [ "$command" = advance ]; then args+=(--to spec); fi
+  if FACTORY_ACTOR=reader "$pipeline" "$command" "${args[@]}" >/dev/null 2>&1; then
+    fail "unauthorized $command must fail before mutation"
+  fi
+done
+after=$(cksum "$state_dir/issues/60/comments" "$state_dir/issues/60/labels")
+[ "$before" = "$after" ] || fail "unauthorized commands must leave remote state unchanged"
+[ ! -f "$state_dir/issues/60/checkpoint" ] || fail "unauthorized commands must not create checkpoints"
+pass "public writing commands reject unauthorized actors before mutation"
+
+for state in closed pr; do
+  if [ "$state" = closed ]; then
+    if MOCK_ISSUE_STATE=closed "$pipeline" start 60 --slug closed-target --scaffold >/dev/null 2>&1; then
+      fail "closed issue admission must fail"
+    fi
+  else
+    if MOCK_IS_PR=true "$pipeline" start 60 --slug pr-target --scaffold >/dev/null 2>&1; then
+      fail "pull request admission must fail"
+    fi
+  fi
+done
+after=$(cksum "$state_dir/issues/60/comments" "$state_dir/issues/60/labels")
+[ "$before" = "$after" ] || fail "invalid targets must leave remote state unchanged"
+[ ! -d "$worktree/openspec/changes/closed-target" ] || fail "closed issue must not be scaffolded"
+[ ! -d "$worktree/openspec/changes/pr-target" ] || fail "PR target must not be scaffolded"
+pass "admission rejects closed issues and pull requests without mutation"
 
 printf 'test-feature-pipeline: all %d tests passed\n' "$tests_run"

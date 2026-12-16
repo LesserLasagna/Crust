@@ -23,6 +23,9 @@ Evaluate the feature branch as a strict Rust maintainer:
 1. Diff is focused on the active work item without unrelated churn.
 2. Zero `unsafe`, zero panics/unwraps/unchecked indexing in non-test code, and
    zero unexplained `#[allow]` attributes.
-3. Conventional Commit messages with `lesserlasagna` author and no AI trailers.
+3. Conventional Commit messages using the configured Git identity and no AI trailers.
 4. `scripts/in-container just gate` ran on the committed tip and passed all
    steps including `clippy`, `doc`, `deny`, `machete`, and >= 90% coverage.
+
+The exact-head gate record in `<checkout>/.factory/context.json` is controller-owned.
+Return only the assigned scorer's structured result and leave files unchanged.

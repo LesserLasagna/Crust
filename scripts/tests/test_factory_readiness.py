@@ -1,0 +1,237 @@
+"""Readiness behavior through its non-mutating public CLI."""
+
+import base64
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class FactoryReadinessTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.tree = Path(self.temp.name)
+        shutil.copytree(ROOT / "factory", self.tree / "factory")
+        shutil.copytree(ROOT / ".devcontainer", self.tree / ".devcontainer")
+        shutil.copy(ROOT / ".kit-image-digest", self.tree)
+        self.bin = self.tree / "bin"
+        self.bin.mkdir()
+        for name in ("git", "gh", "docker", "jq", "droid", "openspec"):
+            script = self.bin / name
+            script.write_text("#!/bin/sh\nexit 99\n")
+            script.chmod(0o755)
+        (self.bin / "docker").write_text(
+            "#!/bin/sh\ncase \" $* \" in *' --entrypoint /opt/droid '*) exit 0 ;; esac\nexit 99\n")
+        preflight = self.bin / "preflight"
+        preflight.write_text("#!/bin/sh\nprintf 'preflight: ready\\n'\n")
+        preflight.chmod(0o755)
+        self.env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
+                    "FACTORY_PREFLIGHT_CMD": str(preflight)}
+
+    def readiness(self, *args, human=False):
+        return subprocess.run(
+            ["python3", "-B", str(ROOT / "scripts/factory-readiness"),
+             "--tree", str(self.tree), *([] if human else ["--json"]), *args],
+            env=self.env, capture_output=True, text=True, timeout=10,
+        )
+
+    def reports_offline_integrity_without_touching_remote_services(self):
+        result = self.readiness("--offline")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["mode"], "offline")
+        checks = {check["id"]: check for check in report["checks"]}
+        self.assertEqual(checks["manifest"]["state"], "passed")
+        self.assertEqual(checks["preflight"]["state"], "passed")
+        self.assertEqual(checks["key-validity"]["state"], "not-run")
+        self.assertFalse((self.tree / ".reports").exists())
+
+    def blocks_missing_commands_incomplete_preflight_and_broken_pins(self):
+        self.env["FACTORY_GH_BIN"] = str(self.bin / "missing-gh")
+        result = self.readiness()
+        self.assertEqual(result.returncode, 1)
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["command-gh"]["state"], "blocked")
+        del self.env["FACTORY_GH_BIN"]
+        preflight = self.bin / "preflight"
+        for body in ("#!/bin/sh\nexit 1\n", "#!/bin/sh\nprintf 'not ready\\n'\n"):
+            preflight.write_text(body)
+            result = self.readiness()
+            self.assertEqual(result.returncode, 1)
+            checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+            self.assertEqual(checks["preflight"]["state"], "blocked")
+        preflight.write_text("#!/bin/sh\nprintf 'preflight: ready\\n'\n")
+        self.env["FACTORY_PREFLIGHT_CMD"] = str(self.bin / "missing-preflight")
+        result = self.readiness()
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(checks["preflight"]["state"], "not-run")
+        self.env["FACTORY_PREFLIGHT_CMD"] = str(preflight)
+        runner = self.tree / "factory/runners/rust-devcontainer.yaml"
+        runner.write_text(runner.read_text().replace("d4b21af8", "aaaaaaaa"))
+        result = self.readiness(human=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("blocked manifest", result.stdout)
+        self.assertIn("factory-contract", result.stdout)
+
+    def reports_key_smoke_only_when_requested_without_exposing_the_key(self):
+        calls = self.bin / "docker-calls"
+        (self.bin / "docker").write_text(
+            f"#!/bin/sh\nprintf '%s\\n' \"$@\" -- >>'{calls}'\n"
+            "printf '%s\\n' '{\"type\":\"result\",\"is_error\":false,\"result\":\"FACTORY_KEY_OK\"}'\n")
+        self.env["FACTORY_API_KEY"] = "fk-secret-test-value"
+        result = self.readiness()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("FACTORY_API_KEY", calls.read_text())
+        self.assertIn("--network\nnone", calls.read_text())
+        calls.unlink()
+        checks = {c["id"]: c for c in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["key-validity"]["state"], "not-run")
+        self.assertEqual(checks["droid-in-image"]["state"], "passed")
+        result = self.readiness("--key-smoke")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        checks = {c["id"]: c for c in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["key-validity"]["state"], "passed")
+        self.assertEqual(checks["end-to-end-delivery"]["state"], "not-run")
+        invocations = calls.read_text().split("--\n")
+        argv = next(call for call in invocations if "FACTORY_API_KEY" in call).splitlines()
+        name = argv[argv.index("--name") + 1]
+        self.assertIn(f"rm\n--force\n{name}\n", invocations[-2] + "\n")
+        self.assertNotIn("fk-secret-test-value", calls.read_text() + result.stdout + result.stderr)
+        self.assertIn("FACTORY_API_KEY", argv)
+        self.assertIn("--read-only", argv)
+        self.assertNotIn("docker.sock", " ".join(argv))
+        mounts = [argv[i + 1] for i, arg in enumerate(argv) if arg in ("--mount", "-v", "--volume")]
+        self.assertEqual(len(mounts), 1)
+        self.assertTrue(mounts[0].endswith(",target=/opt/droid,readonly"))
+        (self.bin / "docker").write_text(
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"is_error\":true,\"result\":\"Authentication failed\"}'\nexit 1\n")
+        result = self.readiness("--key-smoke")
+        checks = {c["id"]: c for c in json.loads(result.stdout)["checks"]}
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(checks["key-validity"]["state"], "blocked")
+        del self.env["FACTORY_API_KEY"]
+        result = self.readiness("--key-smoke")
+        self.assertEqual(result.returncode, 1)
+
+    def reports_online_capabilities_without_enabling_queued_auto_merge(self):
+        shutil.copytree(ROOT / ".github", self.tree / ".github")
+        review = self.tree / ".github/workflows/droid-review.yml"
+        review.write_text(review.read_text().replace(
+            "types: [opened, ready_for_review, reopened]",
+            "types: [opened, ready_for_review, reopened, synchronize]"))
+        head = "a" * 40
+        state = json.dumps({"head": head, "findings": []})
+        body = (f"<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-state:v1 {state} -->\n"
+                f"Security review: no findings.\n"
+                f"<!-- droid-review-completed:v1 head={head} run=7 attempt=1 -->")
+        responses = {
+            "user": {"login": "maintainer"},
+            "repos/LesserLasagna/Crust": {"permissions": {"push": True},
+                                         "allow_auto_merge": False, "allow_squash_merge": True},
+            "project": {"id": "PVT_test"},
+            "graphql": {"data": {"node": {"id": "PVT_test", "viewerCanUpdate": True}}},
+            "repos/LesserLasagna/Crust/rules/branches/main": [
+                {"type": "pull_request", "parameters": {"required_review_thread_resolution": True,
+                                                       "allowed_merge_methods": ["squash"]}},
+                {"type": "required_status_checks", "parameters": {
+                    "strict_required_status_checks_policy": True,
+                    "required_status_checks": [{"context": "gate"}]}}],
+            "repos/LesserLasagna/Crust/actions/workflows": {"workflows": [
+                {"path": f".github/workflows/{name}.yml", "state": "active"}
+                for name in ("gate", "droid-review", "feature-pipeline")]},
+            "pulls": [{"number": 40, "headRefOid": head}],
+            "repos/LesserLasagna/Crust/issues/40/comments?per_page=100": [
+                {"user": {"login": "github-actions[bot]"}, "body": body}],
+            "repos/LesserLasagna/Crust/actions/runs/7": {
+                "status": "completed", "conclusion": "success", "event": "pull_request",
+                "head_sha": head, "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                "pull_requests": [{"number":40}]},
+            "repos/LesserLasagna/Crust/actions/runs/7/jobs?per_page=100": {
+                "jobs": [{"status":"completed", "conclusion":"success", "steps":[
+                    {"name":name, "status":"completed", "conclusion":"success"} for name in (
+                        "Run Droid Auto Review", "Verify the pinned review environment")]}]},
+            "repos/LesserLasagna/Crust/actions/secrets": {
+                "secrets": [{"name": "FACTORY_API_KEY"}]},
+        }
+        for name in ("gate", "droid-review"):
+            responses[f"repos/LesserLasagna/Crust/contents/.github/workflows/{name}.yml?ref=main"] = {
+                "encoding": "base64", "content": base64.b64encode(
+                    (self.tree / f".github/workflows/{name}.yml").read_bytes()).decode()}
+        response_path = self.bin / "responses.json"
+        response_path.write_text(json.dumps(responses))
+        script = self.bin / "forge.py"
+        script.write_text(
+            "import json, pathlib, sys\n"
+            "root=pathlib.Path(__file__).parent\n"
+            "args=sys.argv[1:]\n"
+            "with (root/'calls').open('a') as out: out.write(json.dumps(args)+'\\n')\n"
+            "data=json.loads((root/'responses.json').read_text())\n"
+            "key=args[1] if args[0]=='api' else 'project' if args[:2]==['project','view'] else 'pulls'\n"
+            "if key not in data: sys.exit(1)\n"
+            "if '--include' in args: print('HTTP/2.0 200 OK\\nX-OAuth-Scopes: repo, workflow, project\\n')\n"
+            "print(json.dumps(data[key]))\n")
+        (self.bin / "gh").write_text(f'#!/bin/sh\nexec python3 "{script}" "$@"\n')
+        result = self.readiness("--online")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["branch-protection"]["state"], "passed")
+        self.assertEqual(checks["review-evidence"]["state"], "passed")
+        self.assertEqual(checks["key-presence"]["state"], "passed")
+        self.assertEqual(checks["key-validity"]["state"], "not-run")
+        for args in map(json.loads, (self.bin / "calls").read_text().splitlines()):
+            self.assertNotIn(args[1], ("edit", "item-add", "create", "merge", "close"))
+            self.assertNotIn("mutation", " ".join(args))
+        responses["graphql"]["data"]["node"]["viewerCanUpdate"] = False
+        responses["repos/LesserLasagna/Crust/actions/runs/7"]["conclusion"] = "skipped"
+        response_path.write_text(json.dumps(responses))
+        result = self.readiness("--online")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(checks["project-access"]["state"], "blocked")
+        self.assertEqual(checks["review-evidence"]["state"], "blocked")
+        baseline = json.loads(json.dumps(responses))
+        baseline["graphql"]["data"]["node"]["viewerCanUpdate"] = True
+        baseline["repos/LesserLasagna/Crust/actions/runs/7"]["conclusion"] = "success"
+        cases = [
+            ("user", {"login": "github-actions[bot]"}, "identity"),
+            ("repos/LesserLasagna/Crust", {"permissions": {"push": False}}, "repository-pr-events"),
+            ("repos/LesserLasagna/Crust/actions/workflows", {"workflows": []}, "workflow-triggers"),
+            ("repos/LesserLasagna/Crust/actions/runs/7", {"status": "in_progress"}, "review-evidence"),
+            ("repos/LesserLasagna/Crust/actions/runs/7/jobs?per_page=100",
+             {"jobs":[{"status":"completed","conclusion":"success","steps":[]}]}, "review-evidence"),
+            ("repos/LesserLasagna/Crust/actions/runs/7",
+             {**baseline["repos/LesserLasagna/Crust/actions/runs/7"], "head_sha": "b" * 40}, "review-evidence"),
+            ("repos/LesserLasagna/Crust/issues/40/comments?per_page=100",
+             [{"user": {"login": "untrusted"}, "body": body}], "review-evidence"),
+            ("repos/LesserLasagna/Crust/issues/40/comments?per_page=100",
+             [{"user": {"login": "github-actions[bot]"},
+               "body": body.replace("Security review: no findings.", "")}], "review-evidence"),
+            ("repos/LesserLasagna/Crust/rules/branches/main", [], "branch-protection"),
+        ]
+        for endpoint, value, rejected in cases:
+            with self.subTest(check=rejected, endpoint=endpoint):
+                response_path.write_text(json.dumps({**baseline, endpoint: value}))
+                result = self.readiness("--online")
+                checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(checks[rejected]["state"], "blocked")
+
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite(
+        FactoryReadinessTests(name) for name in dir(FactoryReadinessTests)
+        if name.startswith(("reports_", "blocks_", "rejects_"))
+    )
+
+
+if __name__ == "__main__":
+    unittest.main()
