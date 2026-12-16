@@ -66,6 +66,10 @@ factory-intake change:
 test-pipeline:
     scripts/test-feature-pipeline
 
+# Run the offline Sentry-to-GitHub issue sync test suite.
+test-sentry-issues:
+    scripts/test-sentry-issues
+
 # Run the Crust feature-pipeline orchestrator CLI.
 feature-pipeline *args:
     scripts/feature-pipeline {{ args }}
