@@ -73,3 +73,7 @@ feature-pipeline *args:
 # Audit Crust GitHub issues against the required label taxonomy.
 audit-labels *args:
     scripts/feature-pipeline audit-labels {{ args }}
+
+# Check that the Crust project's built-in auto-add and status workflows are on.
+audit-project *args:
+    scripts/feature-pipeline audit-project {{ args }}
