@@ -20,6 +20,77 @@ Alternatively the owner may choose to make the package public.
 Rerun the failed workflow after changing access. Do not copy personal tokens
 into the workflow or replace the pinned digest with a mutable tag.
 
+## Sentry alerts
+
+Two Sentry metric monitors watch the `crust-desktop` project (#16) in the
+`desktop` environment. Each opens a high-priority issue when its condition
+holds and resolves it when the value recovers. One alert,
+`Crust alert notifications`, is connected to both and posts those issues, and
+their resolution, to the Slack channel `#crust-alerts`. All three are defined
+in `crates/xtask/src/alerts.rs`, and each monitor's description, which its
+issues carry, links its section below. Change them in code and re-apply,
+never only in the Sentry UI, or the next apply reverts the change.
+
+Applying them needs Sentry organization access, the project, and the
+organization's Slack integration (its id is in the integration's
+configuration URL under **Settings > Integrations > Slack**). Run from a
+checkout with the toolchain:
+
+```sh
+export SENTRY_ORG=<org> SENTRY_SLACK_INTEGRATION_ID=<id>
+scripts/sentry-alerts plan
+read -rs SENTRY_AUTH_TOKEN && export SENTRY_AUTH_TOKEN
+scripts/sentry-alerts apply
+```
+
+The token needs the `alerts:write` scope. Apply creates what is missing and
+updates what has the same name, so it is safe to rerun. On the tracking
+issue, record the ids it printed and a screenshot of the Monitors page, never
+the token. Thresholds are starting values: tune them from real baselines in
+code. With few opted-in sessions a single crash can cross a threshold, so
+check the session and event counts before escalating.
+
+### Crash-free sessions drop
+
+Monitor `Crust crash-free sessions drop`: fewer than 98% of the sessions in
+the last hour ended without a crash. Its issue resolves when the rate is back
+at 99%.
+
+1. Open a `type: incident` issue with `area: telemetry` and a priority
+   (`P0` when the affected release is the recommended download). Link the
+   Sentry issue, and post updates there.
+2. In Sentry, open **Releases**, filter environment `desktop`, and find the
+   release whose crash-free rate dropped. Compare it with the previous one.
+3. Open that release's crash events. The `operation` tag names what failed;
+   `session_id` groups the events of one launch.
+4. Reproduce locally with a release build and that operation, following
+   [QA](../qa.md). Never ask users for drawings or paths.
+5. If the release caused it, roll back as in
+   [Releases and rollback](#releases-and-rollback), then fix through a
+   reviewed PR.
+6. Close the incident issue once the Sentry issue resolved and the fix
+   shipped, naming the cause.
+
+### Error spike
+
+Monitor `Crust error spike`: error events in the last hour are more than
+double those in the same hour one day earlier. Its issue resolves when they
+are back at or under double.
+
+1. Open a `type: incident` issue with `area: telemetry` and a priority. Link
+   the Sentry issue, and post updates there.
+2. In Sentry, open **Issues**, filter environment `desktop` and the last hour,
+   and break the events down by release and `operation` tag.
+3. If one release dominates, treat it as a regression: reproduce it as in
+   [Crash-free sessions drop](#crash-free-sessions-drop) and roll back if
+   needed.
+4. If errors rose across releases, check service status and endpoint
+   configuration as in
+   [Document or telemetry failures](#document-or-telemetry-failures).
+5. If the spike is normal growth or a tiny baseline, raise the threshold in
+   `crates/xtask/src/alerts.rs` through a PR and rerun
+   `scripts/sentry-alerts apply`.
+6. Close the incident issue with the cause and the action taken.
 ## Document or telemetry failures
 
 Preserve the original PNG before investigating. Reproduce using a disposable
