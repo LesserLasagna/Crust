@@ -217,25 +217,13 @@ impl PaintApp {
                 return None;
             }
 
-            if i.key_pressed(egui::Key::B) {
-                Some(ShortcutCommand::SelectTool(Tool::Pencil))
-            } else if i.key_pressed(egui::Key::E) {
-                Some(ShortcutCommand::SelectTool(Tool::Eraser))
-            } else if i.key_pressed(egui::Key::G) {
-                Some(ShortcutCommand::SelectTool(Tool::Fill))
-            } else if i.key_pressed(egui::Key::L) {
-                Some(ShortcutCommand::SelectTool(Tool::Line))
-            } else if i.key_pressed(egui::Key::R) {
-                Some(ShortcutCommand::SelectTool(Tool::Rect))
-            } else if i.key_pressed(egui::Key::O) {
-                Some(ShortcutCommand::SelectTool(Tool::Ellipse))
-            } else if i.key_pressed(egui::Key::I) {
-                Some(ShortcutCommand::SelectTool(Tool::Eyedropper))
-            } else if i.key_pressed(egui::Key::S) {
-                Some(ShortcutCommand::SelectTool(Tool::Select))
-            } else if i.key_pressed(egui::Key::T) {
-                Some(ShortcutCommand::SelectTool(Tool::Text))
-            } else if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
+            if let Some(tool) = pixel_icons::TOOL_BINDINGS
+                .iter()
+                .find_map(|&(tool, key, _)| i.key_pressed(key).then_some(tool))
+            {
+                return Some(ShortcutCommand::SelectTool(tool));
+            }
+            if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
                 Some(ShortcutCommand::DeleteSelection)
             } else if i.key_pressed(egui::Key::Enter) {
                 Some(ShortcutCommand::ConfirmSelection)
