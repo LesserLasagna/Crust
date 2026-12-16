@@ -30,6 +30,8 @@ use a random session identifier, not a persistent installation or user ID.
   Panic reports use a generic message, discarding the panic payload.
 - Services necessarily receive the connecting IP address at the network layer.
   A proxy or hosting provider may retain access logs independently.
+  The PostHog project provisioned by `scripts/posthog-provision` discards
+  client IP data (`anonymize_ips`), so events are stored without it.
 
 When the repository syncs Sentry errors to GitHub issues, an issue holds
 only the error group ID, level, event count, first and last seen times, and
@@ -57,8 +59,9 @@ five minutes. Telemetry failure never prevents document operations.
 The configured service operator controls server-side retention and access.
 Before distributing an opted-in configuration, the operator must set a retention
 period, restrict project access, and publish contact/deletion procedures.
-This repository does not provision service accounts or set their policies.
-The [Sentry project runbook](docs/runbooks/sentry.md) lists the required
-project settings (data scrubbing on, IP address storage off) and how to verify
-them with one test event.
+This repository defines the PostHog project and dashboard as code, does not
+provision service accounts or hold credentials, and does not set retention or
+access policies. The [Sentry project runbook](docs/runbooks/sentry.md) lists
+the required project settings (data scrubbing on, IP address storage off) and
+how to verify them with one test event.
 Do not treat this document as a claim of regulatory certification.
