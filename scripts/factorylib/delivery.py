@@ -1,0 +1,383 @@
+"""Exact-head protected delivery and nonterminal metadata finalization."""
+
+import json
+import os
+from pathlib import Path
+import re
+import time
+
+from .forge import completed_review
+from .forge import Forge
+from .process import run
+
+
+CLOSING = re.compile(
+    r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*:?\s*"
+    r"(?:https://github\.com/[\w.-]+/[\w.-]+/issues/\d+|(?:[\w.-]+/[\w.-]+)?#\d+)")
+HANDOFF = "- **Status**: `handoff`"
+DONE = "- **Status**: `done`"
+
+
+def finalized(body):
+    """The only metadata change finalization may deliver."""
+    if body.splitlines().count(HANDOFF) != 1 or re.findall(r"^- \*\*Status\*\*:", body, re.M) != ["- **Status**:"]:
+        raise ValueError("code merged; finalization requires one handoff work-item status on main")
+    return body.replace(HANDOFF, DONE)
+
+
+def verify_done(tree, repository, issue, slug, execute=None):
+    tree = Path(tree).resolve()
+    if type(issue) is not int or issue < 1 or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug):
+        raise ValueError("invalid terminal delivery identity")
+    forge = Forge(repository, execute=execute)
+    for kind, branch in (("implementation", f"feat/issue-{issue}-{slug}"),
+                         ("metadata", f"meta/issue-{issue}-{slug}")):
+        prs = forge.read("pr", "list", "--repo", repository, "--state", "all",
+                         "--head", branch, "--base", "main", "--limit", "100",
+                         "--json", "number,state,mergedAt,mergeCommit,headRefName,baseRefName,body")
+        marker = f"<!-- crust-factory-delivery:v1 issue={issue} kind={kind} -->"
+        # Closed, unmerged PRs are abandoned attempts, matching delivery recovery.
+        prs = [pr for pr in prs if marker in pr.get("body", "") and pr.get("state") != "CLOSED"]
+        if len(prs) != 1:
+            raise ValueError(f"done requires exactly one verified {kind} PR")
+        pr = prs[0]
+        if (pr.get("state") != "MERGED" or not pr.get("mergedAt")
+                or pr.get("headRefName") != branch or pr.get("baseRefName") != "main"):
+            raise ValueError(f"done requires merged {kind} delivery")
+        oid = (pr.get("mergeCommit") or {}).get("oid", "")
+        if not re.fullmatch(r"[a-f0-9]{40}", oid):
+            raise ValueError(f"done requires a verified {kind} merge commit")
+        comparison = forge.api(f"compare/{oid}...main")
+        if comparison.get("status") not in ("identical", "ahead"):
+            raise ValueError(f"done requires {kind} merge readback on main")
+    code, head = (execute or run)([os.environ.get("FACTORY_GIT_BIN", "git"), "rev-parse", "HEAD"],
+                                 cwd=tree, timeout=30)
+    main = forge.api("branches/main")["commit"]["sha"]
+    if code or head.strip() != main:
+        raise ValueError("done requires strict validation of the current main checkout")
+    local = list((Path(tree) / "factory/work-items").glob(f"WI-*-{slug}.md"))
+    if len(local) != 1 or local[0].is_symlink():
+        raise ValueError("done requires one work-item with this issue identity")
+    body = forge.file(local[0].relative_to(tree).as_posix(), ref="main")
+    if (body != local[0].read_text() or body.splitlines().count("- **Status**: `done`") != 1
+            or f"- **GitHub Issue**: `#{issue}`" not in body.splitlines()):
+        raise ValueError("done requires finalized matching work-item metadata on main")
+
+
+class Pending(ValueError):
+    """External verification can be retried within the configured deadline."""
+
+
+class Delivery:
+    def __init__(self, controller, issue):
+        self.c = controller
+        self.issue = issue
+        self.work = f"factory/work-items/{controller.state['work_item']}-{controller.state['slug']}.md"
+
+    def forge(self, *args):
+        return self.c.call([self.c.forge.binary, *args, "--repo", self.c.repository])
+
+    def view(self, number):
+        return self.c.forge.read(
+            "pr", "view", str(number), "--repo", self.c.repository, "--json",
+            "number,title,headRefName,headRefOid,baseRefName,isDraft,state,mergedAt,mergeCommit,body,url")
+
+    def prs(self, branch):
+        values = self.c.forge.read("pr", "list", "--repo", self.c.repository, "--state", "all",
+                                   "--head", branch, "--base", "main", "--limit", "100",
+                                   "--json", "number,title,headRefName,headRefOid,baseRefName,isDraft,state,mergedAt,mergeCommit,body,url")
+        if len(values) >= 100:
+            raise ValueError("PR recovery exceeds bounded readback")
+        values = [value for value in values if value.get("state") != "CLOSED"]
+        if len(values) > 1:
+            raise ValueError("multiple delivery PRs match this issue branch; verify recovery")
+        for value in values:
+            if value.get("headRefName") != branch or value.get("baseRefName") != "main":
+                raise ValueError("delivery PR identity does not match the owned branch")
+        return values
+
+    def strict(self):
+        binary = os.environ.get("FACTORY_OPENSPEC_BIN", str(self.c.checkout / "scripts/openspec"))
+        self.c.call([binary, "validate", "--all", "--strict", "--no-interactive"], cwd=self.c.checkout)
+
+    def prepare_implementation(self, adopting=False):
+        change = self.c.checkout / "openspec/changes" / self.c.state["slug"]
+        if change.exists():
+            tasks = change / "tasks.md"
+            if not tasks.is_file() or re.search(r"^\s*- \[ \]", tasks.read_text(), re.M):
+                raise ValueError("implementation tasks remain incomplete; finish this change before handoff")
+            binary = os.environ.get("FACTORY_OPENSPEC_BIN", str(self.c.checkout / "scripts/openspec"))
+            self.c.call([binary, "archive", self.c.state["slug"], "--yes"], cwd=self.c.checkout)
+            if change.exists():
+                raise ValueError("OpenSpec archive postcondition failed")
+        archives = list((self.c.checkout / "openspec/changes/archive").glob(f"*-{self.c.state['slug']}"))
+        if len(archives) != 1 or not (archives[0] / "proposal.md").is_file():
+            raise ValueError("delivery requires one archived specification for this issue")
+        work = self.c.checkout / self.work
+        body = work.read_text()
+        if f"- **GitHub Issue**: `#{self.c.issue_number}`" not in body.splitlines():
+            raise ValueError("delivery work-item identity mismatch")
+        statuses = re.findall(r"^- \*\*Status\*\*: `([^`]+)`$", body, re.M)
+        # The previous runner marked its unmerged draft done; adoption corrects that to handoff.
+        allowed = ("triage", "spec", "implement", "score", "handoff") + (("done",) if adopting else ())
+        if len(statuses) != 1 or statuses[0] not in allowed:
+            raise ValueError("implementation work-item must remain nonterminal")
+        work.write_text(re.sub(r"^- \*\*Status\*\*: `[^`]+`$", "- **Status**: `handoff`", body, flags=re.M))
+        self.strict()
+        if self.c.git("status", "--porcelain"):
+            self.c.commit(f"docs(factory): archive issue-{self.c.issue_number} for handoff")
+
+    def quality(self):
+        self.c.quality().gate()
+        self.c.quality().score(self.issue)
+        self.c.quality().handoff()
+
+    def push(self, branch):
+        self.c.git("push", "origin", f"HEAD:refs/heads/{branch}", timeout=self.c.budget.remaining(600))
+        remote = self.c.git("ls-remote", "--heads", "origin", f"refs/heads/{branch}").split()
+        if len(remote) != 2 or remote[0] != self.c.state["head"]:
+            raise ValueError("push readback did not confirm the exact checkpoint head")
+        self.c.publish()
+
+    def ensure_pr(self, branch, kind):
+        found = self.prs(branch)
+        if found:
+            value = found[0]
+            if value.get("isDraft"):
+                self.forge("pr", "ready", str(value["number"]))
+                value = self.view(value["number"])
+        else:
+            body = (f"Factory {kind} for #{self.c.issue_number}.\n\n"
+                    f"Work item: {self.c.state['work_item']}\n"
+                    f"<!-- crust-factory-delivery:v1 issue={self.c.issue_number} kind={kind} -->\n"
+                    "The issue stays open until implementation and metadata merges are verified.\n")
+            self.forge("pr", "create", "--head", branch, "--base", "main",
+                       "--title", f"chore(factory): {kind} issue-{self.c.issue_number}", "--body", body)
+            found = self.prs(branch)
+            if len(found) != 1:
+                raise ValueError("PR creation readback failed; resume the same branch")
+            value = found[0]
+        marker = f"<!-- crust-factory-delivery:v1 issue={self.c.issue_number} kind={kind} -->"
+        body = value.get("body") or ""
+        if marker not in body or CLOSING.search(body):
+            # Existing authorized handoff PRs are adopted without keeping an early closing reference.
+            body = CLOSING.sub("Related issue", body)
+            self.forge("pr", "edit", str(value["number"]), "--body",
+                       body if marker in body else body + "\n" + marker)
+            value = self.view(value["number"])
+        if CLOSING.search(value.get("title") or ""):
+            self.forge("pr", "edit", str(value["number"]), "--title",
+                       f"chore(factory): {kind} issue-{self.c.issue_number}")
+            value = self.view(value["number"])
+        if CLOSING.search(value.get("body") or "") or CLOSING.search(value.get("title") or ""):
+            raise ValueError("delivery PR still carries an early closing reference")
+        if value.get("isDraft") or value.get("baseRefName") != "main":
+            raise ValueError("delivery requires a non-draft PR targeting main")
+        return value
+
+    def checks(self, pr):
+        c = self.c
+        head = c.state["head"]
+        if pr.get("headRefOid") != head or pr.get("state") != "OPEN":
+            raise ValueError("PR head changed or is not open; invalidate all delivery evidence")
+        rules = c.forge.api("rules/branches/main")
+        pulls = [rule["parameters"] for rule in rules if rule["type"] == "pull_request"]
+        checks = [rule["parameters"] for rule in rules if rule["type"] == "required_status_checks"]
+        if (not pulls or not checks or any(
+                value.get("required_review_thread_resolution") is not True
+                or "squash" not in value.get("allowed_merge_methods", []) for value in pulls)
+                or not any(value.get("strict_required_status_checks_policy") is True for value in checks)):
+            raise ValueError("protected current-head squash policy is unavailable")
+        required = [check for value in checks for check in value["required_status_checks"]]
+        if not any(value["context"] == "gate" for value in required):
+            raise ValueError("protected delivery is missing the required gate")
+        runs = c.forge.api(f"commits/{head}/check-runs?per_page=100")["check_runs"]
+        statuses = c.forge.api(f"commits/{head}/status?per_page=100")["statuses"]
+        if len(runs) >= 100 or len(statuses) >= 100:
+            raise ValueError("required CI readback exceeds its bound")
+        for requirement in required:
+            matching = [run for run in runs if run.get("name") == requirement["context"]
+                        and run.get("head_sha") == head
+                        and run.get("app", {}).get("slug") == "github-actions"
+                        and (not requirement.get("integration_id")
+                             or run["app"].get("id") == requirement["integration_id"])]
+            matching.sort(key=lambda run: run.get("id", 0), reverse=True)
+            if not matching or matching[0].get("status") != "completed":
+                raise Pending("required current-head CI is pending")
+            if matching[0].get("conclusion") != "success":
+                raise ValueError("required current-head CI failed or was skipped")
+        owner, repo = c.repository.split("/")
+        query = ("query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo)"
+                 "{pullRequest(number:$number){reviewThreads(first:100){pageInfo{hasNextPage}"
+                 "nodes{isResolved}}}}}")
+        value = c.forge.read("api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}",
+                             "-f", f"repo={repo}", "-F", f"number={pr['number']}")
+        threads = value["data"]["repository"]["pullRequest"]["reviewThreads"]
+        if threads["pageInfo"]["hasNextPage"] or any(
+                thread.get("isResolved") is not True for thread in threads["nodes"]):
+            raise ValueError("review threads are unresolved or exceed bounded readback")
+        comments = c.forge.api(f"issues/{pr['number']}/comments?per_page=100")
+        if len(comments) >= 100:
+            raise ValueError("review comment readback exceeds its bound")
+        try:
+            run_id = completed_review(c.forge, comments, head, pr["number"])
+        except ValueError:
+            raise Pending("trusted current-head code/security review is pending") from None
+        c.state["evidence"] = [f"https://github.com/{c.repository}/actions/runs/{run_id}"]
+        c.save()
+
+    def wait(self, number):
+        deadline = time.monotonic() + self.c.policy["external_wait_seconds"]
+        while True:
+            self.c.budget.remaining(1)
+            try:
+                self.checks(self.view(number))
+                if time.monotonic() > deadline:
+                    raise ValueError("external wait budget exhausted during verification; resume this PR")
+                return
+            except Pending as error:
+                remaining = min(deadline - time.monotonic(), self.c.budget.remaining(5))
+                if remaining <= 0:
+                    raise ValueError(f"external wait budget exhausted: {error}; resume this PR") from None
+                time.sleep(min(1, remaining))
+
+    def refresh(self, branch):
+        c = self.c
+        c.git("fetch", "origin", "main")
+        code, _ = c.execute([c.git_binary, "merge-base", "--is-ancestor", "origin/main", "HEAD"],
+                            cwd=c.checkout)
+        if code == 0:
+            return False
+        if code != 1:
+            raise ValueError("cannot verify current main ancestry")
+        if c.state["attempts"]["main_refresh"] >= c.policy["main_refresh_attempts"]:
+            raise ValueError("main-refresh budget exhausted; resume the existing PR after integration")
+        c.state["attempts"]["main_refresh"] += 1
+        c.save()
+        c.publish()
+        c.git("merge", "--no-edit", "origin/main")
+        c.state["head"] = c.git("rev-parse", "HEAD")
+        c.state["evidence"] = []
+        c.save()
+        self.quality()
+        self.push(branch)
+        return True
+
+    def merged(self, number, head):
+        pr = self.view(number)
+        merge = pr.get("mergeCommit") or {}
+        if (pr.get("state") != "MERGED" or not pr.get("mergedAt") or pr.get("headRefOid") != head
+                or pr.get("baseRefName") != "main"):
+            raise ValueError("merge readback is unverified; preserve the existing PR")
+        oid = merge.get("oid", "")
+        if not re.fullmatch(r"[a-f0-9]{40}", oid):
+            raise ValueError("merge commit readback is missing")
+        self.c.git("fetch", "origin", "main")
+        self.c.git("merge-base", "--is-ancestor", oid, "origin/main")
+        return pr
+
+    def merge(self, branch, pr, key, kind):
+        c = self.c
+        c.state[key] = pr["number"]
+        c.save()
+        if pr.get("state") == "MERGED":
+            return self.merged(pr["number"], pr["headRefOid"])
+        while True:
+            self.refresh(branch)
+            c.quality().handoff()
+            self.wait(pr["number"])
+            if self.refresh(branch):
+                continue
+            current = self.view(pr["number"])
+            if current.get("headRefOid") != c.state["head"]:
+                raise ValueError("PR head changed before merge; revalidate before resuming")
+            if (current.get("baseRefName") != "main" or current.get("isDraft")
+                    or current.get("state") != "OPEN"):
+                raise ValueError("PR target or state changed before merge; revalidate before resuming")
+            # Explicit squash text keeps any PR-provided closing reference out of main.
+            self.forge("pr", "merge", str(pr["number"]), "--squash",
+                       "--match-head-commit", c.state["head"],
+                       "--subject", f"chore(factory): {kind} issue-{c.issue_number} (#{pr['number']})",
+                       "--body", f"Factory {kind} delivery for issue-{c.issue_number}.")
+            return self.merged(pr["number"], c.state["head"])
+
+    def verify_metadata(self):
+        c = self.c
+        base = c.git("merge-base", "origin/main", "HEAD")
+        if c.git("diff", "--no-renames", "--name-only", base, "HEAD").splitlines() != [self.work]:
+            raise ValueError("existing metadata branch includes changes outside the assigned work-item")
+        if c.git("show", f"HEAD:{self.work}") != finalized(c.git("show", f"{base}:{self.work}")).strip():
+            raise ValueError("existing metadata branch changes more than the work-item status")
+
+    def run(self):
+        c = self.c
+        branch = c.state["branch"]
+        existing = self.prs(branch)
+        if c.state["stage"] == "done" and (
+                not existing or existing[0].get("state") != "MERGED"):
+            raise ValueError("done labels cannot substitute for verified implementation delivery")
+        if existing and existing[0].get("state") == "MERGED":
+            implementation = self.merged(existing[0]["number"], existing[0]["headRefOid"])
+            c.state["delivery_pr"] = implementation["number"]
+        else:
+            if existing:
+                c.git("fetch", "origin", branch)
+                c.git("merge", "--ff-only", f"origin/{branch}")
+                c.state["head"] = c.git("rev-parse", "HEAD")
+                c.state["evidence"] = []
+            self.prepare_implementation(adopting=bool(existing))
+            self.quality()
+            self.push(branch)
+            implementation = self.merge(branch, self.ensure_pr(branch, "implementation"),
+                                        "delivery_pr", "implementation")
+        metadata_branch = f"meta/issue-{c.issue_number}-{c.state['slug']}"
+        found = self.prs(metadata_branch)
+        c.git("fetch", "origin", "main")
+        c.git("checkout", "-B", metadata_branch, "origin/main")
+        c.state["head"] = c.git("rev-parse", "HEAD")
+        c.state["evidence"] = []
+        if found and found[0].get("state") == "MERGED":
+            metadata = self.merged(found[0]["number"], found[0]["headRefOid"])
+            c.state["metadata_pr"] = metadata["number"]
+        else:
+            # A pushed branch is reused whether or not its PR was opened before the stop.
+            published = c.git("ls-remote", "--heads", "origin", f"refs/heads/{metadata_branch}").split()
+            if published:
+                c.git("fetch", "origin", metadata_branch)
+                c.git("checkout", "-B", metadata_branch, "FETCH_HEAD")
+                c.state["head"] = c.git("rev-parse", "HEAD")
+                self.verify_metadata()
+            else:
+                path = c.checkout / self.work
+                path.write_text(finalized(path.read_text()))
+                changed = c.git("diff", "--name-only").splitlines()
+                if changed != [self.work]:
+                    raise ValueError("metadata finalization changed files outside the assigned work-item")
+                self.strict()
+                c.commit(f"docs(factory): finalize issue-{c.issue_number}")
+            self.quality()
+            self.push(metadata_branch)
+            metadata = self.merge(metadata_branch, self.ensure_pr(metadata_branch, "metadata"),
+                                  "metadata_pr", "metadata")
+        c.git("checkout", "--detach", "origin/main")
+        self.strict()
+        if (c.checkout / self.work).read_text().splitlines().count("- **Status**: `done`") != 1:
+            raise ValueError("metadata merged but main work-item readback is not done")
+        c.state["delivery_pr"] = implementation["number"]
+        c.state["metadata_pr"] = metadata["number"]
+        verify_done(c.checkout, c.repository, c.issue_number, c.state["slug"], execute=c.execute)
+        c.pipeline("advance", "--to", "done", "--slug", c.state["slug"],
+                   "--reason", "Both protected PR merges and current-main metadata are verified")
+        _, stage = c.stage()
+        if stage != "done":
+            raise ValueError("terminal stage readback failed")
+        c.state["stage"] = "done"
+        c.save()
+        c.publish()
+        value = c.forge.read("issue", "view", str(c.issue_number), "--repo", c.repository, "--json", "state")
+        if value.get("state") != "CLOSED":
+            self.forge("issue", "close", str(c.issue_number), "--reason", "completed")
+            value = c.forge.read("issue", "view", str(c.issue_number), "--repo", c.repository, "--json", "state")
+        if value.get("state") != "CLOSED":
+            raise ValueError("issue closure readback failed; code and metadata remain delivered")
+        c.save()

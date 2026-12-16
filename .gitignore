@@ -26,3 +26,5 @@ Thumbs.db
 
 # Other ecosystems' dependency trees (tools run against the repository).
 node_modules/
+__pycache__/
+*.pyc

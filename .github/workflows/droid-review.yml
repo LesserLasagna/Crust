@@ -2,7 +2,7 @@ name: Droid Auto Review
 
 on:
   pull_request:
-    types: [opened, ready_for_review, reopened]
+    types: [opened, ready_for_review, reopened, synchronize]
 
 permissions:
   contents: read
@@ -22,6 +22,8 @@ jobs:
       issues: write
       id-token: write
       actions: read
+      checks: write
+      packages: read
     steps:
       # Secrets are not available in job-level conditions; skip cleanly until
       # FACTORY_API_KEY exists (also absent on fork and Dependabot runs).
@@ -41,6 +43,22 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
+      - name: Checkout trusted preflight scripts
+        if: steps.key.outputs.present == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .reports/review-base
+          persist-credentials: false
+      - name: Authenticate the pinned build image
+        if: steps.key.outputs.present == 'true'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+      - name: Verify the pinned review environment
+        if: steps.key.outputs.present == 'true'
+        run: .reports/review-base/scripts/in-container just preflight
       - name: Run Droid Auto Review
         if: steps.key.outputs.present == 'true'
         uses: Factory-AI/droid-action@035954f0d86a72304d87a75a8625aa34699e1274 # v14

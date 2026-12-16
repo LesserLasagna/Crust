@@ -6,12 +6,13 @@ set -euo pipefail
 
 top=$(cd "$(dirname "$0")/.." && pwd)
 gh_bin=${FACTORY_GH_BIN:-gh}
-worktree=${FACTORY_WORKTREE:-$top}
+worktree=$(cd "${FACTORY_WORKTREE:-$top}" && pwd)
 intake_bin=${FACTORY_INTAKE_BIN:-$worktree/scripts/factory-intake}
-gate_cmd=${FACTORY_GATE_CMD:-scripts/in-container --no-fetch just gate}
 openspec_bin=${FACTORY_OPENSPEC_BIN:-$worktree/scripts/openspec}
 default_repo=${FACTORY_REPO:-LesserLasagna/Crust}
 project_number=${FACTORY_PROJECT_NUMBER:-}
+# shellcheck source=scripts/factorylib/issue-lock.sh
+source "$top/scripts/factorylib/issue-lock.sh"
 
 usage() {
   cat <<'EOF'
@@ -24,6 +25,7 @@ Commands:
   advance <issue> --to <stage> [--slug SLUG] [--reason TEXT] [--code-score N] [--spec-score N] [--repo OWNER/NAME]
   run <issue> --slug <slug> [--wi WI-NNN] [--code-score N] [--spec-score N] [--apply-label] [--repo OWNER/NAME]
   audit-labels [<issue> | --all] [--state open|all] [--repo OWNER/NAME]
+  authorize --actor LOGIN [--repo OWNER/NAME]
 EOF
 }
 
@@ -37,7 +39,8 @@ normalize_issue() {
   if [[ ! "$raw" =~ ^[0-9]+$ ]]; then
     die "invalid issue number: $1" 2
   fi
-  printf '%s\n' "$raw"
+  [ "${#raw}" -le 9 ] && [ "$((10#$raw))" -gt 0 ] || die "invalid issue number: $1" 2
+  printf '%s\n' "$((10#$raw))"
 }
 
 validate_slug() {
@@ -82,12 +85,6 @@ is_valid_stage() {
   esac
 }
 
-score_passes() {
-  local val=$1
-  [[ "$val" =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]] || return 1
-  awk -v s="$val" 'BEGIN { exit !(s + 0 >= 0.8) }'
-}
-
 fetch_issue_labels() {
   local issue=$1 repo=$2
   "$gh_bin" issue view "$issue" --repo "$repo" --json labels --jq '.labels[].name'
@@ -111,19 +108,26 @@ extract_stage_labels() {
 }
 
 sync_project_item() {
-  local issue=$1 repo=$2 owner
+  local issue=$1 repo=$2 owner url rows query
   [ -n "$project_number" ] || return 0
+  [[ "$project_number" =~ ^[1-9][0-9]*$ ]] || die "invalid project number" 2
   owner=${repo%%/*}
-  if ! "$gh_bin" project item-add "$project_number" --owner "$owner" \
-    --url "https://github.com/$repo/issues/$issue" >/dev/null 2>&1; then
-    printf 'feature-pipeline: warning: project #%s sync skipped for #%s\n' \
-      "$project_number" "$issue" >&2
+  url="https://github.com/$repo/issues/$issue"
+  query="if .totalCount > 1000 then error(\"project exceeds admission readback limit\") else .items[] | select(.content.url == \"$url\") | .content.url end"
+  rows=$("$gh_bin" project item-list "$project_number" --owner "$owner" --limit 1000 --format json --jq "$query") ||
+    die "admission blocked: cannot read project #$project_number; restore access and retry #$issue" 1
+  if [ -z "$rows" ]; then
+    "$gh_bin" project item-add "$project_number" --owner "$owner" --url "$url" >/dev/null ||
+      die "admission blocked: cannot add #$issue to project #$project_number; restore access and retry" 1
+    rows=$("$gh_bin" project item-list "$project_number" --owner "$owner" --limit 1000 --format json --jq "$query") ||
+      die "admission blocked: project write readback failed; retry #$issue without recreating the item" 1
   fi
+  [ "$rows" = "$url" ] || die "admission blocked: expected one project item for #$issue; verify project #$project_number and retry" 1
 }
 
 scaffold_local_artifacts() {
   local issue=$1 slug=$2 wi=$3
-  local wi_dir wi_file change_dir spec_dir today
+  local wi_dir wi_file change_dir spec_dir today path
 
   wi_dir="$worktree/factory/work-items"
   wi_file="$wi_dir/${wi}-${slug}.md"
@@ -131,6 +135,13 @@ scaffold_local_artifacts() {
   spec_dir="$change_dir/specs/$slug"
   today=$(date -u +%Y-%m-%d)
 
+  for path in "$wi_file" "$spec_dir"; do
+    while [ "$path" != "$worktree" ]; do
+      case "$path" in / | . | "") die "scaffold path escapes the worktree" 1 ;; esac
+      [ ! -L "$path" ] || die "scaffold path must not be a symlink" 1
+      path=$(dirname "$path")
+    done
+  done
   mkdir -p "$wi_dir" "$spec_dir"
 
   if [ ! -e "$wi_file" ]; then
@@ -141,7 +152,7 @@ scaffold_local_artifacts() {
 - **GitHub Issue**: \`#$issue\`
 - **OpenSpec Change**: [\`openspec/changes/$slug/\`](../../openspec/changes/$slug/proposal.md)
 - **Area**: \`TBD\`
-- **Target Branch**: \`feat/$slug\`
+- **Target Branch**: \`feat/issue-$issue-$slug\`
 
 ## Admission Prerequisite
 \`\`\`sh
@@ -215,7 +226,7 @@ EOF
 }
 
 run_stage_guard() {
-  local target=$1 slug=$2 code_score=$3 spec_score=$4
+  local target=$1 slug=$2 code_score=$3 spec_score=$4 issue=$5 repo=$6
   case "$target" in
     implement)
       [ -n "$slug" ] || die "advancing to 'implement' requires --slug <slug>" 2
@@ -225,18 +236,23 @@ run_stage_guard() {
       fi
       ;;
     score)
-      if ! (cd "$worktree" && bash -c "$gate_cmd"); then
-        die "quality guard failed: gate command failed" 1
+      if ! python3 -B "$top/scripts/factory-quality" gate --reuse --tree "$worktree" \
+        --repo "$repo" --issue "$issue" --slug "$slug"; then
+        die "quality guard failed: exact-commit full-gate evidence rejected" 1
       fi
       ;;
     handoff)
-      if [ -z "$code_score" ] || [ -z "$spec_score" ]; then
-        die "advancing to 'handoff' requires --code-score and --spec-score" 2
+      if [ -n "$code_score" ] || [ -n "$spec_score" ]; then
+        printf 'feature-pipeline: legacy numeric flags do not replace independent scorer evidence\n' >&2
       fi
-      score_passes "$code_score" || die "code-quality score '$code_score' is below 0.8" 1
-      score_passes "$spec_score" || die "spec-conformance score '$spec_score' is below 0.8" 1
+      python3 -B "$top/scripts/factory-quality" handoff --tree "$worktree" \
+        --repo "$repo" --issue "$issue" --slug "$slug" ||
+        die "quality guard failed: current-head independent scorer evidence rejected" 1
       ;;
     done)
+      python3 -B "${FACTORY_DELIVERY_BIN:-$top/scripts/factory-delivery}" "done" \
+        --tree "$worktree" --repo "$repo" --issue "$issue" --slug "$slug" ||
+        die "delivery guard failed: implementation and metadata must be merged on main" 1
       if ! (cd "$worktree" && "$openspec_bin" validate --all --strict --no-interactive); then
         die "archive guard failed: strict OpenSpec validation failed" 1
       fi
@@ -286,6 +302,161 @@ cmd_sync_labels() {
   done
 }
 
+checkpoint_marker='<!-- crust-factory-checkpoint:v1 '
+
+# Sets cp_id, cp_stage, cp_slug and cp_wi from the issue's checkpoint comment.
+# Only comments from repository collaborators or the Actions bot are trusted,
+# so an outside commenter cannot plant a forged identity.
+read_checkpoint() {
+  local issue=$1 repo=$2 rows line marker pattern candidate author trusted="" rc
+  cp_id="" cp_stage="" cp_slug="" cp_wi=""
+  rows=$("$gh_bin" api "repos/$repo/issues/$issue/comments" --paginate --jq \
+    '.[] | select((.author_association == "OWNER" or .author_association == "MEMBER" or .author_association == "COLLABORATOR" or .user.login == "github-actions[bot]") and (.body | contains("<!-- crust-factory-checkpoint:v1 "))) | "\(.id)\t\(.user.login)\t\(.body | capture("(?<m><!-- crust-factory-checkpoint:v1 [^>]*-->)").m)"') ||
+    die "cannot read checkpoint comments for #$issue" 1
+  [ "${#rows}" -le 1024 ] || die "checkpoint comment data exceeds limit for #$issue" 1
+  while IFS= read -r candidate; do
+    [ -n "$candidate" ] || continue
+    author=${candidate#*$'\t'}
+    author=${author%%$'\t'*}
+    rc=0
+    if [ "$author" != "github-actions[bot]" ]; then
+      (cmd_authorize --actor "$author" --repo "$repo") >/dev/null 2>&1 || rc=$?
+      # An unavailable lookup must not make an existing checkpoint look absent.
+      [ "$rc" -le 1 ] || die "cannot verify checkpoint author authority for #$issue; retry" 1
+    fi
+    if [ "$rc" -eq 0 ]; then
+      [ -z "$trusted" ] || die "issue #$issue has multiple checkpoint comments" 1
+      trusted="${candidate%%$'\t'*}"$'\t'"${candidate#*$'\t'*$'\t'}"
+    fi
+  done <<<"$rows"
+  line=$trusted
+  [ -n "$line" ] || return 0
+  cp_id=${line%%$'\t'*}
+  [[ "$cp_id" =~ ^[0-9]+$ ]] || die "invalid checkpoint comment id for #$issue" 1
+  marker=${line#*$'\t'}
+  pattern='^<!-- crust-factory-checkpoint:v1 issue=([0-9]+) stage=([a-z]+) slug=([a-z0-9-]+) wi=(WI-[0-9]+|-) -->$'
+  [[ "$marker" =~ $pattern ]] || die "malformed checkpoint for #$issue" 1
+  [ "${BASH_REMATCH[1]}" = "$issue" ] || die "checkpoint issue mismatch for #$issue" 1
+  cp_stage=${BASH_REMATCH[2]} cp_slug=${BASH_REMATCH[3]} cp_wi=${BASH_REMATCH[4]}
+  is_valid_stage "$cp_stage" || die "invalid checkpoint stage for #$issue" 1
+  [ "$cp_slug" != "-" ] || cp_slug=""
+  [ "$cp_wi" != "-" ] || cp_wi=""
+  if [ -n "$cp_slug" ]; then validate_slug "$cp_slug"; fi
+  if [ -n "$cp_wi" ]; then cp_wi=$(validate_wi "$cp_wi"); fi
+  return 0
+}
+
+local_checkpoint_path() {
+  printf '%s/.reports/factory/%s-%s.json\n' "$worktree" "${2//\//-}" "$1"
+}
+
+validate_local_checkpoint() {
+  local issue=$1 repo=$2 slug=$3 wi=$4 path
+  path=$(local_checkpoint_path "$issue" "$repo")
+  [ ! -L "$worktree/.reports" ] && [ ! -L "$worktree/.reports/factory" ] ||
+    die "local checkpoint directory must not be a symlink" 1
+  [ -e "$path" ] || return 0
+  [ ! -L "$path" ] || die "local checkpoint must not be a symlink" 1
+  [ "$(wc -c <"$path")" -le 65536 ] || die "local checkpoint exceeds 64 KiB" 1
+  python3 - "$path" "$top/scripts" <<'PY' || die "local checkpoint JSON is malformed" 1
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[2])
+from factorylib.evidence import load_result
+try:
+    value = load_result(Path(sys.argv[1]))
+    if not isinstance(value, dict) or type(value.get("version")) is not int:
+        sys.exit(1)
+except (ValueError, OSError):
+    sys.exit(1)
+PY
+  jq -e --arg repo "$repo" --arg issue "$issue" --arg slug "$slug" --arg wi "$wi" '
+    keys == ["comment_id","issue","repository","slug","stage","version","work_item"] and
+    .version == 1 and .repository == $repo and .issue == $issue and
+    (.stage | IN("triage","spec","implement","score","handoff","done","blocked")) and
+    (.comment_id | type == "string" and test("^[0-9]+$")) and
+    (.slug == "" or .slug == $slug) and (.work_item == "" or .work_item == $wi)
+  ' "$path" >/dev/null || die "local checkpoint is malformed or conflicts with remote identity; verify recovery state" 1
+}
+
+save_local_checkpoint() {
+  local issue=$1 repo=$2 stage=$3 slug=$4 wi=$5 path temp
+  path=$(local_checkpoint_path "$issue" "$repo")
+  [ ! -L "$worktree/.reports" ] && [ ! -L "$worktree/.reports/factory" ] &&
+    [ ! -L "$path" ] || die "unsafe local checkpoint path" 1
+  mkdir -p "$(dirname "$path")"
+  temp=$(mktemp "${path}.XXXXXX")
+  jq -n --arg repository "$repo" --arg issue "$issue" --arg stage "$stage" \
+    --arg slug "$slug" --arg wi "$wi" --arg id "$cp_id" \
+    '{version:1,repository:$repository,issue:$issue,stage:$stage,slug:$slug,work_item:$wi,comment_id:$id}' >"$temp"
+  chmod 600 "$temp"
+  mv "$temp" "$path"
+}
+
+# Creates the checkpoint comment once, then edits that same comment.
+write_checkpoint() {
+  local issue=$1 repo=$2 stage=$3 slug=$4 wi=$5 note=${6:-} branch="-" body
+  if [ -n "$slug" ]; then branch="feat/issue-$issue-$slug"; fi
+  body=$(cat <<EOF
+${checkpoint_marker}issue=$issue stage=$stage slug=${slug:--} wi=${wi:--} -->
+### Crust Feature Pipeline
+
+- **Issue**: \`#$issue\`
+- **Stage**: \`$stage\`
+- **Slug**: \`${slug:-unassigned}\`
+- **Work Item**: \`${wi:-unassigned}\`
+- **Branch**: \`$branch\`
+${note:+- **Last transition**: $note}
+
+Stage completion requires controller-verified evidence: \`factory-intake\`, the
+full gate on the current commit, both scorers, current-head review, protected
+merge, and finalized work-item metadata on main.
+EOF
+)
+  if [ -n "$cp_id" ]; then
+    "$gh_bin" api --method PATCH "repos/$repo/issues/comments/$cp_id" -f "body=$body" >/dev/null ||
+      die "checkpoint update failed for #$issue; remote state unverified" 1
+  else
+    "$gh_bin" issue comment "$issue" --repo "$repo" --body "$body" >/dev/null ||
+      die "checkpoint creation failed for #$issue; remote state unverified" 1
+  fi
+}
+
+# Public writing commands enforce the same maintainer policy as the workflow,
+# so repository write access alone cannot admit or advance work.
+authorized_repo=""
+require_maintainer() {
+  local repo=$1 actor=${FACTORY_ACTOR:-${GITHUB_ACTOR:-}}
+  [ "$authorized_repo" != "$repo" ] || return 0
+  if [ -z "$actor" ]; then
+    actor=$("$gh_bin" api user --jq .login) || die "cannot resolve the effective forge actor" 1
+  fi
+  (cmd_authorize --actor "$actor" --repo "$repo") >/dev/null ||
+    die "actor '$actor' is not a maintainer; no factory mutation" 1
+  authorized_repo=$repo
+}
+
+require_open_issue() {
+  local issue=$1 repo=$2 value
+  value=$("$gh_bin" api "repos/$repo/issues/$issue" --jq '"\(.state)\t\(.pull_request != null)"') ||
+    die "cannot read issue #$issue state" 1
+  [ "$value" = $'open\tfalse' ] || die "#$issue is not an open issue; admission requires an open issue" 1
+}
+
+existing_wi_for_issue() {
+  local issue=$1 f base found=""
+  shopt -s nullglob
+  for f in "$worktree"/factory/work-items/WI-[0-9]*-*.md; do
+    if grep -Fq -- "- **GitHub Issue**: \`#$issue\`" "$f"; then
+      base=$(basename "$f")
+      [ -z "$found" ] || die "issue #$issue has multiple work items" 1
+      found=${base%.md}
+    fi
+  done
+  shopt -u nullglob
+  printf '%s\n' "$found"
+}
+
 cmd_start() {
   local repo=$default_repo issue="" slug="" wi="" apply_label=0 scaffold=0
   while [ "$#" -gt 0 ]; do
@@ -332,28 +503,74 @@ cmd_start() {
   if [ -n "$slug" ]; then
     validate_slug "$slug"
   fi
-  if [ "$scaffold" -eq 1 ] && [ -z "$slug" ]; then
-    die "--scaffold requires --slug <slug>" 2
-  fi
-
+  require_maintainer "$repo"
+  require_open_issue "$issue" "$repo"
   local labels
   labels=$(fetch_issue_labels "$issue" "$repo")
 
-  if ! has_label "$labels" "feature-pipeline"; then
-    if [ "$apply_label" -eq 1 ]; then
-      :
-    else
-      die "issue #$issue does not carry 'feature-pipeline' label (pass --apply-label to add it)" 1
-    fi
+  if ! has_label "$labels" "feature-pipeline" && [ "$apply_label" -ne 1 ]; then
+    die "issue #$issue does not carry 'feature-pipeline' label (pass --apply-label to add it)" 1
   fi
 
   local stage_lines current_stage=""
   stage_lines=$(extract_stage_labels "$labels")
   if [ -n "$stage_lines" ]; then
-    current_stage=${stage_lines%%$'\n'*}
-    current_stage=${current_stage#stage:}
+    [ "$stage_lines" = "${stage_lines%%$'\n'*}" ] || die "issue #$issue has multiple stage:* labels" 1
+    current_stage=${stage_lines#stage:}
+    is_valid_stage "$current_stage" || die "issue #$issue has invalid stage label '$current_stage'" 1
   fi
 
+  # Identity is decided before any write so a conflicting replay changes nothing.
+  read_checkpoint "$issue" "$repo"
+  if [ -n "$cp_stage" ] && [ "$cp_stage" != "${current_stage:-triage}" ]; then
+    die "checkpoint stage disagrees with labels for #$issue; verify remote state before recovery" 1
+  fi
+  if [ -n "$cp_slug" ] && [ -n "$slug" ] && [ "$slug" != "$cp_slug" ]; then
+    die "issue #$issue is already bound to slug '$cp_slug'" 1
+  fi
+  slug=${slug:-$cp_slug}
+  local existing local_wi="" local_slug="" f
+  existing=$(existing_wi_for_issue "$issue")
+  if [ -n "$existing" ]; then
+    [[ "$existing" =~ ^(WI-[0-9]+)-([a-z0-9][a-z0-9-]*)$ ]] || die "malformed local work-item name for #$issue" 1
+    local_wi=${BASH_REMATCH[1]}
+    local_slug=${BASH_REMATCH[2]}
+    [ -z "$slug" ] || [ "$slug" = "$local_slug" ] || die "local work-item slug conflict for #$issue" 1
+    [ -z "$wi" ] || [ "$wi" = "$local_wi" ] || die "local work-item identity conflict for #$issue" 1
+    [ -z "$cp_wi" ] || [ "$cp_wi" = "$local_wi" ] || die "checkpoint work-item identity conflict for #$issue" 1
+    slug=${slug:-$local_slug}
+  fi
+  if [ -z "$wi" ]; then
+    wi=${cp_wi:-$local_wi}
+  elif [ -n "$cp_wi" ] && [ "$wi" != "$cp_wi" ]; then
+    die "issue #$issue is already bound to work item '$cp_wi'" 1
+  fi
+  if [ "$scaffold" -eq 1 ] && [ -z "$slug" ]; then
+    die "--scaffold requires --slug <slug>" 2
+  fi
+  if [ "$scaffold" -eq 1 ] && [ -z "$wi" ]; then wi=$(next_wi_id); fi
+  if [ -n "$wi" ]; then
+    for f in "$worktree/factory/work-items/$wi-"*.md; do
+      [ -e "$f" ] || continue
+      if [ "$(basename "$f")" != "$wi-$slug.md" ] ||
+        ! grep -Fq -- "- **GitHub Issue**: \`#$issue\`" "$f"; then
+        die "work item '$wi' is already owned by another identity" 1
+      fi
+    done
+  fi
+
+  if [ "$scaffold" -eq 1 ]; then
+    # A slug names one OpenSpec change, so it cannot be shared by two issues.
+    for f in "$worktree"/factory/work-items/WI-*-"$slug".md; do
+      [ -e "$f" ] || continue
+      [[ "$(basename "$f")" =~ ^WI-[0-9]+-"$slug"\.md$ ]] || continue
+      grep -Fq -- "- **GitHub Issue**: \`#$issue\`" "$f" ||
+        die "slug '$slug' is already owned by another issue" 1
+    done
+  fi
+
+  validate_local_checkpoint "$issue" "$repo" "$slug" "$wi"
+  sync_project_item "$issue" "$repo"
   local to_add=()
   if ! has_label "$labels" "feature-pipeline"; then
     to_add+=("feature-pipeline")
@@ -366,7 +583,11 @@ cmd_start() {
   if [ "${#to_add[@]}" -gt 0 ]; then
     local add_csv
     add_csv=$(IFS=','; printf '%s' "${to_add[*]}")
-    "$gh_bin" issue edit "$issue" --repo "$repo" --add-label "$add_csv" >/dev/null
+    "$gh_bin" issue edit "$issue" --repo "$repo" --add-label "$add_csv" >/dev/null ||
+      die "admission label write failed for #$issue; retry" 1
+    labels=$(fetch_issue_labels "$issue" "$repo")
+    has_label "$labels" "feature-pipeline" && [ "$(extract_stage_labels "$labels")" = "stage:$current_stage" ] ||
+      die "admission label readback disagrees for #$issue; verify remote state and retry" 1
   fi
 
   if [ "$scaffold" -eq 1 ]; then
@@ -376,31 +597,14 @@ cmd_start() {
     scaffold_local_artifacts "$issue" "$slug" "$wi"
   fi
 
-  local meta_lines=""
-  if [ -n "$slug" ]; then
-    meta_lines+="- **Slug**: \`$slug\`"$'\n'
+  if [ -z "$cp_id" ] || [ "$cp_stage" != "$current_stage" ] || [ "$cp_slug" != "$slug" ] || [ "$cp_wi" != "$wi" ]; then
+    write_checkpoint "$issue" "$repo" "$current_stage" "$slug" "$wi"
+    read_checkpoint "$issue" "$repo"
+    [ "$cp_stage" = "$current_stage" ] && [ "$cp_slug" = "$slug" ] && [ "$cp_wi" = "$wi" ] ||
+      die "checkpoint write readback disagrees with admission; retry after verifying remote state" 1
   fi
-  if [ -n "$wi" ]; then
-    meta_lines+="- **Work Item**: \`$wi\`"$'\n'
-  fi
 
-  local comment
-  comment=$(cat <<EOF
-### Crust Feature Pipeline
-
-- **Issue**: \`#$issue\`
-- **Stage**: \`$current_stage\`
-${meta_lines}
-- [x] \`triage\` — classify scope and OpenSpec slug
-- [ ] \`spec\` — pass \`scripts/factory-intake <slug>\`
-- [ ] \`implement\` — pass \`scripts/in-container --no-fetch just gate\`
-- [ ] \`score\` — \`code-quality >= 0.8\` and \`spec-conformance >= 0.8\`
-- [ ] \`handoff\` — pass \`scripts/openspec validate --all --strict\`
-EOF
-)
-  "$gh_bin" issue comment "$issue" --repo "$repo" --body "$comment" >/dev/null
-
-  sync_project_item "$issue" "$repo"
+  save_local_checkpoint "$issue" "$repo" "$current_stage" "$slug" "$wi"
   printf 'started #%s (stage:%s)\n' "$issue" "$current_stage"
 }
 
@@ -503,6 +707,8 @@ cmd_advance() {
   [ -n "$issue" ] || die "advance requires <issue>" 2
   [ -n "$target" ] || die "advance requires --to <stage>" 2
   is_valid_stage "$target" || die "invalid target stage: $target" 2
+  if [ -n "$slug" ]; then validate_slug "$slug"; fi
+  require_maintainer "$repo"
 
   local labels stage_lines current_count=0 current="" line remove_csv=""
   labels=$(fetch_issue_labels "$issue" "$repo")
@@ -525,16 +731,62 @@ cmd_advance() {
   if [ "$current_count" -gt 1 ]; then
     die "issue #$issue has multiple stage:* labels ($remove_csv)" 1
   fi
+  is_valid_stage "$current" || die "issue #$issue has an invalid active stage" 1
 
+  read_checkpoint "$issue" "$repo"
+  if [ -n "$cp_slug" ]; then
+    [ -z "$slug" ] || [ "$slug" = "$cp_slug" ] || die "checkpoint slug conflict for #$issue" 1
+    slug=${slug:-$cp_slug}
+  fi
+  if [ "$current" = "$target" ]; then
+    [ -n "$cp_id" ] || die "same-stage replay requires matching verified checkpoint" 1
+    if [ "$cp_stage" != "$target" ]; then
+      case "$cp_stage:$target" in
+        triage:spec | spec:implement | implement:score | score:handoff | handoff:done)
+          run_stage_guard "$target" "$slug" "$code_score" "$spec_score" "$issue" "$repo"
+          ;;
+        score:implement)
+          [ -n "${reason//[[:space:]]/}" ] || die "revision recovery requires --reason" 2
+          run_stage_guard "$target" "$slug" "$code_score" "$spec_score" "$issue" "$repo"
+          ;;
+        blocked:triage | blocked:spec | blocked:implement | blocked:score | blocked:handoff)
+          [ -n "${reason//[[:space:]]/}" ] || die "leaving 'blocked' requires non-empty --reason" 2
+          run_stage_guard "$target" "$slug" "$code_score" "$spec_score" "$issue" "$repo"
+          ;;
+        done:*) die "done is terminal" 1 ;;
+        *:blocked)
+          [ -n "${reason//[[:space:]]/}" ] || die "blocked recovery requires --reason" 2
+          ;;
+        *) die "checkpoint does not describe a valid partial transition" 1 ;;
+      esac
+      write_checkpoint "$issue" "$repo" "$target" "$slug" "$cp_wi" \
+        "$cp_stage -> $target (recovered partial transition)${reason:+ | reason: $reason}"
+      read_checkpoint "$issue" "$repo"
+      [ "$cp_stage" = "$target" ] || die "recovered checkpoint remains unverified" 1
+      labels=$(fetch_issue_labels "$issue" "$repo")
+      [ "$(extract_stage_labels "$labels")" = "stage:$target" ] ||
+        die "stage changed during checkpoint recovery" 1
+      save_local_checkpoint "$issue" "$repo" "$target" "$slug" "$cp_wi"
+      printf 'recovered #%s at stage:%s\n' "$issue" "$target"
+      return 0
+    fi
+    if [ "$target" != "blocked" ]; then
+      run_stage_guard "$target" "$slug" "$code_score" "$spec_score" "$issue" "$repo"
+    fi
+    printf 'replayed #%s at stage:%s\n' "$issue" "$target"
+    return 0
+  fi
+  [ -z "$cp_stage" ] || [ "$cp_stage" = "$current" ] ||
+    die "checkpoint stage conflicts with active labels; recover the partial transition first" 1
   [ "$current" != "done" ] || die "issue #$issue is already at terminal stage 'done'" 1
-  [ "$current" != "$target" ] || die "issue #$issue is already at stage '$target'" 1
 
   if [ "$target" = "blocked" ]; then
     [ -n "${reason//[[:space:]]/}" ] || die "transitioning to 'blocked' requires non-empty --reason" 2
   elif [ "$current" = "blocked" ]; then
+    [ -n "${reason//[[:space:]]/}" ] || die "leaving 'blocked' requires non-empty --reason" 2
     case "$target" in
       triage | spec | implement | score | handoff)
-        run_stage_guard "$target" "$slug" "$code_score" "$spec_score"
+        run_stage_guard "$target" "$slug" "$code_score" "$spec_score" "$issue" "$repo"
         ;;
       *)
         die "invalid transition from 'blocked' to '$target'" 1
@@ -545,19 +797,19 @@ cmd_advance() {
       triage:spec)
         ;;
       spec:implement)
-        run_stage_guard "implement" "$slug" "$code_score" "$spec_score"
+        run_stage_guard "implement" "$slug" "$code_score" "$spec_score" "$issue" "$repo"
         ;;
       implement:score)
-        run_stage_guard "score" "$slug" "$code_score" "$spec_score"
+        run_stage_guard "score" "$slug" "$code_score" "$spec_score" "$issue" "$repo"
         ;;
       score:implement)
         [ -n "${reason//[[:space:]]/}" ] || die "transitioning 'score -> implement' requires non-empty --reason" 2
         ;;
       score:handoff)
-        run_stage_guard "handoff" "$slug" "$code_score" "$spec_score"
+        run_stage_guard "handoff" "$slug" "$code_score" "$spec_score" "$issue" "$repo"
         ;;
       handoff:done)
-        run_stage_guard "done" "$slug" "$code_score" "$spec_score"
+        run_stage_guard "done" "$slug" "$code_score" "$spec_score" "$issue" "$repo"
         ;;
       *)
         die "invalid transition: '$current' -> '$target'" 1
@@ -565,14 +817,12 @@ cmd_advance() {
     esac
   fi
 
+  sync_project_item "$issue" "$repo"
   "$gh_bin" issue edit "$issue" --repo "$repo" \
     --remove-label "$remove_csv" \
-    --add-label "stage:$target" >/dev/null
+    --add-label "stage:$target" >/dev/null || die "stage label write failed for #$issue; retry" 1
 
-  local comment="Pipeline stage: \`stage:$current\` -> \`stage:$target\`"
-  if [ -n "$slug" ]; then
-    comment="$comment | slug: \`$slug\`"
-  fi
+  local comment="$current -> $target"
   if [ -n "$code_score" ] && [ -n "$spec_score" ]; then
     comment="$comment | scores: code=$code_score, spec=$spec_score"
   fi
@@ -580,8 +830,13 @@ cmd_advance() {
     comment="$comment | reason: $reason"
   fi
 
-  "$gh_bin" issue comment "$issue" --repo "$repo" --body "$comment" >/dev/null
-  sync_project_item "$issue" "$repo"
+  write_checkpoint "$issue" "$repo" "$target" "$slug" "$cp_wi" "$comment"
+  read_checkpoint "$issue" "$repo"
+  [ "$cp_stage" = "$target" ] || die "stage checkpoint write is unverified; recover #$issue" 1
+  labels=$(fetch_issue_labels "$issue" "$repo")
+  [ "$(extract_stage_labels "$labels")" = "stage:$target" ] ||
+    die "stage label write is unverified; recover #$issue" 1
+  save_local_checkpoint "$issue" "$repo" "$target" "$slug" "$cp_wi"
   printf 'advanced #%s: %s -> %s\n' "$issue" "$current" "$target"
 }
 
@@ -636,10 +891,19 @@ cmd_run() {
   [ -n "$issue" ] || die "run requires <issue>" 2
   [ -n "$slug" ] || die "run requires --slug <slug>" 2
   validate_slug "$slug"
+  require_maintainer "$repo"
 
   local labels stage_lines current=""
   labels=$(fetch_issue_labels "$issue" "$repo")
   stage_lines=$(extract_stage_labels "$labels")
+  [ "$stage_lines" = "${stage_lines%%$'\n'*}" ] || die "issue #$issue has multiple stage:* labels" 1
+  # Invalid state is rejected before any board write.
+  if [ -n "$stage_lines" ]; then
+    is_valid_stage "${stage_lines#stage:}" || die "issue #$issue has invalid stage label '$stage_lines'" 1
+  fi
+  read_checkpoint "$issue" "$repo"
+  [ -z "$cp_slug" ] || [ "$cp_slug" = "$slug" ] || die "issue #$issue is already bound to slug '$cp_slug'" 1
+  sync_project_item "$issue" "$repo"
 
   if [ -z "$stage_lines" ]; then
     local start_args=("$issue" --slug "$slug" --repo "$repo")
@@ -654,6 +918,11 @@ cmd_run() {
   else
     current=${stage_lines%%$'\n'*}
     current=${current#stage:}
+    if [ -n "$cp_stage" ] && [ "$cp_stage" != "$current" ] && [ "$current" != "blocked" ]; then
+      # A label written before its checkpoint is completed before moving on.
+      cmd_advance "$issue" --to "$current" --slug "$slug" --repo "$repo" \
+        --reason "run resumed a partial transition"
+    fi
   fi
 
   case "$current" in
@@ -817,6 +1086,39 @@ cmd_audit_labels() {
   printf 'audit-labels: OK (%d issue(s) compliant)\n' "$checked"
 }
 
+# Read-only: admission must be decided before any label, comment, or board write.
+cmd_authorize() {
+  local repo=$default_repo actor="" perm
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --actor)
+        [ "$#" -ge 2 ] || die "--actor requires a value" 2
+        actor=$2
+        shift 2
+        ;;
+      --repo)
+        [ "$#" -ge 2 ] || die "--repo requires a value" 2
+        repo=$2
+        shift 2
+        ;;
+      -h | --help)
+        usage
+        return 0
+        ;;
+      *)
+        die "unknown option for authorize: $1" 2
+        ;;
+    esac
+  done
+  [[ "$actor" =~ ^[A-Za-z0-9][A-Za-z0-9-]*(\[bot\])?$ ]] || die "actor '$actor' is not authorized" 1
+  perm=$("$gh_bin" api "repos/$repo/collaborators/$actor/permission" --jq .permission 2>/dev/null) ||
+    die "actor '$actor' is not authorized (permission unavailable)" 3
+  case "$perm" in
+    admin | maintain | write) printf 'authorized %s (%s)\n' "$actor" "$perm" ;;
+    *) die "actor '$actor' is not authorized (permission: ${perm:-none})" 1 ;;
+  esac
+}
+
 main() {
   if [ "$#" -lt 1 ]; then
     usage >&2
@@ -825,12 +1127,38 @@ main() {
   local cmd=$1
   shift
   case "$cmd" in
+    start | advance | run)
+      local lock_repo=$default_repo lock_issue=""
+      local lock_args=("$@") index=0
+      while [ "$index" -lt "${#lock_args[@]}" ]; do
+        case "${lock_args[$index]}" in
+          --repo)
+            index=$((index + 1))
+            lock_repo=${lock_args[$index]:-}
+            ;;
+          --slug | --wi | --to | --reason | --code-score | --spec-score)
+            index=$((index + 1))
+            ;;
+          -*) ;;
+          *)
+            [ -n "$lock_issue" ] || lock_issue=$(normalize_issue "${lock_args[$index]}")
+            ;;
+        esac
+        index=$((index + 1))
+      done
+      if [ -n "$lock_issue" ]; then
+        factory_issue_lock "$lock_repo" "$lock_issue"
+      fi
+      ;;
+  esac
+  case "$cmd" in
     sync-labels) cmd_sync_labels "$@" ;;
     start) cmd_start "$@" ;;
     status) cmd_status "$@" ;;
     advance) cmd_advance "$@" ;;
     run) cmd_run "$@" ;;
     audit-labels) cmd_audit_labels "$@" ;;
+    authorize) cmd_authorize "$@" ;;
     -h | --help) usage ;;
     *)
       usage >&2

@@ -1,0 +1,348 @@
+"""Protected two-PR delivery through the public controller entry point."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import unittest
+
+from test_factory_controller import FactoryControllerTests
+from test_factory_worker import ROOT
+
+
+class FactoryDeliveryTests(FactoryControllerTests):
+    def setUp(self):
+        super().setUp()
+        policy = self.tree / "factory/runtime-policy.json"
+        settings = json.loads(policy.read_text())
+        settings["external_wait_seconds"] = 1
+        policy.write_text(json.dumps(settings))
+        work = self.tree / "factory/work-items/WI-1001-issue-1001.md"
+        work.parent.mkdir(parents=True, exist_ok=True)
+        work.write_text("- **Status**: `handoff`\n- **GitHub Issue**: `#1001`\n"
+                        "- **Target Branch**: `feat/issue-1001-issue-1001`\n")
+        archive = self.tree / "openspec/changes/archive/2026-12-16-issue-1001"
+        archive.mkdir(parents=True)
+        (archive / "proposal.md").write_text("Archived fixture.\n")
+        (self.tree / "openspec/specs/core").mkdir(parents=True)
+        (self.tree / "openspec/specs/core/spec.md").write_text("Living specification fixture.\n")
+        hooks = self.tree / "scripts/install-hooks"
+        hooks.parent.mkdir(exist_ok=True)
+        hooks.write_text("#!/bin/sh\nexit 0\n")
+        hooks.chmod(0o755)
+        subprocess.run(["git", "-C", str(self.tree), "add", "."], check=True)
+        tree = subprocess.check_output(["git", "-C", str(self.tree), "write-tree"], text=True).strip()
+        body = (f"tree {tree}\nparent {self.head}\nauthor Fixture <fixture@example.test> 0 +0000\n"
+                "committer Fixture <fixture@example.test> 0 +0000\n\nhandoff fixture\n")
+        self.head = subprocess.check_output(
+            ["git", "-C", str(self.tree), "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=body, text=True).strip()
+        subprocess.run(["git", "-C", str(self.tree), "update-ref", "refs/heads/main", self.head], check=True)
+        self.remote = self.directory / "remote.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.tree), str(self.remote)], check=True)
+        (self.directory / "forge-state.json").write_text(json.dumps({
+            "labels": [{"name": "feature-pipeline"}, {"name": "stage:handoff"}],
+            "comments": [], "items": [], "prs": [], "closed": False}))
+        clauses = """
+elif args[:2] == ['pr','list']:
+    branch = args[args.index('--head')+1]
+    value = [pr for pr in state['prs'] if pr['headRefName'] == branch]
+elif args[:2] == ['pr','create']:
+    branch = args[args.index('--head')+1]
+    head = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),
+                                    'rev-parse',branch], text=True).strip()
+    pr = {'number':len(state['prs'])+80, 'headRefName':branch, 'headRefOid':head,
+          'baseRefName':'main','isDraft':False,'state':'OPEN','mergedAt':None,
+          'mergeCommit':None,'body':args[args.index('--body')+1],
+          'title':args[args.index('--title')+1],
+          'url':'https://github.com/LesserLasagna/Crust/pull/80'}
+    state['prs'].append(pr)
+    value = pr
+elif args[:2] == ['pr','view']:
+    value = dict(next(pr for pr in state['prs'] if pr['number'] == int(args[2])))
+    if (root/'changed-head').exists(): value['headRefOid'] = 'b'*40
+elif args[:2] == ['pr','merge']:
+    pr = next(pr for pr in state['prs'] if pr['number'] == int(args[2]))
+    if (root/'deny-merge').exists() or (root/'deny-metadata').exists() and pr['headRefName'].startswith('meta/'): sys.exit(1)
+    expected = args[args.index('--match-head-commit')+1]
+    if expected != pr['headRefOid']: sys.exit(1)
+    subprocess.run(['git','--git-dir',str(root/'remote.git'),'update-ref',
+                    'refs/heads/main',expected],check=True)
+    pr.update(state='MERGED',mergedAt='2026-12-16T00:00:00Z',mergeCommit={'oid':expected})
+elif args[:2] == ['issue','close']:
+    state['closed'] = True
+elif args[:3] == ['auth','setup-git']:
+    pass
+elif args[0] == 'api' and '/rules/branches/main' in args[1]:
+    value = [
+        {'type':'pull_request','parameters':{'required_review_thread_resolution':True,
+                                           'allowed_merge_methods':['squash']}},
+        {'type':'required_status_checks','parameters':{
+            'strict_required_status_checks_policy':True,
+            'required_status_checks':[{'context':'gate'}]}}]
+elif args[0] == 'api' and '/commits/' in args[1] and '/check-runs' in args[1]:
+    if (root/'cancel-wait').exists(): os.kill(os.getppid(), signal.SIGTERM)
+    if (root/'move-main-always').exists() or (root/'move-main').exists() and not (root/'main-moved').exists():
+        remote = str(root/'remote.git')
+        parent = subprocess.check_output(['git','--git-dir',remote,'rev-parse','main'],text=True).strip()
+        tree = subprocess.check_output(['git','--git-dir',remote,'rev-parse','main^{tree}'],text=True).strip()
+        count = int((root/'main-moved').read_text())+1 if (root/'main-moved').exists() else 1
+        body = ('tree '+tree+'\\nparent '+parent+'\\nauthor Fixture <fixture@example.test> 0 +0000\\n'
+                'committer Fixture <fixture@example.test> 0 +0000\\n\\nmove main '+str(count)+'\\n')
+        head = subprocess.check_output(['git','--git-dir',remote,'hash-object','-t','commit','-w','--stdin'],
+                                       input=body,text=True).strip()
+        subprocess.run(['git','--git-dir',remote,'update-ref','refs/heads/main',head],check=True)
+        (root/'main-moved').write_text(str(count))
+    value = {'check_runs':[{'name':'gate','status':'completed','conclusion':
+        'skipped' if (root/'skipped-ci').exists() else 'success',
+        'head_sha':args[1].split('/commits/')[1].split('/')[0],
+        'app':{'slug':'github-actions'}}]}
+elif args[0] == 'api' and '/commits/' in args[1] and '/status' in args[1]:
+    value = {'statuses':[]}
+elif args[:2] == ['api','graphql']:
+    value = {'data':{'repository':{'pullRequest':{
+        'reviewThreads':{'pageInfo':{'hasNextPage':False},'nodes':
+            [{'isResolved':False}] if (root/'unresolved-thread').exists() else []}}}}}
+elif args[0] == 'api' and '/jobs?' in args[1]:
+    value = {'jobs':[{'status':'completed','conclusion':'success','steps':[
+        {'name':name,'status':'completed','conclusion':
+            'skipped' if (root/'skipped-review').exists() else 'success'}
+        for name in ('Run Droid Auto Review','Verify the pinned review environment')]}]}
+elif args[0] == 'api' and '/actions/runs/' in args[1]:
+    value = {'status':'completed','conclusion':'success','event':'pull_request',
+             'head_sha':'b'*40 if (root/'stale-review').exists() else state['review_head'],
+             'path':'.github/workflows/droid-review.yml',
+             'run_attempt':1,'pull_requests':[{'number':state['review_pr']}]}
+elif args[0] == 'api' and '/compare/' in args[1]:
+    value = {'status':'ahead'}
+elif args[0] == 'api' and '/branches/main' in args[1]:
+    value = {'commit':{'sha':subprocess.check_output(
+        ['git','--git-dir',str(root/'remote.git'),'rev-parse','main'],text=True).strip()}}
+elif args[0] == 'api' and '/contents/' in args[1]:
+    import base64
+    file = args[1].split('/contents/')[1].split('?')[0]
+    content = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),'show','main:'+file])
+    value = {'encoding':'base64','content':base64.b64encode(content).decode()}
+else:
+    sys.exit(1)
+"""
+        source = self.forge.read_text().replace("else:\n    sys.exit(1)\n", clauses)
+        source = source.replace("value = {}\n", """value = {}
+for pr in state['prs']:
+    if pr['state'] == 'OPEN':
+        pr['headRefOid'] = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),
+                                                   'rev-parse',pr['headRefName']],text=True).strip()
+""")
+        source = source.replace(
+            "value = state['comments']",
+            """if '/issues/1001/' in args[1]:
+        value = state['comments']
+    else:
+        pr = next(pr for pr in state['prs'] if pr['number'] == int(args[1].split('/issues/')[1].split('/')[0]))
+        head = pr['headRefOid']
+        state['review_head'] = head
+        state['review_pr'] = pr['number']
+        summary = {'head':head,'findings':[]}
+        body = ('<!-- droid-review-summary:v1 -->\\n'
+                '<!-- droid-review-state:v1 '+json.dumps(summary)+' -->\\n'
+                'Code review: no findings.\\nSecurity review: no findings.\\n'
+                '<!-- droid-review-completed:v1 head='+head+' run=7 attempt=1 -->')
+        if (root/'missing-security').exists(): body = body.replace('Security review: no findings.','')
+        value = [{'user':{'login':'untrusted' if (root/'forged-review').exists() else 'github-actions[bot]'},'body':body}]"""
+        )
+        self.forge.write_text(source)
+        git = self.directory / "git"
+        git.write_text(f"""#!/usr/bin/env python3
+import json,os,pathlib,subprocess,sys
+root=pathlib.Path(__file__).parent
+args=sys.argv[1:]
+with (root/'git-calls.jsonl').open('a') as stream: stream.write(json.dumps(args)+'\\n')
+real={shutil.which('git')!r}
+if args[0] == 'push' and (root/'deny-push').exists(): sys.exit(1)
+if args[:3] == ['remote','set-url','origin']:
+    args[3]=str(root/'remote.git')
+if args[-2:] in (['var','GIT_AUTHOR_IDENT'], ['var','GIT_COMMITTER_IDENT']):
+    print('Fixture <fixture@example.test> 0 +0000')
+    sys.exit(0)
+if args[0] == 'commit' or args[:2] == ['merge','--no-edit']:
+    tree=subprocess.check_output([real,'write-tree'],text=True).strip()
+    parent=subprocess.check_output([real,'rev-parse','HEAD'],text=True).strip()
+    body=('tree '+tree+'\\nparent '+parent+'\\nauthor Fixture <fixture@example.test> 0 +0000\\n'
+          'committer Fixture <fixture@example.test> 0 +0000\\n\\nfixture commit\\n')
+    if args[0] == 'merge':
+        other=subprocess.check_output([real,'rev-parse',args[2]],text=True).strip()
+        body=body.replace('\\nauthor ', '\\nparent '+other+'\\nauthor ',1)
+    head=subprocess.check_output([real,'hash-object','-t','commit','-w','--stdin'],input=body,text=True).strip()
+    subprocess.run([real,'update-ref','HEAD',head],check=True)
+    sys.exit(0)
+os.execv(real,[real,*args])
+""")
+        git.chmod(0o755)
+        self.env["FACTORY_GIT_BIN"] = str(git)
+        self.env["FACTORY_REMOTE_URL"] = str(self.remote)
+        for name, body in (("gate", "printf 'gate: PASSED, every step ran\\n'"),
+                           ("openspec", "exit 0")):
+            path = self.directory / name
+            path.write_text("#!/bin/sh\n" + body + "\n")
+            path.chmod(0o755)
+            self.env["FACTORY_GATE_CMD" if name == "gate" else "FACTORY_OPENSPEC_BIN"] = str(path)
+
+    def delivers_two_protected_prs_before_closing_the_issue(self):
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
+        self.assertIn({"name": "stage:done"}, state["labels"])
+        for pr in state["prs"]:
+            self.assertNotRegex(pr["body"].lower(), r"(closes|fixes|resolves)\s+#1001")
+        calls = list(map(json.loads, (self.directory / "forge-calls.jsonl").read_text().splitlines()))
+        merges = [call for call in calls if call[:2] == ["pr", "merge"]]
+        self.assertEqual(len(merges), 2)
+        for call in merges:
+            self.assertIn("--squash", call)
+            self.assertIn("--match-head-commit", call)
+            self.assertNotIn("--admin", call)
+        git_calls = list(map(json.loads, (self.directory / "git-calls.jsonl").read_text().splitlines()))
+        self.assertFalse(any("--force" in call or "--force-with-lease" in call for call in git_calls))
+        self.assertFalse(any(call[0] == "push" and "HEAD:main" in call for call in git_calls))
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertEqual(len(state["prs"]), 2)
+        self.assertEqual((self.tree / "README.md").read_text(), "Worker fixture.\n")
+
+    def rejects_skipped_ci_missing_security_and_protection_failure(self):
+        for marker in ("skipped-ci", "missing-security", "skipped-review", "deny-merge",
+                       "changed-head", "unresolved-thread", "stale-review", "forged-review"):
+            with self.subTest(marker=marker):
+                flag = self.directory / marker
+                flag.touch()
+                result = self.controller()
+                self.assertNotEqual(result.returncode, 0)
+                state = json.loads((self.directory / "forge-state.json").read_text())
+                self.assertFalse(state["closed"])
+                self.assertNotIn({"name": "stage:done"}, state["labels"])
+                self.assertTrue(all(pr["state"] == "OPEN" for pr in state["prs"]))
+                self.assertEqual(len(state["prs"]), 1)
+                flag.unlink()
+
+    def cancels_during_external_wait_without_merge_or_completion(self):
+        (self.directory / "cancel-wait").touch()
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cancelled", result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertFalse(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["OPEN"])
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertIn("cancelled", report["checkpoint"]["blocker"])
+
+    def revalidates_new_heads_after_normal_main_integration(self):
+        (self.directory / "move-main").touch()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        self.assertNotEqual(state["prs"][0]["headRefOid"], self.head)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        heads = {call["context"]["head"] for call in calls}
+        self.assertIn(self.head, heads)
+        self.assertIn(state["prs"][0]["headRefOid"], heads)
+        git_calls = list(map(json.loads, (self.directory / "git-calls.jsonl").read_text().splitlines()))
+        self.assertIn(["merge", "--no-edit", "origin/main"], git_calls)
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["main_refresh"], 1)
+
+    def exhausts_main_refresh_budget_without_merging_or_closing(self):
+        (self.directory / "move-main-always").touch()
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("main-refresh budget exhausted", result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertFalse(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["OPEN"])
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["main_refresh"], 3)
+
+    def exhausts_persisted_revision_budget_without_later_worker_launches(self):
+        (self.directory / "mode").write_text("revision-loop")
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        state["labels"] = [{"name":"feature-pipeline"}, {"name":"stage:score"}]
+        (self.directory / "forge-state.json").write_text(json.dumps(state))
+        intake = self.directory / "intake"
+        intake.write_text("#!/bin/sh\nexit 0\n")
+        intake.chmod(0o755)
+        self.env["FACTORY_INTAKE_BIN"] = str(intake)
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("revision budget exhausted", result.stderr)
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 3)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 3)
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("revision budget exhausted", result.stderr)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 3)
+
+    def mutation_failure(self, marker):
+        (self.directory / marker).touch()
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertFalse(state["closed"])
+        self.assertNotIn({"name":"stage:done"}, state["labels"])
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertTrue(report["checkpoint"]["blocker"])
+        (self.directory / marker).unlink()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertEqual(len(state["prs"]), 2)
+        self.assertTrue(state["closed"])
+
+    def recovers_checkpoint_failure_without_duplicate_delivery(self):
+        self.mutation_failure("fail-checkpoint")
+
+    def recovers_comment_failure_without_duplicate_delivery(self):
+        self.mutation_failure("fail-comment")
+
+    def recovers_label_failure_without_duplicate_delivery(self):
+        self.mutation_failure("fail-label")
+
+    def recovers_push_failure_without_duplicate_delivery(self):
+        self.mutation_failure("deny-push")
+
+    def resumes_metadata_delivery_without_reimplementation_or_duplicate_prs(self):
+        (self.directory / "deny-metadata").touch()
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "OPEN"])
+        self.assertFalse(state["closed"])
+        (self.directory / "deny-metadata").unlink()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
+        self.assertTrue(state["closed"])
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        self.assertTrue(all(call["context"]["stage"] == "score" for call in calls))
+
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite(FactoryDeliveryTests(name) for name in
+                             ("delivers_two_protected_prs_before_closing_the_issue",
+                              "rejects_skipped_ci_missing_security_and_protection_failure",
+                              "cancels_during_external_wait_without_merge_or_completion",
+                              "revalidates_new_heads_after_normal_main_integration",
+                              "exhausts_main_refresh_budget_without_merging_or_closing",
+                              "exhausts_persisted_revision_budget_without_later_worker_launches",
+                              "recovers_checkpoint_failure_without_duplicate_delivery",
+                              "recovers_comment_failure_without_duplicate_delivery",
+                              "recovers_label_failure_without_duplicate_delivery",
+                              "recovers_push_failure_without_duplicate_delivery",
+                              "resumes_metadata_delivery_without_reimplementation_or_duplicate_prs"))

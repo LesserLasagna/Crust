@@ -4,10 +4,11 @@ Evaluate the `implement` stage output against every scorer in
 `factory/scorers/*/scorer.md`.
 
 ## Procedure
-1. Inspect the feature branch diff against `main` and read modified files.
-2. Verify that `scripts/in-container just gate` and
-   `scripts/openspec validate --all --strict --no-interactive` passed without
-   skipped steps or relaxed assertions.
-3. Grade both `code-quality` and `spec-conformance` rubrics independently.
-4. Emit structured verdicts (`approve`, `revise`, or `block`) with numeric scores
-   (`0.0` - `1.0`). Both scorers must score `>= 0.8` to advance to `handoff`.
+1. Read `<checkout>/.factory/context.json`, inspect its `base..head` diff, and read the
+   affected requirements and files. The controller supplies verified exact-head
+   gate evidence; the scorer cannot create or replace that record.
+2. Evaluate only the assigned scorer rubric. Each scorer gets a separate
+   disposable checkout and inference context.
+3. Return a strict result with the assigned identity, scorer, verdict, finite
+   score in `[0,1]`, evidence, and findings. Approval requires no unresolved
+   findings and a score of at least `0.8`.

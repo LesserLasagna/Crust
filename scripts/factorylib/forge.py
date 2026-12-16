@@ -1,0 +1,78 @@
+"""Bounded forge reads with no credential-bearing output in diagnostics."""
+
+import base64
+import json
+import os
+import re
+
+from .process import run
+
+
+class Forge:
+    def __init__(self, repository, execute=None):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+            raise ValueError("invalid repository")
+        self.repository = repository
+        self.binary = os.environ.get("FACTORY_GH_BIN", "gh")
+        self.execute = execute or run
+
+    def read(self, *args):
+        code, output = self.execute([self.binary, *args], timeout=30)
+        if code:
+            raise ValueError("forge read failed; verify effective token access")
+        return json.loads(output)
+
+    def api(self, suffix):
+        return self.read("api", f"repos/{self.repository}/{suffix}")
+
+    def file(self, path, ref="main"):
+        value = self.api(f"contents/{path}?ref={ref}")
+        if value.get("encoding") != "base64":
+            raise ValueError("remote workflow content unavailable")
+        return base64.b64decode(value["content"]).decode("utf-8")
+
+    def capabilities(self):
+        code, output = self.execute([self.binary, "api", f"repos/{self.repository}", "--include"], timeout=30)
+        if code:
+            raise ValueError("repository access unavailable")
+        match = re.search(r"\r?\n\r?\n", output)
+        if not match:
+            raise ValueError("repository capability headers unavailable")
+        headers, body = output[:match.start()], output[match.end():]
+        scopes = re.search(r"^x-oauth-scopes:\s*(.*)$", headers, re.I | re.M)
+        return json.loads(body), set(scopes.group(1).strip().split(", ")) if scopes else set()
+
+
+def completed_review(forge, comments, head, pr_number=None):
+    for comment in comments:
+        if comment.get("user", {}).get("login") not in ("github-actions[bot]", "factory-droid[bot]"):
+            continue
+        body = comment.get("body", "")
+        marker = re.search(r"<!-- droid-review-completed:v1 head=([a-f0-9]{40}) run=([0-9]+) attempt=([0-9]+) -->", body)
+        state = re.search(r"<!-- droid-review-state:v1 (\{.*?\}) -->", body)
+        if not marker or marker[1] != head or not state or "<!-- droid-review-summary:v1 -->" not in body:
+            continue
+        value = json.loads(state[1])
+        if value.get("head") != head or value.get("findings") != []:
+            continue
+        if not re.search(r"security review:\s*no findings\.", body, re.I):
+            continue
+        run = forge.api(f"actions/runs/{marker[2]}")
+        if (run.get("status") == "completed" and run.get("conclusion") == "success"
+                and run.get("event") == "pull_request" and run.get("head_sha") == head
+                and run.get("path") == ".github/workflows/droid-review.yml"
+                and run.get("run_attempt") == int(marker[3])):
+            if pr_number is not None and not any(
+                    pr.get("number") == pr_number for pr in run.get("pull_requests", [])):
+                continue
+            jobs = forge.api(f"actions/runs/{marker[2]}/jobs?per_page=100")["jobs"]
+            if len(jobs) >= 100:
+                continue
+            required = {"Run Droid Auto Review", "Verify the pinned review environment"}
+            if not any(job.get("status") == "completed" and job.get("conclusion") == "success"
+                       and required.issubset({step.get("name") for step in job.get("steps", [])
+                                            if step.get("status") == "completed"
+                                            and step.get("conclusion") == "success"}) for job in jobs):
+                continue
+            return int(marker[2])
+    raise ValueError("no trusted current-head completed code/security review")
