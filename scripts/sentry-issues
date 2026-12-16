@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# Turn unresolved Sentry error groups into GitHub issues: one issue per group,
+# updated in place when the group receives more events.
+#
+#   scripts/sentry-issues [--repo OWNER/NAME] [--dry-run]
+#
+# Environment:
+#   SENTRY_AUTH_TOKEN  Sentry API token with event:read (required)
+#   SENTRY_ORG         Sentry organization slug (required)
+#   SENTRY_PROJECT     Sentry project slug (required)
+#   SENTRY_BASE_URL    https origin of the Sentry instance (default https://sentry.io)
+#   SENTRY_LOOKBACK    sync groups seen within this period (default 24h)
+#   GH_TOKEN           token gh uses; needs issues: write
+#   SENTRY_CURL_BIN, SENTRY_GH_BIN  replacement binaries for the offline tests
+#
+# Issues are built only from validated identifiers, counts, levels and
+# timestamps. Sentry titles, culprits, messages, metadata, tags, users and
+# event payloads are never read into an issue, so no user path or document
+# data can reach GitHub. A hidden `sentry-issue: <id>` marker maps a Sentry
+# group to its issue.
+#
+# Exit status: 0 synced; 1 a Sentry or GitHub call failed; 2 usage or
+# configuration error.
+set -euo pipefail
+
+curl_bin=${SENTRY_CURL_BIN:-curl}
+gh_bin=${SENTRY_GH_BIN:-gh}
+base_url=${SENTRY_BASE_URL:-https://sentry.io}
+base_url=${base_url%/}
+lookback=${SENTRY_LOOKBACK:-24h}
+max_pages=10
+labels=("type: bug" "needs-triage")
+
+usage() {
+  printf 'usage: scripts/sentry-issues [--repo OWNER/NAME] [--dry-run]\n'
+}
+
+die() {
+  printf 'sentry-issues: %s\n' "$1" >&2
+  exit "${2:-1}"
+}
+
+repo=${GITHUB_REPOSITORY:-}
+dry_run=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --repo)
+      [ "$#" -ge 2 ] || die 'missing value for --repo' 2
+      repo=$2
+      shift 2
+      ;;
+    --dry-run)
+      dry_run=1
+      shift
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+[[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "invalid or missing --repo OWNER/NAME: '$repo'" 2
+[ -n "${SENTRY_AUTH_TOKEN:-}" ] || die 'SENTRY_AUTH_TOKEN is not set' 2
+[[ "$SENTRY_AUTH_TOKEN" != *[$'\n'$'\r']* ]] || die 'SENTRY_AUTH_TOKEN must not contain newlines' 2
+org=${SENTRY_ORG:-}
+project=${SENTRY_PROJECT:-}
+[[ "$org" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "invalid or missing SENTRY_ORG: '$org'" 2
+[[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "invalid or missing SENTRY_PROJECT: '$project'" 2
+[[ "$base_url" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "SENTRY_BASE_URL must be an https origin: '$base_url'" 2
+[[ "$lookback" =~ ^[0-9]+[mhdw]$ ]] || die "invalid SENTRY_LOOKBACK: '$lookback'" 2
+
+tmp=$(mktemp -d)
+cleanup() {
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# sentry_get URL OUT HEADERS: GET a Sentry API URL. The token travels through
+# a pipe, never the command line or a file on disk.
+sentry_get() {
+  "$curl_bin" --silent --show-error --fail --max-time 30 --retry 2 \
+    --header @<(printf 'Authorization: Bearer %s\n' "$SENTRY_AUTH_TOKEN") \
+    --dump-header "$3" --output "$2" "$1"
+}
+
+# next_cursor HEADERS: the cursor of a `rel="next"; results="true"` link.
+next_cursor() {
+  tr -d '\r' <"$1" \
+    | awk 'tolower($0) ~ /^link:/ { sub(/^[^:]*:[ \t]*/, ""); print }' \
+    | tr ',' '\n' \
+    | awk '/rel="next"/ && /results="true"/' \
+    | sed -n 's/.*cursor="\([^"]*\)".*/\1/p' \
+    | head -n 1
+}
+
+# Every unresolved group of the project seen within the lookback period.
+issues_url="$base_url/api/0/organizations/$org/issues/?project=$project&query=is%3Aunresolved&statsPeriod=$lookback&sort=date&limit=100"
+url=$issues_url
+: >"$tmp/groups.jsonl"
+page=0
+while [ -n "$url" ] && [ "$page" -lt "$max_pages" ]; do
+  page=$((page + 1))
+  sentry_get "$url" "$tmp/page.json" "$tmp/page.headers" \
+    || die "Sentry issue list request failed (page $page)"
+  jq -e 'type == "array"' "$tmp/page.json" >/dev/null \
+    || die "Sentry issue list is not a JSON array (page $page)"
+  jq -c '.[]' "$tmp/page.json" >>"$tmp/groups.jsonl"
+  cursor=$(next_cursor "$tmp/page.headers")
+  url=
+  [ -z "$cursor" ] || url="$issues_url&cursor=$cursor"
+done
+if [ -n "$url" ]; then
+  printf 'sentry-issues: warning: stopped after %d pages; the rest sync on the next run\n' "$max_pages" >&2
+fi
+
+# Reduce each group to validated fields only (id, short ID, level, event
+# count, first and last seen). Anything that fails validation is replaced by a
+# fixed placeholder; a group without a numeric id is skipped. A group listed
+# on two pages (the last-seen order shifts while paging) is kept once.
+jq -rs '
+  def ts: if type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$")
+    then . else "unknown" end;
+  group_by(.id | tostring) | map(sort_by(.lifetime.lastSeen // .lastSeen // "") | last) | .[]
+  | (.id | tostring) as $id
+  | if ($id | test("^[0-9]+$")) | not then "skip"
+    else [
+      $id,
+      (if (.shortId | type) == "string" and (.shortId | test("^[A-Z0-9]+(-[A-Z0-9]+)*$"))
+        then .shortId else "SENTRY-" + $id end),
+      (.level as $l | if ["fatal", "error", "warning", "info", "debug"] | any(. == $l)
+        then $l else "unknown" end),
+      ((.lifetime.count // .count) | tostring | if test("^[0-9]+$") then . else "unknown" end),
+      ((.lifetime.firstSeen // .firstSeen) | ts),
+      ((.lifetime.lastSeen // .lastSeen) | ts)
+    ] | @tsv end
+' "$tmp/groups.jsonl" >"$tmp/groups.tsv"
+
+# GitHub issues that already carry a marker, keyed by Sentry group id.
+"$gh_bin" api --paginate "repos/$repo/issues?state=all&per_page=100" --jq '
+  .[] | select(.pull_request == null)
+  | select((.body // "") | test("<!-- sentry-issue: [0-9]+ -->"))
+  | {id: ((.body // "") | capture("<!-- sentry-issue: (?<id>[0-9]+) -->").id),
+     number, state, closed_at, body}
+' >"$tmp/known.jsonl" || die 'listing GitHub issues failed'
+
+ts_gt() {
+  jq -en --arg a "$1" --arg b "$2" '
+    def ts_parts:
+      capture("^(?<base>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\\.(?<frac>[0-9]+))?(?<tz>Z|[+-][0-9]{2}:[0-9]{2})$")
+      | ((.base | strptime("%Y-%m-%dT%H:%M:%S") | mktime) - (
+          if .tz == "Z" then 0
+          else ((.tz[1:3] | tonumber) * 3600 + (.tz[4:6] | tonumber) * 60) * (if .tz[0:1] == "-" then -1 else 1 end)
+          end)) as $sec
+      | ((.frac // "") + "000000000")[0:9] as $ns
+      | [$sec, ($ns | tonumber)];
+    (try ($a | ts_parts) catch null) as $ap
+    | (try ($b | ts_parts) catch null) as $bp
+    | $ap != null and $bp != null
+      and ($ap[0] > $bp[0] or ($ap[0] == $bp[0] and $ap[1] > $bp[1]))
+  ' >/dev/null
+}
+
+gh_mutate() {
+  local dry_msg=$1 err_msg=$2
+  shift 2
+  if [ "$dry_run" = 1 ]; then
+    printf 'dry-run: %s\n' "$dry_msg"
+  else
+    "$gh_bin" "$@" >/dev/null || die "$err_msg"
+  fi
+}
+
+render_body() {
+  local id=$1 short=$2 level=$3 count=$4 first=$5 last=$6 event=$7
+  local group_url="$base_url/organizations/$org/issues/$id/"
+  local event_url="${group_url}events/$event/"
+  printf 'Sentry recorded a new error group in project %s/%s.\n\n' "$org" "$project"
+  printf -- '- Sentry issue: [%s](%s)\n' "$short" "$group_url"
+  printf -- '- Latest event: [%s](%s)\n' "$event" "$event_url"
+  printf -- '- Level: %s\n' "$level"
+  printf -- '- Events: %s\n' "$count"
+  printf -- '- First seen: %s\n' "$first"
+  printf -- '- Last seen: %s\n\n' "$last"
+  printf 'This issue holds no event payload, user path or document data; inspect the\n'
+  printf 'event in Sentry. New events in this group update this issue instead of\n'
+  printf 'opening another. Follow docs/runbooks/operations.md.\n\n'
+  printf '<!-- sentry-issue: %s -->\n' "$id"
+}
+
+created=0 updated=0 reopened=0 unchanged=0 skipped=0
+# The groups arrive on fd 3 so no command in the loop can consume them from stdin.
+while IFS=$'\t' read -r -u 3 id short level count first last; do
+  if [ "$id" = skip ]; then
+    skipped=$((skipped + 1))
+    continue
+  fi
+  event=latest
+  if sentry_get "$base_url/api/0/organizations/$org/issues/$id/events/latest/" \
+    "$tmp/event.json" "$tmp/event.headers"; then
+    latest=$(jq -r '.eventID // empty' "$tmp/event.json" 2>/dev/null || true)
+    [[ ! "$latest" =~ ^[0-9a-f]{32}$ ]] || event=$latest
+  fi
+  body=$(render_body "$id" "$short" "$level" "$count" "$first" "$last" "$event")
+  known=$(jq -cs --arg id "$id" 'map(select(.id == $id)) | sort_by(.number) | first // empty' "$tmp/known.jsonl")
+  if [ -z "$known" ]; then
+    gh_mutate "would open an issue for Sentry group $id" \
+      "opening an issue for Sentry group $id failed" \
+      issue create --repo "$repo" --title "bug: Sentry error group $short" \
+      --body "$body" --label "${labels[0]}" --label "${labels[1]}"
+    created=$((created + 1))
+    continue
+  fi
+  number=$(jq -r '.number' <<<"$known")
+  state=$(jq -r '.state' <<<"$known")
+  closed_at=$(jq -r '.closed_at // empty' <<<"$known")
+  old_body=$(jq -r '.body' <<<"$known")
+  if [ "${old_body//$'\r'/}" = "$body" ]; then
+    unchanged=$((unchanged + 1))
+  else
+    gh_mutate "would update issue #$number for Sentry group $id" \
+      "updating issue #$number failed" \
+      issue edit "$number" --repo "$repo" --body "$body"
+    updated=$((updated + 1))
+  fi
+  if [ "$state" = closed ] && [ -n "$closed_at" ] && [ "$last" != unknown ] \
+    && ts_gt "$last" "$closed_at"; then
+    gh_mutate "would reopen issue #$number for Sentry group $id" \
+      "reopening issue #$number failed" \
+      issue reopen "$number" --repo "$repo" \
+      --comment 'Sentry recorded new events in this error group after the issue was closed.'
+    reopened=$((reopened + 1))
+  fi
+done 3<"$tmp/groups.tsv"
+
+printf 'sentry-issues: %d opened, %d updated, %d reopened, %d unchanged, %d skipped\n' \
+  "$created" "$updated" "$reopened" "$unchanged" "$skipped"

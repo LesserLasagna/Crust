@@ -31,6 +31,10 @@ use a random session identifier, not a persistent installation or user ID.
 - Services necessarily receive the connecting IP address at the network layer.
   A proxy or hosting provider may retain access logs independently.
 
+When the repository syncs Sentry errors to GitHub issues, an issue holds
+only the error group ID, level, event count, first and last seen times, and
+links back to Sentry. Event contents are never copied into GitHub.
+
 Default analytics delivery is to PostHog's US ingestion service. Set
 `CRUST_POSTHOG_HOST=https://eu.i.posthog.com` for an EU-hosted project.
 Custom HTTPS collectors are supported. HTTP is accepted only for an explicit
