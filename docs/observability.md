@@ -16,6 +16,7 @@ a flaky result is a defect even if a retry passes.
 
 Service projects and alert destinations require operator provisioning.
 No live dashboard or alert rule is claimed by this repository.
+Provision Sentry with the [Sentry project runbook](runbooks/sentry.md).
 
 After enabling consent and configuring a project:
 
