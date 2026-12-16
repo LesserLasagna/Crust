@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# Create or update Crust's Sentry monitors and the alert that sends them to
+# Slack, defined in crates/xtask/src/alerts.rs. Response steps:
+# docs/runbooks/operations.md.
+#
+#   scripts/sentry-alerts plan    print the request bodies; no network
+#   scripts/sentry-alerts apply   create or update them in Sentry
+#
+# Environment:
+#   SENTRY_SLACK_INTEGRATION_ID  id of the organization's Slack integration
+#                                in Sentry (required)
+#   SENTRY_ALERT_CHANNEL         Slack channel (default #crust-alerts)
+#   SENTRY_PROJECT               project slug (default crust-desktop)
+#   SENTRY_ENVIRONMENT           environment (default desktop)
+#   SENTRY_ORG                   organization slug (apply)
+#   SENTRY_AUTH_TOKEN            token with alerts:write (apply); it goes to
+#                                curl through a private header file, never
+#                                through argv or output
+#   SENTRY_URL                   Sentry base URL (default https://sentry.io)
+#
+# apply matches monitors on the project, and the alert in the organization,
+# by name: it updates the one that exists and creates a missing one, so it is
+# safe to rerun after a threshold changes in code. It looks everything up
+# before writing anything, stops at the first rejected write, and connects the
+# alert to the monitor ids Sentry returned.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+die() {
+  printf 'sentry-alerts: %s\n' "$1" >&2
+  exit "${2:-1}"
+}
+
+usage() {
+  printf 'usage: scripts/sentry-alerts plan|apply\n' >&2
+  exit 2
+}
+
+[ "$#" -eq 1 ] || usage
+mode=$1
+case "$mode" in
+  plan | apply) ;;
+  *) usage ;;
+esac
+
+[ -n "${SENTRY_SLACK_INTEGRATION_ID:-}" ] || die 'SENTRY_SLACK_INTEGRATION_ID is required' 2
+project=${SENTRY_PROJECT:-crust-desktop}
+if [ "$mode" = apply ]; then
+  [ -n "${SENTRY_ORG:-}" ] || die 'SENTRY_ORG is required for apply' 2
+  [ -n "${SENTRY_AUTH_TOKEN:-}" ] || die 'SENTRY_AUTH_TOKEN is required for apply' 2
+fi
+
+bodies=$(cargo xtask sentry-alerts --integration-id "$SENTRY_SLACK_INTEGRATION_ID" \
+  --project "$project" --environment "${SENTRY_ENVIRONMENT:-desktop}" \
+  --channel "${SENTRY_ALERT_CHANNEL:-#crust-alerts}") || die 'could not render the monitors'
+
+if [ "$mode" = plan ]; then
+  printf '%s\n' "$bodies"
+  exit 0
+fi
+
+monitors=()
+alert=
+while IFS= read -r body; do
+  if jq -e '.type == "metric_issue"' >/dev/null <<<"$body"; then
+    monitors+=("$body")
+  else
+    alert=$body
+  fi
+done <<<"$bodies"
+[ "${#monitors[@]}" -gt 0 ] && [ -n "$alert" ] || die 'expected monitors and one alert from cargo xtask'
+
+work=$(mktemp -d)
+cleanup() {
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# printf is a builtin: the token never appears in a process's argv.
+(umask 077 && printf 'Authorization: Bearer %s\n' "$SENTRY_AUTH_TOKEN" >"$work/auth")
+
+base=${SENTRY_URL:-https://sentry.io}
+org_api="${base%/}/api/0/organizations/$SENTRY_ORG"
+
+sentry() {
+  curl --silent --show-error --fail-with-body --max-time 30 \
+    --header "@$work/auth" --header 'Content-Type: application/json' "$@"
+}
+
+# list PATH WHAT: one page of PATH as a JSON array; fails on a second page.
+list() {
+  local out
+  out=$(sentry --dump-header "$work/headers" "$org_api/$1") || {
+    printf '%s\n' "$out" >&2
+    die "could not list the $2"
+  }
+  if grep -Ei '^link:' "$work/headers" | tr ',' '\n' |
+    grep -Eiq 'rel="next".*results="true"|results="true".*rel="next"'; then
+    die "more than one page of $2; refusing to guess which exist"
+  fi
+  jq -e 'type == "array"' >/dev/null <<<"$out" || die "unexpected list of $2 from Sentry"
+  printf '%s' "$out"
+}
+
+# id_for LIST NAME WHAT: the id of the one entry named NAME, or nothing.
+id_for() {
+  local matches
+  matches=$(jq -r --arg name "$2" '.[] | select(.name == $name) | .id' <<<"$1")
+  if [ "$(grep -c . <<<"$matches")" -gt 1 ]; then
+    die "more than one $3 named '$2'; delete the extra ones first"
+  fi
+  [[ "$matches" =~ ^[0-9]*$ ]] || die "unexpected id for the $3 '$2'"
+  printf '%s' "$matches"
+}
+
+# write CREATE_URL UPDATE_URL ID BODY WHAT: PUT to UPDATE_URL/ID/ when ID is
+# set, else POST to CREATE_URL; sets written_id.
+written_id=
+write() {
+  local method url action response
+  written_id=$3
+  if [ -n "$written_id" ]; then
+    method=PUT
+    url="$2$written_id/"
+    action=update
+  else
+    method=POST
+    url=$1
+    action=creation
+  fi
+  response=$(sentry --request "$method" --data-binary "$4" "$url") || {
+    printf '%s\n' "$response" >&2
+    die "Sentry rejected the $action of $5"
+  }
+  if [ "$method" = PUT ]; then
+    printf 'updated %s (id %s)\n' "$5" "$written_id"
+    return 0
+  fi
+  written_id=$(jq -r '.id // empty' <<<"$response")
+  [[ "$written_id" =~ ^[0-9]+$ ]] || die "no id in Sentry's answer for $5"
+  printf 'created %s (id %s)\n' "$5" "$written_id"
+}
+
+detectors=$(list "detectors/?project=$project&per_page=100" monitors) || exit 1
+detectors=$(jq -c '[.[] | select(.type == "metric_issue")]' <<<"$detectors")
+workflows=$(list "workflows/?per_page=100" alerts) || exit 1
+
+monitor_ids=()
+for body in "${monitors[@]}"; do
+  name=$(jq -r '.name' <<<"$body")
+  id=$(id_for "$detectors" "$name" monitor) || exit 1
+  monitor_ids+=("$id")
+done
+alert_name=$(jq -r '.name' <<<"$alert")
+alert_id=$(id_for "$workflows" "$alert_name" alert) || exit 1
+
+connected=()
+for i in "${!monitors[@]}"; do
+  name=$(jq -r '.name' <<<"${monitors[i]}")
+  write "$org_api/projects/$project/detectors/" "$org_api/detectors/" \
+    "${monitor_ids[i]}" "${monitors[i]}" "monitor '$name'"
+  connected+=("$written_id")
+done
+
+ids=$(printf '%s\n' "${connected[@]}" | jq -sc 'map(tonumber)')
+alert=$(jq -c --argjson ids "$ids" '.detectorIds = $ids' <<<"$alert")
+write "$org_api/workflows/" "$org_api/workflows/" "$alert_id" "$alert" "alert '$alert_name'"
