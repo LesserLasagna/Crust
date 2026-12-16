@@ -10,50 +10,87 @@ use crate::theme;
 const OVERLAY_GAP: f32 = 8.0;
 
 impl PaintApp {
-    /// Returns the screen position just below the text placement box.
-    fn text_overlay_pos(&self) -> egui::Pos2 {
-        let (Some(rect), Some((x, y, _, height))) =
-            (self.canvas_rect, self.state.text_entry_outline_rect())
-        else {
-            return egui::Pos2::ZERO;
-        };
+    /// Returns the screen rectangle of the open text placement box, if available.
+    fn text_placement_screen_rect(&self) -> Option<egui::Rect> {
+        let (rect, (x, y, width, height)) =
+            (self.canvas_rect?, self.state.text_entry_outline_rect()?);
         #[expect(
             clippy::cast_precision_loss,
             reason = "canvas coordinates are mapped from f32 pointer positions within ±1e8"
         )]
-        let (left, bottom) = (x as f32, (y + i64::from(height)) as f32);
-        egui::pos2(
-            left.mul_add(self.state.zoom, rect.min.x),
-            bottom.mul_add(self.state.zoom, rect.min.y) + OVERLAY_GAP,
-        )
+        let (min_x, min_y, max_x, max_y) = (
+            (x as f32).mul_add(self.state.zoom, rect.min.x),
+            (y as f32).mul_add(self.state.zoom, rect.min.y),
+            ((x + i64::from(width)) as f32).mul_add(self.state.zoom, rect.min.x),
+            ((y + i64::from(height)) as f32).mul_add(self.state.zoom, rect.min.y),
+        );
+        Some(egui::Rect::from_min_max(
+            egui::pos2(min_x, min_y),
+            egui::pos2(max_x, max_y),
+        ))
+    }
+
+    /// Returns a screen position for the `Place Text` overlay inside `available` that prefers
+    /// below the placement box and falls back above or beside it when near an edge.
+    fn text_overlay_pos(&self, available: egui::Rect) -> egui::Pos2 {
+        let Some(place) = self.text_placement_screen_rect() else {
+            return egui::Pos2::ZERO;
+        };
+        let size = self
+            .text_overlay_rect
+            .map_or(egui::vec2(260.0, 112.0), |r| r.size());
+        let clamp_x = |px: f32| {
+            let max_left = (available.max.x - size.x).max(available.min.x);
+            px.clamp(available.min.x, max_left)
+        };
+        let clamp_y = |py: f32| {
+            let max_top = (available.max.y - size.y).max(available.min.y);
+            py.clamp(available.min.y, max_top)
+        };
+        if place.max.y + OVERLAY_GAP + size.y <= available.max.y {
+            egui::pos2(clamp_x(place.min.x), place.max.y + OVERLAY_GAP)
+        } else if place.min.y - OVERLAY_GAP - size.y >= available.min.y {
+            egui::pos2(clamp_x(place.min.x), place.min.y - OVERLAY_GAP - size.y)
+        } else if place.max.x + OVERLAY_GAP + size.x <= available.max.x {
+            egui::pos2(place.max.x + OVERLAY_GAP, clamp_y(place.min.y))
+        } else if place.min.x - OVERLAY_GAP - size.x >= available.min.x {
+            egui::pos2(place.min.x - OVERLAY_GAP - size.x, clamp_y(place.min.y))
+        } else {
+            egui::pos2(clamp_x(place.min.x), clamp_y(available.min.y))
+        }
     }
 
     /// Shows the `Place Text` overlay while a text entry is open and applies its edits.
     pub(super) fn ui_text_overlay(&mut self, ctx: &egui::Context) {
         let Some(entry) = &self.state.text_entry else {
-            self.text_overlay_origin = None;
+            self.text_overlay_entry_id = None;
+            self.text_overlay_rect = None;
             return;
         };
-        let just_opened = self.text_overlay_origin != Some(entry.origin);
-        self.text_overlay_origin = Some(entry.origin);
+        let entry_id = entry.id;
+        let just_opened = self.text_overlay_entry_id != Some(entry_id);
+        self.text_overlay_entry_id = Some(entry_id);
         let mut text = entry.text.clone();
         let mut font_size = self.state.font_size;
         let mut place = false;
         let mut cancel = false;
+        let pos = self.text_overlay_pos(ctx.content_rect());
 
-        egui::Window::new("Place Text")
+        let window = egui::Window::new("Place Text")
             .frame(theme::modal_frame())
             .collapsible(false)
             .resizable(false)
-            .fixed_pos(self.text_overlay_pos())
+            .fixed_pos(pos)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let label = ui.label("Text:");
-                    let field = ui.text_edit_singleline(&mut text).labelled_by(label.id);
-                    if just_opened {
-                        field.request_focus();
-                    }
-                    place = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.push_id(entry_id, |ui| {
+                    ui.horizontal(|ui| {
+                        let label = ui.label("Text:");
+                        let field = ui.text_edit_singleline(&mut text).labelled_by(label.id);
+                        if just_opened {
+                            field.request_focus();
+                        }
+                        place = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    });
                 });
                 ui.horizontal(|ui| {
                     let label = ui.label("Font size:");
@@ -70,6 +107,20 @@ impl PaintApp {
                 });
             });
 
+        if let Some(inner) = window {
+            let measured = inner.response.rect;
+            let prev_size = self
+                .text_overlay_rect
+                .map_or(egui::vec2(260.0, 112.0), |r| r.size());
+            self.text_overlay_rect = Some(measured);
+            if measured.width() > 0.0
+                && measured.height() > 0.0
+                && (measured.size() - prev_size).length_sq() > 1.0
+            {
+                ctx.request_repaint();
+            }
+        }
+
         self.state.set_text_entry_text(&text);
         self.state.set_font_size(font_size);
         if cancel {
@@ -85,12 +136,17 @@ impl PaintApp {
 
 #[cfg(test)]
 mod tests {
-    use crust_core::{Color, Point, Tool};
+    use crust_core::{Color, MAX_FONT_SIZE, Point, Tool};
     use eframe::egui;
 
     use crate::app::PaintApp;
+    use crate::state::{ActiveModal, MAX_ZOOM, PointerButton};
 
-    fn frame(ctx: &egui::Context, app: &mut PaintApp, events: Vec<egui::Event>) {
+    fn frame(
+        ctx: &egui::Context,
+        app: &mut PaintApp,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::pos2(0.0, 0.0),
@@ -101,16 +157,26 @@ mod tests {
         };
         let mut output = ctx.run_ui(input, |ui| app.render_ui(ui));
         output.textures_delta.clear();
+        output
     }
 
-    fn key(key: egui::Key) -> egui::Event {
+    fn key_with(key: egui::Key, ctrl: bool, shift: bool) -> egui::Event {
         egui::Event::Key {
             key,
             physical_key: None,
             pressed: true,
             repeat: false,
-            modifiers: egui::Modifiers::NONE,
+            modifiers: egui::Modifiers {
+                ctrl,
+                command: ctrl,
+                shift,
+                ..Default::default()
+            },
         }
+    }
+
+    fn key(key: egui::Key) -> egui::Event {
+        key_with(key, false, false)
     }
 
     fn click(ctx: &egui::Context, app: &mut PaintApp, pos: egui::Pos2) {
@@ -131,12 +197,24 @@ mod tests {
         frame(&ctx, &mut app, vec![key(egui::Key::T)]);
         assert_eq!(app.state.tool, Tool::Text);
         click(&ctx, &mut app, egui::pos2(300.0, 150.0));
-        let origin = app.state.text_entry.as_ref().unwrap().origin;
-        assert_eq!(app.text_overlay_origin, Some(origin));
+        let entry = app.state.text_entry.as_ref().unwrap();
+        let origin = entry.origin;
+        assert_eq!(app.text_overlay_entry_id, Some(entry.id));
         frame(&ctx, &mut app, vec![egui::Event::Text(text.to_owned())]);
         assert_eq!(app.state.text_entry.as_ref().unwrap().text, text);
         assert!(!app.state.canvas.is_dirty());
         (ctx, app, origin)
+    }
+
+    fn count_segments(shapes: &[egui::epaint::ClippedShape]) -> usize {
+        fn walk(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Vec(items) => items.iter().map(walk).sum(),
+                egui::Shape::LineSegment { .. } | egui::Shape::Path(_) => 1,
+                _ => 0,
+            }
+        }
+        shapes.iter().map(|cs| walk(&cs.shape)).sum()
     }
 
     #[test]
@@ -155,7 +233,7 @@ mod tests {
             Some(Color::RED)
         );
         frame(&ctx, &mut app, vec![]);
-        assert_eq!(app.text_overlay_origin, None);
+        assert_eq!(app.text_overlay_entry_id, None);
     }
 
     #[test]
@@ -172,10 +250,140 @@ mod tests {
     fn overlay_sits_below_the_placement_box() {
         let (ctx, mut app, origin) = open_entry_with_text("A");
         let rect = app.canvas_rect.unwrap();
-        let pos = app.text_overlay_pos();
+        let pos = app.text_overlay_pos(ctx.content_rect());
         assert!((pos.x - (rect.min.x + f32::from(i16::try_from(origin.x).unwrap()))).abs() < 0.5);
         assert!(pos.y > rect.min.y + f32::from(i16::try_from(origin.y).unwrap()) + 16.0);
         frame(&ctx, &mut app, vec![key(egui::Key::Escape)]);
-        assert_eq!(app.text_overlay_pos(), egui::Pos2::ZERO);
+        assert_eq!(app.text_overlay_pos(ctx.content_rect()), egui::Pos2::ZERO);
+    }
+
+    #[test]
+    fn clicking_same_pixel_twice_keeps_focus_for_immediate_typing() {
+        let (ctx, mut app, origin) = open_entry_with_text("First");
+        let first_id = app.state.text_entry.as_ref().unwrap().id;
+        click(&ctx, &mut app, egui::pos2(300.0, 150.0));
+        let second = app.state.text_entry.as_ref().unwrap();
+        assert_eq!(second.origin, origin);
+        assert_ne!(second.id, first_id);
+        frame(&ctx, &mut app, vec![egui::Event::Text("Second".to_owned())]);
+        assert_eq!(app.state.text_entry.as_ref().unwrap().text, "Second");
+        assert!(app.state.canvas.is_dirty());
+    }
+
+    #[test]
+    fn bottom_edge_placement_keeps_overlay_from_overlapping_preview() {
+        let ctx = egui::Context::default();
+        let mut app = PaintApp::new();
+        frame(&ctx, &mut app, vec![key(egui::Key::T)]);
+        let rect = app.canvas_rect.unwrap();
+        let near_bottom = egui::pos2(rect.min.x + 80.0, (rect.max.y - 20.0).min(700.0));
+        click(&ctx, &mut app, near_bottom);
+        frame(&ctx, &mut app, vec![egui::Event::Text("Edge".to_owned())]);
+        frame(&ctx, &mut app, vec![]);
+
+        let placement = app.text_placement_screen_rect().unwrap();
+        let overlay_rect = app.text_overlay_rect.unwrap();
+        assert!(
+            !overlay_rect.intersects(placement),
+            "overlay {overlay_rect:?} overlaps placement {placement:?}"
+        );
+    }
+
+    #[test]
+    fn oversized_text_outline_clips_to_visible_viewport() {
+        let ctx = egui::Context::default();
+        let mut app = PaintApp::new();
+        app.state.set_tool(Tool::Text);
+        app.state.set_font_size(MAX_FONT_SIZE);
+        app.state.set_zoom(MAX_ZOOM);
+        app.state
+            .begin_stroke(Point::new(0, 0), PointerButton::Primary);
+        app.state.end_stroke();
+        app.state.set_text_entry_text(&"X".repeat(10_000));
+        let output = frame(&ctx, &mut app, vec![]);
+        let segments = count_segments(&output.shapes);
+        assert!(
+            segments < 5_000,
+            "expected bounded clipped dash segments, got {segments}"
+        );
+    }
+
+    #[test]
+    fn save_and_save_as_shortcuts_commit_while_text_editor_has_focus() {
+        let tmp = std::env::temp_dir().join(format!(
+            "crust_text_shortcut_save_{}.png",
+            std::process::id()
+        ));
+        let (ctx, mut app, origin) = open_entry_with_text("Save");
+        app.state.active_path = Some(tmp.clone());
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+                key_with(egui::Key::S, true, false),
+            ],
+        );
+        assert!(app.state.text_entry.is_none());
+        assert!(!app.state.canvas.is_dirty());
+        assert_eq!(app.state.history.undo_len(), 1);
+        // `S` top stroke starts at column 1 of the glyph (scaled by 2 at default 16 px).
+        assert_eq!(
+            app.state.canvas.get_pixel(origin.x + 2, origin.y),
+            Some(Color::RED)
+        );
+        std::fs::remove_file(&tmp).unwrap();
+
+        let (ctx2, mut app2, _) = open_entry_with_text("As");
+        frame(
+            &ctx2,
+            &mut app2,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT),
+                key_with(egui::Key::S, true, true),
+            ],
+        );
+        assert!(app2.state.text_entry.is_none());
+        assert!(matches!(app2.state.modal, ActiveModal::SaveAsPath { .. }));
+    }
+
+    #[test]
+    fn palette_and_swap_update_settled_text_preview() {
+        let (ctx, mut app, origin) = open_entry_with_text("Hi");
+        frame(&ctx, &mut app, vec![]);
+        assert!(!app.state.texture_dirty);
+
+        app.state.set_primary_color(Color::BLUE);
+        assert!(app.state.texture_dirty);
+        frame(&ctx, &mut app, vec![]);
+        let blue_rgba = app.state.display_rgba().to_vec();
+        let idx = ((usize::try_from(origin.y).unwrap()
+            * usize::try_from(app.state.canvas.width()).unwrap())
+            + usize::try_from(origin.x).unwrap())
+            * 4;
+        assert_eq!(&blue_rgba[idx..idx + 4], &Color::BLUE.to_rgba_bytes());
+
+        app.state.swap_colors();
+        assert!(app.state.texture_dirty);
+        frame(&ctx, &mut app, vec![]);
+        assert_eq!(app.state.primary_color, Color::WHITE);
+    }
+
+    #[test]
+    fn document_dialogs_ignore_background_canvas_clicks() {
+        let ctx = egui::Context::default();
+        let mut app = PaintApp::new();
+        frame(&ctx, &mut app, vec![key(egui::Key::T)]);
+
+        app.state.request_new_canvas();
+        assert!(matches!(app.state.modal, ActiveModal::NewCanvas { .. }));
+        click(&ctx, &mut app, egui::pos2(300.0, 150.0));
+        assert!(app.state.text_entry.is_none());
+
+        app.state.close_modal();
+        app.state.request_open_path();
+        assert!(matches!(app.state.modal, ActiveModal::OpenPath { .. }));
+        click(&ctx, &mut app, egui::pos2(300.0, 150.0));
+        assert!(app.state.text_entry.is_none());
     }
 }

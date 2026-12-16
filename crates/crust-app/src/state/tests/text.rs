@@ -1,7 +1,7 @@
 use crust_core::{Canvas, Color, ImageTransform, Point, Tool};
 
 use super::{small_state, unique_temp_path};
-use crate::state::{PaintAppState, PointerButton, ShortcutCommand};
+use crate::state::{ActiveModal, PaintAppState, PointerButton, ShortcutCommand};
 
 const ORIGIN: Point = Point::new(2, 3);
 
@@ -29,9 +29,11 @@ fn click_opens_an_entry_whose_preview_matches_the_single_snapshot_commit() {
     let mut state = text_state();
     let before = state.canvas.clone();
     open_entry(&mut state, ORIGIN, "Hey");
-    let entry = state.text_entry.clone().unwrap();
-    assert_eq!(entry.origin, ORIGIN);
-    assert_eq!(entry.text, "Hey");
+    {
+        let entry = state.text_entry.as_ref().unwrap();
+        assert_eq!(entry.origin, ORIGIN);
+        assert_eq!(entry.text, "Hey");
+    }
 
     let committed = expected(&state, ORIGIN, "Hey");
     assert_eq!(state.display_rgba(), committed.as_rgba());
@@ -193,4 +195,85 @@ fn status_bar_shows_the_font_size_for_the_text_tool() {
     assert!(state.status_bar_summary().contains(" · Text (40 px) · "));
     state.set_tool(Tool::Pencil);
     assert!(state.status_bar_summary().contains(" · Pencil (1 px) · "));
+}
+
+#[test]
+fn same_color_text_is_a_noop_and_preserves_clean_state_and_redo() {
+    // Same-color text on a clean white canvas must not mark dirty or push history.
+    let mut state = text_state();
+    state.set_primary_color(Color::WHITE);
+    open_entry(&mut state, ORIGIN, "Same");
+    state.confirm_text_entry();
+    assert!(state.text_entry.is_none());
+    assert!(!state.canvas.is_dirty());
+    assert_eq!(state.history.undo_len(), 0);
+    assert_eq!(state.status_message, "No text placed");
+
+    // Undoing a colored edit then confirming white text on the white canvas keeps redo intact.
+    state.set_primary_color(Color::BLACK);
+    open_entry(&mut state, ORIGIN, "Hi");
+    state.confirm_text_entry();
+    assert_eq!(state.history.undo_len(), 1);
+    assert!(state.undo());
+    assert!(!state.canvas.is_dirty());
+    assert!(state.history.can_redo());
+
+    state.set_primary_color(Color::WHITE);
+    open_entry(&mut state, ORIGIN, "White");
+    state.confirm_text_entry();
+    assert!(state.text_entry.is_none());
+    assert!(!state.canvas.is_dirty());
+    assert_eq!(state.history.undo_len(), 0);
+    assert!(state.history.can_redo());
+    assert_eq!(state.status_message, "No text placed");
+    assert!(state.redo());
+}
+
+#[test]
+fn reselecting_text_and_color_changes_preserve_and_refresh_the_draft() {
+    let mut state = text_state();
+    open_entry(&mut state, ORIGIN, "Hi");
+    let first_id = state.text_entry.as_ref().unwrap().id;
+
+    // Reselecting Text must not commit the draft.
+    state.set_tool(Tool::Text);
+    assert_eq!(state.text_entry.as_ref().unwrap().text, "Hi");
+    assert!(!state.canvas.is_dirty());
+    assert!(!state.history.can_undo());
+
+    // Changing or swapping the foreground color refreshes texture_dirty.
+    state.texture_dirty = false;
+    state.set_primary_color(Color::BLUE);
+    assert!(state.texture_dirty);
+    state.texture_dirty = false;
+    state.swap_colors();
+    assert!(state.texture_dirty);
+
+    // Reopening at the exact same pixel produces a distinct entry identity.
+    open_entry(&mut state, ORIGIN, "New");
+    assert_ne!(state.text_entry.as_ref().unwrap().id, first_id);
+
+    state.handle_shortcut(ShortcutCommand::CancelOrCloseModal);
+    assert!(state.text_entry.is_none());
+}
+
+#[test]
+fn modal_blocks_opening_text_entry_and_new_canvas_clears_draft() {
+    let mut state = text_state();
+    state.open_new_modal();
+    assert!(matches!(state.modal, ActiveModal::NewCanvas { .. }));
+    state.begin_stroke(ORIGIN, PointerButton::Primary);
+    assert!(state.text_entry.is_none());
+
+    state.modal = ActiveModal::None;
+    open_entry(&mut state, ORIGIN, "Stale");
+    assert!(state.text_entry.is_some());
+    state.modal = ActiveModal::NewCanvas {
+        width_text: "10".to_owned(),
+        height_text: "10".to_owned(),
+        error: None,
+    };
+    state.confirm_new_canvas();
+    assert!(state.text_entry.is_none());
+    assert_eq!(state.canvas.width(), 10);
 }
