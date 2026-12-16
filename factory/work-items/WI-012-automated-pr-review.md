@@ -1,4 +1,4 @@
-# WI-011: Automated Code Review on Pull Requests
+# WI-012: Automated Code Review on Pull Requests
 
 - **Status**: `done`
 - **GitHub Issue**: `#13` (`chore(ci): add automated code review on pull requests`)
