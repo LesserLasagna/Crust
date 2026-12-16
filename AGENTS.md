@@ -83,6 +83,8 @@ staged, `pre-push` runs `just gate` over each pushed tip.
 
 Pull requests get a Droid review (`.github/workflows/droid-review.yml`).
 Answer every review comment: fix it, or reply with the reason it stands.
+[Code review](docs/code-review.md) says how to read and answer its comments,
+when it skips, and the trust rules `cargo xtask check` enforces on workflows.
 
 ## Code intelligence (LSP)
 
