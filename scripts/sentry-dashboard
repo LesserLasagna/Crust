@@ -32,4 +32,4 @@ else
 fi
 created=$(jq -r '.id // empty' <<<"$response" 2>/dev/null) || created=
 [ -n "$created" ] || die 'the Sentry response has no dashboard id'
-printf '%s/organizations/%s/dashboard/%s/\n' "$sentry" "$org" "$created"
+printf '%s/organizations/%s/dashboard/%s/\n' "$sentry" "$(uri "$org")" "$created"
