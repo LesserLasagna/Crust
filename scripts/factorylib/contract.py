@@ -6,6 +6,13 @@ import re
 
 
 STAGES = ["triage", "spec", "implement", "score", "handoff"]
+# The controller derives these decisions itself, so the manifest may only restate them.
+TRANSITIONS = {
+    "spec": [("spec", "Gate returned 'revise' or `scripts/factory-intake` exited non-zero."),
+             ("implement", "Gate returned 'approved' (`scripts/factory-intake <change-name>` exited 0).")],
+    "score": [("implement", "Either scorer returned revise or block (score < 0.8)."),
+              ("handoff", "All scorers returned approve (score >= 0.8).")],
+}
 
 
 def literal_manifest(path):
@@ -117,7 +124,10 @@ def read_contract(tree):
         raise ValueError("invalid pinned runner image")
     if runner["environment"]["containerImage"] != image:
         raise ValueError("runner containerImage does not match kit pin")
-    if f"${{RDC_IMAGE:-{image}}}" not in (tree / ".devcontainer/compose.yaml").read_text():
+    declared = [line.split(":", 1)[1].strip()
+                for line in (tree / ".devcontainer/compose.yaml").read_text().splitlines()
+                if re.match(r"^\s+image:\s", line)]
+    if declared != [f"${{RDC_IMAGE:-{image}}}"]:
         raise ValueError("compose image does not match kit pin")
     blueprint = manifest["blueprint"]
     fields(blueprint, {"worker", "start", "stages"})
@@ -149,15 +159,14 @@ def read_contract(tree):
         if stage == "spec":
             fields(config["gates"], {"openspec_valid"})
             fields(config["gates"]["openspec_valid"], {"when", "prompt", "outputs"})
-        if stage in ("spec", "score"):
-            expected = ["spec", "implement"] if stage == "spec" else ["implement", "handoff"]
+        if stage in TRANSITIONS:
             transitions = config["to"]
             if not isinstance(transitions, list) or len(transitions) != 2:
                 raise ValueError(f"{stage}: invalid transitions")
             for transition in transitions:
                 fields(transition, {"stage", "when"})
-            if [t["stage"] for t in transitions] != expected:
-                raise ValueError(f"{stage}: invalid transition targets")
+            if [(t["stage"], t["when"]) for t in transitions] != TRANSITIONS[stage]:
+                raise ValueError(f"{stage}: unsupported transition targets or conditions")
         elif stage != "handoff" and config["to"] != STAGES[STAGES.index(stage) + 1]:
             raise ValueError(f"{stage}: invalid transition target")
     fields(manifest["board"], {"projectNumber", "triggerLabel", "stages"})
