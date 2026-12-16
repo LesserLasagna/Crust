@@ -28,7 +28,21 @@ The job finishes green with a notice, and posts nothing, when:
 - the pull request comes from a fork or from Dependabot: GitHub gives those
   runs no secrets.
 
-A skipped review is not an approval. A maintainer reviews the diff by hand.
+### When Droid is unavailable or skipped
+
+Ordinary workflow failures (such as a failed checkout, API error, usage quota
+exhaustion, or timeout) fail the `Droid Auto Review` job instead of finishing
+green, and a clean skip is not an approval. When Droid skips or fails solely on
+usage quota/availability:
+
+1. Inspect the failed run log to confirm it is not a repository or security
+   issue, while still fixing any unrelated workflow errors normally.
+2. Run an independent reviewer agent or harness along both the repo standards
+   (`AGENTS.md`, this file) and the originating spec (issue, OpenSpec, work
+   item).
+3. Fix every valid finding with `just gate` green, confirm all other CI checks
+   pass, and post a concise review summary comment on the pull request before
+   merging (never self-approve without an independent review).
 
 ## Reading Droid comments
 
