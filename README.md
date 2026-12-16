@@ -49,6 +49,8 @@ cargo run --release -p crust-app
 
 - [Architecture](docs/architecture.md) and generated Rust API docs (`cargo doc`).
 - [Interactive QA](docs/qa.md), including the headless egui harness.
+- [Code review](docs/code-review.md): automated pull request reviewers and
+  how to answer them.
 - [Operations and CI recovery](docs/runbooks/operations.md).
 - [Observability](docs/observability.md) and [privacy](PRIVACY.md).
 
