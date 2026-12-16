@@ -1,6 +1,7 @@
 """Quality evidence must describe the real current commit, not numeric claims."""
 
 import json
+import hashlib
 from pathlib import Path
 import subprocess
 import unittest
@@ -28,6 +29,9 @@ esac
         self.gate.chmod(0o755)
         (self.directory / "gate-mode").write_text("pass")
         self.env["FACTORY_GATE_CMD"] = str(self.gate)
+        self.env["FACTORY_EVIDENCE_DIR"] = str(self.directory / "evidence")
+        key = hashlib.sha256(str(self.tree.resolve()).encode()).hexdigest()[:16]
+        self.records = self.directory / "evidence" / f"LesserLasagna-Crust-1001-{key}"
 
     def quality(self, command):
         return subprocess.run(
@@ -77,11 +81,66 @@ esac
         (self.directory / "mode").write_text("score=1.0")
         self.assertEqual(self.quality("score").returncode, 0)
         self.assertEqual(self.quality("handoff").returncode, 0)
-        records = self.tree / ".reports/factory/evidence/LesserLasagna-Crust-1001"
+        records = self.records
         value = json.loads((records / "code-quality.json").read_text())
         value["head"] = "b" * 40
         (records / "code-quality.json").write_text(json.dumps(value))
         self.assertNotEqual(self.quality("handoff").returncode, 0)
+
+    def rejects_candidate_planted_records_and_evidence_inside_the_tree(self):
+        self.assertEqual(self.quality("gate").returncode, 0)
+        self.assertEqual(self.quality("score").returncode, 0)
+        planted = self.tree / ".reports/factory/evidence/LesserLasagna-Crust-1001"
+        planted.mkdir(parents=True)
+        for path in self.records.glob("*.json"):
+            (planted / path.name).write_bytes(path.read_bytes())
+            path.unlink()
+        self.assertNotEqual(self.quality("handoff").returncode, 0)
+        self.env["FACTORY_EVIDENCE_DIR"] = str(self.tree / ".reports/evidence")
+        result = self.quality("gate")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("outside", result.stderr)
+
+    def rejects_unsandboxed_gate_and_failed_volume_cleanup(self):
+        self.env["RUST_DEVCONTAINER"] = "1"
+        result = self.quality("gate")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unsandboxed", result.stderr)
+        self.env.pop("RUST_DEVCONTAINER")
+        (self.directory / "volume-cleanup-fail").touch()
+        result = self.quality("gate")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cleanup", result.stderr)
+        self.assertFalse((self.records / "gate.json").exists())
+
+    def runs_gate_with_private_disposable_caches_and_reports(self):
+        self.gate.write_text(
+            "#!/usr/bin/env python3\nimport json, os\nfrom pathlib import Path\n"
+            f"Path({str(self.directory / 'gate-env.json')!r}).write_text(json.dumps(dict(os.environ)))\n"
+            "print('gate: PASSED, every step ran')\n")
+        volumes = []
+        for _ in range(2):
+            result = self.quality("gate")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            env = json.loads((self.directory / "gate-env.json").read_text())
+            volumes.append([env["RDC_CARGO_HOME_VOLUME"], env["RDC_GATE_TARGET_VOLUME"]])
+            self.assertFalse(Path(env["RDC_REPORTS"]).exists())
+            self.assertNotIn("GH_TOKEN", env)
+            self.assertNotIn("FACTORY_API_KEY", env)
+        self.assertNotEqual(volumes[0], volumes[1])
+        calls = list(map(json.loads, (self.directory / "volume-calls.jsonl").read_text().splitlines()))
+        self.assertEqual([call["argv"][3:] for call in calls], volumes)
+
+    def rejects_escaped_raw_issue_body_in_scorer_results(self):
+        issue = json.loads(self.issue.read_text())
+        issue["body"] = 'Quoted "requirements" with a backslash \\ and non-ASCII: café, 日本語.'
+        self.issue.write_text(json.dumps(issue))
+        (self.directory / "mode").write_text("raw-issue")
+        self.assertEqual(self.quality("gate").returncode, 0)
+        result = self.quality("score")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("raw issue", result.stderr)
+        self.assertFalse((self.records / "code-quality.json").exists())
 
 
 def load_tests(loader, tests, pattern):

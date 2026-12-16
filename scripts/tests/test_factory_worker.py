@@ -12,6 +12,7 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[2]
+HARNESS = Path(__file__).resolve().parent / "worker_harness.py"
 
 
 class FactoryWorkerTests(unittest.TestCase):
@@ -21,18 +22,23 @@ class FactoryWorkerTests(unittest.TestCase):
         self.directory = Path(self.temp.name)
         self.tree = self.directory / "source"
         self.tree.mkdir()
-        subprocess.run(["git", "init", "-q", "-b", "main", str(self.tree)], check=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.tree)], check=True, timeout=30)
         (self.tree / "README.md").write_text("Worker fixture.\n")
-        subprocess.run(["git", "-C", str(self.tree), "add", "."], check=True)
+        # Mirrors the real layout, where .factory/ already holds tracked skills.
+        skill = self.tree / ".factory/skills/crust-qa/SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("Tracked skill.\n")
+        subprocess.run(["git", "-C", str(self.tree), "add", "."], check=True, timeout=30)
         tree = subprocess.check_output(
-            ["git", "-C", str(self.tree), "write-tree"], text=True).strip()
+            ["git", "-C", str(self.tree), "write-tree"], text=True, timeout=30).strip()
         # Fixture objects do not change the configured Git author identity.
         commit = (f"tree {tree}\nauthor Fixture <fixture@example.test> 0 +0000\n"
                   "committer Fixture <fixture@example.test> 0 +0000\n\nfixture\n")
         self.head = subprocess.check_output(
             ["git", "-C", str(self.tree), "hash-object", "-t", "commit", "-w", "--stdin"],
-            input=commit, text=True).strip()
-        subprocess.run(["git", "-C", str(self.tree), "update-ref", "refs/heads/main", self.head], check=True)
+            input=commit, text=True, timeout=30).strip()
+        subprocess.run(["git", "-C", str(self.tree), "update-ref", "refs/heads/main", self.head],
+                       check=True, timeout=30)
         self.issue = self.directory / "issue.json"
         self.issue.write_text(json.dumps({
             "number": 1001, "title": "Bounded feature", "body":
@@ -53,6 +59,10 @@ if args and args[0] == 'ps':
     if (root/'cleanup-read-fail').exists(): sys.exit(1)
     if (root/'owned-build').exists(): print((root/'owned-build').read_text())
     sys.exit(0)
+if args[:2] == ['volume', 'rm']:
+    with (root/'volume-calls.jsonl').open('a') as stream:
+        stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
+    sys.exit(1 if (root/'volume-cleanup-fail').exists() else 0)
 if args and args[0] == 'rm':
     with (root/'cleanup-calls.jsonl').open('a') as stream:
         stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
@@ -137,6 +147,12 @@ if mode.startswith('spec-'):
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_text(body)
     result['files'] = sorted(artifacts)
+if mode in ('autotests', 'workspace-members'):
+    (tree/'.factory/triage.json').unlink()
+    (tree/'Cargo.toml').write_text(
+        '[package]\\nname="fixture"\\nversion="0.1.0"\\nautotests=false\\n' if mode == 'autotests'
+        else '[workspace]\\nmembers=["crates/a"]\\n')
+    result['files'] = ['Cargo.toml']
 if mode == 'new-dependency':
     (tree/'.factory/triage.json').unlink()
     (tree/'Cargo.toml').write_text('[package]\\nname="fixture"\\nversion="0.1.0"\\n[dependencies]\\nunapproved="1"\\n')
@@ -185,6 +201,7 @@ if context['stage'] == 'score':
     if mode.startswith('score='): result['score'] = float(mode.split('=',1)[1])
     if mode in ('scorer-revise','revision-loop'): result['verdict'] = 'revise'
     if mode == 'scorer-finding': result['findings'] = ['Unresolved finding.']
+    if mode == 'raw-issue': result['evidence'] = [context['issue_payload']['body']]
 body = json.dumps(result)
 if mode == 'leak-duplicate':
     body = body[:-1] + ', "' + os.environ['FACTORY_API_KEY'] + '": 1, "' + os.environ['FACTORY_API_KEY'] + '": 2}'
@@ -201,7 +218,7 @@ if mode == 'leak-duplicate':
 
     def worker(self, stage="triage", *extra):
         return subprocess.run(
-            ["python3", "-B", str(ROOT / "scripts/factory-worker"), stage,
+            ["python3", "-B", str(HARNESS), stage,
              "--tree", str(self.tree), "--issue-file", str(self.issue),
              "--repo", "LesserLasagna/Crust", "--issue", "1001",
              "--slug", "issue-1001", "--wi", "WI-1001", "--head", self.head, *extra],
@@ -247,7 +264,7 @@ if mode == 'leak-duplicate':
     def cancels_the_standalone_worker_and_cleans_its_owned_processes(self):
         (self.directory / "mode").write_text("wait")
         child = subprocess.Popen(
-            [str(ROOT / "scripts/factory-worker"), "triage", "--tree", str(self.tree),
+            [str(HARNESS), "triage", "--tree", str(self.tree),
              "--issue-file", str(self.issue), "--repo", "LesserLasagna/Crust",
              "--issue", "1001", "--slug", "issue-1001", "--wi", "WI-1001", "--head", self.head],
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -329,7 +346,8 @@ if mode == 'leak-duplicate':
         valid = self.worker("spec")
         self.assertEqual(valid.returncode, 0, valid.stderr)
         for mode, stage in (("spec-missing", "spec"), ("spec-wrong-item", "spec"),
-                            ("spec-two-status", "spec"), ("new-dependency", "implement")):
+                            ("spec-two-status", "spec"), ("new-dependency", "implement"),
+                            ("autotests", "implement"), ("workspace-members", "implement")):
             with self.subTest(mode=mode):
                 (self.directory / "mode").write_text(mode)
                 result = self.worker(stage)
