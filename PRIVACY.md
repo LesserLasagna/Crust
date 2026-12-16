@@ -54,4 +54,7 @@ The configured service operator controls server-side retention and access.
 Before distributing an opted-in configuration, the operator must set a retention
 period, restrict project access, and publish contact/deletion procedures.
 This repository does not provision service accounts or set their policies.
+The [Sentry project runbook](docs/runbooks/sentry.md) lists the required
+project settings (data scrubbing on, IP address storage off) and how to verify
+them with one test event.
 Do not treat this document as a claim of regulatory certification.

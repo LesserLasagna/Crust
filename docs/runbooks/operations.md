@@ -29,7 +29,8 @@ uploading filenames, drawings, or unreviewed logs.
 For telemetry errors, disable `CRUST_TELEMETRY` and restart. Drawing and saving
 must remain usable. Check endpoint configuration, service status, and consent
 before re-enabling. The analytics circuit automatically probes after backoff;
-there is no persistent queue to recover.
+there is no persistent queue to recover. To set up, verify, or rotate the
+Sentry project and its DSN, follow the [Sentry project runbook](sentry.md).
 
 ## Releases and rollback
 
