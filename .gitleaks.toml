@@ -10,5 +10,5 @@ useDefault = true
 [[rules]]
 id = "sentry-dsn"
 description = "Sentry DSN with a real ingest host"
-regex = '''https?://[0-9a-f]{32}(?::[0-9a-f]{32})?@(?:[a-z0-9-]+\.)*sentry\.io/[0-9]+'''
+regex = '''(?i)https?://[0-9a-f]{32}(?::[0-9a-f]{32})?@(?:[a-z0-9-]+\.)*sentry\.io/[0-9]+'''
 keywords = ["sentry.io"]

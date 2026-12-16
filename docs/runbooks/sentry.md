@@ -67,7 +67,7 @@ cargo run --release -p crust-app --locked
 ```
 
 In Crust, choose **Open...**, enter `/tmp/crust-sentry-check/missing.png`
-(a path that does not exist), confirm, close the error, and quit. The failed
+(a path that does not exist), confirm, dismiss the Open dialog, and quit. The failed
 open is recorded as one error event; quitting flushes it and ends the session.
 
 In Sentry, open the new issue **application failure** and check the event:

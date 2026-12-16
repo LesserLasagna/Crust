@@ -20,6 +20,29 @@ fn config(address: std::net::SocketAddr, consent: &str, rollout: &str) -> Config
     })
 }
 
+fn sentry_config(consent: Option<&str>, dsn: &str) -> Config {
+    Config::from_lookup(|key| match key {
+        "CRUST_TELEMETRY" => consent.map(str::to_owned),
+        "CRUST_SENTRY_DSN" => Some(dsn.to_owned()),
+        _ => None,
+    })
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "test assertions require JSON object payloads"
+)]
+fn sorted_keys(value: &serde_json::Value) -> Vec<&str> {
+    let mut keys: Vec<_> = value
+        .as_object()
+        .expect("JSON object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
 #[expect(
     clippy::expect_used,
     reason = "bounded local HTTP test receiver reports malformed requests directly"
@@ -33,7 +56,7 @@ fn receive(listener: &TcpListener, status: &str) -> serde_json::Value {
         assert!(Instant::now() < deadline, "telemetry request timed out");
         thread::yield_now();
     };
-    serde_json::from_slice(&respond(stream, status)).expect("JSON payload")
+    serde_json::from_slice(&read_request_and_reply(stream, status)).expect("JSON payload")
 }
 
 #[expect(
@@ -54,7 +77,7 @@ fn try_accept(listener: &TcpListener) -> Option<TcpStream> {
     clippy::indexing_slicing,
     reason = "bounded local HTTP test receiver reports malformed requests directly"
 )]
-fn respond(mut stream: TcpStream, status: &str) -> Vec<u8> {
+fn read_request_and_reply(mut stream: TcpStream, status: &str) -> Vec<u8> {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .expect("timeout");
@@ -98,7 +121,7 @@ fn collect(listener: &TcpListener, done: &AtomicBool) -> Vec<Vec<u8>> {
     let mut bodies = Vec::new();
     loop {
         if let Some(stream) = try_accept(listener) {
-            bodies.push(respond(stream, "200 OK"));
+            bodies.push(read_request_and_reply(stream, "200 OK"));
         } else if done.load(Ordering::SeqCst) {
             return bodies;
         } else {
@@ -152,10 +175,8 @@ fn analytics_sends_only_allowlisted_session_data() {
     assert_eq!(body["event"], "save");
     assert_eq!(body["api_key"], "local-test-key");
     let properties = body["properties"].as_object().expect("properties");
-    let mut keys: Vec<_> = properties.keys().map(String::as_str).collect();
-    keys.sort_unstable();
     assert_eq!(
-        keys,
+        sorted_keys(&body["properties"]),
         [
             "$geoip_disable",
             "$process_person_profile",
@@ -212,11 +233,7 @@ fn analytics_opens_the_circuit_after_three_failures() {
 
 #[test]
 fn sentry_strips_untrusted_messages_paths_and_identity() {
-    let config = Config::from_lookup(|key| match key {
-        "CRUST_TELEMETRY" => Some("1".to_owned()),
-        "CRUST_SENTRY_DSN" => Some("https://public@sentry.invalid/1".to_owned()),
-        _ => None,
-    });
+    let config = sentry_config(Some("1"), "https://public@sentry.invalid/1");
     let events = sentry::test::with_captured_events_options(
         || {
             sentry::configure_scope(|scope| {
@@ -308,11 +325,7 @@ fn opted_in_failure_reaches_sentry_with_release_and_operation_only() {
         "http://public@{}/1",
         listener.local_addr().expect("address")
     );
-    let config = Config::from_lookup(|key| match key {
-        "CRUST_TELEMETRY" => Some("1".to_owned()),
-        "CRUST_SENTRY_DSN" => Some(dsn.clone()),
-        _ => None,
-    });
+    let config = sentry_config(Some("1"), &dsn);
     let done = Arc::new(AtomicBool::new(false));
     let receiver = {
         let done = Arc::clone(&done);
@@ -336,13 +349,8 @@ fn opted_in_failure_reaches_sentry_with_release_and_operation_only() {
         .collect();
     assert_eq!(events.len(), 1, "items: {items:?}");
     let event = events[0];
-    let keys = |value: &serde_json::Value| {
-        let mut keys: Vec<_> = value.as_object().expect("object").keys().cloned().collect();
-        keys.sort_unstable();
-        keys
-    };
     assert_eq!(
-        keys(event),
+        sorted_keys(event),
         [
             "environment",
             "event_id",
@@ -352,7 +360,7 @@ fn opted_in_failure_reaches_sentry_with_release_and_operation_only() {
             "timestamp"
         ]
     );
-    assert_eq!(keys(&event["tags"]), ["operation", "session_id"]);
+    assert_eq!(sorted_keys(&event["tags"]), ["operation", "session_id"]);
     assert_eq!(
         event["release"],
         concat!("crust@", env!("CARGO_PKG_VERSION"))
@@ -361,15 +369,21 @@ fn opted_in_failure_reaches_sentry_with_release_and_operation_only() {
     assert_eq!(event["message"], "application failure");
     assert_eq!(event["tags"]["operation"], "open");
     let home = std::env::var("HOME").unwrap_or_default();
+    let user = std::env::var("USER").unwrap_or_default();
+    let host = std::env::var("HOSTNAME").unwrap_or_default();
     let cwd = std::env::current_dir().expect("working directory");
     let private = [
         home.as_str(),
         cwd.to_str().expect("UTF-8 path"),
         env!("CARGO_MANIFEST_DIR"),
+        user.as_str(),
+        host.as_str(),
     ];
     for body in &bodies {
         let body = String::from_utf8_lossy(body);
-        for needle in private.iter().filter(|needle| needle.len() > 1) {
+        for needle in private.into_iter().filter(|needle| {
+            needle.len() >= 4 && !matches!(*needle, "crust" | "desktop" | "open" | "root")
+        }) {
             assert!(!body.contains(needle), "envelope leaks {needle}: {body}");
         }
     }
@@ -377,17 +391,25 @@ fn opted_in_failure_reaches_sentry_with_release_and_operation_only() {
 
 #[test]
 fn sentry_dsn_requires_exact_consent_and_a_valid_dsn() {
-    let options = |consent: Option<&str>, dsn: &str| {
-        Config::from_lookup(|key| match key {
-            "CRUST_TELEMETRY" => consent.map(str::to_owned),
-            "CRUST_SENTRY_DSN" => Some(dsn.to_owned()),
-            _ => None,
-        })
-        .sentry_options()
-    };
+    let listener = TcpListener::bind("127.0.0.1:0").expect("local receiver");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let local_dsn = format!(
+        "http://public@{}/1",
+        listener.local_addr().expect("address")
+    );
     let valid = "https://public@sentry.invalid/1";
     for consent in [None, Some("0"), Some("true"), Some(" 1"), Some("1 ")] {
-        assert!(options(consent, valid).is_none(), "consent {consent:?}");
+        assert!(
+            sentry_config(consent, valid).sentry_options().is_none(),
+            "consent {consent:?}"
+        );
+        let telemetry = Telemetry::new(sentry_config(consent, &local_dsn)).expect("telemetry");
+        telemetry.record(Event::Open, false, Duration::ZERO);
+        assert!(telemetry.flush(Duration::from_secs(1)));
+        assert_eq!(
+            listener.accept().expect_err("no network traffic").kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
     for dsn in [
         "",
@@ -395,9 +417,12 @@ fn sentry_dsn_requires_exact_consent_and_a_valid_dsn() {
         "https://sentry.invalid/1",
         "https://public@sentry.invalid/",
     ] {
-        assert!(options(Some("1"), dsn).is_none(), "dsn {dsn:?}");
+        assert!(
+            sentry_config(Some("1"), dsn).sentry_options().is_none(),
+            "dsn {dsn:?}"
+        );
     }
-    assert!(options(Some("1"), valid).is_some());
+    assert!(sentry_config(Some("1"), valid).sentry_options().is_some());
 }
 
 #[test]
