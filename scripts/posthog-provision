@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Create or update Crust's PostHog project and opt-in usage dashboard, defined
+# in crates/xtask/src/posthog.rs. Rollout and review steps:
+# docs/runbooks/operations.md.
+#
+#   scripts/posthog-provision plan    print the plan JSON; no credentials or network
+#   scripts/posthog-provision apply   create or update everything in PostHog
+#
+# Environment (apply):
+#   POSTHOG_PERSONAL_API_KEY  personal API key with project:write,
+#                             dashboard:write and insight:write (and
+#                             organization:read to find or create the
+#                             project); it reaches curl only on stdin, never
+#                             through argv or output
+#   POSTHOG_PROJECT_ID        numeric ID of an existing project, or
+#   POSTHOG_ORG_ID            organization in which to find or create "Crust"
+#   POSTHOG_API_HOST          app host (default https://us.posthog.com; EU:
+#                             https://eu.posthog.com); must be https
+#
+# apply first discards client IP data on the project (anonymize_ips) and stops
+# unless PostHog confirms it. It then matches the dashboard and its insights
+# by name: it updates the ones that exist and creates the missing ones, so it
+# is safe to rerun after a definition changes in code.
+set -euo pipefail
+shopt -s inherit_errexit
+cd "$(dirname "$0")/.."
+
+die() {
+  printf 'posthog-provision: %s\n' "$1" >&2
+  exit "${2:-1}"
+}
+
+usage() {
+  printf 'usage: scripts/posthog-provision plan|apply\n' >&2
+  exit 2
+}
+
+[ "$#" -eq 1 ] || usage
+mode=$1
+case "$mode" in
+  plan | apply) ;;
+  *) usage ;;
+esac
+
+if [ "$mode" = apply ]; then
+  key=${POSTHOG_PERSONAL_API_KEY:-}
+  project=${POSTHOG_PROJECT_ID:-}
+  org=${POSTHOG_ORG_ID:-}
+  host=${POSTHOG_API_HOST:-https://us.posthog.com}
+  host=${host%/}
+  [ -n "$key" ] || die 'POSTHOG_PERSONAL_API_KEY is required for apply' 2
+  [ -n "$project" ] || [ -n "$org" ] || die 'POSTHOG_PROJECT_ID or POSTHOG_ORG_ID is required for apply' 2
+  case "$project" in *[!0-9]*) die 'POSTHOG_PROJECT_ID must be numeric' 2 ;; esac
+  case "$host" in https://*) ;; *) die 'POSTHOG_API_HOST must start with https://' 2 ;; esac
+  # A curl config value may not hold a quote, a backslash or a newline.
+  for value in "$key" "$host" "$org"; do
+    [[ $value != *[\"\\$'\n']* ]] || die 'a PostHog setting holds a quote, backslash or newline' 2
+  done
+fi
+
+plan=$(cargo xtask posthog) || die 'could not render the plan'
+
+if [ "$mode" = plan ]; then
+  printf '%s\n' "$plan"
+  exit 0
+fi
+
+# request METHOD PATH [BODY]: the response body on stdout; exits on an HTTP
+# error or a timeout. The URL and the key travel on curl's stdin.
+request() {
+  local method=$1 path=$2 response
+  local args=(--silent --show-error --fail-with-body --max-time 30 --request "$method")
+  if [ "$#" -ge 3 ]; then
+    args+=(--header 'Content-Type: application/json' --data-binary "$3")
+  fi
+  response=$(printf 'url = "%s%s"\nheader = "Authorization: Bearer %s"\n' "$host" "$path" "$key" |
+    curl "${args[@]}" --config -) || die "$method $path failed"
+  printf '%s\n' "$response"
+}
+
+# listing PATH: the results of a list endpoint; refuses a partial page.
+listing() {
+  local response
+  response=$(request GET "$1?limit=1000")
+  jq -e '.next == null' >/dev/null <<<"$response" || die "$1 has more than one page of results"
+  jq -c '.results' <<<"$response"
+}
+
+field() {
+  jq -cr "$1" <<<"$plan"
+}
+
+if [ -z "$project" ]; then
+  org_path="/api/organizations/$(jq -rn --arg v "$org" '$v | @uri')/projects/"
+  name=$(field '.project.name')
+  project=$(listing "$org_path" | jq -r --arg name "$name" 'map(select(.name == $name)) | first | .id // empty')
+  if [ -z "$project" ]; then
+    project=$(request POST "$org_path" "$(field '.project')" | jq -r '.id // empty')
+    [ -n "$project" ] || die 'the project response has no id'
+  fi
+fi
+
+request PATCH "/api/projects/$project/" "$(field '.settings')" |
+  jq -e '.anonymize_ips == true' >/dev/null ||
+  die "project $project does not confirm anonymize_ips; nothing else was changed"
+
+base=/api/projects/$project
+dashboard_name=$(field '.dashboard.name')
+dashboard=$(listing "$base/dashboards/" |
+  jq -r --arg name "$dashboard_name" 'map(select(.name == $name and (.deleted | not))) | first | .id // empty')
+if [ -n "$dashboard" ]; then
+  request PATCH "$base/dashboards/$dashboard/" "$(field '.dashboard')" >/dev/null
+else
+  dashboard=$(request POST "$base/dashboards/" "$(field '.dashboard')" | jq -r '.id // empty')
+  [ -n "$dashboard" ] || die 'the dashboard response has no id'
+fi
+
+tiles=$(request GET "$base/dashboards/$dashboard/" | jq -c '[.tiles[]?.insight | select(. != null) | {id, name}]')
+count=$(field '.insights | length')
+for ((i = 0; i < count; i++)); do
+  insight=$(field ".insights[$i]")
+  name=$(jq -r '.name' <<<"$insight")
+  id=$(jq -r --arg name "$name" 'map(select(.name == $name)) | first | .id // empty' <<<"$tiles")
+  if [ -n "$id" ]; then
+    request PATCH "$base/insights/$id/" "$insight" >/dev/null
+  else
+    body=$(jq -c --argjson dashboard "$dashboard" '. + {saved: true, dashboards: [$dashboard]}' <<<"$insight")
+    request POST "$base/insights/" "$body" >/dev/null
+  fi
+done
+
+printf 'project: %s (client IP data discarded)\n' "$project"
+printf 'dashboard: %s/project/%s/dashboard/%s\n' "$host" "$project" "$dashboard"

@@ -8,6 +8,7 @@ pub mod docs;
 pub mod dupes;
 pub mod files;
 pub mod flags;
+pub mod posthog;
 pub mod report;
 pub mod size;
 pub mod test_names;

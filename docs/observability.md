@@ -15,7 +15,10 @@ a flaky result is a defect even if a retry passes.
 ## Optional remote dashboards
 
 Service projects and alert destinations require operator provisioning.
-No live dashboard or alert rule is claimed by this repository.
+The PostHog project and its `Crust opt-in usage` dashboard are defined in code
+and applied with `scripts/posthog-provision`; see the
+[operations runbook](runbooks/operations.md#product-analytics-posthog).
+No other live dashboard or alert rule is claimed by this repository.
 
 After enabling consent and configuring a project:
 
@@ -25,8 +28,9 @@ After enabling consent and configuring a project:
 4. Inspect sampled transactions named `open`, `save`, or `tool`.
 5. Monitor release-health crash-free sessions and generic error issues.
    Use `session_id` to correlate errors within one launch.
-6. In PostHog, chart `open`, `save`, and `tool` events by release and success.
-   Do not enable person profiling or add document properties.
+6. In PostHog, open the `Crust opt-in usage` dashboard: tool usage and the
+   save and open success rates. Do not enable person profiling or add
+   document properties.
 
 Suggested initial alerts: gate failures on main (automated GitHub issue),
 new Sentry error groups after a release, a sustained drop in crash-free
