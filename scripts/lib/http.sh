@@ -8,9 +8,9 @@ die() {
   exit 1
 }
 
-# A curl config value may not hold a quote, a backslash or a newline.
+# A curl config value may not hold a quote, a backslash or a newline/CR.
 config_safe() {
-  [[ $1 != *[\"\\$'\n']* ]]
+  [[ $1 != *[\"\\$'\n'$'\r']* ]]
 }
 
 # request METHOD URL BODY [TOKEN]: prints the response body; fails on an HTTP
