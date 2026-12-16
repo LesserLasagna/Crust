@@ -12,10 +12,52 @@ run page. Compare the same runner class and cold/warm cache state before
 calling a timing change a regression. Nextest retries expose flaky tests;
 a flaky result is a defect even if a retry passes.
 
-## Optional remote dashboards
+## Release health dashboard
+
+The [release health dashboard](dashboards/release-health.json) is a Sentry
+dashboard kept in this repository. For environment `desktop`, it shows per
+release (`crust@<version>`):
+
+- crash-free sessions (`crash_free_rate(session)`) and session count;
+- error count (failed operations and crashes);
+- operation success rate (`1 - failure_rate()`) and count for `open`,
+  `save`, and `tool`, from sampled transactions whose status is `ok` or
+  `internal_error`. Transactions from builds that predate the status carry
+  none and count as successes.
+
+Sentry projects and tokens require operator provisioning, so the repository
+holds the definition, not a live instance. Create the dashboard, or update it
+after changing the definition, with:
+
+```sh
+SENTRY_AUTH_TOKEN=... SENTRY_ORG=... scripts/sentry-dashboard
+SENTRY_AUTH_TOKEN=... SENTRY_ORG=... SENTRY_DASHBOARD_ID=... scripts/sentry-dashboard
+```
+
+The token needs the `org:write` scope. `SENTRY_URL` selects a self-hosted
+Sentry. The script prints the live dashboard URL. Pick the Crust project in
+the dashboard's project filter; re-running with `SENTRY_DASHBOARD_ID` reapplies
+the committed definition (`"filters": {}`), so re-apply any UI filter afterward.
+
+## Release notifications
+
+Publishing a GitHub release runs the `release-notify.yml` workflow,
+which calls `scripts/release-notify` with:
+
+| Setting | Kind | Effect |
+| --- | --- | --- |
+| `SENTRY_AUTH_TOKEN` | secret | needs `project:releases` (or `org:ci`); with `SENTRY_ORG` and `SENTRY_PROJECT`: create release `crust@<version>` and a `desktop` deploy marker |
+| `SENTRY_ORG`, `SENTRY_PROJECT`, `SENTRY_URL` | variables | Sentry organization, project slug, optional base URL |
+| `RELEASE_WEBHOOK_URL` | secret | post `Crust <tag> released: <url>` to a Slack- or Discord-compatible incoming webhook |
+
+Set all three Sentry settings or none; a partial set fails the run. With no
+settings, the run emits a notice and sends nothing. The markers let Sentry tie
+new errors and crash-free sessions to the release. `scripts/test-release-health`
+tests the dashboard definition and both scripts offline.
+
+## Other remote charts
 
 Service projects and alert destinations require operator provisioning.
-No live dashboard or alert rule is claimed by this repository.
 Provision Sentry with the [Sentry project runbook](runbooks/sentry.md).
 
 After enabling consent and configuring a project:
