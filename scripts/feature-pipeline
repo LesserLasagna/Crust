@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end label-triggered feature pipeline orchestrator for Crust.
 # Manages GitHub issue stage:* labels, mechanical stage guards, board comments,
-# and optional Project sync.
+# optional Project sync, and the Project built-in workflow audit.
 set -euo pipefail
 
 top=$(cd "$(dirname "$0")/.." && pwd)
@@ -24,6 +24,7 @@ Commands:
   advance <issue> --to <stage> [--slug SLUG] [--reason TEXT] [--code-score N] [--spec-score N] [--repo OWNER/NAME]
   run <issue> --slug <slug> [--wi WI-NNN] [--code-score N] [--spec-score N] [--apply-label] [--repo OWNER/NAME]
   audit-labels [<issue> | --all] [--state open|all] [--repo OWNER/NAME]
+  audit-project [--owner LOGIN] [--project N]
 EOF
 }
 
@@ -817,6 +818,68 @@ cmd_audit_labels() {
   printf 'audit-labels: OK (%d issue(s) compliant)\n' "$checked"
 }
 
+cmd_audit_project() {
+  local owner=${default_repo%%/*} number=${project_number:-4}
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --owner)
+        [ "$#" -ge 2 ] || die "--owner requires a value" 2
+        owner=$2
+        shift 2
+        ;;
+      --project)
+        [ "$#" -ge 2 ] || die "--project requires a value" 2
+        number=$2
+        shift 2
+        ;;
+      -h | --help)
+        usage
+        return 0
+        ;;
+      *)
+        die "unknown option for audit-project: $1" 2
+        ;;
+    esac
+  done
+
+  [[ "$number" =~ ^[1-9][0-9]*$ ]] || die "invalid project number '$number'" 2
+  [ -n "$owner" ] || die "audit-project requires --owner" 2
+
+  # The API exposes only each workflow's name and enabled flag; the auto-add
+  # filter and the Status values they set are checked by the runbook's test issue.
+  local query rows
+  query='query($owner: String!, $number: Int!) { user(login: $owner) { projectV2(number: $number) { workflows(first: 50) { nodes { name enabled } } } } }'
+  if ! rows=$("$gh_bin" api graphql -f query="$query" -f owner="$owner" -F number="$number" \
+    --jq '.data.user.projectV2.workflows.nodes[] | "\(.enabled)|\(.name)"'); then
+    die "cannot read workflows of project #$number owned by $owner (the token needs the read:project scope)" 2
+  fi
+
+  local required=(
+    "Auto-add to project"
+    "Item added to project"
+    "Item closed"
+    "Pull request merged"
+  )
+  local name failures=0
+  for name in "${required[@]}"; do
+    if has_label "$rows" "true|$name"; then
+      continue
+    fi
+    failures=$((failures + 1))
+    if has_label "$rows" "false|$name"; then
+      printf "audit-project: FAIL — workflow '%s' is disabled\n" "$name" >&2
+    else
+      printf "audit-project: FAIL — workflow '%s' not found\n" "$name" >&2
+    fi
+  done
+
+  if [ "$failures" -gt 0 ]; then
+    die "audit-project failed: $failures of ${#required[@]} required workflow(s) not enabled on project #$number (see docs/runbooks/operations.md)" 1
+  fi
+  printf 'audit-project: OK (project #%s owned by %s: %d required workflows enabled)\n' \
+    "$number" "$owner" "${#required[@]}"
+}
+
 main() {
   if [ "$#" -lt 1 ]; then
     usage >&2
@@ -831,6 +894,7 @@ main() {
     advance) cmd_advance "$@" ;;
     run) cmd_run "$@" ;;
     audit-labels) cmd_audit_labels "$@" ;;
+    audit-project) cmd_audit_project "$@" ;;
     -h | --help) usage ;;
     *)
       usage >&2
