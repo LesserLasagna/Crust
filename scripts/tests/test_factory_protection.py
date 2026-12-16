@@ -1,0 +1,35 @@
+"""Readiness and delivery share one effective branch-protection policy."""
+
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from factorylib.protection import required_checks  # noqa: E402
+
+PULL = {"type": "pull_request", "parameters": {"required_review_thread_resolution": True,
+                                               "allowed_merge_methods": ["squash"]}}
+FRESH = {"type": "required_status_checks", "parameters": {
+    "strict_required_status_checks_policy": True, "required_status_checks": []}}
+GATE = {"type": "required_status_checks", "parameters": {
+    "strict_required_status_checks_policy": False, "required_status_checks": [{"context": "gate"}]}}
+
+
+class FactoryProtectionTests(unittest.TestCase):
+    def accepts_freshness_and_gate_split_across_rules(self):
+        self.assertEqual(required_checks([PULL, FRESH, GATE]), [{"context": "gate"}])
+
+    def rejects_missing_squash_freshness_gate_or_thread_resolution(self):
+        merge_only = {"type": "pull_request", "parameters": {
+            "required_review_thread_resolution": True, "allowed_merge_methods": ["merge"]}}
+        unresolved = {"type": "pull_request", "parameters": {"allowed_merge_methods": ["squash"]}}
+        for rules in ([PULL, GATE], [PULL, FRESH], [FRESH, GATE], [PULL, merge_only, FRESH, GATE],
+                      [unresolved, FRESH, GATE], {}):
+            with self.subTest(rules=rules), self.assertRaises(ValueError):
+                required_checks(rules)
+
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite(FactoryProtectionTests(name) for name in dir(FactoryProtectionTests)
+                              if name.startswith(("accepts_", "rejects_")))
