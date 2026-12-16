@@ -3,3 +3,12 @@
 # with the reason.
 [extend]
 useDefault = true
+
+# A Sentry DSN identifies the project and lets anyone submit events to it.
+# It is distributed only to opted-in processes (docs/runbooks/sentry.md).
+# Test DSNs use sentry.invalid or 127.0.0.1 and do not match.
+[[rules]]
+id = "sentry-dsn"
+description = "Sentry DSN with a real ingest host"
+regex = '''https?://[0-9a-f]{32}(?::[0-9a-f]{32})?@(?:[a-z0-9-]+\.)*sentry\.io/[0-9]+'''
+keywords = ["sentry.io"]
