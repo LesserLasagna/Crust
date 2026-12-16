@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use crate::telemetry::{self, Event};
 use crust_core::{
-    Canvas, Color, History, Point, SelectionBuffer, SelectionRect, StrokeStyle, Tool,
+    Canvas, Color, DEFAULT_FONT_SIZE, History, Point, SelectionBuffer, SelectionRect, StrokeStyle,
+    Tool,
 };
 
 /// Default canvas width in pixels on startup.
@@ -246,9 +247,9 @@ pub(crate) enum ShortcutCommand {
     Paste,
     /// Delete the active selection (fills stationary region with `secondary_color`).
     DeleteSelection,
-    /// Confirm and commit any active floating selection (`Enter`).
+    /// Confirm and commit any open text entry or active floating selection (`Enter`).
     ConfirmSelection,
-    /// Close an open modal, or cancel an active shape drag or floating selection.
+    /// Close an open modal, or cancel an open text entry, shape drag, or floating selection.
     CancelOrCloseModal,
 }
 
@@ -300,6 +301,7 @@ pub(crate) const fn tool_label(tool: Tool) -> &'static str {
         Tool::Ellipse => "Ellipse",
         Tool::Eyedropper => "Eyedropper",
         Tool::Select => "Select",
+        Tool::Text => "Text",
     }
 }
 
@@ -346,6 +348,12 @@ pub(crate) struct PaintAppState {
     pub(crate) should_quit: bool,
     /// Whether `Shift` is held, constraining `Line`, `Rect`, and `Ellipse` drags.
     pub(crate) constrain_shapes: bool,
+    /// Open Text tool entry awaiting commit or cancel, if any.
+    pub(crate) text_entry: Option<text::TextEntry>,
+    /// Monotonic counter used to assign distinct IDs to each [`text::TextEntry`].
+    next_text_entry_id: u64,
+    /// Text tool font size in pixels (a multiple of 8 in `8..=128`).
+    pub(crate) font_size: u32,
     /// Reusable scratch buffer for live shape previews.
     preview_buf: Vec<u8>,
 }
@@ -391,15 +399,19 @@ impl PaintAppState {
             texture_dirty: true,
             should_quit: false,
             constrain_shapes: false,
+            text_entry: None,
+            next_text_entry_id: 1,
+            font_size: DEFAULT_FONT_SIZE,
             preview_buf: Vec::new(),
         }
     }
 
-    /// Switches the active tool, committing any active floating selection when leaving `Select`
-    /// and cancelling any active drag preview.
+    /// Switches the active tool, committing any open text entry and any active floating
+    /// selection when switching to another tool, and cancelling any active drag preview.
     pub(crate) fn set_tool(&mut self, tool: Tool) {
-        self.cancel_stroke();
         if tool != self.tool {
+            self.confirm_text_entry();
+            self.cancel_stroke();
             self.commit_floating_selection();
         }
         self.tool = tool;
@@ -427,9 +439,16 @@ impl PaintAppState {
         self.style.filled = filled;
     }
 
-    /// Sets the primary (foreground) color.
+    /// Sets the primary (foreground) color, refreshing any open text preview if it changed.
     pub(crate) const fn set_primary_color(&mut self, color: Color) {
+        let changed = self.primary_color.r != color.r
+            || self.primary_color.g != color.g
+            || self.primary_color.b != color.b
+            || self.primary_color.a != color.a;
         self.primary_color = color;
+        if changed && self.text_entry.is_some() {
+            self.texture_dirty = true;
+        }
     }
 
     /// Sets the secondary (background / eraser) color.
@@ -437,9 +456,16 @@ impl PaintAppState {
         self.secondary_color = color;
     }
 
-    /// Swaps primary and secondary colors.
+    /// Swaps primary and secondary colors, refreshing any open text preview if primary changed.
     pub(crate) const fn swap_colors(&mut self) {
+        let changed = self.primary_color.r != self.secondary_color.r
+            || self.primary_color.g != self.secondary_color.g
+            || self.primary_color.b != self.secondary_color.b
+            || self.primary_color.a != self.secondary_color.a;
         std::mem::swap(&mut self.primary_color, &mut self.secondary_color);
+        if changed && self.text_entry.is_some() {
+            self.texture_dirty = true;
+        }
     }
 
     /// Sets the viewport zoom, resetting non-finite values to `DEFAULT_ZOOM`
@@ -554,6 +580,7 @@ impl PaintAppState {
             Tool::Select => {
                 self.begin_select_stroke(point, button);
             }
+            Tool::Text => self.begin_text_entry(point, button),
         }
     }
 
@@ -750,7 +777,12 @@ impl PaintAppState {
                     Tool::Line => self.canvas.draw_line(start, end, color, self.style),
                     Tool::Rect => self.canvas.draw_rect(start, end, color, self.style),
                     Tool::Ellipse => self.canvas.draw_ellipse(start, end, color, self.style),
-                    Tool::Pencil | Tool::Eraser | Tool::Fill | Tool::Eyedropper | Tool::Select => {}
+                    Tool::Pencil
+                    | Tool::Eraser
+                    | Tool::Fill
+                    | Tool::Eyedropper
+                    | Tool::Select
+                    | Tool::Text => {}
                 }
                 self.texture_dirty = true;
             }
@@ -779,19 +811,27 @@ impl PaintAppState {
         }
     }
 
-    /// Cancels an active drag interaction; discards live shape or marquee previews without
-    /// mutating the canvas.
-    pub(crate) const fn cancel_stroke(&mut self) {
-        if matches!(
-            self.drag.take(),
-            Some(DragState::Shape { .. } | DragState::SelectMarquee { .. })
-        ) {
+    /// Cancels an active drag interaction; discards live shape or marquee previews and any
+    /// open text entry without mutating the canvas.
+    pub(crate) fn cancel_stroke(&mut self) {
+        let had_text = self.text_entry.take().is_some();
+        if had_text
+            || matches!(
+                self.drag.take(),
+                Some(DragState::Shape { .. } | DragState::SelectMarquee { .. })
+            )
+        {
             self.texture_dirty = true;
         }
     }
 
-    /// Cancels any active drag, or cancels/restores an active selection on `Escape`.
+    /// Cancels an open text entry or any active drag, or cancels/restores an active
+    /// selection on `Escape`.
     pub(crate) fn cancel_selection_or_drag(&mut self) {
+        if self.text_entry.is_some() {
+            self.cancel_text_entry();
+            return;
+        }
         if matches!(
             self.drag,
             Some(DragState::Shape { .. } | DragState::SelectMarquee { .. })
@@ -971,11 +1011,20 @@ impl PaintAppState {
         }
     }
 
-    /// Returns the RGBA8 bytes to display in the viewport (including live shape or floating
-    /// selection previews).
+    /// Returns the RGBA8 bytes to display in the viewport (including live text, shape, or
+    /// floating selection previews).
     #[must_use]
     pub(crate) fn display_rgba(&mut self) -> &[u8] {
-        if let Some(DragState::Shape {
+        if let Some(entry) = &self.text_entry {
+            self.canvas.copy_rgba_with_text_preview(
+                &mut self.preview_buf,
+                entry.origin,
+                &entry.text,
+                self.primary_color,
+                self.font_size,
+            );
+            &self.preview_buf
+        } else if let Some(DragState::Shape {
             tool,
             start,
             current,
@@ -1097,6 +1146,7 @@ impl PaintAppState {
                 self.active_path = None;
                 self.drag = None;
                 self.selection = None;
+                self.text_entry = None;
                 self.texture_dirty = true;
                 self.modal = ActiveModal::None;
                 self.status_message = format!("Created {w}x{h} canvas");
@@ -1148,6 +1198,7 @@ impl PaintAppState {
                 self.history.push(&before);
                 self.drag = None;
                 self.selection = None;
+                self.text_entry = None;
                 self.texture_dirty = true;
                 self.modal = ActiveModal::None;
                 self.status_message = format!("Resized canvas to {new_w}x{new_h}");
@@ -1260,6 +1311,7 @@ impl PaintAppState {
                 self.active_path = Some(PathBuf::from(&trimmed));
                 self.drag = None;
                 self.selection = None;
+                self.text_entry = None;
                 self.texture_dirty = true;
                 self.modal = ActiveModal::None;
                 self.status_message = format!("Opened {trimmed} ({w}x{h})");
@@ -1272,13 +1324,15 @@ impl PaintAppState {
         }
     }
 
-    /// Saves to `active_path` if set, otherwise opens the Save As modal.
+    /// Commits any open text entry, then saves to `active_path` if set, otherwise opens the
+    /// Save As modal.
     pub(crate) fn save(&mut self) {
         let Some(path) = self.active_path.clone() else {
             self.open_save_as_modal();
             return;
         };
 
+        self.confirm_text_entry();
         self.commit_floating_selection();
         let started = std::time::Instant::now();
         let result = self.canvas.save_png(&path);
@@ -1300,6 +1354,7 @@ impl PaintAppState {
     }
 
     fn open_save_as_with_pending(&mut self, pending: Option<PendingAction>) {
+        self.confirm_text_entry();
         self.cancel_stroke();
         self.pending_after_save = pending;
         let path_text = self
@@ -1385,7 +1440,10 @@ impl PaintAppState {
             ShortcutCommand::Copy => self.copy_selection(),
             ShortcutCommand::Paste => self.paste_selection(),
             ShortcutCommand::DeleteSelection => self.delete_selection(),
-            ShortcutCommand::ConfirmSelection => self.commit_floating_selection(),
+            ShortcutCommand::ConfirmSelection => {
+                self.confirm_text_entry();
+                self.commit_floating_selection();
+            }
             ShortcutCommand::CancelOrCloseModal => self.cancel_selection_or_drag(),
         }
     }
@@ -1405,12 +1463,16 @@ impl PaintAppState {
         } else {
             "✔ clean"
         };
+        let size_px = if self.tool == Tool::Text {
+            self.font_size
+        } else {
+            u32::from(self.style.effective_size())
+        };
         format!(
-            "{coords} · {}x{} · {} ({} px) · {:.0}% · {path_label} · {state_label}",
+            "{coords} · {}x{} · {} ({size_px} px) · {:.0}% · {path_label} · {state_label}",
             self.canvas.width(),
             self.canvas.height(),
             tool_label(self.tool),
-            self.style.effective_size(),
             self.zoom * 100.0,
         )
     }
@@ -1434,4 +1496,5 @@ impl PaintAppState {
 mod constrain;
 #[cfg(test)]
 mod tests;
+mod text;
 mod transforms;
