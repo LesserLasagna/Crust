@@ -27,6 +27,8 @@ pub enum Tool {
     Eyedropper,
     /// Rectangular region selection and floating move.
     Select,
+    /// Places bitmap text at a clicked point (see [`Canvas::draw_text`]).
+    Text,
 }
 
 /// Stroke thickness and fill parameters for rasterization tools.
@@ -618,7 +620,12 @@ impl Canvas {
             Tool::Line => target.draw_line(start, end, color, style),
             Tool::Rect => target.draw_rect(start, end, color, style),
             Tool::Ellipse => target.draw_ellipse(start, end, color, style),
-            Tool::Pencil | Tool::Eraser | Tool::Fill | Tool::Eyedropper | Tool::Select => {}
+            Tool::Pencil
+            | Tool::Eraser
+            | Tool::Fill
+            | Tool::Eyedropper
+            | Tool::Select
+            | Tool::Text => {}
         }
     }
 
@@ -650,15 +657,13 @@ impl Canvas {
         color: Color,
         style: StrokeStyle,
     ) {
-        out.clear();
-        out.extend_from_slice(self.as_rgba());
-
         if matches!(tool, Tool::Line | Tool::Rect | Tool::Ellipse) {
-            let buf = std::mem::take(out);
-            if let Ok(mut preview) = Self::from_rgba(self.width(), self.height(), buf) {
-                Self::apply_preview_shape(&mut preview, tool, start, end, color, style);
-                *out = preview.into_rgba();
-            }
+            self.copy_rgba_with_scratch(out, |preview| {
+                Self::apply_preview_shape(preview, tool, start, end, color, style);
+            });
+        } else {
+            out.clear();
+            out.extend_from_slice(self.as_rgba());
         }
     }
 }
@@ -1133,7 +1138,13 @@ mod tests {
         assert_eq!(ellipse_canvas.get_pixel(3, 1), Some(Color::GREEN));
 
         // Non-shape tools leave buffer identical to canvas
-        for tool in [Tool::Pencil, Tool::Eraser, Tool::Fill, Tool::Eyedropper] {
+        for tool in [
+            Tool::Pencil,
+            Tool::Eraser,
+            Tool::Fill,
+            Tool::Eyedropper,
+            Tool::Text,
+        ] {
             canvas.copy_rgba_with_preview(
                 &mut buf,
                 tool,

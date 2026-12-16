@@ -9,7 +9,9 @@ use crate::state::{
 };
 use crate::theme;
 
-const TOOLS: [Tool; 8] = [
+mod text_overlay;
+
+const TOOLS: [Tool; 9] = [
     Tool::Select,
     Tool::Pencil,
     Tool::Eraser,
@@ -18,6 +20,7 @@ const TOOLS: [Tool; 8] = [
     Tool::Rect,
     Tool::Ellipse,
     Tool::Eyedropper,
+    Tool::Text,
 ];
 
 /// Renders an uppercase section header in `theme::SPARK`.
@@ -114,6 +117,12 @@ pub struct PaintApp {
     last_title: String,
     theme_applied: bool,
     last_modal_kind: OpenModalKind,
+    /// Screen rectangle of the canvas image from the latest frame.
+    canvas_rect: Option<egui::Rect>,
+    /// Identity of the text entry the `Place Text` overlay showed last frame.
+    text_overlay_entry_id: Option<u64>,
+    /// Measured screen rectangle of the `Place Text` overlay window from the latest frame.
+    text_overlay_rect: Option<egui::Rect>,
 }
 
 impl Default for PaintApp {
@@ -127,6 +136,9 @@ impl Default for PaintApp {
             last_title,
             theme_applied: false,
             last_modal_kind: OpenModalKind::None,
+            canvas_rect: None,
+            text_overlay_entry_id: None,
+            text_overlay_rect: None,
         }
     }
 }
@@ -170,16 +182,27 @@ impl PaintApp {
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let modal_open = self.state.modal != ActiveModal::None;
         let text_focus = ctx.egui_wants_keyboard_input();
+        let text_entry_open = self.state.text_entry.is_some();
 
         let cmd = ctx.input(|i| {
             if i.key_pressed(egui::Key::Escape) {
                 return Some(ShortcutCommand::CancelOrCloseModal);
             }
-            if modal_open || text_focus {
+            if modal_open {
                 return None;
             }
             let ctrl = i.modifiers.command;
             let shift = i.modifiers.shift;
+            if text_focus {
+                if text_entry_open && ctrl && i.key_pressed(egui::Key::S) {
+                    return Some(if shift {
+                        ShortcutCommand::SaveAs
+                    } else {
+                        ShortcutCommand::Save
+                    });
+                }
+                return None;
+            }
             if ctrl && shift && i.key_pressed(egui::Key::Z) {
                 return Some(ShortcutCommand::Redo);
             }
@@ -239,6 +262,8 @@ impl PaintApp {
                 Some(ShortcutCommand::SelectTool(Tool::Eyedropper))
             } else if i.key_pressed(egui::Key::S) {
                 Some(ShortcutCommand::SelectTool(Tool::Select))
+            } else if i.key_pressed(egui::Key::T) {
+                Some(ShortcutCommand::SelectTool(Tool::Text))
             } else if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
                 Some(ShortcutCommand::DeleteSelection)
             } else if i.key_pressed(egui::Key::Enter) {
@@ -571,10 +596,80 @@ impl PaintApp {
         })
     }
 
+    /// Paints one axis-aligned outline edge clipped to `visible` before generating dashes.
+    fn paint_outline_edge(
+        painter: &egui::Painter,
+        start: egui::Pos2,
+        end: egui::Pos2,
+        visible: egui::Rect,
+        bg_stroke: egui::Stroke,
+        fg_stroke: egui::Stroke,
+    ) {
+        let horizontal = (start.y - end.y).abs() <= f32::EPSILON;
+        let (coord, perp_min, perp_max, clip_min, clip_max, span_min, span_max) = if horizontal {
+            (
+                start.y,
+                visible.min.y,
+                visible.max.y,
+                visible.min.x,
+                visible.max.x,
+                start.x,
+                end.x,
+            )
+        } else {
+            (
+                start.x,
+                visible.min.x,
+                visible.max.x,
+                visible.min.y,
+                visible.max.y,
+                start.y,
+                end.y,
+            )
+        };
+        if coord < perp_min || coord > perp_max {
+            return;
+        }
+        let a = span_min.max(clip_min);
+        let b = span_max.min(clip_max);
+        if a >= b {
+            return;
+        }
+        let dash_start = if a > span_min {
+            a - (a - span_min).rem_euclid(8.0)
+        } else {
+            a
+        };
+        let make = |t| {
+            if horizontal {
+                egui::pos2(t, coord)
+            } else {
+                egui::pos2(coord, t)
+            }
+        };
+        painter.line_segment([make(a), make(b)], bg_stroke);
+        painter.add(egui::Shape::dashed_line(
+            &[make(dash_start), make(b)],
+            fg_stroke,
+            4.0,
+            4.0,
+        ));
+    }
+
+    /// Paints a dashed outline around the selection or the text placement box.
     fn paint_selection_outline(&self, painter: &egui::Painter, rect: egui::Rect) {
-        let Some((sx, sy, sw, sh)) = self.state.selection_outline_rect() else {
+        let Some((sx, sy, sw, sh)) = self
+            .state
+            .text_entry_outline_rect()
+            .or_else(|| self.state.selection_outline_rect())
+        else {
             return;
         };
+        let clip = painter.clip_rect().intersect(rect);
+        if clip.width() <= 0.0 || clip.height() <= 0.0 {
+            return;
+        }
+        let visible = clip.expand(theme::HAIRLINE_WIDTH);
         #[expect(
             clippy::cast_precision_loss,
             reason = "canvas coordinates and selection sizes fit within f32 precision"
@@ -585,21 +680,15 @@ impl PaintApp {
             ((sx + i64::from(sw)) as f32).mul_add(self.state.zoom, rect.min.x),
             ((sy + i64::from(sh)) as f32).mul_add(self.state.zoom, rect.min.y),
         );
+        let bg = egui::Stroke::new(theme::HAIRLINE_WIDTH, theme::TEXT);
+        let fg = egui::Stroke::new(theme::HAIRLINE_WIDTH, theme::VIEWPORT);
         let tl = egui::pos2(min_x, min_y);
         let tr = egui::pos2(max_x, min_y);
         let br = egui::pos2(max_x, max_y);
         let bl = egui::pos2(min_x, max_y);
-        let outline = [tl, tr, br, bl, tl];
-        painter.add(egui::Shape::line(
-            outline.to_vec(),
-            egui::Stroke::new(theme::HAIRLINE_WIDTH, theme::TEXT),
-        ));
-        painter.add(egui::Shape::dashed_line(
-            &outline,
-            egui::Stroke::new(theme::HAIRLINE_WIDTH, theme::VIEWPORT),
-            4.0,
-            4.0,
-        ));
+        for (start, end) in [(tl, tr), (tr, br), (bl, br), (tl, bl)] {
+            Self::paint_outline_edge(painter, start, end, visible, bg, fg);
+        }
     }
 
     /// Returns whether `Shift` was held on the pointer-release event that stopped the drag.
@@ -628,6 +717,9 @@ impl PaintApp {
     }
 
     fn handle_viewport_pointer(&mut self, response: &egui::Response, rect: egui::Rect) {
+        if self.state.modal != ActiveModal::None {
+            return;
+        }
         let shift = response.ctx.input(|i| i.modifiers.shift);
         let drag_stopped = response.drag_stopped();
         let active_shift = if drag_stopped {
@@ -689,6 +781,7 @@ impl PaintApp {
                     );
                     let (rect, response) =
                         ui.allocate_exact_size(canvas_size, egui::Sense::click_and_drag());
+                    self.canvas_rect = Some(rect);
 
                     let painter = ui.painter_at(rect);
                     let ctx = ui.ctx().clone();
@@ -879,6 +972,7 @@ impl PaintApp {
         self.ui_status_bar(ui);
         self.sync_texture(&ctx);
         self.ui_viewport(ui);
+        self.ui_text_overlay(&ctx);
         self.ui_modals(&ctx);
 
         let title = self.state.window_title();
@@ -970,6 +1064,7 @@ mod tests {
             (egui::Key::O, Tool::Ellipse),
             (egui::Key::I, Tool::Eyedropper),
             (egui::Key::S, Tool::Select),
+            (egui::Key::T, Tool::Text),
             (egui::Key::B, Tool::Pencil),
         ] {
             run_frame(&ctx, &mut app, key_press(key, false, false));
