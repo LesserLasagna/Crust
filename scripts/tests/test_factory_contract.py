@@ -53,6 +53,11 @@ class FactoryContractTests(unittest.TestCase):
             "stage_sequence": original[:original.index("  stages:")] + "  stages:\n" + "".join(
                 f"    - {stage}\n" for stage in ("triage", "spec", "implement", "score", "handoff"))
                 + original[original.index("\nboard:") + 1:],
+            "swapped_conditions": original.replace(
+                "Either scorer returned revise or block (score < 0.8).", "SWAP").replace(
+                "All scorers returned approve (score >= 0.8).",
+                "Either scorer returned revise or block (score < 0.8).").replace(
+                "SWAP", "All scorers returned approve (score >= 0.8)."),
         }
         for name, value in cases.items():
             with self.subTest(name=name):
@@ -72,6 +77,16 @@ class FactoryContractTests(unittest.TestCase):
         runner = self.tree / "factory/runners/rust-devcontainer.yaml"
         runner.write_text(runner.read_text().replace("d4b21af8", "aaaaaaaa"))
         self.assertNotEqual(self.contract().returncode, 0)
+
+    def rejects_an_active_compose_image_pinned_only_in_a_comment(self):
+        compose = self.tree / ".devcontainer/compose.yaml"
+        original = compose.read_text()
+        active = next(line for line in original.splitlines() if line.lstrip().startswith("image:"))
+        compose.write_text(original.replace(active, "  # " + active.strip() + "\n"
+                                            + active.replace("d4b21af8", "aaaaaaaa")))
+        result = self.contract()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("compose image", result.stderr)
 
     def rejects_escaped_symlinks_and_invalid_runtime_policy(self):
         target = self.tree / "factory/stages/triage.md"

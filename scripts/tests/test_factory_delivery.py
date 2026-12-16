@@ -158,6 +158,9 @@ import json,os,pathlib,subprocess,sys
 root=pathlib.Path(__file__).parent
 args=sys.argv[1:]
 with (root/'git-calls.jsonl').open('a') as stream: stream.write(json.dumps(args)+'\\n')
+with (root/'git-secrets.jsonl').open('a') as stream:
+    stream.write(json.dumps([args[0], sorted(set(os.environ) & {{'GH_TOKEN','GITHUB_TOKEN','FACTORY_API_KEY'}}),
+                             os.environ.get('RDC_GATE_TARGET_VOLUME','')])+'\\n')
 real={shutil.which('git')!r}
 if args[0] == 'push' and (root/'deny-push').exists(): sys.exit(1)
 if args[:3] == ['remote','set-url','origin']:
@@ -207,6 +210,11 @@ os.execv(real,[real,*args])
         git_calls = list(map(json.loads, (self.directory / "git-calls.jsonl").read_text().splitlines()))
         self.assertFalse(any("--force" in call or "--force-with-lease" in call for call in git_calls))
         self.assertFalse(any(call[0] == "push" and "HEAD:main" in call for call in git_calls))
+        secrets = list(map(json.loads, (self.directory / "git-secrets.jsonl").read_text().splitlines()))
+        self.assertTrue(any(name == "push" for name, _, _ in secrets))
+        self.assertEqual([entry for entry in secrets if entry[1]], [])
+        self.assertTrue(all(volume.startswith("crust-factory-target-")
+                            for name, _, volume in secrets if name in ("commit", "push")))
         result = self.controller()
         self.assertEqual(result.returncode, 0, result.stderr)
         state = json.loads((self.directory / "forge-state.json").read_text())
