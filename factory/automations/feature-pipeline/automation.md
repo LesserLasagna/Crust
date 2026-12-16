@@ -34,4 +34,9 @@ When a GitHub issue receives the `feature-pipeline` label in `LesserLasagna/Crus
    - `handoff -> done`: guarded by `scripts/openspec validate --all --strict --no-interactive`.
    - `<non-done> -> blocked` and `blocked -> <stage>`: requires `--reason` to
      block and re-checks target stage guards when unblocking.
-4. Set `FACTORY_PROJECT_NUMBER=4` when syncing issues to GitHub Project #4.
+4. Process work items strictly serially (`board.maxInFlight: 1` in
+   `factory/factory.yaml`): drive one `feature-pipeline` item all the way
+   through `stage:handoff -> stage:done`, independent review
+   (`docs/code-review.md`), PR merge, and issue close (`factory/stages/handoff.md`)
+   before starting the next item.
+5. Set `FACTORY_PROJECT_NUMBER=4` when syncing issues to GitHub Project #4.
