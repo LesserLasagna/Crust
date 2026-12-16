@@ -1,0 +1,110 @@
+"""Offline checks through the factory contract command."""
+
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+COMMAND = ROOT / "scripts/factory-contract"
+
+
+class FactoryContractTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.tree = Path(self.temp.name)
+        shutil.copytree(ROOT / "factory", self.tree / "factory")
+        shutil.copytree(ROOT / ".devcontainer", self.tree / ".devcontainer")
+        shutil.copy(ROOT / ".kit-image-digest", self.tree)
+
+    def contract(self):
+        return subprocess.run(
+            ["python3", str(COMMAND), str(self.tree)],
+            capture_output=True, text=True, timeout=10,
+        )
+
+    def supported_manifest_reports_its_repository_and_stages(self):
+        result = self.contract()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        contract = json.loads(result.stdout)
+        self.assertEqual(contract["repository"], "LesserLasagna/Crust")
+        self.assertEqual(contract["stages"],
+                         ["triage", "spec", "implement", "score", "handoff"])
+
+    def rejects_broken_execution_contract(self):
+        manifest = self.tree / "factory/factory.yaml"
+        original = manifest.read_text()
+        cases = {
+            "duplicate": original + '\nname: duplicate\n',
+            "alias": original.replace("worker: architect", "worker: *architect"),
+            "flow": original.replace("worker: architect", "worker: [architect]"),
+            "nested_duplicate": original.replace("worker: architect",
+                                                 "worker: architect\n      worker: foreman", 1),
+            "indentation": original.replace("    triage:", "     triage:", 1),
+            "unknown": original + "\nunrecognized: value\n",
+            "escape": original.replace("file: stages/triage.md", "file: ../AGENTS.md"),
+            "worker": original.replace("worker: architect", "worker: missing"),
+            "board": original.replace("triage: stage:triage", "triage: stage:done"),
+            "version": original.replace('schemaVersion: "0.1"', 'schemaVersion: "0.2"'),
+            "stage_sequence": original[:original.index("  stages:")] + "  stages:\n" + "".join(
+                f"    - {stage}\n" for stage in ("triage", "spec", "implement", "score", "handoff"))
+                + original[original.index("\nboard:") + 1:],
+        }
+        for name, value in cases.items():
+            with self.subTest(name=name):
+                manifest.write_text(value)
+                result = self.contract()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("blocked", result.stderr)
+        manifest.write_text(original)
+        for path in ("factory/stages/triage.md",
+                     "factory/scorers/code-quality/scorer.md"):
+            target = self.tree / path
+            contents = target.read_text()
+            target.unlink()
+            with self.subTest(missing=path):
+                self.assertNotEqual(self.contract().returncode, 0)
+            target.write_text(contents)
+        runner = self.tree / "factory/runners/rust-devcontainer.yaml"
+        runner.write_text(runner.read_text().replace("d4b21af8", "aaaaaaaa"))
+        self.assertNotEqual(self.contract().returncode, 0)
+
+    def rejects_escaped_symlinks_and_invalid_runtime_policy(self):
+        target = self.tree / "factory/stages/triage.md"
+        target.unlink()
+        outside = self.tree / "outside.md"
+        outside.write_text("outside")
+        target.symlink_to(outside)
+        self.assertNotEqual(self.contract().returncode, 0)
+        target.unlink()
+        target.write_text("restored prompt")
+        policy = self.tree / "factory/runtime-policy.json"
+        original = policy.read_text()
+        cases = [
+            original.replace('"version": 1', '"version": 2'),
+            original.replace('"revision_attempts": 3', '"revision_attempts": true'),
+            original.replace('"revision_attempts": 3', '"revision_attempts": 4'),
+            original.replace('"total_seconds": 3480', '"total_seconds": 3601'),
+            original.replace('"worker_seconds": 600', '"worker_seconds": 601'),
+            original.replace('"version": 1', '"version": 1, "version": 1'),
+            original[:-2] + ', "unknown": 1}\n',
+        ]
+        for value in cases:
+            with self.subTest(policy=value):
+                policy.write_text(value)
+                self.assertNotEqual(self.contract().returncode, 0)
+
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite(
+        FactoryContractTests(name) for name in dir(FactoryContractTests)
+        if name.startswith(("supported_", "rejects_"))
+    )
+
+
+if __name__ == "__main__":
+    unittest.main()

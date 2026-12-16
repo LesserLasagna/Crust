@@ -15,4 +15,12 @@ command -v docker >/dev/null 2>&1 || {
 }
 
 image=${OPENSPEC_IMAGE:-pictcaster-openspec:3645c5561a27}
-exec docker run --rm -u "$(id -u):$(id -g)" -v "$top:/work" -w /work "$image" "$@"
+run_args=(--rm --pull never)
+if [ -n "${RDC_OWNER:-}" ]; then
+  [[ "$RDC_OWNER" =~ ^[a-f0-9]{32}$ ]] || {
+    printf 'openspec: invalid run owner\n' >&2
+    exit 2
+  }
+  run_args+=(--label "crust.factory.run=$RDC_OWNER")
+fi
+exec docker run "${run_args[@]}" -u "$(id -u):$(id -g)" -v "$top:/work" -w /work "$image" "$@"

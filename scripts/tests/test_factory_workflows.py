@@ -1,0 +1,94 @@
+"""Workflow admission and token policy checks on the checked-in workflows."""
+
+from pathlib import Path
+import re
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / ".github/workflows"
+
+
+def job(text, name):
+    match = re.search(rf"^  {name}:\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)", text, re.M | re.S)
+    if not match:
+        raise AssertionError(f"missing job {name}")
+    return match[1]
+
+
+class FeaturePipelineWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.text = (WORKFLOWS / "feature-pipeline.yml").read_text()
+
+    def authorizes_before_any_board_mutation(self):
+        intake = job(self.text, "board-intake")
+        self.assertIn("issues: read", intake)
+        self.assertNotIn("issues: write", intake)
+        for mutation in ("sync-labels", "feature-pipeline start", "issue edit", "issue comment"):
+            self.assertNotIn(mutation, intake)
+        self.assertLess(intake.index("feature-pipeline authorize"), intake.index("authorized=true"))
+        self.assertIn('$\'open\\tfalse\'', intake)
+        droid = job(self.text, "droid-pipeline")
+        self.assertIn("needs.board-intake.outputs.authorized == 'true'", droid)
+        credentials = droid.index("Check delivery credentials")
+        self.assertIn("gh project view 4", droid[credentials:droid.index("Checkout repository")])
+        self.assertLess(credentials, droid.index("sync-labels"))
+        self.assertLess(droid.index("sync-labels"), droid.index("scripts/run-droid-pipeline"))
+        # The controller performs admission itself, so it can recover partial transitions.
+        self.assertNotIn("feature-pipeline start", droid)
+
+    def serializes_each_issue_across_event_types(self):
+        self.assertIsNone(re.search(r"^concurrency:", self.text, re.M))
+        droid = job(self.text, "droid-pipeline")
+        group = re.search(r"^      group: (.*)$", droid, re.M)[1]
+        self.assertIn("github.repository", group)
+        self.assertIn("needs.board-intake.outputs.issue", group)
+        self.assertNotIn("inputs.issue_number", group)
+        self.assertIn("cancel-in-progress: false", droid)
+
+    def rejects_workflow_suppressing_token_fallback(self):
+        droid = job(self.text, "droid-pipeline")
+        self.assertNotIn("falling back to GITHUB_TOKEN", droid)
+        self.assertNotIn("|| secrets.GITHUB_TOKEN", droid)
+        self.assertNotRegex(droid, r"GH_TOKEN: \$\{\{ secrets.GITHUB_TOKEN \}\}")
+
+    def rejects_review_without_synchronize_permissions_or_container_preflight(self):
+        review = (WORKFLOWS / "droid-review.yml").read_text()
+        self.assertRegex(review, r"types: \[[^]]*synchronize[^]]*\]")
+        body = job(review, "droid-review")
+        self.assertIn("checks: write", body)
+        self.assertIn("packages: read", body)
+        self.assertNotIn("contents: write", body)
+        self.assertLess(body.index("docker login ghcr.io"), body.index("scripts/in-container just preflight"))
+        self.assertLess(body.index("scripts/in-container just preflight"), body.index("Factory-AI/droid-action@"))
+        self.assertNotIn("continue-on-error", body)
+        self.assertIn("automatic_security_review: true", body)
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", body)
+        self.assertIn("run: .reports/review-base/scripts/in-container just preflight", body)
+
+    def requires_non_mutating_readiness_and_sanitized_reports(self):
+        body = job(self.text, "droid-pipeline")
+        self.assertLess(body.index("scripts/in-container just preflight"),
+                        body.index("factory-readiness --offline --json"))
+        self.assertLess(body.index("factory-readiness --offline --json"), body.index("scripts/run-droid-pipeline"))
+        # Identity comes only from maintainer variables and never replaces an existing one.
+        for line in body.splitlines():
+            if "git config --global user." in line and "--get" not in line:
+                self.assertRegex(line, r"if ! git config --global --get user\.(name|email) >/dev/null; then")
+                self.assertRegex(line, r'"\$GIT_(NAME|EMAIL)"')
+        self.assertIn("vars.FACTORY_GIT_NAME", body)
+        self.assertIn("git -c user.useConfigOnly=true var GIT_AUTHOR_IDENT", body)
+        self.assertGreaterEqual(int(re.search(r"timeout-minutes: (\d+)", body)[1]), 75)
+        self.assertIn("path: .reports/factory/*.json", body)
+        self.assertNotIn("path: .reports/\n", body)
+
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite(
+        FeaturePipelineWorkflowTests(name) for name in dir(FeaturePipelineWorkflowTests)
+        if name.startswith(("authorizes_", "serializes_", "rejects_", "requires_"))
+    )
+
+
+if __name__ == "__main__":
+    unittest.main()

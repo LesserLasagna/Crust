@@ -16,10 +16,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: feature-pipeline-${{ github.event_name }}-${{ github.event.issue.number || inputs.issue_number || github.ref }}
-  cancel-in-progress: false
-
 jobs:
   test-pipeline:
     if: github.event_name == 'push' || github.event_name == 'pull_request'
@@ -33,6 +29,8 @@ jobs:
           persist-credentials: false
       - name: Run offline feature-pipeline tests
         run: scripts/test-feature-pipeline
+      - name: Run offline factory controller tests
+        run: python3 -B -m unittest discover -s scripts/tests -p 'test_factory_*.py'
 
   label-policy:
     if: github.event_name == 'issues'
@@ -52,116 +50,178 @@ jobs:
           EVENT_ISSUE: ${{ github.event.issue.number }}
         run: scripts/feature-pipeline audit-labels "$EVENT_ISSUE" --repo "$FACTORY_REPO"
 
+  # Read-only admission decision: no label, comment, checkpoint, or board write
+  # happens in this job, so a rejected event or missing credential mutates nothing.
   board-intake:
     if: (github.event_name == 'issues' && github.event.action == 'labeled' && github.event.label.name == 'feature-pipeline') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      issues: write
+      issues: read
       contents: read
+    outputs:
+      authorized: ${{ steps.authorize.outputs.authorized }}
+      issue: ${{ steps.authorize.outputs.issue }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Sync labels and initialize issue stage
+      - name: Authorize the triggering actor and target issue
+        id: authorize
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FACTORY_REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
           EVENT_ISSUE: ${{ github.event.issue.number }}
           DISPATCH_ISSUE: ${{ inputs.issue_number }}
         run: |
           set -euo pipefail
-          issue="${EVENT_ISSUE:-$DISPATCH_ISSUE}"
-          scripts/feature-pipeline sync-labels --repo "$FACTORY_REPO"
-          scripts/feature-pipeline start "$issue" --apply-label --repo "$FACTORY_REPO"
+          raw="${EVENT_ISSUE:-$DISPATCH_ISSUE}"
+          raw="${raw#\#}"
+          if [[ ! "$raw" =~ ^[0-9]{1,9}$ ]] || [ "$((10#$raw))" -eq 0 ]; then
+            echo "::error::Invalid issue number; no factory admission."
+            exit 1
+          fi
+          issue=$((10#$raw))
+          if ! scripts/feature-pipeline authorize --actor "$ACTOR" --repo "$FACTORY_REPO"; then
+            echo "::notice::Actor '$ACTOR' is not a maintainer; no factory admission."
+            echo "authorized=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          target=$(gh api "repos/$FACTORY_REPO/issues/$issue" --jq '"\(.state)\t\(.pull_request != null)"')
+          if [ "$target" != $'open\tfalse' ]; then
+            echo "::error::#$issue is not an open issue; no factory admission."
+            exit 1
+          fi
+          echo "issue=$issue" >>"$GITHUB_OUTPUT"
+          echo "authorized=true" >>"$GITHUB_OUTPUT"
 
   droid-pipeline:
     needs: [board-intake]
-    if: (github.event_name == 'issues' && github.event.action == 'labeled' && github.event.label.name == 'feature-pipeline') || github.event_name == 'workflow_dispatch'
+    if: needs.board-intake.outputs.authorized == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Hosted setup and cache warm-up run before the controller's own 58-minute budget.
+    timeout-minutes: 80
+    # Only delivery events share this group: taxonomy audits cannot replace a
+    # pending authorized run, and every issue spelling resolves to one number.
+    concurrency:
+      group: feature-pipeline-delivery-${{ github.repository }}-${{ needs.board-intake.outputs.issue }}
+      cancel-in-progress: false
     permissions:
-      contents: write
-      pull-requests: write
-      issues: write
+      contents: read
       packages: read
     steps:
-      - name: Check maintainer permission and FACTORY_API_KEY
-        id: preflight
+      # Delivery needs a user token whose pushes and PRs trigger the required
+      # CI; GITHUB_TOKEN suppresses those events, so it is never a fallback.
+      # Every required credential is verified before the first board write.
+      - name: Check delivery credentials
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FACTORY_API_KEY: ${{ secrets.FACTORY_API_KEY }}
           PIPELINE_GH_TOKEN: ${{ secrets.PIPELINE_GH_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
-          ACTOR: ${{ github.actor }}
+          GIT_NAME: ${{ vars.FACTORY_GIT_NAME }}
+          GIT_EMAIL: ${{ vars.FACTORY_GIT_EMAIL }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
-            perm=$(gh api "repos/$REPO/collaborators/$ACTOR/permission" --jq .permission 2>/dev/null || echo "none")
-            case "$perm" in
-              admin | write) ;;
-              *)
-                echo "::notice::Actor '$ACTOR' has permission '$perm'; skipping autonomous Droid run."
-                echo "ready=false" >>"$GITHUB_OUTPUT"
-                exit 0
-                ;;
-            esac
-          fi
           if [ -z "$FACTORY_API_KEY" ]; then
-            echo "::notice::FACTORY_API_KEY is not set; skipping autonomous Droid feature pipeline."
-            echo "ready=false" >>"$GITHUB_OUTPUT"
-            exit 0
+            echo "::error::FACTORY_API_KEY is not set; autonomous delivery is blocked."
+            exit 1
           fi
-          use_pipeline_token=false
-          if [ -n "$PIPELINE_GH_TOKEN" ]; then
-            if GH_TOKEN="$PIPELINE_GH_TOKEN" gh api "repos/$REPO" --jq '.permissions.push // false' 2>/dev/null | grep -qx 'true'; then
-              use_pipeline_token=true
-            else
-              echo "::warning::PIPELINE_GH_TOKEN failed auth or lacks push access on $REPO; falling back to GITHUB_TOKEN."
-            fi
+          if [ -z "$PIPELINE_GH_TOKEN" ] ||
+            ! GH_TOKEN="$PIPELINE_GH_TOKEN" gh api "repos/$REPO" --jq '.permissions.push // false' | grep -qx 'true'; then
+            echo "::error::PIPELINE_GH_TOKEN is missing or lacks push access; autonomous delivery is blocked."
+            exit 1
           fi
-          echo "use_pipeline_token=$use_pipeline_token" >>"$GITHUB_OUTPUT"
-          echo "ready=true" >>"$GITHUB_OUTPUT"
+          if ! GH_TOKEN="$PIPELINE_GH_TOKEN" gh project view 4 --owner "${REPO%%/*}" --format json >/dev/null; then
+            echo "::error::PIPELINE_GH_TOKEN cannot read Project #4; autonomous delivery is blocked."
+            exit 1
+          fi
+          if [ -z "$GIT_NAME" ] || [ -z "$GIT_EMAIL" ]; then
+            echo "::error::FACTORY_GIT_NAME and FACTORY_GIT_EMAIL repository variables are not set; environment configuration failure."
+            exit 1
+          fi
       - name: Checkout repository
-        if: steps.preflight.outputs.ready == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          token: ${{ steps.preflight.outputs.use_pipeline_token == 'true' && secrets.PIPELINE_GH_TOKEN || secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.PIPELINE_GH_TOKEN }}
+          persist-credentials: false
       - name: Setup Node.js
-        if: steps.preflight.outputs.ready == 'true'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
       - name: Install OpenSpec CLI
-        if: steps.preflight.outputs.ready == 'true'
         run: npm install -g @fission-ai/openspec@2.1.1
       - name: Log in to ghcr.io
-        if: steps.preflight.outputs.ready == 'true'
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
         run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
       - name: Install Factory Droid CLI
-        if: steps.preflight.outputs.ready == 'true'
         run: |
           curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL https://app.factory.ai/cli | sh
           echo "$HOME/.local/bin" >>"$GITHUB_PATH"
           "$HOME/.local/bin/droid" --version
-      - name: Run autonomous Droid feature pipeline
-        if: steps.preflight.outputs.ready == 'true'
+      # The maintainer-approved identity comes from repository variables and is
+      # applied only to a runner that has none; an existing identity is kept.
+      - name: Provision the approved delivery Git identity
         env:
-          GH_TOKEN: ${{ steps.preflight.outputs.use_pipeline_token == 'true' && secrets.PIPELINE_GH_TOKEN || secrets.GITHUB_TOKEN }}
+          GIT_NAME: ${{ vars.FACTORY_GIT_NAME }}
+          GIT_EMAIL: ${{ vars.FACTORY_GIT_EMAIL }}
+        run: |
+          set -euo pipefail
+          if ! git config --global --get user.name >/dev/null; then git config --global user.name "$GIT_NAME"; fi
+          if ! git config --global --get user.email >/dev/null; then git config --global user.email "$GIT_EMAIL"; fi
+      # Offline readiness runs --no-fetch, so the pinned Cargo cache is filled first.
+      - name: Warm the pinned Cargo cache
+        run: scripts/in-container just preflight
+      - name: Verify factory readiness without a model request
+        env:
+          GH_TOKEN: ${{ secrets.PIPELINE_GH_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p .reports/factory
+          scripts/factory-readiness --offline --json >.reports/factory/readiness.json
+          git -c user.useConfigOnly=true var GIT_AUTHOR_IDENT >/dev/null || {
+            echo "::error::Git author identity is not configured; environment configuration failure."
+            exit 1
+          }
+      - name: Sync pipeline labels
+        env:
+          GH_TOKEN: ${{ secrets.PIPELINE_GH_TOKEN }}
+          FACTORY_REPO: ${{ github.repository }}
+        run: scripts/feature-pipeline sync-labels --repo "$FACTORY_REPO"
+      - name: Run autonomous Droid feature pipeline
+        env:
+          GH_TOKEN: ${{ secrets.PIPELINE_GH_TOKEN }}
           FACTORY_API_KEY: ${{ secrets.FACTORY_API_KEY }}
           FACTORY_REPO: ${{ github.repository }}
           FACTORY_PROJECT_NUMBER: "4"
-          FACTORY_GATE_CMD: scripts/in-container just gate
-          EVENT_ISSUE: ${{ github.event.issue.number }}
-          DISPATCH_ISSUE: ${{ inputs.issue_number }}
+          FACTORY_GATE_CMD: scripts/in-container --no-fetch just gate
+          FACTORY_ACTOR: ${{ github.actor }}
+          ISSUE: ${{ needs.board-intake.outputs.issue }}
+        run: scripts/run-droid-pipeline "$ISSUE" --repo "$FACTORY_REPO"
+      - name: Sanitized factory summary
+        if: always()
         run: |
-          set -euo pipefail
-          git config user.name "LesserLasagna"
-          git config user.email "lesserlasagna@pm.me"
-          issue="${EVENT_ISSUE:-$DISPATCH_ISSUE}"
-          scripts/run-droid-pipeline "$issue" --repo "$FACTORY_REPO"
+          python3 - <<'PY'
+          import glob, json, os
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
+              for path in glob.glob(".reports/factory/controller-*.json"):
+                  report = json.load(open(path))
+                  state = report["checkpoint"]
+                  output.write("## Factory execution\n")
+                  output.write(f"Issue #{state['issue']}, stage: {state['stage']}\n\n")
+                  output.write(f"Elapsed: {report['elapsed_seconds']} seconds\n\n")
+                  output.write(f"Attempts: {json.dumps(state['attempts'])}\n\n")
+                  output.write("Blocked; resume the same issue.\n" if state["blocker"] else
+                               "Checkpoint verified; terminal delivery still requires both merges.\n")
+          PY
+      - name: Retain sanitized factory checkpoints
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: factory-checkpoints-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .reports/factory/*.json
+          if-no-files-found: ignore
+          retention-days: 7

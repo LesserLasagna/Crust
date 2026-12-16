@@ -65,6 +65,7 @@ factory-intake change:
 # Run the offline feature-pipeline CLI test suite.
 test-pipeline:
     scripts/test-feature-pipeline
+    python3 -B -m unittest discover -s scripts/tests -p 'test_factory_*.py'
 
 # Run the Crust feature-pipeline orchestrator CLI.
 feature-pipeline *args:
