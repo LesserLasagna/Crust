@@ -10,12 +10,12 @@
 //! sends them. [`check`] keeps the runbook in step: every monitor needs a
 //! section that names it and lists numbered response steps.
 
-use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::Finding;
+use crate::posthog::json_string;
 
 const CHECK: &str = "alerts";
 
@@ -213,26 +213,6 @@ pub fn anchor(heading: &str) -> String {
 #[must_use]
 pub fn runbook_url(monitor: &Monitor) -> String {
     format!("{RUNBOOK_URL}#{}", anchor(monitor.runbook_heading))
-}
-
-fn json_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if u32::from(c) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// A JSON object from already-encoded values, keeping the field order.

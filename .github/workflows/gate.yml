@@ -43,6 +43,7 @@ jobs:
         run: |
           scripts/in-container --no-fetch scripts/kit-drift
           scripts/in-container just gate
+          scripts/in-container --no-fetch just test-posthog
       - name: Gate summary
         if: always()
         run: |

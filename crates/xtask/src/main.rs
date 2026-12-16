@@ -3,6 +3,7 @@
 //! ```text
 //! cargo xtask check            every repository check; exit 1 on a finding
 //! cargo xtask gate-summary DIR write DIR/summary.md from the gate's reports
+//! cargo xtask posthog          print the PostHog provisioning plan (JSON)
 //! cargo xtask sentry-alerts OPTIONS
 //!                              print the Sentry monitors, then their alert, one JSON body per line
 //! ```
@@ -12,11 +13,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use xtask::{
-    Finding, alerts, date::Date, docs, dupes, files, flags, report, size, test_names, workflows,
+    Finding, alerts, date::Date, docs, dupes, files, flags, posthog, report, size, test_names,
+    workflows,
 };
 
-const USAGE: &str =
-    "usage: cargo xtask check | cargo xtask gate-summary DIR | cargo xtask sentry-alerts OPTIONS\n";
+const USAGE: &str = "usage: cargo xtask check | cargo xtask gate-summary DIR | cargo xtask posthog | cargo xtask sentry-alerts OPTIONS\n";
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -31,6 +32,7 @@ fn check(root: &Path) -> io::Result<Vec<Finding>> {
     findings.extend(dupes::check(root, &tree, dupes::Options::default())?);
     findings.extend(docs::check(root, &tree)?);
     findings.extend(flags::check(root, &tree, Date::today())?);
+    findings.extend(posthog::check(root)?);
     findings.extend(test_names::check(root, &tree)?);
     findings.extend(workflows::check(root, &tree)?);
     findings.extend(alerts::check(root, &tree)?);
@@ -47,12 +49,16 @@ fn run(args: &[String], out: &mut impl Write) -> io::Result<bool> {
             if findings.is_empty() {
                 writeln!(
                     out,
-                    "xtask check: passed (file-size, dupes, docs, flags, test-names, workflows, alerts)"
+                    "xtask check: passed (file-size, dupes, docs, flags, posthog, test-names, workflows, alerts)"
                 )?;
             } else {
                 writeln!(out, "xtask check: {} finding(s)", findings.len())?;
             }
             Ok(findings.is_empty())
+        }
+        [cmd] if cmd == "posthog" => {
+            out.write_all(posthog::render_plan().as_bytes())?;
+            Ok(true)
         }
         [cmd, dir] if cmd == "gate-summary" => {
             out.write_all(report::summarise(Path::new(dir))?.as_bytes())?;
@@ -116,6 +122,13 @@ mod tests {
         let (result, out) = run_args(&["nope"]);
         assert!(!result.expect("usage"));
         assert!(out.starts_with("usage:"));
+    }
+
+    #[test]
+    fn posthog_prints_the_provisioning_plan() {
+        let (result, out) = run_args(&["posthog"]);
+        assert!(result.expect("plan"));
+        assert_eq!(out, xtask::posthog::render_plan());
     }
 
     #[test]
