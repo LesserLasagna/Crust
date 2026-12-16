@@ -43,7 +43,7 @@ class Forge:
         return json.loads(body), set(scopes.group(1).strip().split(", ")) if scopes else set()
 
 
-def completed_review(forge, comments, head, pr_number=None):
+def completed_review(forge, comments, head, pr_number, base_ref, base_sha):
     for comment in comments:
         if comment.get("user", {}).get("login") not in ("github-actions[bot]", "factory-droid[bot]"):
             continue
@@ -62,8 +62,12 @@ def completed_review(forge, comments, head, pr_number=None):
                 and run.get("event") == "pull_request" and run.get("head_sha") == head
                 and run.get("path") == ".github/workflows/droid-review.yml"
                 and run.get("run_attempt") == int(marker[3])):
-            if pr_number is not None and not any(
-                    pr.get("number") == pr_number for pr in run.get("pull_requests", [])):
+            if (not isinstance(base_ref, str) or not base_ref
+                    or not re.fullmatch(r"[a-f0-9]{40}", base_sha)
+                    or not any(pr.get("number") == pr_number
+                               and pr.get("base", {}).get("ref") == base_ref
+                               and pr.get("base", {}).get("sha") == base_sha
+                               for pr in run.get("pull_requests", []))):
                 continue
             # A head that edits the review workflow could attest to its own review.
             workflow = ".github/workflows/droid-review.yml"

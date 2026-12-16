@@ -1,14 +1,19 @@
 """Protected two-PR delivery through the public controller entry point."""
 
+import base64
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import unittest
 
 from test_factory_controller import FactoryControllerTests
 from test_factory_worker import ROOT
+
+sys.path.insert(0, str(ROOT / "scripts"))
+from factorylib.delivery import finalized, verify_done  # noqa: E402
 
 
 class FactoryDeliveryTests(FactoryControllerTests):
@@ -45,7 +50,8 @@ class FactoryDeliveryTests(FactoryControllerTests):
         self.remote = self.directory / "remote.git"
         subprocess.run(["git", "clone", "-q", "--bare", str(self.tree), str(self.remote)], check=True)
         (self.directory / "forge-state.json").write_text(json.dumps({
-            "labels": [{"name": "feature-pipeline"}, {"name": "stage:handoff"}],
+            "labels": [{"name": "feature-pipeline"}, {"name": "stage:handoff"},
+                      {"name": "type: feature"}, {"name": "area: core"}, {"name": "P2"}],
             "comments": [], "items": [], "prs": [], "closed": False}))
         clauses = """
 elif args[:2] == ['pr','list']:
@@ -69,6 +75,8 @@ elif args[:2] == ['pr','create']:
     value = pr
 elif args[:2] == ['pr','view']:
     value = dict(next(pr for pr in state['prs'] if pr['number'] == int(args[2])))
+    state['review_base_ref'] = value['baseRefName']
+    state['review_base_sha'] = value['baseRefOid']
     if (root/'changed-head').exists(): value['headRefOid'] = 'b'*40
     value['closingIssuesReferences'] = [{'number':1001}] if (root/'manual-link').exists() else []
 elif args[:2] == ['pr','merge']:
@@ -110,9 +118,18 @@ elif args[0] == 'api' and '/commits/' in args[1] and '/check-runs' in args[1]:
 elif args[0] == 'api' and '/commits/' in args[1] and '/status' in args[1]:
     value = {'statuses':[]}
 elif args[:2] == ['api','graphql']:
-    value = {'data':{'repository':{'pullRequest':{
-        'reviewThreads':{'pageInfo':{'hasNextPage':False},'nodes':
-            [{'isResolved':False}] if (root/'unresolved-thread').exists() else []}}}}}
+    query = next((arg for arg in args if arg.startswith('query=')), '')
+    if 'projectV2(number' in query:
+        workflows = [{'name':name, 'enabled':True} for name in (
+            'Auto-add to project', 'Item added to project', 'Item closed', 'Pull request merged')]
+        if (root/'fail-audit-project').exists():
+            workflows = [dict(workflow, enabled=False) if workflow['name'] == 'Item closed' else workflow
+                         for workflow in workflows]
+        value = {'data':{'user':{'projectV2':{'workflows':{'nodes':workflows}}}}}
+    else:
+        value = {'data':{'repository':{'pullRequest':{
+            'reviewThreads':{'pageInfo':{'hasNextPage':False},'nodes':
+                [{'isResolved':False}] if (root/'unresolved-thread').exists() else []}}}}}
 elif args[0] == 'api' and '/jobs?' in args[1]:
     value = {'jobs':[{'status':'completed','conclusion':'success','steps':[
         {'name':name,'status':'completed','conclusion':
@@ -122,7 +139,8 @@ elif args[0] == 'api' and '/actions/runs/' in args[1]:
     value = {'status':'completed','conclusion':'success','event':'pull_request',
              'head_sha':'b'*40 if (root/'stale-review').exists() else state['review_head'],
              'path':'.github/workflows/droid-review.yml',
-             'run_attempt':1,'pull_requests':[{'number':state['review_pr']}]}
+             'run_attempt':1,'pull_requests':[{'number':state['review_pr'],
+                 'base':{'ref':state['review_base_ref'],'sha':state['review_base_sha']}}]}
 elif args[0] == 'api' and '/compare/' in args[1]:
     value = {'status':'ahead'}
 elif args[0] == 'api' and '/branches/main' in args[1]:
@@ -144,6 +162,8 @@ for pr in state['prs']:
     if pr['state'] == 'OPEN':
         pr['headRefOid'] = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),
                                                    'rev-parse',pr['headRefName']],text=True).strip()
+    pr['baseRefOid'] = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),
+                                               'rev-parse','main'],text=True).strip()
 """)
         source = source.replace(
             "value = state['comments']",
@@ -160,6 +180,7 @@ for pr in state['prs']:
                 'Code review: no findings.\\nSecurity review: no findings.\\n'
                 '<!-- droid-review-completed:v1 head='+head+' run=7 attempt=1 -->')
         if (root/'missing-security').exists(): body = body.replace('Security review: no findings.','')
+        if (root/'retargeted-review').exists(): state['review_base_ref'] = 'release'
         value = [{'user':{'login':'untrusted' if (root/'forged-review').exists() else 'github-actions[bot]'},'body':body}]"""
         )
         self.forge.write_text(source)
@@ -255,7 +276,7 @@ os.execv(real,[real,*args])
     def rejects_skipped_ci_missing_security_and_protection_failure(self):
         for marker in ("skipped-ci", "missing-security", "skipped-review", "deny-merge",
                        "changed-head", "unresolved-thread", "stale-review", "forged-review",
-                       "forged-workflow", "manual-link"):
+                       "forged-workflow", "manual-link", "retargeted-review"):
             with self.subTest(marker=marker):
                 flag = self.directory / marker
                 flag.touch()
@@ -373,9 +394,130 @@ os.execv(real,[real,*args])
         self.assertTrue(all(call["context"]["stage"] == "score" for call in calls))
 
 
+    def partial_transition(self, previous, current):
+        state_path = self.directory / "forge-state.json"
+        state = json.loads(state_path.read_text())
+        state["labels"] = [label for label in state["labels"]
+                           if not label["name"].startswith("stage:")]
+        state["labels"].append({"name": f"stage:{current}"})
+        state["comments"] = [{
+            "id": 1, "user": {"login": "maintainer"}, "author_association": "OWNER",
+            "body": f"<!-- crust-factory-checkpoint:v1 issue=1001 stage={previous} "
+                    "slug=issue-1001 wi=WI-1001 -->",
+        }]
+        state_path.write_text(json.dumps(state))
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads(state_path.read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual(len(state["comments"]), 1)
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
+
+    def recovers_partial_score_transition_before_protected_delivery(self):
+        self.partial_transition("implement", "score")
+
+    def recovers_partial_handoff_transition_before_protected_delivery(self):
+        self.partial_transition("score", "handoff")
+
+    def finalizes_only_the_standalone_status_field_and_preserves_crlf(self):
+        handoff = "- **Status**: `handoff`"
+        done = "- **Status**: `done`"
+        body = handoff + "\r\n- **Quoted example**: " + handoff + "\r\n"
+        self.assertEqual(finalized(body), done + "\r\n- **Quoted example**: " + handoff + "\r\n")
+
+    def rejects_done_when_current_main_fails_strict_spec_validation(self):
+        tree = Path(self.temp.name) / "terminal-tree"
+        work = tree / "factory/work-items/WI-019-fresh-spec.md"
+        work.parent.mkdir(parents=True)
+        body = "- **Status**: `done`\n- **GitHub Issue**: `#1001`\n"
+        work.write_text(body)
+        main = "c" * 40
+        merges = {"implementation": "a" * 40, "metadata": "b" * 40}
+
+        def execute(argv, cwd=None, timeout=30, env=None, **kwargs):
+            if argv[0] == "git":
+                return (0, "" if argv[1] == "status" else main + "\n")
+            if argv[0] == "gh" and argv[1:3] == ["pr", "list"]:
+                branch = argv[argv.index("--head") + 1]
+                kind = "implementation" if branch.startswith("feat/") else "metadata"
+                marker = f"<!-- crust-factory-delivery:v1 issue=1001 kind={kind} -->"
+                return (0, json.dumps([{
+                    "body": marker, "state": "MERGED", "mergedAt": "2026-12-16T00:00:00Z",
+                    "isCrossRepository": False, "headRefName": branch, "baseRefName": "main",
+                    "mergeCommit": {"oid": merges[kind]},
+                }]))
+            if argv[0] == "gh" and argv[1:3] == ["api", "repos/LesserLasagna/Crust/branches/main"]:
+                return (0, json.dumps({"commit": {"sha": main}}))
+            if argv[0] == "gh" and "compare/" in argv[2]:
+                return (0, json.dumps({"status": "ahead"}))
+            if argv[0] == "gh" and "contents/" in argv[2]:
+                return (0, json.dumps({"encoding": "base64",
+                                       "content": base64.b64encode(body.encode()).decode()}))
+            if argv[0] == str(ROOT / "scripts/openspec"):
+                return (1, "strict OpenSpec validation failed")
+            raise AssertionError(f"unexpected terminal verification command: {argv}")
+
+        with self.assertRaisesRegex(ValueError, "strict OpenSpec"):
+            verify_done(tree, "LesserLasagna/Crust", 1001, "fresh-spec", execute=execute)
+
+    def rejects_legacy_merged_implementation_before_metadata_merge(self):
+        (self.directory / "deny-metadata").touch()
+        first = self.controller()
+        self.assertNotEqual(first.returncode, 0)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "OPEN"])
+        state["prs"][0]["body"] = "Legacy merged handoff without a delivery marker."
+        (self.directory / "forge-state.json").write_text(json.dumps(state))
+        (self.directory / "deny-metadata").unlink()
+        resumed = self.controller()
+        self.assertNotEqual(resumed.returncode, 0)
+        self.assertIn("delivery marker", resumed.stderr.lower())
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "OPEN"])
+        self.assertFalse(state["closed"])
+
+    def retries_closeout_after_label_audit_failure_on_closed_issue(self):
+        (self.directory / "fail-audit-labels").touch()
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("audit-labels", result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
+        self.assertIn({"name": "stage:done"}, state["labels"])
+        (self.directory / "fail-audit-labels").unlink()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual(len(state["prs"]), 2)
+
+    def retries_closeout_after_project_audit_failure_on_closed_issue(self):
+        (self.directory / "fail-audit-project").touch()
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("audit-project", result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
+        (self.directory / "fail-audit-project").unlink()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual(len(state["prs"]), 2)
+
+
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryDeliveryTests(name) for name in
                              ("delivers_two_protected_prs_before_closing_the_issue",
+                              "recovers_partial_score_transition_before_protected_delivery",
+                              "recovers_partial_handoff_transition_before_protected_delivery",
+                              "finalizes_only_the_standalone_status_field_and_preserves_crlf",
+                              "rejects_done_when_current_main_fails_strict_spec_validation",
+                              "rejects_legacy_merged_implementation_before_metadata_merge",
+                              "retries_closeout_after_label_audit_failure_on_closed_issue",
+                              "retries_closeout_after_project_audit_failure_on_closed_issue",
                               "ignores_same_named_fork_prs_during_delivery",
                               "rejects_done_on_a_checkout_with_uncommitted_spec_edits",
                               "rejects_skipped_ci_missing_security_and_protection_failure",

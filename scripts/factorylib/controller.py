@@ -18,7 +18,8 @@ from .forge import Forge
 from .process import Budget, Cancelled, run
 from .readiness import offline, Report
 from .worker import execute_worker, ROOT, verify_spec
-from .quality import Quality, RevisionNeeded, SECRETS
+from .quality import (Quality, RevisionNeeded, SECRETS, remove_owned_containers,
+                      volume_names)
 
 
 class Controller:
@@ -40,7 +41,7 @@ class Controller:
         self.authorized = False
         self.owner = uuid.uuid4().hex
         # Hook gates share the per-run caches that quality creates; close() removes both.
-        self.volumes = [f"crust-factory-cargo-{self.owner}", f"crust-factory-target-{self.owner}"]
+        self.volumes = volume_names(self.owner)
         self.credentials = None
         self.report_path = self.tree / f".reports/factory/controller-{issue}.json"
         self.durations = {}
@@ -55,10 +56,11 @@ class Controller:
     def call(self, argv, cwd=None, env=None, timeout=60, inherit_lock=False):
         descriptors = ()
         if inherit_lock:
-            value = os.environ.get("FACTORY_ISSUE_LOCK_FD", "")
-            if value.isdigit():
-                os.fstat(int(value))
-                descriptors = (int(value),)
+            for name in ("FACTORY_ISSUE_LOCK_FD", "FACTORY_REPOSITORY_LOCK_FD"):
+                value = os.environ.get(name, "")
+                if value.isdigit():
+                    os.fstat(int(value))
+                    descriptors += (int(value),)
         code, output = self.execute(argv, cwd=cwd, env=env, timeout=timeout,
                                     pass_fds=descriptors)
         if code:
@@ -82,7 +84,13 @@ class Controller:
         token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
         self.git("config", "--local", "--replace-all", "credential.helper", "")
         if not token:
-            return
+            code, output = self.execute([self.forge.binary, "auth", "token"], timeout=30)
+            if code:
+                raise ValueError("Git HTTPS authentication is unavailable; provide GH_TOKEN/GITHUB_TOKEN "
+                                 "or a supported gh login before factory writes")
+            token = output.rstrip("\r\n")
+        if not token or token != token.strip() or "\n" in token or "\r" in token:
+            raise ValueError("Git HTTPS authentication returned an invalid credential")
         secret = self.credentials / "token"
         with os.fdopen(os.open(secret, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as stream:
             stream.write(token)
@@ -131,7 +139,7 @@ class Controller:
         return value, stages[0] if stages else "triage"
 
     def save(self, blocker=None):
-        if self.state is None:
+        if self.state is None or self.state.get("work_item") == "-":
             return
         self.state["blocker"] = blocker
         self.state["revision"] += 1
@@ -223,6 +231,8 @@ class Controller:
                       "evidence": [], "blocker": None, "revision": 0}
         if self.partial_stage == "done":
             self.state["stage"] = "handoff"
+        if stage == "done" and work_item == "-":
+            raise ValueError("terminal recovery requires a recorded work-item identity")
         if self.recovered:
             recorded = self.recovered.get("head")
             expected = {**self.state, "stage": self.recovered["stage"], "head": recorded}
@@ -247,7 +257,15 @@ class Controller:
                           "--reason", "Controller reverified partial remote transition")
         # Completed replay only re-verifies delivery; admission applies to open work.
         if self.partial_stage != "done" and stage != "done":
-            self.pipeline("start", "--slug", slug, "--wi", work_item, "--apply-label")
+            start_args = ["--slug", slug, "--apply-label"]
+            if work_item != "-":
+                start_args += ["--wi", work_item]
+            self.pipeline("start", *start_args)
+            if work_item == "-":
+                recovered_slug, work_item = self.recover_identity(stage)
+                if recovered_slug != slug or not re.fullmatch(r"WI-[0-9]+", work_item):
+                    raise ValueError("trusted pipeline did not publish its allocated work-item identity")
+                self.state["work_item"] = work_item
         self.save()
         if self.state["stage"] != "done":
             self.push_checkpoint()
@@ -279,11 +297,17 @@ class Controller:
             state = re.search(r"<!-- crust-factory-state:v1 (\{[^\n]+\}) -->", comment["body"])
             if state:
                 self.recovered = json.loads(state[1], object_pairs_hook=unique_object)
+                if match[4] == "-" and re.fullmatch(r"WI-[0-9]+",
+                                                     self.recovered.get("work_item", "")):
+                    found[-1] = (match[3], self.recovered["work_item"])
         if len(found) > 1:
             raise ValueError("issue has multiple trusted checkpoints")
         slug, work = found[0] if found else self.legacy_identity()
-        return (f"issue-{self.issue_number}" if slug == "-" else slug,
-                f"WI-{self.issue_number:03d}" if work == "-" else work)
+        if work == "-":
+            main_slug, main_work = self.main_identity()
+            if main_slug == slug:
+                work = main_work
+        return (f"issue-{self.issue_number}" if slug == "-" else slug, work)
 
     def legacy_identity(self):
         """Reuse a pre-checkpoint branch and work-item instead of inventing defaults."""
@@ -316,17 +340,16 @@ class Controller:
             raise ValueError("main has multiple work-items for this issue; verify same-issue recovery")
         return found[0] if found else ("-", "-")
 
-    def worker(self, issue, stage, scorer="", feedback="", scope=None):
+    def worker(self, issue, stage, feedback="", scope=None):
         expected = {key: self.state[key] for key in ("repository", "issue", "slug", "head")}
         expected["stage"] = stage
         started = time.monotonic()
         try:
             return execute_worker(self.checkout, expected, issue, self.state["work_item"],
-                                  scorer=scorer, feedback=feedback, budget=self.budget,
-                                  worker_seconds=self.policy["worker_seconds"],
+                                  feedback=feedback, budget=self.budget,
                                   contract_root=self.tree, scope=scope)
         finally:
-            self.durations[stage + (f"/{scorer}" if scorer else "")] = round(time.monotonic() - started, 3)
+            self.durations[stage] = round(time.monotonic() - started, 3)
 
     def adopt(self, output):
         if output.result["verdict"] != "approve" or output.result["findings"]:
@@ -479,22 +502,11 @@ class Controller:
         if not self.authorized:
             return
         docker = os.environ.get("FACTORY_DOCKER_BIN", "docker")
-        code, _ = run([docker, "volume", "rm", "--force", *self.volumes], timeout=60)
+        env = {key: value for key, value in os.environ.items() if key not in SECRETS}
+        remove_owned_containers(docker, self.owner, env=env)
+        code, _ = run([docker, "volume", "rm", "--force", *self.volumes], env=env, timeout=60)
         if code:
             raise ValueError("per-run build volume cleanup failed")
-        code, output = run([docker, "ps", "--all", "--quiet", "--filter",
-                            f"label=crust.factory.run={self.owner}"], timeout=15)
-        ids = output.split()
-        if code or len(ids) > 100 or any(not re.fullmatch(r"[a-f0-9]{12,64}", value) for value in ids):
-            raise ValueError("owned build-container cleanup readback failed")
-        if ids:
-            code, _ = run([docker, "rm", "--force", *ids], timeout=15)
-            if code:
-                raise ValueError("owned build-container cleanup failed")
-            code, output = run([docker, "ps", "--all", "--quiet", "--filter",
-                               f"label=crust.factory.run={self.owner}"], timeout=15)
-            if code or output.strip():
-                raise ValueError("owned build containers remain after cleanup")
         if self.checkout and self.completed:
             shutil.rmtree(self.checkout.parent)
 
@@ -510,6 +522,7 @@ def main(argv=None):
     controller = None
     previous = {}
     result = 1
+    primary_failure = None
     try:
         controller = Controller(os.environ.get("FACTORY_WORKTREE", ROOT), args.repo, args.issue)
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -519,6 +532,7 @@ def main(argv=None):
     except (ValueError, OSError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
         reason = "execution operation timed out; resume the same issue" if isinstance(
             error, subprocess.TimeoutExpired) else str(error)
+        primary_failure = reason
         if controller:
             controller.save(blocker=reason)
         print(f"run-droid-pipeline: blocked: {reason}", file=__import__("sys").stderr)
@@ -529,8 +543,11 @@ def main(argv=None):
                 controller.close()
             except (ValueError, OSError, subprocess.TimeoutExpired) as error:
                 controller.completed = False
-                controller.save(blocker=str(error))
-                print(f"run-droid-pipeline: blocked: {error}", file=__import__("sys").stderr)
+                reason = str(error)
+                if primary_failure:
+                    reason = f"{primary_failure}; cleanup also failed: {error}"
+                controller.save(blocker=reason)
+                print(f"run-droid-pipeline: blocked: {reason}", file=__import__("sys").stderr)
                 result = 1
         for sig, handler in previous.items():
             signal.signal(sig, handler)

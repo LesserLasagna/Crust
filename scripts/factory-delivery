@@ -3,6 +3,7 @@
 
 import argparse
 from pathlib import Path
+import subprocess
 import sys
 
 from factorylib.delivery import verify_done
@@ -18,7 +19,7 @@ def main():
     args = parser.parse_args()
     try:
         verify_done(args.tree, args.repo, args.issue, args.slug)
-    except (ValueError, OSError, KeyError, TypeError) as error:
+    except (ValueError, OSError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
         print(f"factory-delivery: blocked: {error}", file=sys.stderr)
         return 1
     print("factory-delivery: verified merged implementation and metadata on main")

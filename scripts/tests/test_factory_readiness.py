@@ -69,6 +69,50 @@ class FactoryReadinessTests(unittest.TestCase):
         self.env["FACTORY_OPENSPEC_BIN"] = str(self.bin / "openspec")
         self.assertEqual(self.blockers(self.readiness()), {"worker-inference-isolation"})
 
+    def uses_the_trusted_openspec_launcher_and_explicit_override_for_intake(self):
+        change = self.tree / "openspec/changes/override-only"
+        (change / "specs/example").mkdir(parents=True)
+        for path, body in (
+                (change / "proposal.md", "# Proposal\n"),
+                (change / "design.md", "# Design\n"),
+                (change / "tasks.md", "- [x] Done\n"),
+                (change / "specs/example/spec.md", "# Spec\n")):
+            path.write_text(body)
+        candidate_launcher = self.tree / "scripts/openspec"
+        candidate_launcher.parent.mkdir(parents=True)
+        marker = self.tree / "candidate-openspec-ran"
+        candidate_launcher.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 99\n")
+        candidate_launcher.chmod(0o755)
+        override = self.bin / "openspec-override"
+        calls = self.bin / "openspec-calls"
+        override.write_text(f"#!/bin/sh\nprintf '%s|%s\\n' \"$PWD\" \"$*\" >>'{calls}'\n")
+        override.chmod(0o755)
+        (self.bin / "openspec").unlink()
+        self.env["PATH"] = f"{self.bin}:/usr/bin:/bin"
+        self.env["FACTORY_OPENSPEC_BIN"] = str(override)
+        result = subprocess.run(
+            [str(ROOT / "scripts/factory-intake"), "--tree", str(self.tree), "override-only"],
+            env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("factory-intake: APPROVED (override-only)", result.stdout)
+        self.assertEqual(len(calls.read_text().splitlines()), 2)
+        self.assertTrue(all(line.startswith(f"{self.tree}|") for line in calls.read_text().splitlines()))
+        self.assertFalse(marker.exists())
+
+    def uses_the_pinned_openspec_image_for_readiness_fallback(self):
+        self.env.pop("FACTORY_OPENSPEC_BIN")
+        (self.bin / "openspec").unlink()
+        calls = self.bin / "docker-calls"
+        (self.bin / "docker").write_text(
+            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{calls}'\n"
+            "case \" $* \" in *' image inspect '*|*' --entrypoint /opt/droid '*) exit 0 ;; esac\n"
+            "exit 99\n")
+        self.env["OPENSPEC_IMAGE"] = "factory-openspec:explicit-test-pin"
+        self.env["PATH"] = f"{self.bin}:/usr/bin:/bin"
+        result = self.readiness("--offline")
+        self.assertEqual(self.blockers(result), {"worker-inference-isolation"}, result.stderr)
+        self.assertIn("image inspect factory-openspec:explicit-test-pin", calls.read_text())
+
     def reports_offline_integrity_without_touching_remote_services(self):
         result = self.readiness("--offline")
         self.assertEqual(self.blockers(result), {"worker-inference-isolation"}, result.stderr)
@@ -150,11 +194,8 @@ class FactoryReadinessTests(unittest.TestCase):
 
     def reports_online_capabilities_without_enabling_queued_auto_merge(self):
         shutil.copytree(ROOT / ".github", self.tree / ".github")
-        review = self.tree / ".github/workflows/droid-review.yml"
-        review.write_text(review.read_text().replace(
-            "types: [opened, ready_for_review, reopened]",
-            "types: [opened, ready_for_review, reopened, synchronize]"))
         head = "a" * 40
+        base_sha = "c" * 40
         state = json.dumps({"head": head, "findings": []})
         body = (f"<!-- droid-review-summary:v1 -->\n"
                 f"<!-- droid-review-state:v1 {state} -->\n"
@@ -175,13 +216,14 @@ class FactoryReadinessTests(unittest.TestCase):
             "repos/LesserLasagna/Crust/actions/workflows": {"workflows": [
                 {"path": f".github/workflows/{name}.yml", "state": "active"}
                 for name in ("gate", "droid-review", "feature-pipeline")]},
-            "pulls": [{"number": 40, "headRefOid": head}],
+            "pulls": [{"number": 40, "headRefOid": head, "baseRefName": "main",
+                      "baseRefOid": base_sha}],
             "repos/LesserLasagna/Crust/issues/40/comments?per_page=100": [
                 {"user": {"login": "github-actions[bot]"}, "body": body}],
             "repos/LesserLasagna/Crust/actions/runs/7": {
                 "status": "completed", "conclusion": "success", "event": "pull_request",
                 "head_sha": head, "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
-                "pull_requests": [{"number":40}]},
+                "pull_requests": [{"number":40, "base":{"ref":"main","sha":base_sha}}]},
             "repos/LesserLasagna/Crust/actions/runs/7/jobs?per_page=100": {
                 "jobs": [{"status":"completed", "conclusion":"success", "steps":[
                     {"name":name, "status":"completed", "conclusion":"success"} for name in (
@@ -232,11 +274,19 @@ class FactoryReadinessTests(unittest.TestCase):
             ("user", {"login": "github-actions[bot]"}, "identity"),
             ("repos/LesserLasagna/Crust", {"permissions": {"push": False}}, "repository-pr-events"),
             ("repos/LesserLasagna/Crust/actions/workflows", {"workflows": []}, "workflow-triggers"),
+            ("repos/LesserLasagna/Crust/contents/.github/workflows/droid-review.yml?ref=main",
+             {"encoding": "base64", "content": base64.b64encode(
+                 (self.tree / ".github/workflows/droid-review.yml").read_text().replace(
+                     "opened, edited,", "opened,").encode()).decode()}, "workflow-triggers"),
             ("repos/LesserLasagna/Crust/actions/runs/7", {"status": "in_progress"}, "review-evidence"),
             ("repos/LesserLasagna/Crust/actions/runs/7/jobs?per_page=100",
              {"jobs":[{"status":"completed","conclusion":"success","steps":[]}]}, "review-evidence"),
             ("repos/LesserLasagna/Crust/actions/runs/7",
              {**baseline["repos/LesserLasagna/Crust/actions/runs/7"], "head_sha": "b" * 40}, "review-evidence"),
+            ("repos/LesserLasagna/Crust/actions/runs/7",
+             {**baseline["repos/LesserLasagna/Crust/actions/runs/7"],
+              "pull_requests": [{"number":40, "base":{"ref":"release","sha":base_sha}}]},
+             "review-evidence"),
             ("repos/LesserLasagna/Crust/issues/40/comments?per_page=100",
              [{"user": {"login": "untrusted"}, "body": body}], "review-evidence"),
             ("repos/LesserLasagna/Crust/issues/40/comments?per_page=100",
@@ -253,10 +303,49 @@ class FactoryReadinessTests(unittest.TestCase):
                 self.assertEqual(checks[rejected]["state"], "blocked")
 
 
+    def blocks_candidate_preflight_launcher_and_scrubs_credentials_after_manifest_failure(self):
+        scripts = self.tree / "scripts"
+        scripts.mkdir()
+        marker = Path(self.temp.name) / "candidate-preflight-ran"
+        (scripts / "in-container").write_text(
+            f"#!/bin/sh\nprintf '%s' \"${{FACTORY_API_KEY:-missing}}\" >'{marker}'\n"
+            "printf 'preflight: ready\\n'\n")
+        (scripts / "in-container").chmod(0o755)
+        (self.tree / ".kit-image-digest").unlink()
+        calls = Path(self.temp.name) / "docker-probes.jsonl"
+        docker = self.bin / "docker"
+        docker.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            f"with open({str(calls)!r}, 'a') as stream:\n"
+            "    stream.write(json.dumps({'argv':sys.argv[1:], 'credentials':sorted("
+            "set(os.environ) & {'GH_TOKEN','GITHUB_TOKEN','PIPELINE_GH_TOKEN','FACTORY_API_KEY'})})+'\\n')\n"
+            "args=sys.argv[1:]\n"
+            "if args[:1] == ['compose'] and 'config' in args: print('fixture-image')\n"
+            "elif args[:1] == ['compose'] and 'run' in args: print('preflight: ready')\n"
+            "sys.exit(0)\n")
+        docker.chmod(0o755)
+        self.env.pop("FACTORY_PREFLIGHT_CMD")
+        self.env.update(FACTORY_API_KEY="fk-dummy-readiness",
+                        GH_TOKEN="gh-dummy-readiness",
+                        GITHUB_TOKEN="github-dummy-readiness",
+                        PIPELINE_GH_TOKEN="pipeline-dummy-readiness",
+                        RDC_REPORTS=str(Path(self.temp.name) / "reports"))
+        result = self.readiness("--offline")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["manifest"]["state"], "blocked")
+        self.assertEqual(checks["preflight"]["state"], "passed")
+        self.assertFalse(marker.exists())
+        self.assertTrue(calls.exists())
+        for call in map(json.loads, calls.read_text().splitlines()):
+            self.assertEqual(call["credentials"], [])
+        self.assertNotIn("fk-dummy-readiness", result.stdout + result.stderr)
+
+
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(
         FactoryReadinessTests(name) for name in dir(FactoryReadinessTests)
-        if name.startswith(("reports_", "blocks_", "rejects_"))
+        if name.startswith(("reports_", "blocks_", "rejects_", "uses_"))
     )
 
 

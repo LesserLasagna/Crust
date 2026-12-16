@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import re
 import uuid
@@ -16,7 +17,6 @@ from .worker import ROOT, execute_worker
 
 
 MARKER = "gate: PASSED, every step ran"
-SCORERS = ("code-quality", "spec-conformance")
 SECRETS = ("GH_TOKEN", "GITHUB_TOKEN", "FACTORY_API_KEY", "PIPELINE_GH_TOKEN")
 
 
@@ -26,6 +26,28 @@ class RevisionNeeded(ValueError):
     def __init__(self, message, findings=()):
         super().__init__(message)
         self.findings = list(findings)
+
+
+def volume_names(owner):
+    return [f"crust-factory-cargo-{owner}", f"crust-factory-target-{owner}"]
+
+
+def remove_owned_containers(docker, owner, env=None):
+    if not re.fullmatch(r"[a-f0-9]{32}", owner):
+        raise ValueError("invalid owned-container cleanup identity")
+    label = f"label=crust.factory.run={owner}"
+    code, output = run([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)
+    ids = output.split()
+    if code or len(ids) > 100 or any(not re.fullmatch(r"[a-f0-9]{12,64}", value) for value in ids):
+        raise ValueError("owned build-container cleanup readback failed")
+    if not ids:
+        return
+    code, _ = run([docker, "rm", "--force", *ids], env=env, timeout=15)
+    if code:
+        raise ValueError("owned build-container cleanup failed")
+    code, output = run([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)
+    if code or output.strip():
+        raise ValueError("owned build containers remain after cleanup")
 
 
 def evidence_root():
@@ -98,10 +120,12 @@ class Quality:
     def write(self, name, value):
         path = self.path(name)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        encoded = (json.dumps(value, allow_nan=False) + "\n").encode("utf-8")
+        if len(encoded) > 65536:
+            raise ValueError("persisted quality result exceeds 64 KiB")
         descriptor, temporary = tempfile.mkstemp(dir=path.parent)
-        with os.fdopen(descriptor, "w") as stream:
-            json.dump(value, stream, allow_nan=False)
-            stream.write("\n")
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(encoded)
         os.replace(temporary, path)
 
     def verify_gate(self, expected=None):
@@ -113,6 +137,14 @@ class Quality:
             raise ValueError("full-gate completion evidence is missing")
         self.unchanged(expected)
         return value
+
+    def verify_gate_control(self):
+        for relative in ("justfile", "scripts/gate"):
+            candidate = self.tree / relative
+            trusted = ROOT / relative
+            if (candidate.is_symlink() or not candidate.is_file() or not trusted.is_file()
+                    or candidate.read_bytes() != trusted.read_bytes()):
+                raise ValueError(f"candidate full-gate control differs from trusted {relative}")
 
     def gate(self, reuse=False):
         path = self.path("gate")
@@ -128,31 +160,47 @@ class Quality:
             raise ValueError("full gate requires a clean committed checkout")
         env = {key: value for key, value in os.environ.items() if key not in SECRETS}
         run_id = self.owner or uuid.uuid4().hex
-        if self.owner:
-            env["RDC_OWNER"] = self.owner
+        env["RDC_OWNER"] = run_id
         # Candidate files must not supply Compose variables such as the image or coverage floor.
         env["COMPOSE_DISABLE_ENV_FILE"] = "1"
         # Writable caches are per run: a candidate's build cannot alter later gates.
-        volumes = [f"crust-factory-cargo-{run_id}", f"crust-factory-target-{run_id}"]
+        volumes = volume_names(run_id)
         env["RDC_CARGO_HOME_VOLUME"], env["RDC_GATE_TARGET_VOLUME"] = volumes
+        command = os.environ.get("FACTORY_GATE_CMD")
+        if command:
+            argv = ["bash", "-c", command]
+        else:
+            self.verify_gate_control()
+            argv = [str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "just", "gate"]
         reports = Path(tempfile.mkdtemp(prefix="crust-factory-gate-reports-",
                                         dir=os.environ.get("FACTORY_SCRATCH_DIR")))
         env["RDC_REPORTS"] = str(reports)
-        command = os.environ.get("FACTORY_GATE_CMD")
-        # The default launcher and Compose file come from the controller, never the candidate.
-        argv = ["bash", "-c", command] if command else [
-            str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "just", "gate"]
+        gate_failure = None
         try:
             code, output = run(argv, cwd=self.tree, env=env,
                                timeout=self.policy["total_seconds"], budget=self.budget)
+            if code != 0 or MARKER not in output.splitlines():
+                gate_failure = ValueError("full gate failed, was incomplete, or omitted its completion marker")
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            gate_failure = error
+            code, output = 1, ""
+        cleanup_failure = None
+        docker = os.environ.get("FACTORY_DOCKER_BIN", "docker")
+        try:
+            remove_owned_containers(docker, run_id, env=env)
+            cleanup, _ = run([docker, "volume", "rm", "--force", *volumes], env=env, timeout=60)
+            if cleanup:
+                raise ValueError("per-run gate volume cleanup failed")
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            cleanup_failure = error
         finally:
             shutil.rmtree(reports, ignore_errors=True)
-            cleanup, _ = run([os.environ.get("FACTORY_DOCKER_BIN", "docker"), "volume", "rm",
-                              "--force", *volumes], env=env, timeout=60)
-            if cleanup:
-                raise ValueError("per-run gate volume cleanup failed; remove only this run's volumes")
-        if code != 0 or MARKER not in output.splitlines():
-            raise ValueError("full gate failed, was incomplete, or omitted its completion marker")
+        if gate_failure:
+            if cleanup_failure:
+                raise ValueError(f"{gate_failure}; gate cleanup also failed: {cleanup_failure}") from gate_failure
+            raise gate_failure
+        if cleanup_failure:
+            raise cleanup_failure
         self.unchanged(expected)
         value = {**expected, "marker": MARKER, "exit_code": 0}
         self.write("gate", value)
@@ -161,16 +209,16 @@ class Quality:
     def score(self, issue):
         expected = self.expected()
         gate = self.verify_gate(expected)
-        for name in SCORERS:
+        scorers = read_contract(self.contract_root)["scorers"]
+        for name in scorers:
             path = self.path(name)
             if path.exists():
                 path.unlink()
         values = []
         body = issue.get("body", "")
-        for name in SCORERS:
+        for name in scorers:
             output = execute_worker(self.tree, expected, issue, self.work_item,
-                                    scorer=name, budget=self.budget,
-                                    worker_seconds=self.policy["worker_seconds"], gate=gate,
+                                    scorer=name, budget=self.budget, gate=gate,
                                     contract_root=self.contract_root)
             value = output.result
             validate_result("scorer", value, {**expected, "scorer": name})
@@ -181,7 +229,7 @@ class Quality:
             values.append(value)
         findings = []
         rejected = []
-        for name, value in zip(SCORERS, values):
+        for name, value in zip(scorers, values):
             try:
                 validate_result("scorer", value, {**expected, "scorer": name}, require_approve=True)
             except ValueError as error:
@@ -198,7 +246,7 @@ class Quality:
     def handoff(self):
         expected = self.expected()
         self.verify_gate(expected)
-        for name in SCORERS:
+        for name in read_contract(self.contract_root)["scorers"]:
             validate_result("scorer", load_result(self.path(name)),
                             {**expected, "scorer": name}, require_approve=True)
         self.unchanged(expected)

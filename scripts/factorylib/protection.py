@@ -9,6 +9,8 @@ def required_checks(rules):
     """
     if not isinstance(rules, list):
         raise ValueError("branch rules readback is malformed")
+    if any(rule.get("type") == "merge_queue" for rule in rules):
+        raise ValueError("protected merge queue prevents immediate squash delivery")
     pulls = [rule.get("parameters") or {} for rule in rules if rule.get("type") == "pull_request"]
     checks = [rule.get("parameters") or {} for rule in rules
               if rule.get("type") == "required_status_checks"]
