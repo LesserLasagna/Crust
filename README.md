@@ -8,12 +8,12 @@ Crust aims for instant startup, crisp pixel editing, and a distraction-free
 interface modeled after classic Paint:
 
 - `crates/crust-core` — pure-Rust headless pixel canvas, raster drawing tools
-  (pencil/brush, eraser, flood fill, line, rectangle, ellipse, eyedropper),
-  bounded undo/redo history, and PNG load/save.
+  (pencil/brush, eraser, flood fill, line, rectangle, ellipse, eyedropper,
+  and built-in 5x8 bitmap text), bounded undo/redo history, and PNG load/save.
 - `crates/crust-app` — lightweight native GUI built on `eframe`/`egui` with
   zoom/pan, live shape preview (hold Shift for squares, circles, and
-  45-degree lines), keyboard shortcuts, and classic 16-color + custom RGB
-  picker.
+  45-degree lines), bitmap text placement (`T`), keyboard shortcuts, and
+  classic 16-color + custom RGB picker.
 - `factory/` — declarative software factory following the
   [Open Factory Spec](https://github.com/warpdotdev/open-factory-spec)
   (`schemaVersion: "0.1"`).
@@ -49,6 +49,8 @@ cargo run --release -p crust-app
 
 - [Architecture](docs/architecture.md) and generated Rust API docs (`cargo doc`).
 - [Interactive QA](docs/qa.md), including the headless egui harness.
+- [Code review](docs/code-review.md): automated pull request reviewers and
+  how to answer them.
 - [Operations and CI recovery](docs/runbooks/operations.md).
 - [Observability](docs/observability.md) and [privacy](PRIVACY.md).
 
