@@ -111,12 +111,14 @@ extract_stage_labels() {
 }
 
 sync_project_item() {
-  local issue=$1 repo=$2 owner url rows query
+  local issue=$1 repo=$2 owner url key rows query
   [ -n "$project_number" ] || return 0
   [[ "$project_number" =~ ^[1-9][0-9]*$ ]] || die "invalid project number" 2
   owner=${repo%%/*}
   url="https://github.com/$repo/issues/$issue"
-  query="if .totalCount > 1000 then error(\"project exceeds admission readback limit\") else .items[] | select(.content.url == \"$url\") | .content.url end"
+  # GitHub accepts any owner/name casing but reports the canonical URL.
+  key=${url,,}
+  query="if .totalCount > 1000 then error(\"project exceeds admission readback limit\") else .items[] | select((.content.url // \"\" | ascii_downcase) == \"$key\") | .content.url | ascii_downcase end"
   rows=$("$gh_bin" project item-list "$project_number" --owner "$owner" --limit 1000 --format json --jq "$query") ||
     die "admission blocked: cannot read project #$project_number; restore access and retry #$issue" 1
   if [ -z "$rows" ]; then
@@ -125,12 +127,28 @@ sync_project_item() {
     rows=$("$gh_bin" project item-list "$project_number" --owner "$owner" --limit 1000 --format json --jq "$query") ||
       die "admission blocked: project write readback failed; retry #$issue without recreating the item" 1
   fi
-  [ "$rows" = "$url" ] || die "admission blocked: expected one project item for #$issue; verify project #$project_number and retry" 1
+  [ "$rows" = "$key" ] || die "admission blocked: expected one project item for #$issue; verify project #$project_number and retry" 1
+}
+
+# Every written leaf and its parents are checked: a dangling link passes the
+# later "missing file" test and redirection would follow it out of the worktree.
+check_scaffold_paths() {
+  local slug=$1 wi=$2 change_dir path
+  change_dir="$worktree/openspec/changes/$slug"
+  for path in "$worktree/factory/work-items/${wi}-${slug}.md" "$change_dir/.openspec.yaml" \
+    "$change_dir/proposal.md" "$change_dir/design.md" "$change_dir/tasks.md" \
+    "$change_dir/specs/$slug/spec.md"; do
+    while [ "$path" != "$worktree" ]; do
+      case "$path" in / | . | "") die "scaffold path escapes the worktree" 1 ;; esac
+      [ ! -L "$path" ] || die "scaffold path must not be a symlink" 1
+      path=$(dirname "$path")
+    done
+  done
 }
 
 scaffold_local_artifacts() {
   local issue=$1 slug=$2 wi=$3
-  local wi_dir wi_file change_dir spec_dir today path
+  local wi_dir wi_file change_dir spec_dir today
 
   wi_dir="$worktree/factory/work-items"
   wi_file="$wi_dir/${wi}-${slug}.md"
@@ -138,13 +156,7 @@ scaffold_local_artifacts() {
   spec_dir="$change_dir/specs/$slug"
   today=$(date -u +%Y-%m-%d)
 
-  for path in "$wi_file" "$spec_dir"; do
-    while [ "$path" != "$worktree" ]; do
-      case "$path" in / | . | "") die "scaffold path escapes the worktree" 1 ;; esac
-      [ ! -L "$path" ] || die "scaffold path must not be a symlink" 1
-      path=$(dirname "$path")
-    done
-  done
+  check_scaffold_paths "$slug" "$wi"
   mkdir -p "$wi_dir" "$spec_dir"
 
   if [ ! -e "$wi_file" ]; then
@@ -398,8 +410,15 @@ save_local_checkpoint() {
 
 # Creates the checkpoint comment once, then edits that same comment.
 write_checkpoint() {
-  local issue=$1 repo=$2 stage=$3 slug=$4 wi=$5 note=${6:-} branch="-" body
+  local issue=$1 repo=$2 stage=$3 slug=$4 wi=$5 note=${6:-} branch="-" body existing record=""
   if [ -n "$slug" ]; then branch="feat/issue-$issue-$slug"; fi
+  if [ -n "$cp_id" ]; then
+    # The controller's recovery record (budgets, PR numbers) must survive a stage
+    # update that is interrupted before the controller republishes it.
+    existing=$("$gh_bin" api "repos/$repo/issues/comments/$cp_id" --jq .body) ||
+      die "cannot read checkpoint comment for #$issue; remote state unverified" 1
+    record=$(grep -m1 -E '^<!-- crust-factory-state:v1 \{.*\} -->$' <<<"$existing" || true)
+  fi
   body=$(cat <<EOF
 ${checkpoint_marker}issue=$issue stage=$stage slug=${slug:--} wi=${wi:--} -->
 ### Crust Feature Pipeline
@@ -416,6 +435,9 @@ full gate on the current commit, both scorers, current-head review, protected
 merge, and finalized work-item metadata on main.
 EOF
 )
+  if [ -n "$record" ]; then
+    body="${body%%$'\n'*}"$'\n'"$record"$'\n'"${body#*$'\n'}"
+  fi
   if [ -n "$cp_id" ]; then
     "$gh_bin" api --method PATCH "repos/$repo/issues/comments/$cp_id" -f "body=$body" >/dev/null ||
       die "checkpoint update failed for #$issue; remote state unverified" 1
@@ -573,6 +595,7 @@ cmd_start() {
   fi
 
   validate_local_checkpoint "$issue" "$repo" "$slug" "$wi"
+  if [ "$scaffold" -eq 1 ]; then check_scaffold_paths "$slug" "$wi"; fi
   sync_project_item "$issue" "$repo"
   local to_add=()
   if ! has_label "$labels" "feature-pipeline"; then
@@ -904,6 +927,8 @@ cmd_run() {
   if [ -n "$stage_lines" ]; then
     is_valid_stage "${stage_lines#stage:}" || die "issue #$issue has invalid stage label '$stage_lines'" 1
   fi
+  # Only completed work replays read-only on a closed issue.
+  [ "$stage_lines" = "stage:done" ] || require_open_issue "$issue" "$repo"
   read_checkpoint "$issue" "$repo"
   [ -z "$cp_slug" ] || [ "$cp_slug" = "$slug" ] || die "issue #$issue is already bound to slug '$cp_slug'" 1
   sync_project_item "$issue" "$repo"

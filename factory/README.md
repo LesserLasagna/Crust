@@ -51,16 +51,37 @@ The runner must supply Droid, the pinned build environment, OpenSpec, and a
 configured Git identity. A missing prerequisite blocks execution; the controller
 does not install repairs or replace the configured author.
 
-Workers run in disposable capability-free containers with a fresh HOME, only
-inference credentials, no forge credentials, and no Docker socket. They return
-strict artifacts/results. The controller verifies scope, OpenSpec admission,
-commits, full-gate evidence and independent scorer records for the exact head.
-Numeric CLI scores cannot replace those records.
+Workers run in disposable capability-free containers with a fresh HOME, no
+forge credentials, and no Docker socket. They return strict artifacts/results.
+The controller verifies scope, OpenSpec admission, commits, full-gate evidence
+and independent scorer records for the exact head. Numeric CLI scores cannot
+replace those records.
+
+Autonomy is currently blocked. Workers still receive `FACTORY_API_KEY`
+directly, so candidate-controlled code could read it. Readiness always reports
+the required `worker-inference-isolation` check as blocked, with no bypass,
+and the hosted `droid-pipeline` job fails in its first step before any
+credential check or board write. Lifting the block requires brokering model
+access outside the worker container.
+
+Programs that read a candidate tree as data (`factory-intake`, OpenSpec, the
+gate launcher, Git hooks) come from the controller's own checkout, never from
+the candidate branch. Hooks run from `FACTORY_HOOKS_DIR`, or this checkout's
+`.githooks`, with `GH_TOKEN`, `GITHUB_TOKEN`, `PIPELINE_GH_TOKEN` and
+`FACTORY_API_KEY` removed from their environment. Pushes read the token
+through a credential helper from a private `0600` file outside the checkout.
+Gate and scorer evidence lives outside the candidate tree, in
+`FACTORY_EVIDENCE_DIR` or `$XDG_STATE_HOME/crust-factory/evidence`
+(default `~/.local/state/crust-factory/evidence`). Each run uses its own Cargo
+and gate-target volumes and removes them on exit.
 
 At handoff, the implementation PR contains archived specs and a work-item still
 at `handoff`. It references, but does not close, the issue. A current-head gate,
 both scorers, executed Droid preflight/review steps, a trusted code/security
 summary, and resolved threads precede protected exact-head squash merging.
+Review evidence counts only when the head's `droid-review.yml` matches main's,
+and only same-repository PRs are recovered; a fork PR with the same branch name
+is ignored. A PR linked to close the issue is not merged.
 Draft handoff PRs can be adopted and marked ready; early closing references
 are removed. Main movement requires normal branch integration and fresh evidence.
 
@@ -69,7 +90,8 @@ changes only this work-item's status. The same quality/review/protection checks
 apply. `stage:done` and issue closure require its merge, current-main metadata,
 and strict specs. `scripts/factory-delivery done --tree <repository-path>
 --repo LesserLasagna/Crust --issue <number> --slug <change-name>` verifies the
-remote terminal contract independently of saved reports.
+remote terminal contract independently of saved reports. It refuses a checkout
+with uncommitted or untracked files, since strict validation reads them.
 
 Budgets come from `runtime-policy.json`. Timeouts, cancellation, failed writes,
 and exhausted retries retain the issue/PR and an explicit blocker. Remote

@@ -61,10 +61,14 @@
 
 ## Verification evidence
 
-- Offline pipeline CLI: 31 tests passed, including five concurrent admission
-  pairs and rejection of unauthorized actors, closed issues, and PR targets.
-- Python factory suite: 49 tests, 48 passed and one opt-in container smoke
-  skipped in the default run. The real-container worker module was then run
+- Offline pipeline CLI: 35 tests passed, including five concurrent admission
+  pairs, rejection of unauthorized actors, closed issues, and PR targets,
+  dangling scaffold links, repository case variants, and preservation of the
+  controller recovery record across stage updates.
+- Python factory suite: 63 tests, 62 passed and one opt-in container smoke
+  skipped in the default run. It covers fork PRs with the same branch name,
+  forged review workflows, closing-issue links, dirty done checkouts, split
+  protection rules, and the always-blocked worker inference isolation check. The real-container worker module was then run
   with `FACTORY_REAL_WORKER_SMOKE=1`: all 12 tests passed, no model request.
 - Five owned-process cancellation/deadline cases ran five times: all 25 passed.
 - Full pinned-container gate printed `gate: PASSED, every step ran`; Rust tests

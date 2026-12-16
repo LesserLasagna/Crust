@@ -28,11 +28,18 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             self.assertNotIn(mutation, intake)
         self.assertLess(intake.index("feature-pipeline authorize"), intake.index("authorized=true"))
         self.assertIn('$\'open\\tfalse\'', intake)
+        # Only a verified denial skips; an unknown authority fails the job.
+        self.assertIn('if [ "$authorization_status" -gt 1 ]; then', intake)
+        self.assertNotIn('if ! scripts/feature-pipeline authorize', intake)
         droid = job(self.text, "droid-pipeline")
         self.assertIn("needs.board-intake.outputs.authorized == 'true'", droid)
         credentials = droid.index("Check delivery credentials")
         self.assertIn("gh project view 4", droid[credentials:droid.index("Checkout repository")])
         self.assertLess(credentials, droid.index("sync-labels"))
+        self.assertLess(droid.index("factory-readiness --online --json"), droid.index("sync-labels"))
+        block = droid.index("Block autonomy until worker inference is brokered")
+        self.assertLess(block, credentials)
+        self.assertIn("exit 1", droid[block:credentials])
         self.assertLess(droid.index("sync-labels"), droid.index("scripts/run-droid-pipeline"))
         # The controller performs admission itself, so it can recover partial transitions.
         self.assertNotIn("feature-pipeline start", droid)
@@ -69,8 +76,8 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
     def requires_non_mutating_readiness_and_sanitized_reports(self):
         body = job(self.text, "droid-pipeline")
         self.assertLess(body.index("scripts/in-container just preflight"),
-                        body.index("factory-readiness --offline --json"))
-        self.assertLess(body.index("factory-readiness --offline --json"), body.index("scripts/run-droid-pipeline"))
+                        body.index("factory-readiness --online --json"))
+        self.assertLess(body.index("factory-readiness --online --json"), body.index("scripts/run-droid-pipeline"))
         # Identity comes only from maintainer variables and never replaces an existing one.
         for line in body.splitlines():
             if "git config --global user." in line and "--get" not in line:

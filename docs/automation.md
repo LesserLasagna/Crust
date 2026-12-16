@@ -13,6 +13,11 @@ PR workflows. `GITHUB_TOKEN` is not a delivery fallback because its writes
 suppress those workflows. Secret presence does not prove a valid inference key
 or successful delivery. Default readiness spends no model credits.
 
+Autonomous delivery is blocked until worker inference is brokered outside the
+worker container: the readiness check `worker-inference-isolation` is always
+blocked and the hosted delivery job stops in its first step. See
+[the factory overview](../factory/README.md#controller-execution-and-recovery).
+
 Repository variables `FACTORY_GIT_NAME` and `FACTORY_GIT_EMAIL` supply the
 maintainer-approved identity on a fresh hosted runner. Existing identity is
 preserved. Local execution requires its own configured author and committer;
@@ -27,7 +32,9 @@ scripts/factory-readiness --offline
 scripts/factory-readiness --online --json
 ```
 
-Online readiness reads forge configuration and evidence without mutation.
+Online readiness reads forge configuration and evidence without mutation. The
+hosted job runs it before the first label or board write, so a token without
+Project #4 update permission or the required scopes fails before any change.
 Passed configuration checks do not establish live end-to-end acceptance.
 Missing tools, credentials, dependency approval, or access block execution;
 they do not authorize environment repairs or policy changes.
@@ -36,7 +43,8 @@ they do not authorize environment repairs or policy changes.
 
 For an authorized issue, add the `feature-pipeline` label or manually dispatch
 the `feature-pipeline` workflow with that issue number. Its read-only admission
-job runs before credentials, workers, or board writes. Delivery jobs serialize
+job runs before credentials, workers, or board writes. A verified non-maintainer
+is skipped; a failed permission lookup fails the job instead of skipping it. Delivery jobs serialize
 by repository and normalized issue number.
 
 Local entry points retain their existing shapes:
