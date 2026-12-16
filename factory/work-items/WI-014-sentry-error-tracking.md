@@ -1,4 +1,4 @@
-# WI-013: Sentry Project Provisioning for Opt-In Error Tracking
+# WI-014: Sentry Project Provisioning for Opt-In Error Tracking
 
 - **Status**: `done`
 - **GitHub Issue**: `#16` (`chore(telemetry): provision the Sentry project for opt-in error tracking`)
