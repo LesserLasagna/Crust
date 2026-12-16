@@ -66,6 +66,10 @@ factory-intake change:
 test-pipeline:
     scripts/test-feature-pipeline
 
+# Run the offline release health dashboard and notification tests.
+test-release-health:
+    scripts/test-release-health
+
 # Run the offline Sentry-to-GitHub issue sync test suite.
 test-sentry-issues:
     scripts/test-sentry-issues
@@ -77,3 +81,7 @@ feature-pipeline *args:
 # Audit Crust GitHub issues against the required label taxonomy.
 audit-labels *args:
     scripts/feature-pipeline audit-labels {{ args }}
+
+# Check that the Crust project's built-in auto-add and status workflows are on.
+audit-project *args:
+    scripts/feature-pipeline audit-project {{ args }}

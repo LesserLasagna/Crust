@@ -1,4 +1,4 @@
-# WI-013: Sentry Errors Become GitHub Issues
+# WI-017: Sentry Errors Become GitHub Issues
 
 - **Status**: `done`
 - **GitHub Issue**: `#19` (`feat(telemetry): turn new Sentry errors into GitHub issues`)
