@@ -53,6 +53,16 @@ case "$sub" in
     fi
     printf '%s\n' "$*" >>"$state/project_adds.log"
     ;;
+  api)
+    printf '%s\n' "$*" >>"$state/project_api.log"
+    if [ "${MOCK_PROJECT_API_FAIL:-0}" = "1" ]; then
+      printf 'gh: Could not resolve to a ProjectV2 with the number 4.\n' >&2
+      exit 1
+    fi
+    if [ -f "$state/project_workflows" ]; then
+      cat "$state/project_workflows"
+    fi
+    ;;
   issue)
     action=${1:-}
     shift || true
@@ -456,5 +466,48 @@ rc=0
 FACTORY_API_KEY="" "$runner" 42 >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 1 ] || fail "run-droid-pipeline should exit 1 when FACTORY_API_KEY is unset (got $rc)"
 pass "run-droid-pipeline validates arguments and FACTORY_API_KEY offline"
+
+# 17. audit-project requires the four built-in project workflows to be enabled.
+cat >"$state_dir/project_workflows" <<'ROWS'
+true|Auto-add to project
+true|Item added to project
+false|Item reopened
+true|Item closed
+true|Pull request merged
+ROWS
+audit_out=$("$pipeline" audit-project)
+grep -q 'audit-project: OK (project #4 owned by LesserLasagna' <<<"$audit_out" || \
+  fail "audit-project should report OK when required workflows are enabled"
+grep -q 'owner=LesserLasagna' "$state_dir/project_api.log" || fail "audit-project should query the repo owner"
+grep -q 'number=4' "$state_dir/project_api.log" || fail "audit-project should default to project 4"
+"$pipeline" audit-project --owner someone --project 7 >/dev/null
+grep -q 'owner=someone.*number=7' "$state_dir/project_api.log" || \
+  fail "audit-project should pass --owner and --project to the query"
+
+sed -i 's/^true|Auto-add to project$/false|Auto-add to project/; /|Pull request merged$/d' \
+  "$state_dir/project_workflows"
+rc=0
+audit_err=$("$pipeline" audit-project 2>&1 >/dev/null) || rc=$?
+[ "$rc" -eq 1 ] || fail "audit-project should exit 1 when a workflow is disabled or missing (got $rc)"
+grep -q "workflow 'Auto-add to project' is disabled" <<<"$audit_err" || \
+  fail "audit-project should name the disabled workflow"
+grep -q "workflow 'Pull request merged' not found" <<<"$audit_err" || \
+  fail "audit-project should name the missing workflow"
+if grep -q "Item closed" <<<"$audit_err"; then
+  fail "audit-project should not report enabled workflows"
+fi
+
+: >"$state_dir/project_workflows"
+rc=0
+"$pipeline" audit-project >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 1 ] || fail "audit-project should exit 1 when the project has no workflows (got $rc)"
+
+rc=0
+MOCK_PROJECT_API_FAIL=1 "$pipeline" audit-project >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || fail "audit-project should exit 2 when the project cannot be read (got $rc)"
+rc=0
+"$pipeline" audit-project --project abc >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || fail "audit-project should exit 2 on an invalid project number (got $rc)"
+pass "audit-project enforces auto-add, item added, item closed, and pull request merged"
 
 printf 'test-feature-pipeline: all %d tests passed\n' "$tests_run"
