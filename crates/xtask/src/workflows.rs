@@ -65,13 +65,28 @@ fn triggers(lines: &[&str]) -> Vec<(String, usize)> {
         return out;
     };
     if !value.is_empty() {
-        let list = value.trim_start_matches('[').trim_end_matches(']');
-        out.extend(
-            list.split(',')
-                .map(unquote)
-                .filter(|name| !name.is_empty())
-                .map(|name| (name.to_owned(), at + 1)),
-        );
+        let push_flow = |out: &mut Vec<(String, usize)>, chunk: &str, line_no: usize| {
+            let trimmed = chunk.trim().trim_start_matches('[').trim_end_matches(']');
+            out.extend(
+                trimmed
+                    .split(',')
+                    .map(unquote)
+                    .filter(|name| !name.is_empty())
+                    .map(|name| (name.to_owned(), line_no)),
+            );
+        };
+        push_flow(&mut out, value, at + 1);
+        if value.starts_with('[') && !value.contains(']') {
+            for (i, line) in rest {
+                if !line.trim().is_empty() && indent(line) == 0 {
+                    break;
+                }
+                push_flow(&mut out, line, i + 1);
+                if line.contains(']') {
+                    break;
+                }
+            }
+        }
         return out;
     }
     let mut level = None;
@@ -115,12 +130,12 @@ fn list_items(lines: &[&str]) -> Vec<Range<usize>> {
     items
 }
 
-/// Index of the line in `step` that uses `actions/checkout`, if any.
-fn checkout_line(lines: &[&str], step: &Range<usize>) -> Option<usize> {
+/// Index of the line in `step` that uses an action starting with `action_prefix`, if any.
+fn step_uses_line(lines: &[&str], step: &Range<usize>, action_prefix: &str) -> Option<usize> {
     let first = *lines.get(step.start)?;
     let (key, value) = key_value(first)?;
     if key == "uses" {
-        return value.starts_with("actions/checkout@").then_some(step.start);
+        return value.starts_with(action_prefix).then_some(step.start);
     }
     let dash = indent(first);
     lines
@@ -130,19 +145,70 @@ fn checkout_line(lines: &[&str], step: &Range<usize>) -> Option<usize> {
         .skip(step.start + 1)
         .find(|(_, line)| {
             indent(line) == dash + 2
-                && key_value(line)
-                    .is_some_and(|(k, v)| k == "uses" && v.starts_with("actions/checkout@"))
+                && key_value(line).is_some_and(|(k, v)| k == "uses" && v.starts_with(action_prefix))
         })
         .map(|(i, _)| i)
 }
 
+/// Value of `input_key` under `step`'s `with:` mapping (ignoring unrelated mappings and scalars).
+fn step_with_input<'a>(
+    lines: &'a [&'a str],
+    step: &Range<usize>,
+    input_key: &str,
+) -> Option<&'a str> {
+    let step_lines = lines.get(step.clone())?;
+    let first = *step_lines.first()?;
+    let dash = indent(first);
+    let step_key_indent = dash + 2;
+    for (idx, line) in step_lines.iter().enumerate() {
+        let expected_indent = if idx == 0 && line.trim_start().starts_with("- ") {
+            dash
+        } else {
+            step_key_indent
+        };
+        let Some((key, value)) = (indent(line) == expected_indent)
+            .then(|| key_value(line))
+            .flatten()
+        else {
+            continue;
+        };
+        if key != "with" {
+            continue;
+        }
+        if value.starts_with('{') && value.ends_with('}') {
+            let flow = value.trim_start_matches('{').trim_end_matches('}');
+            return flow
+                .split(',')
+                .filter_map(key_value)
+                .find_map(|(k, v)| (k == input_key).then_some(v));
+        }
+        if !value.is_empty() {
+            return None;
+        }
+        let mut child_indent = None;
+        for inner in step_lines.iter().skip(idx + 1) {
+            if inner.trim().is_empty() {
+                continue;
+            }
+            let d = indent(inner);
+            if d <= expected_indent {
+                break;
+            }
+            let level = *child_indent.get_or_insert(d);
+            if d == level
+                && let Some((k, v)) = key_value(inner)
+                && k == input_key
+            {
+                return Some(v);
+            }
+        }
+        return None;
+    }
+    None
+}
+
 fn sets_no_persisted_credentials(lines: &[&str], step: &Range<usize>) -> bool {
-    lines
-        .get(step.clone())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|line| key_value(line))
-        .any(|(key, value)| key == "persist-credentials" && value == "false")
+    step_with_input(lines, step, "persist-credentials") == Some("false")
 }
 
 /// The top-level jobs of a workflow, as `start..end` index ranges.
@@ -176,13 +242,20 @@ fn jobs(lines: &[&str]) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// The job-level `if:` of `job`, including the lines of a block scalar.
-fn job_condition(lines: &[&str], job: &Range<usize>) -> String {
-    let Some(head) = lines.get(job.start) else {
+/// The `if:` expression of a job or step block, including lines of a block scalar.
+fn if_condition(lines: &[&str], block: &Range<usize>) -> String {
+    let Some(head) = lines.get(block.start) else {
         return String::new();
     };
+    let head_trimmed = head.trim_start();
     let key_indent = indent(head) + 2;
-    let body = lines.get(job.start + 1..job.end).unwrap_or_default();
+    if head_trimmed.starts_with("- ")
+        && let Some((k, v)) = key_value(head)
+        && k == "if"
+    {
+        return v.to_owned();
+    }
+    let body = lines.get(block.start + 1..block.end).unwrap_or_default();
     let Some(at) = body.iter().position(|line| {
         indent(line) == key_indent && key_value(line).is_some_and(|(key, _)| key == "if")
     }) else {
@@ -202,8 +275,33 @@ fn job_condition(lines: &[&str], job: &Range<usize>) -> String {
     condition
 }
 
+fn branch_excludes_pull_request(branch: &str) -> bool {
+    branch.split("&&").any(|conjunct| {
+        let trimmed = conjunct
+            .trim()
+            .trim_matches(|c| c == '(' || c == ')')
+            .trim();
+        let Some((lhs, rhs)) = trimmed.split_once("==") else {
+            return false;
+        };
+        if lhs.trim() != "github.event_name" {
+            return false;
+        }
+        let event = unquote(rhs);
+        !event.is_empty() && !event.contains("pull_request")
+    })
+}
+
 fn skips_pull_request(condition: &str) -> bool {
-    condition.contains("github.event_name ==") && !condition.contains("pull_request")
+    let expr = condition
+        .trim()
+        .trim_start_matches(['|', '>', '-', '+'])
+        .trim();
+    if expr.is_empty() || expr.contains("pull_request") {
+        return false;
+    }
+    let branches: Vec<&str> = expr.split("||").collect();
+    !branches.is_empty() && branches.into_iter().all(branch_excludes_pull_request)
 }
 
 /// What one workflow file contributes to the check.
@@ -228,15 +326,18 @@ fn inspect(rel: &Path, text: &str) -> Workflow {
         })
         .collect();
     let on_pull_request = events.iter().any(|(name, _)| name == "pull_request");
+    let all_jobs = jobs(&lines);
+    let all_steps = list_items(&lines);
     if on_pull_request {
-        let other_event_jobs: Vec<Range<usize>> = jobs(&lines)
-            .into_iter()
-            .filter(|job| skips_pull_request(&job_condition(&lines, job)))
+        let other_event_jobs: Vec<&Range<usize>> = all_jobs
+            .iter()
+            .filter(|job| skips_pull_request(&if_condition(&lines, job)))
             .collect();
-        for step in list_items(&lines) {
-            if let Some(at) = checkout_line(&lines, &step)
+        for step in &all_steps {
+            if let Some(at) = step_uses_line(&lines, step, "actions/checkout@")
                 && !other_event_jobs.iter().any(|job| job.contains(&at))
-                && !sets_no_persisted_credentials(&lines, &step)
+                && !skips_pull_request(&if_condition(&lines, step))
+                && !sets_no_persisted_credentials(&lines, step)
             {
                 findings.push(Finding::new(
                     CHECK,
@@ -247,13 +348,23 @@ fn inspect(rel: &Path, text: &str) -> Workflow {
             }
         }
     }
-    let reviews = lines
-        .iter()
-        .filter_map(|line| key_value(line))
-        .any(|(key, value)| key == "automatic_review" && value == "true");
+    let reviews_pull_requests = on_pull_request
+        && all_jobs
+            .iter()
+            .filter(|job| !skips_pull_request(&if_condition(&lines, job)))
+            .any(|job| {
+                all_steps
+                    .iter()
+                    .filter(|step| job.contains(&step.start))
+                    .any(|step| {
+                        !skips_pull_request(&if_condition(&lines, step))
+                            && step_uses_line(&lines, step, "Factory-AI/droid-action@").is_some()
+                            && step_with_input(&lines, step, "automatic_review") == Some("true")
+                    })
+            });
     Workflow {
         findings,
-        reviews_pull_requests: on_pull_request && reviews,
+        reviews_pull_requests,
     }
 }
 
@@ -396,6 +507,53 @@ mod tests {
         );
         let disabled = REVIEW.replace("automatic_review: true", "automatic_review: false");
         assert_eq!(run(&[("review.yml", &disabled)]).len(), 1);
+    }
+
+    #[test]
+    fn wrapped_flow_sequences_report_exact_trigger_lines_and_checkouts() {
+        let wrapped_target = "on: [push,\n  pull_request_target]\njobs: {}\n";
+        assert_eq!(
+            run(&[("review.yml", REVIEW), ("target.yml", wrapped_target)]),
+            vec![
+                "workflows: .github/workflows/target.yml:2: pull_request_target runs with a write token and secrets beside pull-request code; use pull_request"
+            ]
+        );
+        let wrapped_pr = "on: [push,\n  pull_request]\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@abc\n";
+        assert_eq!(
+            run(&[("review.yml", REVIEW), ("build.yml", wrapped_pr)]),
+            vec![
+                "workflows: .github/workflows/build.yml:6: checkout in a pull_request workflow must set persist-credentials: false"
+            ]
+        );
+    }
+
+    #[test]
+    fn ambiguous_or_conditions_and_scalar_notes_do_not_bypass_checkout_check() {
+        let or_owner = "on: [pull_request, issues]\njobs:\n  build:\n    if: github.event_name == 'issues' || github.repository_owner == 'LesserLasagna'\n    steps:\n      - uses: actions/checkout@abc\n";
+        assert_eq!(
+            run(&[("review.yml", REVIEW), ("bypass.yml", or_owner)]),
+            vec![
+                "workflows: .github/workflows/bypass.yml:6: checkout in a pull_request workflow must set persist-credentials: false"
+            ]
+        );
+        let scalar_note = "on: [pull_request]\njobs:\n  build:\n    steps:\n      - uses: actions/checkout@abc\n        env:\n          NOTE: |\n            persist-credentials: 'false'\n";
+        assert_eq!(
+            run(&[("review.yml", REVIEW), ("note.yml", scalar_note)]),
+            vec![
+                "workflows: .github/workflows/note.yml:5: checkout in a pull_request workflow must set persist-credentials: false"
+            ]
+        );
+    }
+
+    #[test]
+    fn push_only_review_job_does_not_satisfy_pull_request_review_requirement() {
+        let push_guarded = "on: [push, pull_request]\njobs:\n  review:\n    if: github.event_name == 'push'\n    steps:\n      - uses: actions/checkout@abc\n        with:\n          persist-credentials: false\n      - uses: Factory-AI/droid-action@def\n        with:\n          automatic_review: true\n";
+        assert_eq!(
+            run(&[("review.yml", push_guarded)]),
+            vec![
+                "workflows: .github/workflows: no pull_request workflow runs an automatic code review (automatic_review: true)"
+            ]
+        );
     }
 
     #[test]
