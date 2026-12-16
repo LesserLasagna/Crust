@@ -1,4 +1,4 @@
-# WI-014: Crash-Spike and Error-Rate Alerts
+# WI-015: Crash-Spike and Error-Rate Alerts
 
 - **Status**: `done`
 - **GitHub Issue**: `#17` (`chore(telemetry): add crash-spike and error-rate alerts`)

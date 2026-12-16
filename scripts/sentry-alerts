@@ -71,7 +71,12 @@ done <<<"$bodies"
 [ "${#monitors[@]}" -gt 0 ] && [ -n "$alert" ] || die 'expected monitors and one alert from cargo xtask'
 
 work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
+cleanup() {
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 # printf is a builtin: the token never appears in a process's argv.
 (umask 077 && printf 'Authorization: Bearer %s\n' "$SENTRY_AUTH_TOKEN" >"$work/auth")
 
@@ -86,8 +91,12 @@ sentry() {
 # list PATH WHAT: one page of PATH as a JSON array; fails on a second page.
 list() {
   local out
-  out=$(sentry --dump-header "$work/headers" "$org_api/$1") || die "could not list the $2"
-  if grep -Eqi '^link:.*rel="next"; *results="true"' "$work/headers"; then
+  out=$(sentry --dump-header "$work/headers" "$org_api/$1") || {
+    printf '%s\n' "$out" >&2
+    die "could not list the $2"
+  }
+  if grep -Ei '^link:' "$work/headers" | tr ',' '\n' |
+    grep -Eiq 'rel="next".*results="true"|results="true".*rel="next"'; then
     die "more than one page of $2; refusing to guess which exist"
   fi
   jq -e 'type == "array"' >/dev/null <<<"$out" || die "unexpected list of $2 from Sentry"
@@ -109,23 +118,28 @@ id_for() {
 # set, else POST to CREATE_URL; sets written_id.
 written_id=
 write() {
-  local response
+  local method url action response
   written_id=$3
   if [ -n "$written_id" ]; then
-    response=$(sentry --request PUT --data-binary "$4" "$2$written_id/") || {
-      printf '%s\n' "$response" >&2
-      die "Sentry rejected the update of $5"
-    }
-    printf 'updated %s (id %s)\n' "$5" "$written_id"
+    method=PUT
+    url="$2$written_id/"
+    action=update
   else
-    response=$(sentry --request POST --data-binary "$4" "$1") || {
-      printf '%s\n' "$response" >&2
-      die "Sentry rejected the creation of $5"
-    }
-    written_id=$(jq -r '.id // empty' <<<"$response")
-    [[ "$written_id" =~ ^[0-9]+$ ]] || die "no id in Sentry's answer for $5"
-    printf 'created %s (id %s)\n' "$5" "$written_id"
+    method=POST
+    url=$1
+    action=creation
   fi
+  response=$(sentry --request "$method" --data-binary "$4" "$url") || {
+    printf '%s\n' "$response" >&2
+    die "Sentry rejected the $action of $5"
+  }
+  if [ "$method" = PUT ]; then
+    printf 'updated %s (id %s)\n' "$5" "$written_id"
+    return 0
+  fi
+  written_id=$(jq -r '.id // empty' <<<"$response")
+  [[ "$written_id" =~ ^[0-9]+$ ]] || die "no id in Sentry's answer for $5"
+  printf 'created %s (id %s)\n' "$5" "$written_id"
 }
 
 detectors=$(list "detectors/?project=$project&per_page=100" monitors) || exit 1
