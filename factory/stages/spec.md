@@ -1,8 +1,8 @@
 # Stage: Spec
 
 Produce an OpenSpec change proposal under `openspec/changes/<change-name>/`
-(plus any supplementary Rust API detail in `docs/specs/`) before implementation
-begins.
+before implementation begins. Keep any supplementary Rust API detail inside that
+change directory; `docs/specs/` is read-only context for this stage.
 
 ## Requirements
 - Author `proposal.md`, delta `specs/<capability>/spec.md`, `design.md`, and

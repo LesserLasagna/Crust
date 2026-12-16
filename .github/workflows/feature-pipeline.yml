@@ -197,7 +197,7 @@ jobs:
           FACTORY_API_KEY: ${{ secrets.FACTORY_API_KEY }}
           FACTORY_REPO: ${{ github.repository }}
           FACTORY_PROJECT_NUMBER: "4"
-          FACTORY_GATE_CMD: scripts/in-container --no-fetch just gate
+          FACTORY_GATE_CMD: scripts/in-container just gate
           FACTORY_ACTOR: ${{ github.actor }}
           ISSUE: ${{ needs.board-intake.outputs.issue }}
         run: scripts/run-droid-pipeline "$ISSUE" --repo "$FACTORY_REPO"

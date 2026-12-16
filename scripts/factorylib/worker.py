@@ -18,13 +18,20 @@ from .process import run
 
 ROOT = Path(__file__).resolve().parents[2]
 INTERNAL = {".factory/context.json", ".factory/prompt.md", ".factory/result.json"}
+# Worker-owned paths; the rest of .factory (tracked skills) belongs to the repository.
+RESERVED = INTERNAL | {".factory/triage.json"}
+# Manifest keys that change what the gate builds or tests, not only dependencies.
+PROTECTED_MANIFEST_KEYS = {
+    "dependencies", "dev-dependencies", "build-dependencies", "lints", "patch", "replace",
+    "workspace", "profile", "lib", "bin", "test", "bench", "example", "build",
+    "autotests", "autobenches", "autoexamples", "autobins", "autolib"}
 CONTROLS = {
     "AGENTS.md", "CLAUDE.md", "Cargo.lints.toml", "Cargo.lock", "deny.toml",
     "rust-toolchain.toml", ".kit-image-digest", "justfile", ".mcp.json",
     ".github/workflows/gate.yml", "factory/factory.yaml", "factory/runtime-policy.json",
     "scripts/gate", "scripts/check", "scripts/in-container", "scripts/preflight.sh",
     "scripts/install-hooks", "scripts/feature-pipeline", "scripts/run-droid-pipeline",
-    "scripts/factory-worker", "scripts/factory-evidence", "scripts/factory-contract",
+    "scripts/factory-evidence", "scripts/factory-contract",
     "scripts/factory-readiness", "scripts/factory-intake", "scripts/openspec",
     "scripts/factory-controller", "scripts/factory-quality",
     "scripts/factory-delivery", ".cargo/config.toml", ".cargo/config", "clippy.toml",
@@ -98,8 +105,7 @@ def dependency_contract(value):
         return {}
     result = {}
     for key, item in value.items():
-        if key in ("dependencies", "dev-dependencies", "build-dependencies", "lints",
-                   "patch", "replace"):
+        if key in PROTECTED_MANIFEST_KEYS:
             result[key] = item
         else:
             nested = dependency_contract(item)
@@ -176,9 +182,11 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
         os.rename(checkout / ".git", git_dir)
         shutil.copytree(git_dir, checkout / ".git", symlinks=True)
         internal = checkout / ".factory"
-        if internal.exists():
-            raise ValueError("reserved worker result directory already exists in source")
-        internal.mkdir(mode=0o700)
+        if internal.is_symlink() or (internal.exists() and not internal.is_dir()):
+            raise ValueError("worker result directory is not a plain directory in source")
+        if any((checkout / path).exists() or (checkout / path).is_symlink() for path in RESERVED):
+            raise ValueError("reserved worker result paths already exist in source")
+        internal.mkdir(mode=0o700, exist_ok=True)
         context = {**expected, "version": 1, "work_item": work_item,
                    "issue_payload": issue, "feedback": feedback}
         if scope is not None:
@@ -272,7 +280,8 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
                 old = tomllib.loads(before.read_text()) if before.is_file() else {}
                 new = tomllib.loads(after.read_text()) if after.is_file() else {}
                 if dependency_contract(old) != dependency_contract(new):
-                    raise ValueError("worker changed dependencies or lint policy without explicit approval")
+                    raise ValueError("worker changed dependency, lint, target, or test-discovery "
+                                     "policy without explicit approval")
         artifacts = {}
         modes = {}
         for file in files:
