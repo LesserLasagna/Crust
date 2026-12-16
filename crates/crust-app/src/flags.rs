@@ -15,6 +15,10 @@ pub struct FlagSpec {
     pub variable: &'static str,
     /// Deadline to remove or review the rollout.
     pub expires: &'static str,
+    /// GitHub handle of the person who decides the rollout percentage.
+    pub owner: &'static str,
+    /// Next date the owner reviews the percentage, on or before `expires`.
+    pub review: &'static str,
 }
 
 /// Active rollout registry.
@@ -22,6 +26,8 @@ pub const SPECS: [FlagSpec; 1] = [FlagSpec {
     flag: Flag::Analytics,
     variable: "CRUST_ANALYTICS_PERCENT",
     expires: "2027-06-30",
+    owner: "@LesserLasagna",
+    review: "2027-03-31",
 }];
 
 /// Tests whether this ephemeral session belongs to a rollout cohort.

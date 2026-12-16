@@ -3,11 +3,13 @@
 //!
 //! Each check returns [`Finding`]s; the gate fails when any check reports one.
 
+pub mod alerts;
 pub mod date;
 pub mod docs;
 pub mod dupes;
 pub mod files;
 pub mod flags;
+pub mod posthog;
 pub mod report;
 pub mod size;
 pub mod test_names;

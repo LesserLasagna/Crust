@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -46,6 +47,14 @@ class FactoryContractTests(unittest.TestCase):
                                                  "worker: architect\n      worker: foreman", 1),
             "indentation": original.replace("    triage:", "     triage:", 1),
             "unknown": original + "\nunrecognized: value\n",
+            "parallel_delivery": original.replace("maxInFlight: 1", "maxInFlight: 2"),
+            "draft_default": original.replace("prDefaultState: ready", "prDefaultState: draft"),
+            "missing_review": original.replace("independent_review:", "unrecognized_review:"),
+            "unknown_review_field": original.replace(
+                "independent_review:", "independent_review:\n          unknown: value"),
+            "unsupported_block": original.replace("outputs: >-", "outputs: |"),
+            "folded_indentation": original.replace(
+                "        Ready implementation", "         Ready implementation"),
             "escape": original.replace("file: stages/triage.md", "file: ../AGENTS.md"),
             "worker": original.replace("worker: architect", "worker: missing"),
             "board": original.replace("triage: stage:triage", "triage: stage:done"),
@@ -87,6 +96,25 @@ class FactoryContractTests(unittest.TestCase):
         result = self.contract()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("compose image", result.stderr)
+
+    def supported_folded_outputs_are_plain_text(self):
+        result = subprocess.run(
+            [sys.executable, "-B", "-c",
+             "import json, sys; from pathlib import Path; "
+             "from factorylib.contract import literal_manifest; "
+             "print(json.dumps(literal_manifest(Path(sys.argv[1]))))",
+             str(self.tree / "factory/factory.yaml")],
+            cwd=ROOT / "scripts", capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads(result.stdout)
+        handoff = manifest["blueprint"]["stages"]["handoff"]
+        self.assertEqual(
+            handoff["outputs"],
+            "Ready implementation and metadata PRs merged by protected squash, "
+            "resolved independent review, current-head CI and full-gate evidence, "
+            "archived specs, verified done metadata on main, issue closure, and "
+            "passing audit-labels and audit-project.")
+        self.assertIn("Standards and Spec axes", handoff["gates"]["independent_review"]["prompt"])
 
     def rejects_escaped_symlinks_and_invalid_runtime_policy(self):
         target = self.tree / "factory/stages/triage.md"

@@ -1,0 +1,57 @@
+# Announces a published release: Sentry release and deploy markers and a chat
+# webhook message (scripts/release-notify), each only when configured. Pull
+# requests touching the dashboard or these scripts run their offline tests.
+name: release notification
+
+on:
+  release:
+    types: [published]
+  pull_request:
+    paths:
+      - docs/dashboards/**
+      - docs/observability.md
+      - crates/crust-app/src/telemetry.rs
+      - scripts/lib/http.sh
+      - scripts/release-notify
+      - scripts/sentry-dashboard
+      - scripts/test-release-health
+      - .github/workflows/release-notify.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-notify-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run offline release health tests
+        run: scripts/test-release-health
+
+  notify:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+      - name: Announce the release
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ vars.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
+          SENTRY_URL: ${{ vars.SENTRY_URL }}
+          RELEASE_WEBHOOK_URL: ${{ secrets.RELEASE_WEBHOOK_URL }}
+        run: scripts/release-notify
