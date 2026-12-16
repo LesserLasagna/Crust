@@ -65,6 +65,8 @@ elif args[0] == 'api' and args[1].endswith('/issues/1001'):
     value = {'number':1001, 'state':'closed' if state.get('closed') else 'open'}
 elif args[0] == 'api' and '/git/matching-refs/' in args[1]:
     value = state.get('legacy_refs', [])
+elif args[0] == 'api' and '/issues/comments/' in args[1]:
+    value = next(c for c in state['comments'] if str(c['id']) == args[1].rsplit('/', 1)[1])
 elif args[0] == 'api' and '/comments' in args[1]:
     value = state['comments']
 elif args[:2] == ['project','item-list']:

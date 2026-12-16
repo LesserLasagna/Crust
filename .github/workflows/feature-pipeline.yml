@@ -83,7 +83,14 @@ jobs:
             exit 1
           fi
           issue=$((10#$raw))
-          if ! scripts/feature-pipeline authorize --actor "$ACTOR" --repo "$FACTORY_REPO"; then
+          authorization_status=0
+          scripts/feature-pipeline authorize --actor "$ACTOR" --repo "$FACTORY_REPO" || authorization_status=$?
+          # Exit 1 is a verified denial; anything else means authority is unknown.
+          if [ "$authorization_status" -gt 1 ]; then
+            echo "::error::Unable to verify actor authority; no factory admission."
+            exit "$authorization_status"
+          fi
+          if [ "$authorization_status" -eq 1 ]; then
             echo "::notice::Actor '$ACTOR' is not a maintainer; no factory admission."
             echo "authorized=false" >>"$GITHUB_OUTPUT"
             exit 0
@@ -111,6 +118,12 @@ jobs:
       contents: read
       packages: read
     steps:
+      # Workers would receive FACTORY_API_KEY directly; until model access is
+      # brokered outside the worker, readiness blocks and so does this job.
+      - name: Block autonomy until worker inference is brokered
+        run: |
+          echo "::error::Worker inference isolation is not brokered; autonomous delivery is blocked. See factory/README.md."
+          exit 1
       # Delivery needs a user token whose pushes and PRs trigger the required
       # CI; GITHUB_TOKEN suppresses those events, so it is never a fallback.
       # Every required credential is verified before the first board write.
@@ -172,16 +185,19 @@ jobs:
           set -euo pipefail
           if ! git config --global --get user.name >/dev/null; then git config --global user.name "$GIT_NAME"; fi
           if ! git config --global --get user.email >/dev/null; then git config --global user.email "$GIT_EMAIL"; fi
-      # Offline readiness runs --no-fetch, so the pinned Cargo cache is filled first.
+      # Readiness preflight runs --no-fetch on the default Cargo volume, so it is filled first;
+      # the controller's gates fetch into their own per-run volumes.
       - name: Warm the pinned Cargo cache
         run: scripts/in-container just preflight
+      # Online readiness only reads: it verifies project update permission, token
+      # scopes and protection before the first label or board write.
       - name: Verify factory readiness without a model request
         env:
           GH_TOKEN: ${{ secrets.PIPELINE_GH_TOKEN }}
         run: |
           set -euo pipefail
           mkdir -p .reports/factory
-          scripts/factory-readiness --offline --json >.reports/factory/readiness.json
+          scripts/factory-readiness --online --json >.reports/factory/readiness.json
           git -c user.useConfigOnly=true var GIT_AUTHOR_IDENT >/dev/null || {
             echo "::error::Git author identity is not configured; environment configuration failure."
             exit 1

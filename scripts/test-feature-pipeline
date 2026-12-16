@@ -48,6 +48,10 @@ case "$sub" in
       user)
         printf 'repository-owner\n'
         ;;
+      repos/*/issues/comments/*)
+        id=${path##*/}
+        cat "$state/issues/$((id - 1000))/checkpoint"
+        ;;
       repos/*/issues/*/comments)
         issue=${path%/comments}
         issue=${issue##*/}
@@ -102,7 +106,13 @@ case "$sub" in
           query=$2
           url=${query#*https://github.com/}
           url="https://github.com/${url%%\"*}"
-          if [ -f "$state/project_items" ]; then grep -Fx "$url" "$state/project_items" || true; fi
+          [ -f "$state/project_items" ] || break
+          # Mirrors jq: only a downcased comparison matches the canonical URL.
+          if [[ "$query" == *ascii_downcase* ]]; then
+            grep -Fix "$url" "$state/project_items" | tr '[:upper:]' '[:lower:]' || true
+          else
+            grep -Fx "$url" "$state/project_items" || true
+          fi
           break
         fi
         shift
@@ -117,7 +127,8 @@ case "$sub" in
     touch "$state/added_project_item"
     [ "${MOCK_PROJECT_SKIP_ADD:-0}" != "1" ] || exit 0
     while [ "$#" -gt 0 ]; do
-      if [ "$1" = "--url" ]; then printf '%s\n' "$2" >>"$state/project_items"; break; fi
+      # The forge stores the canonical repository spelling, whatever the request used.
+      if [ "$1" = "--url" ]; then printf 'https://github.com/LesserLasagna/Crust/issues/%s\n' "${2##*/}" >>"$state/project_items"; break; fi
       shift
     done
     ;;
@@ -821,5 +832,45 @@ after=$(cksum "$state_dir/issues/60/comments" "$state_dir/issues/60/labels")
 [ ! -d "$worktree/openspec/changes/closed-target" ] || fail "closed issue must not be scaffolded"
 [ ! -d "$worktree/openspec/changes/pr-target" ] || fail "PR target must not be scaffolded"
 pass "admission rejects closed issues and pull requests without mutation"
+
+init_issue 61 "feature-pipeline"
+FACTORY_PROJECT_NUMBER=4 "$pipeline" start 61 --slug case-variant --repo lesserlasagna/crust >/dev/null ||
+  fail "a repository case variant must read back the canonical project item"
+FACTORY_PROJECT_NUMBER=4 "$pipeline" start 61 --slug case-variant --repo lesserlasagna/crust >/dev/null
+[ "$(grep -c '/issues/61$' "$state_dir/project_items")" -eq 1 ] || fail "case variant must not duplicate project items"
+pass "project readback matches the canonical issue URL for any repository casing"
+
+init_issue 62 "feature-pipeline"
+mkdir -p "$worktree/openspec/changes/leaf-link"
+ln -s "$tmpdir/outside-proposal.md" "$worktree/openspec/changes/leaf-link/proposal.md"
+if "$pipeline" start 62 --slug leaf-link --wi WI-062 --scaffold >/dev/null 2>&1; then
+  fail "a dangling scaffold leaf link must be rejected"
+fi
+[ ! -e "$tmpdir/outside-proposal.md" ] || fail "scaffold must not write through a leaf link"
+[ ! -s "$state_dir/issues/62/comments" ] || fail "leaf link rejection must precede remote writes"
+assert_lacks_label 62 stage:triage
+pass "scaffold rejects dangling links at every output leaf before remote writes"
+
+init_issue 63 "feature-pipeline" "stage:triage"
+init_issue 64 "feature-pipeline"
+for target in 63 64; do
+  before=$(cksum "$state_dir/issues/$target/comments" "$state_dir/issues/$target/labels")
+  if MOCK_ISSUE_STATE=closed FACTORY_PROJECT_NUMBER=4 "$pipeline" run "$target" --slug closed-run >/dev/null 2>&1; then
+    fail "run must reject a closed issue"
+  fi
+  after=$(cksum "$state_dir/issues/$target/comments" "$state_dir/issues/$target/labels")
+  [ "$before" = "$after" ] || fail "closed issue run must not change labels or comments"
+  ! grep -q "/issues/$target$" "$state_dir/project_items" || fail "closed issue run must not touch the board"
+done
+pass "run validates an open issue before any board or stage mutation"
+
+init_issue 65 "feature-pipeline"
+"$pipeline" start 65 --slug keep-state >/dev/null
+record='<!-- crust-factory-state:v1 {"attempts":{"revision":2,"main_refresh":0}} -->'
+printf '%s\n' "$record" >>"$state_dir/issues/65/checkpoint"
+"$pipeline" advance 65 --to spec --slug keep-state >/dev/null
+grep -q 'stage=spec' "$state_dir/issues/65/checkpoint" || fail "stage update must rewrite the marker"
+grep -Fxq "$record" "$state_dir/issues/65/checkpoint" || fail "stage update must keep the controller record"
+pass "stage updates preserve the controller's recovery record"
 
 printf 'test-feature-pipeline: all %d tests passed\n' "$tests_run"
