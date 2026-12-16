@@ -63,7 +63,7 @@ Use a disposable shell so the DSN does not stay in your environment:
 export CRUST_TELEMETRY=1
 read -r CRUST_SENTRY_DSN   # paste the DSN; it stays out of shell history
 export CRUST_SENTRY_DSN
-cargo run --release -p crust-app --locked
+cargo run --release -p crust-app --bin crust --locked
 ```
 
 In Crust, choose **Open...**, enter `/tmp/crust-sentry-check/missing.png`
