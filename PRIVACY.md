@@ -22,7 +22,7 @@ use a random session identifier, not a persistent installation or user ID.
   application version, and a random identifier regenerated every launch.
   Person profiles and GeoIP enrichment are explicitly disabled.
 - Sentry: generic error events with operation and random session ID, release,
-  sampled operation traces (10%), operation counts and durations, sanitized
+  sampled operation traces (10%) with their success status, operation counts and durations, sanitized
   activity logs, and release-health session outcomes.
 - No drawing pixels, PNG bytes, filenames, file paths, error text, email,
   account identity, hostnames, or local variables are intentionally sent.
