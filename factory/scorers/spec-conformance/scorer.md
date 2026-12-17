@@ -21,7 +21,7 @@ samplingRate: 100
 
 Evaluate the feature branch against `openspec/specs/`, `openspec/changes/`,
 `docs/specs/`, and `factory/work-items/`:
-1. Spec-first & cross-spec check: the change updated specs before or alongside implementation, `scripts/check-spec-first cross-specs` passes with zero cross-capability conflicts, and every requirement passes `openspec validate --strict`.
+1. Spec-first & cross-spec check: the change updated specs before implementation, `scripts/check-spec-first cross-specs` passes with zero cross-capability conflicts, and every requirement passes `openspec validate --strict`.
 2. Every public API, tool, error type, and UI control specified in the OpenSpec
    scenarios and work item is implemented as designed.
 3. Edge cases (bounds, empty/zero-area shapes, flood-fill termination, undo/redo

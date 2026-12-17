@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Offline, deterministic test suite for scripts/check-spec-first.
+# Offline, deterministic test suite for scripts/check-spec-first and factory-intake.
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
-checker="$repo_root/scripts/check-spec-first"
+real_checker="$repo_root/scripts/check-spec-first"
+real_intake="$repo_root/scripts/factory-intake"
 
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
@@ -13,25 +14,18 @@ fail() {
   exit 1
 }
 
-# 1. --help exits 0 and bad subcommand exits 2.
-help_out=$("$checker" --help)
-case "$help_out" in
-  *"check-spec-first"*) ;;
-  *) fail "--help output missing usage" ;;
-esac
+init_git_repo() {
+  local dir=$1
+  git -C "$dir" init -q -b main
+  git -C "$dir" config user.name "Test"
+  git -C "$dir" config user.email "test@example.com"
+}
 
-bad_rc=0
-"$checker" bogus >/dev/null 2>&1 || bad_rc=$?
-[ "$bad_rc" -eq 2 ] || fail "bogus subcommand returned $bad_rc, expected 2"
-
-# 2. Real repository specs pass cross-specs cleanly.
-"$checker" cross-specs --root "$repo_root" >/dev/null \
-  || fail "real repository cross-specs failed"
-
-# Fixture helper: builds minimal two-capability spec tree under a root dir.
-setup_fixture_specs() {
+install_checker_fixture() {
   local root=$1
-  mkdir -p "$root/openspec/specs/cap-a" "$root/openspec/specs/cap-b"
+  mkdir -p "$root/scripts" "$root/openspec/specs/cap-a" "$root/openspec/specs/cap-b"
+  cp "$real_checker" "$root/scripts/check-spec-first"
+  chmod +x "$root/scripts/check-spec-first"
   cat >"$root/openspec/specs/cap-a/spec.md" <<'EOF'
 # cap-a Specification
 
@@ -45,7 +39,6 @@ setup_fixture_specs() {
 - WHEN alpha runs
 - THEN alpha succeeds
 EOF
-
   cat >"$root/openspec/specs/cap-b/spec.md" <<'EOF'
 # cap-b Specification
 
@@ -61,110 +54,263 @@ EOF
 EOF
 }
 
-# 3. cross-specs rejects duplicate requirement titles across capabilities.
+# 1. --help exits 0 and bad subcommand exits 2.
+help_out=$("$real_checker" --help)
+case "$help_out" in
+  *"check-spec-first"*) ;;
+  *) fail "--help output missing usage" ;;
+esac
+
+bad_rc=0
+"$real_checker" bogus >/dev/null 2>&1 || bad_rc=$?
+[ "$bad_rc" -eq 2 ] || fail "bogus subcommand returned $bad_rc, expected 2"
+
+# 2. Real repository specs pass cross-specs cleanly.
+"$real_checker" cross-specs >/dev/null \
+  || fail "real repository cross-specs failed"
+
+# 3. Duplicate requirement across capabilities fails.
 dup_root="$tmp/dup"
-setup_fixture_specs "$dup_root"
+install_checker_fixture "$dup_root"
 cat >>"$dup_root/openspec/specs/cap-b/spec.md" <<'EOF'
 
 ### Requirement: Alpha Behavior
 `cap-b` SHALL duplicate alpha.
-
-#### Scenario: Duplicate
-- GIVEN duplicate
-- WHEN checked
-- THEN fails
 EOF
-
 dup_rc=0
-"$checker" cross-specs --root "$dup_root" >/dev/null 2>"$tmp/dup.err" || dup_rc=$?
+"$dup_root/scripts/check-spec-first" cross-specs >/dev/null 2>"$tmp/dup.err" || dup_rc=$?
 [ "$dup_rc" -eq 1 ] || fail "duplicate cross-spec returned $dup_rc, expected 1"
 grep -q "duplicate requirement title 'Alpha Behavior'" "$tmp/dup.err" \
   || fail "missing duplicate requirement diagnostic"
 
-# 4a. cross-specs --change rejects missing Cross-Spec Impact section.
-chg_root="$tmp/chg"
-setup_fixture_specs "$chg_root"
-mkdir -p "$chg_root/openspec/changes/my-change/specs/cap-a"
-printf '## Why\nAdd feature.\n' >"$chg_root/openspec/changes/my-change/proposal.md"
-cat >"$chg_root/openspec/changes/my-change/specs/cap-a/spec.md" <<'EOF'
+# 4. Empty closing-hash, suffixed, and fenced Cross-Spec Impact headings are rejected.
+impact_root="$tmp/impact"
+install_checker_fixture "$impact_root"
+mkdir -p "$impact_root/openspec/changes/chg/specs/cap-a"
+cat >"$impact_root/openspec/changes/chg/specs/cap-a/spec.md" <<'EOF'
 ## ADDED Requirements
 
 ### Requirement: Gamma Addition
 `cap-a` SHALL add gamma cleanly.
-
-#### Scenario: Gamma works
-- GIVEN gamma
-- WHEN gamma runs
-- THEN gamma passes
 EOF
 
-impact_rc=0
-"$checker" cross-specs --root "$chg_root" --change my-change >/dev/null 2>"$tmp/impact.err" \
-  || impact_rc=$?
-[ "$impact_rc" -eq 1 ] || fail "missing Cross-Spec Impact returned $impact_rc, expected 1"
-grep -q 'Cross-Spec Impact' "$tmp/impact.err" \
-  || fail "missing Cross-Spec Impact diagnostic"
+for case_file in closing-hash suffixed fenced; do
+  case "$case_file" in
+    closing-hash)
+      printf '## Cross-Spec Impact ###\n\n## Details\nbody\n' \
+        >"$impact_root/openspec/changes/chg/proposal.md"
+      ;;
+    suffixed)
+      printf '## Cross-Spec Impactful\nNot exact.\n' \
+        >"$impact_root/openspec/changes/chg/proposal.md"
+      ;;
+    fenced)
+      printf '```markdown\n## Cross-Spec Impact\nInside fence\n```\n' \
+        >"$impact_root/openspec/changes/chg/proposal.md"
+      ;;
+  esac
+  rc=0
+  "$impact_root/scripts/check-spec-first" cross-specs --change chg >/dev/null 2>"$tmp/imp.err" || rc=$?
+  [ "$rc" -eq 1 ] || fail "$case_file Cross-Spec Impact returned $rc, expected 1"
+  grep -q 'Cross-Spec Impact' "$tmp/imp.err" \
+    || fail "$case_file missing Cross-Spec Impact diagnostic"
+done
 
-# 4b. cross-specs --change rejects dangling MODIFIED and colliding ADDED targets.
-printf '## Why\nAdd.\n\n## Cross-Spec Impact\nChecked against cap-a and cap-b.\n' \
-  >"$chg_root/openspec/changes/my-change/proposal.md"
-cat >"$chg_root/openspec/changes/my-change/specs/cap-a/spec.md" <<'EOF'
-## MODIFIED Requirements
-
-### Requirement: Missing Requirement
-`cap-a` SHALL fail when dangling.
-
+# 5. Conflicting additions across two active changes are caught in all-changes scan.
+multi_root="$tmp/multi"
+install_checker_fixture "$multi_root"
+mkdir -p "$multi_root/openspec/changes/c1/specs/cap-a" \
+  "$multi_root/openspec/changes/c2/specs/cap-b"
+printf '## Cross-Spec Impact\nCompatible.\n' >"$multi_root/openspec/changes/c1/proposal.md"
+printf '## Cross-Spec Impact\nCompatible.\n' >"$multi_root/openspec/changes/c2/proposal.md"
+cat >"$multi_root/openspec/changes/c1/specs/cap-a/spec.md" <<'EOF'
 ## ADDED Requirements
 
-### Requirement: Beta Behavior
-`cap-a` SHALL collide with cap-b.
+### Requirement: Shared Feature
+`cap-a` SHALL define shared feature.
 EOF
+cat >"$multi_root/openspec/changes/c2/specs/cap-b/spec.md" <<'EOF'
+## ADDED Requirements
 
-conflict_rc=0
-"$checker" cross-specs --root "$chg_root" --change my-change >/dev/null 2>"$tmp/conflict.err" \
-  || conflict_rc=$?
-[ "$conflict_rc" -eq 1 ] || fail "dangling/colliding delta returned $conflict_rc, expected 1"
-grep -q "dangling MODIFIED requirement 'Missing Requirement'" "$tmp/conflict.err" \
-  || fail "missing dangling MODIFIED diagnostic"
-grep -q "collides with 'Beta Behavior'" "$tmp/conflict.err" \
-  || fail "missing cross-spec collision diagnostic"
+### Requirement: Shared Feature
+`cap-b` SHALL also define shared feature.
+EOF
+multi_rc=0
+"$multi_root/scripts/check-spec-first" cross-specs >/dev/null 2>"$tmp/multi.err" || multi_rc=$?
+[ "$multi_rc" -eq 1 ] || fail "cross-change collision returned $multi_rc, expected 1"
+grep -q "duplicate ADDED requirement 'Shared Feature'" "$tmp/multi.err" \
+  || fail "missing cross-change collision diagnostic"
 
-# 5. cross-specs --change passes when Cross-Spec Impact + deltas are valid and conflict-free.
-cat >"$chg_root/openspec/changes/my-change/specs/cap-a/spec.md" <<'EOF'
+# 6. RENAMED collision detection + valid RENAMED + MODIFIED flow.
+ren_root="$tmp/ren"
+install_checker_fixture "$ren_root"
+mkdir -p "$ren_root/openspec/changes/ren/specs/cap-a"
+printf '## Cross-Spec Impact\nClean.\n' >"$ren_root/openspec/changes/ren/proposal.md"
+cat >"$ren_root/openspec/changes/ren/specs/cap-a/spec.md" <<'EOF'
+## RENAMED Requirements
+- FROM: `### Requirement: Alpha Behavior`
+- TO: `### Requirement: Beta Behavior`
+EOF
+ren_col_rc=0
+"$ren_root/scripts/check-spec-first" cross-specs --change ren >/dev/null 2>"$tmp/ren.err" || ren_col_rc=$?
+[ "$ren_col_rc" -eq 1 ] || fail "RENAMED collision returned $ren_col_rc, expected 1"
+grep -q "RENAMED target 'Beta Behavior' collides" "$tmp/ren.err" \
+  || fail "missing RENAMED collision diagnostic"
+
+cat >"$ren_root/openspec/changes/ren/specs/cap-a/spec.md" <<'EOF'
+## RENAMED Requirements
+- FROM: `### Requirement: Alpha Behavior`
+- TO: `### Requirement: Alpha Two`
+
 ## MODIFIED Requirements
+
+### Requirement: Alpha Two
+`cap-a` SHALL implement renamed alpha two cleanly.
+EOF
+"$ren_root/scripts/check-spec-first" cross-specs --change ren >/dev/null \
+  || fail "valid RENAMED + MODIFIED failed cross-specs"
+
+# 7. Capability move (REMOVED in cap-a + ADDED in cap-b) passes cleanly.
+move_root="$tmp/move"
+install_checker_fixture "$move_root"
+mkdir -p "$move_root/openspec/changes/mv/specs/cap-a" "$move_root/openspec/changes/mv/specs/cap-b"
+printf '## Cross-Spec Impact\nMoves Alpha from cap-a to cap-b.\n' >"$move_root/openspec/changes/mv/proposal.md"
+cat >"$move_root/openspec/changes/mv/specs/cap-a/spec.md" <<'EOF'
+## REMOVED Requirements
 
 ### Requirement: Alpha Behavior
-`cap-a` SHALL perform updated alpha cleanly.
-
+EOF
+cat >"$move_root/openspec/changes/mv/specs/cap-b/spec.md" <<'EOF'
 ## ADDED Requirements
 
-### Requirement: Gamma Addition
-`cap-a` SHALL add gamma without conflicts.
+### Requirement: Alpha Behavior
+`cap-b` SHALL own alpha cleanly.
 EOF
+"$move_root/scripts/check-spec-first" cross-specs >/dev/null \
+  || fail "capability move REMOVED + ADDED was rejected as duplicate"
 
-"$checker" cross-specs --root "$chg_root" --change my-change >/dev/null \
-  || fail "valid change failed cross-specs"
+# 8. factory-intake rejects valid change when sibling active change misses Cross-Spec Impact.
+intake_root="$tmp/intake"
+install_checker_fixture "$intake_root"
+cp "$real_intake" "$intake_root/scripts/factory-intake"
+chmod +x "$intake_root/scripts/factory-intake"
+cat >"$intake_root/scripts/openspec" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$intake_root/scripts/openspec"
+mkdir -p "$intake_root/openspec/changes/good/specs/cap-a" \
+  "$intake_root/openspec/changes/bad-other/specs/cap-b"
+printf '## Cross-Spec Impact\nClean.\n' >"$intake_root/openspec/changes/good/proposal.md"
+printf 'Design\n' >"$intake_root/openspec/changes/good/design.md"
+printf 'Tasks\n' >"$intake_root/openspec/changes/good/tasks.md"
+cat >"$intake_root/openspec/changes/good/specs/cap-a/spec.md" <<'EOF'
+## ADDED Requirements
 
-# 6. pr-diff enforces OpenSpec updates for governed code changes.
-printf 'crates/crust-app/src/app.rs\ncrates/crust-app/tests/gui.rs\n' >"$tmp/diff-no-spec.txt"
-pr_fail_rc=0
-"$checker" pr-diff --root "$repo_root" --files-file "$tmp/diff-no-spec.txt" \
-  >/dev/null 2>"$tmp/pr-fail.err" || pr_fail_rc=$?
-[ "$pr_fail_rc" -eq 1 ] || fail "pr-diff without spec returned $pr_fail_rc, expected 1"
-grep -q 'crates/crust-app/src/app.rs' "$tmp/pr-fail.err" \
-  || fail "pr-diff failure did not name un-specced file"
+### Requirement: Good Change
+`cap-a` SHALL work.
+EOF
+printf '## Why\nNo impact section.\n' >"$intake_root/openspec/changes/bad-other/proposal.md"
+printf 'Design\n' >"$intake_root/openspec/changes/bad-other/design.md"
+printf 'Tasks\n' >"$intake_root/openspec/changes/bad-other/tasks.md"
+cat >"$intake_root/openspec/changes/bad-other/specs/cap-b/spec.md" <<'EOF'
+## ADDED Requirements
 
-printf 'crates/crust-app/src/app.rs\nopenspec/specs/paint-ui/spec.md\n' >"$tmp/diff-with-spec.txt"
-"$checker" pr-diff --root "$repo_root" --files-file "$tmp/diff-with-spec.txt" >/dev/null \
-  || fail "pr-diff with living spec failed"
+### Requirement: Other Change
+`cap-b` SHALL work.
+EOF
+intake_rc=0
+"$intake_root/scripts/factory-intake" good >/dev/null 2>"$tmp/intake.err" || intake_rc=$?
+[ "$intake_rc" -eq 1 ] || fail "factory-intake ignored sibling active change missing impact"
+grep -q 'bad-other' "$tmp/intake.err" \
+  || fail "factory-intake diagnostic missed sibling active change bad-other"
 
-printf 'crates/crust-core/src/tools.rs\nopenspec/changes/new-tool/specs/canvas-core/spec.md\n' \
-  >"$tmp/diff-with-delta.txt"
-"$checker" pr-diff --root "$repo_root" --files-file "$tmp/diff-with-delta.txt" >/dev/null \
-  || fail "pr-diff with active change delta failed"
+# 9. Real Git pr-diff tests across renames, non-ASCII, deletes, hidden dirs, and head mismatch.
+git_root="$tmp/gitrepo"
+install_checker_fixture "$git_root"
+mkdir -p "$git_root/crates/crust-app/src" "$git_root/docs"
+printf '#!/usr/bin/env bash\n' >"$git_root/scripts/run-droid-pipeline"
+printf 'fn foo() {}\n' >"$git_root/crates/crust-app/src/foo.rs"
+init_git_repo "$git_root"
+git -C "$git_root" add -A
+git -C "$git_root" commit -q -m "chore: init"
 
-printf 'README.md\ndocs/qa.md\n' >"$tmp/diff-docs-only.txt"
-"$checker" pr-diff --root "$repo_root" --files-file "$tmp/diff-docs-only.txt" >/dev/null \
-  || fail "pr-diff failed on docs-only change"
+# 9a. Factory runner-only change rejected.
+git -C "$git_root" checkout -q -b feat-runner main
+printf 'echo updated\n' >>"$git_root/scripts/run-droid-pipeline"
+git -C "$git_root" commit -q -am "chore: update runner"
+runner_rc=0
+"$git_root/scripts/check-spec-first" pr-diff --base main --head HEAD >/dev/null 2>"$tmp/runner.err" || runner_rc=$?
+[ "$runner_rc" -eq 1 ] || fail "runner-only change returned $runner_rc, expected 1"
+
+# 9b. Outbound rename from governed path to ungoverned path rejected.
+git -C "$git_root" checkout -q -b feat-rename main
+git -C "$git_root" mv crates/crust-app/src/foo.rs docs/foo.rs
+git -C "$git_root" commit -q -m "refactor: move foo out"
+ren_pr_rc=0
+"$git_root/scripts/check-spec-first" pr-diff --base main --head HEAD >/dev/null 2>"$tmp/renpr.err" || ren_pr_rc=$?
+[ "$ren_pr_rc" -eq 1 ] || fail "outbound rename returned $ren_pr_rc, expected 1"
+
+# 9c. Non-ASCII governed filename rejected without spec update.
+git -C "$git_root" checkout -q -b feat-nonascii main
+printf 'fn cafe() {}\n' >"$git_root/crates/crust-app/src/café.rs"
+git -C "$git_root" add -A
+git -C "$git_root" commit -q -m "feat: add cafe"
+na_rc=0
+"$git_root/scripts/check-spec-first" pr-diff --base main --head HEAD >/dev/null 2>"$tmp/na.err" || na_rc=$?
+[ "$na_rc" -eq 1 ] || fail "non-ASCII governed path returned $na_rc, expected 1"
+
+# 9d. Governed edit + deleting a spec rejected.
+git -C "$git_root" checkout -q -b feat-del-spec main
+printf 'fn bar() {}\n' >>"$git_root/crates/crust-app/src/foo.rs"
+git -C "$git_root" rm -q openspec/specs/cap-a/spec.md
+git -C "$git_root" commit -q -am "chore: drop spec"
+del_rc=0
+"$git_root/scripts/check-spec-first" pr-diff --base main --head HEAD >/dev/null 2>"$tmp/del.err" || del_rc=$?
+[ "$del_rc" -eq 1 ] || fail "deleted spec satisfied pr-diff (rc=$del_rc, expected 1)"
+
+# 9e. Governed edit + hidden active-change delta rejected.
+git -C "$git_root" checkout -q -b feat-hidden main
+printf 'fn baz() {}\n' >>"$git_root/crates/crust-app/src/foo.rs"
+mkdir -p "$git_root/openspec/changes/.hidden/specs/cap-a"
+printf '## ADDED Requirements\n### Requirement: Hidden\nInvalid.\n' \
+  >"$git_root/openspec/changes/.hidden/specs/cap-a/spec.md"
+git -C "$git_root" add -A
+git -C "$git_root" commit -q -m "chore: hidden delta"
+hid_rc=0
+"$git_root/scripts/check-spec-first" pr-diff --base main --head HEAD >/dev/null 2>"$tmp/hid.err" || hid_rc=$?
+[ "$hid_rc" -eq 1 ] || fail "hidden delta satisfied pr-diff (rc=$hid_rc, expected 1)"
+
+# 9f. Selected --head branch invalid specs cannot be masked by local uncommitted checkout fixes.
+git -C "$git_root" checkout -q -b feat-badhead main
+printf 'fn qux() {}\n' >>"$git_root/crates/crust-app/src/foo.rs"
+printf '\n### Requirement: Alpha Behavior\n`cap-b` SHALL collide.\n' \
+  >>"$git_root/openspec/specs/cap-b/spec.md"
+git -C "$git_root" commit -q -am "feat: commit duplicate spec"
+git -C "$git_root" checkout -q main
+# Working tree is clean/valid on main, but inspecting feat-badhead MUST still fail.
+badhead_rc=0
+"$git_root/scripts/check-spec-first" pr-diff --base main --head feat-badhead >/dev/null 2>"$tmp/bh.err" || badhead_rc=$?
+[ "$badhead_rc" -eq 1 ] || fail "invalid --head masked by clean main checkout (rc=$badhead_rc)"
+
+# 9g. Valid governed PR + living spec passes; docs-only PR passes.
+git -C "$git_root" checkout -q -b feat-valid main
+printf 'fn valid() {}\n' >>"$git_root/crates/crust-app/src/foo.rs"
+cat >>"$git_root/openspec/specs/cap-a/spec.md" <<'EOF'
+
+### Requirement: Valid Update
+`cap-a` SHALL support valid updates cleanly.
+EOF
+git -C "$git_root" commit -q -am "feat: valid change with spec"
+"$git_root/scripts/check-spec-first" pr-diff --base main --head HEAD >/dev/null \
+  || fail "valid governed PR with living spec failed"
+
+git -C "$git_root" checkout -q -b feat-docs main
+mkdir -p "$git_root/docs"
+printf '# Docs\n' >"$git_root/docs/guide.md"
+git -C "$git_root" add docs/guide.md
+git -C "$git_root" commit -q -m "docs: guide"
+"$git_root/scripts/check-spec-first" pr-diff --base main --head HEAD >/dev/null \
+  || fail "docs-only PR failed pr-diff"
 
 printf 'test-spec-first: PASSED\n'
