@@ -1,0 +1,668 @@
+use crust_core::{Color, Point, Tool};
+use eframe::egui;
+
+use super::{OpenModalKind, PaintApp, from_color32, to_color32};
+use crate::state::{ActiveModal, PendingAction, PointerButton};
+
+fn key_press(key: egui::Key, ctrl: bool, shift: bool) -> egui::RawInput {
+    let modifiers = egui::Modifiers {
+        ctrl,
+        command: ctrl,
+        shift,
+        ..Default::default()
+    };
+    egui::RawInput {
+        events: vec![
+            egui::Event::ModifiersChanged(modifiers),
+            egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+fn run_frame(ctx: &egui::Context, app: &mut PaintApp, input: egui::RawInput) {
+    let mut output = ctx.run_ui(input, |ui| app.render_ui(ui));
+    output.textures_delta.clear();
+}
+
+#[test]
+fn color32_conversions_round_trip() {
+    let opaque = Color::rgb(12, 34, 56);
+    assert_eq!(from_color32(to_color32(opaque)), opaque);
+    let semi = Color::rgba(200, 100, 50, 200);
+    let round = from_color32(to_color32(semi));
+    assert_eq!(round.a, 200);
+}
+
+#[test]
+fn headless_render_frames_modals_and_shortcuts() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+
+    // Frame 1: builds textures and renders all panels
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+    assert!(!app.state.texture_dirty);
+    assert!(app.texture.is_some());
+    assert!(app.checker_texture.is_some());
+
+    // Frame 2: dirty texture re-upload + title update + quit command
+    app.state
+        .begin_stroke(Point::new(2, 2), PointerButton::Primary);
+    app.state.end_stroke();
+    app.state.should_quit = true;
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+    assert!(!app.state.texture_dirty);
+
+    // Single-key tool & brush shortcuts
+    for (key, expected) in [
+        (egui::Key::E, Tool::Eraser),
+        (egui::Key::G, Tool::Fill),
+        (egui::Key::L, Tool::Line),
+        (egui::Key::R, Tool::Rect),
+        (egui::Key::O, Tool::Ellipse),
+        (egui::Key::I, Tool::Eyedropper),
+        (egui::Key::S, Tool::Select),
+        (egui::Key::T, Tool::Text),
+        (egui::Key::B, Tool::Pencil),
+    ] {
+        run_frame(&ctx, &mut app, key_press(key, false, false));
+        assert_eq!(app.state.tool, expected);
+    }
+    run_frame(
+        &ctx,
+        &mut app,
+        key_press(egui::Key::CloseBracket, false, false),
+    );
+    assert_eq!(app.state.style.size, 2);
+    run_frame(
+        &ctx,
+        &mut app,
+        key_press(egui::Key::OpenBracket, false, false),
+    );
+    assert_eq!(app.state.style.size, 1);
+
+    // Ctrl shortcuts (zoom, undo/redo, modals)
+    run_frame(&ctx, &mut app, key_press(egui::Key::Equals, true, false));
+    assert!((app.state.zoom - 2.0).abs() < f32::EPSILON);
+    run_frame(&ctx, &mut app, key_press(egui::Key::Minus, true, false));
+    run_frame(&ctx, &mut app, key_press(egui::Key::Num0, true, false));
+    run_frame(&ctx, &mut app, key_press(egui::Key::Z, true, false));
+    run_frame(&ctx, &mut app, key_press(egui::Key::Y, true, false));
+    run_frame(&ctx, &mut app, key_press(egui::Key::Z, true, true));
+    run_frame(&ctx, &mut app, key_press(egui::Key::S, true, false));
+    assert!(matches!(app.state.modal, ActiveModal::SaveAsPath { .. }));
+    run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
+    assert_eq!(app.state.modal, ActiveModal::None);
+
+    for (key, shift) in [
+        (egui::Key::S, true),
+        (egui::Key::O, false),
+        (egui::Key::N, false),
+    ] {
+        run_frame(&ctx, &mut app, key_press(key, true, shift));
+        assert_ne!(app.state.modal, ActiveModal::None);
+        run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
+    }
+}
+
+#[test]
+fn headless_viewport_pointer_drag() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    let screen = Some(egui::Rect::from_min_size(
+        egui::pos2(0.0, 0.0),
+        egui::vec2(1024.0, 768.0),
+    ));
+    let p1 = egui::pos2(260.0, 120.0);
+    let p2 = egui::pos2(275.0, 135.0);
+    run_frame(
+        &ctx,
+        &mut app,
+        egui::RawInput {
+            screen_rect: screen,
+            events: vec![
+                egui::Event::PointerMoved(p1),
+                egui::Event::PointerButton {
+                    pos: p1,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+    );
+    run_frame(
+        &ctx,
+        &mut app,
+        egui::RawInput {
+            screen_rect: screen,
+            events: vec![
+                egui::Event::PointerMoved(p2),
+                egui::Event::PointerButton {
+                    pos: p2,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+    );
+}
+
+fn viewport_input(events: Vec<egui::Event>) -> egui::RawInput {
+    egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(1024.0, 768.0),
+        )),
+        events,
+        ..Default::default()
+    }
+}
+
+fn begin_non_square_shift_rect_drag() -> (egui::Context, PaintApp, egui::Pos2) {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    app.state.set_tool(Tool::Rect);
+    let shift = egui::Modifiers::SHIFT;
+    let p1 = egui::pos2(260.0, 120.0);
+    let p2 = egui::pos2(270.0, 124.0);
+    let p3 = egui::pos2(300.0, 134.0);
+    run_frame(
+        &ctx,
+        &mut app,
+        viewport_input(vec![
+            egui::Event::ModifiersChanged(shift),
+            egui::Event::PointerMoved(p1),
+        ]),
+    );
+    run_frame(
+        &ctx,
+        &mut app,
+        viewport_input(vec![egui::Event::PointerButton {
+            pos: p1,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: shift,
+        }]),
+    );
+    run_frame(
+        &ctx,
+        &mut app,
+        viewport_input(vec![egui::Event::PointerMoved(p2)]),
+    );
+    run_frame(
+        &ctx,
+        &mut app,
+        viewport_input(vec![egui::Event::PointerMoved(p3)]),
+    );
+    assert!(app.state.constrain_shapes);
+    assert!(!app.state.canvas.is_dirty());
+    (ctx, app, p3)
+}
+
+fn black_pixel_bounds(canvas: &crust_core::Canvas) -> (i32, i32, i32, i32) {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for y in 0..i32::try_from(canvas.height()).unwrap() {
+        for x in 0..i32::try_from(canvas.width()).unwrap() {
+            if canvas.get_pixel(x, y) == Some(Color::BLACK) {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+#[test]
+fn headless_viewport_shift_drag_commits_a_square() {
+    let (ctx, mut app, p3) = begin_non_square_shift_rect_drag();
+    run_frame(
+        &ctx,
+        &mut app,
+        viewport_input(vec![egui::Event::PointerButton {
+            pos: p3,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::SHIFT,
+        }]),
+    );
+
+    let (min_x, min_y, max_x, max_y) = black_pixel_bounds(&app.state.canvas);
+    assert!(app.state.canvas.is_dirty());
+    assert!(max_x - min_x >= 10, "rect too small: {min_x}..{max_x}");
+    assert_eq!(max_x - min_x, max_y - min_y);
+
+    run_frame(
+        &ctx,
+        &mut app,
+        viewport_input(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]),
+    );
+    assert!(!app.state.constrain_shapes);
+}
+
+#[test]
+fn headless_shift_released_after_mouseup_commits_square() {
+    let (ctx, mut app, p3) = begin_non_square_shift_rect_drag();
+    run_frame(
+        &ctx,
+        &mut app,
+        viewport_input(vec![
+            egui::Event::PointerButton {
+                pos: p3,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::SHIFT,
+            },
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        ]),
+    );
+
+    let (min_x, min_y, max_x, max_y) = black_pixel_bounds(&app.state.canvas);
+    assert!(app.state.canvas.is_dirty());
+    assert!(max_x - min_x >= 10, "rect too small: {min_x}..{max_x}");
+    assert_eq!(max_x - min_x, max_y - min_y);
+    assert!(!app.state.constrain_shapes);
+}
+
+#[test]
+fn headless_shift_released_before_mouseup_commits_unconstrained() {
+    let (ctx, mut app, p3) = begin_non_square_shift_rect_drag();
+    run_frame(
+        &ctx,
+        &mut app,
+        viewport_input(vec![
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            egui::Event::PointerButton {
+                pos: p3,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]),
+    );
+
+    let (min_x, min_y, max_x, max_y) = black_pixel_bounds(&app.state.canvas);
+    assert!(app.state.canvas.is_dirty());
+    assert!(max_x - min_x > max_y - min_y);
+    assert!(!app.state.constrain_shapes);
+}
+
+#[test]
+fn headless_render_modals_confirm_and_cancel() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+
+    app.state.modal = ActiveModal::NewCanvas {
+        width_text: "16".to_owned(),
+        height_text: "16".to_owned(),
+        error: Some("test err".to_owned()),
+    };
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+    run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
+    assert_eq!(app.state.modal, ActiveModal::None);
+    assert_eq!(app.state.canvas.width(), 16);
+
+    app.state.modal = ActiveModal::ResizeCanvas {
+        width_text: "20".to_owned(),
+        height_text: "20".to_owned(),
+        error: Some("resize err".to_owned()),
+    };
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+    run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
+    assert_eq!(app.state.canvas.width(), 20);
+
+    app.state.modal = ActiveModal::OpenPath {
+        path_text: "/nonexistent_crust_test.png".to_owned(),
+        error: Some("err".to_owned()),
+    };
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+    run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
+    assert!(matches!(
+        app.state.modal,
+        ActiveModal::OpenPath { error: Some(_), .. }
+    ));
+    run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
+    assert_eq!(app.state.modal, ActiveModal::None);
+
+    app.state.modal = ActiveModal::SaveAsPath {
+        path_text: String::new(),
+        error: Some("err".to_owned()),
+    };
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+    run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
+    assert!(matches!(
+        app.state.modal,
+        ActiveModal::SaveAsPath { error: Some(_), .. }
+    ));
+    run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
+    assert_eq!(app.state.modal, ActiveModal::None);
+}
+
+#[test]
+fn headless_render_active_selection_and_shortcuts() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    assert!(app.state.canvas.set_pixel(2, 2, Color::RED));
+    assert!(app.state.canvas.set_pixel(3, 3, Color::BLUE));
+
+    // Select via S shortcut and create selection
+    run_frame(&ctx, &mut app, key_press(egui::Key::S, false, false));
+    assert_eq!(app.state.tool, Tool::Select);
+    app.state
+        .begin_stroke(Point::new(2, 2), PointerButton::Primary);
+    app.state.continue_stroke(Point::new(3, 3));
+    // Frame while marquee drag is active renders dashed outline
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+    app.state.end_stroke();
+    assert!(app.state.selection.is_some());
+
+    // Copy (Ctrl+C), Paste (Ctrl+V), Enter commit, Cut (Ctrl+X), Delete
+    run_frame(&ctx, &mut app, key_press(egui::Key::C, true, false));
+    assert!(app.state.clipboard.is_some());
+    run_frame(&ctx, &mut app, key_press(egui::Key::V, true, false));
+    assert!(app.state.selection.as_ref().unwrap().floating.is_some());
+    // Render frame with floating selection preview and dashed overlay
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+    run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
+    assert!(app.state.selection.is_none());
+    assert_eq!(app.state.canvas.get_pixel(0, 0), Some(Color::RED));
+
+    app.state
+        .begin_stroke(Point::new(0, 0), PointerButton::Primary);
+    app.state.continue_stroke(Point::new(1, 1));
+    app.state.end_stroke();
+    run_frame(&ctx, &mut app, key_press(egui::Key::X, true, false));
+    assert!(app.state.selection.is_none());
+
+    app.state
+        .begin_stroke(Point::new(2, 2), PointerButton::Primary);
+    app.state.continue_stroke(Point::new(3, 3));
+    app.state.end_stroke();
+    run_frame(&ctx, &mut app, key_press(egui::Key::Delete, false, false));
+    assert!(app.state.selection.is_none());
+}
+
+#[test]
+fn headless_forge_theme_is_applied() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new_with_ctx(&ctx);
+    assert!(app.theme_applied);
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+
+    let style = ctx.global_style();
+    assert!(style.visuals.dark_mode);
+    assert_eq!(style.visuals.panel_fill, crate::theme::GROUND);
+    assert_eq!(style.visuals.window_fill, crate::theme::PANEL);
+    assert_eq!(style.visuals.extreme_bg_color, crate::theme::VIEWPORT);
+    assert_eq!(style.visuals.selection.bg_fill, crate::theme::ACCENT_CORAL);
+    assert_eq!(style.visuals.window_shadow, egui::Shadow::NONE);
+    assert_eq!(style.visuals.popup_shadow, egui::Shadow::NONE);
+    assert!(style.animation_time.abs() < f32::EPSILON);
+
+    let ctx_lazy = egui::Context::default();
+    let mut lazy_app = PaintApp::new();
+    assert!(!lazy_app.theme_applied);
+    run_frame(&ctx_lazy, &mut lazy_app, egui::RawInput::default());
+    assert!(lazy_app.theme_applied);
+    assert_eq!(
+        ctx_lazy.global_style().visuals.panel_fill,
+        crate::theme::GROUND
+    );
+}
+
+fn close_request_input() -> egui::RawInput {
+    let mut input = egui::RawInput::default();
+    input
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .events
+        .push(egui::ViewportEvent::Close);
+    input
+}
+
+fn run_frame_commands(
+    ctx: &egui::Context,
+    app: &mut PaintApp,
+    input: egui::RawInput,
+) -> Vec<egui::ViewportCommand> {
+    let mut output = ctx.run_ui(input, |ui| app.render_ui(ui));
+    output.textures_delta.clear();
+    output
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|v| v.commands.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn headless_viewport_close_interception_and_confirm_unsaved() {
+    // Clean canvas allows close immediately without opening ConfirmUnsaved
+    let clean_ctx = egui::Context::default();
+    let mut clean_app = PaintApp::new();
+    let clean_cmds = run_frame_commands(&clean_ctx, &mut clean_app, close_request_input());
+    assert!(clean_app.state.should_quit);
+    assert_eq!(clean_app.state.modal, ActiveModal::None);
+    assert!(clean_cmds.contains(&egui::ViewportCommand::Close));
+    assert!(!clean_cmds.contains(&egui::ViewportCommand::CancelClose));
+
+    // Dirty canvas cancels OS close and prompts ConfirmUnsaved { Quit }
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    app.state
+        .begin_stroke(Point::new(1, 1), PointerButton::Primary);
+    app.state.end_stroke();
+    assert!(app.state.canvas.is_dirty());
+
+    let dirty_cmds = run_frame_commands(&ctx, &mut app, close_request_input());
+    assert!(dirty_cmds.contains(&egui::ViewportCommand::CancelClose));
+    assert!(!dirty_cmds.contains(&egui::ViewportCommand::Close));
+    assert!(!app.state.should_quit);
+    assert_eq!(
+        app.state.modal,
+        ActiveModal::ConfirmUnsaved {
+            action: PendingAction::Quit
+        }
+    );
+    assert_eq!(app.last_modal_kind, OpenModalKind::ConfirmUnsaved);
+
+    // Escape cancels ConfirmUnsaved
+    run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
+    assert_eq!(app.state.modal, ActiveModal::None);
+    assert_eq!(app.last_modal_kind, OpenModalKind::None);
+    assert!(!app.state.should_quit);
+
+    // Ctrl+N on dirty untitled canvas -> ConfirmUnsaved -> Enter -> SaveAsPath tracks variant
+    run_frame(&ctx, &mut app, key_press(egui::Key::N, true, false));
+    assert_eq!(
+        app.state.modal,
+        ActiveModal::ConfirmUnsaved {
+            action: PendingAction::NewCanvas
+        }
+    );
+    run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
+    assert!(matches!(app.state.modal, ActiveModal::SaveAsPath { .. }));
+    assert_eq!(app.state.pending_after_save, Some(PendingAction::NewCanvas));
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+    assert_eq!(app.last_modal_kind, OpenModalKind::SaveAsPath);
+}
+
+fn grid_line_count(ctx: &egui::Context, app: &mut PaintApp) -> usize {
+    let mut output = ctx.run_ui(viewport_input(Vec::new()), |ui| app.render_ui(ui));
+    output.textures_delta.clear();
+    output
+        .shapes
+        .iter()
+        .filter(|clipped| {
+            matches!(
+                &clipped.shape,
+                egui::Shape::LineSegment { stroke, .. } if stroke.color == crate::theme::PIXEL_GRID
+            )
+        })
+        .count()
+}
+
+#[test]
+fn headless_ctrl_g_toggles_the_grid_drawn_only_at_high_zoom() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    app.state.set_zoom(4.0);
+    assert_eq!(grid_line_count(&ctx, &mut app), 0);
+
+    run_frame(&ctx, &mut app, key_press(egui::Key::G, true, false));
+    assert!(app.state.show_pixel_grid);
+    assert_eq!(app.state.tool, Tool::Pencil);
+    let canvas_before = app.state.canvas.as_rgba().to_vec();
+    assert!(grid_line_count(&ctx, &mut app) > 0);
+    assert_eq!(app.state.canvas.as_rgba(), canvas_before.as_slice());
+    assert!(!app.state.canvas.is_dirty());
+
+    app.state.set_zoom(2.0);
+    assert_eq!(grid_line_count(&ctx, &mut app), 0);
+
+    app.state.open_resize_modal();
+    run_frame(&ctx, &mut app, key_press(egui::Key::G, true, false));
+    assert!(app.state.show_pixel_grid);
+    run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
+
+    run_frame(&ctx, &mut app, key_press(egui::Key::G, true, false));
+    assert!(!app.state.show_pixel_grid);
+    app.state.set_zoom(16.0);
+    assert_eq!(grid_line_count(&ctx, &mut app), 0);
+}
+
+fn run_frame_shapes(
+    ctx: &egui::Context,
+    app: &mut PaintApp,
+    input: egui::RawInput,
+) -> Vec<egui::epaint::ClippedShape> {
+    let mut output = ctx.run_ui(input, |ui| app.render_ui(ui));
+    output.textures_delta.clear();
+    output.shapes
+}
+
+fn walk_shapes(
+    shape: &egui::Shape,
+    highlight_rects: &mut Vec<egui::Rect>,
+    texts: &mut Vec<(String, egui::Rect)>,
+) {
+    match shape {
+        egui::Shape::Vec(items) => {
+            for item in items {
+                walk_shapes(item, highlight_rects, texts);
+            }
+        }
+        egui::Shape::Rect(rect) => {
+            if rect.fill == crate::theme::SURFACE_HOVER
+                && rect.stroke.color == crate::theme::ACCENT_LAVENDER
+                && rect.stroke.width > 0.0
+            {
+                highlight_rects.push(rect.rect);
+            }
+        }
+        egui::Shape::Text(text) => {
+            texts.push((
+                text.galley.text().to_owned(),
+                egui::Rect::from_min_size(text.pos, text.galley.size()),
+            ));
+        }
+        _ => {}
+    }
+}
+
+fn extract_highlights_and_texts(
+    clipped: &[egui::epaint::ClippedShape],
+) -> (Vec<egui::Rect>, Vec<(String, egui::Rect)>) {
+    let mut highlight_rects = Vec::new();
+    let mut texts = Vec::new();
+    for entry in clipped {
+        walk_shapes(&entry.shape, &mut highlight_rects, &mut texts);
+    }
+    (highlight_rects, texts)
+}
+
+#[test]
+fn headless_menu_hover_and_open_header_highlight_painted() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+
+    // Initial frame to lay out top menu bar and locate the "File" header.
+    let shapes = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
+    let (_, texts) = extract_highlights_and_texts(&shapes);
+    let file_pos = texts
+        .iter()
+        .find(|(label, _)| label == "File")
+        .expect("missing File menu label")
+        .1
+        .center();
+
+    // Hovering "File" highlights the header with SURFACE_HOVER + ACCENT_LAVENDER border.
+    let hover_shapes = run_frame_shapes(
+        &ctx,
+        &mut app,
+        viewport_input(vec![egui::Event::PointerMoved(file_pos)]),
+    );
+    let (hover_rects, _) = extract_highlights_and_texts(&hover_shapes);
+    assert!(
+        hover_rects.iter().any(|r| r.contains(file_pos)),
+        "hovered File menu header was not painted with SURFACE_HOVER + ACCENT_LAVENDER"
+    );
+
+    // Clicking "File" opens the dropdown popup.
+    run_frame_shapes(
+        &ctx,
+        &mut app,
+        viewport_input(vec![egui::Event::PointerButton {
+            pos: file_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]),
+    );
+    run_frame_shapes(
+        &ctx,
+        &mut app,
+        viewport_input(vec![egui::Event::PointerButton {
+            pos: file_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]),
+    );
+    // Popup opens cleanly on the following frame after toggle.
+    let open_shapes = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
+    let (_, open_texts) = extract_highlights_and_texts(&open_shapes);
+    let new_item_pos = open_texts
+        .iter()
+        .find(|(label, _)| label == "New... (Ctrl+N)")
+        .expect("missing opened File dropdown item")
+        .1
+        .center();
+
+    // Moving pointer onto "New... (Ctrl+N)" keeps "File" header highlighted AND highlights the item.
+    let item_hover_shapes = run_frame_shapes(
+        &ctx,
+        &mut app,
+        viewport_input(vec![egui::Event::PointerMoved(new_item_pos)]),
+    );
+    let (item_hover_rects, _) = extract_highlights_and_texts(&item_hover_shapes);
+    assert!(
+        item_hover_rects.iter().any(|r| r.contains(file_pos)),
+        "open File header lost highlight when pointer moved into dropdown"
+    );
+    assert!(
+        item_hover_rects.iter().any(|r| r.contains(new_item_pos)),
+        "hovered dropdown item did not render SURFACE_HOVER + ACCENT_LAVENDER border"
+    );
+}

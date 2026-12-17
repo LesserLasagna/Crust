@@ -6,8 +6,9 @@ Defines Crust's minimal desktop Paint interface built on pure-Rust `eframe` (`gl
 
 ## Surface Parity
 
-- Desktop GUI: `crust-app` implements every requirement in this capability, including the layout, tools, selection, modals, shortcuts, theme, clipboard, and pixel grid overlay.
-- CLI/OpenAPI/MCP: document operations (canvas, draw, selection, transform, history, zoom, and state) are mirrored by `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` under their own capabilities. Presentation-only behavior (theme, chrome layout, the text overlay window, and the pixel grid overlay) has no CLI/OpenAPI/MCP counterpart because those surfaces have no rendered viewport.
+- Desktop GUI: `crust-app` implements every requirement in this capability, including the layout, tools, selection, modals, shortcuts, theme, Forge-over-Nocturne menu hover/open highlights, clipboard, and pixel grid overlay.
+- CLI/OpenAPI/MCP: document operations (canvas, draw, selection, transform, history, zoom, and state) are mirrored by `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` under their own capabilities.
+- `gui-only:` theme styling, menu hover/open highlights, chrome layout, the text overlay window, and the pixel grid overlay only affect desktop rendering and have no document-state or CLI/OpenAPI/MCP counterpart because those surfaces have no rendered viewport.
 
 ## Requirements
 
@@ -283,3 +284,11 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - GIVEN a canvas with edits at zoom `8.0`
 - WHEN the grid is toggled on, a frame is rendered, and the document is saved as PNG
 - THEN canvas bytes, `display_rgba()`, history depth, and dirty state equal their values before the toggle and the reloaded PNG pixels equal the canvas pixels
+
+### Requirement: Menu Bar and Dropdown Item Hover Highlight
+`crust-app` SHALL highlight hovered menu bar headers and dropdown menu items with `SURFACE_HOVER` (`#3a415c`, distinct from `GROUND` and `PANEL`), an `ACCENT_LAVENDER` hover stroke, and `TEXT` foreground, and render active `widgets.open` headers with `SURFACE_HOVER` weak fill and `ACCENT_LAVENDER` border.
+
+#### Scenario: Hovered and open menu widgets visibly contrast with menu bar and dropdown surfaces
+- GIVEN `forge_visuals()` applied to the `crust-app` `egui::Context`
+- WHEN inspecting `widgets.hovered` and `widgets.open` alongside `GROUND` (`#202538`) and `PANEL` (`#292f44`)
+- THEN `SURFACE_HOVER` differs from both `GROUND` and `PANEL`, `widgets.hovered.weak_bg_fill` and `widgets.hovered.bg_fill` equal `SURFACE_HOVER` with `ACCENT_LAVENDER` stroke and `TEXT` foreground, and `widgets.open` uses `SURFACE_HOVER` weak fill and `ACCENT_LAVENDER` stroke
