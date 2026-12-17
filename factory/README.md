@@ -100,6 +100,13 @@ is ignored. A PR linked to close the issue is not merged.
 Draft handoff PRs can be adopted and marked ready; early closing references
 are removed. Main movement requires normal branch integration and fresh evidence.
 
+Automatic merge requests are currently blocked: GitHub's head-only merge guard
+does not atomically pin the destination against concurrent retargeting. Online
+readiness reports `atomic-merge-destination` separately from branch protection.
+The controller retains the open PR and checkpoint. A separately authorized merge
+can be recovered only after exact-head, main-target and merge-ancestry readback;
+this is not evidence that automatic delivery has been exercised.
+
 After confirmed implementation merge, a metadata-only PR from current main
 changes only this work-item's status. The same quality/review/protection checks
 apply. `stage:done` and issue closure require its merge, current-main metadata,

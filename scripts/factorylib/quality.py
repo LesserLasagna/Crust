@@ -182,8 +182,8 @@ class Quality:
         # Authoritative gates run the pinned image at no less than the repository floor.
         env.pop("RDC_IMAGE", None)
         configured = env.get("GATE_COVERAGE_MIN", "")
-        env["GATE_COVERAGE_MIN"] = (configured if re.fullmatch(r"[0-9]{1,3}", configured)
-                                    and 90 <= int(configured) <= 100 else "90")
+        env["GATE_COVERAGE_MIN"] = (configured if re.fullmatch(r"[0-9]{1,3}(\.[0-9]+)?", configured)
+                                    and 90 <= float(configured) <= 100 else "90")
         env["GATE_SNAPSHOT"] = "1"
         run_id = self.owner or uuid.uuid4().hex
         env["RDC_OWNER"] = run_id

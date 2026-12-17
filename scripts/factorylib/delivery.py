@@ -124,7 +124,7 @@ def verify_done(tree, repository, issue, slug, execute=None):
     body = forge.file(local[0].relative_to(tree).as_posix(), ref=main)
     if body != local[0].read_text() or body.splitlines().count("- **Status**: `done`") != 1:
         raise ValueError("done requires finalized matching work-item metadata on main")
-    exact_work_item(body, issue)
+    exact_work_item(body, issue, f"feat/issue-{issue}-{slug}")
     if forge.api("branches/main")["commit"]["sha"] != main:
         raise ValueError("main changed during terminal validation; validate the current main checkout")
 
@@ -356,8 +356,6 @@ class Delivery:
             c.quality().handoff()
             if not self.wait(pr["number"]) or self.refresh(branch):
                 continue
-            # One final readback immediately precedes the merge. GitHub pins only the head, so a
-            # retarget after this read is caught by the merged() readback, which never closes the issue.
             current = c.forge.read("pr", "view", str(pr["number"]), "--repo", c.repository, "--json",
                                    "headRefOid,baseRefName,isDraft,state,closingIssuesReferences")
             if current.get("headRefOid") != c.state["head"]:
@@ -368,12 +366,10 @@ class Delivery:
             links = current.get("closingIssuesReferences")
             if not isinstance(links, list) or links:
                 raise ValueError("delivery PR is linked to close an issue; remove the link before merging")
-            # Explicit squash text keeps any PR-provided closing reference out of main.
-            self.forge("pr", "merge", str(pr["number"]), "--squash",
-                       "--match-head-commit", c.state["head"],
-                       "--subject", f"chore(factory): {kind} issue-{c.issue_number} (#{pr['number']})",
-                       "--body", f"Factory {kind} delivery for issue-{c.issue_number}.")
-            return self.merged(pr["number"], c.state["head"])
+            # --match-head-commit cannot prevent a concurrent base retarget. A post-merge
+            # check would detect the mistake only after an unauthorized branch was changed.
+            raise ValueError("automatic merge blocked: GitHub cannot pin the destination atomically; "
+                             "preserve this PR and resume after a separately verified merge")
 
     def blob(self, revision):
         """Exact work-item bytes and tree-entry mode; Controller.git strips output, so read raw."""

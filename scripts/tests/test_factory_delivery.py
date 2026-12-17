@@ -19,6 +19,21 @@ from factorylib.delivery import finalized, verify_done  # noqa: E402
 
 
 class FactoryDeliveryTests(FactoryControllerTests):
+    def controller(self, timeout=15):
+        for _ in range(3):
+            result = super().controller(timeout=timeout)
+            if (self.directory / "no-external-merges").exists() or "destination atomically" not in result.stderr:
+                return result
+            state = json.loads((self.directory / "forge-state.json").read_text())
+            pr = next(pr for pr in state["prs"] if pr["state"] == "OPEN")
+            merged = subprocess.run(
+                [str(self.forge), "pr", "merge", str(pr["number"]), "--squash",
+                 "--match-head-commit", pr["headRefOid"], "--subject", "Separately authorized fixture merge"],
+                env=self.env, capture_output=True, text=True, timeout=10)
+            if merged.returncode:
+                return result
+        return result
+
     def setUp(self):
         super().setUp()
         policy = self.tree / "factory/runtime-policy.json"
@@ -240,7 +255,7 @@ os.execv(real,[real,*args])
             path.chmod(0o755)
             self.env["FACTORY_GATE_CMD" if name == "gate" else "FACTORY_OPENSPEC_BIN"] = str(path)
 
-    def delivers_two_protected_prs_before_closing_the_issue(self):
+    def recovers_two_separately_merged_prs_before_closing_the_issue(self):
         result = self.controller()
         self.assertEqual(result.returncode, 0, result.stderr)
         state = json.loads((self.directory / "forge-state.json").read_text())
@@ -256,6 +271,7 @@ os.execv(real,[real,*args])
             self.assertIn("--squash", call)
             self.assertIn("--match-head-commit", call)
             self.assertNotIn("--admin", call)
+            self.assertIn("Separately authorized fixture merge", call)
         git_calls = list(map(json.loads, (self.directory / "git-calls.jsonl").read_text().splitlines()))
         self.assertFalse(any("--force" in call or "--force-with-lease" in call for call in git_calls))
         self.assertFalse(any(call[0] == "push" and "HEAD:main" in call for call in git_calls))
@@ -368,6 +384,27 @@ os.execv(real,[real,*args])
         calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
         self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 3)
 
+    def recovers_the_persisted_revision_reason(self):
+        (self.directory / "mode").write_text("scorer-revise")
+        state_path = self.directory / "forge-state.json"
+        state = json.loads(state_path.read_text())
+        state["labels"] = [{"name": "feature-pipeline"}, {"name": "stage:score"}]
+        state_path.write_text(json.dumps(state))
+        intake = self.directory / "intake"
+        intake.write_text("#!/bin/sh\nexit 0\n")
+        intake.chmod(0o755)
+        self.env["FACTORY_INTAKE_BIN"] = str(intake)
+        reason = "Independent scorers require a bounded revision"
+        for _ in range(2):
+            result = self.controller(timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+            report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+            self.assertEqual(report["checkpoint"]["stage"], "implement", result.stderr)
+            self.assertEqual(report["checkpoint"]["reason"], reason)
+            self.assertEqual(report["checkpoint"]["attempts"]["revision"], 1)
+            comments = json.loads(state_path.read_text())["comments"]
+            self.assertTrue(any(f'"reason": "{reason}"' in comment["body"] for comment in comments))
+
     def mutation_failure(self, marker):
         (self.directory / marker).touch()
         result = self.controller()
@@ -448,7 +485,8 @@ os.execv(real,[real,*args])
         tree = Path(self.temp.name) / "terminal-tree"
         work = tree / "factory/work-items/WI-019-fresh-spec.md"
         work.parent.mkdir(parents=True)
-        body = "- **Status**: `done`\n- **GitHub Issue**: `#1001`\n"
+        body = ("- **Status**: `done`\n- **GitHub Issue**: `#1001`\n"
+                "- **Target Branch**: `feat/issue-1001-fresh-spec`\n")
         work.write_text(body)
         main = "c" * 40
         merges = {"implementation": "a" * 40, "metadata": "b" * 40}
@@ -606,6 +644,16 @@ os.execv(real,[real,*args])
         state = json.loads((self.directory / "forge-state.json").read_text())
         self.assertFalse(state["closed"])
 
+    def blocks_merge_when_only_the_head_can_be_pinned(self):
+        (self.directory / "no-external-merges").touch()
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("atomic", result.stderr)
+        self.assertEqual(self.merge_calls(), [])
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertFalse(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["OPEN"])
+
     def requires_feature_pipeline_tests_for_factory_script_changes(self):
         self.push_branch_change("feat/issue-1001-issue-1001", "main",
                                 "scripts/factorylib/feature.py", "VALUE = 1\n")
@@ -644,17 +692,23 @@ os.execv(real,[real,*args])
 
     def rejects_ambiguous_work_item_identity_on_main(self):
         work = self.tree / "factory/work-items/WI-1001-issue-1001.md"
-        work.write_text(work.read_text() + "- **GitHub Issue**: `#99`\n")
-        result = self.controller()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("identity", result.stderr)
-        self.assertEqual(self.merge_calls(), [])
+        original = work.read_text()
+        for field in ("- **GitHub Issue**: `#99`\n",
+                      "- **Target Branch**: `feat/issue-1001-issue-1001`\n",
+                      "- **Target Branch**: `unrelated`\n"):
+            with self.subTest(field=field):
+                work.write_text(original + field)
+                result = self.controller()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("identity", result.stderr)
+                self.assertEqual(self.merge_calls(), [])
 
     def rejects_done_when_terminal_pr_ownership_is_ambiguous(self):
         tree = Path(self.temp.name) / "ambiguous-tree"
         work = tree / "factory/work-items/WI-019-fresh-spec.md"
         work.parent.mkdir(parents=True)
-        body = "- **Status**: `done`\n- **GitHub Issue**: `#1001`\n"
+        body = ("- **Status**: `done`\n- **GitHub Issue**: `#1001`\n"
+                "- **Target Branch**: `feat/issue-1001-fresh-spec`\n")
         work.write_text(body)
         main = "c" * 40
         extra = {"pr": None}
@@ -696,17 +750,29 @@ os.execv(real,[real,*args])
                 extra["pr"] = kind
                 with self.assertRaisesRegex(ValueError, "ambiguous|bound"):
                     verify_done(tree, "LesserLasagna/Crust", 1001, "fresh-spec", execute=execute)
+        extra["pr"] = None
+        body += "- **Target Branch**: `feat/issue-1001-fresh-spec`\n"
+        work.write_text(body)
+        with self.assertRaisesRegex(ValueError, "work-item metadata"):
+            verify_done(tree, "LesserLasagna/Crust", 1001, "fresh-spec", execute=execute)
 
     def resumes_pushed_implementation_without_relaunching_its_worker(self):
+        self.pushed_transition("implement")
+
+    def resumes_pushed_spec_without_relaunching_its_worker(self):
+        self.pushed_transition("spec")
+
+    def pushed_transition(self, stage):
         shutil.rmtree(self.tree / "openspec/changes/archive")
         change = self.tree / "openspec/changes/issue-1001"
-        for name, body in ((".openspec.yaml", "schema: spec-driven\n"), ("proposal.md", "# Proposal\n"),
-                           ("design.md", "# Design\n"), ("tasks.md", "- [x] Implement.\n"),
-                           ("specs/core/spec.md", "## ADDED Requirements\n")):
-            (change / name).parent.mkdir(parents=True, exist_ok=True)
-            (change / name).write_text(body)
+        if stage == "implement":
+            for name, body in ((".openspec.yaml", "schema: spec-driven\n"), ("proposal.md", "# Proposal\n"),
+                               ("design.md", "# Design\n"), ("tasks.md", "- [x] Implement.\n"),
+                               ("specs/core/spec.md", "## ADDED Requirements\n")):
+                (change / name).parent.mkdir(parents=True, exist_ok=True)
+                (change / name).write_text(body)
         work = self.tree / "factory/work-items/WI-1001-issue-1001.md"
-        work.write_text(work.read_text().replace("`handoff`", "`spec`"))
+        work.write_text(work.read_text().replace("`handoff`", "`spec`" if stage == "implement" else "`triage`"))
         subprocess.run(["git", "-C", str(self.tree), "add", "-A"], check=True, timeout=30)
         tree = subprocess.check_output(["git", "-C", str(self.tree), "write-tree"], text=True, timeout=30).strip()
         commit = (f"tree {tree}\nparent {self.head}\nauthor Fixture <fixture@example.test> 0 +0000\n"
@@ -721,38 +787,50 @@ os.execv(real,[real,*args])
         openspec = self.directory / "openspec"
         openspec.write_text("#!/bin/sh\nif [ \"$1\" = archive ]; then\n  mkdir -p openspec/changes/archive\n"
                             "  mv \"openspec/changes/$2\" \"openspec/changes/archive/2026-12-17-$2\"\nfi\n")
-        (self.directory / "mode").write_text("implement-valid")
+        (self.directory / "mode").write_text(f"{stage}-valid")
         state_path = self.directory / "forge-state.json"
         state = json.loads(state_path.read_text())
         state["labels"] = [label for label in state["labels"] if not label["name"].startswith("stage:")]
-        state["labels"].append({"name": "stage:implement"})
+        state["labels"].append({"name": f"stage:{stage}"})
         state_path.write_text(json.dumps(state))
         intake = self.directory / "intake"
         intake.write_text("#!/bin/sh\nexit 0\n")
         intake.chmod(0o755)
         self.env["FACTORY_INTAKE_BIN"] = str(intake)
-        (self.directory / "fail-score-label").touch()
+        next_stage = "score" if stage == "implement" else "implement"
+        failure = self.directory / f"fail-{next_stage}-label"
+        failure.touch()
         first = self.controller(timeout=60)
         self.assertNotEqual(first.returncode, 0)
         calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
-        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 1)
-        (self.directory / "fail-score-label").unlink()
-        # Scorers approve in the default mode; a relaunched implementation worker would not.
-        (self.directory / "mode").unlink()
+        self.assertEqual(sum(call["context"]["stage"] == stage for call in calls), 1)
+        failure.unlink()
+        if stage == "implement":
+            (self.directory / "mode").unlink()
+        else:
+            (self.directory / "mode").write_text("implement-valid")
         second = self.controller(timeout=60)
-        self.assertEqual(second.returncode, 0, second.stderr)
         calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
-        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 1)
-        self.assertTrue(json.loads(state_path.read_text())["closed"])
+        self.assertEqual(sum(call["context"]["stage"] == stage for call in calls), 1)
+        if stage == "implement":
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertTrue(json.loads(state_path.read_text())["closed"])
+        else:
+            # The resumed transition reaches implementation without re-running triage or spec.
+            self.assertEqual([call["context"]["stage"] for call in calls][:3],
+                             ["triage", "spec", "implement"], second.stderr)
+            self.assertEqual(sum(call["context"]["stage"] == "triage" for call in calls), 1)
         patches = [call[-1] for call in map(json.loads, (self.directory / "forge-calls.jsonl")
                                             .read_text().splitlines())
                    if call[:3] == ["api", "--method", "PATCH"]]
-        self.assertTrue(any('"reason": "Controller requires current-tip full gate"' in body
-                            and '"stage": "score"' in body for body in patches))
+        reason = ("Controller requires current-tip full gate" if stage == "implement"
+                  else "Controller verified complete OpenSpec admission")
+        self.assertTrue(any(f'"reason": "{reason}"' in body
+                            and f'"stage": "{next_stage}"' in body for body in patches))
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryDeliveryTests(name) for name in
-                             ("delivers_two_protected_prs_before_closing_the_issue",
+                             ("recovers_two_separately_merged_prs_before_closing_the_issue",
                               "recovers_partial_score_transition_before_protected_delivery",
                               "recovers_partial_handoff_transition_before_protected_delivery",
                               "finalizes_only_the_standalone_status_field_and_preserves_crlf",
@@ -774,9 +852,12 @@ def load_tests(loader, tests, pattern):
                               "resumes_metadata_delivery_without_reimplementation_or_duplicate_prs",
                               "recovers_main_movement_while_review_is_pending",
                               "rejects_retargeting_before_merge_without_merging",
+                              "blocks_merge_when_only_the_head_can_be_pinned",
                               "requires_feature_pipeline_tests_for_factory_script_changes",
                               "rejects_metadata_recovery_with_extra_trailing_bytes",
                               "rejects_metadata_recovery_with_a_mode_change",
                               "rejects_ambiguous_work_item_identity_on_main",
                               "rejects_done_when_terminal_pr_ownership_is_ambiguous",
-                              "resumes_pushed_implementation_without_relaunching_its_worker"))
+                              "resumes_pushed_implementation_without_relaunching_its_worker",
+                              "resumes_pushed_spec_without_relaunching_its_worker",
+                              "recovers_the_persisted_revision_reason"))

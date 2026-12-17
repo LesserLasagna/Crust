@@ -164,6 +164,12 @@ controller fails closed. Recovery and terminal verification share the same
 complete PR-ownership check; metadata recovery compares exact blob bytes and
 tree-entry mode rather than normalized text.
 
+The current GitHub adapter pins only the head, not the destination. Automatic
+merge requests therefore remain blocked even after quality and review pass.
+Already merged PRs remain recoverable through exact-head, main-target and
+merge-ancestry readback. A pre-merge read followed by a post-merge check is not
+an atomic destination guarantee and must not enable automatic merging.
+
 After merge readback, create or reuse a metadata-only PR from current main to
 mark the work-item done. Validate and review that PR under the same protected
 delivery rules. Only its verified merge permits stage:done and issue closure.

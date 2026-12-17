@@ -68,6 +68,13 @@
 - [x] 10.5 Handle SIGTERM and timed-out Droid version probes with bounded cleanup of only owned resources. Extend existing readiness process tests.
 - [x] 10.6 Run the expanded factory Python suite, feature-pipeline suite, affected timing/process tests five times, `scripts/in-container just gate`, cross-spec checks, strict OpenSpec validation, and intake validation; record final evidence without authorizing task 9.4.
 
+## 11. Independent review follow-up
+
+- [x] 11.1 Fail closed before any GitHub merge request without an atomic destination guarantee; retain verified recovery of separately merged PRs and document the delivery blocker.
+- [x] 11.2 Preserve stricter decimal coverage floors and require unique exact branch identity during main recovery and terminal verification.
+- [x] 11.3 Cover spec-transition recovery, persisted revision reasons and timed-out probe cleanup at existing public entry points; repeat affected timing tests five times.
+- [x] 11.4 Run factory and pipeline suites, spec checks, intake and the complete gate; publish fixes and track missing capabilities without running task 9.4.
+
 ## Verification evidence
 
 - Final Python factory suite: 91 tests, 90 passed and one opt-in real-container
@@ -116,3 +123,19 @@
   passed. Task 9.4 remains unauthorized and not run.
 - The final pinned-container gate printed `gate: PASSED, every step ran`,
   with 95.28% line coverage above the unchanged 90% floor.
+- Independent review follow-up: automatic merge requests now stop with an
+  atomic-destination blocker before any GitHub merge call, and online
+  readiness reports `atomic-merge-destination`. Separately merged PRs are
+  still recovered through exact-head, main-target and ancestry readback.
+- The expanded Python factory suite ran 107 tests; one legacy controller
+  fixture lacked the now-required branch identity and was corrected, then
+  passed alone. The offline pipeline CLI suite passed all 39 tests.
+- Eight affected process, cancellation, deadline, recovery and merge-refusal
+  cases passed in each of five repetitions (40 cases).
+- Cross-spec consistency (13 specs, 77 requirements), strict OpenSpec
+  validation (14 items) and `scripts/factory-intake harden-factory-autonomy`
+  passed. The full gate first failed at repo-checks from the stale shared
+  `xtask` binary (#80); after rebuilding it printed
+  `gate: PASSED, every step ran` with 252 Rust tests and 95.29% line coverage.
+- The missing atomic destination guarantee is tracked in #85. Task 9.4 remains
+  unauthorized and not run.
