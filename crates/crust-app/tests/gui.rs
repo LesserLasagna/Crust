@@ -424,3 +424,52 @@ fn focused_save_icon_enter_opens_save_as_without_confirming() {
     harness.run();
     assert!(harness.query_by_label("Save PNG As").is_none());
 }
+
+#[test]
+fn bottom_bar_long_path_truncates_before_undo_redo_at_min_width() {
+    let mut harness = Harness::builder()
+        .with_size(eframe::egui::vec2(640.0, 480.0))
+        .build_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    let long_path = unique_temp_png(
+        "very_long_nested_project_export_filename_that_exceeds_bottom_status_bar_width_at_640px",
+    );
+    let _ = std::fs::remove_file(&long_path);
+
+    harness.get_by_label("Saved").click();
+    harness.run();
+    harness.get_by_label("Save PNG As");
+    harness
+        .get_by_label("PNG file path:")
+        .set_text_value_accesskit(&long_path.to_string_lossy());
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert!(long_path.exists());
+
+    // Edit the canvas so both a long path and `◆ modified` occupy the bottom bar.
+    harness.get_by_label("Fill").click();
+    harness.run();
+    click_canvas(&mut harness);
+
+    let modified_rect = harness.get_by_label("◆ modified").rect();
+    let undo_rect = harness.get_by_label("Quick Undo").rect();
+    let redo_rect = harness.get_by_label("Quick Redo").rect();
+    assert!(
+        modified_rect.max.x <= undo_rect.min.x,
+        "status indicator must not overlap Quick Undo at 640px width: modified={modified_rect:?}, undo={undo_rect:?}"
+    );
+    assert!(
+        undo_rect.max.x <= redo_rect.min.x && redo_rect.max.x <= 640.0,
+        "history buttons clipped or misordered at 640px width: undo={undo_rect:?}, redo={redo_rect:?}"
+    );
+
+    harness.get_by_label("Quick Undo").click();
+    harness.run();
+    harness.get_by_label("✔ clean");
+    harness.get_by_label("Quick Redo").click();
+    harness.run();
+    harness.get_by_label("◆ modified");
+
+    let _ = std::fs::remove_file(&long_path);
+}
