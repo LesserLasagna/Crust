@@ -255,3 +255,221 @@ fn text_tool_cancel_and_escape_leave_the_canvas_clean() {
     assert!(harness.query_by_label("Place Text").is_none());
     harness.get_by_label("✔ clean");
 }
+
+#[test]
+fn pixel_chrome_quick_controls_and_palette_swap() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    harness.get_by_label("CRUST");
+    let doc_chip_rect = harness.get_by_label("Untitled · 800×600").rect();
+    assert!(
+        doc_chip_rect.max.x <= 800.0 && doc_chip_rect.min.x >= 0.0,
+        "document chip clipped outside viewport: {doc_chip_rect:?}"
+    );
+    let status_rect = harness.get_by_label("✔ clean").rect();
+    let undo_rect = harness.get_by_label("Quick Undo").rect();
+    let redo_rect = harness.get_by_label("Quick Redo").rect();
+    let plus_rect = harness.get_by_label("+").rect();
+    assert!(
+        undo_rect.min.y > doc_chip_rect.max.y && redo_rect.min.y > doc_chip_rect.max.y,
+        "undo/redo should sit below the top bar: top={doc_chip_rect:?}, undo={undo_rect:?}, redo={redo_rect:?}"
+    );
+    assert!(
+        (undo_rect.center().y - status_rect.center().y).abs() <= 8.0
+            && (redo_rect.center().y - status_rect.center().y).abs() <= 8.0,
+        "undo/redo should align with bottom status bar: status={status_rect:?}, undo={undo_rect:?}, redo={redo_rect:?}"
+    );
+    assert!(
+        undo_rect.max.x <= redo_rect.min.x,
+        "Quick Undo should appear to the left of Quick Redo: undo={undo_rect:?}, redo={redo_rect:?}"
+    );
+    assert!(
+        (plus_rect.center().y - doc_chip_rect.center().y).abs() <= 8.0,
+        "zoom controls should remain in the top bar: top={doc_chip_rect:?}, plus={plus_rect:?}"
+    );
+    harness.get_by_label("Fill").click();
+    harness.run();
+    harness.get_by_label("8").click();
+    harness.run();
+    harness.get_by_label("(-, -) · 800x600 · Fill (8 px) · 100% · Untitled · ");
+
+    harness.get_by_label("+").click();
+    harness.run();
+    harness.get_by_label("(-, -) · 800x600 · Fill (8 px) · 200% · Untitled · ");
+    harness.get_by_label("-").click();
+    harness.run();
+    harness.get_by_label("(-, -) · 800x600 · Fill (8 px) · 100% · Untitled · ");
+    harness.get_by_label("+").click();
+    harness.run();
+    harness.get_by_label("200%").click();
+    harness.run();
+    harness.get_by_label("(-, -) · 800x600 · Fill (8 px) · 100% · Untitled · ");
+
+    harness.get_by_label("Swap").click();
+    harness.run();
+    harness.get_by_label("#FFFFFF");
+    harness.get_by_label("Swap").click();
+    harness.run();
+    harness.get_by_label("#000000");
+
+    click_canvas(&mut harness);
+    harness.get_by_label("◆ modified");
+    harness.get_by_label("Quick Undo").click();
+    harness.run();
+    harness.get_by_label("✔ clean");
+    harness.get_by_label("Quick Redo").click();
+    harness.run();
+    harness.get_by_label("◆ modified");
+
+    // Quick controls must not mutate canvas behind an open confirmation modal.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    harness.run();
+    harness.get_by_label("Unsaved Changes");
+    harness.get_by_label("Quick Undo").click();
+    harness.run();
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    harness.get_by_label("◆ modified");
+}
+
+#[test]
+fn top_bar_save_status_icon_reflects_dirty_state_and_saves_on_click() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    let title_rect = harness.get_by_label("Untitled · 800×600").rect();
+    let saved_rect = harness.get_by_label("Saved").rect();
+    assert!(
+        saved_rect.min.x >= title_rect.max.x,
+        "save icon ({saved_rect:?}) should appear to the right of title ({title_rect:?})"
+    );
+
+    // Clicking Saved on an untitled canvas opens Save PNG As.
+    harness.get_by_label("Saved").click();
+    harness.run();
+    harness.get_by_label("Save PNG As");
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Save PNG As").is_none());
+
+    // Mutating canvas switches icon to Save (unsaved).
+    harness.get_by_label("Fill").click();
+    harness.run();
+    click_canvas(&mut harness);
+    assert!(harness.query_by_label("Saved").is_none());
+    let unsaved_rect = harness.get_by_label("Save (unsaved)").rect();
+    assert!(unsaved_rect.min.x >= title_rect.max.x);
+
+    // Clicking Save (unsaved) without active path opens Save PNG As; confirming saves to disk.
+    let save_path = unique_temp_png("top_bar_save_chip");
+    let _ = std::fs::remove_file(&save_path);
+    harness.get_by_label("Save (unsaved)").click();
+    harness.run();
+    harness.get_by_label("Save PNG As");
+    harness
+        .get_by_label("PNG file path:")
+        .set_text_value_accesskit(&save_path.to_string_lossy());
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert!(save_path.exists(), "expected saved PNG at {save_path:?}");
+    assert!(harness.query_by_label("Save (unsaved)").is_none());
+    harness.get_by_label("Saved");
+    harness.get_by_label("✔ clean");
+
+    // Mutating with an active path allows one-click direct save without opening Save As.
+    harness.get_by_label("Swap").click();
+    harness.run();
+    click_canvas(&mut harness);
+    harness.get_by_label("Save (unsaved)").click();
+    harness.run();
+    assert!(harness.query_by_label("Save PNG As").is_none());
+    harness.get_by_label("Saved");
+    harness.get_by_label("✔ clean");
+    let _ = std::fs::remove_file(&save_path);
+
+    // Save button stays inert behind an open modal (including when active_path is set).
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    harness.run();
+    harness.get_by_label("New Canvas");
+    harness.get_by_label("Saved").click();
+    harness.run();
+    harness.get_by_label("New Canvas");
+    assert!(harness.query_by_label("Save PNG As").is_none());
+    let png_was_recreated = save_path.exists();
+    let _ = std::fs::remove_file(&save_path);
+    assert!(!png_was_recreated, "save icon wrote a PNG behind the modal");
+}
+
+#[test]
+fn focused_save_icon_enter_opens_save_as_without_confirming() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    for _ in 0..20 {
+        harness.key_press(Key::Tab);
+        harness.run();
+        if harness.get_by_label("Saved").is_focused() {
+            break;
+        }
+    }
+    assert!(
+        harness.get_by_label("Saved").is_focused(),
+        "Tab should reach top-bar Saved button"
+    );
+
+    // One Enter activates the button and opens Save PNG As without confirming untitled.png.
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_label("Save PNG As");
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Save PNG As").is_none());
+}
+
+#[test]
+fn bottom_bar_long_path_truncates_before_undo_redo_at_min_width() {
+    let mut harness = Harness::builder()
+        .with_size(eframe::egui::vec2(640.0, 480.0))
+        .build_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    let long_path = unique_temp_png(
+        "very_long_nested_project_export_filename_that_exceeds_bottom_status_bar_width_at_640px",
+    );
+    let _ = std::fs::remove_file(&long_path);
+
+    harness.get_by_label("Saved").click();
+    harness.run();
+    harness.get_by_label("Save PNG As");
+    harness
+        .get_by_label("PNG file path:")
+        .set_text_value_accesskit(&long_path.to_string_lossy());
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert!(long_path.exists());
+
+    // Edit the canvas so both a long path and `◆ modified` occupy the bottom bar.
+    harness.get_by_label("Fill").click();
+    harness.run();
+    click_canvas(&mut harness);
+
+    let modified_rect = harness.get_by_label("◆ modified").rect();
+    let undo_rect = harness.get_by_label("Quick Undo").rect();
+    let redo_rect = harness.get_by_label("Quick Redo").rect();
+    assert!(
+        modified_rect.max.x <= undo_rect.min.x,
+        "status indicator must not overlap Quick Undo at 640px width: modified={modified_rect:?}, undo={undo_rect:?}"
+    );
+    assert!(
+        undo_rect.max.x <= redo_rect.min.x && redo_rect.max.x <= 640.0,
+        "history buttons clipped or misordered at 640px width: undo={undo_rect:?}, redo={redo_rect:?}"
+    );
+
+    harness.get_by_label("Quick Undo").click();
+    harness.run();
+    harness.get_by_label("✔ clean");
+    harness.get_by_label("Quick Redo").click();
+    harness.run();
+    harness.get_by_label("◆ modified");
+
+    let _ = std::fs::remove_file(&long_path);
+}

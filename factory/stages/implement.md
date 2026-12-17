@@ -3,6 +3,7 @@
 Implement the assigned work item in the controller's disposable checkout.
 
 ## Rules
+- Spec-first rule: never write or modify implementation code before the corresponding OpenSpec capability spec or active change delta exists and passes `scripts/check-spec-first cross-specs`.
 - The controller has verified `scripts/factory-intake <change-name>` before
   launch. Read the admitted artifacts before writing implementation code.
 - Follow the approved OpenSpec change artifacts (`openspec/changes/`), living

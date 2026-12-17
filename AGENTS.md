@@ -86,6 +86,21 @@ Answer every review comment: fix it, or reply with the reason it stands.
 [Code review](docs/code-review.md) says how to read and answer its comments,
 when it skips, and the trust rules `cargo xtask check` enforces on workflows.
 
+## Spec-first delivery
+
+Every behavioral or feature change (whether dispatched through
+`feature-pipeline` or implemented directly) is **spec-first**:
+
+- Author or update the OpenSpec capability (`openspec/specs/<capability>/spec.md`)
+  or active change (`openspec/changes/<slug>/`, including `## Cross-Spec Impact`)
+  *before* writing implementation code.
+- Cross-check against all existing specs and strictly validate before pushing:
+  `scripts/check-spec-first cross-specs` and
+  `scripts/openspec validate --all --strict --no-interactive`.
+- Pull requests altering `crates/crust-core/src/`, `crates/crust-app/src/`, or
+  factory scripts without an accompanying OpenSpec update fail CI
+  (`openspec.yml` runs `scripts/check-spec-first pr-diff`).
+
 ## Board delivery
 
 Run [Crust factory](factory/factory.yaml) work items serially from end to end:

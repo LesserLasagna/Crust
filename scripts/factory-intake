@@ -51,6 +51,8 @@ for spec_file in "${delta_specs[@]}"; do
   fi
 done
 
+"$self/scripts/check-spec-first" --tree "$top" cross-specs --change "$change"
+"$self/scripts/check-spec-first" --tree "$top" cross-specs
 "$self/scripts/openspec" --tree "$top" validate "$change" --type change --strict --no-interactive
 "$self/scripts/openspec" --tree "$top" validate --all --strict --no-interactive
 
