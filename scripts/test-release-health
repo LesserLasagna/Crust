@@ -196,61 +196,109 @@ if run sentry-dashboard SENTRY_AUTH_TOKEN=test-token SENTRY_ORG=acme; then
 fi
 pass 'dashboard rejects missing settings, bad responses and failures'
 
-# --- release-meta ---------------------------------------------------------
-
-version=$(
-  python3 - "$top/Cargo.toml" <<'PY'
-import sys
-import tomllib
-from pathlib import Path
-
-print(tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["workspace"]["package"]["version"])
-PY
-)
+# --- release-notify CD release identity -----------------------------------
 
 reset
-run release-meta CARGO_TOML="$top/Cargo.toml" GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main \
-  GITHUB_RUN_NUMBER=42 RELEASE_SHA=ABCDEF123456 ||
+cd_tag="v0.1.0-main.42.g0123456"
+run release-notify RELEASE_TAG="$cd_tag" RELEASE_URL=https://example.invalid/cd \
+  SENTRY_AUTH_TOKEN=test-token SENTRY_ORG=acme SENTRY_PROJECT=crust-desktop \
+  RELEASE_WEBHOOK_URL=https://hooks.example.invalid/x ||
+  fail "notify failed on CD tag: $(cat "$tmpdir/out")"
+[ "$(calls)" = 3 ] || fail "expected 3 requests on CD notify, got $(calls)"
+[ "$(jq -r .version "$bin/1.body")" = 'crust@0.1.0' ] || fail 'CD Sentry release did not map to crust@0.1.0'
+grep -qx 'url = "https://sentry.io/api/0/organizations/acme/releases/crust%400.1.0/deploys/"' "$bin/2.config" ||
+  fail 'CD deploy URL did not use crust@0.1.0'
+[ "$(jq -r .name "$bin/2.body")" = "$cd_tag" ] || fail 'CD deploy name did not retain full tag'
+[ "$(jq -r .text "$bin/3.body")" = "Crust ${cd_tag} released: https://example.invalid/cd" ] ||
+  fail 'CD webhook message mismatch'
+pass 'notify maps CD tags to embedded crust@<version> while preserving full tag announcements'
+
+# --- release-meta ---------------------------------------------------------
+
+init_fixture_repo() {
+  local dir=$1 ver=$2
+  mkdir -p "$dir"
+  git -C "$dir" init -q -b main
+  git -C "$dir" config user.name test
+  git -C "$dir" config user.email test@example.invalid
+  printf '[workspace.package]\nversion = "%s"\n' "$ver" >"$dir/Cargo.toml"
+  git -C "$dir" add Cargo.toml
+  git -C "$dir" commit -q -m "feat: init"
+  git -C "$dir" update-ref refs/remotes/origin/main HEAD
+}
+
+run_in() {
+  local dir=$1
+  shift
+  (
+    cd "$dir"
+    env -i PATH="$bin:$PATH" HOME="$tmpdir" "$@" \
+      "$top/scripts/release-meta" >"$tmpdir/out" 2>&1
+  )
+}
+
+repo_std="$tmpdir/repo-std"
+init_fixture_repo "$repo_std" "0.1.0"
+git -C "$repo_std" tag -a v0.1.0 -m "v0.1.0"
+
+reset
+run_in "$repo_std" GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main \
+  GITHUB_RUN_NUMBER=42 GITHUB_SHA=0123456789abcdef ||
   fail "release-meta main failed: $(cat "$tmpdir/out")"
-expected_tag="v${version}-main.42.abcdef1"
+expected_tag="v0.1.0-main.42.g0123456"
 grep -qx "tag=${expected_tag}" "$tmpdir/out" || fail 'release-meta main tag mismatch'
 grep -qx 'mode=publish' "$tmpdir/out" || fail 'release-meta main mode mismatch'
 grep -qx "cliff_args=--tag ${expected_tag} --unreleased --strip header --output .reports/RELEASE_NOTES.md" "$tmpdir/out" ||
   fail 'release-meta main cliff_args mismatch'
-run release-notify RELEASE_TAG="$expected_tag" RELEASE_URL=https://example.invalid/r ||
-  fail "release-notify rejected continuous deployment tag $expected_tag: $(cat "$tmpdir/out")"
-pass 'release-meta computes main continuous deployment tag compatible with release-notify'
+pass 'release-meta encodes leading-zero SHA as SemVer-safe g<sha> identifier'
 
 reset
-gh_out="$tmpdir/gh_output"
-env -i PATH="$bin:$PATH" HOME="$tmpdir" CARGO_TOML="$top/Cargo.toml" \
-  GITHUB_REF_TYPE=tag GITHUB_REF_NAME="v${version}" SKIP_ANCESTOR_CHECK=1 \
-  GITHUB_OUTPUT="$gh_out" "$top/scripts/release-meta" --github-output >"$tmpdir/out" 2>&1 ||
+run_in "$repo_std" GITHUB_REF_TYPE=tag GITHUB_REF_NAME="v0.1.0" ||
   fail "release-meta tag failed: $(cat "$tmpdir/out")"
-grep -qx "tag=v${version}" "$gh_out" || fail 'release-meta tag output mismatch'
-grep -qx 'mode=draft' "$gh_out" || fail 'release-meta tag mode mismatch'
-grep -qx 'cliff_args=--latest --strip header --output .reports/RELEASE_NOTES.md' "$gh_out" ||
+grep -qx "tag=v0.1.0" "$tmpdir/out" || fail 'release-meta tag output mismatch'
+grep -qx 'mode=draft' "$tmpdir/out" || fail 'release-meta tag mode mismatch'
+grep -qx 'cliff_args=--latest --ignore-tags .*\[-.\]main\\. --strip header --output .reports/RELEASE_NOTES.md' "$tmpdir/out" ||
   fail 'release-meta tag cliff_args mismatch'
-pass 'release-meta preserves manual semver draft releases'
+pass 'release-meta preserves manual draft releases and ignores CD tags in changelog args'
+
+repo_pre="$tmpdir/repo-pre"
+init_fixture_repo "$repo_pre" "0.2.0-rc.1"
+git -C "$repo_pre" tag -a v0.2.0-rc.1 -m "v0.2.0-rc.1"
+reset
+run_in "$repo_pre" GITHUB_REF_TYPE=tag GITHUB_REF_NAME="v0.2.0-rc.1" ||
+  fail "release-meta prerelease manual tag failed: $(cat "$tmpdir/out")"
+grep -qx 'tag=v0.2.0-rc.1' "$tmpdir/out" || fail 'prerelease tag mismatch'
+grep -qx 'mode=draft' "$tmpdir/out" || fail 'prerelease mode mismatch'
+pass 'release-meta preserves valid workspace prerelease versions for manual drafts'
+
+git -C "$repo_std" checkout -q -b side
+printf '# off-main\n' >"$repo_std/off-main.txt"
+git -C "$repo_std" add off-main.txt
+git -C "$repo_std" commit -q -m "chore: side"
+git -C "$repo_std" tag -f -a v0.1.0 -m "off-main tag"
+reset
+if run_in "$repo_std" GITHUB_REF_TYPE=tag GITHUB_REF_NAME="v0.1.0"; then
+  fail 'non-ancestor tag accepted'
+fi
+git -C "$repo_std" checkout -q main
+git -C "$repo_std" tag -f -a v0.1.0 -m "v0.1.0"
 
 reset
-if run release-meta CARGO_TOML="$top/Cargo.toml" GITHUB_REF_TYPE=tag GITHUB_REF_NAME=v9.9.9 \
-  SKIP_ANCESTOR_CHECK=1; then
+if run_in "$repo_std" GITHUB_REF_TYPE=tag GITHUB_REF_NAME=v9.9.9; then
   fail 'mismatched version tag accepted'
 fi
-if run release-meta CARGO_TOML="$top/Cargo.toml" GITHUB_REF_TYPE=tag \
-  GITHUB_REF_NAME="v${version}-main.42.abcdef1" SKIP_ANCESTOR_CHECK=1; then
+if run_in "$repo_std" GITHUB_REF_TYPE=tag GITHUB_REF_NAME="v0.1.0-main.42.g0123456"; then
   fail '-main. tag accepted as tag push'
 fi
-if run release-meta CARGO_TOML="$top/Cargo.toml" GITHUB_REF_TYPE=branch GITHUB_REF_NAME=feat/x \
-  GITHUB_RUN_NUMBER=42 RELEASE_SHA=abcdef1; then
+if run_in "$repo_std" GITHUB_REF_TYPE=branch GITHUB_REF_NAME=feat/x \
+  GITHUB_RUN_NUMBER=42 GITHUB_SHA=0123456; then
   fail 'non-main branch accepted'
 fi
-if run release-meta CARGO_TOML="$top/Cargo.toml" GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main \
-  GITHUB_RUN_NUMBER=abc RELEASE_SHA=abcdef1; then
+if run_in "$repo_std" GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main \
+  GITHUB_RUN_NUMBER=abc GITHUB_SHA=0123456; then
   fail 'non-numeric GITHUB_RUN_NUMBER accepted'
 fi
-pass 'release-meta rejects invalid branches, tags and run numbers'
+pass 'release-meta enforces ancestry, version matching, and valid CD metadata'
 
 if [ "$failures" -gt 0 ]; then
   printf 'test-release-health: %d failure(s)\n' "$failures" >&2

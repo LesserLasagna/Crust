@@ -6,12 +6,13 @@ GitHub issue `#76` asks for Continuous Deployment: every green build on `main` s
 
 ## What Changes
 
-- Update `.github/workflows/release.yml` (`name: Release`) to run on pushes to `main` in addition to manual `v[0-9]*` tags, gating every release with `scripts/in-container just gate`, building `crust-linux-x86_64.tar.gz` + `SHA256SUMS`, generating `git-cliff` notes, publishing a non-draft GitHub Release on `main` pushes, and invoking `scripts/release-notify`.
-- Add `scripts/release-meta` to validate `Cargo.toml` workspace version, ref type, `main` run metadata (`v<version>-main.<run_number>.<short_sha>`), and manual semver tag ancestry/matching (`v<version>` draft), keeping `-main.` tags from re-triggering the draft flow.
-- Extend `scripts/test-release-health` with offline tests covering `scripts/release-meta` and tag compatibility with `scripts/release-notify`.
-- Update `.github/workflows/release-notify.yml` pull-request trigger paths and `docs/runbooks/operations.md` release documentation.
+- Update `.github/workflows/release.yml` (`name: Release`) to run on pushes to `main` (per-commit concurrency queue `release-${{ github.ref }}-${{ github.sha }}`) in addition to manual `v[0-9]*` tags, running the full gate suite (`kit-drift`, `just gate`, `test-posthog`, `test-dev-watch`, `test-release-health`), building `crust-linux-x86_64.tar.gz` + `SHA256SUMS`, generating `git-cliff` notes, publishing idempotently on `main`, and invoking `scripts/release-notify`.
+- Add `scripts/release-meta` to validate `Cargo.toml` workspace SemVer version (including prereleases), ref type, `main` run metadata (`v<version>-main.<run_number>.g<short_sha>`), and manual tag ancestry/matching (`v<version>` draft with `--ignore-tags .*[-.]main\.`).
+- Update `scripts/release-notify` so Sentry markers for CD builds associate with the compiled base `crust@<version>` while preserving the full CD tag on deploy names and webhooks.
+- Extend `scripts/test-release-health` with real temporary Git fixtures covering `scripts/release-meta` and CD notifications in `scripts/release-notify`.
+- Update `.github/workflows/release-notify.yml` pull-request trigger paths, `docs/observability.md`, and `docs/runbooks/operations.md`.
 
-Affected crates/files: CI workflows and shell scripts only (`scripts/release-meta`, `scripts/test-release-health`, `.github/workflows/release.yml`, `.github/workflows/release-notify.yml`, `docs/runbooks/operations.md`). No changes to `crust-core`, `crust-app`, `crust-cli`, `openapi/crust-api.yaml`, `crust-mcp`, `Cargo.toml`, or `Cargo.lock`.
+Affected crates/files: CI workflows, docs, and shell scripts only (`scripts/release-meta`, `scripts/release-notify`, `scripts/test-release-health`, `.github/workflows/release.yml`, `.github/workflows/release-notify.yml`, `docs/observability.md`, `docs/runbooks/operations.md`). No changes to `crust-core`, `crust-app`, `crust-cli`, `openapi/crust-api.yaml`, `crust-mcp`, `Cargo.toml`, or `Cargo.lock`.
 
 ## Out of Scope
 
