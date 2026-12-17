@@ -58,6 +58,10 @@ hooks:
 openspec-validate:
     scripts/openspec validate --all --strict --no-interactive
 
+# Exercise full-gate isolation from stale workspace binaries using real Cargo.
+test-gate-cache:
+    bash scripts/test-gate-cache
+
 # Verify an OpenSpec change is complete and strictly valid before factory dispatch.
 factory-intake change:
     scripts/factory-intake {{ change }}
