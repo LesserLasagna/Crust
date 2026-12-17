@@ -10,6 +10,7 @@ license = "MIT"
 repository = "https://github.com/LesserLasagna/Crust"
 
 [workspace.dependencies]
+arboard = { version = "3.7.0", features = ["wayland-data-control"] }
 crust-core = { path = "crates/crust-core" }
 png = "0.18.1"
 egui_kittest = "0.38.0"
