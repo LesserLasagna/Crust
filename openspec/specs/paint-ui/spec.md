@@ -2,13 +2,13 @@
 
 ## Purpose
 
-Defines Crust's minimal desktop Paint interface built on pure-Rust `eframe` (`glow`/`x11`/`wayland`) with headless-testable state in `PaintAppState`.
+Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `eframe` (`glow`/`x11`/`wayland` on native desktop and `WebRunner` on `wasm32-unknown-unknown`) with headless-testable state in `PaintAppState`.
 
 ## Surface Parity
 
-- Desktop GUI: `crust-app` implements every requirement in this capability, including the layout, tools, selection, modals, shortcuts, theme, Forge-over-Nocturne menu hover/open highlights, clipboard, and pixel grid overlay.
-- CLI/OpenAPI/MCP: document operations (canvas, draw, selection, transform, history, zoom, and state) are mirrored by `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` under their own capabilities.
-- `gui-only:` theme styling, menu hover/open highlights, chrome layout, the text overlay window, and the pixel grid overlay only affect desktop rendering and have no document-state or CLI/OpenAPI/MCP counterpart because those surfaces have no rendered viewport.
+- Desktop/Web GUI: `crust-app` implements every requirement in this capability across native desktop (`x11`/`wayland`) and browser WebAssembly (`wasm32-unknown-unknown` via `eframe::WebRunner`), including the layout, tools, selection, modals, shortcuts, theme, Forge-over-Nocturne menu hover/open highlights, clipboard, and pixel grid overlay.
+- CLI/OpenAPI/MCP: document operations (canvas, draw, selection, transform, history, zoom, and state) are mirrored natively by `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` under their own capabilities (`wasm32` web builds run in the browser without a local TCP server).
+- `gui-only:` theme styling, menu hover/open highlights, chrome layout, the text overlay window, browser `<canvas>` WebAssembly mounting (`start_crust` / `web/index.html`), and the pixel grid overlay only affect interactive viewport rendering and have no CLI/OpenAPI/MCP counterpart.
 
 ## Requirements
 
@@ -292,3 +292,16 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - GIVEN `forge_visuals()` applied to the `crust-app` `egui::Context`
 - WHEN inspecting `widgets.hovered` and `widgets.open` alongside `GROUND` (`#202538`) and `PANEL` (`#292f44`)
 - THEN `SURFACE_HOVER` differs from both `GROUND` and `PANEL`, `widgets.hovered.weak_bg_fill` and `widgets.hovered.bg_fill` equal `SURFACE_HOVER` with `ACCENT_LAVENDER` stroke and `TEXT` foreground, and `widgets.open` uses `SURFACE_HOVER` weak fill and `ACCENT_LAVENDER` stroke
+
+### Requirement: WebAssembly Browser Entry Point
+`crust-app` SHALL compile its library target (`cdylib` + `rlib`) cleanly for `wasm32-unknown-unknown` by gating native-only clipboard, telemetry, timing, and TCP dependencies behind `#[cfg(not(target_arch = "wasm32"))]`, and MUST export `start_crust` via `wasm-bindgen` paired with `web/index.html` mounting `PaintApp` onto `<canvas id="crust-canvas">`.
+
+#### Scenario: WebAssembly library and bindgen bundle build cleanly
+- GIVEN the `wasm32-unknown-unknown` target and `wasm-bindgen` installed in the devcontainer
+- WHEN `scripts/build-wasm` compiles `crust-app --lib` and runs `wasm-bindgen --target web`
+- THEN it outputs non-empty `index.html`, `crust_app.js`, and `crust_app_bg.wasm` files with zero warnings under `-D warnings`
+
+#### Scenario: Browser runner mounts PaintApp onto canvas element
+- GIVEN `web/index.html` containing `<canvas id="crust-canvas">`
+- WHEN `start_crust("crust-canvas")` runs inside a WebAssembly-capable browser
+- THEN `eframe::WebRunner` locates the canvas element and mounts `PaintApp` without requiring OS filesystem or native OS clipboard APIs
