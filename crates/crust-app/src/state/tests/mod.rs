@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crust_core::{Canvas, Color, Point, Tool};
 
+mod clipboard;
 mod constrain;
 mod text;
 mod transforms;
@@ -549,9 +550,8 @@ fn selection_copy_paste_and_modal_suppression() {
     assert!(state.canvas.set_pixel(1, 1, Color::RED));
     assert!(state.canvas.set_pixel(2, 2, Color::BLACK));
 
-    // No-op clipboard/crop when no selection or clipboard
+    // No-op cut/paste/delete/crop when no selection or clipboard
     state.cut_selection();
-    state.copy_selection();
     state.paste_selection();
     state.delete_selection();
     state.crop_to_selection();

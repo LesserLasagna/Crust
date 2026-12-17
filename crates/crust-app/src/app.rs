@@ -3,6 +3,7 @@
 use crust_core::{Color, ImageTransform, Tool};
 use eframe::egui;
 
+use crate::clipboard::{ArboardClipboard, ImageClipboard};
 use crate::state::{ActiveModal, PaintAppState, PendingAction, PointerButton, ShortcutCommand};
 use crate::theme;
 
@@ -125,10 +126,21 @@ impl PaintApp {
     #[must_use]
     pub fn new_with_ctx(ctx: &egui::Context) -> Self {
         theme::apply_forge_theme(ctx);
-        Self {
+        let mut app = Self {
             theme_applied: true,
             ..Self::default()
-        }
+        };
+        app.state
+            .set_clipboard_backend(Box::new(ArboardClipboard::new()));
+        app
+    }
+
+    /// Creates a [`PaintApp`] backed by the provided [`ImageClipboard`] backend (for tests).
+    #[must_use]
+    pub fn with_clipboard(clipboard: Box<dyn ImageClipboard>) -> Self {
+        let mut app = Self::default();
+        app.state.set_clipboard_backend(clipboard);
+        app
     }
 
     fn sync_texture(&mut self, ctx: &egui::Context) {
@@ -287,7 +299,6 @@ impl PaintApp {
             }
             ui.separator();
             let has_selection = self.state.selection.is_some();
-            let has_clipboard = self.state.clipboard.is_some();
             if ui
                 .add_enabled(has_selection, egui::Button::new("Cut (Ctrl+X)"))
                 .clicked()
@@ -295,17 +306,11 @@ impl PaintApp {
                 self.state.cut_selection();
                 ui.close();
             }
-            if ui
-                .add_enabled(has_selection, egui::Button::new("Copy (Ctrl+C)"))
-                .clicked()
-            {
+            if ui.button("Copy (Ctrl+C)").clicked() {
                 self.state.copy_selection();
                 ui.close();
             }
-            if ui
-                .add_enabled(has_clipboard, egui::Button::new("Paste (Ctrl+V)"))
-                .clicked()
-            {
+            if ui.button("Paste (Ctrl+V)").clicked() {
                 self.state.paste_selection();
                 ui.close();
             }

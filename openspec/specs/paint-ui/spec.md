@@ -75,7 +75,7 @@ Defines Crust's minimal desktop Paint interface built on pure-Rust `eframe` (`gl
 - THEN the floating selection is canceled and the canvas returns cleanly to its pre-move state
 
 ### Requirement: Selection Clipboard Actions and Crop
-`crust-app` SHALL expose `Cut` (`Ctrl+X`), `Copy` (`Ctrl+C`), `Paste` (`Ctrl+V`), `Delete` (`Delete`/`Backspace`), and `Crop to Selection` in the `Edit` menu and shortcut handler, suppressing shortcuts while any modal is open.
+`crust-app` SHALL expose `Cut` (`Ctrl+X`), `Copy` (`Ctrl+C`), `Paste` (`Ctrl+V`), `Delete` (`Delete`/`Backspace`), and `Crop to Selection` in `Edit` and shortcuts (suppressing them behind modals): `Cut`/`Delete`/`Crop` require an active selection, while `Copy` and `Paste` work with or without a selection.
 
 #### Scenario: Copy and paste floating selection
 - GIVEN an active `SelectionRect` on the canvas
@@ -85,7 +85,7 @@ Defines Crust's minimal desktop Paint interface built on pure-Rust `eframe` (`gl
 #### Scenario: Cut, Delete, and Crop mutate canvas with undo support
 - GIVEN an active selection
 - WHEN `Cut`, `Delete`, or `CropToSelection` is triggered
-- THEN the canvas updates (`Cut` also populates the in-app clipboard) and `undo()` restores the prior canvas and dimensions
+- THEN the canvas updates (`Cut` also populates both the in-app and OS clipboards) and `undo()` restores the prior canvas and dimensions
 
 ### Requirement: Factory UI Nocturne Forge Theme Tokens
 `crust-app` SHALL apply the dark-only Factory UI `forge` over `nocturne` palette (`GROUND #202538`, `PANEL #292f44`, `VIEWPORT #131726`, `TEXT #e0e4ef`, `TEXT_SECONDARY #a6aab9`, `BORDER_VIOLET #9184d9`, `ACCENT_CORAL #fc6183`, `SPARK #fee484`, `STEEL #7cabcc`, `STATUS_LIVE #e1e49e`, `STATUS_WAITING #ffa44e`, `STATUS_ERROR #ff7a73`) with `4px` frame/button radii, `8px` modal radii, `1px` violet hairlines, and zero drop shadows.
@@ -226,3 +226,21 @@ Defines Crust's minimal desktop Paint interface built on pure-Rust `eframe` (`gl
 - GIVEN `PaintApp` rendered with a clean canvas and then edited
 - WHEN the user inspects the chrome layout and clicks `Quick Undo`, `Quick Redo`, or `Quick Undo` behind an open modal
 - THEN `Quick Undo` and `Quick Redo` align with the bottom status bar below the canvas (`Quick Undo` left of `Quick Redo`), zoom controls stay in the top bar, clicking `Quick Undo`/`Quick Redo` steps history, and clicks stay inert while a modal is open
+
+### Requirement: System Clipboard Image Copy and Paste
+`crust-app` SHALL synchronize image `Copy` (`Ctrl+C`), `Cut` (`Ctrl+X`), and `Paste` (`Ctrl+V`) with the OS system clipboard alongside the in-app clipboard, copying the whole canvas when no selection is active and auto-expanding the canvas (with `secondary_color` fill and undo/cancel support) when a pasted image exceeds canvas bounds.
+
+#### Scenario: Copy writes selection or whole canvas to system clipboard
+- GIVEN a canvas with either an active `SelectionRect` or no active selection
+- WHEN `Copy` (`Ctrl+C` or `Edit -> Copy (Ctrl+C)`) is triggered
+- THEN the active selection pixels—or the full canvas pixels when no selection is active—are stored in both the in-app buffer and the OS image clipboard
+
+#### Scenario: Paste from system clipboard auto-expands canvas with undo and cancel
+- GIVEN an external image in the OS clipboard whose width or height exceeds the current canvas
+- WHEN `Paste` (`Ctrl+V` or `Edit -> Paste (Ctrl+V)`) is triggered
+- THEN the canvas expands to fit (filled with `secondary_color`) with the image placed as a floating selection at `(0, 0)`, pressing `Escape` before commit restores original canvas dimensions and pixels, and committing followed by `Undo` restores original dimensions and pixels in a single step
+
+#### Scenario: Paste falls back cleanly when system clipboard has no image
+- GIVEN an empty or unavailable OS image clipboard
+- WHEN `Paste` is triggered
+- THEN `crust-app` falls back to the in-app clipboard if present, or leaves the canvas unmodified with a non-failing status message
