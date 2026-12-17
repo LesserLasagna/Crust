@@ -158,6 +158,7 @@ case "$sub" in
           *) shift ;;
         esac
       done
+      if [ -n "$query" ] && [[ "$query" == *"WIP scan"* ]]; then printf 'scan\n' >>"$state/wip-scans"; fi
       if [ -n "$query" ] && [[ "$query" == *"WIP scan"* ]] && [ "${MOCK_WIP_SCAN:-0}" != "1" ]; then exit 0; fi
       if [ -n "$query" ] && [[ "$query" == *"WIP scan"* ]]; then
         python3 - "$state" "$limit" "$query" <<'PY_WIP'
@@ -591,7 +592,9 @@ pass "blocked requires reason and enforces target guard on unblock"
 # 13. run end-to-end happy path and stop-on-guard-failure check.
 init_issue 13
 scorer_fixtures 13 e2e-feat
+: >"$state_dir/wip-scans"
 FACTORY_PROJECT_NUMBER=4 "$pipeline" run 13 --slug e2e-feat --wi WI-013 --code-score 0.9 --spec-score 0.9 >/dev/null
+[ "$(wc -l <"$state_dir/wip-scans")" -eq 1 ] || fail "unstaged run must scan WIP only once"
 assert_has_label 13 "feature-pipeline"
 assert_stage_is 13 "done"
 grep -q '4 --owner LesserLasagna --url https://github.com/LesserLasagna/Crust/issues/13' \

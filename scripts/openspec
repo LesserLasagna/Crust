@@ -8,6 +8,11 @@ if [ "${1:-}" = --print-image ]; then
   printf "%s\\n" "$image"
   exit 0
 fi
+backend_file=
+if [ "${1:-}" = --backend-file ]; then
+  backend_file=${2:?--backend-file needs a path}
+  shift 2
+fi
 # --tree DIR validates another checkout with this trusted launcher.
 if [ "${1:-}" = --tree ]; then
   top=$(cd "${2:?--tree needs a directory}" && pwd)
@@ -15,24 +20,26 @@ if [ "${1:-}" = --tree ]; then
 fi
 
 if [ -n "${FACTORY_OPENSPEC_BIN:-}" ]; then
-  command -v "$FACTORY_OPENSPEC_BIN" >/dev/null 2>&1 || {
+  executable=$(command -v "$FACTORY_OPENSPEC_BIN") || {
     printf "openspec: configured FACTORY_OPENSPEC_BIN is not executable.\\n" >&2
     exit 1
   }
-  executable=$(command -v "$FACTORY_OPENSPEC_BIN")
   if [[ "$executable" != /* ]]; then
     executable="$PWD/$executable"
   fi
+  [ -z "$backend_file" ] || printf 'local\n' >"$backend_file"
   cd "$top"
   exec "$executable" "$@"
 fi
 
 if command -v openspec >/dev/null 2>&1; then
+  [ -z "$backend_file" ] || printf 'local\n' >"$backend_file"
   cd "$top"
   exec openspec "$@"
 fi
 
-command -v docker >/dev/null 2>&1 || {
+docker=${FACTORY_DOCKER_BIN:-docker}
+command -v "$docker" >/dev/null 2>&1 || {
   printf 'openspec: neither openspec nor docker found in PATH.\n' >&2
   exit 1
 }
@@ -45,4 +52,5 @@ if [ -n "${RDC_OWNER:-}" ]; then
   }
   run_args+=(--label "crust.factory.run=$RDC_OWNER")
 fi
-exec docker run "${run_args[@]}" -u "$(id -u):$(id -g)" -v "$top:/work" -w /work "$image" "$@"
+[ -z "$backend_file" ] || printf 'docker\n' >"$backend_file"
+exec "$docker" run "${run_args[@]}" -u "$(id -u):$(id -g)" -v "$top:/work" -w /work "$image" "$@"

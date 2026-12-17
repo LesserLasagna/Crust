@@ -19,6 +19,10 @@ This directory defines Crust's software factory according to the
   without using model credits or changing remote state. A required blocked or
   not-run check exits nonzero; optional untested key/delivery evidence remains
   visibly not-run. `--tree <repository-path>` targets another checkout.
+  Preflight requires the host sandbox, a valid manifest, disposable build caches,
+  and disposable reports. Like the normal container launcher, it fetches locked
+  dependencies into that private cache before offline validation, then removes
+  owned containers and volumes. It never writes shared build caches.
   `--online` additionally reads effective user/token capabilities, project
   permissions, main protection and workflow triggers, secret metadata, and
   recent trusted review evidence. Unverifiable token permissions block delivery
