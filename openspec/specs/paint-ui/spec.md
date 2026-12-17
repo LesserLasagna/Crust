@@ -88,7 +88,7 @@ Defines Crust's minimal desktop Paint interface built on pure-Rust `eframe` (`gl
 - THEN the canvas updates (`Cut` also populates the in-app clipboard) and `undo()` restores the prior canvas and dimensions
 
 ### Requirement: Factory UI Nocturne Forge Theme Tokens
-`crust-app` SHALL apply the dark-only Factory UI `forge` over `nocturne` palette (`GROUND #202538`, `PANEL #292f44`, `VIEWPORT #131726`, `TEXT #e0e4ef`, `TEXT_SECONDARY #a6aab9`, `BORDER_VIOLET #9184d9`, `BORDER_SUBTLE #3a415c`, `ACCENT_CORAL #fc6183`, `SPARK #fee484`, `STEEL #7cabcc`, `STATUS_LIVE #e1e49e`, `STATUS_WAITING #ffa44e`, `STATUS_ERROR #ff7a73`) with `4px` frame/button radii, `8px` modal radii, `1px` hairlines (`BORDER_VIOLET` on primary frames, modals, canvas, and widget defaults; `BORDER_SUBTLE` on resting inner tool/palette tiles and panel dividers), and zero drop shadows.
+`crust-app` SHALL apply the dark-only Factory UI `forge` over `nocturne` palette (`GROUND #202538`, `PANEL #292f44`, `VIEWPORT #131726`, `TEXT #e0e4ef`, `TEXT_SECONDARY #a6aab9`, `BORDER_VIOLET #9184d9`, `ACCENT_CORAL #fc6183`, `SPARK #fee484`, `STEEL #7cabcc`, `STATUS_LIVE #e1e49e`, `STATUS_WAITING #ffa44e`, `STATUS_ERROR #ff7a73`) with `4px` frame/button radii, `8px` modal radii, `1px` violet hairlines, and zero drop shadows.
 
 #### Scenario: Apply forge theme visuals to egui context
 - GIVEN a headless `egui::Context`
@@ -99,6 +99,14 @@ Defines Crust's minimal desktop Paint interface built on pure-Rust `eframe` (`gl
 - GIVEN active tool buttons, error labels, and selection overlays rendered in `PaintApp`
 - WHEN `PaintApp` renders panels, modals, and status messages
 - THEN panels use `#202538`/`#292f44`, viewport surround uses `#131726`, section labels use `#fee484`, panel/modal borders use `#9184d9` (`#3a415c` for resting inner grid tiles/dividers), errors use `#ff7a73` on panel/ground surfaces, and no emojis or drop shadows are emitted
+
+### Requirement: Quiet Resting Chrome Dividers
+`crust-app` SHALL use `BORDER_SUBTLE` (`#3a415c`) for resting inner tool tiles, brush presets, resting palette cells, and panel dividers while preserving `BORDER_VIOLET` (`#9184d9`) on modals, the canvas frame, and widget defaults.
+
+#### Scenario: Resting chrome uses subtle slate dividers
+- GIVEN unselected tool tiles, brush preset pills, palette swatches, and panel edges in `PaintApp`
+- WHEN `PaintApp` renders the resting workspace chrome
+- THEN resting inner controls and panel dividers draw `1px` hairlines in `#3a415c` while hover, focus, active selection, canvas, and modal borders highlight clearly
 
 ### Requirement: Terse Middle-Dot Status Bar and Glyph-With-Word State
 `PaintAppState::status_bar_summary` SHALL format factual status segments separated by ` · ` and pair a glyph with a word (`◆ modified` when dirty, `✔ clean` when unmodified) while `window_title()` retains the `*` dirty indicator.
