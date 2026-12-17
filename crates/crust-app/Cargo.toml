@@ -11,24 +11,33 @@ publish = false
 [lib]
 name = "crust_app"
 path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
 
 [[bin]]
 name = "crust"
 path = "src/main.rs"
 
 [dependencies]
-arboard = { workspace = true }
 crust-core = { workspace = true }
 eframe = { workspace = true }
 egui = { workspace = true }
-sentry = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+arboard = { workspace = true }
+eframe = { version = "0.38", default-features = false, features = ["x11", "wayland"] }
+sentry = { workspace = true }
 tracing-subscriber = { workspace = true }
 ureq = { workspace = true }
 uuid = { workspace = true }
 
-[dev-dependencies]
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+web-sys = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 egui_kittest = { workspace = true }
 sentry = { workspace = true, features = ["test"] }
 

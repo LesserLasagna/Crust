@@ -3,7 +3,11 @@
 use crust_core::{Color, ImageTransform, Tool};
 use eframe::egui;
 
-use crate::clipboard::{ArboardClipboard, ImageClipboard};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::clipboard::ArboardClipboard;
+use crate::clipboard::ImageClipboard;
+#[cfg(target_arch = "wasm32")]
+use crate::clipboard::NoopClipboard;
 use crate::state::{ActiveModal, PaintAppState, PendingAction, PointerButton, ShortcutCommand};
 use crate::theme;
 
@@ -127,7 +131,10 @@ impl PaintApp {
     #[must_use]
     pub fn new_with_ctx(ctx: &egui::Context) -> Self {
         theme::apply_forge_theme(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
         let mut app = Self::with_clipboard(Box::new(ArboardClipboard::default()));
+        #[cfg(target_arch = "wasm32")]
+        let mut app = Self::with_clipboard(Box::new(NoopClipboard));
         app.theme_applied = true;
         app
     }

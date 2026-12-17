@@ -9,6 +9,39 @@ use crust_core::{
     Tool,
 };
 
+struct OpTimer {
+    #[cfg(not(target_arch = "wasm32"))]
+    started: std::time::Instant,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OpTimer {
+    fn start() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+        }
+    }
+
+    fn elapsed(&self) -> std::time::Duration {
+        self.started.elapsed()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl OpTimer {
+    const fn start() -> Self {
+        Self {}
+    }
+
+    #[expect(
+        clippy::unused_self,
+        reason = "matches native OpTimer::elapsed(&self) method API"
+    )]
+    const fn elapsed(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+}
+
 /// Default canvas width in pixels on startup.
 #[expect(
     clippy::redundant_pub_crate,
@@ -1280,7 +1313,7 @@ impl PaintAppState {
             return;
         }
 
-        let started = std::time::Instant::now();
+        let started = OpTimer::start();
         let result = Canvas::load_png(&trimmed);
         telemetry::record(Event::Open, result.is_ok(), started.elapsed());
         match result {
@@ -1315,7 +1348,7 @@ impl PaintAppState {
 
         self.confirm_text_entry();
         self.commit_floating_selection();
-        let started = std::time::Instant::now();
+        let started = OpTimer::start();
         let result = self.canvas.save_png(&path);
         telemetry::record(Event::Save, result.is_ok(), started.elapsed());
         match result {
@@ -1363,7 +1396,7 @@ impl PaintAppState {
         };
 
         self.commit_floating_selection();
-        let started = std::time::Instant::now();
+        let started = OpTimer::start();
         let result = self.canvas.save_png(&trimmed);
         telemetry::record(Event::Save, result.is_ok(), started.elapsed());
         match result {
