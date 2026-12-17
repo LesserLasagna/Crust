@@ -7,7 +7,9 @@ Implement the work item on a dedicated feature branch created from `main`.
 - Admission check: verify `scripts/factory-intake <change-name>` passes before
   writing implementation code; never implement an unvalidated work item.
 - Follow the approved OpenSpec change artifacts (`openspec/changes/`), living
-  capabilities (`openspec/specs/`), `docs/specs/`, and work-item criteria.
+  capabilities (`openspec/specs/`), `openapi/crust-api.yaml`, `docs/specs/`, and
+  work-item criteria across Desktop GUI (`crust-app`), CLI (`crust-cli`), and
+  MCP (`crust-mcp` backed by `crust-cli`).
 - Obey `Cargo.lints.toml` strictly (`unsafe_code = "forbid"`, no `unwrap`,
   `expect`, `panic`, `todo`, `dbg!`, `println!`, `eprintln!`, or unchecked
   indexing/slicing `[i]` in non-test code; document every public item).
