@@ -3,6 +3,7 @@ set -euo pipefail
 
 top=$(cd "$(dirname "$0")/.." && pwd)
 real_cargo=$(command -v cargo)
+real_flock=$(command -v flock)
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/tree/scripts" "$tmp/tree/src" "$tmp/bin" "$tmp/target"
@@ -37,6 +38,16 @@ esac
 EOF
 cp "$tmp/cargo-source" "$tmp/bin/cargo"
 chmod +x "$tmp/bin/cargo"
+cat >"$tmp/flock-source" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+argv_log=$(dirname "$0")/../flock-args
+printf '%q ' "$@" >>"$argv_log"
+printf '\n' >>"$argv_log"
+exec "$REAL_FLOCK" "$@"
+EOF
+cp "$tmp/flock-source" "$tmp/bin/flock"
+chmod +x "$tmp/bin/flock"
 cat >"$tmp/tool-source" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -51,7 +62,7 @@ for tool in rustfmt cargo-clippy cargo-nextest cargo-llvm-cov rustdoc \
   chmod +x "$tmp/bin/$tool"
 done
 
-export REAL_CARGO=$real_cargo CARGO_TARGET_DIR=$tmp/target
+export REAL_CARGO=$real_cargo REAL_FLOCK=$real_flock CARGO_TARGET_DIR=$tmp/target
 unset GATE_LOCKED GATE_SNAPSHOT GATE_REPORTS_DIR GATE_KEEP_GOING
 
 fail() {
@@ -130,6 +141,43 @@ fi
 GATE_SNAPSHOT=1 run_gate check >"$tmp/snapshot.log" 2>&1 \
   || fail 'snapshot fast check did not rebuild workspace crates'
 printf 'PASS: incremental and snapshot fast checks retain their behavior\n'
+
+for mode in full check; do
+  (cd "$tmp/tree/src" && PATH="$tmp/bin:$PATH" timeout 30 ../scripts/gate "$mode") \
+    >"$tmp/relative-$mode.log" 2>&1 || fail "relative $mode invocation failed from a subdirectory"
+done
+printf 'PASS: relative full and check invocations work from a subdirectory\n'
+
+cp -R "$tmp/tree" "$tmp/other-tree"
+for config in environment file; do
+  for tree in tree other-tree; do
+    mkdir -p "$tmp/$tree/.cargo"
+    cargo_env=(env -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET_DIR)
+    if [ "$config" = environment ]; then
+      cargo_env+=("CARGO_BUILD_TARGET_DIR=$tmp/target")
+    else
+      printf '[build]\ntarget-dir = "%s"\n' "$tmp/target" >"$tmp/$tree/.cargo/config.toml"
+    fi
+    actual_target=$(cd "$tmp/$tree" && "${cargo_env[@]}" timeout 10 "$real_cargo" \
+      metadata --locked --offline --no-deps --format-version 1 | jq -r '.target_directory')
+    [ "$actual_target" = "$tmp/target" ] || fail "Cargo did not use the $config target fixture"
+    for mode in full check; do
+      status=0
+      : >"$tmp/flock-args"
+      (cd "$tmp/$tree" && timeout 10 flock -w 2 "$tmp/target/.gate.lock" \
+        "${cargo_env[@]}" GATE_LOCK_WAIT=0 PATH="$tmp/bin:$PATH" \
+        timeout 5 scripts/gate "$mode") >"$tmp/config-locked.log" 2>&1 || status=$?
+      [ "$status" -eq 1 ] || fail "$mode ignored the $config target lock in $tree"
+      expected_lock=$(printf '%q ' -w 0 "$tmp/target/.gate.lock" "$tmp/$tree/scripts/gate" "$mode")
+      grep -Fxq -- "$expected_lock" "$tmp/flock-args" \
+        || fail "$mode did not attempt the effective $config target lock in $tree"
+      if grep -q '==> gate:' "$tmp/config-locked.log"; then
+        fail "$mode ran checks despite the held $config target lock in $tree"
+      fi
+    done
+  done
+done
+printf 'PASS: Cargo-configured shared targets use one lock across checkouts\n'
 
 touch "$tmp/fail-metadata"
 status=0
