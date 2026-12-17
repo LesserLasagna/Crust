@@ -98,7 +98,15 @@ Defines Crust's minimal desktop Paint interface built on pure-Rust `eframe` (`gl
 #### Scenario: Contrast-safe status and selection styling
 - GIVEN active tool buttons, error labels, and selection overlays rendered in `PaintApp`
 - WHEN `PaintApp` renders panels, modals, and status messages
-- THEN panels use `#202538`/`#292f44`, viewport surround uses `#131726`, section labels use `#fee484`, borders use `#9184d9`, errors use `#ff7a73` on panel/ground surfaces, and no emojis or drop shadows are emitted
+- THEN panels use `#202538`/`#292f44`, viewport surround uses `#131726`, section labels use `#fee484`, panel/modal borders use `#9184d9` (`#3a415c` for resting inner grid tiles/dividers), errors use `#ff7a73` on panel/ground surfaces, and no emojis or drop shadows are emitted
+
+### Requirement: Quiet Resting Chrome Dividers
+`crust-app` SHALL use `BORDER_SUBTLE` (`#3a415c`) for resting inner tool tiles, brush presets, resting palette cells, and panel dividers while preserving `BORDER_VIOLET` (`#9184d9`) on modals, the canvas frame, and widget defaults.
+
+#### Scenario: Resting chrome uses subtle slate dividers
+- GIVEN unselected tool tiles, brush preset pills, palette swatches, and panel edges in `PaintApp`
+- WHEN `PaintApp` renders the resting workspace chrome
+- THEN resting inner controls and panel dividers draw `1px` hairlines in `#3a415c` while hover, focus, active selection, canvas, and modal borders highlight clearly
 
 ### Requirement: Terse Middle-Dot Status Bar and Glyph-With-Word State
 `PaintAppState::status_bar_summary` SHALL format factual status segments separated by ` · ` and pair a glyph with a word (`◆ modified` when dirty, `✔ clean` when unmodified) while `window_title()` retains the `*` dirty indicator.
