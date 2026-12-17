@@ -75,16 +75,16 @@ watcher_mode=${CRUST_DEV_WATCHER:-auto}
 poll_interval=${CRUST_DEV_POLL_INTERVAL:-0.5}
 debounce=${CRUST_DEV_DEBOUNCE:-0.15}
 
-if [ -n "${CRUST_DEV_BIN:-}" ]; then
-  app_bin=$CRUST_DEV_BIN
-else
-  target_dir=${CARGO_TARGET_DIR:-$root/target}
+default_bin_path() {
+  local target_dir=${CARGO_TARGET_DIR:-$root/target}
   case "$target_dir" in
     /*) ;;
     *) target_dir="$root/$target_dir" ;;
   esac
-  app_bin="$target_dir/$profile/crust"
-fi
+  printf '%s/%s/crust' "$target_dir" "$profile"
+}
+
+app_bin=${CRUST_DEV_BIN:-$(default_bin_path)}
 
 case "$watcher_mode" in
   auto)
@@ -110,7 +110,8 @@ case "$watcher_mode" in
     ;;
 esac
 
-watch_targets=()
+configured_targets=()
+existing_count=0
 IFS=: read -r -a raw_paths <<<"$watch_paths_spec"
 for rel in "${raw_paths[@]}"; do
   [ -n "$rel" ] || continue
@@ -118,49 +119,138 @@ for rel in "${raw_paths[@]}"; do
     /*) candidate=$rel ;;
     *) candidate="$root/$rel" ;;
   esac
+  configured_targets+=("$candidate")
   if [ -e "$candidate" ]; then
-    watch_targets+=("$candidate")
+    existing_count=$((existing_count + 1))
   fi
 done
 
-if [ "${#watch_targets[@]}" -eq 0 ]; then
+if [ "$existing_count" -eq 0 ]; then
   printf 'dev-watch: no existing paths to watch under %s (from %s)\n' "$root" "$watch_paths_spec" >&2
   exit 2
 fi
 
+stat_tool=""
+detect_snapshot_tools() {
+  if stat -c '%n %.Y %s' "$0" >/dev/null 2>&1; then
+    stat_tool=gnu-float
+  elif stat -c '%n %Y %s' "$0" >/dev/null 2>&1; then
+    stat_tool=gnu-int
+  elif stat -f '%N %Fm %z' "$0" >/dev/null 2>&1; then
+    stat_tool=bsd-float
+  elif stat -f '%N %m %z' "$0" >/dev/null 2>&1; then
+    stat_tool=bsd-int
+  elif command -v python3 >/dev/null 2>&1; then
+    stat_tool=python3
+  else
+    printf 'dev-watch: polling requires GNU/BSD stat or python3\n' >&2
+    return 1
+  fi
+}
+
+if [ "$once" -eq 0 ]; then
+  detect_snapshot_tools || exit 2
+fi
+
+tmp_dir=$(mktemp -d)
+inotify_err="$tmp_dir/inotify.err"
+build_json="$tmp_dir/build.json"
+
 app_pid=""
+build_pid=""
 watcher_pid=""
 
-stop_pid() {
+collect_descendants() {
+  local root_pid=$1
+  local table child parent
+  table=$(ps -eo pid=,ppid= 2>/dev/null || true)
+  local queue=("$root_pid")
+  local result=()
+  while [ "${#queue[@]}" -gt 0 ]; do
+    local current=${queue[0]}
+    queue=("${queue[@]:1}")
+    while read -r child parent; do
+      [ -n "$child" ] || continue
+      if [ "$parent" = "$current" ]; then
+        result+=("$child")
+        queue+=("$child")
+      fi
+    done <<<"$table"
+  done
+  printf '%s\n' "${result[@]+"${result[@]}"}"
+}
+
+pid_alive() {
+  local pid=$1
+  kill -0 "$pid" 2>/dev/null || return 1
+  local stat
+  stat=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)
+  [ -n "$stat" ] || return 1
+  case "$stat" in
+    Z*) return 1 ;;
+  esac
+  return 0
+}
+
+stop_pid_tree() {
   local pid=$1
   [ -n "$pid" ] || return 0
-  if kill -0 "$pid" 2>/dev/null; then
-    kill -TERM "$pid" 2>/dev/null || true
-    local i=0
-    while [ "$i" -lt 20 ]; do
-      if ! kill -0 "$pid" 2>/dev/null; then
-        break
-      fi
-      sleep 0.1
-      i=$((i + 1))
-    done
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -KILL "$pid" 2>/dev/null || true
+
+  local descendants=()
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] && descendants+=("$line")
+  done < <(collect_descendants "$pid")
+
+  # Terminate the dedicated process group (if any), root pid, and descendants.
+  kill -TERM -- "-$pid" 2>/dev/null || true
+  kill -TERM "$pid" 2>/dev/null || true
+  local child
+  for child in "${descendants[@]+"${descendants[@]}"}"; do
+    kill -TERM "$child" 2>/dev/null || true
+  done
+
+  local i=0
+  while [ "$i" -lt 20 ]; do
+    local any_alive=0
+    if pid_alive "$pid"; then
+      any_alive=1
+    else
+      for child in "${descendants[@]+"${descendants[@]}"}"; do
+        if pid_alive "$child"; then
+          any_alive=1
+          break
+        fi
+      done
     fi
-  fi
+    [ "$any_alive" -eq 0 ] && break
+    sleep 0.1
+    i=$((i + 1))
+  done
+
+  kill -KILL -- "-$pid" 2>/dev/null || true
+  kill -KILL "$pid" 2>/dev/null || true
+  for child in "${descendants[@]+"${descendants[@]}"}"; do
+    kill -KILL "$child" 2>/dev/null || true
+  done
+
   wait "$pid" 2>/dev/null || true
 }
 
 cleanup_children() {
   if [ -n "$watcher_pid" ]; then
-    kill -TERM "$watcher_pid" 2>/dev/null || true
-    wait "$watcher_pid" 2>/dev/null || true
+    stop_pid_tree "$watcher_pid"
     watcher_pid=""
   fi
+  if [ -n "$build_pid" ]; then
+    stop_pid_tree "$build_pid"
+    build_pid=""
+  fi
   if [ -n "$app_pid" ]; then
-    stop_pid "$app_pid"
+    stop_pid_tree "$app_pid"
     app_pid=""
   fi
+  rm -rf -- "$tmp_dir"
 }
 
 on_exit() {
@@ -183,17 +273,75 @@ log() {
   printf '[dev-watch] %s\n' "$1" >&2
 }
 
-run_build() {
-  if [ -n "${CRUST_DEV_BUILD_CMD:-}" ]; then
-    (cd "$root" && bash -c "$CRUST_DEV_BUILD_CMD")
-    return
-  fi
+extract_cargo_executable() {
+  local json_file=$1
+  [ -s "$json_file" ] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    jq -r 'select(.reason == "compiler-artifact" and .target.name == "crust" and (.target.kind | index("bin"))) | .executable // empty' "$json_file" \
+      | tail -n 1
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 - "$json_file" <<'PY'
+import json
+import sys
 
-  local cargo_args=(build -p crust-app --bin crust --locked)
-  if [ "$profile" = release ]; then
-    cargo_args+=(--release)
+found = ""
+with open(sys.argv[1], encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        target = obj.get("target") or {}
+        if (
+            obj.get("reason") == "compiler-artifact"
+            and target.get("name") == "crust"
+            and "bin" in (target.get("kind") or [])
+            and obj.get("executable")
+        ):
+            found = obj["executable"]
+if found:
+    print(found)
+PY
+  else
+    grep '"reason":"compiler-artifact"' "$json_file" \
+      | grep '"name":"crust"' \
+      | grep '"kind":\["bin"' \
+      | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' \
+      | tail -n 1 || true
   fi
-  (cd "$root" && cargo "${cargo_args[@]}")
+}
+
+run_build() {
+  : >"$build_json"
+  set -m
+  if [ -n "${CRUST_DEV_BUILD_CMD:-}" ]; then
+    (cd "$root" && exec bash -c "$CRUST_DEV_BUILD_CMD") &
+    build_pid=$!
+  else
+    local cargo_args=(build -p crust-app --bin crust --locked --message-format=json-render-diagnostics)
+    if [ "$profile" = release ]; then
+      cargo_args+=(--release)
+    fi
+    (cd "$root" && exec cargo "${cargo_args[@]}" >"$build_json") &
+    build_pid=$!
+  fi
+  set +m
+
+  local status=0
+  wait "$build_pid" || status=$?
+  build_pid=""
+
+  if [ "$status" -eq 0 ] && [ -z "${CRUST_DEV_BIN:-}" ] && [ -z "${CRUST_DEV_BUILD_CMD:-}" ]; then
+    local discovered
+    discovered=$(extract_cargo_executable "$build_json")
+    if [ -n "$discovered" ]; then
+      app_bin=$discovered
+    fi
+  fi
+  return "$status"
 }
 
 launch_app() {
@@ -201,15 +349,70 @@ launch_app() {
     log "binary is missing or not executable: $app_bin"
     return 1
   fi
+  set -m
   "$app_bin" ${app_args[@]+"${app_args[@]}"} &
   app_pid=$!
+  set +m
   log "started app (pid $app_pid)"
 }
 
+stat_files() {
+  [ "$#" -gt 0 ] || return 0
+  case "$stat_tool" in
+    gnu-float)
+      stat -c '%n %.Y %s' -- "$@" 2>/dev/null || true
+      ;;
+    gnu-int)
+      stat -c '%n %Y %s' -- "$@" 2>/dev/null || true
+      ;;
+    bsd-float)
+      stat -f '%N %Fm %z' -- "$@" 2>/dev/null || true
+      ;;
+    bsd-int)
+      stat -f '%N %m %z' -- "$@" 2>/dev/null || true
+      ;;
+    python3)
+      python3 - "$@" <<'PY' 2>/dev/null || true
+import os
+import sys
+
+for path in sys.argv[1:]:
+    try:
+        st = os.stat(path)
+        print(f"{path} {st.st_mtime_ns} {st.st_size}")
+    except OSError:
+        pass
+PY
+      ;;
+  esac
+}
+
 compute_snapshot() {
-  find "${watch_targets[@]}" \
-    -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) \
-    -printf '%p %T@ %s\n' 2>/dev/null | LC_ALL=C sort
+  local target
+  {
+    for target in "${configured_targets[@]}"; do
+      if [ -d "$target" ]; then
+        local dir_files=()
+        local path
+        while IFS= read -r path; do
+          [ -n "$path" ] && dir_files+=("$path")
+        done < <(
+          find "$target" \( -name target -o -name .git \) -prune -o \
+            -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) \
+            -print 2>/dev/null || true
+        )
+        if [ "${#dir_files[@]}" -eq 0 ]; then
+          printf 'DIR_EMPTY %s\n' "$target"
+        else
+          stat_files "${dir_files[@]}"
+        fi
+      elif [ -e "$target" ]; then
+        stat_files "$target"
+      else
+        printf 'MISSING %s\n' "$target"
+      fi
+    done
+  } | LC_ALL=C sort
 }
 
 sleep_debounce() {
@@ -219,16 +422,53 @@ sleep_debounce() {
   esac
 }
 
-wait_for_change_inotify() {
-  inotifywait -qq -r -e modify,create,delete,move \
+fallback_or_fail_inotify() {
+  local status=$1
+  local detail=""
+  if [ -s "$inotify_err" ]; then
+    detail=$(tr '\n' ' ' <"$inotify_err")
+  fi
+  if [ "$watcher_mode" = auto ]; then
+    log "warning: inotifywait failed (status $status${detail:+: $detail}); falling back to polling"
+    watcher_backend=poll
+    return 0
+  fi
+  log "inotifywait failed (status $status${detail:+: $detail})"
+  return 1
+}
+
+start_inotify_watcher() {
+  local watch_now=()
+  local target
+  for target in "${configured_targets[@]}"; do
+    [ -e "$target" ] && watch_now+=("$target")
+  done
+  [ "${#watch_now[@]}" -gt 0 ] || return 0
+
+  : >"$inotify_err"
+  inotifywait -r -e modify,create,delete,move,delete_self,move_self \
     --exclude '(^|/)(target|\.git)(/|$)|(\.sw[px]|~|\.tmp)$' \
-    "${watch_targets[@]}" &
+    "${watch_now[@]}" >/dev/null 2>"$inotify_err" &
   watcher_pid=$!
-  local status=0
-  wait "$watcher_pid" || status=$?
-  watcher_pid=""
-  [ "$status" -eq 0 ] || return "$status"
-  sleep_debounce
+
+  local i=0
+  while [ "$i" -lt 20 ]; do
+    if ! kill -0 "$watcher_pid" 2>/dev/null; then
+      local status=0
+      wait "$watcher_pid" || status=$?
+      watcher_pid=""
+      if [ "$status" -eq 0 ]; then
+        return 0
+      fi
+      fallback_or_fail_inotify "$status"
+      return $?
+    fi
+    if grep -q 'Watches established\.' "$inotify_err" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.02
+    i=$((i + 1))
+  done
 }
 
 wait_for_change_poll() {
@@ -257,7 +497,7 @@ build_and_restart() {
 
   if [ -n "$app_pid" ]; then
     log "restarting app..."
-    stop_pid "$app_pid"
+    stop_pid_tree "$app_pid"
     app_pid=""
   fi
   launch_app
@@ -273,19 +513,50 @@ if [ "$once" -eq 1 ]; then
 fi
 
 log "watching (${watcher_backend}) under $root"
-build_and_restart || true
-
-snapshot=""
-if [ "$watcher_backend" = poll ]; then
-  snapshot=$(compute_snapshot)
-fi
 
 while true; do
-  if [ "$watcher_backend" = inotify ]; then
-    wait_for_change_inotify || break
-  else
-    wait_for_change_poll "$snapshot" || break
-    snapshot=$(compute_snapshot)
+  if [ "$watcher_backend" = inotify ] && [ -z "$watcher_pid" ]; then
+    start_inotify_watcher || exit 1
   fi
+
+  pre_build_snapshot=$(compute_snapshot)
   build_and_restart || true
+  post_build_snapshot=$(compute_snapshot)
+
+  # If source files changed while the build ran, rebuild right away.
+  if [ "$post_build_snapshot" != "$pre_build_snapshot" ]; then
+    if [ -n "$watcher_pid" ]; then
+      stop_pid_tree "$watcher_pid"
+      watcher_pid=""
+    fi
+    sleep_debounce
+    continue
+  fi
+
+  if [ "$watcher_backend" = inotify ]; then
+    watch_ready=1
+    for target in "${configured_targets[@]}"; do
+      if [ ! -e "$target" ]; then
+        watch_ready=0
+        break
+      fi
+    done
+
+    if [ "$watch_ready" -eq 1 ] && [ -z "$watcher_pid" ]; then
+      start_inotify_watcher || exit 1
+    fi
+
+    if [ "$watch_ready" -eq 1 ] && [ -n "$watcher_pid" ]; then
+      w_status=0
+      wait "$watcher_pid" || w_status=$?
+      watcher_pid=""
+      if [ "$w_status" -eq 0 ]; then
+        sleep_debounce
+        continue
+      fi
+      fallback_or_fail_inotify "$w_status" || exit 1
+    fi
+  fi
+
+  wait_for_change_poll "$pre_build_snapshot"
 done

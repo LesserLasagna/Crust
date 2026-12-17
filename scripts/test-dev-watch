@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline, deterministic test suite for scripts/dev-watch.
+# Offline, deterministic test suite for scripts/dev-watch and the `just dev` wrapper.
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -11,7 +11,15 @@ bg_pids=()
 cleanup() {
   local pid
   for pid in "${bg_pids[@]+"${bg_pids[@]}"}"; do
+    kill -TERM -- "-$pid" 2>/dev/null || true
     kill -TERM "$pid" 2>/dev/null || true
+    local i=0
+    while [ "$i" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do
+      sleep 0.05
+      i=$((i + 1))
+    done
+    kill -KILL -- "-$pid" 2>/dev/null || true
+    kill -KILL "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   done
   rm -rf -- "$tmp"
@@ -25,7 +33,7 @@ fail() {
 
 wait_for_line_count() {
   local file=$1 expected=$2 i=0
-  while [ "$i" -lt 50 ]; do
+  while [ "$i" -lt 60 ]; do
     if [ -f "$file" ]; then
       local count
       count=$(wc -l <"$file" | tr -d ' ')
@@ -39,16 +47,86 @@ wait_for_line_count() {
   fail "timed out waiting for $expected line(s) in $file"
 }
 
-wait_for_pid_exit() {
-  local pid=$1 i=0
-  while [ "$i" -lt 50 ]; do
-    if ! kill -0 "$pid" 2>/dev/null; then
+wait_for_file() {
+  local file=$1 i=0
+  while [ "$i" -lt 60 ]; do
+    if [ -f "$file" ]; then
+      return 0
+    fi
+    sleep 0.05
+    i=$((i + 1))
+  done
+  fail "timed out waiting for file $file"
+}
+
+wait_for_grep() {
+  local pattern=$1 file=$2 i=0
+  while [ "$i" -lt 60 ]; do
+    if grep -q "$pattern" "$file" 2>/dev/null; then
       return 0
     fi
     sleep 0.1
     i=$((i + 1))
   done
+  fail "timed out waiting for /$pattern/ in $file"
+}
+
+pid_alive() {
+  local pid=$1
+  kill -0 "$pid" 2>/dev/null || return 1
+  local stat
+  stat=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' || true)
+  [ -n "$stat" ] || return 1
+  case "$stat" in
+    Z*) return 1 ;;
+  esac
+  return 0
+}
+
+wait_for_pid_exit() {
+  local pid=$1 i=0
+  while [ "$i" -lt 60 ]; do
+    if ! pid_alive "$pid"; then
+      return 0
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  kill -KILL -- "-$pid" 2>/dev/null || true
+  kill -KILL "$pid" 2>/dev/null || true
   fail "timed out waiting for pid $pid to exit"
+}
+
+run_with_timeout() {
+  local max_seconds=$1
+  shift
+  "$@" &
+  local cmd_pid=$!
+  bg_pids+=("$cmd_pid")
+  local limit=$((max_seconds * 10)) i=0
+  while [ "$i" -lt "$limit" ]; do
+    if ! kill -0 "$cmd_pid" 2>/dev/null; then
+      local rc=0
+      wait "$cmd_pid" || rc=$?
+      return "$rc"
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  kill -TERM "$cmd_pid" 2>/dev/null || true
+  sleep 0.2
+  kill -KILL "$cmd_pid" 2>/dev/null || true
+  wait "$cmd_pid" 2>/dev/null || true
+  fail "command timed out after ${max_seconds}s: $*"
+}
+
+stop_watcher_bounded() {
+  local pid=$1
+  kill -TERM "$pid" 2>/dev/null || true
+  wait_for_pid_exit "$pid"
+  local rc=0
+  wait "$pid" || rc=$?
+  [ "$rc" -eq 0 ] || fail "watcher pid $pid exited with $rc after SIGTERM"
 }
 
 write_exec() {
@@ -58,30 +136,35 @@ write_exec() {
 }
 
 # 1. --help exits 0 and --bogus exits 2.
-help_out=$("$dev_watch" --help)
+help_out=$(run_with_timeout 5 "$dev_watch" --help)
 case "$help_out" in
   *"scripts/dev-watch"*) ;;
   *) fail "--help output missing usage header" ;;
 esac
 
-if "$dev_watch" --bogus >/dev/null 2>&1; then
-  fail "--bogus should fail"
-fi
-status=0
-"$dev_watch" --bogus >/dev/null 2>&1 || status=$?
-[ "$status" -eq 2 ] || fail "--bogus exited with $status, expected 2"
+bogus_status=0
+run_with_timeout 5 "$dev_watch" --bogus >/dev/null 2>&1 || bogus_status=$?
+[ "$bogus_status" -eq 2 ] || fail "--bogus exited with $bogus_status, expected 2"
 
-# Prepare fake workspace and executables via copy to avoid ETXTBSY.
-fake_root="$tmp/workspace"
-mkdir -p "$fake_root/crates/app/src" "$tmp/bin"
-printf 'fn main() {}\n' >"$fake_root/crates/app/src/main.rs"
-printf '[workspace]\n' >"$fake_root/Cargo.toml"
-
+# Prepare shared fake build and fake app sources (copied before execution).
 cat >"$tmp/build-src.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 state_dir=${TEST_STATE_DIR:?}
+if [ -n "${BUILD_LOCK_HOLD:-}" ] && [ -f "$state_dir/hold-build" ]; then
+  cat "${TEST_SRC_FILE:?}" >"$state_dir/build-input-$(wc -l <"$state_dir/build-log" 2>/dev/null || echo 0)" || true
+  printf 'started %s\n' "$$" >>"$state_dir/build-started"
+  sleep 30 &
+  child_pid=$!
+  printf '%s\n' "$child_pid" >>"$state_dir/build-children"
+  while [ -f "$state_dir/hold-build" ]; do
+    sleep 0.05
+  done
+  kill -TERM "$child_pid" 2>/dev/null || true
+  wait "$child_pid" 2>/dev/null || true
+fi
 if [ -f "$state_dir/fail-build" ]; then
+  printf 'fail\n' >>"$state_dir/build-log"
   exit 1
 fi
 count=0
@@ -90,15 +173,27 @@ if [ -f "$state_dir/build-count" ]; then
 fi
 count=$((count + 1))
 printf '%s' "$count" >"$state_dir/build-count"
+if [ -n "${TEST_SRC_FILE:-}" ] && [ -f "$TEST_SRC_FILE" ]; then
+  cat "$TEST_SRC_FILE" >"$state_dir/built-version-$count"
+fi
+printf 'ok %s\n' "$count" >>"$state_dir/build-log"
 EOF
-write_exec "$tmp/bin/fake-build" "$tmp/build-src.sh"
 
 cat >"$tmp/app-src.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 state_dir=${TEST_STATE_DIR:?}
-version=$(cat "$state_dir/build-count")
+version=0
+if [ -f "$state_dir/build-count" ]; then
+  version=$(cat "$state_dir/build-count")
+fi
 printf 'run-%s %s %s\n' "$version" "$$" "$*" >>"$state_dir/app-runs"
+if [ -n "${ARGV_LOG:-}" ]; then
+  printf '%d\n' "$#" >"$ARGV_LOG"
+  for arg in "$@"; do
+    printf '<%s>\n' "$arg" >>"$ARGV_LOG"
+  done
+fi
 if [ -n "${FAKE_APP_EXIT:-}" ]; then
   exit "$FAKE_APP_EXIT"
 fi
@@ -107,89 +202,317 @@ while true; do
   sleep 0.1
 done
 EOF
+
+mkdir -p "$tmp/bin"
+write_exec "$tmp/bin/fake-build" "$tmp/build-src.sh"
 write_exec "$tmp/bin/fake-app" "$tmp/app-src.sh"
 
-# 2. --once builds once, forwards args after --, and returns app exit code.
-once_state="$tmp/state-once"
-mkdir -p "$once_state"
+# 2. --once (bounded) forwards args and propagates exit code.
+ws_once="$tmp/ws-once"
+state_once="$tmp/state-once"
+mkdir -p "$ws_once/crates/app/src" "$state_once"
+printf 'fn main() {}\n' >"$ws_once/crates/app/src/main.rs"
+printf '[workspace]\n' >"$ws_once/Cargo.toml"
 once_status=0
-TEST_STATE_DIR="$once_state" \
+TEST_STATE_DIR="$state_once" \
   FAKE_APP_EXIT=7 \
-  CRUST_DEV_ROOT="$fake_root" \
+  CRUST_DEV_ROOT="$ws_once" \
   CRUST_DEV_BUILD_CMD="$tmp/bin/fake-build" \
   CRUST_DEV_BIN="$tmp/bin/fake-app" \
-  "$dev_watch" --once -- --hello world || once_status=$?
+  run_with_timeout 5 "$dev_watch" --once -- --hello world || once_status=$?
 [ "$once_status" -eq 7 ] || fail "--once returned $once_status, expected 7"
-grep -qx 'run-1 [0-9]\+ --hello world' "$once_state/app-runs" \
+grep -qx 'run-1 [0-9]\+ --hello world' "$state_once/app-runs" \
   || fail "--once did not forward args cleanly"
 
-# 3-5. Poll-mode reload, failed build keeping app alive, recovery, and SIGTERM shutdown.
-poll_state="$tmp/state-poll"
-mkdir -p "$poll_state"
-poll_log="$tmp/poll.log"
+# 3. Just recipe preserves spaces, empty args, and shell metacharacters (when just exists).
+if command -v just >/dev/null 2>&1; then
+  state_just="$tmp/state-just"
+  mkdir -p "$state_just"
+  argv_out="$tmp/just-argv.txt"
+  just_status=0
+  (
+    cd "$repo_root"
+    TEST_STATE_DIR="$state_just" \
+      FAKE_APP_EXIT=0 \
+      ARGV_LOG="$argv_out" \
+      CRUST_DEV_ROOT="$ws_once" \
+      CRUST_DEV_BUILD_CMD="$tmp/bin/fake-build" \
+      CRUST_DEV_BIN="$tmp/bin/fake-app" \
+      run_with_timeout 5 just dev --once -- "two words" "" '$LITERAL;keep'
+  ) || just_status=$?
+  [ "$just_status" -eq 0 ] || fail "just dev --once failed with $just_status"
+  expected_argv=$(printf '3\n<two words>\n<>\n<$LITERAL;keep>')
+  actual_argv=$(cat "$argv_out")
+  [ "$actual_argv" = "$expected_argv" ] \
+    || fail "just dev altered args: got [$actual_argv], expected [$expected_argv]"
+fi
 
-TEST_STATE_DIR="$poll_state" \
-  CRUST_DEV_ROOT="$fake_root" \
+# 4. Poll-mode reload, failed build keeping app alive, deleted/recreated watched root,
+#    explicit non-.rs config file, recovery, and bounded SIGTERM shutdown.
+ws_poll="$tmp/ws-poll"
+state_poll="$tmp/state-poll"
+mkdir -p "$ws_poll/crates/app/src" "$ws_poll/.cargo" "$state_poll"
+src_poll="$ws_poll/crates/app/src/main.rs"
+printf 'fn main() { /* v1 */ }\n' >"$src_poll"
+printf '[workspace]\n' >"$ws_poll/Cargo.toml"
+: >"$ws_poll/Cargo.lock"
+printf '[build]\n' >"$ws_poll/.cargo/config.toml"
+
+TEST_STATE_DIR="$state_poll" \
+  CRUST_DEV_ROOT="$ws_poll" \
+  CRUST_DEV_WATCH_PATHS="crates:Cargo.toml:Cargo.lock:.cargo/config.toml" \
   CRUST_DEV_BUILD_CMD="$tmp/bin/fake-build" \
   CRUST_DEV_BIN="$tmp/bin/fake-app" \
   CRUST_DEV_WATCHER=poll \
   CRUST_DEV_POLL_INTERVAL=0.05 \
   CRUST_DEV_DEBOUNCE=0 \
-  "$dev_watch" >"$poll_log" 2>&1 &
-watcher_pid=$!
-bg_pids+=("$watcher_pid")
+  "$dev_watch" >"$tmp/poll.log" 2>&1 &
+poll_pid=$!
+bg_pids+=("$poll_pid")
 
-wait_for_line_count "$poll_state/app-runs" 1
-pid1=$(awk 'NR == 1 { print $2 }' "$poll_state/app-runs")
+wait_for_line_count "$state_poll/app-runs" 1
+pid1=$(awk 'NR == 1 { print $2 }' "$state_poll/app-runs")
 kill -0 "$pid1" 2>/dev/null || fail "run-1 pid $pid1 should be running"
 
-# Trigger reload to v2.
+# Reload on source edit.
 sleep 0.05
-printf 'fn main() { let _v = 2; }\n' >"$fake_root/crates/app/src/main.rs"
-wait_for_line_count "$poll_state/app-runs" 2
-pid2=$(awk 'NR == 2 { print $2 }' "$poll_state/app-runs")
+printf 'fn main() { /* v2 */ }\n' >"$src_poll"
+wait_for_line_count "$state_poll/app-runs" 2
+pid2=$(awk 'NR == 2 { print $2 }' "$state_poll/app-runs")
 [ "$pid2" != "$pid1" ] || fail "expected new pid on reload"
 wait_for_pid_exit "$pid1"
-kill -0 "$pid2" 2>/dev/null || fail "run-2 pid $pid2 should be running"
 
-# Break build and trigger edit: pid2 must remain alive.
-: >"$poll_state/fail-build"
-sleep 0.05
-printf 'fn main() { broken\n' >"$fake_root/crates/app/src/main.rs"
-i=0
-while [ "$i" -lt 50 ]; do
-  if grep -q 'keeping current app running' "$poll_log" 2>/dev/null; then
-    break
-  fi
-  sleep 0.1
-  i=$((i + 1))
-done
-grep -q 'keeping current app running' "$poll_log" \
-  || fail "expected log about keeping current app running after failed build"
-kill -0 "$pid2" 2>/dev/null || fail "pid2 $pid2 should stay alive when rebuild fails"
-run_count=$(wc -l <"$poll_state/app-runs" | tr -d ' ')
-[ "$run_count" -eq 2 ] || fail "failed build should not launch a new app"
+# Break build and delete Cargo.lock: watcher stays alive and pid2 remains running.
+: >"$state_poll/fail-build"
+rm -f "$ws_poll/Cargo.lock"
+wait_for_grep 'keeping current app running' "$tmp/poll.log"
+kill -0 "$pid2" 2>/dev/null || fail "pid2 should stay running when Cargo.lock disappears"
 
-# Fix build and trigger edit: should stop pid2 and launch v3.
-rm -f "$poll_state/fail-build"
-sleep 0.05
-printf 'fn main() { let _v = 3; }\n' >"$fake_root/crates/app/src/main.rs"
-wait_for_line_count "$poll_state/app-runs" 3
-pid3=$(awk 'NR == 3 { print $2 }' "$poll_state/app-runs")
+# Recreate Cargo.lock with working build: watcher recovers to run-3.
+rm -f "$state_poll/fail-build"
+printf '# lock v3\n' >"$ws_poll/Cargo.lock"
+wait_for_line_count "$state_poll/app-runs" 3
+pid3=$(awk 'NR == 3 { print $2 }' "$state_poll/app-runs")
 wait_for_pid_exit "$pid2"
-kill -0 "$pid3" 2>/dev/null || fail "run-3 pid $pid3 should be running"
 
-# SIGTERM shuts down dev-watch cleanly and stops pid3.
-kill -TERM "$watcher_pid"
-wait "$watcher_pid"
+# Edit explicit non-.rs watch file (.cargo/config.toml): triggers run-4.
+sleep 0.05
+printf '[build]\njobs = 2\n' >"$ws_poll/.cargo/config.toml"
+wait_for_line_count "$state_poll/app-runs" 4
+pid4=$(awk 'NR == 4 { print $2 }' "$state_poll/app-runs")
 wait_for_pid_exit "$pid3"
 
-# 6. inotify-mode smoke reload test when inotifywait is available.
+stop_watcher_bounded "$poll_pid"
+wait_for_pid_exit "$pid4"
+
+# 5. Source edit during an active build triggers immediate rebuild without another save (poll).
+ws_race="$tmp/ws-race"
+state_race="$tmp/state-race"
+mkdir -p "$ws_race/crates/app/src" "$state_race"
+src_race="$ws_race/crates/app/src/main.rs"
+printf 'v1-initial\n' >"$src_race"
+printf '[workspace]\n' >"$ws_race/Cargo.toml"
+: >"$state_race/hold-build"
+
+TEST_STATE_DIR="$state_race" \
+  TEST_SRC_FILE="$src_race" \
+  BUILD_LOCK_HOLD=1 \
+  CRUST_DEV_ROOT="$ws_race" \
+  CRUST_DEV_BUILD_CMD="$tmp/bin/fake-build" \
+  CRUST_DEV_BIN="$tmp/bin/fake-app" \
+  CRUST_DEV_WATCHER=poll \
+  CRUST_DEV_POLL_INTERVAL=0.05 \
+  CRUST_DEV_DEBOUNCE=0 \
+  "$dev_watch" >"$tmp/race-poll.log" 2>&1 &
+race_pid=$!
+bg_pids+=("$race_pid")
+
+wait_for_file "$state_race/build-started"
+sleep 0.05
+printf 'v2-during-build\n' >"$src_race"
+rm -f "$state_race/hold-build"
+
+wait_for_line_count "$state_race/app-runs" 2
+grep -qx 'v2-during-build' "$state_race/built-version-2" \
+  || fail "poll watcher did not rebuild mid-build edit to v2"
+
+# Also verify failed-build mid-build fix recovers without another edit.
+: >"$state_race/fail-build"
+: >"$state_race/hold-build"
+sleep 0.05
+printf 'v3-broken\n' >"$src_race"
+wait_for_line_count "$state_race/build-started" 2
+rm -f "$state_race/fail-build"
+printf 'v4-fixed-mid-fail\n' >"$src_race"
+rm -f "$state_race/hold-build"
+
+wait_for_line_count "$state_race/app-runs" 3
+grep -qx 'v4-fixed-mid-fail' "$state_race/built-version-3" \
+  || fail "poll watcher did not recover when failed build was fixed mid-build"
+stop_watcher_bounded "$race_pid"
+
+# 6. SIGTERM stops an in-progress blocking build and its descendant worker promptly.
+ws_term="$tmp/ws-term"
+state_term="$tmp/state-term"
+mkdir -p "$ws_term/crates/app/src" "$state_term"
+src_term="$ws_term/crates/app/src/main.rs"
+printf 'v1-term\n' >"$src_term"
+printf '[workspace]\n' >"$ws_term/Cargo.toml"
+: >"$state_term/hold-build"
+
+TEST_STATE_DIR="$state_term" \
+  TEST_SRC_FILE="$src_term" \
+  BUILD_LOCK_HOLD=1 \
+  CRUST_DEV_ROOT="$ws_term" \
+  CRUST_DEV_BUILD_CMD="$tmp/bin/fake-build" \
+  CRUST_DEV_BIN="$tmp/bin/fake-app" \
+  CRUST_DEV_WATCHER=poll \
+  CRUST_DEV_POLL_INTERVAL=0.05 \
+  "$dev_watch" >"$tmp/term-build.log" 2>&1 &
+term_watch_pid=$!
+bg_pids+=("$term_watch_pid")
+
+wait_for_file "$state_term/build-children"
+desc_pid=$(head -n 1 "$state_term/build-children")
+stop_watcher_bounded "$term_watch_pid"
+wait_for_pid_exit "$desc_pid"
+
+# 7. Failing inotifywait falls back to poll in auto mode and fails nonzero in forced inotify mode.
+fake_ino_bin="$tmp/fake-ino-bin"
+mkdir -p "$fake_ino_bin"
+cat >"$tmp/fake-inotifywait-src.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'Failed to watch; upper limit on inotify watches reached!\n' >&2
+exit 1
+EOF
+write_exec "$fake_ino_bin/inotifywait" "$tmp/fake-inotifywait-src.sh"
+
+ws_fallback="$tmp/ws-fallback"
+state_fallback="$tmp/state-fallback"
+mkdir -p "$ws_fallback/crates/app/src" "$state_fallback"
+printf 'fn main() {}\n' >"$ws_fallback/crates/app/src/main.rs"
+printf '[workspace]\n' >"$ws_fallback/Cargo.toml"
+
+PATH="$fake_ino_bin:$PATH" \
+  TEST_STATE_DIR="$state_fallback" \
+  CRUST_DEV_ROOT="$ws_fallback" \
+  CRUST_DEV_BUILD_CMD="$tmp/bin/fake-build" \
+  CRUST_DEV_BIN="$tmp/bin/fake-app" \
+  CRUST_DEV_WATCHER=auto \
+  CRUST_DEV_POLL_INTERVAL=0.05 \
+  CRUST_DEV_DEBOUNCE=0 \
+  "$dev_watch" >"$tmp/fallback.log" 2>&1 &
+fb_pid=$!
+bg_pids+=("$fb_pid")
+
+wait_for_line_count "$state_fallback/app-runs" 1
+fb_pid1=$(awk 'NR == 1 { print $2 }' "$state_fallback/app-runs")
+wait_for_grep 'falling back to polling' "$tmp/fallback.log"
+kill -0 "$fb_pid1" 2>/dev/null || fail "app closed when inotifywait fell back to polling"
+
+printf 'fn main() { /* fb v2 */ }\n' >"$ws_fallback/crates/app/src/main.rs"
+wait_for_line_count "$state_fallback/app-runs" 2
+wait_for_pid_exit "$fb_pid1"
+stop_watcher_bounded "$fb_pid"
+
+forced_status=0
+PATH="$fake_ino_bin:$PATH" \
+  TEST_STATE_DIR="$state_fallback" \
+  CRUST_DEV_ROOT="$ws_fallback" \
+  CRUST_DEV_BUILD_CMD="$tmp/bin/fake-build" \
+  CRUST_DEV_BIN="$tmp/bin/fake-app" \
+  CRUST_DEV_WATCHER=inotify \
+  run_with_timeout 5 "$dev_watch" >"$tmp/forced-ino.log" 2>&1 || forced_status=$?
+[ "$forced_status" -ne 0 ] || fail "forced inotify mode should fail nonzero when inotifywait fails"
+
+# 8. Portable auto-mode polling works with BSD find (rejects -printf) and no inotifywait.
+bsd_bin="$tmp/bsd-bin"
+mkdir -p "$bsd_bin"
+real_find=$(command -v find)
+for tool in bash env stat sort grep tr cat awk sleep ps kill mktemp rm dirname wc; do
+  if tool_path=$(command -v "$tool"); then
+    ln -sf "$tool_path" "$bsd_bin/$tool"
+  fi
+done
+cat >"$tmp/bsd-find-src.sh" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [ "\$arg" = "-printf" ]; then
+    printf 'find: -printf: unknown primary or operator\n' >&2
+    exit 1
+  fi
+done
+exec "$real_find" "\$@"
+EOF
+write_exec "$bsd_bin/find" "$tmp/bsd-find-src.sh"
+
+bsd_state="$tmp/state-bsd"
+mkdir -p "$bsd_state"
+PATH="$bsd_bin" \
+  TEST_STATE_DIR="$bsd_state" \
+  CRUST_DEV_ROOT="$ws_fallback" \
+  CRUST_DEV_BUILD_CMD="$tmp/bin/fake-build" \
+  CRUST_DEV_BIN="$tmp/bin/fake-app" \
+  CRUST_DEV_WATCHER=auto \
+  CRUST_DEV_POLL_INTERVAL=0.05 \
+  CRUST_DEV_DEBOUNCE=0 \
+  "$dev_watch" >"$tmp/bsd.log" 2>&1 &
+bsd_pid=$!
+bg_pids+=("$bsd_pid")
+
+wait_for_line_count "$bsd_state/app-runs" 1
+printf 'fn main() { /* bsd v2 */ }\n' >"$ws_fallback/crates/app/src/main.rs"
+wait_for_line_count "$bsd_state/app-runs" 2
+stop_watcher_bounded "$bsd_pid"
+
+# 9. Cargo artifact resolution uses --message-format JSON executable (ignores stale target/debug/crust).
+cargo_bin_dir="$tmp/cargo-bin"
+ws_cargo="$tmp/ws-cargo"
+state_cargo="$tmp/state-cargo"
+custom_out_dir="$ws_cargo/custom-target/x86_64-unknown-linux-gnu/debug"
+mkdir -p "$cargo_bin_dir" "$ws_cargo/crates/app/src" "$ws_cargo/target/debug" "$custom_out_dir" "$state_cargo"
+printf 'fn main() {}\n' >"$ws_cargo/crates/app/src/main.rs"
+printf '[workspace]\n' >"$ws_cargo/Cargo.toml"
+
+cat >"$tmp/stale-app-src.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'WRONG_STALE_BINARY\n' >"${TEST_STATE_DIR:?}/wrong-app"
+exit 1
+EOF
+write_exec "$ws_cargo/target/debug/crust" "$tmp/stale-app-src.sh"
+write_exec "$custom_out_dir/crust" "$tmp/app-src.sh"
+
+cat >"$tmp/fake-cargo-src.sh" <<EOF
+#!/usr/bin/env bash
+printf '{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"crust"},"executable":"%s/crust","fresh":false}\n' "$custom_out_dir"
+EOF
+write_exec "$cargo_bin_dir/cargo" "$tmp/fake-cargo-src.sh"
+
+cargo_rc=0
+PATH="$cargo_bin_dir:$PATH" \
+  TEST_STATE_DIR="$state_cargo" \
+  FAKE_APP_EXIT=0 \
+  CRUST_DEV_ROOT="$ws_cargo" \
+  run_with_timeout 5 "$dev_watch" --once -- --from-cargo || cargo_rc=$?
+[ "$cargo_rc" -eq 0 ] || fail "custom cargo target resolution failed with $cargo_rc"
+[ ! -f "$state_cargo/wrong-app" ] || fail "launched stale target/debug/crust instead of cargo JSON artifact"
+grep -qx 'run-0 [0-9]\+ --from-cargo' "$state_cargo/app-runs" \
+  || fail "custom cargo JSON executable did not run with expected args"
+
+# 10. Real inotify smoke + mid-build edit test when inotifywait exists on host.
 if command -v inotifywait >/dev/null 2>&1; then
-  ino_state="$tmp/state-ino"
-  mkdir -p "$ino_state"
-  TEST_STATE_DIR="$ino_state" \
-    CRUST_DEV_ROOT="$fake_root" \
+  ws_ino="$tmp/ws-ino"
+  state_ino="$tmp/state-ino"
+  mkdir -p "$ws_ino/crates/app/src" "$state_ino"
+  src_ino="$ws_ino/crates/app/src/main.rs"
+  printf 'v1-ino\n' >"$src_ino"
+  printf '[workspace]\n' >"$ws_ino/Cargo.toml"
+  : >"$state_ino/hold-build"
+
+  TEST_STATE_DIR="$state_ino" \
+    TEST_SRC_FILE="$src_ino" \
+    BUILD_LOCK_HOLD=1 \
+    CRUST_DEV_ROOT="$ws_ino" \
     CRUST_DEV_BUILD_CMD="$tmp/bin/fake-build" \
     CRUST_DEV_BIN="$tmp/bin/fake-app" \
     CRUST_DEV_WATCHER=inotify \
@@ -198,17 +521,24 @@ if command -v inotifywait >/dev/null 2>&1; then
   ino_pid=$!
   bg_pids+=("$ino_pid")
 
-  wait_for_line_count "$ino_state/app-runs" 1
-  ino_pid1=$(awk 'NR == 1 { print $2 }' "$ino_state/app-runs")
+  wait_for_file "$state_ino/build-started"
   sleep 0.1
-  printf 'fn main() { let _v = 4; }\n' >"$fake_root/crates/app/src/main.rs"
-  wait_for_line_count "$ino_state/app-runs" 2
-  ino_pid2=$(awk 'NR == 2 { print $2 }' "$ino_state/app-runs")
-  wait_for_pid_exit "$ino_pid1"
+  printf 'v2-ino-during-build\n' >"$src_ino"
+  rm -f "$state_ino/hold-build"
 
-  kill -TERM "$ino_pid"
-  wait "$ino_pid"
+  wait_for_line_count "$state_ino/app-runs" 2
+  grep -qx 'v2-ino-during-build' "$state_ino/built-version-2" \
+    || fail "inotify watcher missed mid-build edit"
+  ino_pid2=$(awk 'NR == 2 { print $2 }' "$state_ino/app-runs")
+
+  sleep 0.1
+  printf 'v3-ino-after-idle\n' >"$src_ino"
+  wait_for_line_count "$state_ino/app-runs" 3
+  ino_pid3=$(awk 'NR == 3 { print $2 }' "$state_ino/app-runs")
   wait_for_pid_exit "$ino_pid2"
+
+  stop_watcher_bounded "$ino_pid"
+  wait_for_pid_exit "$ino_pid3"
 fi
 
 printf 'test-dev-watch: PASSED\n'
