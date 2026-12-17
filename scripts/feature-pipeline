@@ -23,7 +23,6 @@ Commands:
   sync-labels [--repo OWNER/NAME]
   start <issue> [--slug SLUG] [--wi WI-NNN] [--apply-label] [--scaffold] [--repo OWNER/NAME]
   status <issue> [--repo OWNER/NAME]
-  next-wi-id
   advance <issue> --to <stage> [--slug SLUG] [--reason TEXT] [--code-score N] [--spec-score N] [--repo OWNER/NAME]
   run <issue> --slug <slug> [--wi WI-NNN] [--code-score N] [--spec-score N] [--apply-label] [--repo OWNER/NAME]
   audit-labels [<issue> | --all] [--state open|all] [--repo OWNER/NAME]
@@ -471,7 +470,7 @@ require_open_issue() {
 
 require_wip_slot() {
   local issue=$1 repo=$2 rows row number state labels completed=0
-  rows=$("$gh_bin" issue list --repo "$repo" --state all --label feature-pipeline --limit 1000 \
+  rows=$("$gh_bin" issue list --repo "$repo" --state all --limit 1000 \
     --json number,labels,state --jq 'if length >= 1000 then error("WIP scan reached its bound") else .[] | select(any(.labels[].name; startswith("stage:"))) | "\(.number)|\(.state)|" + ([.labels[].name] | join(",")) end') ||
     die "cannot verify repository WIP=1 admission; no mutation performed" 1
   while IFS= read -r row; do
@@ -958,6 +957,9 @@ cmd_run() {
   [ "$stage_lines" = "stage:done" ] || require_open_issue "$issue" "$repo"
   read_checkpoint "$issue" "$repo"
   [ -z "$cp_slug" ] || [ "$cp_slug" = "$slug" ] || die "issue #$issue is already bound to slug '$cp_slug'" 1
+  if [ -z "$stage_lines" ]; then
+    require_wip_slot "$issue" "$repo"
+  fi
   sync_project_item "$issue" "$repo"
 
   if [ -z "$stage_lines" ]; then
@@ -1273,7 +1275,6 @@ main() {
     sync-labels) cmd_sync_labels "$@" ;;
     start) cmd_start "$@" ;;
     status) cmd_status "$@" ;;
-    next-wi-id) [ "$#" -eq 0 ] || die "next-wi-id takes no arguments" 2; next_wi_id ;;
     advance) cmd_advance "$@" ;;
     run) cmd_run "$@" ;;
     audit-labels) cmd_audit_labels "$@" ;;

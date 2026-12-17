@@ -18,7 +18,7 @@ from .forge import Forge
 from .process import Budget, Cancelled, run
 from .readiness import offline, Report
 from .worker import execute_worker, ROOT, verify_spec
-from .quality import (Quality, RevisionNeeded, SECRETS, remove_owned_containers,
+from .quality import (Quality, RevisionNeeded, SECRETS, remove_owned_build,
                       volume_names)
 
 
@@ -39,6 +39,7 @@ class Controller:
         self.partial_stage = None
         self.completed = False
         self.authorized = False
+        self.permissions = {}
         self.owner = uuid.uuid4().hex
         # Hook gates share the per-run caches that quality creates; close() removes both.
         self.volumes = volume_names(self.owner)
@@ -105,8 +106,7 @@ class Controller:
         actor = os.environ.get("FACTORY_ACTOR", os.environ.get("GITHUB_ACTOR", user.get("login", "")))
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?", actor):
             raise ValueError("triggering actor is not authorized")
-        permission = self.forge.api(f"collaborators/{actor}/permission")
-        if permission.get("permission") not in ("admin", "maintain", "write"):
+        if self.permission(actor) not in ("admin", "maintain", "write"):
             raise ValueError("triggering actor is not authorized; no factory mutation")
         value, scopes = self.forge.capabilities()
         if value.get("permissions", {}).get("push") is not True or "repo" not in scopes:
@@ -114,13 +114,15 @@ class Controller:
         self.authorized = True
         return actor
 
-    def pipeline(self, command, *args):
-        env = {**os.environ, "FACTORY_WORKTREE": str(self.checkout),
+    def pipeline_env(self):
+        return {**os.environ, "FACTORY_WORKTREE": str(self.checkout),
                "FACTORY_INTAKE_BIN": os.environ.get("FACTORY_INTAKE_BIN",
                                                     str(ROOT / "scripts/factory-intake")),
                "FACTORY_PROJECT_NUMBER": str(self.contract["project"])}
+
+    def pipeline(self, command, *args):
         self.call([self.pipeline_binary, command, str(self.issue_number), *args,
-                   "--repo", self.repository], env=env, inherit_lock=True,
+                   "--repo", self.repository], env=self.pipeline_env(), inherit_lock=True,
                   timeout=self.budget.remaining(self.policy["total_seconds"]))
 
     def stage(self):
@@ -158,6 +160,13 @@ class Controller:
             stream.write("\n")
         os.replace(path, self.report_path)
 
+    def permission(self, login):
+        # One run reads each collaborator's authority once; failures still raise.
+        if login not in self.permissions:
+            self.permissions[login] = self.forge.api(
+                f"collaborators/{login}/permission").get("permission")
+        return self.permissions[login]
+
     def trusted(self, comment):
         author = comment.get("user", {}).get("login", "")
         if author == "github-actions[bot]":
@@ -168,7 +177,7 @@ class Controller:
             return False
         # A failed permission lookup raises, so recovery fails closed instead of
         # treating an existing checkpoint as absent.
-        return self.forge.api(f"collaborators/{author}/permission").get("permission") in (
+        return self.permission(author) in (
             "admin", "maintain", "write")
 
     def merged_delivery_head(self, number, branch):
@@ -503,10 +512,7 @@ class Controller:
             return
         docker = os.environ.get("FACTORY_DOCKER_BIN", "docker")
         env = {key: value for key, value in os.environ.items() if key not in SECRETS}
-        remove_owned_containers(docker, self.owner, env=env)
-        code, _ = run([docker, "volume", "rm", "--force", *self.volumes], env=env, timeout=60)
-        if code:
-            raise ValueError("per-run build volume cleanup failed")
+        remove_owned_build(docker, self.owner, env=env)
         if self.checkout and self.completed:
             shutil.rmtree(self.checkout.parent)
 

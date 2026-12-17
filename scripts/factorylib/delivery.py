@@ -4,11 +4,12 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
+from subprocess import TimeoutExpired
 import time
+import uuid
 
 from .forge import completed_review
-from .quality import SECRETS
+from .quality import SECRETS, remove_owned_containers
 from .forge import Forge
 from .protection import required_checks
 from .process import run
@@ -20,6 +21,10 @@ CLOSING = re.compile(
     r"(?:https://github\.com/[\w.-]+/[\w.-]+/issues/\d+|(?:[\w.-]+/[\w.-]+)?#\d+)")
 HANDOFF = "- **Status**: `handoff`"
 DONE = "- **Status**: `done`"
+
+
+def delivery_marker(issue, kind):
+    return f"<!-- crust-factory-delivery:v1 issue={issue} kind={kind} -->"
 
 
 def finalized(body):
@@ -47,7 +52,7 @@ def verify_done(tree, repository, issue, slug, execute=None):
                          "--head", branch, "--base", "main", "--limit", "100",
                          "--json", "number,state,mergedAt,mergeCommit,headRefName,baseRefName,body,"
                          "isCrossRepository")
-        marker = f"<!-- crust-factory-delivery:v1 issue={issue} kind={kind} -->"
+        marker = delivery_marker(issue, kind)
         # Closed, unmerged PRs are abandoned attempts, matching delivery recovery.
         prs = [pr for pr in prs if marker in pr.get("body", "") and pr.get("state") != "CLOSED"
                and pr.get("isCrossRepository") is False]
@@ -67,11 +72,28 @@ def verify_done(tree, repository, issue, slug, execute=None):
     main = forge.api("branches/main")["commit"]["sha"]
     if code or head.strip() != main:
         raise ValueError("done requires strict validation of the current main checkout")
-    code, _ = (execute or run)([str(ROOT / "scripts/openspec"), "--tree", str(tree),
-                                "validate", "--all", "--strict", "--no-interactive"],
-                               cwd=tree, timeout=60, env=env)
-    if code:
-        raise ValueError("done requires strict OpenSpec validation of current main")
+    owner = env.get("RDC_OWNER") or uuid.uuid4().hex
+    owned = not env.get("RDC_OWNER")
+    env["RDC_OWNER"] = owner
+    failure = None
+    try:
+        code, _ = (execute or run)([str(ROOT / "scripts/openspec"), "--tree", str(tree),
+                                    "validate", "--all", "--strict", "--no-interactive"],
+                                   cwd=tree, timeout=60, env=env)
+        if code:
+            raise ValueError("done requires strict OpenSpec validation of current main")
+    except (OSError, ValueError, TimeoutExpired) as error:
+        failure = error
+    if owned:
+        try:
+            remove_owned_containers(os.environ.get("FACTORY_DOCKER_BIN", "docker"),
+                                    owner, env=env, execute=execute)
+        except (OSError, ValueError, TimeoutExpired) as error:
+            if failure:
+                raise ValueError(f"{failure}; validation cleanup also failed: {error}") from failure
+            raise
+    if failure:
+        raise failure
     local = list((Path(tree) / "factory/work-items").glob(f"WI-*-{slug}.md"))
     if len(local) != 1 or local[0].is_symlink():
         raise ValueError("done requires one work-item with this issue identity")
@@ -102,7 +124,7 @@ class Delivery:
     def prs(self, branch):
         values = self.c.forge.read("pr", "list", "--repo", self.c.repository, "--state", "all",
                                    "--head", branch, "--base", "main", "--limit", "100",
-                                   "--json", "number,title,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,state,"
+                                   "--json", "number,title,headRefName,headRefOid,baseRefName,isDraft,state,"
                                    "mergedAt,mergeCommit,body,url,isCrossRepository")
         if len(values) >= 100:
             raise ValueError("PR recovery exceeds bounded readback")
@@ -118,9 +140,8 @@ class Delivery:
 
     def openspec(self, *args):
         """Run the controller's OpenSpec launcher over the checkout, never the candidate's."""
-        configured = os.environ.get("FACTORY_OPENSPEC_BIN")
-        argv = [configured] if configured else [str(ROOT / "scripts/openspec"), "--tree", str(self.c.checkout)]
-        self.c.call([*argv, *args], cwd=self.c.checkout, env=self.c.clean_env())
+        self.c.call([str(ROOT / "scripts/openspec"), "--tree", str(self.c.checkout), *args],
+                    cwd=self.c.checkout, env=self.c.clean_env())
 
     def strict(self):
         self.openspec("validate", "--all", "--strict", "--no-interactive")
@@ -152,7 +173,7 @@ class Delivery:
             self.c.commit(f"docs(factory): archive issue-{self.c.issue_number} for handoff")
 
     def require_delivery_marker(self, pr, kind):
-        marker = f"<!-- crust-factory-delivery:v1 issue={self.c.issue_number} kind={kind} -->"
+        marker = delivery_marker(self.c.issue_number, kind)
         if marker not in (pr.get("body") or ""):
             raise ValueError(f"merged {kind} PR is missing its factory delivery marker")
 
@@ -178,7 +199,7 @@ class Delivery:
         else:
             body = (f"Factory {kind} for #{self.c.issue_number}.\n\n"
                     f"Work item: {self.c.state['work_item']}\n"
-                    f"<!-- crust-factory-delivery:v1 issue={self.c.issue_number} kind={kind} -->\n"
+                    f"{delivery_marker(self.c.issue_number, kind)}\n"
                     "The issue stays open until implementation and metadata merges are verified.\n")
             self.forge("pr", "create", "--head", branch, "--base", "main",
                        "--title", f"chore(factory): {kind} issue-{self.c.issue_number}", "--body", body)
@@ -186,7 +207,7 @@ class Delivery:
             if len(found) != 1:
                 raise ValueError("PR creation readback failed; resume the same branch")
             value = found[0]
-        marker = f"<!-- crust-factory-delivery:v1 issue={self.c.issue_number} kind={kind} -->"
+        marker = delivery_marker(self.c.issue_number, kind)
         body = value.get("body") or ""
         if marker not in body or CLOSING.search(body):
             # Existing authorized handoff PRs are adopted without keeping an early closing reference.
@@ -404,10 +425,7 @@ class Delivery:
             value = c.forge.read("issue", "view", str(c.issue_number), "--repo", c.repository, "--json", "state")
         if value.get("state") != "CLOSED":
             raise ValueError("issue closure readback failed; code and metadata remain delivered")
-        env = {**os.environ, "FACTORY_WORKTREE": str(c.checkout),
-               "FACTORY_INTAKE_BIN": os.environ.get("FACTORY_INTAKE_BIN",
-                                                   str(ROOT / "scripts/factory-intake")),
-               "FACTORY_PROJECT_NUMBER": str(c.contract["project"])}
+        env = c.pipeline_env()
         c.call([c.pipeline_binary, "audit-labels", str(c.issue_number), "--state", "all",
                 "--repo", c.repository], env=env)
         owner = c.repository.split("/")[0]

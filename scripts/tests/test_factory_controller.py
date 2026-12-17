@@ -129,9 +129,9 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
                         FACTORY_OPENSPEC_BIN=str(openspec),
                         FACTORY_PREFLIGHT_CMD=str(preflight))
 
-    def controller(self):
+    def controller(self, timeout=15):
         return subprocess.run(["python3", "-B", str(HARNESS), "1001"],
-                              env=self.env, capture_output=True, text=True, timeout=15)
+                              env=self.env, capture_output=True, text=True, timeout=timeout)
 
     def controller_children_reuse_both_inherited_factory_locks(self):
         runtime = self.directory / "runtime"

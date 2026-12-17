@@ -65,7 +65,7 @@
   Coverage includes concurrent same-issue and repository-wide admission,
   inherited issue/repository locks, audited WIP=1 closeout, the real jq scan
   bound, sequential identifiers beyond WI-999, and terminal replay.
-- Python factory suite: 83 tests, 82 passed and one opt-in container smoke
+- Python factory suite: 85 tests, 84 passed and one opt-in container smoke
   skipped in the default run. Review regressions cover trusted launchers and
   gate controls, base-bound review, recovered delivery markers, partial
   score/handoff transitions, strict standalone done validation, closeout audit
@@ -76,6 +76,9 @@
   PRs, and the independent review gate; regression fixtures reject unsupported
   fields, folded indentation, parallel delivery, and draft defaults.
 - Five owned-process cancellation/deadline cases ran five times: all 25 passed.
+- The persisted revision-budget loop, total-deadline, standalone worker
+  cancellation, and inherited-lock cases ran five more times with the pipeline
+  suite after the latest review fixes: every run passed.
 - Full pinned-container gate printed `gate: PASSED, every step ran`; Rust tests
   all 224 passed and line coverage was 96.15%, above the unchanged 90% floor.
 - Strict OpenSpec validation and `scripts/factory-intake harden-factory-autonomy`

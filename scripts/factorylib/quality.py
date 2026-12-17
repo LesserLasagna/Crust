@@ -11,7 +11,7 @@ import re
 import uuid
 
 from .contract import fields, read_contract
-from .evidence import IDENTITY, identity, load_result, validate_result
+from .evidence import IDENTITY, RESULT_BYTES, identity, load_result, validate_result
 from .process import Budget, run
 from .worker import ROOT, execute_worker
 
@@ -32,22 +32,31 @@ def volume_names(owner):
     return [f"crust-factory-cargo-{owner}", f"crust-factory-target-{owner}"]
 
 
-def remove_owned_containers(docker, owner, env=None):
+def remove_owned_containers(docker, owner, env=None, execute=None):
+    execute = execute or run
     if not re.fullmatch(r"[a-f0-9]{32}", owner):
         raise ValueError("invalid owned-container cleanup identity")
     label = f"label=crust.factory.run={owner}"
-    code, output = run([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)
+    code, output = execute([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)
     ids = output.split()
     if code or len(ids) > 100 or any(not re.fullmatch(r"[a-f0-9]{12,64}", value) for value in ids):
         raise ValueError("owned build-container cleanup readback failed")
     if not ids:
         return
-    code, _ = run([docker, "rm", "--force", *ids], env=env, timeout=15)
+    code, _ = execute([docker, "rm", "--force", *ids], env=env, timeout=15)
     if code:
         raise ValueError("owned build-container cleanup failed")
-    code, output = run([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)
+    code, output = execute([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)
     if code or output.strip():
         raise ValueError("owned build containers remain after cleanup")
+
+
+def remove_owned_build(docker, owner, env=None):
+    remove_owned_containers(docker, owner, env=env)
+    code, _ = run([docker, "volume", "rm", "--force", *volume_names(owner)],
+                  env=env, timeout=60)
+    if code:
+        raise ValueError("per-run build volume cleanup failed")
 
 
 def evidence_root():
@@ -121,7 +130,7 @@ class Quality:
         path = self.path(name)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         encoded = (json.dumps(value, allow_nan=False) + "\n").encode("utf-8")
-        if len(encoded) > 65536:
+        if len(encoded) > RESULT_BYTES:
             raise ValueError("persisted quality result exceeds 64 KiB")
         descriptor, temporary = tempfile.mkstemp(dir=path.parent)
         with os.fdopen(descriptor, "wb") as stream:
@@ -187,10 +196,7 @@ class Quality:
         cleanup_failure = None
         docker = os.environ.get("FACTORY_DOCKER_BIN", "docker")
         try:
-            remove_owned_containers(docker, run_id, env=env)
-            cleanup, _ = run([docker, "volume", "rm", "--force", *volumes], env=env, timeout=60)
-            if cleanup:
-                raise ValueError("per-run gate volume cleanup failed")
+            remove_owned_build(docker, run_id, env=env)
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             cleanup_failure = error
         finally:
