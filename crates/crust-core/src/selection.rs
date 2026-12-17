@@ -264,6 +264,12 @@ impl Canvas {
             return None;
         }
 
+        if rect.x == 0 && rect.y == 0 && rect.width == self.width() && rect.height == self.height()
+        {
+            return SelectionBuffer::from_rgba(rect.width, rect.height, self.as_rgba().to_vec())
+                .ok();
+        }
+
         let byte_len = Self::checked_byte_len(rect.width, rect.height).ok()?;
         let mut pixels = vec![0_u8; byte_len];
 
