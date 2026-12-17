@@ -75,8 +75,9 @@ test-release-health:
     scripts/test-release-health
 
 # Run Crust in dev mode with auto-rebuild and relaunch on source changes.
+[positional-arguments]
 dev *args:
-    scripts/dev-watch {{ args }}
+    scripts/dev-watch "$@"
 
 # Run the offline Sentry-to-GitHub issue sync test suite.
 test-sentry-issues:
