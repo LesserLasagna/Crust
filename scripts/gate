@@ -42,7 +42,19 @@ case "$mode" in
     ;;
 esac
 
-target=${CARGO_TARGET_DIR:-target}
+target=${CARGO_TARGET_DIR:-}
+if [ -z "$target" ]; then
+  if ! command -v cargo >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+    printf 'gate: INCOMPLETE, target-dir requires cargo and jq. Not green.\n' >&2
+    exit 3
+  fi
+  # Cargo also accepts target paths from configuration and CARGO_BUILD_TARGET_DIR.
+  target=$(cargo metadata --locked --offline --no-deps --format-version 1 \
+    | jq -er '.target_directory | select(type == "string" and length > 0)') || {
+    printf 'gate: could not resolve Cargo target directory\n' >&2
+    exit 1
+  }
+fi
 coverage_min=${GATE_COVERAGE_MIN:-90}
 case "$coverage_min" in
   '' | *[!0-9.]*)
@@ -56,7 +68,7 @@ esac
 if [ -z "${GATE_LOCKED:-}" ]; then
   mkdir -p "$target"
   export GATE_LOCKED=1
-  exec flock -w "${GATE_LOCK_WAIT:-1800}" "$target/.gate.lock" "$0" "$@"
+  exec flock -w "${GATE_LOCK_WAIT:-1800}" "$target/.gate.lock" "$PWD/scripts/gate" "$@"
 fi
 
 reports=${GATE_REPORTS_DIR:-$target/gate-reports}
