@@ -33,5 +33,5 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 
 #### Scenario: Grid never reaches canvas pixels or PNG output
 - GIVEN a canvas with edits at zoom `8.0`
-- WHEN the grid is toggled on, a frame is rendered, and the document is saved as PNG
-- THEN canvas bytes, `display_rgba()`, history depth, and dirty state equal their values before the toggle and the reloaded PNG pixels equal the canvas pixels
+- WHEN the grid is toggled on and a frame is rendered, and then the document is saved as PNG
+- THEN canvas bytes, `display_rgba()`, history depth, and dirty state after toggling and rendering equal their values before the toggle, and the reloaded PNG pixels equal the canvas pixels

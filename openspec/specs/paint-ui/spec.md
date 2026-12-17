@@ -282,8 +282,8 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 
 #### Scenario: Grid never reaches canvas pixels or PNG output
 - GIVEN a canvas with edits at zoom `8.0`
-- WHEN the grid is toggled on, a frame is rendered, and the document is saved as PNG
-- THEN canvas bytes, `display_rgba()`, history depth, and dirty state equal their values before the toggle and the reloaded PNG pixels equal the canvas pixels
+- WHEN the grid is toggled on and a frame is rendered, and then the document is saved as PNG
+- THEN canvas bytes, `display_rgba()`, history depth, and dirty state after toggling and rendering equal their values before the toggle, and the reloaded PNG pixels equal the canvas pixels
 
 ### Requirement: Menu Bar and Dropdown Item Hover Highlight
 `crust-app` SHALL highlight hovered menu bar headers and dropdown menu items with `SURFACE_HOVER` (`#3a415c`, distinct from `GROUND` and `PANEL`), an `ACCENT_LAVENDER` hover stroke, and `TEXT` foreground, and render active `widgets.open` headers with `SURFACE_HOVER` weak fill and `ACCENT_LAVENDER` border.
