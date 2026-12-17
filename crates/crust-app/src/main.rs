@@ -1,8 +1,11 @@
 //! Desktop GUI entry point for Crust.
 
+#[cfg(not(target_arch = "wasm32"))]
 use crust_app::PaintApp;
+#[cfg(not(target_arch = "wasm32"))]
 use eframe::egui;
 
+#[cfg(not(target_arch = "wasm32"))]
 fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -16,7 +19,8 @@ fn native_options() -> eframe::NativeOptions {
     }
 }
 
-fn main() -> eframe::Result {
+#[cfg(not(target_arch = "wasm32"))]
+fn run() -> eframe::Result {
     crust_app::telemetry::initialize();
     let result = crust_app::telemetry::run(|| {
         eframe::run_native(
@@ -29,13 +33,20 @@ fn main() -> eframe::Result {
     result
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn main() -> eframe::Result {
+    run()
+}
+
+#[cfg(all(target_arch = "wasm32", not(test)))]
+fn main() {}
+
 #[cfg(test)]
 mod tests {
-    use super::native_options;
-
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn native_options_sets_viewport_sizes() {
-        let opts = native_options();
+        let opts = super::native_options();
         assert_eq!(opts.viewport.title.as_deref(), Some("Untitled - Crust"));
         assert!(!opts.clipboard_shortcuts);
     }

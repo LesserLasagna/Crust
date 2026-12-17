@@ -1,7 +1,5 @@
 use std::cell::RefCell;
-use std::io::Write;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
 
 use crust_core::{Canvas, Color, Point, SelectionBuffer, Tool};
 
@@ -252,60 +250,69 @@ fn failed_cut_preserves_warning_and_pastes_local_cut_over_stale_os_image() {
     assert_eq!(state.canvas.get_pixel(1, 1), Some(Color::RED));
 }
 
-#[derive(Clone, Default)]
-struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+#[cfg(not(target_arch = "wasm32"))]
+mod log_redaction_tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
 
-struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+    use super::{ClipboardSync, SharedFakeClipboard, small_state};
 
-impl Write for BufferWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .map_err(|_| std::io::Error::other("poisoned log mutex"))?
-            .extend_from_slice(buf);
-        Ok(buf.len())
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for BufferWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| std::io::Error::other("poisoned log mutex"))?
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = BufferWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            BufferWriter(Arc::clone(&self.0))
+        }
     }
-}
 
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
-    type Writer = BufferWriter;
+    #[test]
+    fn clipboard_warnings_do_not_log_backend_error_strings() {
+        let mut state = small_state(2, 2);
+        let clip =
+            SharedFakeClipboard::with_get(Err("SECRET_BACKEND_ERROR_TOKEN_98765".to_owned()));
+        clip.set_write_error(Some("SECRET_BACKEND_ERROR_TOKEN_98765".to_owned()));
+        state.set_clipboard_backend(Box::new(clip));
 
-    fn make_writer(&'a self) -> Self::Writer {
-        BufferWriter(Arc::clone(&self.0))
+        let sink = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        tracing::dispatcher::with_default(&dispatch, || {
+            state.copy_selection();
+            state.clipboard = None;
+            state.clipboard_sync = ClipboardSync::Synced;
+            state.paste_selection();
+            let _ = state.read_clipboard_text();
+        });
+
+        let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+        assert!(logs.contains("clipboard write failed"), "logs={logs}");
+        assert!(logs.contains("clipboard read failed"), "logs={logs}");
+        assert!(
+            !logs.contains("SECRET_BACKEND_ERROR_TOKEN_98765"),
+            "logs leaked backend error string: {logs}"
+        );
     }
-}
-
-#[test]
-fn clipboard_warnings_do_not_log_backend_error_strings() {
-    let mut state = small_state(2, 2);
-    let clip = SharedFakeClipboard::with_get(Err("SECRET_BACKEND_ERROR_TOKEN_98765".to_owned()));
-    clip.set_write_error(Some("SECRET_BACKEND_ERROR_TOKEN_98765".to_owned()));
-    state.set_clipboard_backend(Box::new(clip));
-
-    let sink = LogBuffer::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(sink.clone())
-        .with_ansi(false)
-        .finish();
-    let dispatch = tracing::Dispatch::new(subscriber);
-
-    tracing::dispatcher::with_default(&dispatch, || {
-        state.copy_selection();
-        state.clipboard = None;
-        state.clipboard_sync = ClipboardSync::Synced;
-        state.paste_selection();
-        let _ = state.read_clipboard_text();
-    });
-
-    let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
-    assert!(logs.contains("clipboard write failed"), "logs={logs}");
-    assert!(logs.contains("clipboard read failed"), "logs={logs}");
-    assert!(
-        !logs.contains("SECRET_BACKEND_ERROR_TOKEN_98765"),
-        "logs leaked backend error string: {logs}"
-    );
 }
