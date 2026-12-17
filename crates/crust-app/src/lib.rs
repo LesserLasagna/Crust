@@ -2,6 +2,7 @@
 
 mod analytics;
 mod app;
+pub mod clipboard;
 pub mod flags;
 mod logging;
 mod state;

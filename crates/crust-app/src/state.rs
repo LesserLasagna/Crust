@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use crate::clipboard::{ImageClipboard, NoopClipboard};
 use crate::telemetry::{self, Event};
 use crust_core::{
     Canvas, Color, DEFAULT_FONT_SIZE, History, Point, SelectionBuffer, SelectionRect, StrokeStyle,
@@ -305,6 +306,17 @@ pub(crate) const fn tool_label(tool: Tool) -> &'static str {
     }
 }
 
+/// Whether the in-app clipboard matches the OS clipboard or diverged on a failed write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) enum ClipboardSync {
+    Synced,
+    LocalOnly,
+}
+
 /// Complete testable state for the Crust paint application.
 #[derive(Debug)]
 #[expect(
@@ -342,6 +354,12 @@ pub(crate) struct PaintAppState {
     pub(crate) selection: Option<ActiveSelection>,
     /// In-app RGBA8 clipboard buffer populated by `Copy` / `Cut`.
     pub(crate) clipboard: Option<SelectionBuffer>,
+    /// Tracks whether the latest in-app `Copy`/`Cut` failed to sync to the OS clipboard.
+    pub(crate) clipboard_sync: ClipboardSync,
+    /// OS system clipboard backend (no-op in headless tests).
+    system_clipboard: Box<dyn ImageClipboard>,
+    /// Active GPU max texture side reported by `egui` (used to reject unsupported pastes).
+    max_texture_side: Option<u32>,
     /// Whether the GPU canvas texture needs re-upload.
     pub(crate) texture_dirty: bool,
     /// Set to `true` when the user triggers Quit.
@@ -396,6 +414,9 @@ impl PaintAppState {
             drag: None,
             selection: None,
             clipboard: None,
+            clipboard_sync: ClipboardSync::Synced,
+            system_clipboard: Box::new(NoopClipboard),
+            max_texture_side: None,
             texture_dirty: true,
             should_quit: false,
             constrain_shapes: false,
@@ -872,21 +893,6 @@ impl PaintAppState {
         "Committed selection".clone_into(&mut self.status_message);
     }
 
-    /// Copies the active selection (or floating patch) into the in-app clipboard.
-    pub(crate) fn copy_selection(&mut self) {
-        let Some(active) = &self.selection else {
-            return;
-        };
-        let copied = match &active.floating {
-            Some(floating) => Some(floating.patch.clone()),
-            None => self.canvas.copy_region(active.bounds),
-        };
-        if let Some(patch) = copied {
-            self.clipboard = Some(patch);
-            "Copied selection".clone_into(&mut self.status_message);
-        }
-    }
-
     /// Deletes the active selection: fills stationary bounds with `secondary_color` (undoable),
     /// records pre-move history for lifted moves, or discards uncommitted pastes.
     pub(crate) fn delete_selection(&mut self) {
@@ -907,50 +913,6 @@ impl PaintAppState {
         }
         self.texture_dirty = true;
         "Deleted selection".clone_into(&mut self.status_message);
-    }
-
-    /// Copies the active selection into the clipboard and deletes it from the canvas.
-    pub(crate) fn cut_selection(&mut self) {
-        if self.selection.is_none() {
-            return;
-        }
-        self.copy_selection();
-        self.delete_selection();
-        "Cut selection".clone_into(&mut self.status_message);
-    }
-
-    /// Pastes the in-app clipboard as a floating selection at `(0, 0)` ready to position.
-    pub(crate) fn paste_selection(&mut self) {
-        let Some(patch) = self.clipboard.clone() else {
-            return;
-        };
-        self.cancel_stroke();
-        self.commit_floating_selection();
-        let Ok(pw) = i32::try_from(patch.width()) else {
-            return;
-        };
-        let Ok(ph) = i32::try_from(patch.height()) else {
-            return;
-        };
-        let Some(bounds) = SelectionRect::from_points_clamped(
-            Point::new(0, 0),
-            Point::new(pw - 1, ph - 1),
-            self.canvas.width(),
-            self.canvas.height(),
-        ) else {
-            return;
-        };
-        self.tool = Tool::Select;
-        self.selection = Some(ActiveSelection {
-            bounds,
-            floating: Some(FloatingSelection {
-                origin_snapshot: None,
-                patch,
-                offset: Point::new(0, 0),
-            }),
-        });
-        self.texture_dirty = true;
-        "Pasted selection".clone_into(&mut self.status_message);
     }
 
     /// Crops the canvas to the active selection (committing floating pixels if present)
@@ -1076,8 +1038,18 @@ impl PaintAppState {
 
     /// Redoes the most recently undone edit, returning `true` if state changed.
     pub(crate) fn redo(&mut self) -> bool {
+        if !self.history.can_redo() {
+            return false;
+        }
         self.cancel_stroke();
-        self.selection = None;
+        if let Some(origin) = self
+            .selection
+            .take()
+            .and_then(|s| s.floating)
+            .and_then(|f| f.origin_snapshot)
+        {
+            self.canvas = origin;
+        }
         if self.history.redo(&mut self.canvas) {
             self.texture_dirty = true;
             "Redid edit".clone_into(&mut self.status_message);
@@ -1449,6 +1421,7 @@ impl PaintAppState {
     }
 }
 
+mod clipboard;
 mod constrain;
 mod formatting;
 #[cfg(test)]
