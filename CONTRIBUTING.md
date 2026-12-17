@@ -49,7 +49,7 @@ Crust ships work through a declarative software factory ([factory/factory.yaml](
 
 ### Mandatory Issue Label Taxonomy
 
-Every GitHub issue in `LesserLasagna/Crust` is checked on creation and label changes by [.github/workflows/feature-pipeline.yml](.github/workflows/feature-pipeline.yml) (`scripts/feature-pipeline audit-labels`). Issues **must** carry at least one **Priority**, one **Type**, and one **Area** label:
+Every GitHub issue in `LesserLasagna/Crust` is checked on creation and label changes by [.github/workflows/feature-pipeline.yml](.github/workflows/feature-pipeline.yml) (`scripts/feature-pipeline audit-labels`). Issues **must** carry **exactly one Priority**, **exactly one Type**, and **at least one Area** label:
 
 | Category | Required? | Valid Labels | Purpose |
 | --- | --- | --- | --- |
@@ -57,7 +57,7 @@ Every GitHub issue in `LesserLasagna/Crust` is checked on creation and label cha
 | **Type** | 1 required | `type: feature`, `type: bug`, `type: chore`, `type: docs`, `type: incident` | Classifies the work item |
 | **Area** | >= 1 required | `area: core`, `area: ui`, `area: io`, `area: ci`, `area: deps`, `area: telemetry` | Identifies affected subsystems |
 | **Trigger** | Opt-in | `feature-pipeline` | Dispatches the issue into the automated factory pipeline |
-| **Stage** | Managed | `stage:triage`, `stage:spec`, `stage:implement`, `stage:score`, `stage:handoff`, `stage:done`, `stage:blocked` | Tracks factory board state (`audit-labels` enforces valid combinations) |
+| **Stage** | Managed | `stage:triage`, `stage:spec`, `stage:implement`, `stage:score`, `stage:handoff`, `stage:done`, `stage:blocked` | Tracks factory board state (transitions managed and validated by `start` and `advance`) |
 
 > **Important:** Do **not** add the `feature-pipeline` label when filing an unprioritized backlog idea unless you want the automated factory pipeline (`board-intake` + `droid-pipeline`) to pick it up immediately.
 
@@ -146,11 +146,11 @@ If an item cannot proceed (missing upstream dependency or decision), move it to 
 #### `feature-pipeline` CLI Reference
 
 ```sh
-scripts/feature-pipeline sync-labels
-scripts/feature-pipeline status <issue>
+scripts/feature-pipeline sync-labels [--repo OWNER/NAME]
+scripts/feature-pipeline status <issue> [--repo OWNER/NAME]
 scripts/feature-pipeline start <issue> [--slug SLUG] [--wi WI-NNN] [--apply-label] [--scaffold]
-scripts/feature-pipeline advance <issue> --to <stage> [--slug SLUG] [--reason TEXT]
-scripts/feature-pipeline audit-labels --all --state open
+scripts/feature-pipeline advance <issue> --to <stage> [--slug SLUG] [--reason TEXT] [--code-score N] [--spec-score N]
+scripts/feature-pipeline audit-labels [<issue> | --all] [--state open|all]
 scripts/feature-pipeline audit-project
 ```
 
