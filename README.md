@@ -29,6 +29,14 @@ scripts/in-container just preflight
 scripts/in-container just gate
 scripts/openspec validate --all --strict --no-interactive
 scripts/test-feature-pipeline
+scripts/test-dev-watch
+```
+
+Run Crust in dev mode (auto-rebuilds and relaunches on source changes, keeping
+the open window alive if a compile fails):
+
+```sh
+just dev
 ```
 
 Manage label-triggered factory issues (`feature-pipeline` -> `stage:triage`
