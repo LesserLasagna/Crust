@@ -500,4 +500,14 @@ miss_oapi_rc=0
 grep -q 'openapi/crust-api.yaml' "$tmp/miss-oapi.err" \
   || fail "missing required OpenAPI diagnostic"
 
+# 12. Fallback stdlib YAML validator handles block scalars (apostrophes) and rejects bad $ref without PyYAML.
+mkdir -p "$tmp/noyaml"
+printf 'raise ImportError("no pyyaml")\n' >"$tmp/noyaml/yaml.py"
+PYTHONPATH="$tmp/noyaml${PYTHONPATH:+:$PYTHONPATH}" "$real_checker" cross-specs >/dev/null \
+  || fail "no-PyYAML fallback failed on real repository specs and openapi/crust-api.yaml"
+PYTHONPATH="$tmp/noyaml${PYTHONPATH:+:$PYTHONPATH}" \
+  "$git_root/scripts/check-spec-first" pr-diff --base main --head feat-openapi-bad-broken-ref >/dev/null 2>"$tmp/noyaml-ref.err" && fail "no-PyYAML fallback accepted broken OpenAPI ref"
+grep -q 'openapi/crust-api.yaml' "$tmp/noyaml-ref.err" \
+  || fail "no-PyYAML fallback missing broken-ref diagnostic"
+
 printf 'test-spec-first: PASSED\n'
