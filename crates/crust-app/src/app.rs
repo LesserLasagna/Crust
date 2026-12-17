@@ -8,6 +8,7 @@ use crate::state::{ActiveModal, PaintAppState, PendingAction, PointerButton, Sho
 use crate::theme;
 
 mod chrome;
+mod pixel_grid;
 mod pixel_icons;
 mod text_overlay;
 
@@ -261,6 +262,9 @@ impl PaintApp {
                 if i.key_pressed(egui::Key::Num0) {
                     return Some(ShortcutCommand::ResetZoom);
                 }
+                if i.key_pressed(egui::Key::G) {
+                    return Some(ShortcutCommand::TogglePixelGrid);
+                }
                 return None;
             }
 
@@ -417,6 +421,12 @@ impl PaintApp {
             }
             if ui.button("Reset Zoom 100% (Ctrl+0)").clicked() {
                 self.state.reset_zoom();
+                ui.close();
+            }
+            ui.separator();
+            let mut show_grid = self.state.show_pixel_grid;
+            if ui.checkbox(&mut show_grid, "Pixel Grid (Ctrl+G)").changed() {
+                self.state.toggle_pixel_grid();
                 ui.close();
             }
         });
@@ -649,6 +659,15 @@ impl PaintApp {
                             rect,
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                             egui::Color32::WHITE,
+                        );
+                    }
+                    if self.state.pixel_grid_visible() {
+                        pixel_grid::paint_pixel_grid(
+                            &painter,
+                            rect,
+                            self.state.zoom,
+                            self.state.canvas.width(),
+                            self.state.canvas.height(),
                         );
                     }
                     ui.painter().rect_stroke(
@@ -1345,5 +1364,49 @@ mod tests {
         assert_eq!(app.state.pending_after_save, Some(PendingAction::NewCanvas));
         run_frame(&ctx, &mut app, egui::RawInput::default());
         assert_eq!(app.last_modal_kind, OpenModalKind::SaveAsPath);
+    }
+
+    fn grid_line_count(ctx: &egui::Context, app: &mut PaintApp) -> usize {
+        let mut output = ctx.run_ui(viewport_input(Vec::new()), |ui| app.render_ui(ui));
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .filter(|clipped| {
+                matches!(
+                    &clipped.shape,
+                    egui::Shape::LineSegment { stroke, .. } if stroke.color == crate::theme::PIXEL_GRID
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn headless_ctrl_g_toggles_the_grid_drawn_only_at_high_zoom() {
+        let ctx = egui::Context::default();
+        let mut app = PaintApp::new();
+        app.state.set_zoom(4.0);
+        assert_eq!(grid_line_count(&ctx, &mut app), 0);
+
+        run_frame(&ctx, &mut app, key_press(egui::Key::G, true, false));
+        assert!(app.state.show_pixel_grid);
+        assert_eq!(app.state.tool, Tool::Pencil);
+        let canvas_before = app.state.canvas.as_rgba().to_vec();
+        assert!(grid_line_count(&ctx, &mut app) > 0);
+        assert_eq!(app.state.canvas.as_rgba(), canvas_before.as_slice());
+        assert!(!app.state.canvas.is_dirty());
+
+        app.state.set_zoom(2.0);
+        assert_eq!(grid_line_count(&ctx, &mut app), 0);
+
+        app.state.open_resize_modal();
+        run_frame(&ctx, &mut app, key_press(egui::Key::G, true, false));
+        assert!(app.state.show_pixel_grid);
+        run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
+
+        run_frame(&ctx, &mut app, key_press(egui::Key::G, true, false));
+        assert!(!app.state.show_pixel_grid);
+        app.state.set_zoom(16.0);
+        assert_eq!(grid_line_count(&ctx, &mut app), 0);
     }
 }

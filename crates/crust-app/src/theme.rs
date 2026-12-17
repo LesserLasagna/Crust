@@ -119,6 +119,15 @@ pub(crate) const RADIUS_MODAL: u8 = 8;
 )]
 pub(crate) const HAIRLINE_WIDTH: f32 = 1.0;
 
+/// Translucent `TEXT_SECONDARY` (`#a6aab9` at 50% alpha) for the pixel grid overlay,
+/// visible over both light and dark canvas pixels.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) const PIXEL_GRID: egui::Color32 =
+    egui::Color32::from_rgba_premultiplied(0x53, 0x55, 0x5d, 0x80);
+
 /// Returns the standard `1px` violet hairline stroke.
 #[must_use]
 #[expect(
@@ -305,9 +314,10 @@ mod tests {
 
     use super::{
         ACCENT_CORAL, ACCENT_LAVENDER, BORDER_SUBTLE, BORDER_VIOLET, GROUND, HAIRLINE_WIDTH, PANEL,
-        RADIUS_FRAME, RADIUS_MODAL, SPARK, STATUS_ERROR, STATUS_LIVE, STATUS_WAITING, STEEL, TEXT,
-        TEXT_SECONDARY, VIEWPORT, apply_forge_theme, forge_visuals, ground_panel_frame,
-        hairline_stroke, modal_frame, side_panel_frame, subtle_stroke, viewport_panel_frame,
+        PIXEL_GRID, RADIUS_FRAME, RADIUS_MODAL, SPARK, STATUS_ERROR, STATUS_LIVE, STATUS_WAITING,
+        STEEL, TEXT, TEXT_SECONDARY, VIEWPORT, apply_forge_theme, forge_visuals,
+        ground_panel_frame, hairline_stroke, modal_frame, side_panel_frame, subtle_stroke,
+        viewport_panel_frame,
     };
 
     #[test]
@@ -330,6 +340,10 @@ mod tests {
         assert_eq!(STATUS_LIVE, egui::Color32::from_rgb(0xe1, 0xe4, 0x9e));
         assert_eq!(STATUS_WAITING, egui::Color32::from_rgb(0xff, 0xa4, 0x4e));
         assert_eq!(STATUS_ERROR, egui::Color32::from_rgb(0xff, 0x7a, 0x73));
+        assert_eq!(
+            PIXEL_GRID,
+            egui::Color32::from_rgba_unmultiplied(0xa6, 0xaa, 0xb9, 0x80)
+        );
 
         assert_eq!(RADIUS_FRAME, 4);
         assert_eq!(RADIUS_MODAL, 8);

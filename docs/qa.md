@@ -32,6 +32,9 @@ development environment. The isolated gate container has no display.
    live preview. Press Enter: the text appears in the primary color and one
    undo removes it. Place another text and press Escape: nothing changes.
 5. Zoom in and out. Check that the pointer still paints the expected pixel.
+   Press Ctrl+G (or View -> Pixel Grid): at 400% and above, thin lines
+   appear between canvas pixels; at 200% they disappear. Save with the grid
+   on and check that the PNG has no grid lines.
 6. Save to a temporary PNG, open it, and compare the drawing.
 7. Open a missing or invalid PNG. Check the error and cancel the dialog.
 8. Create a new canvas and resize it. Try zero and nonnumeric dimensions.
