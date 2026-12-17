@@ -306,6 +306,17 @@ pub(crate) const fn tool_label(tool: Tool) -> &'static str {
     }
 }
 
+/// Whether the in-app clipboard matches the OS clipboard or diverged on a failed write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) enum ClipboardSync {
+    Synced,
+    LocalOnly,
+}
+
 /// Complete testable state for the Crust paint application.
 #[derive(Debug)]
 #[expect(
@@ -343,8 +354,12 @@ pub(crate) struct PaintAppState {
     pub(crate) selection: Option<ActiveSelection>,
     /// In-app RGBA8 clipboard buffer populated by `Copy` / `Cut`.
     pub(crate) clipboard: Option<SelectionBuffer>,
+    /// Tracks whether the latest in-app `Copy`/`Cut` failed to sync to the OS clipboard.
+    pub(crate) clipboard_sync: ClipboardSync,
     /// OS system clipboard backend (no-op in headless tests).
     system_clipboard: Box<dyn ImageClipboard>,
+    /// Active GPU max texture side reported by `egui` (used to reject unsupported pastes).
+    max_texture_side: Option<u32>,
     /// Whether the GPU canvas texture needs re-upload.
     pub(crate) texture_dirty: bool,
     /// Set to `true` when the user triggers Quit.
@@ -399,7 +414,9 @@ impl PaintAppState {
             drag: None,
             selection: None,
             clipboard: None,
+            clipboard_sync: ClipboardSync::Synced,
             system_clipboard: Box::new(NoopClipboard),
+            max_texture_side: None,
             texture_dirty: true,
             should_quit: false,
             constrain_shapes: false,
@@ -1021,8 +1038,18 @@ impl PaintAppState {
 
     /// Redoes the most recently undone edit, returning `true` if state changed.
     pub(crate) fn redo(&mut self) -> bool {
+        if !self.history.can_redo() {
+            return false;
+        }
         self.cancel_stroke();
-        self.selection = None;
+        if let Some(origin) = self
+            .selection
+            .take()
+            .and_then(|s| s.floating)
+            .and_then(|f| f.origin_snapshot)
+        {
+            self.canvas = origin;
+        }
         if self.history.redo(&mut self.canvas) {
             self.texture_dirty = true;
             "Redid edit".clone_into(&mut self.status_message);

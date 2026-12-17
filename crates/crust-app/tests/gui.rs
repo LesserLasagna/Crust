@@ -481,6 +481,7 @@ fn bottom_bar_long_path_truncates_before_undo_redo_at_min_width() {
 #[derive(Debug, Clone, Default)]
 struct TestGuiClipboard {
     image: Rc<RefCell<Option<SelectionBuffer>>>,
+    text: Rc<RefCell<Option<String>>>,
     writes: Rc<RefCell<usize>>,
 }
 
@@ -493,6 +494,10 @@ impl ImageClipboard for TestGuiClipboard {
         *self.image.borrow_mut() = Some(image.clone());
         *self.writes.borrow_mut() += 1;
         Ok(())
+    }
+
+    fn get_text(&mut self) -> Result<Option<String>, String> {
+        Ok(self.text.borrow().clone())
     }
 }
 
@@ -522,7 +527,7 @@ fn edit_menu_copies_whole_canvas_and_pastes_external_clipboard_image() {
     let external = SelectionBuffer::from_rgba(820, 610, ext_rgba).expect("valid 820x610 patch");
     let paste_clip = TestGuiClipboard {
         image: Rc::new(RefCell::new(Some(external))),
-        writes: Rc::new(RefCell::new(0)),
+        ..TestGuiClipboard::default()
     };
     let mut paste_harness = Harness::new_ui_state(
         |ui, app| app.render_ui(ui),
@@ -543,4 +548,57 @@ fn edit_menu_copies_whole_canvas_and_pastes_external_clipboard_image() {
     paste_harness.run();
     paste_harness.get_by_label_contains("800x600 · Select (1 px)");
     paste_harness.get_by_label("✔ clean");
+}
+
+#[test]
+fn clipboard_events_and_shortcuts_reach_canvas_without_disrupting_text_edit() {
+    let clip = TestGuiClipboard::default();
+    let mut harness = Harness::new_ui_state(
+        |ui, app| app.render_ui(ui),
+        PaintApp::with_clipboard(Box::new(clip.clone())),
+    );
+
+    // 1. Translated Event::Copy populates both OS and in-app clipboards.
+    harness.event(Event::Copy);
+    harness.run();
+    harness.get_by_label("Copied canvas");
+    assert_eq!(*clip.writes.borrow(), 1);
+
+    // 2. Clear OS clipboard so it returns None; Ctrl+V falls back to the in-app buffer.
+    *clip.image.borrow_mut() = None;
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::V);
+    harness.run();
+    harness.get_by_label("Pasted selection");
+
+    // 3. Event::PasteImage triggers canvas paste from an external image in the OS clipboard.
+    let ext = SelectionBuffer::from_rgba(810, 605, vec![0x33_u8; 810 * 605 * 4])
+        .expect("valid 810x605 patch");
+    *clip.image.borrow_mut() = Some(ext);
+    harness.event(Event::PasteImage(std::sync::Arc::new(
+        eframe::egui::ColorImage::filled([2, 2], eframe::egui::Color32::RED),
+    )));
+    harness.run();
+    harness.get_by_label_contains("810x605 · Select (1 px)");
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.get_by_label_contains("800x600 · Select (1 px)");
+
+    // 4. With Save PNG As focused, Ctrl+V inserts clipboard text without triggering canvas paste.
+    *clip.text.borrow_mut() = Some("/tmp/example_pasted_name.png".to_owned());
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run();
+    harness.get_by_label("Save PNG As");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::V);
+    harness.run();
+    assert!(
+        harness
+            .get_by_label("PNG file path:")
+            .value()
+            .as_deref()
+            .is_some_and(|v| v.contains("example_pasted_name.png")),
+        "Ctrl+V should paste text into focused modal TextEdit"
+    );
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Save PNG As").is_none());
 }

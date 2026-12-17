@@ -1,19 +1,34 @@
-//! System image clipboard abstraction backed by [`arboard`] with a headless no-op fallback.
+//! System image clipboard abstraction backed by bounded [`arboard`] / Wayland reads
+//! with a headless no-op fallback.
 
 use std::borrow::Cow;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use arboard::{Clipboard, Error as ArboardError, ImageData};
-use crust_core::SelectionBuffer;
+use crust_core::{Canvas, SelectionBuffer, SelectionRect};
 
 /// Maximum width or height accepted from the OS image clipboard (`16,384 px`).
 pub const MAX_CLIPBOARD_DIM: u32 = 16_384;
+
+/// Maximum projected RGBA8 buffer size (`64 MiB`) allowed for a canvas after paste expansion.
+pub const MAX_CANVAS_RGBA_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum encoded PNG payload size (`32 MiB`) buffered from an external clipboard stream.
+pub const MAX_CLIPBOARD_PNG_BYTES: usize = 32 * 1024 * 1024;
+
+const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Abstraction over an RGBA8 image clipboard (OS clipboard in desktop builds, fake/no-op in tests).
 pub trait ImageClipboard: std::fmt::Debug {
     /// Reads an RGBA8 image from the clipboard, returning `Ok(None)` when no image is present.
     ///
     /// # Errors
-    /// Returns a human-readable error if the clipboard cannot be accessed or contains invalid image data.
+    /// Returns a human-readable error if the clipboard cannot be accessed, times out,
+    /// exceeds size limits, or contains invalid image data.
     fn get_image(&mut self) -> Result<Option<SelectionBuffer>, String>;
 
     /// Writes `image` as an RGBA8 bitmap to the clipboard.
@@ -21,6 +36,15 @@ pub trait ImageClipboard: std::fmt::Debug {
     /// # Errors
     /// Returns a human-readable error if the clipboard cannot be initialized or updated.
     fn set_image(&mut self, image: &SelectionBuffer) -> Result<(), String>;
+
+    /// Reads plain UTF-8 text from the clipboard (used to keep text inputs working when
+    /// `clipboard_shortcuts` is disabled on [`eframe::NativeOptions`]).
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the clipboard cannot be accessed or times out.
+    fn get_text(&mut self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
 /// Headless no-op clipboard backend used by default in [`PaintApp`](crate::PaintApp)
@@ -38,8 +62,8 @@ impl ImageClipboard for NoopClipboard {
     }
 }
 
-/// OS system clipboard backed by [`arboard::Clipboard`], lazily initialized and kept alive
-/// for the application lifetime so Wayland/X11 clipboard ownership persists across pastes.
+/// OS system clipboard backed by [`arboard::Clipboard`] and bounded Wayland reads,
+/// lazily initialized and kept alive so clipboard ownership persists across pastes.
 #[derive(Default)]
 pub struct ArboardClipboard {
     inner: Option<Clipboard>,
@@ -54,12 +78,6 @@ impl std::fmt::Debug for ArboardClipboard {
 }
 
 impl ArboardClipboard {
-    /// Creates a lazily initialized [`ArboardClipboard`].
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { inner: None }
-    }
-
     fn clipboard_mut(&mut self) -> Result<&mut Clipboard, String> {
         if self.inner.is_none() {
             let created = Clipboard::new().map_err(|err| err.to_string())?;
@@ -73,8 +91,17 @@ impl ArboardClipboard {
 
 impl ImageClipboard for ArboardClipboard {
     fn get_image(&mut self) -> Result<Option<SelectionBuffer>, String> {
-        let clip = self.clipboard_mut()?;
-        map_get_image_result(clip.get_image())
+        if should_use_bounded_wayland_paste() {
+            match run_bounded_wl_paste(CLIPBOARD_READ_TIMEOUT, MAX_CLIPBOARD_PNG_BYTES) {
+                Ok(res) => return Ok(res),
+                Err(WlPasteFailure::NotFound) => {}
+                Err(WlPasteFailure::Other(msg)) => return Err(msg),
+            }
+        }
+        run_with_timeout(CLIPBOARD_READ_TIMEOUT, || {
+            let mut clip = Clipboard::new().map_err(|err| err.to_string())?;
+            map_get_image_result(clip.get_image())
+        })
     }
 
     fn set_image(&mut self, image: &SelectionBuffer) -> Result<(), String> {
@@ -82,6 +109,39 @@ impl ImageClipboard for ArboardClipboard {
         clip.set_image(buffer_to_image_data(image))
             .map_err(|err| err.to_string())
     }
+
+    fn get_text(&mut self) -> Result<Option<String>, String> {
+        run_with_timeout(CLIPBOARD_READ_TIMEOUT, || {
+            let mut clip = Clipboard::new().map_err(|err| err.to_string())?;
+            match clip.get_text() {
+                Ok(text) => Ok(Some(text)),
+                Err(ArboardError::ContentNotAvailable) => Ok(None),
+                Err(err) => Err(err.to_string()),
+            }
+        })
+    }
+}
+
+/// Validates projected canvas dimensions against renderer texture limits and RGBA memory budgets.
+pub(crate) fn validate_canvas_budget(
+    width: u32,
+    height: u32,
+    max_texture_side: Option<u32>,
+) -> Result<(), &'static str> {
+    if width == 0 || height == 0 {
+        return Err("Paste failed: invalid zero image dimensions");
+    }
+    if max_texture_side.is_some_and(|limit| width > limit || height > limit) {
+        return Err("Paste failed: image exceeds renderer texture limit");
+    }
+    let rgba_bytes = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|px| px.checked_mul(4));
+    if rgba_bytes.is_none_or(|bytes| bytes > MAX_CANVAS_RGBA_BYTES) {
+        return Err("Paste failed: canvas size exceeds memory budget");
+    }
+    Ok(())
 }
 
 fn buffer_to_image_data(image: &SelectionBuffer) -> ImageData<'_> {
@@ -102,6 +162,7 @@ fn image_data_to_buffer(image: ImageData<'_>) -> Result<SelectionBuffer, String>
             "clipboard image dimensions {width}x{height} exceed supported bounds (1..={MAX_CLIPBOARD_DIM})"
         ));
     }
+    validate_canvas_budget(width, height, None).map_err(str::to_owned)?;
     SelectionBuffer::from_rgba(width, height, image.bytes.into_owned())
         .map_err(|err| err.to_string())
 }
@@ -116,8 +177,159 @@ fn map_get_image_result(
     }
 }
 
+fn read_limited_bytes<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut buf = Vec::new();
+    reader
+        .take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|err| err.to_string())?;
+    if buf.len() > max_bytes {
+        return Err("clipboard image stream exceeds size limit".to_owned());
+    }
+    Ok(buf)
+}
+
+fn read_bounded_png<R: Read>(reader: R, max_bytes: usize) -> Result<SelectionBuffer, String> {
+    let bytes = read_limited_bytes(reader, max_bytes)?;
+    if bytes.is_empty() {
+        return Err("clipboard PNG stream is empty".to_owned());
+    }
+    let canvas = Canvas::from_png_bytes_budgeted(&bytes, MAX_CANVAS_RGBA_BYTES)
+        .map_err(|err| err.to_string())?;
+    if canvas.width() > MAX_CLIPBOARD_DIM || canvas.height() > MAX_CLIPBOARD_DIM {
+        return Err("clipboard PNG dimensions exceed supported bounds".to_owned());
+    }
+    let full = SelectionRect::new(0, 0, canvas.width(), canvas.height())
+        .ok_or_else(|| "clipboard PNG has zero dimensions".to_owned())?;
+    canvas
+        .copy_region(full)
+        .ok_or_else(|| "clipboard PNG dimensions exceed buffer limits".to_owned())
+}
+
+fn run_with_timeout<T, F>(timeout: Duration, op: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = tx.send(op());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(res) => res,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err("clipboard read timed out".to_owned()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("clipboard worker exited".to_owned()),
+    }
+}
+
+enum WlPasteFailure {
+    NotFound,
+    Other(String),
+}
+
+fn should_use_bounded_wayland_paste() -> bool {
+    cfg!(all(unix, not(target_os = "macos"))) && std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+fn run_bounded_wl_paste(
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Option<SelectionBuffer>, WlPasteFailure> {
+    let mut cmd = Command::new("wl-paste");
+    cmd.args(["--no-newline", "--type", "image/png"]);
+    run_png_command_with_timeout(cmd, timeout, max_bytes)
+}
+
+fn run_png_command_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<Option<SelectionBuffer>, WlPasteFailure> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(WlPasteFailure::NotFound);
+        }
+        Err(err) => return Err(WlPasteFailure::Other(err.to_string())),
+    };
+
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(WlPasteFailure::Other("missing clipboard stdout".to_owned()));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(WlPasteFailure::Other("missing clipboard stderr".to_owned()));
+    };
+
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let out = read_limited_bytes(stdout, max_bytes);
+        let err = read_limited_bytes(stderr, 4096).unwrap_or_default();
+        let _ = tx.send((out, err));
+    });
+
+    let (bytes_res, stderr_bytes) = match rx.recv_timeout(timeout) {
+        Ok(pair) => pair,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WlPasteFailure::Other("clipboard read timed out".to_owned()));
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(WlPasteFailure::Other(
+                "clipboard reader disconnected".to_owned(),
+            ));
+        }
+    };
+
+    let status = child
+        .wait()
+        .map_err(|err| WlPasteFailure::Other(err.to_string()))?;
+    let bytes = bytes_res.map_err(WlPasteFailure::Other)?;
+
+    if !status.success() && bytes.is_empty() {
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        if stderr_text.contains("Nothing is copied")
+            || stderr_text.contains("No suitable type")
+            || stderr_text.trim().is_empty()
+        {
+            return Ok(None);
+        }
+        return Err(WlPasteFailure::Other("clipboard command failed".to_owned()));
+    }
+
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+
+    read_bounded_png(bytes.as_slice(), max_bytes)
+        .map(Some)
+        .map_err(WlPasteFailure::Other)
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
+    use crust_core::Color;
+
     use super::*;
 
     #[test]
@@ -125,6 +337,7 @@ mod tests {
         let mut clip = NoopClipboard;
         let buf = SelectionBuffer::from_rgba(1, 1, vec![10, 20, 30, 255]).expect("valid 1x1 patch");
         assert_eq!(clip.get_image(), Ok(None));
+        assert_eq!(clip.get_text(), Ok(None));
         assert_eq!(clip.set_image(&buf), Ok(()));
     }
 
@@ -191,5 +404,58 @@ mod tests {
         .expect("valid image succeeds")
         .expect("returns Some buffer");
         assert_eq!(ok.as_rgba(), &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn validate_canvas_budget_enforces_texture_limit_and_byte_cap() {
+        assert_eq!(validate_canvas_budget(800, 600, Some(8192)), Ok(()));
+        let tex_err = validate_canvas_budget(9000, 600, Some(8192))
+            .expect_err("exceeds renderer texture limit");
+        assert!(tex_err.contains("texture limit"));
+
+        let mem_err =
+            validate_canvas_budget(5000, 5000, None).expect_err("100 MiB exceeds 64 MiB cap");
+        assert!(mem_err.contains("memory budget"));
+    }
+
+    #[test]
+    fn read_bounded_png_accepts_valid_png_and_rejects_oversized_stream() {
+        let canvas = Canvas::new(2, 2, Color::RED).expect("2x2 canvas");
+        let png = canvas.to_png_bytes().expect("png encode succeeds");
+
+        let ok = read_bounded_png(Cursor::new(&png), 4096).expect("valid bounded PNG decodes");
+        assert_eq!((ok.width(), ok.height()), (2, 2));
+        assert_eq!(&ok.as_rgba()[0..4], &[255, 0, 0, 255]);
+
+        let oversized = vec![0_u8; 64];
+        let err = read_bounded_png(Cursor::new(oversized), 32)
+            .expect_err("stream over byte cap must fail cleanly");
+        assert!(err.contains("size limit"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn run_with_timeout_returns_error_on_stalled_operation() {
+        let err = run_with_timeout::<(), _>(Duration::from_millis(20), || {
+            thread::sleep(Duration::from_millis(200));
+            Ok(())
+        })
+        .expect_err("stalled operation should time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn png_command_kills_stalled_process_on_timeout() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exec sleep 5"]);
+        let Err(WlPasteFailure::Other(msg)) =
+            run_png_command_with_timeout(cmd, Duration::from_millis(30), 1024)
+        else {
+            panic!("expected stalled command timeout error");
+        };
+        assert!(
+            msg.contains("timed out"),
+            "unexpected timeout message: {msg}"
+        );
     }
 }
