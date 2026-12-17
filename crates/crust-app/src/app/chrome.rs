@@ -33,6 +33,8 @@ enum TileMode {
 fn tile_colors(
     mode: TileMode,
     resp: &egui::Response,
+    rest_border: Option<egui::Color32>,
+    active_fg: Option<egui::Color32>,
 ) -> (egui::Color32, egui::Stroke, egui::Color32) {
     let enabled = mode != TileMode::Disabled;
     let selected = mode == TileMode::Selected;
@@ -50,14 +52,16 @@ fn tile_colors(
     } else if enabled && resp.hovered() {
         egui::Stroke::new(theme::HAIRLINE_WIDTH, theme::ACCENT_LAVENDER)
     } else {
-        theme::subtle_stroke()
+        rest_border.map_or_else(theme::subtle_stroke, |color| {
+            egui::Stroke::new(theme::HAIRLINE_WIDTH, color)
+        })
     };
     let fg = if !enabled {
         theme::BORDER_SUBTLE
     } else if selected {
         theme::VIEWPORT
     } else {
-        theme::TEXT
+        active_fg.unwrap_or(theme::TEXT)
     };
     (fill, stroke, fg)
 }
@@ -73,10 +77,12 @@ fn section_header_row(ui: &mut egui::Ui, title: &str, right_badge: &str) -> egui
     .inner
 }
 
-fn allocate_styled_tile(
+fn allocate_styled_tile_with(
     ui: &mut egui::Ui,
     size: egui::Vec2,
     mode: TileMode,
+    rest_border: Option<egui::Color32>,
+    active_fg: Option<egui::Color32>,
 ) -> (egui::Rect, egui::Response, egui::Color32) {
     let sense = if mode == TileMode::Disabled {
         egui::Sense::hover()
@@ -84,7 +90,7 @@ fn allocate_styled_tile(
         egui::Sense::click()
     };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
-    let (fill, stroke, fg) = tile_colors(mode, &resp);
+    let (fill, stroke, fg) = tile_colors(mode, &resp, rest_border, active_fg);
     ui.painter().rect(
         rect,
         theme::RADIUS_FRAME,
@@ -93,6 +99,14 @@ fn allocate_styled_tile(
         egui::StrokeKind::Inside,
     );
     (rect, resp, fg)
+}
+
+fn allocate_styled_tile(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    mode: TileMode,
+) -> (egui::Rect, egui::Response, egui::Color32) {
+    allocate_styled_tile_with(ui, size, mode, None, None)
 }
 
 const fn tile_mode_from_enabled(enabled: bool) -> TileMode {
@@ -111,6 +125,32 @@ const fn tile_mode_from_selected(selected: bool) -> TileMode {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CompactIconSpec<'a> {
+    size: egui::Vec2,
+    glyph: ActionGlyph,
+    enabled: bool,
+    a11y_label: &'a str,
+    tooltip: &'a str,
+    rest_border: Option<egui::Color32>,
+    active_fg: Option<egui::Color32>,
+}
+
+fn compact_icon_button(ui: &mut egui::Ui, spec: CompactIconSpec<'_>) -> egui::Response {
+    let (rect, resp, fg) = allocate_styled_tile_with(
+        ui,
+        spec.size,
+        tile_mode_from_enabled(spec.enabled),
+        spec.rest_border,
+        spec.active_fg,
+    );
+    paint_bitmap(ui.painter(), rect, &action_bitmap(spec.glyph), fg);
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, spec.enabled, spec.a11y_label)
+    });
+    resp.on_hover_text(spec.tooltip)
+}
+
 fn compact_icon_action_button(
     ui: &mut egui::Ui,
     glyph: ActionGlyph,
@@ -118,11 +158,18 @@ fn compact_icon_action_button(
     a11y_label: &str,
     tooltip: &str,
 ) -> egui::Response {
-    let (rect, resp, fg) =
-        allocate_styled_tile(ui, egui::vec2(24.0, 22.0), tile_mode_from_enabled(enabled));
-    paint_bitmap(ui.painter(), rect, &action_bitmap(glyph), fg);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, a11y_label));
-    resp.on_hover_text(tooltip)
+    compact_icon_button(
+        ui,
+        CompactIconSpec {
+            size: egui::vec2(24.0, 22.0),
+            glyph,
+            enabled,
+            a11y_label,
+            tooltip,
+            rest_border: None,
+            active_fg: None,
+        },
+    )
 }
 
 fn compact_text_chip_button(
@@ -251,10 +298,57 @@ fn render_quick_actions_ui(
     .unwrap_or(QuickAction::None)
 }
 
+fn compact_save_status_button(
+    ui: &mut egui::Ui,
+    dirty: bool,
+    has_active_path: bool,
+    controls_enabled: bool,
+) -> bool {
+    let (glyph, a11y_label, tooltip, rest_border, active_fg) = if dirty {
+        (
+            ActionGlyph::Save,
+            "Save (unsaved)",
+            "Unsaved changes — click to save (Ctrl+S)",
+            Some(theme::STATUS_WAITING),
+            theme::STATUS_WAITING,
+        )
+    } else if has_active_path {
+        (
+            ActionGlyph::Saved,
+            "Saved",
+            "Saved — click to save (Ctrl+S)",
+            None,
+            theme::STATUS_LIVE,
+        )
+    } else {
+        (
+            ActionGlyph::Saved,
+            "Saved",
+            "No changes yet — click to save (Ctrl+S)",
+            None,
+            theme::STATUS_LIVE,
+        )
+    };
+    let resp = compact_icon_button(
+        ui,
+        CompactIconSpec {
+            size: egui::vec2(22.0, 20.0),
+            glyph,
+            enabled: controls_enabled,
+            a11y_label,
+            tooltip,
+            rest_border,
+            active_fg: Some(active_fg),
+        },
+    );
+    controls_enabled && resp.clicked()
+}
+
 impl PaintApp {
     /// Renders the top OpenCode-style menu bar, document status chip, and quick controls.
     pub(super) fn render_top_bar(&mut self, ui: &mut egui::Ui) {
         let mut quick = QuickAction::None;
+        let mut save_clicked = false;
         let zoom_label = self.state.zoom_percent_label();
         let can_undo = self.state.history.can_undo();
         let can_redo = self.state.history.can_redo();
@@ -278,7 +372,7 @@ impl PaintApp {
                         self.ui_view_menu(ui);
 
                         ui.separator();
-                        self.render_doc_chip(ui);
+                        save_clicked = self.render_doc_chip(ui, !modal_open);
                     },
                     |ui| {
                         quick = render_quick_actions_ui(
@@ -293,6 +387,9 @@ impl PaintApp {
             })
             .response;
         if !modal_open {
+            if save_clicked {
+                self.state.save();
+            }
             match quick {
                 QuickAction::None => {}
                 QuickAction::Undo => {
@@ -313,11 +410,13 @@ impl PaintApp {
         );
     }
 
-    fn render_doc_chip(&self, ui: &mut egui::Ui) {
+    fn render_doc_chip(&self, ui: &mut egui::Ui, controls_enabled: bool) -> bool {
         let name = self.state.document_name();
         let w = self.state.canvas.width();
         let h = self.state.canvas.height();
         let dirty = self.state.canvas.is_dirty();
+        let has_active_path = self.state.active_path.is_some();
+        let max_title_w = (ui.available_width() - 215.0).max(72.0);
         egui::Frame::new()
             .fill(theme::PANEL)
             .stroke(theme::subtle_stroke())
@@ -325,17 +424,23 @@ impl PaintApp {
             .inner_margin(egui::Margin::symmetric(6, 2))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if dirty {
-                        ui.label(mono("◆", 10.5, theme::STATUS_WAITING));
-                    }
-                    ui.label(mono(
-                        format!("{name} · {w}×{h}"),
-                        11.0,
-                        theme::TEXT_SECONDARY,
-                    ));
-                });
-            });
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.scope(|ui| {
+                        ui.set_max_width(max_title_w);
+                        ui.add(
+                            egui::Label::new(mono(
+                                format!("{name} · {w}×{h}"),
+                                11.0,
+                                theme::TEXT_SECONDARY,
+                            ))
+                            .truncate(),
+                        );
+                    });
+                    compact_save_status_button(ui, dirty, has_active_path, controls_enabled)
+                })
+                .inner
+            })
+            .inner
     }
 
     /// Renders the left pixel-art tool grid, brush size section, and palette sidebar.
