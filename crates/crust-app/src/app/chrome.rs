@@ -243,18 +243,20 @@ fn draw_panel_divider(painter: &egui::Painter, a: egui::Pos2, b: egui::Pos2) {
 
 enum QuickAction {
     None,
-    Undo,
-    Redo,
     ZoomIn,
     ZoomOut,
     ResetZoom,
 }
 
+enum HistoryAction {
+    None,
+    Undo,
+    Redo,
+}
+
 fn render_quick_actions_ui(
     ui: &mut egui::Ui,
     zoom_label: &str,
-    can_undo: bool,
-    can_redo: bool,
     controls_enabled: bool,
 ) -> QuickAction {
     let plus =
@@ -269,6 +271,24 @@ fn render_quick_actions_ui(
     .clicked();
     let minus =
         compact_text_chip_button(ui, 22.0, controls_enabled, "-", "Zoom Out (Ctrl+-)").clicked();
+
+    [
+        (plus, QuickAction::ZoomIn),
+        (reset, QuickAction::ResetZoom),
+        (minus, QuickAction::ZoomOut),
+    ]
+    .into_iter()
+    .find_map(|(clicked, act)| clicked.then_some(act))
+    .unwrap_or(QuickAction::None)
+}
+
+fn render_history_actions_ui(
+    ui: &mut egui::Ui,
+    can_undo: bool,
+    can_redo: bool,
+    controls_enabled: bool,
+) -> HistoryAction {
+    // Rendered inside a right-to-left Sides slot, so Redo precedes Undo to read [Undo] [Redo] left-to-right.
     let redo = compact_icon_action_button(
         ui,
         ActionGlyph::Redo,
@@ -286,16 +306,10 @@ fn render_quick_actions_ui(
     )
     .clicked();
 
-    [
-        (plus, QuickAction::ZoomIn),
-        (reset, QuickAction::ResetZoom),
-        (minus, QuickAction::ZoomOut),
-        (redo, QuickAction::Redo),
-        (undo, QuickAction::Undo),
-    ]
-    .into_iter()
-    .find_map(|(clicked, act)| clicked.then_some(act))
-    .unwrap_or(QuickAction::None)
+    [(redo, HistoryAction::Redo), (undo, HistoryAction::Undo)]
+        .into_iter()
+        .find_map(|(clicked, act)| clicked.then_some(act))
+        .unwrap_or(HistoryAction::None)
 }
 
 fn compact_save_status_button(
@@ -350,8 +364,6 @@ impl PaintApp {
         let mut quick = QuickAction::None;
         let mut save_clicked = false;
         let zoom_label = self.state.zoom_percent_label();
-        let can_undo = self.state.history.can_undo();
-        let can_redo = self.state.history.can_redo();
         let modal_open = self.state.modal != ActiveModal::None;
         let resp = egui::Panel::top("menu_bar")
             .show_separator_line(false)
@@ -375,13 +387,7 @@ impl PaintApp {
                         save_clicked = self.render_doc_chip(ui, !modal_open);
                     },
                     |ui| {
-                        quick = render_quick_actions_ui(
-                            ui,
-                            &zoom_label,
-                            can_undo,
-                            can_redo,
-                            !modal_open,
-                        );
+                        quick = render_quick_actions_ui(ui, &zoom_label, !modal_open);
                     },
                 );
             })
@@ -392,12 +398,6 @@ impl PaintApp {
             }
             match quick {
                 QuickAction::None => {}
-                QuickAction::Undo => {
-                    let _ = self.state.undo();
-                }
-                QuickAction::Redo => {
-                    let _ = self.state.redo();
-                }
                 QuickAction::ZoomIn => self.state.zoom_in(),
                 QuickAction::ZoomOut => self.state.zoom_out(),
                 QuickAction::ResetZoom => self.state.reset_zoom(),
@@ -416,7 +416,7 @@ impl PaintApp {
         let h = self.state.canvas.height();
         let dirty = self.state.canvas.is_dirty();
         let has_active_path = self.state.active_path.is_some();
-        let max_title_w = (ui.available_width() - 215.0).max(72.0);
+        let max_title_w = (ui.available_width() - 155.0).max(72.0);
         egui::Frame::new()
             .fill(theme::PANEL)
             .stroke(theme::subtle_stroke())
@@ -614,37 +614,60 @@ impl PaintApp {
             });
     }
 
-    /// Renders the bottom monospace status bar preserving exact middle-dot status segments.
-    pub(super) fn render_status_bar(&self, ui: &mut egui::Ui) {
+    /// Renders the bottom monospace status bar preserving exact middle-dot status segments
+    /// and bottom-right Undo/Redo quick controls.
+    pub(super) fn render_status_bar(&mut self, ui: &mut egui::Ui) {
+        let can_undo = self.state.history.can_undo();
+        let can_redo = self.state.history.can_redo();
+        let modal_open = self.state.modal != ActiveModal::None;
+        let mut history_action = HistoryAction::None;
         let resp = egui::Panel::bottom("status_bar")
             .show_separator_line(false)
             .frame(theme::ground_panel_frame())
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let summary = self.state.status_bar_summary();
-                    if let Some((facts, state_label)) = summary.rsplit_once(" · ") {
-                        let state_color = if self.state.canvas.is_dirty() {
-                            theme::STATUS_WAITING
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
+                        let summary = self.state.status_bar_summary();
+                        if let Some((facts, state_label)) = summary.rsplit_once(" · ") {
+                            let state_color = if self.state.canvas.is_dirty() {
+                                theme::STATUS_WAITING
+                            } else {
+                                theme::STATUS_LIVE
+                            };
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                ui.label(mono(format!("{facts} · "), 11.5, theme::TEXT));
+                                ui.label(mono(state_label, 11.5, state_color));
+                            });
                         } else {
-                            theme::STATUS_LIVE
-                        };
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.label(mono(format!("{facts} · "), 11.5, theme::TEXT));
-                            ui.label(mono(state_label, 11.5, state_color));
-                        });
-                    } else {
-                        ui.label(mono(summary, 11.5, theme::TEXT));
-                    }
-                    ui.separator();
-                    ui.label(mono(
-                        &self.state.status_message,
-                        11.5,
-                        theme::TEXT_SECONDARY,
-                    ));
-                });
+                            ui.label(mono(summary, 11.5, theme::TEXT));
+                        }
+                        ui.separator();
+                        ui.label(mono(
+                            &self.state.status_message,
+                            11.5,
+                            theme::TEXT_SECONDARY,
+                        ));
+                    },
+                    |ui| {
+                        history_action =
+                            render_history_actions_ui(ui, can_undo, can_redo, !modal_open);
+                    },
+                );
             })
             .response;
+        if !modal_open {
+            match history_action {
+                HistoryAction::None => {}
+                HistoryAction::Undo => {
+                    let _ = self.state.undo();
+                }
+                HistoryAction::Redo => {
+                    let _ = self.state.redo();
+                }
+            }
+        }
         draw_panel_divider(ui.painter(), resp.rect.left_top(), resp.rect.right_top());
     }
 }
