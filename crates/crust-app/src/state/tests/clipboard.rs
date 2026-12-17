@@ -1,11 +1,13 @@
 use std::cell::RefCell;
+use std::io::Write;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
-use crust_core::{Canvas, Color, SelectionBuffer, Tool};
+use crust_core::{Canvas, Color, Point, SelectionBuffer, Tool};
 
-use super::small_state;
+use super::{select_rect, small_state};
 use crate::clipboard::ImageClipboard;
-use crate::state::{PaintAppState, ShortcutCommand};
+use crate::state::{ClipboardSync, PaintAppState, ShortcutCommand};
 
 #[derive(Debug, Clone)]
 struct FakeClipboardState {
@@ -167,5 +169,143 @@ fn copy_keeps_in_app_clipboard_when_system_clipboard_fails() {
 
     state.copy_selection();
     assert!(state.clipboard.is_some());
+    assert_eq!(state.clipboard_sync, ClipboardSync::LocalOnly);
     assert_eq!(state.status_message, "Copied canvas (in-app only)");
+}
+
+#[test]
+fn paste_rejects_image_exceeding_renderer_texture_limit_without_mutating_canvas() {
+    let mut state = small_state(4, 4);
+    assert!(!state.canvas.is_dirty());
+    state.set_max_texture_side(Some(8192));
+
+    let wide = SelectionBuffer::from_rgba(9000, 10, [0, 255, 0, 255].repeat(90_000))
+        .expect("valid 9000x10 patch");
+    state.set_clipboard_backend(Box::new(SharedFakeClipboard::with_get(Ok(Some(wide)))));
+
+    state.handle_shortcut(ShortcutCommand::Paste);
+    assert!(state.selection.is_none());
+    assert!(!state.canvas.is_dirty());
+    assert_eq!((state.canvas.width(), state.canvas.height()), (4, 4));
+    assert!(state.status_message.contains("renderer texture limit"));
+}
+
+#[test]
+fn paste_rejects_combined_perpendicular_dimensions_exceeding_memory_budget() {
+    let mut state = small_state(5000, 1);
+    let tall =
+        SelectionBuffer::from_rgba(1, 5000, [10, 20, 30, 255].repeat(5000)).expect("1x5000 patch");
+    state.set_clipboard_backend(Box::new(SharedFakeClipboard::with_get(Ok(Some(tall)))));
+
+    state.paste_selection();
+    assert!(state.selection.is_none());
+    assert_eq!((state.canvas.width(), state.canvas.height()), (5000, 1));
+    assert!(state.status_message.contains("memory budget"));
+}
+
+#[test]
+fn redo_with_empty_stack_preserves_expanded_paste_and_preview() {
+    let mut state = small_state(4, 4);
+    assert!(state.canvas.set_pixel(1, 1, Color::RED));
+    let ext =
+        SelectionBuffer::from_rgba(6, 5, [0, 255, 0, 255].repeat(30)).expect("valid 6x5 patch");
+    state.set_clipboard_backend(Box::new(SharedFakeClipboard::with_get(Ok(Some(ext)))));
+
+    state.handle_shortcut(ShortcutCommand::Paste);
+    assert_eq!((state.canvas.width(), state.canvas.height()), (6, 5));
+    let preview = state.display_rgba().to_vec();
+    assert_eq!(preview.len(), 6 * 5 * 4);
+
+    // Redo with empty stack is a no-op and preserves the floating expanded paste.
+    assert!(!state.redo());
+    assert!(state.selection.is_some());
+    assert_eq!((state.canvas.width(), state.canvas.height()), (6, 5));
+    assert_eq!(state.display_rgba(), preview.as_slice());
+
+    // Escape afterward restores the original 4x4 canvas cleanly.
+    state.handle_shortcut(ShortcutCommand::CancelOrCloseModal);
+    assert!(state.selection.is_none());
+    assert_eq!((state.canvas.width(), state.canvas.height()), (4, 4));
+    assert_eq!(state.canvas.get_pixel(1, 1), Some(Color::RED));
+}
+
+#[test]
+fn failed_cut_preserves_warning_and_pastes_local_cut_over_stale_os_image() {
+    let mut state = small_state(6, 6);
+    assert!(state.canvas.set_pixel(0, 0, Color::RED));
+    assert!(state.canvas.set_pixel(1, 1, Color::RED));
+    let stale_os =
+        SelectionBuffer::from_rgba(2, 2, [0, 0, 255, 255].repeat(4)).expect("2x2 blue patch");
+    let clip = SharedFakeClipboard::with_get(Ok(Some(stale_os)));
+    clip.set_write_error(Some("broken pipe".to_owned()));
+    state.set_clipboard_backend(Box::new(clip));
+
+    select_rect(&mut state, Point::new(0, 0), Point::new(1, 1));
+    state.cut_selection();
+    assert_eq!(state.status_message, "Cut selection (in-app only)");
+    assert_eq!(state.clipboard_sync, ClipboardSync::LocalOnly);
+
+    // Paste must insert the locally retained RED cut pixels, not the stale BLUE OS image.
+    state.paste_selection();
+    state.handle_shortcut(ShortcutCommand::ConfirmSelection);
+    assert_eq!(state.canvas.get_pixel(0, 0), Some(Color::RED));
+    assert_eq!(state.canvas.get_pixel(1, 1), Some(Color::RED));
+}
+
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for BufferWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("poisoned log mutex"))?
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = BufferWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        BufferWriter(Arc::clone(&self.0))
+    }
+}
+
+#[test]
+fn clipboard_warnings_do_not_log_backend_error_strings() {
+    let mut state = small_state(2, 2);
+    let clip = SharedFakeClipboard::with_get(Err("SECRET_BACKEND_ERROR_TOKEN_98765".to_owned()));
+    clip.set_write_error(Some("SECRET_BACKEND_ERROR_TOKEN_98765".to_owned()));
+    state.set_clipboard_backend(Box::new(clip));
+
+    let sink = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(sink.clone())
+        .with_ansi(false)
+        .finish();
+    let dispatch = tracing::Dispatch::new(subscriber);
+
+    tracing::dispatcher::with_default(&dispatch, || {
+        state.copy_selection();
+        state.clipboard = None;
+        state.clipboard_sync = ClipboardSync::Synced;
+        state.paste_selection();
+        let _ = state.read_clipboard_text();
+    });
+
+    let logs = String::from_utf8_lossy(&sink.0.lock().unwrap()).into_owned();
+    assert!(logs.contains("clipboard write failed"), "logs={logs}");
+    assert!(logs.contains("clipboard read failed"), "logs={logs}");
+    assert!(
+        !logs.contains("SECRET_BACKEND_ERROR_TOKEN_98765"),
+        "logs leaked backend error string: {logs}"
+    );
 }

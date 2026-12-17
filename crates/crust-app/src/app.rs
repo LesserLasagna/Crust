@@ -126,12 +126,8 @@ impl PaintApp {
     #[must_use]
     pub fn new_with_ctx(ctx: &egui::Context) -> Self {
         theme::apply_forge_theme(ctx);
-        let mut app = Self {
-            theme_applied: true,
-            ..Self::default()
-        };
-        app.state
-            .set_clipboard_backend(Box::new(ArboardClipboard::new()));
+        let mut app = Self::with_clipboard(Box::new(ArboardClipboard::default()));
+        app.theme_applied = true;
         app
     }
 
@@ -161,11 +157,42 @@ impl PaintApp {
         self.state.texture_dirty = false;
     }
 
+    fn forward_text_clipboard_events(&mut self, ctx: &egui::Context) {
+        let (want_copy, want_cut, want_paste) = ctx.input(|i| {
+            let ctrl = i.modifiers.command;
+            let has_copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+            let has_cut = i.events.iter().any(|e| matches!(e, egui::Event::Cut));
+            let has_paste = i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
+            (
+                ctrl && i.key_pressed(egui::Key::C) && !has_copy,
+                ctrl && i.key_pressed(egui::Key::X) && !has_cut,
+                ctrl && i.key_pressed(egui::Key::V) && !has_paste,
+            )
+        });
+        if want_copy {
+            ctx.input_mut(|i| i.events.push(egui::Event::Copy));
+        }
+        if want_cut {
+            ctx.input_mut(|i| i.events.push(egui::Event::Cut));
+        }
+        if want_paste
+            && let Some(text) = self.state.read_clipboard_text()
+            && !text.is_empty()
+        {
+            let normalized = text.replace("\r\n", "\n");
+            ctx.input_mut(|i| i.events.push(egui::Event::Paste(normalized)));
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let modal_open = self.state.modal != ActiveModal::None;
         let text_focus = ctx.egui_wants_keyboard_input();
         let text_entry_open = self.state.text_entry.is_some();
+
+        if text_focus {
+            self.forward_text_clipboard_events(ctx);
+        }
 
         let cmd = ctx.input(|i| {
             if i.key_pressed(egui::Key::Escape) {
@@ -185,6 +212,14 @@ impl PaintApp {
                     });
                 }
                 return None;
+            }
+            if let Some(clip_cmd) = i.events.iter().find_map(|event| match event {
+                egui::Event::Cut => Some(ShortcutCommand::Cut),
+                egui::Event::Copy => Some(ShortcutCommand::Copy),
+                egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some(ShortcutCommand::Paste),
+                _ => None,
+            }) {
+                return Some(clip_cmd);
             }
             if ctrl && shift && i.key_pressed(egui::Key::Z) {
                 return Some(ShortcutCommand::Redo);
@@ -782,6 +817,8 @@ impl PaintApp {
                 self.state.should_quit = true;
             }
         }
+        self.state
+            .set_max_texture_side(ctx.input(|i| u32::try_from(i.max_texture_side).ok()));
         self.handle_shortcuts(&ctx);
         self.ui_menu_bar(ui);
         self.ui_tool_panel(ui);
