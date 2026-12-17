@@ -65,13 +65,17 @@ RENAME_TO_RE = re.compile(
     r"^\s*(?:[-*]\s+)?TO:\s*`?(?:###\s+Requirement:\s*)?(.+?)`?\s*$", re.IGNORECASE
 )
 CROSS_IMPACT_RE = re.compile(r"^##\s+Cross-Spec Impact(?:\s+#+)?\s*$")
+SURFACE_PARITY_RE = re.compile(r"^##\s+Surface Parity(?:\s+#+)?\s*$")
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
 MODAL_RE = re.compile(r"\b(?:SHALL|MUST)\b")
 GOVERNED_PREFIXES = (
     "crates/crust-core/src/",
     "crates/crust-app/src/",
+    "crates/crust-cli/src/",
+    "crates/crust-mcp/src/",
 )
 GOVERNED_EXACT = {
+    "openapi/crust-api.yaml",
     "scripts/dev-watch",
     "scripts/feature-pipeline",
     "scripts/factory-intake",
@@ -181,7 +185,9 @@ def parse_delta_operations(spec_path: pathlib.Path, track_delta: bool = False):
     return entries, renames
 
 
-def has_cross_spec_impact(change_dir: pathlib.Path) -> bool:
+def has_non_empty_section(
+    change_dir: pathlib.Path, heading_re: re.Pattern[str]
+) -> bool:
     for artifact in ("proposal.md", "design.md"):
         p = change_dir / artifact
         if not p.is_file():
@@ -204,7 +210,7 @@ def has_cross_spec_impact(change_dir: pathlib.Path) -> bool:
                 if found_heading:
                     body_lines.append(line)
                 continue
-            if not in_fence and not found_heading and CROSS_IMPACT_RE.match(line):
+            if not in_fence and not found_heading and heading_re.match(line):
                 found_heading = True
                 continue
             if found_heading:
@@ -215,6 +221,23 @@ def has_cross_spec_impact(change_dir: pathlib.Path) -> bool:
         if found_heading and body_lines:
             return True
     return False
+
+
+def validate_openapi_contract(root: pathlib.Path, errors: list[str]) -> None:
+    spec_path = root / "openapi" / "crust-api.yaml"
+    if not spec_path.is_file():
+        return
+    try:
+        text = spec_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        errors.append(f"openapi/crust-api.yaml: failed to read contract ({exc})")
+        return
+    if not re.search(r"^openapi:\s*['\"]?3\.1\.0['\"]?\s*$", text, re.MULTILINE):
+        errors.append("openapi/crust-api.yaml: missing 'openapi: 3.1.0' declaration")
+    if not re.search(r"^paths:\s*(?:\{\}\s*)?$", text, re.MULTILINE):
+        errors.append("openapi/crust-api.yaml: missing top-level 'paths:' section")
+    if not re.search(r"^components:\s*(?:\{\}\s*)?$", text, re.MULTILINE):
+        errors.append("openapi/crust-api.yaml: missing top-level 'components:' section")
 
 
 def validate_req_body(
@@ -247,9 +270,13 @@ def validate_active_changes(
     all_pending_adds: dict[str, str] = {}
     for cdir in change_dirs:
         crel = cdir.relative_to(root).as_posix()
-        if not has_cross_spec_impact(cdir):
+        if not has_non_empty_section(cdir, CROSS_IMPACT_RE):
             errors.append(
                 f"{crel}: missing non-empty '## Cross-Spec Impact' section in proposal.md or design.md"
+            )
+        if not has_non_empty_section(cdir, SURFACE_PARITY_RE):
+            errors.append(
+                f"{crel}: missing non-empty '## Surface Parity' section in proposal.md or design.md"
             )
         delta_files = sorted((cdir / "specs").glob("*/spec.md"))
         effective_owners = dict(base_owners)
@@ -390,6 +417,7 @@ def run_cross_specs(root: pathlib.Path, target_change: str | None) -> int:
                 change_dirs.append(entry_dir)
 
     validate_active_changes(root, change_dirs, owners, errors)
+    validate_openapi_contract(root, errors)
 
     if errors:
         for err in errors:
@@ -420,7 +448,19 @@ def is_spec_update(path: str) -> bool:
 
 def materialize_revision_openspec(root: pathlib.Path, rev: str, dest: pathlib.Path) -> int:
     ls = subprocess.run(
-        ["git", "-C", str(root), "ls-tree", "-r", "-z", "--name-only", rev, "--", "openspec"],
+        [
+            "git",
+            "-C",
+            str(root),
+            "ls-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            rev,
+            "--",
+            "openspec",
+            "openapi/crust-api.yaml",
+        ],
         capture_output=True,
         check=False,
     )
