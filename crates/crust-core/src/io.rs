@@ -242,6 +242,16 @@ impl Canvas {
     /// un-normalizable color formats, or [`IoError::InvalidBufferSize`] if the
     /// decoded frame buffer size does not match expected pixels.
     pub fn from_png_bytes(bytes: &[u8]) -> Result<Self, IoError> {
+        Self::from_png_bytes_budgeted(bytes, usize::MAX)
+    }
+
+    /// Decodes a PNG byte slice into a [`Canvas`], rejecting images whose RGBA byte size
+    /// exceeds `max_rgba_bytes` from header metadata before allocating frame buffers.
+    ///
+    /// # Errors
+    /// Returns [`IoError::Decode`], [`IoError::InvalidDimensions`],
+    /// [`IoError::UnsupportedFormat`], or [`IoError::InvalidBufferSize`].
+    pub fn from_png_bytes_budgeted(bytes: &[u8], max_rgba_bytes: usize) -> Result<Self, IoError> {
         if bytes.is_empty() {
             return Err(IoError::Decode("empty PNG input".to_owned()));
         }
@@ -266,7 +276,12 @@ impl Canvas {
                 CanvasError::DimensionsOverflow { width, height },
             ));
         }
-        let _ = checked_rgba_len(width, height)?;
+        let rgba_len = checked_rgba_len(width, height)?;
+        if rgba_len > max_rgba_bytes {
+            return Err(IoError::InvalidDimensions(
+                CanvasError::DimensionsOverflow { width, height },
+            ));
+        }
 
         let buf_len = reader
             .output_buffer_size()
