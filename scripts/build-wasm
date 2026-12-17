@@ -6,27 +6,54 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-out_dir=${1:-.reports/wasm-dist}
-rm -rf "$out_dir"
-mkdir -p "$out_dir"
+if [ "$#" -gt 0 ]; then
+  out_dir=$1
+elif [ -n "${GATE_REPORTS_DIR:-}" ]; then
+  out_dir="$GATE_REPORTS_DIR/wasm-dist"
+elif [ ! -w . ] && [ -w /reports ]; then
+  out_dir=/reports/wasm-dist
+else
+  out_dir=.reports/wasm-dist
+fi
 
-cargo build --release --target wasm32-unknown-unknown -p crust-app --lib --locked --offline
-
-target_dir=${CARGO_TARGET_DIR:-target}
-wasm_path="$target_dir/wasm32-unknown-unknown/release/crust_app.wasm"
-[ -f "$wasm_path" ] || {
-  printf 'build-wasm: missing %s\n' "$wasm_path" >&2
-  exit 1
+stage_dir=$(mktemp -d)
+cleanup() {
+  rm -rf "$stage_dir"
 }
+trap cleanup EXIT
 
-wasm-bindgen --out-dir "$out_dir" --target web --no-typescript "$wasm_path"
-cp web/index.html "$out_dir/index.html"
+cargo clippy --target wasm32-unknown-unknown -p crust-app --lib --locked --offline -- -D warnings
+
+build_log="$stage_dir/cargo-build.jsonl"
+cargo build --release --target wasm32-unknown-unknown -p crust-app --lib --locked --offline \
+  --message-format=json-render-diagnostics >"$build_log"
+
+wasm_path=$(jq -r '
+  select(
+    .reason == "compiler-artifact"
+    and .target.name == "crust_app"
+    and (.target.crate_types | index("cdylib"))
+  )
+  | .filenames[]
+  | select(endswith(".wasm"))
+' "$build_log" | tail -n 1)
+
+if [ -z "$wasm_path" ] || [ ! -f "$wasm_path" ]; then
+  printf 'build-wasm: missing cdylib .wasm artifact from cargo build output\n' >&2
+  exit 1
+fi
+
+wasm-bindgen --out-dir "$stage_dir" --target web --no-typescript "$wasm_path"
+cp web/index.html "$stage_dir/index.html"
 
 for required in index.html crust_app.js crust_app_bg.wasm; do
-  if [ ! -s "$out_dir/$required" ]; then
-    printf 'build-wasm: missing or empty output %s/%s\n' "$out_dir" "$required" >&2
+  if [ ! -s "$stage_dir/$required" ]; then
+    printf 'build-wasm: missing or empty output %s/%s\n' "$stage_dir" "$required" >&2
     exit 1
   fi
 done
+
+mkdir -p "$out_dir"
+cp "$stage_dir/index.html" "$stage_dir/crust_app.js" "$stage_dir/crust_app_bg.wasm" "$out_dir/"
 
 printf 'build-wasm: packaged WebAssembly bundle in %s\n' "$out_dir"

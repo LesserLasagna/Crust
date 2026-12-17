@@ -20,7 +20,7 @@ GitHub issue `#53` asks for Crust to compile to WebAssembly (`wasm32-unknown-unk
 
 - `paint-ui`: updates `## Surface Parity` for WebAssembly browser support and adds `Requirement: WebAssembly Browser Entry Point`.
 - `release-observability`: updates `Requirement: Continuous Deployment on Main` so every release builds and attaches both `crust-linux-x86_64.tar.gz` and `crust-web-wasm.tar.gz` plus combined `SHA256SUMS`.
-- `telemetry`: desktop Sentry/PostHog pipeline remains native-only (`#[cfg(not(target_arch = "wasm32"))]`); `wasm32` provides a zero-network `record_operation` no-op stub.
+- `telemetry`: desktop Sentry/PostHog pipeline remains native-only (`#[cfg(not(target_arch = "wasm32"))]`); `wasm32` provides a zero-network `telemetry::record` no-op stub.
 - `canvas-core`, `png-io`, `crust-api`, `crust-cli`, `crust-mcp`, `alerting`, `error-insight`, `product-analytics`, `code-review`, `factory-pipeline`: unchanged on native; `crust-core` compiles cleanly on `wasm32` as-is.
 
 ## Surface Parity
