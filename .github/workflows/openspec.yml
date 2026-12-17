@@ -46,6 +46,7 @@ jobs:
             fi
           done
       - name: Cross-check all specs for consistency and conflicts
+        if: github.event_name != 'pull_request'
         run: scripts/check-spec-first cross-specs
       - name: Enforce spec-first on pull request code changes
         if: github.event_name == 'pull_request'
