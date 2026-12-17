@@ -61,6 +61,8 @@ skip = [
   { crate = "thiserror@1.0.69", reason = "eframe 0.38: calloop 0.13 / smithay-client-toolkit 0.19 vs vello_common 0.4" },
   { crate = "thiserror-impl@1.0.69", reason = "eframe 0.38: paired with thiserror 1.0.69" },
   { crate = "miniz_oxide@0.8.9", reason = "png 0.18 vs backtrace 0.3.77 (sentry-backtrace 0.49) on miniz_oxide 0.9" },
+  { crate = "foldhash@0.1.5", reason = "arboard 3.7 (wayland-data-control): wl-clipboard-rs 0.9 -> tree_magic_mini 3.2 -> petgraph 0.8 -> hashbrown 0.15 vs foldhash 0.2" },
+  { crate = "hashbrown@0.15.5", reason = "arboard 3.7 (wayland-data-control): wl-clipboard-rs 0.9 -> tree_magic_mini 3.2 -> petgraph 0.8 vs hashbrown 0.17" },
 ]
 skip-tree = []
 

@@ -9,6 +9,9 @@ fn native_options() -> eframe::NativeOptions {
             .with_title("Untitled - Crust")
             .with_inner_size([1120.0, 760.0])
             .with_min_inner_size([640.0, 480.0]),
+        // Let Crust route Ctrl/Cmd+C/X/V itself so canvas clipboard works even when
+        // the OS clipboard is empty, while still forwarding text-field clipboard events.
+        clipboard_shortcuts: false,
         ..Default::default()
     }
 }
@@ -34,5 +37,6 @@ mod tests {
     fn native_options_sets_viewport_sizes() {
         let opts = native_options();
         assert_eq!(opts.viewport.title.as_deref(), Some("Untitled - Crust"));
+        assert!(!opts.clipboard_shortcuts);
     }
 }
