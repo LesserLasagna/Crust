@@ -21,9 +21,8 @@ samplingRate: 100
 
 Evaluate the feature branch against `openspec/specs/`, `openspec/changes/`,
 `docs/specs/`, and `factory/work-items/`:
-1. Spec-first & cross-spec check: the change updated specs before implementation, `scripts/check-spec-first cross-specs` passes with zero cross-capability conflicts, and every requirement passes `openspec validate --strict`.
-2. Every public API, tool, error type, and UI control specified in the OpenSpec
-   scenarios and work item is implemented as designed.
+1. Spec-first & cross-spec check: the change updated specs before implementation, includes `## Cross-Spec Impact` and `## Surface Parity`, `scripts/check-spec-first cross-specs` passes with zero cross-capability conflicts, and every requirement passes `openspec validate --strict`.
+2. Every public API, tool, CLI command, OpenAPI route, MCP tool/resource, error type, and UI control specified in the OpenSpec scenarios and work item is implemented as designed.
 3. Edge cases (bounds, empty/zero-area shapes, flood-fill termination, undo/redo
    truncation, corrupt PNG errors) have explicit passing unit tests.
 4. No features outside the minimal Paint feature set were bolted on unrequested.
