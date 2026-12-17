@@ -4,17 +4,17 @@
 
 `scripts/release-meta` replaces the inline Python check in `.github/workflows/release.yml` with a unit-tested script checked by `shellcheck`:
 
-- Reads `[workspace.package].version` from `${CARGO_TOML:-Cargo.toml}` using Python 3 stdlib `tomllib`.
+- Reads `[workspace.package].version` from `Cargo.toml` in the checkout root using Python 3 stdlib `tomllib`.
 - Modes:
-  - `GITHUB_REF_TYPE=branch`: requires `GITHUB_REF_NAME == "main"`, numeric `GITHUB_RUN_NUMBER`, and 7+ hex character `RELEASE_SHA` (default `git rev-parse --short=7 HEAD`). Produces `tag=v<version>-main.<run_number>.<short_sha>`, `mode=publish`, and `cliff_args=--tag <tag> --unreleased --strip header --output .reports/RELEASE_NOTES.md`.
-  - `GITHUB_REF_TYPE=tag`: rejects any `-main.` prerelease tag so automated `main` release tags cannot re-trigger a draft release, requires exact `v<version>` match against `Cargo.toml`, checks `git merge-base --is-ancestor HEAD origin/main` (unless `SKIP_ANCESTOR_CHECK=1` for offline unit tests), and produces `tag=v<version>`, `mode=draft`, and `cliff_args=--latest --strip header --output .reports/RELEASE_NOTES.md`.
-- Supports `--github-output` to append `tag`, `mode`, and `cliff_args` lines to `$GITHUB_OUTPUT`, or prints `key=value` to stdout.
+  - `GITHUB_REF_TYPE=branch`: requires `GITHUB_REF_NAME == "main"`, numeric `GITHUB_RUN_NUMBER`, and 7+ hex character `GITHUB_SHA` (fallback `git rev-parse --short=7 HEAD`). Produces `tag=v<base_version>-main.<run_number>.g<short_sha>` (or `.main.` when `<base_version>` already contains a `-` prerelease, using `g<short_sha>` so leading-zero all-digit SHAs remain valid SemVer), `mode=publish`, and `cliff_args=--tag <tag> --unreleased --strip header --output .reports/RELEASE_NOTES.md`.
+  - `GITHUB_REF_TYPE=tag`: rejects any `-main.` or `.main.` tag so automated `main` release tags cannot re-trigger a draft release, requires exact `v<version>` match against `Cargo.toml` (including SemVer prereleases like `0.2.0-rc.1`), checks `git merge-base --is-ancestor HEAD origin/main`, and produces `tag=v<version>`, `mode=draft`, and `cliff_args=--latest --ignore-tags .*[-.]main\. --strip header --output .reports/RELEASE_NOTES.md` so CD tags never truncate subsequent manual release notes.
+- Emits `tag`, `mode`, and `cliff_args` on stdout for caller capture (`>>"$GITHUB_OUTPUT"`).
 
-## Workflow (`.github/workflows/release.yml`)
+## Workflow (`.github/workflows/release.yml`) & Notification Identity
 
-- Triggers on `push` to `branches: [main]` and `tags: ["v[0-9]*"]`, guarding the `release` job with `if: github.ref == 'refs/heads/main' || (github.ref_type == 'tag' && !contains(github.ref_name, '-main.'))`.
-- Keeps pinned action SHAs, `persist-credentials: false`, `permissions: { contents: write, packages: read }`, and offline container verification via `scripts/in-container just gate`.
-- Builds `crust` in `--release`, packages `crust-linux-x86_64.tar.gz` + `SHA256SUMS`, ensures `.reports/RELEASE_NOTES.md` is non-empty (falling back to a concise single-line release summary when no conventional changelog entries exist since the last tag), creates either a draft (`mode == draft`) or published release (`mode == publish` with `--target "$GITHUB_SHA"`), and runs `scripts/release-notify` immediately for published releases (since releases created using `GITHUB_TOKEN` do not fire downstream `release: published` workflows).
+- Triggers on `push` to `branches: [main]` and `tags: ["v[0-9]*"]`, with concurrency `release-${{ github.ref }}-${{ github.sha }}` (`cancel-in-progress: false`) so rapid overlapping `main` pushes never cancel queued releases.
+- Runs full verification (`scripts/kit-drift`, `just gate`, `just test-posthog`, `just test-dev-watch`, `scripts/test-release-health`), packages `crust-linux-x86_64.tar.gz` + `SHA256SUMS`, creates either a draft or idempotently published release (`gh release view` fallback + `--clobber` upload so reruns after failed notifications recover cleanly), and calls `scripts/release-notify`.
+- `scripts/release-notify` maps any `-main.<run>.g<sha>` / `.main.<run>.g<sha>` suffix back to the base `crust@<version>` matching the compiled binary (`CARGO_PKG_VERSION`), while preserving the full tag for deploy `name` and webhook announcements.
 
 ## Surface Parity
 
