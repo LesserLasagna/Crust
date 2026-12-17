@@ -218,3 +218,11 @@ Defines Crust's minimal desktop Paint interface built on pure-Rust `eframe` (`gl
 - GIVEN an untitled canvas with keyboard focus on the `Saved` button
 - WHEN `Enter` is pressed once to activate the button
 - THEN `Save PNG As` opens and remains open on screen without confirming `untitled.png` on the same frame
+
+### Requirement: Bottom Canvas Bar Undo and Redo Controls
+`crust-app` SHALL render `Quick Undo` and `Quick Redo` pixel-icon buttons in the bottom bar below the canvas (ordered left-to-right as Undo then Redo), disabling them when history cannot undo/redo or when any modal is open, while zoom quick controls remain in the top bar.
+
+#### Scenario: Undo and Redo controls sit below the canvas and respect history and modal guards
+- GIVEN `PaintApp` rendered with a clean canvas and then edited
+- WHEN the user inspects the chrome layout and clicks `Quick Undo`, `Quick Redo`, or `Quick Undo` behind an open modal
+- THEN `Quick Undo` and `Quick Redo` align with the bottom status bar below the canvas (`Quick Undo` left of `Quick Redo`), zoom controls stay in the top bar, clicking `Quick Undo`/`Quick Redo` steps history, and clicks stay inert while a modal is open
