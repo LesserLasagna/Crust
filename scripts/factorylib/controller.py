@@ -349,10 +349,11 @@ class Controller:
             match = re.fullmatch(r"(WI-[0-9]+)-([a-z0-9][a-z0-9-]*)\.md", path.name)
             if not match or path.is_symlink():
                 continue
-            issues, _ = identity_fields(path.read_text())
+            issues, branches = identity_fields(path.read_text())
             if line in issues:
-                if len(issues) != 1:
-                    raise ValueError("main work-item has an ambiguous issue identity; verify same-issue recovery")
+                expected_branch = f"- **Target Branch**: `feat/issue-{self.issue_number}-{match[2]}`"
+                if len(issues) != 1 or branches != [expected_branch]:
+                    raise ValueError("main work-item has an ambiguous identity; verify same-issue recovery")
                 found.append((match[2], match[1]))
         if len(found) > 1:
             raise ValueError("main has multiple work-items for this issue; verify same-issue recovery")

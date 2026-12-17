@@ -287,7 +287,8 @@ class FactoryReadinessTests(unittest.TestCase):
             "print(json.dumps(data[key]))\n")
         (self.bin / "gh").write_text(f'#!/bin/sh\nexec python3 "{script}" "$@"\n')
         result = self.readiness("--online")
-        self.assertEqual(self.blockers(result), {"worker-inference-isolation"}, result.stderr)
+        self.assertEqual(self.blockers(result), {"worker-inference-isolation", "atomic-merge-destination"},
+                         result.stderr)
         checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
         self.assertEqual(checks["branch-protection"]["state"], "passed")
         self.assertEqual(checks["review-evidence"]["state"], "passed")
@@ -462,6 +463,47 @@ class FactoryReadinessTests(unittest.TestCase):
         self.assertIn(["volume", "rm", "--force", "crust-factory-cargo-" + owner,
                        "crust-factory-target-" + owner], [v["argv"] for v in values])
         self.assertFalse(Path(gate["env"]["RDC_REPORTS"]).exists())
+
+    def uses_owned_cleanup_when_a_hanging_droid_probe_is_terminated(self):
+        calls = Path(self.temp.name) / "probe-calls.jsonl"
+        pidfile = Path(self.temp.name) / "probe.pid"
+        removed = Path(self.temp.name) / "probe-removed"
+        docker = self.bin / "docker"
+        docker.write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys, time\n"
+            f"with open({str(calls)!r}, 'a') as stream:\n"
+            "    stream.write(json.dumps(sys.argv[1:])+'\\n')\n"
+            "args=sys.argv[1:]\n"
+            "if '/opt/droid' in args:\n"
+            f"    open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+            "    time.sleep(30)\n"
+            f"elif args[:3] == ['ps', '--all', '--quiet'] and not os.path.exists({str(removed)!r}):\n"
+            "    print('abcdef123456')\n"
+            f"elif args[:2] == ['rm', '--force']: open({str(removed)!r}, 'w').close()\n")
+        process = subprocess.Popen(
+            ["python3", "-B", str(ROOT / "scripts/factory-readiness"), "--tree", str(self.tree),
+             "--json", "--offline"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        deadline = time.monotonic() + 10
+        while not pidfile.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(pidfile.exists())
+        probe_pid = int(pidfile.read_text())
+        process.send_signal(signal.SIGTERM)
+        process.communicate(timeout=20)
+        self.assertNotEqual(process.returncode, 0)
+        deadline = time.monotonic() + 5
+        while Path(f"/proc/{probe_pid}").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(Path(f"/proc/{probe_pid}").exists())
+        values = list(map(json.loads, calls.read_text().splitlines()))
+        probe = next(argv for argv in values if "/opt/droid" in argv)
+        owner = probe[probe.index("--label") + 1].removeprefix("crust.factory.run=")
+        listing = ["ps", "--all", "--quiet", "--filter", "label=crust.factory.run=" + owner]
+        self.assertEqual(values[values.index(probe) + 1:],
+                         [listing, ["rm", "--force", "abcdef123456"], listing])
+
     def uses_private_reports_for_hook_gates(self):
         repo = Path(self.temp.name) / "hook-repo"
         (repo / "scripts").mkdir(parents=True)
@@ -489,6 +531,7 @@ class FactoryReadinessTests(unittest.TestCase):
         self.assertEqual(reports.parent, Path(run["tree"]).parent)
         self.assertFalse(reports.is_relative_to(ROOT))
         self.assertFalse(reports.exists())
+
     def uses_docker_backend_evidence_even_when_validation_fails(self):
         (self.bin / "openspec").unlink()
         docker = self.bin / "docker"

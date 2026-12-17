@@ -59,6 +59,8 @@ elif args[:2] == ['issue','view']:
              'state':'CLOSED' if state.get('closed') else 'OPEN'}
 elif args[:2] == ['issue','edit']:
     if (root/'fail-label').exists(): sys.exit(1)
+    if ((root/'fail-implement-label').exists() and '--add-label' in args
+            and 'stage:implement' in args[args.index('--add-label')+1].split(',')): sys.exit(1)
     if ((root/'fail-score-label').exists() and '--add-label' in args
             and 'stage:score' in args[args.index('--add-label')+1].split(',')): sys.exit(1)
     if '--remove-label' in args:
@@ -360,7 +362,8 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
             "comments":[], "items":[]}))
         item = self.tree / "factory/work-items/WI-007-bounded-history.md"
         item.parent.mkdir(parents=True, exist_ok=True)
-        item.write_text("- **Status**: `spec`\n- **GitHub Issue**: `#1001`\n")
+        item.write_text("- **Status**: `spec`\n- **GitHub Issue**: `#1001`\n"
+                        "- **Target Branch**: `feat/issue-1001-bounded-history`\n")
         (self.directory / "mode").write_text("missing")
         result = self.controller()
         self.assertNotEqual(result.returncode, 0)
