@@ -160,6 +160,8 @@ pub(super) enum ActionGlyph {
     Undo,
     Redo,
     Swap,
+    Save,
+    Saved,
 }
 
 /// Returns a 7x7 pixel bitmap for compact action controls.
@@ -174,6 +176,12 @@ pub(super) const fn action_bitmap(glyph: ActionGlyph) -> [&'static str; 7] {
         ],
         ActionGlyph::Swap => [
             "....#..", ".#####.", "....#..", ".......", "..#....", ".#####.", "..#....",
+        ],
+        ActionGlyph::Save => [
+            "#####..", "#..#.#.", "####..#", "#.....#", "#.###.#", "#.#.#.#", "#######",
+        ],
+        ActionGlyph::Saved => [
+            ".......", "......#", ".....##", "#...##.", "##.##..", ".###...", "..#....",
         ],
     }
 }
@@ -288,12 +296,23 @@ mod tests {
 
     #[test]
     fn action_bitmaps_and_painter_handle_empty_and_fractional_dpi() {
-        for glyph in [ActionGlyph::Undo, ActionGlyph::Redo, ActionGlyph::Swap] {
+        let mut seen_maps = HashSet::new();
+        for glyph in [
+            ActionGlyph::Undo,
+            ActionGlyph::Redo,
+            ActionGlyph::Swap,
+            ActionGlyph::Save,
+            ActionGlyph::Saved,
+        ] {
             let map = action_bitmap(glyph);
+            assert!(seen_maps.insert(map));
+            let mut active_pixels = 0_usize;
             for row in map {
                 assert_eq!(row.len(), 7);
                 assert!(row.bytes().all(|b| b == b'#' || b == b'.'));
+                active_pixels += row.bytes().filter(|&b| b == b'#').count();
             }
+            assert!(active_pixels >= 5, "action {glyph:?} bitmap too sparse");
         }
 
         for scale in [1.0_f32, 1.25_f32] {
@@ -309,12 +328,9 @@ mod tests {
                     &tool_bitmap(Tool::Pencil),
                     egui::Color32::WHITE,
                 );
-                paint_bitmap(
-                    painter,
-                    rect,
-                    &action_bitmap(ActionGlyph::Undo),
-                    egui::Color32::WHITE,
-                );
+                for glyph in [ActionGlyph::Undo, ActionGlyph::Save, ActionGlyph::Saved] {
+                    paint_bitmap(painter, rect, &action_bitmap(glyph), egui::Color32::WHITE);
+                }
                 paint_brand_mark(painter, rect);
             });
             output.textures_delta.clear();
