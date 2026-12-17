@@ -55,6 +55,8 @@ cargo run --release -p crust-app --bin crust --locked
 
 ## Quality and operations
 
+- [Contributing](CONTRIBUTING.md) and [agent engineering rules](AGENTS.md):
+  factory issue queueing, labels, spec-first parity, and coding standards.
 - [Architecture](docs/architecture.md) and generated Rust API docs (`cargo doc`).
 - [Interactive QA](docs/qa.md), including the headless egui harness.
 - [Code review](docs/code-review.md): automated pull request reviewers and
