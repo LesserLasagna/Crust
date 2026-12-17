@@ -41,6 +41,17 @@ running checks, regardless of
 - WHEN the full gate runs
 - THEN cleanup fails and the gate cannot report success
 
+#### Scenario: Cargo configures a shared target directory
+- GIVEN Cargo selects a shared target through `CARGO_BUILD_TARGET_DIR` or `[build] target-dir`
+- AND `CARGO_TARGET_DIR` is unset
+- WHEN full gates or fast checks run from different checkouts
+- THEN they acquire the lock in Cargo's effective target directory
+
+#### Scenario: Direct invocation from a subdirectory
+- GIVEN a contributor is in a subdirectory of the checkout
+- WHEN they invoke the gate through a relative path in full or check mode
+- THEN the gate relaunches successfully after acquiring its lock
+
 ### Requirement: Fast loop compatibility
 The non-snapshot fast check MUST retain incremental workspace artifacts.
 Snapshot checks MUST retain their existing locking and cleanup behavior.
