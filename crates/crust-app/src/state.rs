@@ -240,6 +240,8 @@ pub(crate) enum ShortcutCommand {
     ZoomOut,
     /// Reset zoom to `100%`.
     ResetZoom,
+    /// Toggle the pixel grid overlay shown at `>= 400%` zoom.
+    TogglePixelGrid,
     /// Cut the active selection to the in-app clipboard.
     Cut,
     /// Copy the active selection to the in-app clipboard.
@@ -323,6 +325,10 @@ pub(crate) enum ClipboardSync {
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "texture refresh, quit, Shift constraint, and pixel grid are independent flags, not one state machine"
+)]
 pub(crate) struct PaintAppState {
     /// Committed pixel canvas.
     pub(crate) canvas: Canvas,
@@ -372,6 +378,8 @@ pub(crate) struct PaintAppState {
     next_text_entry_id: u64,
     /// Text tool font size in pixels (a multiple of 8 in `8..=128`).
     pub(crate) font_size: u32,
+    /// Whether the pixel grid overlay is enabled (drawn only at `>= 400%` zoom).
+    pub(crate) show_pixel_grid: bool,
     /// Reusable scratch buffer for live shape previews.
     preview_buf: Vec<u8>,
 }
@@ -423,6 +431,7 @@ impl PaintAppState {
             text_entry: None,
             next_text_entry_id: 1,
             font_size: DEFAULT_FONT_SIZE,
+            show_pixel_grid: false,
             preview_buf: Vec::new(),
         }
     }
@@ -1408,6 +1417,7 @@ impl PaintAppState {
             ShortcutCommand::ZoomIn => self.zoom_in(),
             ShortcutCommand::ZoomOut => self.zoom_out(),
             ShortcutCommand::ResetZoom => self.reset_zoom(),
+            ShortcutCommand::TogglePixelGrid => self.toggle_pixel_grid(),
             ShortcutCommand::Cut => self.cut_selection(),
             ShortcutCommand::Copy => self.copy_selection(),
             ShortcutCommand::Paste => self.paste_selection(),
@@ -1424,6 +1434,7 @@ impl PaintAppState {
 mod clipboard;
 mod constrain;
 mod formatting;
+mod pixel_grid;
 #[cfg(test)]
 mod tests;
 mod text;
