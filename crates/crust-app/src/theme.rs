@@ -42,6 +42,13 @@ pub(crate) const TEXT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(0xa6, 0
 )]
 pub(crate) const BORDER_VIOLET: egui::Color32 = egui::Color32::from_rgb(0x91, 0x84, 0xd9);
 
+/// Muted slate structural divider (`#3a415c`) for resting tool tiles and chrome hairlines.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) const BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(0x3a, 0x41, 0x5c);
+
 /// Soft lavender hover and secondary accent (`#a7a1db`).
 #[expect(
     clippy::redundant_pub_crate,
@@ -122,6 +129,19 @@ pub(crate) const fn hairline_stroke() -> egui::Stroke {
     egui::Stroke {
         width: HAIRLINE_WIDTH,
         color: BORDER_VIOLET,
+    }
+}
+
+/// Returns a low-contrast `1px` structural border stroke for resting chrome elements.
+#[must_use]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) const fn subtle_stroke() -> egui::Stroke {
+    egui::Stroke {
+        width: HAIRLINE_WIDTH,
+        color: BORDER_SUBTLE,
     }
 }
 
@@ -284,10 +304,10 @@ mod tests {
     use eframe::egui;
 
     use super::{
-        ACCENT_CORAL, ACCENT_LAVENDER, BORDER_VIOLET, GROUND, HAIRLINE_WIDTH, PANEL, RADIUS_FRAME,
-        RADIUS_MODAL, SPARK, STATUS_ERROR, STATUS_LIVE, STATUS_WAITING, STEEL, TEXT,
+        ACCENT_CORAL, ACCENT_LAVENDER, BORDER_SUBTLE, BORDER_VIOLET, GROUND, HAIRLINE_WIDTH, PANEL,
+        RADIUS_FRAME, RADIUS_MODAL, SPARK, STATUS_ERROR, STATUS_LIVE, STATUS_WAITING, STEEL, TEXT,
         TEXT_SECONDARY, VIEWPORT, apply_forge_theme, forge_visuals, ground_panel_frame,
-        hairline_stroke, modal_frame, side_panel_frame, viewport_panel_frame,
+        hairline_stroke, modal_frame, side_panel_frame, subtle_stroke, viewport_panel_frame,
     };
 
     #[test]
@@ -298,6 +318,11 @@ mod tests {
         assert_eq!(TEXT, egui::Color32::from_rgb(0xe0, 0xe4, 0xef));
         assert_eq!(TEXT_SECONDARY, egui::Color32::from_rgb(0xa6, 0xaa, 0xb9));
         assert_eq!(BORDER_VIOLET, egui::Color32::from_rgb(0x91, 0x84, 0xd9));
+        assert_eq!(BORDER_SUBTLE, egui::Color32::from_rgb(0x3a, 0x41, 0x5c));
+        assert_eq!(
+            subtle_stroke(),
+            egui::Stroke::new(HAIRLINE_WIDTH, BORDER_SUBTLE)
+        );
         assert_eq!(ACCENT_LAVENDER, egui::Color32::from_rgb(0xa7, 0xa1, 0xdb));
         assert_eq!(ACCENT_CORAL, egui::Color32::from_rgb(0xfc, 0x61, 0x83));
         assert_eq!(SPARK, egui::Color32::from_rgb(0xfe, 0xe4, 0x84));

@@ -5,6 +5,9 @@ before implementation begins. Keep any supplementary Rust API detail inside that
 change directory; `docs/specs/` is read-only context for this stage.
 
 ## Requirements
+- Enforce **spec-first**: every feature or behavioral change begins in this stage before any implementation code is written.
+- Include a non-empty `## Cross-Spec Impact` section in `proposal.md` or `design.md` documenting how the change relates to and stays compatible with all existing `openspec/specs/*/spec.md` capabilities.
+- Ensure no `### Requirement:` title collides across capabilities and no `MODIFIED`/`REMOVED` delta references a missing base requirement (`scripts/check-spec-first cross-specs --change <change-name>`).
 - Author `proposal.md`, delta `specs/<capability>/spec.md`, `design.md`, and
   `tasks.md` following `openspec/config.yaml`.
 - Include `.openspec.yaml` and the assigned work-item with exact issue/branch
@@ -13,7 +16,7 @@ change directory; `docs/specs/` is read-only context for this stage.
   `#### Scenario: <name>` (`GIVEN`/`WHEN`/`THEN`) in every spec file.
 - Define exact public types, error variants, edge cases, and test plans that
   maintain the >=90% line-coverage floor in `just gate`.
-- Admission gate: must pass `scripts/factory-intake <change-name>` (which runs
+- Admission gate: must pass `scripts/factory-intake <change-name>` (which runs cross-spec consistency checks and
   `openspec validate --strict`) before `implement` may begin.
 
 Return the exact artifact list and assigned identity in `<checkout>/.factory/result.json`.

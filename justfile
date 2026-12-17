@@ -62,6 +62,15 @@ openspec-validate:
 factory-intake change:
     scripts/factory-intake {{ change }}
 
+# Enforce spec-first diffs and cross-spec consistency checks.
+[positional-arguments]
+check-spec-first *args:
+    scripts/check-spec-first "$@"
+
+# Run the offline spec-first and cross-spec consistency test suite.
+test-spec-first:
+    scripts/test-spec-first
+
 # Run the offline feature-pipeline CLI test suite.
 test-pipeline:
     scripts/test-feature-pipeline
@@ -75,9 +84,18 @@ test-posthog:
 test-release-health:
     scripts/test-release-health
 
+# Run Crust in dev mode with auto-rebuild and relaunch on source changes.
+[positional-arguments]
+dev *args:
+    scripts/dev-watch "$@"
+
 # Run the offline Sentry-to-GitHub issue sync test suite.
 test-sentry-issues:
     scripts/test-sentry-issues
+
+# Run the offline dev-watch hot-reload test suite.
+test-dev-watch:
+    scripts/test-dev-watch
 
 # Run the Crust feature-pipeline orchestrator CLI.
 feature-pipeline *args:
