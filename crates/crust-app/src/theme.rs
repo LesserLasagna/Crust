@@ -284,6 +284,19 @@ pub(crate) fn forge_visuals() -> egui::Visuals {
     visuals
 }
 
+/// Applies Forge-over-Nocturne hover fill and `ACCENT_LAVENDER` hover stroke inside dropdown menus.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn crust_menu_style(style: &mut egui::Style) {
+    egui::containers::menu::menu_style(style);
+    style.visuals.widgets.hovered.weak_bg_fill = SURFACE_HOVER;
+    style.visuals.widgets.hovered.bg_fill = SURFACE_HOVER;
+    style.visuals.widgets.hovered.bg_stroke = egui::Stroke::new(HAIRLINE_WIDTH, ACCENT_LAVENDER);
+    style.visuals.widgets.active.bg_stroke = egui::Stroke::new(HAIRLINE_WIDTH, ACCENT_CORAL);
+}
+
 /// Applies the dark-only Factory UI (`forge` over `nocturne`) theme to `ctx` with zero motion.
 #[expect(
     clippy::redundant_pub_crate,
@@ -313,9 +326,9 @@ mod tests {
     use super::{
         ACCENT_CORAL, ACCENT_LAVENDER, BORDER_SUBTLE, BORDER_VIOLET, GROUND, HAIRLINE_WIDTH, PANEL,
         RADIUS_FRAME, RADIUS_MODAL, SPARK, STATUS_ERROR, STATUS_LIVE, STATUS_WAITING, STEEL,
-        SURFACE_HOVER, TEXT, TEXT_SECONDARY, VIEWPORT, apply_forge_theme, forge_visuals,
-        ground_panel_frame, hairline_stroke, modal_frame, side_panel_frame, subtle_stroke,
-        viewport_panel_frame,
+        SURFACE_HOVER, TEXT, TEXT_SECONDARY, VIEWPORT, apply_forge_theme, crust_menu_style,
+        forge_visuals, ground_panel_frame, hairline_stroke, modal_frame, side_panel_frame,
+        subtle_stroke, viewport_panel_frame,
     };
 
     #[test]
@@ -436,6 +449,7 @@ mod tests {
 
     #[test]
     fn hovered_and_open_menu_visuals_contrast_with_ground_and_panel() {
+        assert_eq!(SURFACE_HOVER, BORDER_SUBTLE);
         assert_ne!(SURFACE_HOVER, GROUND);
         assert_ne!(SURFACE_HOVER, PANEL);
 
@@ -446,6 +460,26 @@ mod tests {
         assert_eq!(visuals.widgets.hovered.fg_stroke.color, TEXT);
 
         assert_eq!(visuals.widgets.open.weak_bg_fill, SURFACE_HOVER);
+        assert_eq!(visuals.widgets.open.bg_fill, GROUND);
         assert_eq!(visuals.widgets.open.bg_stroke.color, ACCENT_LAVENDER);
+
+        let mut menu_style = egui::Style {
+            visuals: forge_visuals(),
+            ..Default::default()
+        };
+        crust_menu_style(&mut menu_style);
+        assert_eq!(
+            menu_style.visuals.widgets.hovered.weak_bg_fill,
+            SURFACE_HOVER
+        );
+        assert_eq!(menu_style.visuals.widgets.hovered.bg_fill, SURFACE_HOVER);
+        assert_eq!(
+            menu_style.visuals.widgets.hovered.bg_stroke.color,
+            ACCENT_LAVENDER
+        );
+        assert_eq!(
+            menu_style.visuals.widgets.active.bg_stroke.color,
+            ACCENT_CORAL
+        );
     }
 }
