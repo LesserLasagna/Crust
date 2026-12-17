@@ -49,6 +49,13 @@ pub(crate) const BORDER_VIOLET: egui::Color32 = egui::Color32::from_rgb(0x91, 0x
 )]
 pub(crate) const BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(0x3a, 0x41, 0x5c);
 
+/// Elevated slate fill (`#3a415c`) used to highlight hovered menu bar headers and dropdown items.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) const SURFACE_HOVER: egui::Color32 = BORDER_SUBTLE;
+
 /// Soft lavender hover and secondary accent (`#a7a1db`).
 #[expect(
     clippy::redundant_pub_crate,
@@ -249,8 +256,8 @@ pub(crate) fn forge_visuals() -> egui::Visuals {
             expansion: 0.0,
         },
         hovered: egui::style::WidgetVisuals {
-            weak_bg_fill: PANEL,
-            bg_fill: PANEL,
+            weak_bg_fill: SURFACE_HOVER,
+            bg_fill: SURFACE_HOVER,
             bg_stroke: egui::Stroke::new(HAIRLINE_WIDTH, ACCENT_LAVENDER),
             fg_stroke: egui::Stroke::new(HAIRLINE_WIDTH, TEXT),
             corner_radius: frame_radius,
@@ -265,9 +272,9 @@ pub(crate) fn forge_visuals() -> egui::Visuals {
             expansion: 0.0,
         },
         open: egui::style::WidgetVisuals {
-            weak_bg_fill: PANEL,
+            weak_bg_fill: SURFACE_HOVER,
             bg_fill: GROUND,
-            bg_stroke: hairline_stroke(),
+            bg_stroke: egui::Stroke::new(HAIRLINE_WIDTH, ACCENT_LAVENDER),
             fg_stroke: egui::Stroke::new(HAIRLINE_WIDTH, TEXT),
             corner_radius: frame_radius,
             expansion: 0.0,
@@ -305,9 +312,10 @@ mod tests {
 
     use super::{
         ACCENT_CORAL, ACCENT_LAVENDER, BORDER_SUBTLE, BORDER_VIOLET, GROUND, HAIRLINE_WIDTH, PANEL,
-        RADIUS_FRAME, RADIUS_MODAL, SPARK, STATUS_ERROR, STATUS_LIVE, STATUS_WAITING, STEEL, TEXT,
-        TEXT_SECONDARY, VIEWPORT, apply_forge_theme, forge_visuals, ground_panel_frame,
-        hairline_stroke, modal_frame, side_panel_frame, subtle_stroke, viewport_panel_frame,
+        RADIUS_FRAME, RADIUS_MODAL, SPARK, STATUS_ERROR, STATUS_LIVE, STATUS_WAITING, STEEL,
+        SURFACE_HOVER, TEXT, TEXT_SECONDARY, VIEWPORT, apply_forge_theme, forge_visuals,
+        ground_panel_frame, hairline_stroke, modal_frame, side_panel_frame, subtle_stroke,
+        viewport_panel_frame,
     };
 
     #[test]
@@ -424,5 +432,20 @@ mod tests {
             egui::CornerRadius::same(RADIUS_FRAME)
         );
         assert!(style.animation_time.abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn hovered_and_open_menu_visuals_contrast_with_ground_and_panel() {
+        assert_ne!(SURFACE_HOVER, GROUND);
+        assert_ne!(SURFACE_HOVER, PANEL);
+
+        let visuals = forge_visuals();
+        assert_eq!(visuals.widgets.hovered.weak_bg_fill, SURFACE_HOVER);
+        assert_eq!(visuals.widgets.hovered.bg_fill, SURFACE_HOVER);
+        assert_eq!(visuals.widgets.hovered.bg_stroke.color, ACCENT_LAVENDER);
+        assert_eq!(visuals.widgets.hovered.fg_stroke.color, TEXT);
+
+        assert_eq!(visuals.widgets.open.weak_bg_fill, SURFACE_HOVER);
+        assert_eq!(visuals.widgets.open.bg_stroke.color, ACCENT_LAVENDER);
     }
 }
