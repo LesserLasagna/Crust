@@ -20,9 +20,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
+      - name: Run spec-first checker regression tests
+        run: scripts/test-spec-first
       - name: Check active OpenSpec change completeness
         run: |
           set -euo pipefail
@@ -42,5 +45,12 @@ jobs:
               exit 1
             fi
           done
+      - name: Cross-check all specs for consistency and conflicts
+        run: scripts/check-spec-first cross-specs
+      - name: Enforce spec-first on pull request code changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: scripts/check-spec-first pr-diff --base "origin/$BASE_REF" --head HEAD
       - name: Strictly validate all OpenSpec specs and changes
         run: npx --yes @fission-ai/openspec@2.1.1 validate --all --strict --no-interactive

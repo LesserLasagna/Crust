@@ -16,8 +16,10 @@ rules:
   proposal:
     - Keep proposals concise and explicitly state what is out of scope of the minimal Paint feature set.
     - Note affected crates (`crust-core`, `crust-app`) and any `deny.toml` license impact.
+    - Include a `## Cross-Spec Impact` section checking compatibility against all existing `openspec/specs/*/spec.md` capabilities.
   specs:
     - "Use `### Requirement: <name>` with normative `SHALL` or `MUST` statements under 500 characters."
+    - "Ensure every `### Requirement:` title is unique across all capabilities and every `MODIFIED`/`REMOVED` delta targets an existing requirement."
     - "Every requirement must include at least one `#### Scenario: <name>` using `- GIVEN`, `- WHEN`, and `- THEN`."
   design:
     - Keep architectures free of `unsafe` code and C-library build dependencies inside `rust-devcontainer`.
