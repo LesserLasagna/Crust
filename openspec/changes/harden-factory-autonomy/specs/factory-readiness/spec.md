@@ -36,6 +36,16 @@ Offline readiness SHALL check required commands, the repository's preflight resu
 - WHEN the supported manifest reference checks run
 - THEN they use the documented bounded contract, reject unsupported syntax, and do not install a parser or claim full upstream schema validation
 
+#### Scenario: SIGTERM cleans up standalone readiness resources
+- GIVEN standalone readiness has started an owned preflight process and resources
+- WHEN it receives SIGTERM
+- THEN it performs bounded cancellation and removes only resources owned by that run before exiting
+
+#### Scenario: Timed-out Droid version probe leaves no container
+- GIVEN the configured Droid binary hangs during `--version`
+- WHEN readiness times out or is cancelled
+- THEN it terminates and removes the specifically named probe container within a bounded cleanup period
+
 ### Requirement: Protected Credential and Authority Checks
 Online readiness SHALL verify the effective execution identity, repository write/PR access, required project admission, and downstream CI capability without exposing credential values. Secret-name existence SHALL not prove a valid Factory key. Missing access SHALL block the mode that requires it.
 
@@ -69,3 +79,8 @@ A Factory-key smoke request SHALL run only when explicitly requested, perform no
 - GIVEN a user explicitly authorizes the authenticated smoke check
 - WHEN the read-only model request completes
 - THEN its success or failure is recorded without exposing the key and without claiming that delivery has been validated
+
+#### Scenario: Smoke fixture fails when either forge token is present
+- GIVEN a real-container worker smoke fixture receives `GH_TOKEN` or `GITHUB_TOKEN`
+- WHEN the credential-isolation assertions run
+- THEN either token independently makes the fixture fail before successful worker output is written

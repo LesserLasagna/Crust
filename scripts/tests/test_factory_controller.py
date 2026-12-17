@@ -59,6 +59,8 @@ elif args[:2] == ['issue','view']:
              'state':'CLOSED' if state.get('closed') else 'OPEN'}
 elif args[:2] == ['issue','edit']:
     if (root/'fail-label').exists(): sys.exit(1)
+    if ((root/'fail-score-label').exists() and '--add-label' in args
+            and 'stage:score' in args[args.index('--add-label')+1].split(',')): sys.exit(1)
     if '--remove-label' in args:
         removed = args[args.index('--remove-label')+1].split(',')
         state['labels'] = [label for label in state['labels'] if label['name'] not in removed]

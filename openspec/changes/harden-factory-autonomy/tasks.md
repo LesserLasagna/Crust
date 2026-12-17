@@ -59,6 +59,15 @@
 - [x] 9.3 Run `scripts/in-container just gate` and `scripts/openspec validate --all --strict` on the final implementation; verify the full-gate completion marker and strict validation pass without bypassing hooks or weakening checks.
 - [ ] 9.4 After explicit authorization for a disposable live work-item, exercise actual admission, worker isolation, full gate, current-head code/security review, protected implementation merge, metadata merge, main readback, issue closure, and cleanup; record links/timings and label unavailable steps not-run rather than dispatching arbitrary backlog work.
 
+## 10. Current review regressions
+
+- [x] 10.1 Isolate trusted host-side intake imports; validate worker manifest path, type, and byte bound before parsing; require unique exact issue and branch identity fields. Add regressions at the existing intake/worker seams.
+- [x] 10.2 Run authoritative quality on an isolated committed snapshot with the pinned image and coverage floor at least 90%; give hooks private report output and require applicable exact-head feature-specific tests. Cover hidden build inputs, inherited overrides, and candidate report writes.
+- [x] 10.3 Validate review finding lifecycle and durable `securityReviewedHead`; require exact local reviewer path equality and make each GH token smoke assertion independently fatal. Extend existing workflow, forge, and container-smoke suites.
+- [x] 10.4 Preserve stage transition reasons and reverify pushed work on recovery; handle main movement during waits; fail closed on merge-target races; share complete PR ownership checks; compare metadata bytes and mode exactly. Extend existing controller/delivery tests.
+- [x] 10.5 Handle SIGTERM and timed-out Droid version probes with bounded cleanup of only owned resources. Extend existing readiness process tests.
+- [x] 10.6 Run the expanded factory Python suite, feature-pipeline suite, affected timing/process tests five times, `scripts/in-container just gate`, cross-spec checks, strict OpenSpec validation, and intake validation; record final evidence without authorizing task 9.4.
+
 ## Verification evidence
 
 - Final Python factory suite: 91 tests, 90 passed and one opt-in real-container
@@ -92,3 +101,18 @@
   suite did not repeat that optional smoke.
 - Task 9.4 is not run. Offline delivery fakes and real-container isolation do
   not establish actual inference, hosted review, or two-PR delivery acceptance.
+- Review regression round: the expanded Python factory suite ran 103 tests,
+  102 passed and the opt-in real-container worker smoke was skipped
+  (270.173 seconds). The offline pipeline CLI suite passed after its fake Git
+  learned the committed-snapshot checkout.
+- Nine process, cancellation, termination, inherited-lock, deadline,
+  external-wait, main-movement and revision-budget cases passed in each of
+  five repetitions (45 cases).
+- A gate run first failed at repo-checks from a stale `xtask` binary in the
+  shared target cache. A regression test now checks the real review workflow,
+  and `cargo xtask check` passed after a rebuild.
+- Cross-spec consistency (13 specs, 77 requirements), strict OpenSpec
+  validation (14 items), and `scripts/factory-intake harden-factory-autonomy`
+  passed. Task 9.4 remains unauthorized and not run.
+- The final pinned-container gate printed `gate: PASSED, every step ran`,
+  with 95.28% line coverage above the unchanged 90% floor.

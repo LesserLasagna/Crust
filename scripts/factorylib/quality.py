@@ -146,9 +146,21 @@ class Quality:
         self.unchanged(expected)
         return value
 
-    def verify_gate_control(self):
+    def snapshot(self, head, destination, index):
+        """Materialize exactly the committed tree, without ignored or untracked build inputs."""
+        destination.mkdir()
+        env = {key: value for key, value in os.environ.items() if key not in SECRETS}
+        env["GIT_INDEX_FILE"] = str(index)
+        # A path checkout ignores export-ignore attributes, which a candidate could use to hide files.
+        code, _ = run([self.git_binary, "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false",
+                       "--work-tree", str(destination), "checkout", head, "--", "."],
+                      cwd=self.tree, env=env, timeout=120, budget=self.budget)
+        if code:
+            raise ValueError("quality cannot materialize the committed gate snapshot")
+
+    def verify_gate_control(self, tree=None):
         for relative in ("justfile", "scripts/gate"):
-            candidate = self.tree / relative
+            candidate = (tree or self.tree) / relative
             trusted = ROOT / relative
             if (candidate.is_symlink() or not candidate.is_file() or not trusted.is_file()
                     or candidate.read_bytes() != trusted.read_bytes()):
@@ -167,6 +179,12 @@ class Quality:
         if self.git("status", "--porcelain"):
             raise ValueError("full gate requires a clean committed checkout")
         env = {key: value for key, value in os.environ.items() if key not in SECRETS}
+        # Authoritative gates run the pinned image at no less than the repository floor.
+        env.pop("RDC_IMAGE", None)
+        configured = env.get("GATE_COVERAGE_MIN", "")
+        env["GATE_COVERAGE_MIN"] = (configured if re.fullmatch(r"[0-9]{1,3}", configured)
+                                    and 90 <= int(configured) <= 100 else "90")
+        env["GATE_SNAPSHOT"] = "1"
         run_id = self.owner or uuid.uuid4().hex
         env["RDC_OWNER"] = run_id
         # Candidate files must not supply Compose variables such as the image or coverage floor.
@@ -174,21 +192,24 @@ class Quality:
         # Writable caches are per run: a candidate's build cannot alter later gates.
         volumes = volume_names(run_id)
         env["RDC_CARGO_HOME_VOLUME"], env["RDC_GATE_TARGET_VOLUME"] = volumes
-        command = os.environ.get("FACTORY_GATE_CMD")
-        if command:
-            argv = ["bash", "-c", command]
-        else:
-            self.verify_gate_control()
-            argv = [str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "just", "gate"]
-        reports = Path(tempfile.mkdtemp(prefix="crust-factory-gate-reports-",
+        scratch = Path(tempfile.mkdtemp(prefix="crust-factory-gate-",
                                         dir=os.environ.get("FACTORY_SCRATCH_DIR")))
+        snapshot = scratch / "tree"
+        reports = scratch / "reports"
         env["RDC_REPORTS"] = str(reports)
         gate_failure = None
         cleanup_failure = None
         docker = env.get("FACTORY_DOCKER_BIN", "docker")
         try:
             try:
-                code, output = run(argv, cwd=self.tree, env=env,
+                self.snapshot(expected["head"], snapshot, scratch / "index")
+                command = os.environ.get("FACTORY_GATE_CMD")
+                if command:
+                    argv = ["bash", "-c", command]
+                else:
+                    self.verify_gate_control(snapshot)
+                    argv = [str(ROOT / "scripts/in-container"), "--tree", str(snapshot), "just", "gate"]
+                code, output = run(argv, cwd=snapshot, env=env,
                                    timeout=self.policy["total_seconds"], budget=self.budget)
                 if code != 0 or MARKER not in output.splitlines():
                     gate_failure = ValueError("full gate failed, was incomplete, or omitted its completion marker")
@@ -200,7 +221,7 @@ class Quality:
             except (OSError, ValueError, subprocess.TimeoutExpired) as error:
                 cleanup_failure = error
             finally:
-                shutil.rmtree(reports, ignore_errors=True)
+                shutil.rmtree(scratch, ignore_errors=True)
         if gate_failure:
             if cleanup_failure and not isinstance(gate_failure, Exception):
                 gate_failure.add_note(f"gate cleanup also failed: {cleanup_failure}")

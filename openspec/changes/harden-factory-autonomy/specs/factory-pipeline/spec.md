@@ -191,3 +191,95 @@ Autonomy SHALL preserve the pinned environment, complete gate, coverage floor, a
 - GIVEN an existing issue needs admission recovery or redispatch
 - WHEN an authorized recovery is performed
 - THEN the installed CLI targets that same issue rather than creating another ticket
+
+### Requirement: Isolated Host Validation and Bounded Worker Artifacts
+Host-side validation SHALL treat candidate files as data, not executable Python imports. Before reading or parsing a worker-produced manifest, the controller SHALL validate its path, file type, and size against the artifact bound and SHALL parse the same bounded bytes that may be adopted. A work item SHALL contain exactly one issue identity and exactly one target-branch identity, both equal to the assigned values.
+
+#### Scenario: Candidate modules cannot run during intake validation
+- GIVEN a candidate checkout contains standard-library-shadowing modules such as `pathlib.py` or `subprocess.py`
+- WHEN trusted host-side intake validation runs from that checkout
+- THEN candidate modules are not imported and validation uses the trusted checker
+
+#### Scenario: Oversized or unsafe manifest is rejected before parsing
+- GIVEN a worker returns a missing, non-regular, out-of-scope, or over-limit Cargo manifest
+- WHEN the controller validates its artifacts
+- THEN it rejects the artifact before unbounded host reads or TOML parsing
+
+#### Scenario: Conflicting work-item identities are rejected
+- GIVEN a work item contains duplicate or conflicting issue or branch fields
+- WHEN membership or delivery identity is checked
+- THEN it is rejected unless exactly one field of each kind matches the assigned issue and branch
+
+### Requirement: Immutable, Pinned Quality Evidence
+Authoritative gate evidence SHALL run from an isolated snapshot of the verified commit, excluding uncommitted build inputs. Factory verification SHALL use the pinned image and coverage minimum of at least 90%, preserving stricter floors. Controller-triggered hooks SHALL write reports to a private controller-owned directory. Handoff SHALL require applicable feature-specific tests as well as the full gate.
+
+#### Scenario: Hidden untracked files cannot affect a committed gate result
+- GIVEN the checkout contains ignored or hidden untracked build inputs
+- WHEN authoritative quality verification runs for HEAD
+- THEN only the committed snapshot is mounted and evidence identifies that commit
+
+#### Scenario: Environment overrides cannot weaken factory quality evidence
+- GIVEN the caller supplies a lower coverage minimum or a different image override
+- WHEN factory quality or readiness verifies the candidate
+- THEN it uses the pinned image and a coverage floor of at least 90%, while ordinary developer gate overrides remain available outside this authoritative path
+
+#### Scenario: Candidate hook code cannot overwrite controller reports
+- GIVEN a controller-triggered hook runs candidate build or test code
+- WHEN it emits gate reports
+- THEN those reports are isolated from controller-owned checkpoints and artifacts
+
+#### Scenario: Required feature-specific checks fail delivery
+- GIVEN a changed factory-script feature requires the offline pipeline suite
+- WHEN handoff validates quality evidence
+- THEN a missing or failing exact-head feature-specific result blocks delivery even if the full gate passes
+
+### Requirement: Durable Review and Recovery Evidence
+Review SHALL reject open or malformed findings, accept historical entries only when explicitly resolved or dismissed, and require durable security completion for the exact head rather than summary prose. Checkpoints SHALL preserve transition reasons and enough verified completion evidence to resume pushed work without relaunching its worker. Workflow governance SHALL require the exact trusted local reviewer path.
+
+#### Scenario: Historical resolved findings do not block a clean review
+- GIVEN a completed review contains findings with explicit resolved or dismissed states
+- WHEN the controller validates the current review
+- THEN it accepts those entries but rejects open findings, missing states, or malformed entries
+
+#### Scenario: Summary prose cannot substitute for security completion
+- GIVEN a review summary says security found no issues but lacks durable security completion for the head
+- WHEN handoff validates review evidence
+- THEN the review is rejected
+
+#### Scenario: Recovery re-verifies pushed work after interruption
+- GIVEN a verified spec or implementation commit was pushed but its stage label was not updated
+- WHEN the controller resumes
+- THEN it re-verifies the pushed commit and completes the interrupted transition without launching the worker again
+
+#### Scenario: Revision reason survives checkpoint publication
+- GIVEN a scorer-driven transition records a reason for returning to implementation
+- WHEN the controller publishes its structured checkpoint
+- THEN the reason remains available in recoverable controller state
+
+#### Scenario: Reviewer path must match exactly
+- GIVEN workflow governance sees a sibling path that shares the trusted reviewer path's prefix
+- WHEN the workflow is validated
+- THEN the unrelated local action path is rejected
+
+### Requirement: Race-Safe Delivery and Exact Metadata Recovery
+Delivery SHALL detect main movement during external waits and use bounded refresh. Before merge, it SHALL verify the destination still matches or fail closed if the forge cannot pin it atomically. Recovery and terminal checks SHALL share complete same-repository ownership and ambiguity validation. Metadata recovery SHALL verify exact blob bytes and unchanged tree-entry mode.
+
+#### Scenario: Main advances while review evidence is pending
+- GIVEN required review or CI evidence is pending and main advances
+- WHEN the delivery wait polls
+- THEN it returns to bounded main refresh and requires fresh exact-head evidence instead of exhausting the stale wait
+
+#### Scenario: PR target changes during merge preparation
+- GIVEN a PR is retargeted after target verification but before merge
+- WHEN the controller cannot pin the merge destination atomically
+- THEN it fails closed without requesting a merge
+
+#### Scenario: Terminal verification rejects ambiguous ownership
+- GIVEN multiple or truncated PR results share the owned branch, including an unmarked open PR
+- WHEN recovery or terminal verification runs
+- THEN both paths reject the ambiguous result using the same ownership check
+
+#### Scenario: Metadata recovery accepts only the authorized byte change
+- GIVEN a metadata PR changes status plus trailing bytes or executable mode
+- WHEN recovery validates the diff
+- THEN it rejects the PR because bytes or mode differ beyond the authorized status update

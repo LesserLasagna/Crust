@@ -62,6 +62,12 @@ Build/gate execution retains the repository's offline container path. If this
 runner cannot execute the pinned binary, readiness blocks; it does not install
 tools into the image.
 
+Trusted host-side validation must not resolve Python imports from a candidate
+working directory. Worker artifacts are path/type/size checked before host reads,
+and authoritative gate evidence uses an isolated snapshot of the verified
+commit with the pinned image and required coverage floor. Controller hook
+reports remain outside candidate-writable mounts.
+
 The current single privileged agent was rejected because a successful exit and
 an issue instruction can otherwise stand in for controller-owned decisions.
 Autonomy flags or environment scrubbing alone are not a security boundary.
@@ -151,6 +157,12 @@ Use an exact-head immediate squash merge through GitHub's normal protection.
 If main moved, integrate origin/main in the isolated feature branch, rerun
 validation and review, and retry within the budget. Never force-push or invoke
 admin/bypass options.
+
+External waits also watch for base movement and return to bounded refresh. If
+the forge cannot guarantee the checked destination at merge time, the
+controller fails closed. Recovery and terminal verification share the same
+complete PR-ownership check; metadata recovery compares exact blob bytes and
+tree-entry mode rather than normalized text.
 
 After merge readback, create or reuse a metadata-only PR from current main to
 mark the work-item done. Validate and review that PR under the same protected
