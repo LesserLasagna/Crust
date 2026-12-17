@@ -7,7 +7,9 @@ use super::pixel_icons::{
     ActionGlyph, action_bitmap, paint_bitmap, paint_brand_mark, tool_bitmap, tool_hotkey,
 };
 use super::{PaintApp, TOOLS, from_color32, to_color32};
-use crate::state::{ActiveModal, BRUSH_PRESETS, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, tool_label};
+use crate::state::{
+    ActiveModal, BRUSH_PRESETS, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, ShortcutCommand, tool_label,
+};
 use crate::theme;
 
 const TOOL_TILE_SIZE: egui::Vec2 = egui::vec2(49.0, 42.0);
@@ -243,8 +245,6 @@ fn draw_panel_divider(painter: &egui::Painter, a: egui::Pos2, b: egui::Pos2) {
 
 enum QuickAction {
     None,
-    Undo,
-    Redo,
     ZoomIn,
     ZoomOut,
     ResetZoom,
@@ -253,8 +253,6 @@ enum QuickAction {
 fn render_quick_actions_ui(
     ui: &mut egui::Ui,
     zoom_label: &str,
-    can_undo: bool,
-    can_redo: bool,
     controls_enabled: bool,
 ) -> QuickAction {
     let plus =
@@ -269,6 +267,24 @@ fn render_quick_actions_ui(
     .clicked();
     let minus =
         compact_text_chip_button(ui, 22.0, controls_enabled, "-", "Zoom Out (Ctrl+-)").clicked();
+
+    [
+        (plus, QuickAction::ZoomIn),
+        (reset, QuickAction::ResetZoom),
+        (minus, QuickAction::ZoomOut),
+    ]
+    .into_iter()
+    .find_map(|(clicked, act)| clicked.then_some(act))
+    .unwrap_or(QuickAction::None)
+}
+
+fn render_history_actions_ui(
+    ui: &mut egui::Ui,
+    can_undo: bool,
+    can_redo: bool,
+    controls_enabled: bool,
+) -> Option<ShortcutCommand> {
+    // Rendered inside a right-to-left slot, so Redo precedes Undo to read [Undo] [Redo] left-to-right.
     let redo = compact_icon_action_button(
         ui,
         ActionGlyph::Redo,
@@ -286,16 +302,9 @@ fn render_quick_actions_ui(
     )
     .clicked();
 
-    [
-        (plus, QuickAction::ZoomIn),
-        (reset, QuickAction::ResetZoom),
-        (minus, QuickAction::ZoomOut),
-        (redo, QuickAction::Redo),
-        (undo, QuickAction::Undo),
-    ]
-    .into_iter()
-    .find_map(|(clicked, act)| clicked.then_some(act))
-    .unwrap_or(QuickAction::None)
+    [(redo, ShortcutCommand::Redo), (undo, ShortcutCommand::Undo)]
+        .into_iter()
+        .find_map(|(clicked, cmd)| clicked.then_some(cmd))
 }
 
 fn compact_save_status_button(
@@ -350,8 +359,6 @@ impl PaintApp {
         let mut quick = QuickAction::None;
         let mut save_clicked = false;
         let zoom_label = self.state.zoom_percent_label();
-        let can_undo = self.state.history.can_undo();
-        let can_redo = self.state.history.can_redo();
         let modal_open = self.state.modal != ActiveModal::None;
         let resp = egui::Panel::top("menu_bar")
             .show_separator_line(false)
@@ -375,13 +382,7 @@ impl PaintApp {
                         save_clicked = self.render_doc_chip(ui, !modal_open);
                     },
                     |ui| {
-                        quick = render_quick_actions_ui(
-                            ui,
-                            &zoom_label,
-                            can_undo,
-                            can_redo,
-                            !modal_open,
-                        );
+                        quick = render_quick_actions_ui(ui, &zoom_label, !modal_open);
                     },
                 );
             })
@@ -392,12 +393,6 @@ impl PaintApp {
             }
             match quick {
                 QuickAction::None => {}
-                QuickAction::Undo => {
-                    let _ = self.state.undo();
-                }
-                QuickAction::Redo => {
-                    let _ = self.state.redo();
-                }
                 QuickAction::ZoomIn => self.state.zoom_in(),
                 QuickAction::ZoomOut => self.state.zoom_out(),
                 QuickAction::ResetZoom => self.state.reset_zoom(),
@@ -416,7 +411,7 @@ impl PaintApp {
         let h = self.state.canvas.height();
         let dirty = self.state.canvas.is_dirty();
         let has_active_path = self.state.active_path.is_some();
-        let max_title_w = (ui.available_width() - 215.0).max(72.0);
+        let max_title_w = (ui.available_width() - 155.0).max(72.0);
         egui::Frame::new()
             .fill(theme::PANEL)
             .stroke(theme::subtle_stroke())
@@ -614,37 +609,92 @@ impl PaintApp {
             });
     }
 
-    /// Renders the bottom monospace status bar preserving exact middle-dot status segments.
-    pub(super) fn render_status_bar(&self, ui: &mut egui::Ui) {
+    /// Renders the bottom monospace status bar preserving exact middle-dot status segments
+    /// and bottom-right Undo/Redo quick controls.
+    pub(super) fn render_status_bar(&mut self, ui: &mut egui::Ui) {
+        let can_undo = self.state.history.can_undo();
+        let can_redo = self.state.history.can_redo();
+        let modal_open = self.state.modal != ActiveModal::None;
+        let mut history_cmd = None;
         let resp = egui::Panel::bottom("status_bar")
             .show_separator_line(false)
             .frame(theme::ground_panel_frame())
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let summary = self.state.status_bar_summary();
-                    if let Some((facts, state_label)) = summary.rsplit_once(" · ") {
-                        let state_color = if self.state.canvas.is_dirty() {
-                            theme::STATUS_WAITING
-                        } else {
-                            theme::STATUS_LIVE
-                        };
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.label(mono(format!("{facts} · "), 11.5, theme::TEXT));
-                            ui.label(mono(state_label, 11.5, state_color));
-                        });
-                    } else {
-                        ui.label(mono(summary, 11.5, theme::TEXT));
-                    }
-                    ui.separator();
-                    ui.label(mono(
-                        &self.state.status_message,
-                        11.5,
-                        theme::TEXT_SECONDARY,
-                    ));
+                // Lay out fixed Undo/Redo controls from the right first so flexible status text
+                // truncates strictly within the remaining left space without overlapping them.
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    history_cmd = render_history_actions_ui(ui, can_undo, can_redo, !modal_open);
+                    let left_rect = ui.available_rect_before_wrap();
+                    ui.allocate_ui_with_layout(
+                        left_rect.size(),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_clip_rect(ui.clip_rect().intersect(left_rect));
+                            self.render_status_bar_text(ui, left_rect.width());
+                        },
+                    );
                 });
             })
             .response;
+        if let Some(cmd) = history_cmd {
+            self.state.handle_shortcut(cmd);
+        }
         draw_panel_divider(ui.painter(), resp.rect.left_top(), resp.rect.right_top());
+    }
+
+    fn render_status_bar_text(&self, ui: &mut egui::Ui, max_width: f32) {
+        let summary = self.state.status_bar_summary();
+        if let Some((facts, state_label)) = summary.rsplit_once(" · ") {
+            let state_color = if self.state.canvas.is_dirty() {
+                theme::STATUS_WAITING
+            } else {
+                theme::STATUS_LIVE
+            };
+            let font_id = egui::FontId::monospace(11.5);
+            let state_w = ui
+                .painter()
+                .layout_no_wrap(state_label.to_owned(), font_id.clone(), state_color)
+                .size()
+                .x;
+            let msg_reserve = if self.state.status_message.is_empty() {
+                0.0
+            } else {
+                let raw_msg_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        self.state.status_message.clone(),
+                        font_id,
+                        theme::TEXT_SECONDARY,
+                    )
+                    .size()
+                    .x
+                    + 18.0;
+                raw_msg_w.min(64.0)
+            };
+            let facts_budget = (max_width - state_w - msg_reserve - 6.0).max(40.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.scope(|ui| {
+                    ui.set_max_width(facts_budget);
+                    ui.add(
+                        egui::Label::new(mono(format!("{facts} · "), 11.5, theme::TEXT)).truncate(),
+                    );
+                });
+                ui.label(mono(state_label, 11.5, state_color));
+            });
+        } else {
+            ui.add(egui::Label::new(mono(summary, 11.5, theme::TEXT)).truncate());
+        }
+        if !self.state.status_message.is_empty() && ui.available_width() > 28.0 {
+            ui.separator();
+            ui.add(
+                egui::Label::new(mono(
+                    &self.state.status_message,
+                    11.5,
+                    theme::TEXT_SECONDARY,
+                ))
+                .truncate(),
+            );
+        }
     }
 }
