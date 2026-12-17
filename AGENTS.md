@@ -97,9 +97,10 @@ Every behavioral or feature change (whether dispatched through
 - **Dual-surface parity rule**: every feature or behavioral spec MUST define
   parity across both **Desktop GUI** (`crust-app`) and **CLI / OpenAPI / MCP**
   (`crust-cli`, `openapi/crust-api.yaml`, `crust-mcp`, with `crust-mcp`
-  delegating through `crust-cli`). Explicitly document surface mapping or
-  why a pure UI/internal detail does not apply to a surface under
-  `## Surface Parity`.
+  delegating through `crust-cli`), both in active changes and in new or
+  modified living specs under `## Surface Parity` (or an explicit
+  `gui-only:` / `cli-only:` / `api-only:` / `mcp-only:` / `internal-only:`
+  justification).
 - Cross-check against all existing specs and strictly validate before pushing:
   `scripts/check-spec-first cross-specs` and
   `scripts/openspec validate --all --strict --no-interactive`.

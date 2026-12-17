@@ -17,7 +17,7 @@ rules:
     - Keep proposals concise and explicitly state what is out of scope of the minimal Paint feature set.
     - Note affected crates (`crust-core`, `crust-app`, `crust-cli`, `crust-mcp`), `openapi/crust-api.yaml`, and any `deny.toml` license impact.
     - Include a `## Cross-Spec Impact` section checking compatibility against all existing `openspec/specs/*/spec.md` capabilities.
-    - Include a `## Surface Parity` section defining both Desktop GUI (`crust-app`) and CLI / OpenAPI / MCP (`crust-cli`, `openapi/crust-api.yaml`, `crust-mcp`) behavior (or explicit justification when one surface is unaffected).
+    - Include a `## Surface Parity` section mapping both Desktop GUI (`crust-app`) and CLI / OpenAPI / MCP (`crust-cli`, `openapi/crust-api.yaml`, `crust-mcp`), or an explicit `gui-only:` / `cli-only:` / `api-only:` / `mcp-only:` / `internal-only:` justification.
   specs:
     - "Use `### Requirement: <name>` with normative `SHALL` or `MUST` statements under 500 characters."
     - "Ensure every `### Requirement:` title is unique across all capabilities and every `MODIFIED`/`REMOVED` delta targets an existing requirement."

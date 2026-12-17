@@ -4,6 +4,10 @@
 
 Defines Crust's label-triggered feature pipeline (`feature-pipeline`), its strict factory board state machine, mechanical stage admission/quality guards, and GitHub issue/CI synchronization.
 
+## Surface Parity
+
+- internal-only: configures repository CI workflows, board automation CLI (`scripts/feature-pipeline`), and OpenSpec parity validators rather than an end-user canvas operation in `crust-app` or `crust-cli`.
+
 ## Requirements
 
 ### Requirement: Feature Pipeline Label Trigger and Board Initialization
@@ -119,14 +123,14 @@ Every issue in `LesserLasagna/Crust` SHALL carry exactly one `type:*` label (`ty
 - THEN it verifies all deltas against existing `openspec/specs/*/spec.md` and exits `0`
 
 ### Requirement: Dual-Surface Feature Parity Enforcement
-Every new behavioral feature spec or active OpenSpec change SHALL specify both Desktop GUI (`crust-app`) and CLI/OpenAPI/MCP (`crust-cli`/`crust-api`/`crust-mcp`) behavior—or an explicit `gui-only`/`cli-only` justification in `## Surface Parity`—enforced by `scripts/check-spec-first` and `scripts/factory-intake`.
+Every new or modified behavioral feature spec or active OpenSpec change SHALL declare a valid `## Surface Parity` section covering both Desktop GUI (`crust-app`) and CLI/OpenAPI/MCP (`crust-cli`/`crust-api`/`crust-mcp`)—or an explicit `gui-only:`/`cli-only:`/`api-only:`/`mcp-only:`/`internal-only:` justification—enforced by `scripts/check-spec-first` and `scripts/factory-intake`.
 
 #### Scenario: Active change omitting Surface Parity fails validation
-- GIVEN an active OpenSpec change under `openspec/changes/<slug>/` lacking a non-empty `## Surface Parity` section
+- GIVEN an active OpenSpec change under `openspec/changes/<slug>/` lacking a valid two-surface or justified `## Surface Parity` section
 - WHEN `scripts/check-spec-first cross-specs --change <slug>` or `scripts/factory-intake <slug>` runs
-- THEN validation reports the missing `## Surface Parity` section on stderr and exits `1`
+- THEN validation reports the missing or incomplete `## Surface Parity` section on stderr and exits `1`
 
-#### Scenario: CLI, MCP, or OpenAPI code change without spec update fails pr-diff
-- GIVEN a pull request altering `crust-cli`, `crust-mcp`, or `openapi/crust-api.yaml` source files with no surviving OpenSpec update
+#### Scenario: CLI, MCP, or OpenAPI code change or direct living-spec edit without parity fails pr-diff
+- GIVEN a pull request altering `crust-cli`, `crust-mcp`, or `openapi/crust-api.yaml` without a surviving spec update, or modifying a living `spec.md` without `## Surface Parity`
 - WHEN `scripts/check-spec-first pr-diff` inspects the diff
-- THEN the check names the ungoverned files on stderr and exits `1`
+- THEN the check names the ungoverned or incomplete files on stderr and exits `1`
