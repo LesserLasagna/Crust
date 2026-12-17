@@ -255,3 +255,58 @@ fn text_tool_cancel_and_escape_leave_the_canvas_clean() {
     assert!(harness.query_by_label("Place Text").is_none());
     harness.get_by_label("✔ clean");
 }
+
+#[test]
+fn pixel_chrome_quick_controls_and_palette_swap() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    harness.get_by_label("CRUST");
+    let doc_chip_rect = harness.get_by_label("Untitled · 800×600").rect();
+    assert!(
+        doc_chip_rect.max.x <= 800.0 && doc_chip_rect.min.x >= 0.0,
+        "document chip clipped outside viewport: {doc_chip_rect:?}"
+    );
+    harness.get_by_label("Fill").click();
+    harness.run();
+    harness.get_by_label("8").click();
+    harness.run();
+    harness.get_by_label("(-, -) · 800x600 · Fill (8 px) · 100% · Untitled · ");
+
+    harness.get_by_label("+").click();
+    harness.run();
+    harness.get_by_label("(-, -) · 800x600 · Fill (8 px) · 200% · Untitled · ");
+    harness.get_by_label("-").click();
+    harness.run();
+    harness.get_by_label("(-, -) · 800x600 · Fill (8 px) · 100% · Untitled · ");
+    harness.get_by_label("+").click();
+    harness.run();
+    harness.get_by_label("200%").click();
+    harness.run();
+    harness.get_by_label("(-, -) · 800x600 · Fill (8 px) · 100% · Untitled · ");
+
+    harness.get_by_label("Swap").click();
+    harness.run();
+    harness.get_by_label("#FFFFFF");
+    harness.get_by_label("Swap").click();
+    harness.run();
+    harness.get_by_label("#000000");
+
+    click_canvas(&mut harness);
+    harness.get_by_label("◆ modified");
+    harness.get_by_label("Quick Undo").click();
+    harness.run();
+    harness.get_by_label("✔ clean");
+    harness.get_by_label("Quick Redo").click();
+    harness.run();
+    harness.get_by_label("◆ modified");
+
+    // Quick controls must not mutate canvas behind an open confirmation modal.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    harness.run();
+    harness.get_by_label("Unsaved Changes");
+    harness.get_by_label("Quick Undo").click();
+    harness.run();
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    harness.get_by_label("◆ modified");
+}
