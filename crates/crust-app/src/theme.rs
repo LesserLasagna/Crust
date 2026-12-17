@@ -132,8 +132,12 @@ pub(crate) const HAIRLINE_WIDTH: f32 = 1.0;
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) const PIXEL_GRID: egui::Color32 =
-    egui::Color32::from_rgba_premultiplied(0x53, 0x55, 0x5d, 0x80);
+pub(crate) const PIXEL_GRID: egui::Color32 = egui::Color32::from_rgba_unmultiplied_const(
+    TEXT_SECONDARY.r(),
+    TEXT_SECONDARY.g(),
+    TEXT_SECONDARY.b(),
+    0x80,
+);
 
 /// Returns the standard `1px` violet hairline stroke.
 #[must_use]
@@ -362,7 +366,12 @@ mod tests {
         assert_eq!(STATUS_ERROR, egui::Color32::from_rgb(0xff, 0x7a, 0x73));
         assert_eq!(
             PIXEL_GRID,
-            egui::Color32::from_rgba_unmultiplied(0xa6, 0xaa, 0xb9, 0x80)
+            egui::Color32::from_rgba_unmultiplied(
+                TEXT_SECONDARY.r(),
+                TEXT_SECONDARY.g(),
+                TEXT_SECONDARY.b(),
+                0x80,
+            )
         );
 
         assert_eq!(RADIUS_FRAME, 4);
