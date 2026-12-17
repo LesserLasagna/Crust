@@ -4,6 +4,11 @@
 
 Defines Crust's full-featured CLI (`crust-cli`) providing complete scriptable parity across canvas, drawing, selection, transform, history, view, state, and OpenAPI operations.
 
+## Surface Parity
+
+- Desktop GUI: mirrors every canvas, drawing, selection, transform, history, and view capability of `crust-app` via either the live `crust-api` loopback server or offline `crust-core` headless execution.
+- CLI/OpenAPI/MCP: exposes the `canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`, and `openapi` command tree directly and backs all `crust-mcp` tool execution.
+
 ## Requirements
 
 ### Requirement: Full-Coverage CLI Command Tree and JSON Output

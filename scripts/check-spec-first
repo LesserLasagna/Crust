@@ -64,8 +64,18 @@ RENAME_FROM_RE = re.compile(
 RENAME_TO_RE = re.compile(
     r"^\s*(?:[-*]\s+)?TO:\s*`?(?:###\s+Requirement:\s*)?(.+?)`?\s*$", re.IGNORECASE
 )
+OPENAPI_CONTRACT_PATH = "openapi/crust-api.yaml"
 CROSS_IMPACT_RE = re.compile(r"^##\s+Cross-Spec Impact(?:\s+#+)?\s*$")
 SURFACE_PARITY_RE = re.compile(r"^##\s+Surface Parity(?:\s+#+)?\s*$")
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+GUI_SURFACE_RE = re.compile(r"\b(?:crust-app|gui|desktop)\b", re.IGNORECASE)
+CLI_MCP_SURFACE_RE = re.compile(
+    r"\b(?:crust-cli|crust-api|crust-mcp|cli|openapi|mcp)\b", re.IGNORECASE
+)
+PARITY_EXCEPTION_RE = re.compile(
+    r"^(?:[-*]\s+)?(?:gui-only|cli-only|api-only|mcp-only|internal-only)\s*:\s*\S+",
+    re.IGNORECASE | re.MULTILINE,
+)
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
 MODAL_RE = re.compile(r"\b(?:SHALL|MUST)\b")
 GOVERNED_PREFIXES = (
@@ -75,7 +85,7 @@ GOVERNED_PREFIXES = (
     "crates/crust-mcp/src/",
 )
 GOVERNED_EXACT = {
-    "openapi/crust-api.yaml",
+    OPENAPI_CONTRACT_PATH,
     "scripts/dev-watch",
     "scripts/feature-pipeline",
     "scripts/factory-intake",
@@ -185,59 +195,185 @@ def parse_delta_operations(spec_path: pathlib.Path, track_delta: bool = False):
     return entries, renames
 
 
-def has_non_empty_section(
-    change_dir: pathlib.Path, heading_re: re.Pattern[str]
-) -> bool:
-    for artifact in ("proposal.md", "design.md"):
-        p = change_dir / artifact
-        if not p.is_file():
-            continue
-        lines = p.read_text(encoding="utf-8").splitlines()
-        in_fence = False
-        fence_char = ""
-        found_heading = False
-        body_lines: list[str] = []
-        for line in lines:
-            m_fence = FENCE_RE.match(line)
-            if m_fence:
-                marker = m_fence.group(1)[0]
-                if not in_fence:
-                    in_fence = True
-                    fence_char = marker
-                elif marker == fence_char:
-                    in_fence = False
-                    fence_char = ""
-                if found_heading:
-                    body_lines.append(line)
-                continue
-            if not in_fence and not found_heading and heading_re.match(line):
-                found_heading = True
-                continue
+def extract_section_body(path: pathlib.Path, heading_re: re.Pattern[str]) -> str:
+    if not path.is_file():
+        return ""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    in_fence = False
+    fence_char = ""
+    found_heading = False
+    body_lines: list[str] = []
+    for line in lines:
+        m_fence = FENCE_RE.match(line)
+        if m_fence:
+            marker = m_fence.group(1)[0]
+            if not in_fence:
+                in_fence = True
+                fence_char = marker
+            elif marker == fence_char:
+                in_fence = False
+                fence_char = ""
             if found_heading:
-                if not in_fence and re.match(r"^##?\s+", line):
-                    break
-                if line.strip():
-                    body_lines.append(line.strip())
-        if found_heading and body_lines:
+                body_lines.append(line)
+            continue
+        if not in_fence and not found_heading and heading_re.match(line):
+            found_heading = True
+            continue
+        if found_heading:
+            if not in_fence and re.match(r"^##?\s+", line):
+                break
+            body_lines.append(line)
+    if not found_heading:
+        return ""
+    cleaned = HTML_COMMENT_RE.sub("", "\n".join(body_lines))
+    return "\n".join(s.strip() for s in cleaned.splitlines() if s.strip())
+
+
+def has_valid_surface_parity(body: str) -> bool:
+    if not body:
+        return False
+    if PARITY_EXCEPTION_RE.search(body):
+        return True
+    return bool(GUI_SURFACE_RE.search(body) and CLI_MCP_SURFACE_RE.search(body))
+
+
+def _resolve_json_pointer(doc: object, pointer: str) -> bool:
+    if not pointer.startswith("#/"):
+        return False
+    cur: object = doc
+    for raw_part in pointer[2:].split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
+            cur = cur[int(part)]
+        else:
+            return False
+    return True
+
+
+def _iter_refs(node: object):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "$ref" and isinstance(v, str):
+                yield v
+            else:
+                yield from _iter_refs(v)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _iter_refs(item)
+
+
+def _strip_yaml_comment_and_check_brackets(text: str) -> tuple[list[str], bool]:
+    cleaned_lines: list[str] = []
+    stack: list[str] = []
+    pairs = {"[": "]", "{": "}"}
+    closing = {"]", "}"}
+    for line in text.splitlines():
+        quote: str | None = None
+        escaped = False
+        buf: list[str] = []
+        for ch in line:
+            if escaped:
+                buf.append(ch)
+                escaped = False
+                continue
+            if quote is not None:
+                buf.append(ch)
+                if ch == "\\" and quote == '"':
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+                buf.append(ch)
+            elif ch == "#":
+                break
+            else:
+                if ch in pairs:
+                    stack.append(pairs[ch])
+                elif ch in closing:
+                    if not stack or stack[-1] != ch:
+                        return [], False
+                    stack.pop()
+                buf.append(ch)
+        if quote is not None:
+            return [], False
+        cleaned_lines.append("".join(buf).rstrip())
+    return cleaned_lines, not stack
+
+
+def _has_non_null_yaml_map(lines: list[str], key: str) -> bool:
+    key_re = re.compile(rf"^{re.escape(key)}:\s*(.*)$")
+    for idx, line in enumerate(lines):
+        m = key_re.match(line)
+        if not m:
+            continue
+        rest = m.group(1).strip()
+        if rest.startswith("{") and rest.endswith("}"):
             return True
+        if rest:
+            return False
+        for nxt in lines[idx + 1 :]:
+            if not nxt.strip():
+                continue
+            return nxt.startswith((" ", "\t"))
+        return False
     return False
 
 
 def validate_openapi_contract(root: pathlib.Path, errors: list[str]) -> None:
-    spec_path = root / "openapi" / "crust-api.yaml"
+    spec_path = root / OPENAPI_CONTRACT_PATH
+    api_spec_exists = (root / "openspec" / "specs" / "crust-api" / "spec.md").is_file()
     if not spec_path.is_file():
+        if api_spec_exists:
+            errors.append(
+                f"{OPENAPI_CONTRACT_PATH}: required when openspec/specs/crust-api/spec.md exists"
+            )
         return
     try:
         text = spec_path.read_text(encoding="utf-8")
     except OSError as exc:
-        errors.append(f"openapi/crust-api.yaml: failed to read contract ({exc})")
+        errors.append(f"{OPENAPI_CONTRACT_PATH}: failed to read contract ({exc})")
         return
-    if not re.search(r"^openapi:\s*['\"]?3\.1\.0['\"]?\s*$", text, re.MULTILINE):
-        errors.append("openapi/crust-api.yaml: missing 'openapi: 3.1.0' declaration")
-    if not re.search(r"^paths:\s*(?:\{\}\s*)?$", text, re.MULTILINE):
-        errors.append("openapi/crust-api.yaml: missing top-level 'paths:' section")
-    if not re.search(r"^components:\s*(?:\{\}\s*)?$", text, re.MULTILINE):
-        errors.append("openapi/crust-api.yaml: missing top-level 'components:' section")
+
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        yaml = None
+
+    if yaml is not None:
+        try:
+            doc = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            errors.append(f"{OPENAPI_CONTRACT_PATH}: invalid YAML ({exc})")
+            return
+        if not isinstance(doc, dict):
+            errors.append(f"{OPENAPI_CONTRACT_PATH}: root document must be a YAML mapping")
+            return
+        if str(doc.get("openapi", "")) != "3.1.0":
+            errors.append(f"{OPENAPI_CONTRACT_PATH}: missing 'openapi: 3.1.0' declaration")
+        if not isinstance(doc.get("paths"), dict):
+            errors.append(f"{OPENAPI_CONTRACT_PATH}: 'paths' must be a YAML mapping")
+        if not isinstance(doc.get("components"), dict):
+            errors.append(f"{OPENAPI_CONTRACT_PATH}: 'components' must be a YAML mapping")
+        for ref in _iter_refs(doc):
+            if ref.startswith("#/") and not _resolve_json_pointer(doc, ref):
+                errors.append(f"{OPENAPI_CONTRACT_PATH}: unresolved internal $ref '{ref}'")
+        return
+
+    lines, balanced = _strip_yaml_comment_and_check_brackets(text)
+    if not balanced:
+        errors.append(f"{OPENAPI_CONTRACT_PATH}: unbalanced quotes or brackets in YAML")
+        return
+    stripped_text = "\n".join(lines)
+    if not re.search(r"^openapi:\s*['\"]?3\.1\.0['\"]?\s*$", stripped_text, re.MULTILINE):
+        errors.append(f"{OPENAPI_CONTRACT_PATH}: missing 'openapi: 3.1.0' declaration")
+    if not _has_non_null_yaml_map(lines, "paths"):
+        errors.append(f"{OPENAPI_CONTRACT_PATH}: 'paths' must be a YAML mapping")
+    if not _has_non_null_yaml_map(lines, "components"):
+        errors.append(f"{OPENAPI_CONTRACT_PATH}: 'components' must be a YAML mapping")
 
 
 def validate_req_body(
@@ -270,13 +406,20 @@ def validate_active_changes(
     all_pending_adds: dict[str, str] = {}
     for cdir in change_dirs:
         crel = cdir.relative_to(root).as_posix()
-        if not has_non_empty_section(cdir, CROSS_IMPACT_RE):
+        if not any(
+            extract_section_body(cdir / artifact, CROSS_IMPACT_RE)
+            for artifact in ("proposal.md", "design.md")
+        ):
             errors.append(
                 f"{crel}: missing non-empty '## Cross-Spec Impact' section in proposal.md or design.md"
             )
-        if not has_non_empty_section(cdir, SURFACE_PARITY_RE):
+        parity_bodies = [
+            extract_section_body(cdir / artifact, SURFACE_PARITY_RE)
+            for artifact in ("proposal.md", "design.md")
+        ]
+        if not any(has_valid_surface_parity(b) for b in parity_bodies):
             errors.append(
-                f"{crel}: missing non-empty '## Surface Parity' section in proposal.md or design.md"
+                f"{crel}: missing valid two-surface or justified exception '## Surface Parity' section in proposal.md or design.md"
             )
         delta_files = sorted((cdir / "specs").glob("*/spec.md"))
         effective_owners = dict(base_owners)
@@ -459,7 +602,7 @@ def materialize_revision_openspec(root: pathlib.Path, rev: str, dest: pathlib.Pa
             rev,
             "--",
             "openspec",
-            "openapi/crust-api.yaml",
+            OPENAPI_CONTRACT_PATH,
         ],
         capture_output=True,
         check=False,
@@ -554,6 +697,17 @@ def run_pr_diff(root: pathlib.Path, base_ref: str, head_ref: str) -> int:
             return mat_rc
         if run_cross_specs(snap_root, None) != 0:
             return 1
+        for sp in specs:
+            if SPEC_PATH_RE.match(sp):
+                body = extract_section_body(snap_root / sp, SURFACE_PARITY_RE)
+                if not has_valid_surface_parity(body):
+                    print(
+                        f"check-spec-first: FAIL — {sp}: direct living-spec update requires a valid "
+                        "'## Surface Parity' section mapping Desktop GUI and CLI/OpenAPI/MCP "
+                        "(or an explicit gui-only:/cli-only:/api-only:/mcp-only:/internal-only: exception)",
+                        file=sys.stderr,
+                    )
+                    return 1
 
     print("check-spec-first: pr-diff OK")
     return 0

@@ -4,6 +4,11 @@
 
 Defines Crust's embedded loopback OpenAPI 3.1 HTTP/JSON server (`crust-api`) enabling live desktop session inspection and deterministic remote control.
 
+## Surface Parity
+
+- Desktop GUI: embeds the `crust-api` server in `crust-app` so remote mutations drive `PaintAppState` identically to local input and trigger immediate repaints.
+- CLI/OpenAPI/MCP: `openapi/crust-api.yaml` defines the versioned HTTP/JSON contract consumed directly by `crust-cli` live mode and indirectly by `crust-mcp`.
+
 ## Requirements
 
 ### Requirement: Loopback OpenAPI Server and Session Discovery
