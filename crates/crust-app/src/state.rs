@@ -1447,53 +1447,10 @@ impl PaintAppState {
             ShortcutCommand::CancelOrCloseModal => self.cancel_selection_or_drag(),
         }
     }
-
-    /// Formats the bottom status-bar summary string.
-    #[must_use]
-    pub(crate) fn status_bar_summary(&self) -> String {
-        let coords = self
-            .cursor_pos
-            .map_or_else(|| "(-, -)".to_owned(), |p| format!("({}, {})", p.x, p.y));
-        let path_label = self
-            .active_path
-            .as_ref()
-            .map_or_else(|| "Untitled".to_owned(), |p| p.display().to_string());
-        let state_label = if self.canvas.is_dirty() {
-            "◆ modified"
-        } else {
-            "✔ clean"
-        };
-        let size_px = if self.tool == Tool::Text {
-            self.font_size
-        } else {
-            u32::from(self.style.effective_size())
-        };
-        format!(
-            "{coords} · {}x{} · {} ({size_px} px) · {:.0}% · {path_label} · {state_label}",
-            self.canvas.width(),
-            self.canvas.height(),
-            tool_label(self.tool),
-            self.zoom * 100.0,
-        )
-    }
-
-    /// Formats the native window title including document name and dirty marker.
-    #[must_use]
-    pub(crate) fn window_title(&self) -> String {
-        let doc = self
-            .active_path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map_or_else(
-                || "Untitled".to_owned(),
-                |name| name.to_string_lossy().into_owned(),
-            );
-        let dirty = if self.canvas.is_dirty() { "*" } else { "" };
-        format!("{doc}{dirty} - Crust")
-    }
 }
 
 mod constrain;
+mod formatting;
 #[cfg(test)]
 mod tests;
 mod text;
