@@ -1,0 +1,391 @@
+#!/usr/bin/env bash
+# Enforce OpenSpec spec-first discipline and cross-spec consistency for Crust.
+#
+# Usage:
+#   scripts/check-spec-first cross-specs [--root <dir>] [--change <slug>]
+#   scripts/check-spec-first pr-diff [--root <dir>] [--base <ref>] [--head <ref>] [--files-file <path>]
+#   scripts/check-spec-first -h | --help
+set -euo pipefail
+
+top=$(cd "$(dirname "$0")/.." && pwd)
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/check-spec-first cross-specs [--root <dir>] [--change <slug>]
+  scripts/check-spec-first pr-diff [--root <dir>] [--base <ref>] [--head <ref>] [--files-file <path>]
+
+Commands:
+  cross-specs  Validate capability specs and active changes against all existing specs.
+  pr-diff      Require governed code changes to include an OpenSpec spec/delta update.
+EOF
+}
+
+if [ "$#" -lt 1 ]; then
+  usage >&2
+  exit 2
+fi
+
+subcmd=$1
+shift
+
+case "$subcmd" in
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  cross-specs | pr-diff) ;;
+  *)
+    printf 'check-spec-first: unknown subcommand: %s\n' "$subcmd" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
+
+if ! command -v python3 >/dev/null 2>&1; then
+  printf 'check-spec-first: python3 is required\n' >&2
+  exit 2
+fi
+
+exec python3 - "$subcmd" "$top" "$@" <<'PY'
+import pathlib
+import re
+import subprocess
+import sys
+
+REQ_HEADER_RE = re.compile(r"^###\s+Requirement:\s*(.+?)\s*$")
+DELTA_SEC_RE = re.compile(
+    r"^##\s+(ADDED|MODIFIED|REMOVED|RENAMED)\s+Requirements\b", re.IGNORECASE
+)
+CROSS_IMPACT_RE = re.compile(r"^##\s+Cross-Spec Impact\b", re.MULTILINE)
+MODAL_RE = re.compile(r"\b(?:SHALL|MUST)\b")
+GOVERNED_PREFIXES = (
+    "crates/crust-core/src/",
+    "crates/crust-app/src/",
+)
+GOVERNED_EXACT = {
+    "scripts/dev-watch",
+    "scripts/feature-pipeline",
+    "scripts/factory-intake",
+    "scripts/check-spec-first",
+}
+SPEC_PATH_RE = re.compile(r"^openspec/specs/[^/]+/spec\.md$")
+DELTA_PATH_RE = re.compile(r"^openspec/changes/([^/]+)/specs/[^/]+/spec\.md$")
+
+
+def norm_title(title: str) -> str:
+    return re.sub(r"\s+", " ", title.strip()).casefold()
+
+
+def parse_requirements(spec_path: pathlib.Path, track_delta: bool = False):
+    text = spec_path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    entries = []
+    delta_section = ""
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if track_delta:
+            m_sec = DELTA_SEC_RE.match(line)
+            if m_sec:
+                delta_section = m_sec.group(1).upper()
+                i += 1
+                continue
+        m_req = REQ_HEADER_RE.match(line)
+        if m_req:
+            title = m_req.group(1).strip()
+            body_lines = []
+            j = i + 1
+            while j < len(lines):
+                nxt = lines[j]
+                if (
+                    nxt.startswith("#### ")
+                    or nxt.startswith("### ")
+                    or nxt.startswith("## ")
+                    or nxt.startswith("# ")
+                ):
+                    break
+                body_lines.append(nxt.strip())
+                j += 1
+            body = " ".join(part for part in body_lines if part)
+            entries.append(
+                {
+                    "title": title,
+                    "norm": norm_title(title),
+                    "body": body,
+                    "section": delta_section,
+                    "line": i + 1,
+                }
+            )
+            i = j
+            continue
+        i += 1
+    return entries
+
+
+def has_cross_spec_impact(change_dir: pathlib.Path) -> bool:
+    for artifact in ("proposal.md", "design.md"):
+        p = change_dir / artifact
+        if not p.is_file():
+            continue
+        text = p.read_text(encoding="utf-8")
+        m = CROSS_IMPACT_RE.search(text)
+        if not m:
+            continue
+        after = text[m.end() :]
+        next_heading = re.search(r"^##\s+", after, re.MULTILINE)
+        section_body = after[: next_heading.start()] if next_heading else after
+        if section_body.strip():
+            return True
+    return False
+
+
+def validate_req_body(
+    errors: list[str], rel_path: str, entry: dict[str, object]
+) -> None:
+    body = str(entry["body"])
+    title = str(entry["title"])
+    line = int(entry["line"])
+    if not body:
+        errors.append(
+            f"{rel_path}:{line}: requirement '{title}' has an empty normative statement"
+        )
+        return
+    if not MODAL_RE.search(body):
+        errors.append(
+            f"{rel_path}:{line}: requirement '{title}' must contain SHALL or MUST"
+        )
+    if len(body) > 500:
+        errors.append(
+            f"{rel_path}:{line}: requirement '{title}' exceeds 500 chars ({len(body)})"
+        )
+
+
+def run_cross_specs(root: pathlib.Path, target_change: str | None) -> int:
+    specs_root = root / "openspec" / "specs"
+    if not specs_root.is_dir():
+        print(
+            f"check-spec-first: missing specs directory: {specs_root}",
+            file=sys.stderr,
+        )
+        return 1
+
+    errors: list[str] = []
+    global_reqs: dict[str, tuple[str, str]] = {}
+    per_cap_reqs: dict[str, set[str]] = {}
+    spec_files = sorted(specs_root.glob("*/spec.md"))
+
+    total_reqs = 0
+    for spec_path in spec_files:
+        cap = spec_path.parent.name
+        rel = spec_path.relative_to(root).as_posix()
+        entries = parse_requirements(spec_path, track_delta=False)
+        cap_set = per_cap_reqs.setdefault(cap, set())
+        for entry in entries:
+            total_reqs += 1
+            if entry["section"] != "REMOVED":
+                validate_req_body(errors, rel, entry)
+            key = str(entry["norm"])
+            title = str(entry["title"])
+            if key in global_reqs:
+                prev_rel, prev_title = global_reqs[key]
+                errors.append(
+                    f"duplicate requirement title '{title}' in {rel} "
+                    f"(conflicts with '{prev_title}' in {prev_rel})"
+                )
+            else:
+                global_reqs[key] = (rel, title)
+                cap_set.add(key)
+
+    changes_root = root / "openspec" / "changes"
+    change_dirs: list[pathlib.Path] = []
+    if target_change is not None:
+        cdir = changes_root / target_change
+        if not cdir.is_dir():
+            errors.append(f"missing change directory: openspec/changes/{target_change}")
+        else:
+            change_dirs.append(cdir)
+    elif changes_root.is_dir():
+        for entry_dir in sorted(changes_root.iterdir()):
+            if (
+                entry_dir.is_dir()
+                and entry_dir.name != "archive"
+                and not entry_dir.name.startswith(".")
+            ):
+                change_dirs.append(entry_dir)
+
+    for cdir in change_dirs:
+        crel = cdir.relative_to(root).as_posix()
+        if not has_cross_spec_impact(cdir):
+            errors.append(
+                f"{crel}: missing non-empty '## Cross-Spec Impact' section in proposal.md or design.md"
+            )
+        delta_files = sorted((cdir / "specs").glob("*/spec.md"))
+        seen_added: dict[str, tuple[str, str]] = {}
+        for dpath in delta_files:
+            cap = dpath.parent.name
+            drel = dpath.relative_to(root).as_posix()
+            base_set = per_cap_reqs.get(cap, set())
+            for entry in parse_requirements(dpath, track_delta=True):
+                sec = str(entry["section"])
+                key = str(entry["norm"])
+                title = str(entry["title"])
+                if sec in ("MODIFIED", "REMOVED"):
+                    if key not in base_set:
+                        errors.append(
+                            f"{drel}:{entry['line']}: dangling {sec} requirement "
+                            f"'{title}' (not found in openspec/specs/{cap}/spec.md)"
+                        )
+                    if sec == "MODIFIED":
+                        validate_req_body(errors, drel, entry)
+                elif sec == "ADDED":
+                    validate_req_body(errors, drel, entry)
+                    if key in global_reqs:
+                        prev_rel, prev_title = global_reqs[key]
+                        errors.append(
+                            f"{drel}:{entry['line']}: ADDED requirement '{title}' "
+                            f"collides with '{prev_title}' in {prev_rel}"
+                        )
+                    if key in seen_added:
+                        prev_drel, prev_title = seen_added[key]
+                        errors.append(
+                            f"{drel}:{entry['line']}: duplicate ADDED requirement "
+                            f"'{title}' (already added in {prev_drel})"
+                        )
+                    seen_added[key] = (drel, title)
+
+    if errors:
+        for err in errors:
+            print(f"check-spec-first: FAIL — {err}", file=sys.stderr)
+        return 1
+
+    print(
+        f"check-spec-first: cross-specs OK ({len(spec_files)} spec(s), {total_reqs} requirement(s))"
+    )
+    return 0
+
+
+def is_governed_file(path: str) -> bool:
+    if path in GOVERNED_EXACT:
+        return True
+    return any(path.startswith(prefix) for prefix in GOVERNED_PREFIXES)
+
+
+def is_spec_update(path: str) -> bool:
+    if SPEC_PATH_RE.match(path):
+        return True
+    m = DELTA_PATH_RE.match(path)
+    return bool(m and m.group(1) != "archive")
+
+
+def run_pr_diff(
+    root: pathlib.Path,
+    base_ref: str,
+    head_ref: str,
+    files_file: pathlib.Path | None,
+) -> int:
+    if files_file is not None:
+        if not files_file.is_file():
+            print(
+                f"check-spec-first: missing --files-file: {files_file}",
+                file=sys.stderr,
+            )
+            return 2
+        changed = [
+            line.strip()
+            for line in files_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    else:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "diff", "--name-only", f"{base_ref}...{head_ref}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            print(
+                f"check-spec-first: git diff failed ({base_ref}...{head_ref}): {proc.stderr.strip()}",
+                file=sys.stderr,
+            )
+            return 2
+        changed = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+    governed = [p for p in changed if is_governed_file(p)]
+    specs = [p for p in changed if is_spec_update(p)]
+    if governed and not specs:
+        joined = ", ".join(governed)
+        print(
+            "check-spec-first: FAIL — governed implementation file(s) changed without an "
+            f"OpenSpec spec/delta update: {joined}",
+            file=sys.stderr,
+        )
+        return 1
+
+    if run_cross_specs(root, None) != 0:
+        return 1
+
+    print("check-spec-first: pr-diff OK")
+    return 0
+
+
+def main() -> int:
+    subcmd = sys.argv[1]
+    default_root = pathlib.Path(sys.argv[2])
+    args = sys.argv[3:]
+
+    root = default_root
+    change: str | None = None
+    base_ref = "origin/main"
+    head_ref = "HEAD"
+    files_file: pathlib.Path | None = None
+
+    i = 0
+    while i < len(args):
+        flag = args[i]
+        if flag == "--root":
+            i += 1
+            if i >= len(args):
+                print("check-spec-first: --root requires an argument", file=sys.stderr)
+                return 2
+            root = pathlib.Path(args[i])
+        elif flag == "--change" and subcmd == "cross-specs":
+            i += 1
+            if i >= len(args):
+                print("check-spec-first: --change requires an argument", file=sys.stderr)
+                return 2
+            change = args[i]
+        elif flag == "--base" and subcmd == "pr-diff":
+            i += 1
+            if i >= len(args):
+                print("check-spec-first: --base requires an argument", file=sys.stderr)
+                return 2
+            base_ref = args[i]
+        elif flag == "--head" and subcmd == "pr-diff":
+            i += 1
+            if i >= len(args):
+                print("check-spec-first: --head requires an argument", file=sys.stderr)
+                return 2
+            head_ref = args[i]
+        elif flag == "--files-file" and subcmd == "pr-diff":
+            i += 1
+            if i >= len(args):
+                print(
+                    "check-spec-first: --files-file requires an argument",
+                    file=sys.stderr,
+                )
+                return 2
+            files_file = pathlib.Path(args[i])
+        else:
+            print(f"check-spec-first: unknown option: {flag}", file=sys.stderr)
+            return 2
+        i += 1
+
+    if subcmd == "cross-specs":
+        return run_cross_specs(root, change)
+    return run_pr_diff(root, base_ref, head_ref, files_file)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+PY

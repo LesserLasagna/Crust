@@ -205,3 +205,16 @@ Defines Crust's minimal desktop Paint interface built on pure-Rust `eframe` (`gl
 - GIVEN an open text entry that is empty or whitespace-only
 - WHEN it is confirmed
 - THEN the entry closes without pushing history or dirtying the canvas
+
+### Requirement: Top Bar Clickable Save Status Indicator
+`crust-app` SHALL render a clickable saved/unsaved pixel icon immediately right of the truncated document title (`Save (unsaved)` when dirty, `Saved` when clean) that invokes `save()` when no modal is open, while newly opened modals ignore `Enter` on their opening frame.
+
+#### Scenario: Save icon reflects dirty state, saves on click, and stays inert behind modals
+- GIVEN `PaintApp` rendered cleanly and then dirtied by a canvas edit
+- WHEN the top bar renders and the user clicks the status icon (`Saved` / `Save (unsaved)`)
+- THEN clean state displays `Saved` (`STATUS_LIVE`), dirty state displays `Save (unsaved)` (`STATUS_WAITING`), clicking triggers `save()` (writing directly when `active_path` exists or opening `Save PNG As`), and clicks remain inert when a modal is open
+
+#### Scenario: Keyboard Enter on focused save icon keeps Save As open
+- GIVEN an untitled canvas with keyboard focus on the `Saved` button
+- WHEN `Enter` is pressed once to activate the button
+- THEN `Save PNG As` opens and remains open on screen without confirming `untitled.png` on the same frame

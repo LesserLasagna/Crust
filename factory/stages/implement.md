@@ -3,6 +3,7 @@
 Implement the work item on a dedicated feature branch created from `main`.
 
 ## Rules
+- Spec-first rule: never write or modify implementation code before the corresponding OpenSpec capability spec or active change delta exists and passes `scripts/check-spec-first cross-specs`.
 - Admission check: verify `scripts/factory-intake <change-name>` passes before
   writing implementation code; never implement an unvalidated work item.
 - Follow the approved OpenSpec change artifacts (`openspec/changes/`), living
