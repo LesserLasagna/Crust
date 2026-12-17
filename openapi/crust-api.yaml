@@ -241,7 +241,7 @@ paths:
     post:
       tags: [draw]
       operationId: drawStroke
-      summary: Render a freehand pencil, brush, or eraser polyline
+      summary: Render a freehand pencil or eraser polyline
       requestBody:
         required: true
         content:
