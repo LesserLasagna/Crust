@@ -91,6 +91,26 @@ fn toggling_the_grid_leaves_canvas_history_previews_and_png_untouched() {
     assert!(state.text_entry.is_some());
     state.cancel_stroke();
 
+    state.set_tool(Tool::Select);
+    state.begin_stroke(Point::new(0, 0), PointerButton::Primary);
+    state.continue_stroke(Point::new(2, 2));
+    state.end_stroke();
+    state.begin_stroke(Point::new(1, 1), PointerButton::Primary);
+    state.continue_stroke(Point::new(3, 3));
+    state.end_stroke();
+    let floating_preview = state.display_rgba().to_vec();
+    state.toggle_pixel_grid();
+    state.toggle_pixel_grid();
+    assert!(
+        state
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.floating.is_some())
+    );
+    assert_eq!(state.display_rgba(), floating_preview.as_slice());
+    state.cancel_selection_or_drag();
+    assert!(state.selection.is_none());
+
     assert!(state.show_pixel_grid);
     assert_eq!(state.canvas.as_rgba(), canvas_before.as_slice());
     assert_eq!(state.display_rgba(), display_before.as_slice());
