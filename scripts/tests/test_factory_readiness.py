@@ -99,6 +99,32 @@ class FactoryReadinessTests(unittest.TestCase):
         self.assertTrue(all(line.startswith(f"{self.tree}|") for line in calls.read_text().splitlines()))
         self.assertFalse(marker.exists())
 
+    def uses_a_relative_openspec_override_from_a_separate_caller(self):
+        caller = self.tree / "caller"
+        caller.mkdir()
+        override = caller / "validator"
+        override.write_text("#!/bin/sh\nprintf '%s\\n' \"$PWD\"\n")
+        override.chmod(0o755)
+        result = subprocess.run(
+            [str(ROOT / "scripts/openspec"), "--tree", str(self.tree), "--version"],
+            cwd=caller, env={**self.env, "FACTORY_OPENSPEC_BIN": "./validator"},
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), str(self.tree))
+
+    def rejects_preflight_with_a_different_valid_target_image(self):
+        old = "d4b21af89652e5c9159d38c82bede1ab7640d4fb7d475b76ffb0a99cf0478d8b"
+        for path in (self.tree / ".kit-image-digest",
+                     self.tree / ".devcontainer/compose.yaml",
+                     self.tree / "factory/runners/rust-devcontainer.yaml"):
+            path.write_text(path.read_text().replace(old, "a" * 64))
+        self.env.pop("FACTORY_PREFLIGHT_CMD")
+        result = self.readiness("--offline")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["manifest"]["state"], "passed")
+        self.assertEqual(checks["preflight"]["state"], "blocked")
+        self.assertIn("image", checks["preflight"]["evidence"])
+
     def uses_the_pinned_openspec_image_for_readiness_fallback(self):
         self.env.pop("FACTORY_OPENSPEC_BIN")
         (self.bin / "openspec").unlink()

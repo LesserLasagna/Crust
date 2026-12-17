@@ -66,5 +66,6 @@ jobs:
           factory_api_key: ${{ secrets.FACTORY_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
           automatic_review: true
+          review_auto_triggers: opened,edited,reopened,synchronize,ready_for_review
           automatic_security_review: true
           allowed_bots: factory-droid

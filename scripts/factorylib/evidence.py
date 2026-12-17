@@ -9,10 +9,11 @@ from .contract import fields, STAGES, unique_object
 
 
 IDENTITY = {"version", "repository", "issue", "slug", "head", "stage"}
+RESULT_BYTES = 65536
 
 
 def load_result(path):
-    if path.stat().st_size > 65536:
+    if path.stat().st_size > RESULT_BYTES:
         raise ValueError("result exceeds 64 KiB")
     return json.loads(path.read_text(), object_pairs_hook=unique_object,
                       parse_constant=lambda value: reject("nonfinite JSON value"))

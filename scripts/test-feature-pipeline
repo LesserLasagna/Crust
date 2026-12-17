@@ -158,8 +158,8 @@ case "$sub" in
           *) shift ;;
         esac
       done
-      if [ "$filter" = "feature-pipeline" ] && [ "${MOCK_WIP_SCAN:-0}" != "1" ]; then exit 0; fi
-      if [ "$filter" = "feature-pipeline" ]; then
+      if [ -n "$query" ] && [[ "$query" == *"WIP scan"* ]] && [ "${MOCK_WIP_SCAN:-0}" != "1" ]; then exit 0; fi
+      if [ -n "$query" ] && [[ "$query" == *"WIP scan"* ]]; then
         python3 - "$state" "$limit" "$query" <<'PY_WIP'
 import json
 from pathlib import Path
@@ -168,8 +168,6 @@ import sys
 rows = []
 for directory in sorted((Path(sys.argv[1]) / "issues").iterdir()):
     labels = (directory / "labels").read_text().splitlines()
-    if "feature-pipeline" not in labels:
-        continue
     state = directory / "state"
     rows.append({"number": int(directory.name), "labels": [{"name": label} for label in labels],
                  "state": state.read_text().strip() if state.exists() else "OPEN"})
@@ -190,7 +188,7 @@ PY_WIP
         if [ -f "$dir/labels" ]; then
           csv=$(tr '\n' ',' <"$dir/labels" | sed 's/,$//')
         fi
-        if [ "$filter" = "feature-pipeline" ]; then
+        if [ -n "$query" ] && [[ "$query" == *"WIP scan"* ]]; then
           active=0
           while IFS= read -r label; do
             case "$label" in stage:*) [ "$label" = "stage:done" ] || active=1 ;; esac
@@ -992,6 +990,16 @@ after=$(cksum "$state_dir/issues/71/labels" "$state_dir/issues/71/comments")
 [ "$before" = "$after" ] || fail "WIP rejection must precede all issue writes"
 MOCK_WIP_SCAN=1 "$pipeline" start 70 --slug wip-first >/dev/null ||
   fail "same-issue recovery must remain admissible"
+printf 'stage:handoff\\n' >"$state_dir/issues/70/labels"
+if MOCK_WIP_SCAN=1 "$pipeline" start 71 --slug wip-second >/dev/null 2>&1; then
+  fail "staged work without its trigger label must still occupy WIP"
+fi
+before=$(cksum "$state_dir/issues/71/labels" "$state_dir/issues/71/comments" "$state_dir/project_items")
+if FACTORY_PROJECT_NUMBER=4 MOCK_WIP_SCAN=1 "$pipeline" run 71 --slug wip-second >/dev/null 2>&1; then
+  fail "occupied-slot run must fail before adding a project item"
+fi
+after=$(cksum "$state_dir/issues/71/labels" "$state_dir/issues/71/comments" "$state_dir/project_items")
+[ "$before" = "$after" ] || fail "rejected run must leave project items unchanged"
 printf 'feature-pipeline\nstage:unknown\n' >"$state_dir/issues/70/labels"
 if MOCK_WIP_SCAN=1 "$pipeline" start 71 --slug wip-second >/dev/null 2>&1; then
   fail "unknown nonterminal stage labels must still occupy the WIP slot"
@@ -1083,8 +1091,10 @@ sequence_tree="$tmpdir/sequence"
 mkdir -p "$sequence_tree/factory/work-items"
 printf '' >"$sequence_tree/factory/work-items/WI-999-previous.md"
 printf '' >"$sequence_tree/factory/work-items/WI-1000-latest.md"
-next=$(FACTORY_WORKTREE="$sequence_tree" "$pipeline" next-wi-id)
-[ "$next" = WI-1001 ] || fail "WI allocation must follow the highest identifier beyond three digits (got $next)"
+init_issue 77 "feature-pipeline"
+FACTORY_WORKTREE="$sequence_tree" "$pipeline" start 77 --slug sequential >/dev/null
+grep -q "wi=WI-1001 -->" "$state_dir/issues/77/checkpoint" ||
+  fail "start must publish WI-1001 after the highest existing identifier"
 pass "sequential WI allocation follows identifiers beyond three digits"
 
 printf 'test-feature-pipeline: all %d tests passed\n' "$tests_run"
