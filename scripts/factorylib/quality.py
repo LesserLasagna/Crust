@@ -32,21 +32,20 @@ def volume_names(owner):
     return [f"crust-factory-cargo-{owner}", f"crust-factory-target-{owner}"]
 
 
-def remove_owned_containers(docker, owner, env=None, execute=None):
-    execute = execute or run
+def remove_owned_containers(docker, owner, env=None):
     if not re.fullmatch(r"[a-f0-9]{32}", owner):
         raise ValueError("invalid owned-container cleanup identity")
     label = f"label=crust.factory.run={owner}"
-    code, output = execute([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)
+    code, output = run([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)
     ids = output.split()
     if code or len(ids) > 100 or any(not re.fullmatch(r"[a-f0-9]{12,64}", value) for value in ids):
         raise ValueError("owned build-container cleanup readback failed")
     if not ids:
         return
-    code, _ = execute([docker, "rm", "--force", *ids], env=env, timeout=15)
+    code, _ = run([docker, "rm", "--force", *ids], env=env, timeout=15)
     if code:
         raise ValueError("owned build-container cleanup failed")
-    code, output = execute([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)
+    code, output = run([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)
     if code or output.strip():
         raise ValueError("owned build containers remain after cleanup")
 
@@ -185,23 +184,27 @@ class Quality:
                                         dir=os.environ.get("FACTORY_SCRATCH_DIR")))
         env["RDC_REPORTS"] = str(reports)
         gate_failure = None
-        try:
-            code, output = run(argv, cwd=self.tree, env=env,
-                               timeout=self.policy["total_seconds"], budget=self.budget)
-            if code != 0 or MARKER not in output.splitlines():
-                gate_failure = ValueError("full gate failed, was incomplete, or omitted its completion marker")
-        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-            gate_failure = error
-            code, output = 1, ""
         cleanup_failure = None
-        docker = os.environ.get("FACTORY_DOCKER_BIN", "docker")
+        docker = env.get("FACTORY_DOCKER_BIN", "docker")
         try:
-            remove_owned_build(docker, run_id, env=env)
-        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-            cleanup_failure = error
+            try:
+                code, output = run(argv, cwd=self.tree, env=env,
+                                   timeout=self.policy["total_seconds"], budget=self.budget)
+                if code != 0 or MARKER not in output.splitlines():
+                    gate_failure = ValueError("full gate failed, was incomplete, or omitted its completion marker")
+            except BaseException as error:
+                gate_failure = error
         finally:
-            shutil.rmtree(reports, ignore_errors=True)
+            try:
+                remove_owned_build(docker, run_id, env=env)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                cleanup_failure = error
+            finally:
+                shutil.rmtree(reports, ignore_errors=True)
         if gate_failure:
+            if cleanup_failure and not isinstance(gate_failure, Exception):
+                gate_failure.add_note(f"gate cleanup also failed: {cleanup_failure}")
+                raise gate_failure
             if cleanup_failure:
                 raise ValueError(f"{gate_failure}; gate cleanup also failed: {cleanup_failure}") from gate_failure
             raise gate_failure

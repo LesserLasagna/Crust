@@ -59,9 +59,38 @@ jobs:
       - name: Verify the pinned review environment
         if: steps.key.outputs.present == 'true'
         run: .reports/review-base/scripts/in-container just preflight
+      - name: Checkout pinned review action
+        if: steps.key.outputs.present == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Factory-AI/droid-action
+          ref: 035954f0d86a72304d87a75a8625aa34699e1274 # v14
+          path: .reports/droid-action
+          persist-credentials: false
+      # The pinned action remembers only the head, not its base. Edited events
+      # must bypass both diff memory and the automatic security-review cache.
+      - name: Bind retargeted reviews to fresh code and security results
+        if: steps.key.outputs.present == 'true'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          root = Path(".reports/droid-action/src")
+          lifecycle = root / "github/operations/review-lifecycle.ts"
+          text = lifecycle.read_text()
+          anchor = "  const plan = planIncrementalReview({"
+          assert text.count(anchor) == 1
+          text = text.replace(anchor, '  const full = options.full || options.context.eventAction === "edited";\n' + anchor)
+          assert text.count("full: options.full,") == 2
+          lifecycle.write_text(text.replace("full: options.full,", "full,"))
+          tag = root / "tag/index.ts"
+          text = tag.read_text()
+          anchor = "): Promise<boolean> {\n  const { owner, repo } = context.repository;"
+          assert text.count(anchor) == 1
+          tag.write_text(text.replace(anchor, '): Promise<boolean> {\n  if (context.eventAction === "edited") return false;\n  const { owner, repo } = context.repository;'))
+          PY
       - name: Run Droid Auto Review
         if: steps.key.outputs.present == 'true'
-        uses: Factory-AI/droid-action@035954f0d86a72304d87a75a8625aa34699e1274 # v14
+        uses: ./.reports/droid-action
         with:
           factory_api_key: ${{ secrets.FACTORY_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}

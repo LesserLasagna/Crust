@@ -161,7 +161,7 @@ class Controller:
         os.replace(path, self.report_path)
 
     def permission(self, login):
-        # One run reads each collaborator's authority once; failures still raise.
+        # Deduplicate authors only within the current comment batch; failures still raise.
         if login not in self.permissions:
             self.permissions[login] = self.forge.api(
                 f"collaborators/{login}/permission").get("permission")
@@ -282,6 +282,7 @@ class Controller:
         return issue
 
     def recover_identity(self, stage):
+        self.permissions.clear()
         comments = self.forge.api(f"issues/{self.issue_number}/comments?per_page=100")
         if len(comments) >= 100:
             raise ValueError("checkpoint recovery exceeds bounded comment readback")
@@ -407,6 +408,7 @@ class Controller:
             raise ValueError("checkpoint push readback failed; preserve this checkout")
 
     def publish(self):
+        self.permissions.clear()
         comments = self.forge.api(f"issues/{self.issue_number}/comments?per_page=100")
         prefix = (f"<!-- crust-factory-checkpoint:v1 issue={self.issue_number} "
                   f"stage={self.state['stage']} slug={self.state['slug']} wi={self.state['work_item']} -->")

@@ -25,6 +25,12 @@ Offline readiness SHALL check required commands, the repository's preflight resu
 - WHEN offline readiness runs
 - THEN it identifies the exact reference or pin and refuses execution readiness
 
+#### Scenario: Candidate preflight cannot alter trusted state
+- GIVEN an alternate checkout with unchecked preflight code
+- WHEN readiness runs on the host
+- THEN it uses an enforced container with disposable caches and reports, and removes its owned resources even on interruption
+- AND a failed manifest or devcontainer bypass blocks preflight before execution
+
 #### Scenario: Generic parser is unavailable
 - GIVEN the image lacks a general YAML parser
 - WHEN the supported manifest reference checks run

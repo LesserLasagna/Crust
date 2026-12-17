@@ -64,7 +64,9 @@ def run(argv, cwd=None, env=None, timeout=60, budget=None, pass_fds=()):
                 if pidfd is None:
                     time.sleep(delay)
                 else:
-                    select.select([pidfd], [], [], delay)
+                    poller = select.poll()
+                    poller.register(pidfd, select.POLLIN)
+                    poller.poll(delay * 1000)
         finally:
             try:
                 if nested:

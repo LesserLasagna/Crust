@@ -73,11 +73,12 @@ class FactoryReadinessTests(unittest.TestCase):
         change = self.tree / "openspec/changes/override-only"
         (change / "specs/example").mkdir(parents=True)
         for path, body in (
-                (change / "proposal.md", "# Proposal\n"),
+                (change / "proposal.md", "# Proposal\n\n## Cross-Spec Impact\nAdds an isolated example.\n"),
                 (change / "design.md", "# Design\n"),
                 (change / "tasks.md", "- [x] Done\n"),
-                (change / "specs/example/spec.md", "# Spec\n")):
+                (change / "specs/example/spec.md", "## ADDED Requirements\n\n### Requirement: Example admission\nThe example SHALL validate.\n\n#### Scenario: Example\n- WHEN validated\n- THEN it passes\n")):
             path.write_text(body)
+        (self.tree / "openspec/specs").mkdir()
         candidate_launcher = self.tree / "scripts/openspec"
         candidate_launcher.parent.mkdir(parents=True)
         marker = self.tree / "candidate-openspec-ran"
@@ -105,12 +106,15 @@ class FactoryReadinessTests(unittest.TestCase):
         override = caller / "validator"
         override.write_text("#!/bin/sh\nprintf '%s\\n' \"$PWD\"\n")
         override.chmod(0o755)
+        backend = self.tree / "backend"
         result = subprocess.run(
-            [str(ROOT / "scripts/openspec"), "--tree", str(self.tree), "--version"],
+            [str(ROOT / "scripts/openspec"), "--backend-file", str(backend),
+             "--tree", str(self.tree), "--version"],
             cwd=caller, env={**self.env, "FACTORY_OPENSPEC_BIN": "./validator"},
             capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), str(self.tree))
+        self.assertEqual(backend.read_text().strip(), "local")
 
     def rejects_preflight_with_a_different_valid_target_image(self):
         old = "d4b21af89652e5c9159d38c82bede1ab7640d4fb7d475b76ffb0a99cf0478d8b"
@@ -360,12 +364,66 @@ class FactoryReadinessTests(unittest.TestCase):
         result = self.readiness("--offline")
         checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
         self.assertEqual(checks["manifest"]["state"], "blocked")
-        self.assertEqual(checks["preflight"]["state"], "passed")
+        self.assertEqual(checks["preflight"]["state"], "blocked")
         self.assertFalse(marker.exists())
-        self.assertTrue(calls.exists())
-        for call in map(json.loads, calls.read_text().splitlines()):
-            self.assertEqual(call["credentials"], [])
+        self.assertFalse(calls.exists())
         self.assertNotIn("fk-dummy-readiness", result.stdout + result.stderr)
+
+
+
+    def blocks_devcontainer_preflight_bypass(self):
+        self.env["RUST_DEVCONTAINER"] = "1"
+        result = self.readiness("--offline")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["preflight"]["state"], "blocked")
+
+    def uses_disposable_preflight_caches_and_reports(self):
+        calls = self.tree / "preflight-calls.jsonl"
+        docker = self.bin / "docker"
+        docker.write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            f"with open({str(calls)!r}, 'a') as stream:\n"
+            "    stream.write(json.dumps({'argv':sys.argv[1:], 'env':dict(os.environ)})+'\\n')\n"
+            "args=sys.argv[1:]\n"
+            "if args[0] == 'compose' and 'config' in args: print('fixture-image')\n"
+            "elif args[0] == 'compose' and 'run' in args: print('preflight: ready')\n")
+        self.env.pop("FACTORY_PREFLIGHT_CMD")
+        for _ in range(2):
+            result = self.readiness("--offline")
+            checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+            self.assertEqual(checks["preflight"]["state"], "passed", result.stdout)
+        values = list(map(json.loads, calls.read_text().splitlines()))
+        gates = [v for v in values if v["argv"][0] == "compose" and "preflight" in v["argv"]]
+        self.assertEqual(len(gates), 2)
+        owners = []
+        for gate in gates:
+            env = gate["env"]
+            owner = env["RDC_OWNER"]
+            owners.append(owner)
+            self.assertEqual(env["RDC_CARGO_HOME_VOLUME"], "crust-factory-cargo-" + owner)
+            self.assertEqual(env["RDC_GATE_TARGET_VOLUME"], "crust-factory-target-" + owner)
+            self.assertEqual(env["COMPOSE_DISABLE_ENV_FILE"], "1")
+            self.assertFalse(Path(env["RDC_REPORTS"]).exists())
+            self.assertTrue(any(v["argv"] == ["volume", "rm", "--force",
+                                             "crust-factory-cargo-" + owner,
+                                             "crust-factory-target-" + owner] for v in values))
+        self.assertNotEqual(*owners)
+
+
+
+    def uses_docker_backend_evidence_even_when_validation_fails(self):
+        (self.bin / "openspec").unlink()
+        docker = self.bin / "docker"
+        docker.write_text("#!/bin/sh\nexit 1\n")
+        backend = self.tree / "backend"
+        result = subprocess.run(
+            [str(ROOT / "scripts/openspec"), "--backend-file", str(backend),
+             "--tree", str(self.tree), "validate", "--all", "--strict"],
+            env={**self.env, "FACTORY_OPENSPEC_BIN": "", "FACTORY_DOCKER_BIN": str(docker),
+                 "PATH": f"{self.bin}:/usr/bin:/bin"},
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(backend.read_text().strip(), "docker")
 
 
 def load_tests(loader, tests, pattern):

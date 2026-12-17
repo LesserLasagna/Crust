@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 from subprocess import TimeoutExpired
 import time
+import tempfile
 import uuid
 
 from .forge import completed_review
@@ -76,31 +77,37 @@ def verify_done(tree, repository, issue, slug, execute=None):
     owned = not env.get("RDC_OWNER")
     env["RDC_OWNER"] = owner
     failure = None
-    try:
-        code, _ = (execute or run)([str(ROOT / "scripts/openspec"), "--tree", str(tree),
-                                    "validate", "--all", "--strict", "--no-interactive"],
-                                   cwd=tree, timeout=60, env=env)
-        if code:
-            raise ValueError("done requires strict OpenSpec validation of current main")
-    except (OSError, ValueError, TimeoutExpired) as error:
-        failure = error
-    if owned:
+    with tempfile.TemporaryDirectory(prefix="crust-factory-validation-") as directory:
+        backend = Path(directory) / "backend"
         try:
-            remove_owned_containers(os.environ.get("FACTORY_DOCKER_BIN", "docker"),
-                                    owner, env=env, execute=execute)
-        except (OSError, ValueError, TimeoutExpired) as error:
-            if failure:
-                raise ValueError(f"{failure}; validation cleanup also failed: {error}") from failure
-            raise
-    if failure:
-        raise failure
+            code, _ = (execute or run)([str(ROOT / "scripts/openspec"),
+                                       "--backend-file", str(backend), "--tree", str(tree),
+                                       "validate", "--all", "--strict", "--no-interactive"],
+                                      cwd=tree, timeout=60, env=env)
+            if code:
+                raise ValueError("done requires strict OpenSpec validation of current main")
+        except BaseException as error:
+            failure = error
+        finally:
+            if owned and backend.exists() and backend.read_text().strip() == "docker":
+                try:
+                    remove_owned_containers(env.get("FACTORY_DOCKER_BIN", "docker"), owner, env=env)
+                except (OSError, ValueError, TimeoutExpired) as error:
+                    if failure:
+                        failure.add_note(f"validation cleanup also failed: {error}")
+                    else:
+                        failure = error
+        if failure:
+            raise failure
     local = list((Path(tree) / "factory/work-items").glob(f"WI-*-{slug}.md"))
     if len(local) != 1 or local[0].is_symlink():
         raise ValueError("done requires one work-item with this issue identity")
-    body = forge.file(local[0].relative_to(tree).as_posix(), ref="main")
+    body = forge.file(local[0].relative_to(tree).as_posix(), ref=main)
     if (body != local[0].read_text() or body.splitlines().count("- **Status**: `done`") != 1
             or f"- **GitHub Issue**: `#{issue}`" not in body.splitlines()):
         raise ValueError("done requires finalized matching work-item metadata on main")
+    if forge.api("branches/main")["commit"]["sha"] != main:
+        raise ValueError("main changed during terminal validation; validate the current main checkout")
 
 
 class Pending(ValueError):
@@ -172,10 +179,10 @@ class Delivery:
         if self.c.git("status", "--porcelain"):
             self.c.commit(f"docs(factory): archive issue-{self.c.issue_number} for handoff")
 
-    def require_delivery_marker(self, pr, kind):
-        marker = delivery_marker(self.c.issue_number, kind)
+    def require_implementation_marker(self, pr):
+        marker = delivery_marker(self.c.issue_number, "implementation")
         if marker not in (pr.get("body") or ""):
-            raise ValueError(f"merged {kind} PR is missing its factory delivery marker")
+            raise ValueError("merged implementation PR is missing its factory delivery marker")
 
     def quality(self):
         self.c.quality().gate()
@@ -363,7 +370,7 @@ class Delivery:
                 not existing or existing[0].get("state") != "MERGED"):
             raise ValueError("done labels cannot substitute for verified implementation delivery")
         if existing and existing[0].get("state") == "MERGED":
-            self.require_delivery_marker(existing[0], "implementation")
+            self.require_implementation_marker(existing[0])
             implementation = self.merged(existing[0]["number"], existing[0]["headRefOid"])
             c.state["delivery_pr"] = implementation["number"]
         else:

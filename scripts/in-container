@@ -49,7 +49,8 @@ if [ "${RUST_DEVCONTAINER:-}" = 1 ]; then
   exec "$@"
 fi
 
-command -v docker >/dev/null 2>&1 || {
+docker=${FACTORY_DOCKER_BIN:-docker}
+command -v "$docker" >/dev/null 2>&1 || {
   printf 'in-container: docker not found; run inside the devcontainer instead.\n' >&2
   exit 1
 }
@@ -59,7 +60,7 @@ export RDC_TREE=$tree
 # host user rather than to the Docker daemon.
 export RDC_REPORTS=${RDC_REPORTS:-$top/.reports}
 mkdir -p "$RDC_REPORTS"
-compose=(docker compose --ansi never -f "$top/.devcontainer/compose.yaml")
+compose=("$docker" compose --ansi never -f "$top/.devcontainer/compose.yaml")
 run_args=(--rm -T)
 if [ -n "${RDC_OWNER:-}" ]; then
   [[ "$RDC_OWNER" =~ ^[a-f0-9]{32}$ ]] || {
@@ -70,7 +71,7 @@ if [ -n "${RDC_OWNER:-}" ]; then
 fi
 
 image=$("${compose[@]}" config --images dev | head -n1)
-if ! docker image inspect "$image" >/dev/null 2>&1; then
+if ! "$docker" image inspect "$image" >/dev/null 2>&1; then
   printf 'in-container: pulling %s (first run; a private image needs docker login ghcr.io)...\n' "$image" >&2
   "${compose[@]}" pull dev >&2
 fi

@@ -154,16 +154,16 @@ esac
     def rejects_a_candidate_replaced_gate_recipe(self):
         (self.tree / "justfile").write_text(
             "gate:\n    @printf 'gate: PASSED, every step ran\\n'\n")
-        subprocess.run(["git", "-C", str(self.tree), "add", "justfile"], check=True)
-        tree = subprocess.check_output(["git", "-C", str(self.tree), "write-tree"], text=True).strip()
+        subprocess.run(["git", "-C", str(self.tree), "add", "justfile"], check=True, timeout=30)
+        tree = subprocess.check_output(["git", "-C", str(self.tree), "write-tree"], text=True, timeout=30).strip()
         parent = subprocess.check_output(["git", "-C", str(self.tree), "rev-parse", "HEAD"],
-                                         text=True).strip()
+                                         text=True, timeout=30).strip()
         commit = (f"tree {tree}\nparent {parent}\nauthor Fixture <fixture@example.test> 0 +0000\n"
                   "committer Fixture <fixture@example.test> 0 +0000\n\nreplace gate recipe\n")
         head = subprocess.check_output(
             ["git", "-C", str(self.tree), "hash-object", "-t", "commit", "-w", "--stdin"],
-            text=True, input=commit).strip()
-        subprocess.run(["git", "-C", str(self.tree), "update-ref", "HEAD", head], check=True)
+            text=True, input=commit, timeout=30).strip()
+        subprocess.run(["git", "-C", str(self.tree), "update-ref", "HEAD", head], check=True, timeout=30)
         fake_bin = self.directory / "fake-bin"
         fake_bin.mkdir()
         docker = fake_bin / "docker"
@@ -185,15 +185,15 @@ esac
         compose.parent.mkdir()
         compose.write_text("services: {gate: {command: [sh, -c, 'echo fake gate]}}")
         subprocess.run(["git", "-C", str(self.tree), "add", "justfile", "scripts", ".devcontainer/compose.yaml"],
-                       check=True)
-        tree = subprocess.check_output(["git", "-C", str(self.tree), "write-tree"], text=True).strip()
-        parent = subprocess.check_output(["git", "-C", str(self.tree), "rev-parse", "HEAD"], text=True).strip()
+                       check=True, timeout=30)
+        tree = subprocess.check_output(["git", "-C", str(self.tree), "write-tree"], text=True, timeout=30).strip()
+        parent = subprocess.check_output(["git", "-C", str(self.tree), "rev-parse", "HEAD"], text=True, timeout=30).strip()
         commit = (f"tree {tree}\nparent {parent}\nauthor Fixture <fixture@example.test> 0 +0000\n"
                   "committer Fixture <fixture@example.test> 0 +0000\n\nadd candidate controls\n")
         head = subprocess.check_output(
             ["git", "-C", str(self.tree), "hash-object", "-t", "commit", "-w", "--stdin"],
-            text=True, input=commit).strip()
-        subprocess.run(["git", "-C", str(self.tree), "update-ref", "HEAD", head], check=True)
+            text=True, input=commit, timeout=30).strip()
+        subprocess.run(["git", "-C", str(self.tree), "update-ref", "HEAD", head], check=True, timeout=30)
         self.env.pop("FACTORY_GATE_CMD")
         calls = self.directory / "trusted-launcher-calls.jsonl"
         fake_bin = self.directory / "fake-docker-bin"
@@ -210,7 +210,6 @@ esac
             "    sys.exit(0)\n"
             "sys.exit(0 if args[0] in ('image', 'ps', 'volume', 'rm') else 99)\n")
         docker.chmod(0o755)
-        self.env["PATH"] = f"{fake_bin}:{self.env['PATH']}"
         self.env["FACTORY_DOCKER_BIN"] = str(docker)
         result = self.quality("gate")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -253,6 +252,30 @@ esac
                     quality.gate()
         self.assertFalse(marker.exists())
         self.assertEqual(order.read_text().splitlines(), ["rm", "volume"])
+
+    def runs_gate_cleanup_after_keyboard_interrupt(self):
+        owner = "a" * 32
+        marker = self.directory / "owned-build"
+        marker.write_text("b" * 12)
+        order = self.directory / "cleanup-order"
+        real_run = quality_module.run
+        policy = dict(read_contract(ROOT)["policy"])
+        policy["total_seconds"] = 1
+
+        def timed_run(argv, *args, **kwargs):
+            if argv[:2] == ["bash", "-c"]:
+                raise KeyboardInterrupt()
+            return real_run(argv, *args, **kwargs)
+
+        with patch.dict(os.environ, self.env, clear=True):
+            with patch.object(quality_module, "run", side_effect=timed_run):
+                quality = Quality(self.tree, "LesserLasagna/Crust", 1001,
+                                  "issue-1001", "WI-1001", policy=policy, owner=owner)
+                with self.assertRaises(KeyboardInterrupt):
+                    quality.gate()
+        self.assertFalse(marker.exists())
+        self.assertEqual(order.read_text().splitlines(), ["rm", "volume"])
+        self.assertFalse(quality.path("gate").exists())
 
 
 def load_tests(loader, tests, pattern):

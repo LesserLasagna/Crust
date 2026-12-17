@@ -422,8 +422,26 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
         self.assertEqual(report["checkpoint"]["stage"], "triage")
 
 
+
+    def rejects_checkpoint_authority_revoked_between_readbacks(self):
+        prefix = "<!-- crust-factory-checkpoint:v1 issue=1001 stage=triage slug=issue-1001 wi=WI-1001 -->"
+        (self.directory / "forge-state.json").write_text(json.dumps({
+            "labels": [], "items": [], "comments": [
+                {"id": 1, "user": {"login": "maintainer"}, "author_association": "OWNER",
+                 "body": prefix}]}))
+        with patch.dict(os.environ, self.env, clear=True):
+            controller = Controller(self.tree, "LesserLasagna/Crust", 1001)
+            self.assertEqual(controller.recover_identity("triage"), ("issue-1001", "WI-1001"))
+            (self.directory / "unauthorized").touch()
+            self.assertEqual(controller.recover_identity("triage"), ("issue-1001", "-"))
+        calls = list(map(json.loads, (self.directory / "forge-calls.jsonl").read_text().splitlines()))
+        self.assertEqual(sum("/collaborators/maintainer/permission" in call[1]
+                             for call in calls if call[0] == "api"), 2)
+
+
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryControllerTests(name) for name in (
+        "rejects_checkpoint_authority_revoked_between_readbacks",
         "controller_children_reuse_both_inherited_factory_locks",
         "installs_stored_gh_login_in_a_private_git_credential_helper",
         "fails_before_board_or_checkpoint_writes_without_git_authentication",

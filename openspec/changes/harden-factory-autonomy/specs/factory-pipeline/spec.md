@@ -123,6 +123,11 @@ Before merging a delivery or metadata PR, the controller SHALL require a complet
 - WHEN review evidence is checked
 - THEN the review gate passes without requiring an unrelated standalone check or formal approval review
 
+#### Scenario: Invalidate a review after retargeting the same head
+- GIVEN code and security results for a head against a previous base
+- WHEN the PR is retargeted without a new head commit
+- THEN new full code and security review runs without head-only or identical-diff reuse
+
 #### Scenario: Invalidate a review after a new push
 - GIVEN a review covers an earlier head
 - WHEN implementation pushes a replacement commit
@@ -154,6 +159,16 @@ The work-item SHALL remain at handoff until code delivery is confirmed. Its done
 - WHEN a metadata-only finalization PR passes the required validations and merges
 - THEN the controller confirms the done metadata on main, marks the issue done, closes it, and removes its own temporary resources
 
+#### Scenario: Main advances during terminal validation
+- GIVEN strict validation runs against one clean main commit
+- WHEN remote main advances before metadata verification completes
+- THEN completion is rejected and metadata is read at the validated commit
+
+#### Scenario: Local terminal validation without Docker
+- GIVEN the trusted OpenSpec launcher selects a local executable
+- WHEN terminal verification succeeds
+- THEN Docker is not required for cleanup
+
 #### Scenario: Resume interrupted finalization
 - GIVEN implementation delivery succeeded but metadata delivery did not
 - WHEN execution resumes
@@ -166,6 +181,11 @@ Autonomy SHALL preserve the pinned environment, complete gate, coverage floor, a
 - GIVEN a required tool is absent or the issue needs an unapproved dependency
 - WHEN execution checks prerequisites or scope
 - THEN it stops without installing tools, weakening checks, or modifying dependency policy
+
+#### Scenario: Recognize the pinned compatibility-patched reviewer
+- GIVEN a local review action checked out from Factory-AI/droid-action at a full commit SHA earlier in the same job
+- WHEN workflow governance verifies automatic review
+- THEN it accepts that pinned action and rejects an unpinned, missing, or unrelated checkout
 
 #### Scenario: Existing issue recovery
 - GIVEN an existing issue needs admission recovery or redispatch
