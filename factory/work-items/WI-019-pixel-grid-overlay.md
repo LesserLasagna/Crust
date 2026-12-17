@@ -15,7 +15,7 @@ scripts/factory-intake pixel-grid-overlay
 ```
 
 ## Scope
-Add a `show_pixel_grid` toggle to `PaintAppState`, bound to `Ctrl+G` and `View -> Pixel Grid`. While it is on and zoom is `>= 4.0` (`400%`), draw crisp 1-physical-pixel lines between canvas pixels in the viewport. The grid is a screen overlay only and never reaches `Canvas` pixels or saved PNGs.
+Add a `show_pixel_grid` toggle to `PaintAppState`, bound to `Ctrl+G` and `View -> Pixel Grid`. While it is on and zoom is `>= 4.0` (`400%`), draw crisp 1-physical-pixel lines between canvas pixels in the viewport. The grid is a screen overlay only and never reaches `Canvas` pixels or saved PNG files.
 
 ## Acceptance Criteria
 - [ ] `scripts/factory-intake pixel-grid-overlay` exits `0`.
