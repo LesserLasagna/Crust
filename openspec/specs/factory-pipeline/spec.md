@@ -93,7 +93,7 @@ Every issue in `LesserLasagna/Crust` SHALL carry exactly one `type:*` label (`ty
 - THEN the issue appears in the `Todo` column without manual action, `just audit-project` exits `0`, and closing the issue moves it to `Done`
 
 ### Requirement: Spec-First Pull Request Enforcement
-`scripts/check-spec-first pr-diff` SHALL require every pull request altering `crates/crust-core/src/`, `crates/crust-app/src/`, or factory scripts to update an OpenSpec capability spec (`openspec/specs/*/spec.md`) or active change delta (`openspec/changes/*/specs/*/spec.md`), enforced in `.github/workflows/openspec.yml`.
+`scripts/check-spec-first pr-diff` SHALL require every pull request altering `crates/crust-core/src/`, `crates/crust-app/src/`, `crust-cli`, `crust-mcp`, `openapi/crust-api.yaml`, or factory scripts to update an OpenSpec spec or delta, enforced in `.github/workflows/openspec.yml`.
 
 #### Scenario: Pull request modifies governed code without a spec update
 - GIVEN a pull request diff modifying `crates/crust-app/src/app.rs` with no matching update under `openspec/`
@@ -117,3 +117,16 @@ Every issue in `LesserLasagna/Crust` SHALL carry exactly one `type:*` label (`ty
 - GIVEN a change under `openspec/changes/<slug>/` with `## Cross-Spec Impact` and valid `ADDED`/`MODIFIED` deltas targeting existing capability requirements
 - WHEN `scripts/check-spec-first cross-specs --change <slug>` runs
 - THEN it verifies all deltas against existing `openspec/specs/*/spec.md` and exits `0`
+
+### Requirement: Dual-Surface Feature Parity Enforcement
+Every new behavioral feature spec or active OpenSpec change SHALL specify both Desktop GUI (`crust-app`) and CLI/OpenAPI/MCP (`crust-cli`/`crust-api`/`crust-mcp`) behavior—or an explicit `gui-only`/`cli-only` justification in `## Surface Parity`—enforced by `scripts/check-spec-first` and `scripts/factory-intake`.
+
+#### Scenario: Active change omitting Surface Parity fails validation
+- GIVEN an active OpenSpec change under `openspec/changes/<slug>/` lacking a non-empty `## Surface Parity` section
+- WHEN `scripts/check-spec-first cross-specs --change <slug>` or `scripts/factory-intake <slug>` runs
+- THEN validation reports the missing `## Surface Parity` section on stderr and exits `1`
+
+#### Scenario: CLI, MCP, or OpenAPI code change without spec update fails pr-diff
+- GIVEN a pull request altering `crust-cli`, `crust-mcp`, or `openapi/crust-api.yaml` source files with no surviving OpenSpec update
+- WHEN `scripts/check-spec-first pr-diff` inspects the diff
+- THEN the check names the ungoverned files on stderr and exits `1`

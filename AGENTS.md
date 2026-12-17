@@ -92,14 +92,21 @@ Every behavioral or feature change (whether dispatched through
 `feature-pipeline` or implemented directly) is **spec-first**:
 
 - Author or update the OpenSpec capability (`openspec/specs/<capability>/spec.md`)
-  or active change (`openspec/changes/<slug>/`, including `## Cross-Spec Impact`)
-  *before* writing implementation code.
+  or active change (`openspec/changes/<slug>/`, including `## Cross-Spec Impact`
+  and `## Surface Parity`) *before* writing implementation code.
+- **Dual-surface parity rule**: every feature or behavioral spec MUST define
+  parity across both **Desktop GUI** (`crust-app`) and **CLI / OpenAPI / MCP**
+  (`crust-cli`, `openapi/crust-api.yaml`, `crust-mcp`, with `crust-mcp`
+  delegating through `crust-cli`). Explicitly document surface mapping or
+  why a pure UI/internal detail does not apply to a surface under
+  `## Surface Parity`.
 - Cross-check against all existing specs and strictly validate before pushing:
   `scripts/check-spec-first cross-specs` and
   `scripts/openspec validate --all --strict --no-interactive`.
-- Pull requests altering `crates/crust-core/src/`, `crates/crust-app/src/`, or
-  factory scripts without an accompanying OpenSpec update fail CI
-  (`openspec.yml` runs `scripts/check-spec-first pr-diff`).
+- Pull requests altering `crates/crust-core/src/`, `crates/crust-app/src/`,
+  the CLI and MCP crate sources (`crust-cli`, `crust-mcp`),
+  `openapi/crust-api.yaml`, or factory scripts without an accompanying OpenSpec
+  update fail CI (`openspec.yml` runs `scripts/check-spec-first pr-diff`).
 
 ## Board delivery
 
