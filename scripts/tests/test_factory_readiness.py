@@ -5,8 +5,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -28,7 +30,7 @@ class FactoryReadinessTests(unittest.TestCase):
             script.write_text("#!/bin/sh\nexit 99\n")
             script.chmod(0o755)
         (self.bin / "docker").write_text(
-            "#!/bin/sh\ncase \" $* \" in *' --entrypoint /opt/droid '*) exit 0 ;; esac\nexit 99\n")
+            "#!/bin/sh\ncase \" $* \" in *' --entrypoint /opt/droid '*|' ps --all --quiet '*) exit 0 ;; esac\nexit 99\n")
         preflight = self.bin / "preflight"
         preflight.write_text("#!/bin/sh\nprintf 'preflight: ready\\n'\n")
         preflight.chmod(0o755)
@@ -73,7 +75,7 @@ class FactoryReadinessTests(unittest.TestCase):
         change = self.tree / "openspec/changes/override-only"
         (change / "specs/example").mkdir(parents=True)
         for path, body in (
-                (change / "proposal.md", "# Proposal\n\n## Cross-Spec Impact\nAdds an isolated example.\n"),
+                (change / "proposal.md", "# Proposal\n\n## Cross-Spec Impact\nAdds an isolated example.\n\n## Surface Parity\ninternal-only: Intake fixture only.\n"),
                 (change / "design.md", "# Design\n"),
                 (change / "tasks.md", "- [x] Done\n"),
                 (change / "specs/example/spec.md", "## ADDED Requirements\n\n### Requirement: Example admission\nThe example SHALL validate.\n\n#### Scenario: Example\n- WHEN validated\n- THEN it passes\n")):
@@ -84,6 +86,9 @@ class FactoryReadinessTests(unittest.TestCase):
         marker = self.tree / "candidate-openspec-ran"
         candidate_launcher.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 99\n")
         candidate_launcher.chmod(0o755)
+        imported = self.tree / "candidate-module-imported"
+        (self.tree / "pathlib.py").write_text(
+            f"open({str(imported)!r}, 'w').write('imported')\nraise RuntimeError('candidate import')\n")
         override = self.bin / "openspec-override"
         calls = self.bin / "openspec-calls"
         override.write_text(f"#!/bin/sh\nprintf '%s|%s\\n' \"$PWD\" \"$*\" >>'{calls}'\n")
@@ -99,6 +104,7 @@ class FactoryReadinessTests(unittest.TestCase):
         self.assertEqual(len(calls.read_text().splitlines()), 2)
         self.assertTrue(all(line.startswith(f"{self.tree}|") for line in calls.read_text().splitlines()))
         self.assertFalse(marker.exists())
+        self.assertFalse(imported.exists())
 
     def uses_a_relative_openspec_override_from_a_separate_caller(self):
         caller = self.tree / "caller"
@@ -135,7 +141,7 @@ class FactoryReadinessTests(unittest.TestCase):
         calls = self.bin / "docker-calls"
         (self.bin / "docker").write_text(
             f"#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{calls}'\n"
-            "case \" $* \" in *' image inspect '*|*' --entrypoint /opt/droid '*) exit 0 ;; esac\n"
+            "case \" $* \" in *' image inspect '*|*' --entrypoint /opt/droid '*|' ps --all --quiet '*) exit 0 ;; esac\n"
             "exit 99\n")
         self.env["OPENSPEC_IMAGE"] = "factory-openspec:explicit-test-pin"
         self.env["PATH"] = f"{self.bin}:/usr/bin:/bin"
@@ -186,6 +192,7 @@ class FactoryReadinessTests(unittest.TestCase):
         calls = self.bin / "docker-calls"
         (self.bin / "docker").write_text(
             f"#!/bin/sh\nprintf '%s\\n' \"$@\" -- >>'{calls}'\n"
+            "case \" $* \" in ' ps --all --quiet '*) exit 0 ;; esac\n"
             "printf '%s\\n' '{\"type\":\"result\",\"is_error\":false,\"result\":\"FACTORY_KEY_OK\"}'\n")
         self.env["FACTORY_API_KEY"] = "fk-secret-test-value"
         result = self.readiness()
@@ -226,7 +233,7 @@ class FactoryReadinessTests(unittest.TestCase):
         shutil.copytree(ROOT / ".github", self.tree / ".github")
         head = "a" * 40
         base_sha = "c" * 40
-        state = json.dumps({"head": head, "findings": []})
+        state = json.dumps({"head": head, "securityReviewedHead": head, "findings": []})
         body = (f"<!-- droid-review-summary:v1 -->\n"
                 f"<!-- droid-review-state:v1 {state} -->\n"
                 f"Security review: no findings.\n"
@@ -411,6 +418,77 @@ class FactoryReadinessTests(unittest.TestCase):
 
 
 
+    def uses_owned_cleanup_when_standalone_readiness_is_terminated(self):
+        calls = Path(self.temp.name) / "terminated-calls.jsonl"
+        pidfile = Path(self.temp.name) / "preflight.pid"
+        docker = self.bin / "docker"
+        docker.write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys, time\n"
+            f"with open({str(calls)!r}, 'a') as stream:\n"
+            "    stream.write(json.dumps({'argv':sys.argv[1:], 'env':dict(os.environ)})+'\\n')\n"
+            "args=sys.argv[1:]\n"
+            "if args[0] == 'compose' and 'config' in args: print('fixture-image')\n"
+            "elif args[0] == 'compose' and 'run' in args and 'preflight' in args:\n"
+            f"    open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
+            "    time.sleep(30)\n")
+        self.env.pop("FACTORY_PREFLIGHT_CMD")
+        self.env["RDC_IMAGE"] = "untrusted/local:override"
+        process = subprocess.Popen(
+            ["python3", "-B", str(ROOT / "scripts/factory-readiness"), "--tree", str(self.tree),
+             "--json", "--offline"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        deadline = time.monotonic() + 10
+        while not pidfile.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(pidfile.exists())
+        preflight = int(pidfile.read_text())
+        process.send_signal(signal.SIGTERM)
+        process.communicate(timeout=20)
+        self.assertNotEqual(process.returncode, 0)
+        deadline = time.monotonic() + 5
+        while Path(f"/proc/{preflight}").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(Path(f"/proc/{preflight}").exists())
+        values = list(map(json.loads, calls.read_text().splitlines()))
+        probe = next(v["argv"] for v in values if "/opt/droid" in v["argv"])
+        owner = probe[probe.index("--label") + 1].removeprefix("crust.factory.run=")
+        self.assertEqual(probe[probe.index("--name") + 1], "crust-factory-droid-probe-" + owner)
+        self.assertIn(["ps", "--all", "--quiet", "--filter", "label=crust.factory.run=" + owner],
+                      [v["argv"] for v in values])
+        gate = next(v for v in values if v["argv"][0] == "compose" and "preflight" in v["argv"])
+        self.assertNotIn("RDC_IMAGE", gate["env"])
+        owner = gate["env"]["RDC_OWNER"]
+        self.assertIn(["volume", "rm", "--force", "crust-factory-cargo-" + owner,
+                       "crust-factory-target-" + owner], [v["argv"] for v in values])
+        self.assertFalse(Path(gate["env"]["RDC_REPORTS"]).exists())
+    def uses_private_reports_for_hook_gates(self):
+        repo = Path(self.temp.name) / "hook-repo"
+        (repo / "scripts").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, timeout=30)
+        gate = repo / "scripts/gate"
+        gate.write_text("#!/bin/sh\nexit 0\n")
+        gate.chmod(0o755)
+        subprocess.run(["git", "-C", str(repo), "add", "scripts/gate"], check=True, timeout=30)
+        calls = Path(self.temp.name) / "hook-calls.jsonl"
+        docker = self.bin / "docker"
+        docker.write_text(
+            "#!/usr/bin/env python3\nimport json, os, sys\n"
+            f"with open({str(calls)!r}, 'a') as stream:\n"
+            "    stream.write(json.dumps({'argv':sys.argv[1:], 'reports':os.environ.get('RDC_REPORTS'),"
+            "'tree':os.environ.get('RDC_TREE')})+'\\n')\n"
+            "if 'config' in sys.argv: print('fixture-image')\n")
+        env = {key: value for key, value in os.environ.items() if key != "RDC_REPORTS"}
+        result = subprocess.run([str(ROOT / ".githooks/pre-commit")], cwd=repo,
+                                env={**env, "FACTORY_DOCKER_BIN": str(docker)},
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run = next(json.loads(line) for line in calls.read_text().splitlines()
+                   if "check" in json.loads(line)["argv"])
+        reports = Path(run["reports"])
+        self.assertEqual(reports.parent, Path(run["tree"]).parent)
+        self.assertFalse(reports.is_relative_to(ROOT))
+        self.assertFalse(reports.exists())
     def uses_docker_backend_evidence_even_when_validation_fails(self):
         (self.bin / "openspec").unlink()
         docker = self.bin / "docker"

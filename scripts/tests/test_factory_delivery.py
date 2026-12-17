@@ -76,7 +76,10 @@ elif args[:2] == ['pr','create']:
     state['prs'].append(pr)
     value = pr
 elif args[:2] == ['pr','view']:
-    value = dict(next(pr for pr in state['prs'] if pr['number'] == int(args[2])))
+    pr = next(pr for pr in state['prs'] if pr['number'] == int(args[2]))
+    if (root/'retarget-at-final-read').exists() and 'closingIssuesReferences' in args[args.index('--json')+1]:
+        pr['baseRefName'] = 'release'
+    value = dict(pr)
     state['review_base_ref'] = value['baseRefName']
     state['review_base_sha'] = value['baseRefOid']
     if (root/'changed-head').exists(): value['headRefOid'] = 'b'*40
@@ -102,7 +105,8 @@ elif args[0] == 'api' and '/rules/branches/main' in args[1]:
             'required_status_checks':[{'context':'gate'}]}}]
 elif args[0] == 'api' and '/commits/' in args[1] and '/check-runs' in args[1]:
     if (root/'cancel-wait').exists(): os.kill(os.getppid(), signal.SIGTERM)
-    if (root/'move-main-always').exists() or (root/'move-main').exists() and not (root/'main-moved').exists():
+    stall = (root/'stall-moved-main').exists()
+    if (root/'move-main-always').exists() or ((root/'move-main').exists() or stall) and not (root/'main-moved').exists():
         remote = str(root/'remote.git')
         parent = subprocess.check_output(['git','--git-dir',remote,'rev-parse','main'],text=True).strip()
         tree = subprocess.check_output(['git','--git-dir',remote,'rev-parse','main^{tree}'],text=True).strip()
@@ -113,10 +117,16 @@ elif args[0] == 'api' and '/commits/' in args[1] and '/check-runs' in args[1]:
                                        input=body,text=True).strip()
         subprocess.run(['git','--git-dir',remote,'update-ref','refs/heads/main',head],check=True)
         (root/'main-moved').write_text(str(count))
-    value = {'check_runs':[{'name':'gate','status':'completed','conclusion':
+    sha = args[1].split('/commits/')[1].split('/')[0]
+    # Main movement alone does not trigger a fresh review of an unchanged PR head.
+    pending = stall and subprocess.run(['git','--git-dir',str(root/'remote.git'),'merge-base',
+                                        '--is-ancestor','main',sha]).returncode != 0
+    value = {'check_runs':[{'name':'gate','status':'in_progress' if pending else 'completed','conclusion':
         'skipped' if (root/'skipped-ci').exists() else 'success',
-        'head_sha':args[1].split('/commits/')[1].split('/')[0],
-        'app':{'slug':'github-actions'}}]}
+        'head_sha':sha, 'app':{'slug':'github-actions'}},
+        {'name':'test-pipeline','status':'completed','conclusion':
+         'failure' if (root/'failing-pipeline-tests').exists() else 'success',
+         'head_sha':sha, 'app':{'slug':'github-actions'}}]}
 elif args[0] == 'api' and '/commits/' in args[1] and '/status' in args[1]:
     value = {'statuses':[]}
 elif args[:2] == ['api','graphql']:
@@ -176,7 +186,12 @@ for pr in state['prs']:
         head = pr['headRefOid']
         state['review_head'] = head
         state['review_pr'] = pr['number']
-        summary = {'head':head,'findings':[]}
+        summary = {'head':head,'securityReviewedHead':head,'findings':[
+            {'id':'resolved-1','sev':'P1','state':'resolved'},
+            {'id':'dismissed-1','sev':'P2','state':'dismissed'}]}
+        if (root/'open-review-finding').exists(): summary['findings'][0]['state'] = 'open'
+        if (root/'malformed-review-finding').exists(): summary['findings'][0].pop('state')
+        if (root/'missing-security-head').exists(): summary.pop('securityReviewedHead')
         body = ('<!-- droid-review-summary:v1 -->\\n'
                 '<!-- droid-review-state:v1 '+json.dumps(summary)+' -->\\n'
                 'Code review: no findings.\\nSecurity review: no findings.\\n'
@@ -276,7 +291,8 @@ os.execv(real,[real,*args])
         self.assertIn("clean checkout", result.stderr)
 
     def rejects_skipped_ci_missing_security_and_protection_failure(self):
-        for marker in ("skipped-ci", "missing-security", "skipped-review", "deny-merge",
+        for marker in ("skipped-ci", "missing-security", "missing-security-head",
+                       "open-review-finding", "malformed-review-finding", "skipped-review", "deny-merge",
                        "changed-head", "unresolved-thread", "stale-review", "forged-review",
                        "forged-workflow", "manual-link", "retargeted-review"):
             with self.subTest(marker=marker):
@@ -548,6 +564,191 @@ os.execv(real,[real,*args])
         self.assertTrue(state["closed"])
         self.assertEqual(len(state["prs"]), 2)
 
+    def push_branch_change(self, branch, base, path, body=None, executable=False):
+        work = self.directory / f"branch-work-{branch.replace('/', '-')}"
+        subprocess.run(["git", "clone", "-q", "--branch", base, str(self.remote), str(work)],
+                       check=True, timeout=30)
+        target = work / path
+        if body is not None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body)
+        if executable:
+            target.chmod(0o755)
+        subprocess.run(["git", "-C", str(work), "add", "-A"], check=True, timeout=30)
+        tree = subprocess.check_output(["git", "-C", str(work), "write-tree"], text=True, timeout=30).strip()
+        parent = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True, timeout=30).strip()
+        commit = (f"tree {tree}\nparent {parent}\nauthor Fixture <fixture@example.test> 0 +0000\n"
+                  "committer Fixture <fixture@example.test> 0 +0000\n\nbranch fixture\n")
+        head = subprocess.check_output(["git", "-C", str(work), "hash-object", "-t", "commit", "-w", "--stdin"],
+                                       input=commit, text=True, timeout=30).strip()
+        subprocess.run(["git", "-C", str(work), "push", "-q", "origin", f"{head}:refs/heads/{branch}"],
+                       check=True, timeout=30)
+
+    def merge_calls(self):
+        calls = list(map(json.loads, (self.directory / "forge-calls.jsonl").read_text().splitlines()))
+        return [call for call in calls if call[:2] == ["pr", "merge"]]
+
+    def recovers_main_movement_while_review_is_pending(self):
+        (self.directory / "stall-moved-main").touch()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["main_refresh"], 1)
+
+    def rejects_retargeting_before_merge_without_merging(self):
+        (self.directory / "retarget-at-final-read").touch()
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("target", result.stderr)
+        self.assertEqual(self.merge_calls(), [])
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertFalse(state["closed"])
+
+    def requires_feature_pipeline_tests_for_factory_script_changes(self):
+        self.push_branch_change("feat/issue-1001-issue-1001", "main",
+                                "scripts/factorylib/feature.py", "VALUE = 1\n")
+        (self.directory / "failing-pipeline-tests").touch()
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("feature-specific", result.stderr)
+        self.assertEqual(self.merge_calls(), [])
+        (self.directory / "failing-pipeline-tests").unlink()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def tampered_metadata_recovery(self, **change):
+        (self.directory / "deny-metadata").touch()
+        self.assertNotEqual(self.controller().returncode, 0)
+        branch = "meta/issue-1001-issue-1001"
+        path = "factory/work-items/WI-1001-issue-1001.md"
+        body = subprocess.check_output(["git", "--git-dir", str(self.remote), "show", f"{branch}:{path}"],
+                                       text=True, timeout=30)
+        self.push_branch_change(branch, branch, path,
+                                body + "\n\n" if change.get("trailing") else None,
+                                executable=change.get("executable", False))
+        (self.directory / "deny-metadata").unlink()
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("metadata", result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "OPEN"])
+        self.assertFalse(state["closed"])
+
+    def rejects_metadata_recovery_with_extra_trailing_bytes(self):
+        self.tampered_metadata_recovery(trailing=True)
+
+    def rejects_metadata_recovery_with_a_mode_change(self):
+        self.tampered_metadata_recovery(executable=True)
+
+    def rejects_ambiguous_work_item_identity_on_main(self):
+        work = self.tree / "factory/work-items/WI-1001-issue-1001.md"
+        work.write_text(work.read_text() + "- **GitHub Issue**: `#99`\n")
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("identity", result.stderr)
+        self.assertEqual(self.merge_calls(), [])
+
+    def rejects_done_when_terminal_pr_ownership_is_ambiguous(self):
+        tree = Path(self.temp.name) / "ambiguous-tree"
+        work = tree / "factory/work-items/WI-019-fresh-spec.md"
+        work.parent.mkdir(parents=True)
+        body = "- **Status**: `done`\n- **GitHub Issue**: `#1001`\n"
+        work.write_text(body)
+        main = "c" * 40
+        extra = {"pr": None}
+
+        def execute(argv, cwd=None, timeout=30, env=None, **kwargs):
+            if argv[0] == "docker":
+                return (0, "")
+            if argv[0] == "git":
+                return (0, "" if argv[1] == "status" else main + "\n")
+            if argv[0] == "gh" and argv[1:3] == ["pr", "list"]:
+                branch = argv[argv.index("--head") + 1]
+                kind = "implementation" if branch.startswith("feat/") else "metadata"
+                values = [{"number": 7, "body": f"<!-- crust-factory-delivery:v1 issue=1001 kind={kind} -->",
+                           "state": "MERGED", "mergedAt": "2026-12-16T00:00:00Z",
+                           "isCrossRepository": False, "headRefName": branch, "baseRefName": "main",
+                           "mergeCommit": {"oid": "a" * 40}}]
+                if extra["pr"] == "unmarked" and kind == "implementation":
+                    values.append({"number": 8, "body": "Unmarked.", "state": "OPEN", "mergedAt": None,
+                                   "isCrossRepository": False, "headRefName": branch,
+                                   "baseRefName": "main", "mergeCommit": None})
+                if extra["pr"] == "truncated" and kind == "implementation":
+                    values += [dict(values[0], number=100 + index, state="CLOSED") for index in range(99)]
+                return (0, json.dumps(values))
+            if argv[0] == "gh" and argv[1:3] == ["api", "repos/LesserLasagna/Crust/branches/main"]:
+                return (0, json.dumps({"commit": {"sha": main}}))
+            if argv[0] == "gh" and "compare/" in argv[2]:
+                return (0, json.dumps({"status": "ahead"}))
+            if argv[0] == "gh" and "contents/" in argv[2]:
+                return (0, json.dumps({"encoding": "base64",
+                                       "content": base64.b64encode(body.encode()).decode()}))
+            if argv[0] == str(ROOT / "scripts/openspec"):
+                Path(argv[argv.index("--backend-file") + 1]).write_text("local")
+                return (0, "")
+            raise AssertionError(f"unexpected terminal verification command: {argv}")
+
+        verify_done(tree, "LesserLasagna/Crust", 1001, "fresh-spec", execute=execute)
+        for kind in ("unmarked", "truncated"):
+            with self.subTest(kind=kind):
+                extra["pr"] = kind
+                with self.assertRaisesRegex(ValueError, "ambiguous|bound"):
+                    verify_done(tree, "LesserLasagna/Crust", 1001, "fresh-spec", execute=execute)
+
+    def resumes_pushed_implementation_without_relaunching_its_worker(self):
+        shutil.rmtree(self.tree / "openspec/changes/archive")
+        change = self.tree / "openspec/changes/issue-1001"
+        for name, body in ((".openspec.yaml", "schema: spec-driven\n"), ("proposal.md", "# Proposal\n"),
+                           ("design.md", "# Design\n"), ("tasks.md", "- [x] Implement.\n"),
+                           ("specs/core/spec.md", "## ADDED Requirements\n")):
+            (change / name).parent.mkdir(parents=True, exist_ok=True)
+            (change / name).write_text(body)
+        work = self.tree / "factory/work-items/WI-1001-issue-1001.md"
+        work.write_text(work.read_text().replace("`handoff`", "`spec`"))
+        subprocess.run(["git", "-C", str(self.tree), "add", "-A"], check=True, timeout=30)
+        tree = subprocess.check_output(["git", "-C", str(self.tree), "write-tree"], text=True, timeout=30).strip()
+        commit = (f"tree {tree}\nparent {self.head}\nauthor Fixture <fixture@example.test> 0 +0000\n"
+                  "committer Fixture <fixture@example.test> 0 +0000\n\nactive change fixture\n")
+        self.head = subprocess.check_output(
+            ["git", "-C", str(self.tree), "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=commit, text=True, timeout=30).strip()
+        subprocess.run(["git", "-C", str(self.tree), "update-ref", "refs/heads/main", self.head],
+                       check=True, timeout=30)
+        subprocess.run(["git", "-C", str(self.tree), "push", "-q", str(self.remote), "main"],
+                       check=True, timeout=30)
+        openspec = self.directory / "openspec"
+        openspec.write_text("#!/bin/sh\nif [ \"$1\" = archive ]; then\n  mkdir -p openspec/changes/archive\n"
+                            "  mv \"openspec/changes/$2\" \"openspec/changes/archive/2026-12-17-$2\"\nfi\n")
+        (self.directory / "mode").write_text("implement-valid")
+        state_path = self.directory / "forge-state.json"
+        state = json.loads(state_path.read_text())
+        state["labels"] = [label for label in state["labels"] if not label["name"].startswith("stage:")]
+        state["labels"].append({"name": "stage:implement"})
+        state_path.write_text(json.dumps(state))
+        intake = self.directory / "intake"
+        intake.write_text("#!/bin/sh\nexit 0\n")
+        intake.chmod(0o755)
+        self.env["FACTORY_INTAKE_BIN"] = str(intake)
+        (self.directory / "fail-score-label").touch()
+        first = self.controller(timeout=60)
+        self.assertNotEqual(first.returncode, 0)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 1)
+        (self.directory / "fail-score-label").unlink()
+        # Scorers approve in the default mode; a relaunched implementation worker would not.
+        (self.directory / "mode").unlink()
+        second = self.controller(timeout=60)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 1)
+        self.assertTrue(json.loads(state_path.read_text())["closed"])
+        patches = [call[-1] for call in map(json.loads, (self.directory / "forge-calls.jsonl")
+                                            .read_text().splitlines())
+                   if call[:3] == ["api", "--method", "PATCH"]]
+        self.assertTrue(any('"reason": "Controller requires current-tip full gate"' in body
+                            and '"stage": "score"' in body for body in patches))
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryDeliveryTests(name) for name in
@@ -570,4 +771,12 @@ def load_tests(loader, tests, pattern):
                               "recovers_comment_failure_without_duplicate_delivery",
                               "recovers_label_failure_without_duplicate_delivery",
                               "recovers_push_failure_without_duplicate_delivery",
-                              "resumes_metadata_delivery_without_reimplementation_or_duplicate_prs"))
+                              "resumes_metadata_delivery_without_reimplementation_or_duplicate_prs",
+                              "recovers_main_movement_while_review_is_pending",
+                              "rejects_retargeting_before_merge_without_merging",
+                              "requires_feature_pipeline_tests_for_factory_script_changes",
+                              "rejects_metadata_recovery_with_extra_trailing_bytes",
+                              "rejects_metadata_recovery_with_a_mode_change",
+                              "rejects_ambiguous_work_item_identity_on_main",
+                              "rejects_done_when_terminal_pr_ownership_is_ambiguous",
+                              "resumes_pushed_implementation_without_relaunching_its_worker"))

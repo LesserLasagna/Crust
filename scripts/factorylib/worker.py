@@ -17,6 +17,7 @@ from .process import run
 
 
 ROOT = Path(__file__).resolve().parents[2]
+ARTIFACT_BYTES = 10485760
 INTERNAL = {".factory/context.json", ".factory/prompt.md", ".factory/result.json"}
 # Worker-owned paths; the rest of .factory (tracked skills) belongs to the repository.
 RESERVED = INTERNAL | {".factory/triage.json"}
@@ -77,6 +78,20 @@ def verify_scope(value, expected, work_item):
     return value
 
 
+def identity_fields(body):
+    lines = body.splitlines()
+    return ([line for line in lines if line.startswith("- **GitHub Issue**:")],
+            [line for line in lines if line.startswith("- **Target Branch**:")])
+
+
+def exact_work_item(body, issue, branch=None):
+    """A work item names exactly one issue (and branch, when required), equal to the assigned ones."""
+    issues, branches = identity_fields(body)
+    if issues != [f"- **GitHub Issue**: `#{issue}`"] or (
+            branch is not None and branches != [f"- **Target Branch**: `{branch}`"]):
+        raise ValueError("work-item metadata does not match assigned issue and branch identity")
+
+
 def verify_spec(checkout, expected, work_item):
     change = checkout / "openspec/changes" / expected["slug"]
     required = [change / name for name in ("proposal.md", "design.md", "tasks.md", ".openspec.yaml")]
@@ -87,10 +102,7 @@ def verify_spec(checkout, expected, work_item):
     if not any(path.is_file() and not path.is_symlink() for path in change.glob("specs/*/spec.md")):
         raise ValueError("spec worker omitted capability specifications")
     body = work.read_text()
-    identity = f"- **GitHub Issue**: `#{expected['issue']}`"
-    branch = f"- **Target Branch**: `feat/issue-{expected['issue']}-{expected['slug']}`"
-    if identity not in body.splitlines() or branch not in body.splitlines():
-        raise ValueError("work-item metadata does not match assigned issue and branch")
+    exact_work_item(body, expected["issue"], f"feat/issue-{expected['issue']}-{expected['slug']}")
     if not re_status(body):
         raise ValueError("work-item metadata requires exactly one nonterminal triage/spec status")
 
@@ -273,14 +285,8 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
                     file.startswith(f"openspec/changes/{expected['slug']}/")
                     or file == f"factory/work-items/{work_item}-{expected['slug']}.md"):
                 raise ValueError("spec worker artifact is outside its assigned change")
-            if file.endswith("Cargo.toml"):
-                before = source / file
-                after = checkout / file
-                old = tomllib.loads(before.read_text()) if before.is_file() else {}
-                new = tomllib.loads(after.read_text()) if after.is_file() else {}
-                if dependency_contract(old) != dependency_contract(new):
-                    raise ValueError("worker changed dependency, lint, target, or test-discovery "
-                                     "policy without explicit approval")
+        # Path, type and size are checked before any read, and each artifact is read once:
+        # every later check sees exactly the bytes the controller adopts.
         artifacts = {}
         modes = {}
         for file in files:
@@ -289,12 +295,27 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
             if path.is_symlink() or not path.resolve().is_relative_to(checkout):
                 raise ValueError("worker artifact escapes its checkout")
             if path.exists():
-                if not path.is_file() or path.stat().st_size > 10485760:
+                if not path.is_file() or path.stat().st_size > ARTIFACT_BYTES:
                     raise ValueError("worker artifact is not a bounded regular file")
-                artifacts[file] = secret_free(path.read_bytes(), secret)
-                modes[file] = 0o755 if path.stat().st_mode & 0o111 else 0o644
+                with path.open("rb") as stream:
+                    data = stream.read(ARTIFACT_BYTES + 1)
+                    executable = os.fstat(stream.fileno()).st_mode & 0o111
+                if len(data) > ARTIFACT_BYTES:
+                    raise ValueError("worker artifact is not a bounded regular file")
+                artifacts[file] = secret_free(data, secret)
+                modes[file] = 0o755 if executable else 0o644
             else:
                 artifacts[file] = None
+        for file in files:
+            if file.endswith("Cargo.toml"):
+                listing = inspect(["git", "ls-tree", "-z", "HEAD", "--", file]).strip("\0")
+                if listing and not re.fullmatch(r"100(644|755) blob [a-f0-9]{40}\t.*", listing, re.S):
+                    raise ValueError("committed manifest is not a regular file")
+                old = tomllib.loads(inspect(["git", "cat-file", "blob", f"HEAD:{file}"])) if listing else {}
+                new = tomllib.loads(artifacts[file].decode("utf-8")) if artifacts[file] is not None else {}
+                if dependency_contract(old) != dependency_contract(new):
+                    raise ValueError("worker changed dependency, lint, target, or test-discovery "
+                                     "policy without explicit approval")
         if stage == "triage":
             verify_scope(load_result(checkout / ".factory/triage.json"), expected, work_item)
         if stage == "spec":

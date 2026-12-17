@@ -12,6 +12,8 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[2]
+# Each token is its own command: under `set -e` a failed `&&` left operand does not exit.
+CREDENTIAL_FREE = '[ -z "${GH_TOKEN:-}" ]\n[ -z "${GITHUB_TOKEN:-}" ]\n'
 HARNESS = Path(__file__).resolve().parent / "worker_harness.py"
 
 
@@ -53,9 +55,14 @@ import json, os, pathlib, subprocess, sys
 root = pathlib.Path(__file__).parent
 args = sys.argv[1:]
 if '--entrypoint' in args and args[args.index('--entrypoint')+1] == '/opt/droid':
+    with (root/'probe-labels').open('a') as stream:
+        stream.write(args[args.index('--label')+1]+'\\n')
     print('droid 0.0.0-fixture')
     sys.exit(0)
 if args and args[0] == 'ps':
+    labels = root/'probe-labels'
+    if labels.exists() and args[args.index('--filter')+1][6:] in labels.read_text().splitlines():
+        sys.exit(0)
     if (root/'cleanup-read-fail').exists(): sys.exit(1)
     if (root/'owned-build').exists(): print((root/'owned-build').read_text())
     sys.exit(0)
@@ -151,6 +158,20 @@ if mode.startswith('spec-'):
         path.parent.mkdir(parents=True,exist_ok=True)
         path.write_text(body)
     result['files'] = sorted(artifacts)
+if mode in ('manifest-symlink', 'manifest-oversize'):
+    (tree/'.factory/triage.json').unlink()
+    manifest = tree/'Cargo.toml'
+    if mode == 'manifest-symlink':
+        (root/'host-manifest.toml').write_text('not = [valid toml\\n')
+        manifest.symlink_to(root/'host-manifest.toml')
+    else:
+        manifest.write_text('not = [valid toml\\n' + '#' * 10485760 + '\\n')
+    result['files'] = ['Cargo.toml']
+if mode in ('spec-duplicate-identity', 'spec-duplicate-branch'):
+    key = 'factory/work-items/'+context['work_item']+'-'+context['slug']+'.md'
+    extra = ('- **GitHub Issue**: `#99`\\n' if mode == 'spec-duplicate-identity'
+             else '- **Target Branch**: `feat/issue-99-other`\\n')
+    (tree/key).write_text((tree/key).read_text() + extra)
 if mode in ('autotests', 'workspace-members'):
     (tree/'.factory/triage.json').unlink()
     (tree/'Cargo.toml').write_text(
@@ -359,14 +380,32 @@ if mode == 'leak-duplicate':
                 result = self.worker(stage)
                 self.assertNotEqual(result.returncode, 0)
 
+    def rejects_unsafe_manifests_before_reading_and_ambiguous_spec_identity(self):
+        for mode, message in (("manifest-symlink", "escapes"), ("manifest-oversize", "bounded regular file")):
+            with self.subTest(mode=mode):
+                (self.directory / "mode").write_text(mode)
+                result = self.worker("implement")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+        for mode in ("spec-duplicate-identity", "spec-duplicate-branch"):
+            with self.subTest(mode=mode):
+                (self.directory / "mode").write_text(mode)
+                result = self.worker("spec")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("work-item metadata", result.stderr)
+    def rejects_either_forge_token_in_the_container_smoke_precondition(self):
+        for env in ({}, {"GH_TOKEN": "gh-dummy"}, {"GITHUB_TOKEN": "github-dummy"}):
+            with self.subTest(names=sorted(env)):
+                result = subprocess.run(["sh", "-euc", CREDENTIAL_FREE + "echo clean\n"],
+                                        env={"PATH": os.environ["PATH"], **env},
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode == 0, not env)
+                self.assertEqual("clean" in result.stdout, not env)
     @unittest.skipUnless(os.environ.get("FACTORY_REAL_WORKER_SMOKE") == "1",
                          "opt-in real-container smoke, no model request")
     def runs_in_the_pinned_container_without_forge_credentials_or_socket(self):
         self.env["FACTORY_DOCKER_BIN"] = shutil.which("docker")
-        self.droid.write_text("""#!/bin/sh
-set -eu
-[ -z "${GH_TOKEN:-}" ] && [ -z "${GITHUB_TOKEN:-}" ]
-[ ! -e /var/run/docker.sock ]
+        self.droid.write_text("#!/bin/sh\nset -eu\n" + CREDENTIAL_FREE + """[ ! -e /var/run/docker.sock ]
 [ "$HOME" = /tmp/crust-worker-home ]
 python3 - <<'PY'
 import json

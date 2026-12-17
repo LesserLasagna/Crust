@@ -150,6 +150,13 @@ fn step_uses_line(lines: &[&str], step: &Range<usize>, action_prefix: &str) -> O
         .map(|(i, _)| i)
 }
 
+fn step_uses_exact(lines: &[&str], step: &Range<usize>, expected: &str) -> bool {
+    step_uses_line(lines, step, "")
+        .and_then(|index| lines.get(index).copied())
+        .and_then(key_value)
+        .is_some_and(|(key, value)| key == "uses" && value == expected)
+}
+
 /// Value of `input_key` under `step`'s `with:` mapping (ignoring unrelated mappings and scalars).
 fn step_with_input<'a>(
     lines: &'a [&'a str],
@@ -310,7 +317,7 @@ fn pinned_local_reviewer(
     job: &Range<usize>,
     steps: &[Range<usize>],
 ) -> bool {
-    step_uses_line(lines, step, "./.reports/droid-action").is_some()
+    step_uses_exact(lines, step, "./.reports/droid-action")
         && steps.iter().any(|checkout| {
             job.contains(&checkout.start)
                 && checkout.end <= step.start
@@ -499,6 +506,7 @@ mod tests {
                 "repository: other/action",
             ),
             pinned.replace("path: .reports/droid-action", "path: .reports/other"),
+            pinned.replace("./.reports/droid-action", "./.reports/droid-action-other"),
             pinned.replace(
                 "        with:\n          repository:",
                 "        if: github.event_name == 'push'\n        with:\n          repository:",
@@ -507,6 +515,12 @@ mod tests {
         ] {
             assert_eq!(run(&[("review.yml", &invalid)]).len(), 1);
         }
+    }
+
+    #[test]
+    fn the_repository_review_workflow_is_recognized() {
+        let text = include_str!("../../../.github/workflows/droid-review.yml");
+        assert!(run(&[("droid-review.yml", text)]).is_empty());
     }
 
     #[test]

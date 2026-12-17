@@ -65,7 +65,7 @@ esac
             ["git", "-C", str(self.tree), "hash-object", "-t", "commit", "-w", "--stdin"],
             text=True, input=commit).strip()
         self.gate.write_text(
-            f"#!/bin/sh\ngit update-ref refs/heads/main {replacement}\n"
+            f"#!/bin/sh\ngit -C {self.tree} update-ref refs/heads/main {replacement}\n"
             "printf 'gate: PASSED, every step ran\\n'\n")
         result = self.quality("gate")
         self.assertNotEqual(result.returncode, 0)
@@ -124,20 +124,35 @@ esac
     def runs_gate_with_private_disposable_caches_and_reports(self):
         self.gate.write_text(
             "#!/usr/bin/env python3\nimport json, os\nfrom pathlib import Path\n"
-            f"Path({str(self.directory / 'gate-env.json')!r}).write_text(json.dumps(dict(os.environ)))\n"
+            f"Path({str(self.directory / 'gate-env.json')!r}).write_text(json.dumps({{'env':dict(os.environ), 'cwd':str(Path.cwd()), 'build_rs':Path('build.rs').exists()}}))\n"
             "print('gate: PASSED, every step ran')\n")
+        (self.tree / "build.rs").write_text("fn main() {}\n")
+        with (self.tree / ".git/info/exclude").open("a") as exclude:
+            exclude.write("/build.rs\n")
+        self.env["RDC_IMAGE"] = "untrusted/local:override"
+        self.env["GATE_COVERAGE_MIN"] = "40"
         volumes = []
         for _ in range(2):
             result = self.quality("gate")
             self.assertEqual(result.returncode, 0, result.stderr)
-            env = json.loads((self.directory / "gate-env.json").read_text())
+            captured = json.loads((self.directory / "gate-env.json").read_text())
+            env = captured["env"]
             volumes.append([env["RDC_CARGO_HOME_VOLUME"], env["RDC_GATE_TARGET_VOLUME"]])
+            self.assertNotEqual(captured["cwd"], str(self.tree))
+            self.assertFalse(captured["build_rs"])
+            self.assertNotIn("RDC_IMAGE", env)
+            self.assertEqual(env["GATE_COVERAGE_MIN"], "90")
             self.assertFalse(Path(env["RDC_REPORTS"]).exists())
             self.assertNotIn("GH_TOKEN", env)
             self.assertNotIn("FACTORY_API_KEY", env)
         self.assertNotEqual(volumes[0], volumes[1])
         calls = list(map(json.loads, (self.directory / "volume-calls.jsonl").read_text().splitlines()))
         self.assertEqual([call["argv"][3:] for call in calls], volumes)
+        self.env["GATE_COVERAGE_MIN"] = "97"
+        result = self.quality("gate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        captured = json.loads((self.directory / "gate-env.json").read_text())
+        self.assertEqual(captured["env"]["GATE_COVERAGE_MIN"], "97")
 
     def rejects_escaped_raw_issue_body_in_scorer_results(self):
         issue = json.loads(self.issue.read_text())
@@ -202,7 +217,9 @@ esac
         docker.write_text(
             "#!/usr/bin/env python3\nimport json, os, sys\n"
             f"with open({str(calls)!r}, 'a') as stream:\n"
-            "    stream.write(json.dumps({'argv':sys.argv[1:], 'tree':os.environ.get('RDC_TREE')})+'\\n')\n"
+            "    tree = os.environ.get('RDC_TREE')\n"
+            "    stream.write(json.dumps({'argv':sys.argv[1:], 'tree':tree, 'snapshot':os.environ.get('GATE_SNAPSHOT'),\n"
+            "                             'justfile':bool(tree) and os.path.isfile(os.path.join(tree, 'justfile'))})+'\\n')\n"
             "args = sys.argv[1:]\n"
             "if args[0] == 'compose':\n"
             "    if 'config' in args: print('fixture:trusted-image')\n"
@@ -218,7 +235,8 @@ esac
         self.assertTrue(compose_calls)
         self.assertTrue(all(call["argv"][call["argv"].index("-f") + 1]
                             == str(ROOT / ".devcontainer/compose.yaml") for call in compose_calls))
-        self.assertTrue(all(call["tree"] == str(self.tree) for call in compose_calls))
+        self.assertTrue(all(call["tree"] != str(self.tree) and call["justfile"]
+                            and call["snapshot"] == "1" for call in compose_calls))
         self.assertFalse((self.tree / "candidate-launcher-ran").exists())
 
     def rejects_scores_whose_persisted_encoding_exceeds_the_record_limit(self):

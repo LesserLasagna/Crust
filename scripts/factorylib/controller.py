@@ -17,7 +17,7 @@ from .contract import unique_object
 from .forge import Forge
 from .process import Budget, Cancelled, run
 from .readiness import offline, Report
-from .worker import execute_worker, ROOT, verify_spec
+from .worker import execute_worker, identity_fields, ROOT, verify_spec
 from .quality import (Quality, RevisionNeeded, SECRETS, remove_owned_build,
                       volume_names)
 
@@ -237,7 +237,8 @@ class Controller:
                       "head": head, "branch": branch, "stage": stage,
                       "delivery_pr": None, "metadata_pr": None,
                       "attempts": {"revision": 0, "main_refresh": 0},
-                      "evidence": [], "blocker": None, "revision": 0}
+                      "evidence": [], "blocker": None, "revision": 0,
+                      "reason": None, "transition": None}
         if self.partial_stage == "done":
             self.state["stage"] = "handoff"
         if stage == "done" and work_item == "-":
@@ -257,6 +258,8 @@ class Controller:
             self.state["revision"] = self.recovered["revision"]
             self.state["delivery_pr"] = self.recovered["delivery_pr"]
             self.state["metadata_pr"] = self.recovered["metadata_pr"]
+            self.state["reason"] = self.recovered.get("reason")
+            self.state["transition"] = self.recovered.get("transition")
         if self.partial_stage and self.partial_stage != "done":
             if stage in ("score", "handoff"):
                 self.quality().gate()
@@ -340,11 +343,16 @@ class Controller:
 
     def main_identity(self):
         """A work-item already on the trusted main tree keeps its slug and identifier."""
-        line = re.compile(rf"^- \*\*GitHub Issue\*\*: `#{self.issue_number}`$", re.M)
+        line = f"- **GitHub Issue**: `#{self.issue_number}`"
         found = []
         for path in sorted((self.tree / "factory/work-items").glob("WI-*.md")):
             match = re.fullmatch(r"(WI-[0-9]+)-([a-z0-9][a-z0-9-]*)\.md", path.name)
-            if match and not path.is_symlink() and line.search(path.read_text()):
+            if not match or path.is_symlink():
+                continue
+            issues, _ = identity_fields(path.read_text())
+            if line in issues:
+                if len(issues) != 1:
+                    raise ValueError("main work-item has an ambiguous issue identity; verify same-issue recovery")
                 found.append((match[2], match[1]))
         if len(found) > 1:
             raise ValueError("main has multiple work-items for this issue; verify same-issue recovery")
@@ -392,13 +400,35 @@ class Controller:
 
     def advance(self, stage, reason):
         self.push_checkpoint()
+        # Published before the label write, so an interrupted transition resumes from the
+        # pushed, re-verifiable result instead of relaunching its worker.
+        self.state["transition"] = {"from": self.state["stage"], "to": stage,
+                                    "head": self.state["head"], "reason": reason}
+        self.save()
+        self.publish()
         self.pipeline("advance", "--to", stage, "--slug", self.state["slug"], "--reason", reason)
         _, current = self.stage()
         if current != stage:
             raise ValueError("stage mutation readback failed; resume the same issue")
         self.state["stage"] = stage
+        self.state["reason"] = reason
+        self.state["transition"] = None
         self.save()
         self.publish()
+
+    def resume_transition(self, current):
+        """Finish a spec or implementation transition whose result was pushed before its label."""
+        pending = self.state.get("transition")
+        self.state["transition"] = None
+        if (not pending or pending["from"] != current or pending["head"] != self.state["head"]
+                or (current, pending["to"]) not in (("spec", "implement"), ("implement", "score"))):
+            return current, False
+        if current == "spec":
+            self.intake()
+        else:
+            self.quality().gate()
+        self.advance(pending["to"], pending["reason"])
+        return pending["to"], current == "implement"
 
     def push_checkpoint(self):
         self.git("push", "origin", f"HEAD:refs/heads/{self.state['branch']}",
@@ -448,8 +478,7 @@ class Controller:
         if not report.result()["ready"]:
             raise ValueError("execution prerequisites failed; inspect factory-readiness without installing tools")
         issue = self.prepare(actor)
-        current = self.state["stage"]
-        gate_verified = False
+        current, gate_verified = self.resume_transition(self.state["stage"])
         scope = None
         if current in ("triage", "spec"):
             # Spec work needs the verified scope; a resumed spec stage re-derives it read-only.
