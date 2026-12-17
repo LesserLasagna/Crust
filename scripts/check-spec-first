@@ -264,12 +264,23 @@ def _iter_refs(node: object):
             yield from _iter_refs(item)
 
 
+BLOCK_SCALAR_RE = re.compile(r"(?::|^\s*-)\s+[>|][+-]?\s*$")
+
+
 def _strip_yaml_comment_and_check_brackets(text: str) -> tuple[list[str], bool]:
     cleaned_lines: list[str] = []
     stack: list[str] = []
     pairs = {"[": "]", "{": "}"}
     closing = {"]", "}"}
+    block_indent: int | None = None
     for line in text.splitlines():
+        if block_indent is not None:
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if not stripped or indent > block_indent:
+                cleaned_lines.append(line.rstrip())
+                continue
+            block_indent = None
         quote: str | None = None
         escaped = False
         buf: list[str] = []
@@ -300,8 +311,49 @@ def _strip_yaml_comment_and_check_brackets(text: str) -> tuple[list[str], bool]:
                 buf.append(ch)
         if quote is not None:
             return [], False
-        cleaned_lines.append("".join(buf).rstrip())
+        cleaned = "".join(buf).rstrip()
+        cleaned_lines.append(cleaned)
+        if BLOCK_SCALAR_RE.search(cleaned):
+            block_indent = len(line) - len(line.lstrip(" "))
     return cleaned_lines, not stack
+
+
+def _check_fallback_component_refs(lines: list[str]) -> list[str]:
+    in_components = False
+    current_group: str | None = None
+    defined: set[tuple[str, str]] = set()
+    for line in lines:
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if indent == 0:
+            in_components = stripped == "components:"
+            current_group = None
+            continue
+        if not in_components:
+            continue
+        if indent == 2 and stripped.endswith(":"):
+            current_group = stripped[:-1].strip()
+        elif indent == 4 and current_group is not None and ":" in stripped:
+            name = stripped.split(":", 1)[0].strip().strip("'\"")
+            if name:
+                defined.add((current_group, name))
+
+    missing: list[str] = []
+    ref_re = re.compile(r'\$ref:\s*[\'"]?(?:#/([^"\'\s]+))[\'"]?')
+    for line in lines:
+        m = ref_re.search(line)
+        if not m:
+            continue
+        ptr = m.group(1)
+        parts = ptr.split("/")
+        if len(parts) == 3 and parts[0] == "components":
+            if (parts[1], parts[2]) not in defined:
+                missing.append(f"#/{ptr}")
+        else:
+            missing.append(f"#/{ptr}")
+    return missing
 
 
 def _has_non_null_yaml_map(lines: list[str], key: str) -> bool:
@@ -374,6 +426,8 @@ def validate_openapi_contract(root: pathlib.Path, errors: list[str]) -> None:
         errors.append(f"{OPENAPI_CONTRACT_PATH}: 'paths' must be a YAML mapping")
     if not _has_non_null_yaml_map(lines, "components"):
         errors.append(f"{OPENAPI_CONTRACT_PATH}: 'components' must be a YAML mapping")
+    for ref in _check_fallback_component_refs(lines):
+        errors.append(f"{OPENAPI_CONTRACT_PATH}: unresolved internal $ref '{ref}'")
 
 
 def validate_req_body(
