@@ -82,8 +82,8 @@ services:
       <<: *env
       HOME: /tmp
       CARGO_NET_OFFLINE: "true"
-      # 1 when the tree is an export (hooks, CI): the gate then rebuilds the
-      # workspace's own crates, never trusting a build of another tree.
+      # Exports (hooks, CI) also rebuild workspace crates in fast check mode.
+      # All gates lock; full gates always rebuild, including ordinary checkouts.
       GATE_SNAPSHOT: ${GATE_SNAPSHOT:-0}
       GATE_KEEP_GOING: ${GATE_KEEP_GOING:-0}
       GATE_REPORTS_DIR: /reports

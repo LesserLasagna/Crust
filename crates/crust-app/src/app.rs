@@ -8,6 +8,7 @@ use crate::state::{ActiveModal, PaintAppState, PendingAction, PointerButton, Sho
 use crate::theme;
 
 mod chrome;
+mod pixel_grid;
 mod pixel_icons;
 mod text_overlay;
 
@@ -184,112 +185,141 @@ impl PaintApp {
         }
     }
 
+    fn ctrl_g_pressed(i: &egui::InputState) -> bool {
+        (i.modifiers.command && i.key_pressed(egui::Key::G))
+            || i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::G,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if modifiers.command
+                )
+            })
+    }
+
+    fn shortcut_from_input(
+        &self,
+        i: &egui::InputState,
+        text_focus: bool,
+        text_edit_focused: bool,
+    ) -> Option<ShortcutCommand> {
+        if i.key_pressed(egui::Key::Escape) {
+            return Some(ShortcutCommand::CancelOrCloseModal);
+        }
+        if self.state.modal != ActiveModal::None {
+            return None;
+        }
+        let ctrl = i.modifiers.command;
+        let shift = i.modifiers.shift;
+        if !text_edit_focused && Self::ctrl_g_pressed(i) {
+            return Some(ShortcutCommand::TogglePixelGrid);
+        }
+        if text_focus {
+            if self.state.text_entry.is_some() && ctrl && i.key_pressed(egui::Key::S) {
+                return Some(if shift {
+                    ShortcutCommand::SaveAs
+                } else {
+                    ShortcutCommand::Save
+                });
+            }
+            return None;
+        }
+        if let Some(clip_cmd) = i.events.iter().find_map(|event| match event {
+            egui::Event::Cut => Some(ShortcutCommand::Cut),
+            egui::Event::Copy => Some(ShortcutCommand::Copy),
+            egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some(ShortcutCommand::Paste),
+            _ => None,
+        }) {
+            return Some(clip_cmd);
+        }
+        if ctrl {
+            return Self::command_shortcut(i, shift);
+        }
+        if let Some(tool) = pixel_icons::TOOL_BINDINGS
+            .iter()
+            .find_map(|&(tool, key, _)| i.key_pressed(key).then_some(tool))
+        {
+            return Some(ShortcutCommand::SelectTool(tool));
+        }
+        if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
+            Some(ShortcutCommand::DeleteSelection)
+        } else if i.key_pressed(egui::Key::Enter) {
+            Some(ShortcutCommand::ConfirmSelection)
+        } else if i.key_pressed(egui::Key::OpenBracket) {
+            Some(ShortcutCommand::DecreaseBrushSize)
+        } else if i.key_pressed(egui::Key::CloseBracket) {
+            Some(ShortcutCommand::IncreaseBrushSize)
+        } else {
+            None
+        }
+    }
+
+    fn command_shortcut(i: &egui::InputState, shift: bool) -> Option<ShortcutCommand> {
+        if shift && i.key_pressed(egui::Key::Z) {
+            return Some(ShortcutCommand::Redo);
+        }
+        if shift && i.key_pressed(egui::Key::S) {
+            return Some(ShortcutCommand::SaveAs);
+        }
+        [
+            (egui::Key::Z, ShortcutCommand::Undo),
+            (egui::Key::Y, ShortcutCommand::Redo),
+            (egui::Key::S, ShortcutCommand::Save),
+            (egui::Key::O, ShortcutCommand::Open),
+            (egui::Key::N, ShortcutCommand::New),
+            (egui::Key::X, ShortcutCommand::Cut),
+            (egui::Key::C, ShortcutCommand::Copy),
+            (egui::Key::V, ShortcutCommand::Paste),
+            (egui::Key::Equals, ShortcutCommand::ZoomIn),
+            (egui::Key::Plus, ShortcutCommand::ZoomIn),
+            (egui::Key::Minus, ShortcutCommand::ZoomOut),
+            (egui::Key::Num0, ShortcutCommand::ResetZoom),
+        ]
+        .into_iter()
+        .find_map(|(key, cmd)| i.key_pressed(key).then_some(cmd))
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        let modal_open = self.state.modal != ActiveModal::None;
         let text_focus = ctx.egui_wants_keyboard_input();
-        let text_entry_open = self.state.text_entry.is_some();
+        let text_edit_focused = ctx.text_edit_focused();
 
         if text_focus {
             self.forward_text_clipboard_events(ctx);
         }
 
-        let cmd = ctx.input(|i| {
-            if i.key_pressed(egui::Key::Escape) {
-                return Some(ShortcutCommand::CancelOrCloseModal);
-            }
-            if modal_open {
-                return None;
-            }
-            let ctrl = i.modifiers.command;
-            let shift = i.modifiers.shift;
-            if text_focus {
-                if text_entry_open && ctrl && i.key_pressed(egui::Key::S) {
-                    return Some(if shift {
-                        ShortcutCommand::SaveAs
-                    } else {
-                        ShortcutCommand::Save
-                    });
-                }
-                return None;
-            }
-            if let Some(clip_cmd) = i.events.iter().find_map(|event| match event {
-                egui::Event::Cut => Some(ShortcutCommand::Cut),
-                egui::Event::Copy => Some(ShortcutCommand::Copy),
-                egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some(ShortcutCommand::Paste),
-                _ => None,
-            }) {
-                return Some(clip_cmd);
-            }
-            if ctrl && shift && i.key_pressed(egui::Key::Z) {
-                return Some(ShortcutCommand::Redo);
-            }
-            if ctrl && shift && i.key_pressed(egui::Key::S) {
-                return Some(ShortcutCommand::SaveAs);
-            }
-            if ctrl {
-                if i.key_pressed(egui::Key::Z) {
-                    return Some(ShortcutCommand::Undo);
-                }
-                if i.key_pressed(egui::Key::Y) {
-                    return Some(ShortcutCommand::Redo);
-                }
-                if i.key_pressed(egui::Key::S) {
-                    return Some(ShortcutCommand::Save);
-                }
-                if i.key_pressed(egui::Key::O) {
-                    return Some(ShortcutCommand::Open);
-                }
-                if i.key_pressed(egui::Key::N) {
-                    return Some(ShortcutCommand::New);
-                }
-                if i.key_pressed(egui::Key::X) {
-                    return Some(ShortcutCommand::Cut);
-                }
-                if i.key_pressed(egui::Key::C) {
-                    return Some(ShortcutCommand::Copy);
-                }
-                if i.key_pressed(egui::Key::V) {
-                    return Some(ShortcutCommand::Paste);
-                }
-                if i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus) {
-                    return Some(ShortcutCommand::ZoomIn);
-                }
-                if i.key_pressed(egui::Key::Minus) {
-                    return Some(ShortcutCommand::ZoomOut);
-                }
-                if i.key_pressed(egui::Key::Num0) {
-                    return Some(ShortcutCommand::ResetZoom);
-                }
-                return None;
-            }
-
-            if let Some(tool) = pixel_icons::TOOL_BINDINGS
-                .iter()
-                .find_map(|&(tool, key, _)| i.key_pressed(key).then_some(tool))
-            {
-                return Some(ShortcutCommand::SelectTool(tool));
-            }
-            if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
-                Some(ShortcutCommand::DeleteSelection)
-            } else if i.key_pressed(egui::Key::Enter) {
-                Some(ShortcutCommand::ConfirmSelection)
-            } else if i.key_pressed(egui::Key::OpenBracket) {
-                Some(ShortcutCommand::DecreaseBrushSize)
-            } else if i.key_pressed(egui::Key::CloseBracket) {
-                Some(ShortcutCommand::IncreaseBrushSize)
-            } else {
-                None
-            }
-        });
+        let cmd = ctx.input(|i| self.shortcut_from_input(i, text_focus, text_edit_focused));
 
         if let Some(command) = cmd {
             self.state.handle_shortcut(command);
         }
     }
 
+    fn menu_button(ui: &mut egui::Ui, label: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+        let popup_key = ui.scope_id().with(("crust_menu_popup_id", label));
+        let is_open = ui
+            .data(|d| d.get_temp::<egui::Id>(popup_key))
+            .is_some_and(|popup_id| egui::Popup::is_id_open(ui.ctx(), popup_id));
+        let mut button = egui::Button::new(label);
+        if is_open {
+            button = button.fill(theme::SURFACE_HOVER).stroke(egui::Stroke::new(
+                theme::HAIRLINE_WIDTH,
+                theme::ACCENT_LAVENDER,
+            ));
+        }
+        let (resp, _) = egui::containers::menu::MenuButton::from_button(button)
+            .config(egui::containers::menu::MenuConfig::new().style(theme::crust_menu_style))
+            .ui(ui, add_contents);
+        let popup_id = egui::Popup::default_response_id(&resp);
+        ui.data_mut(|d| d.insert_temp(popup_key, popup_id));
+    }
+
     fn ui_file_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("File", |ui| {
+        Self::menu_button(ui, "File", |ui| {
             if ui.button("New... (Ctrl+N)").clicked() {
                 self.state.request_new_canvas();
                 ui.close();
@@ -315,7 +345,7 @@ impl PaintApp {
     }
 
     fn ui_edit_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Edit", |ui| {
+        Self::menu_button(ui, "Edit", |ui| {
             let can_undo = self.state.history.can_undo();
             if ui
                 .add_enabled(can_undo, egui::Button::new("Undo (Ctrl+Z)"))
@@ -376,7 +406,7 @@ impl PaintApp {
     }
 
     fn ui_image_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Image", |ui| {
+        Self::menu_button(ui, "Image", |ui| {
             for (label, transform) in [
                 ("Rotate 90° CW", ImageTransform::Rotate90Cw),
                 ("Rotate 90° CCW", ImageTransform::Rotate90Ccw),
@@ -406,7 +436,7 @@ impl PaintApp {
     }
 
     fn ui_view_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("View", |ui| {
+        Self::menu_button(ui, "View", |ui| {
             if ui.button("Zoom In (Ctrl+=)").clicked() {
                 self.state.zoom_in();
                 ui.close();
@@ -417,6 +447,12 @@ impl PaintApp {
             }
             if ui.button("Reset Zoom 100% (Ctrl+0)").clicked() {
                 self.state.reset_zoom();
+                ui.close();
+            }
+            ui.separator();
+            let mut show_grid = self.state.show_pixel_grid;
+            if ui.checkbox(&mut show_grid, "Pixel Grid (Ctrl+G)").changed() {
+                self.state.toggle_pixel_grid();
                 ui.close();
             }
         });
@@ -651,6 +687,15 @@ impl PaintApp {
                             egui::Color32::WHITE,
                         );
                     }
+                    if self.state.pixel_grid_visible() {
+                        pixel_grid::paint_pixel_grid(
+                            &painter,
+                            rect,
+                            self.state.zoom,
+                            self.state.canvas.width(),
+                            self.state.canvas.height(),
+                        );
+                    }
                     ui.painter().rect_stroke(
                         rect,
                         0.0,
@@ -846,504 +891,4 @@ impl eframe::App for PaintApp {
 }
 
 #[cfg(test)]
-mod tests {
-    use crust_core::{Color, Point, Tool};
-    use eframe::egui;
-
-    use super::{OpenModalKind, PaintApp, from_color32, to_color32};
-    use crate::state::{ActiveModal, PendingAction, PointerButton};
-
-    fn key_press(key: egui::Key, ctrl: bool, shift: bool) -> egui::RawInput {
-        let modifiers = egui::Modifiers {
-            ctrl,
-            command: ctrl,
-            shift,
-            ..Default::default()
-        };
-        egui::RawInput {
-            events: vec![
-                egui::Event::ModifiersChanged(modifiers),
-                egui::Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers,
-                },
-            ],
-            ..Default::default()
-        }
-    }
-
-    fn run_frame(ctx: &egui::Context, app: &mut PaintApp, input: egui::RawInput) {
-        let mut output = ctx.run_ui(input, |ui| app.render_ui(ui));
-        output.textures_delta.clear();
-    }
-
-    #[test]
-    fn color32_conversions_round_trip() {
-        let opaque = Color::rgb(12, 34, 56);
-        assert_eq!(from_color32(to_color32(opaque)), opaque);
-        let semi = Color::rgba(200, 100, 50, 200);
-        let round = from_color32(to_color32(semi));
-        assert_eq!(round.a, 200);
-    }
-
-    #[test]
-    fn headless_render_frames_modals_and_shortcuts() {
-        let ctx = egui::Context::default();
-        let mut app = PaintApp::new();
-
-        // Frame 1: builds textures and renders all panels
-        run_frame(&ctx, &mut app, egui::RawInput::default());
-        assert!(!app.state.texture_dirty);
-        assert!(app.texture.is_some());
-        assert!(app.checker_texture.is_some());
-
-        // Frame 2: dirty texture re-upload + title update + quit command
-        app.state
-            .begin_stroke(Point::new(2, 2), PointerButton::Primary);
-        app.state.end_stroke();
-        app.state.should_quit = true;
-        run_frame(&ctx, &mut app, egui::RawInput::default());
-        assert!(!app.state.texture_dirty);
-
-        // Single-key tool & brush shortcuts
-        for (key, expected) in [
-            (egui::Key::E, Tool::Eraser),
-            (egui::Key::G, Tool::Fill),
-            (egui::Key::L, Tool::Line),
-            (egui::Key::R, Tool::Rect),
-            (egui::Key::O, Tool::Ellipse),
-            (egui::Key::I, Tool::Eyedropper),
-            (egui::Key::S, Tool::Select),
-            (egui::Key::T, Tool::Text),
-            (egui::Key::B, Tool::Pencil),
-        ] {
-            run_frame(&ctx, &mut app, key_press(key, false, false));
-            assert_eq!(app.state.tool, expected);
-        }
-        run_frame(
-            &ctx,
-            &mut app,
-            key_press(egui::Key::CloseBracket, false, false),
-        );
-        assert_eq!(app.state.style.size, 2);
-        run_frame(
-            &ctx,
-            &mut app,
-            key_press(egui::Key::OpenBracket, false, false),
-        );
-        assert_eq!(app.state.style.size, 1);
-
-        // Ctrl shortcuts (zoom, undo/redo, modals)
-        run_frame(&ctx, &mut app, key_press(egui::Key::Equals, true, false));
-        assert!((app.state.zoom - 2.0).abs() < f32::EPSILON);
-        run_frame(&ctx, &mut app, key_press(egui::Key::Minus, true, false));
-        run_frame(&ctx, &mut app, key_press(egui::Key::Num0, true, false));
-        run_frame(&ctx, &mut app, key_press(egui::Key::Z, true, false));
-        run_frame(&ctx, &mut app, key_press(egui::Key::Y, true, false));
-        run_frame(&ctx, &mut app, key_press(egui::Key::Z, true, true));
-        run_frame(&ctx, &mut app, key_press(egui::Key::S, true, false));
-        assert!(matches!(app.state.modal, ActiveModal::SaveAsPath { .. }));
-        run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
-        assert_eq!(app.state.modal, ActiveModal::None);
-
-        for (key, shift) in [
-            (egui::Key::S, true),
-            (egui::Key::O, false),
-            (egui::Key::N, false),
-        ] {
-            run_frame(&ctx, &mut app, key_press(key, true, shift));
-            assert_ne!(app.state.modal, ActiveModal::None);
-            run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
-        }
-    }
-
-    #[test]
-    fn headless_viewport_pointer_drag() {
-        let ctx = egui::Context::default();
-        let mut app = PaintApp::new();
-        let screen = Some(egui::Rect::from_min_size(
-            egui::pos2(0.0, 0.0),
-            egui::vec2(1024.0, 768.0),
-        ));
-        let p1 = egui::pos2(260.0, 120.0);
-        let p2 = egui::pos2(275.0, 135.0);
-        run_frame(
-            &ctx,
-            &mut app,
-            egui::RawInput {
-                screen_rect: screen,
-                events: vec![
-                    egui::Event::PointerMoved(p1),
-                    egui::Event::PointerButton {
-                        pos: p1,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                ..Default::default()
-            },
-        );
-        run_frame(
-            &ctx,
-            &mut app,
-            egui::RawInput {
-                screen_rect: screen,
-                events: vec![
-                    egui::Event::PointerMoved(p2),
-                    egui::Event::PointerButton {
-                        pos: p2,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                ..Default::default()
-            },
-        );
-    }
-
-    fn viewport_input(events: Vec<egui::Event>) -> egui::RawInput {
-        egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                egui::vec2(1024.0, 768.0),
-            )),
-            events,
-            ..Default::default()
-        }
-    }
-
-    fn begin_non_square_shift_rect_drag() -> (egui::Context, PaintApp, egui::Pos2) {
-        let ctx = egui::Context::default();
-        let mut app = PaintApp::new();
-        app.state.set_tool(Tool::Rect);
-        let shift = egui::Modifiers::SHIFT;
-        let p1 = egui::pos2(260.0, 120.0);
-        let p2 = egui::pos2(270.0, 124.0);
-        let p3 = egui::pos2(300.0, 134.0);
-        run_frame(
-            &ctx,
-            &mut app,
-            viewport_input(vec![
-                egui::Event::ModifiersChanged(shift),
-                egui::Event::PointerMoved(p1),
-            ]),
-        );
-        run_frame(
-            &ctx,
-            &mut app,
-            viewport_input(vec![egui::Event::PointerButton {
-                pos: p1,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: shift,
-            }]),
-        );
-        run_frame(
-            &ctx,
-            &mut app,
-            viewport_input(vec![egui::Event::PointerMoved(p2)]),
-        );
-        run_frame(
-            &ctx,
-            &mut app,
-            viewport_input(vec![egui::Event::PointerMoved(p3)]),
-        );
-        assert!(app.state.constrain_shapes);
-        assert!(!app.state.canvas.is_dirty());
-        (ctx, app, p3)
-    }
-
-    fn black_pixel_bounds(canvas: &crust_core::Canvas) -> (i32, i32, i32, i32) {
-        let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-        for y in 0..i32::try_from(canvas.height()).unwrap() {
-            for x in 0..i32::try_from(canvas.width()).unwrap() {
-                if canvas.get_pixel(x, y) == Some(Color::BLACK) {
-                    min_x = min_x.min(x);
-                    max_x = max_x.max(x);
-                    min_y = min_y.min(y);
-                    max_y = max_y.max(y);
-                }
-            }
-        }
-        (min_x, min_y, max_x, max_y)
-    }
-
-    #[test]
-    fn headless_viewport_shift_drag_commits_a_square() {
-        let (ctx, mut app, p3) = begin_non_square_shift_rect_drag();
-        run_frame(
-            &ctx,
-            &mut app,
-            viewport_input(vec![egui::Event::PointerButton {
-                pos: p3,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::SHIFT,
-            }]),
-        );
-
-        let (min_x, min_y, max_x, max_y) = black_pixel_bounds(&app.state.canvas);
-        assert!(app.state.canvas.is_dirty());
-        assert!(max_x - min_x >= 10, "rect too small: {min_x}..{max_x}");
-        assert_eq!(max_x - min_x, max_y - min_y);
-
-        run_frame(
-            &ctx,
-            &mut app,
-            viewport_input(vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]),
-        );
-        assert!(!app.state.constrain_shapes);
-    }
-
-    #[test]
-    fn headless_shift_released_after_mouseup_commits_square() {
-        let (ctx, mut app, p3) = begin_non_square_shift_rect_drag();
-        run_frame(
-            &ctx,
-            &mut app,
-            viewport_input(vec![
-                egui::Event::PointerButton {
-                    pos: p3,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::SHIFT,
-                },
-                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
-            ]),
-        );
-
-        let (min_x, min_y, max_x, max_y) = black_pixel_bounds(&app.state.canvas);
-        assert!(app.state.canvas.is_dirty());
-        assert!(max_x - min_x >= 10, "rect too small: {min_x}..{max_x}");
-        assert_eq!(max_x - min_x, max_y - min_y);
-        assert!(!app.state.constrain_shapes);
-    }
-
-    #[test]
-    fn headless_shift_released_before_mouseup_commits_unconstrained() {
-        let (ctx, mut app, p3) = begin_non_square_shift_rect_drag();
-        run_frame(
-            &ctx,
-            &mut app,
-            viewport_input(vec![
-                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
-                egui::Event::PointerButton {
-                    pos: p3,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]),
-        );
-
-        let (min_x, min_y, max_x, max_y) = black_pixel_bounds(&app.state.canvas);
-        assert!(app.state.canvas.is_dirty());
-        assert!(max_x - min_x > max_y - min_y);
-        assert!(!app.state.constrain_shapes);
-    }
-
-    #[test]
-    fn headless_render_modals_confirm_and_cancel() {
-        let ctx = egui::Context::default();
-        let mut app = PaintApp::new();
-
-        app.state.modal = ActiveModal::NewCanvas {
-            width_text: "16".to_owned(),
-            height_text: "16".to_owned(),
-            error: Some("test err".to_owned()),
-        };
-        run_frame(&ctx, &mut app, egui::RawInput::default());
-        run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
-        assert_eq!(app.state.modal, ActiveModal::None);
-        assert_eq!(app.state.canvas.width(), 16);
-
-        app.state.modal = ActiveModal::ResizeCanvas {
-            width_text: "20".to_owned(),
-            height_text: "20".to_owned(),
-            error: Some("resize err".to_owned()),
-        };
-        run_frame(&ctx, &mut app, egui::RawInput::default());
-        run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
-        assert_eq!(app.state.canvas.width(), 20);
-
-        app.state.modal = ActiveModal::OpenPath {
-            path_text: "/nonexistent_crust_test.png".to_owned(),
-            error: Some("err".to_owned()),
-        };
-        run_frame(&ctx, &mut app, egui::RawInput::default());
-        run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
-        assert!(matches!(
-            app.state.modal,
-            ActiveModal::OpenPath { error: Some(_), .. }
-        ));
-        run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
-        assert_eq!(app.state.modal, ActiveModal::None);
-
-        app.state.modal = ActiveModal::SaveAsPath {
-            path_text: String::new(),
-            error: Some("err".to_owned()),
-        };
-        run_frame(&ctx, &mut app, egui::RawInput::default());
-        run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
-        assert!(matches!(
-            app.state.modal,
-            ActiveModal::SaveAsPath { error: Some(_), .. }
-        ));
-        run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
-        assert_eq!(app.state.modal, ActiveModal::None);
-    }
-
-    #[test]
-    fn headless_render_active_selection_and_shortcuts() {
-        let ctx = egui::Context::default();
-        let mut app = PaintApp::new();
-        assert!(app.state.canvas.set_pixel(2, 2, Color::RED));
-        assert!(app.state.canvas.set_pixel(3, 3, Color::BLUE));
-
-        // Select via S shortcut and create selection
-        run_frame(&ctx, &mut app, key_press(egui::Key::S, false, false));
-        assert_eq!(app.state.tool, Tool::Select);
-        app.state
-            .begin_stroke(Point::new(2, 2), PointerButton::Primary);
-        app.state.continue_stroke(Point::new(3, 3));
-        // Frame while marquee drag is active renders dashed outline
-        run_frame(&ctx, &mut app, egui::RawInput::default());
-        app.state.end_stroke();
-        assert!(app.state.selection.is_some());
-
-        // Copy (Ctrl+C), Paste (Ctrl+V), Enter commit, Cut (Ctrl+X), Delete
-        run_frame(&ctx, &mut app, key_press(egui::Key::C, true, false));
-        assert!(app.state.clipboard.is_some());
-        run_frame(&ctx, &mut app, key_press(egui::Key::V, true, false));
-        assert!(app.state.selection.as_ref().unwrap().floating.is_some());
-        // Render frame with floating selection preview and dashed overlay
-        run_frame(&ctx, &mut app, egui::RawInput::default());
-        run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
-        assert!(app.state.selection.is_none());
-        assert_eq!(app.state.canvas.get_pixel(0, 0), Some(Color::RED));
-
-        app.state
-            .begin_stroke(Point::new(0, 0), PointerButton::Primary);
-        app.state.continue_stroke(Point::new(1, 1));
-        app.state.end_stroke();
-        run_frame(&ctx, &mut app, key_press(egui::Key::X, true, false));
-        assert!(app.state.selection.is_none());
-
-        app.state
-            .begin_stroke(Point::new(2, 2), PointerButton::Primary);
-        app.state.continue_stroke(Point::new(3, 3));
-        app.state.end_stroke();
-        run_frame(&ctx, &mut app, key_press(egui::Key::Delete, false, false));
-        assert!(app.state.selection.is_none());
-    }
-
-    #[test]
-    fn headless_forge_theme_is_applied() {
-        let ctx = egui::Context::default();
-        let mut app = PaintApp::new_with_ctx(&ctx);
-        assert!(app.theme_applied);
-        run_frame(&ctx, &mut app, egui::RawInput::default());
-
-        let style = ctx.global_style();
-        assert!(style.visuals.dark_mode);
-        assert_eq!(style.visuals.panel_fill, crate::theme::GROUND);
-        assert_eq!(style.visuals.window_fill, crate::theme::PANEL);
-        assert_eq!(style.visuals.extreme_bg_color, crate::theme::VIEWPORT);
-        assert_eq!(style.visuals.selection.bg_fill, crate::theme::ACCENT_CORAL);
-        assert_eq!(style.visuals.window_shadow, egui::Shadow::NONE);
-        assert_eq!(style.visuals.popup_shadow, egui::Shadow::NONE);
-        assert!(style.animation_time.abs() < f32::EPSILON);
-
-        let ctx_lazy = egui::Context::default();
-        let mut lazy_app = PaintApp::new();
-        assert!(!lazy_app.theme_applied);
-        run_frame(&ctx_lazy, &mut lazy_app, egui::RawInput::default());
-        assert!(lazy_app.theme_applied);
-        assert_eq!(
-            ctx_lazy.global_style().visuals.panel_fill,
-            crate::theme::GROUND
-        );
-    }
-
-    fn close_request_input() -> egui::RawInput {
-        let mut input = egui::RawInput::default();
-        input
-            .viewports
-            .entry(egui::ViewportId::ROOT)
-            .or_default()
-            .events
-            .push(egui::ViewportEvent::Close);
-        input
-    }
-
-    fn run_frame_commands(
-        ctx: &egui::Context,
-        app: &mut PaintApp,
-        input: egui::RawInput,
-    ) -> Vec<egui::ViewportCommand> {
-        let mut output = ctx.run_ui(input, |ui| app.render_ui(ui));
-        output.textures_delta.clear();
-        output
-            .viewport_output
-            .get(&egui::ViewportId::ROOT)
-            .map(|v| v.commands.clone())
-            .unwrap_or_default()
-    }
-
-    #[test]
-    fn headless_viewport_close_interception_and_confirm_unsaved() {
-        // Clean canvas allows close immediately without opening ConfirmUnsaved
-        let clean_ctx = egui::Context::default();
-        let mut clean_app = PaintApp::new();
-        let clean_cmds = run_frame_commands(&clean_ctx, &mut clean_app, close_request_input());
-        assert!(clean_app.state.should_quit);
-        assert_eq!(clean_app.state.modal, ActiveModal::None);
-        assert!(clean_cmds.contains(&egui::ViewportCommand::Close));
-        assert!(!clean_cmds.contains(&egui::ViewportCommand::CancelClose));
-
-        // Dirty canvas cancels OS close and prompts ConfirmUnsaved { Quit }
-        let ctx = egui::Context::default();
-        let mut app = PaintApp::new();
-        app.state
-            .begin_stroke(Point::new(1, 1), PointerButton::Primary);
-        app.state.end_stroke();
-        assert!(app.state.canvas.is_dirty());
-
-        let dirty_cmds = run_frame_commands(&ctx, &mut app, close_request_input());
-        assert!(dirty_cmds.contains(&egui::ViewportCommand::CancelClose));
-        assert!(!dirty_cmds.contains(&egui::ViewportCommand::Close));
-        assert!(!app.state.should_quit);
-        assert_eq!(
-            app.state.modal,
-            ActiveModal::ConfirmUnsaved {
-                action: PendingAction::Quit
-            }
-        );
-        assert_eq!(app.last_modal_kind, OpenModalKind::ConfirmUnsaved);
-
-        // Escape cancels ConfirmUnsaved
-        run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
-        assert_eq!(app.state.modal, ActiveModal::None);
-        assert_eq!(app.last_modal_kind, OpenModalKind::None);
-        assert!(!app.state.should_quit);
-
-        // Ctrl+N on dirty untitled canvas -> ConfirmUnsaved -> Enter -> SaveAsPath tracks variant
-        run_frame(&ctx, &mut app, key_press(egui::Key::N, true, false));
-        assert_eq!(
-            app.state.modal,
-            ActiveModal::ConfirmUnsaved {
-                action: PendingAction::NewCanvas
-            }
-        );
-        run_frame(&ctx, &mut app, key_press(egui::Key::Enter, false, false));
-        assert!(matches!(app.state.modal, ActiveModal::SaveAsPath { .. }));
-        assert_eq!(app.state.pending_after_save, Some(PendingAction::NewCanvas));
-        run_frame(&ctx, &mut app, egui::RawInput::default());
-        assert_eq!(app.last_modal_kind, OpenModalKind::SaveAsPath);
-    }
-}
+mod tests;
