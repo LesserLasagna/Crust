@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+top=$(cd "$(dirname "$0")/.." && pwd)
+real_cargo=$(command -v cargo)
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+mkdir -p "$tmp/tree/scripts" "$tmp/tree/src" "$tmp/bin" "$tmp/target"
+cp "$top/scripts/gate" "$tmp/tree/scripts/gate"
+chmod +x "$tmp/tree/scripts/gate"
+
+cat >"$tmp/tree/Cargo.toml" <<'EOF'
+[package]
+name = "xtask"
+version = "0.0.0"
+edition = "2021"
+EOF
+
+cat >"$tmp/cargo-source" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+argv_log=$(dirname "$0")/../cargo-args
+printf '%q ' "$@" >>"$argv_log"
+printf '\n' >>"$argv_log"
+case "$1" in
+  metadata)
+    [ ! -f "$(dirname "$0")/../fail-metadata" ] || exit 1
+    exec "$REAL_CARGO" "$@"
+    ;;
+  clean) exec "$REAL_CARGO" "$@" ;;
+  xtask)
+    if [ "$2" = check ]; then
+      exec "$REAL_CARGO" run --quiet --locked --offline -- check
+    fi
+    ;;
+esac
+EOF
+cp "$tmp/cargo-source" "$tmp/bin/cargo"
+chmod +x "$tmp/bin/cargo"
+cat >"$tmp/tool-source" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+argv_log=$(dirname "$0")/../tool-args
+printf '%q ' "${0##*/}" "$@" >>"$argv_log"
+printf '\n' >>"$argv_log"
+EOF
+for tool in rustfmt cargo-clippy cargo-nextest cargo-llvm-cov rustdoc \
+  taplo typos editorconfig-checker gitleaks cargo-deny cargo-machete \
+  shellcheck actionlint hadolint; do
+  cp "$tmp/tool-source" "$tmp/bin/$tool"
+  chmod +x "$tmp/bin/$tool"
+done
+
+export REAL_CARGO=$real_cargo CARGO_TARGET_DIR=$tmp/target
+unset GATE_LOCKED GATE_SNAPSHOT GATE_REPORTS_DIR GATE_KEEP_GOING
+
+fail() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+seed_stale_binary() {
+  local old=$1 current=$2 status=0
+  printf 'fn main() { std::process::exit(%s); }\n' "$old" >"$tmp/tree/src/main.rs"
+  (cd "$tmp/tree" && timeout 20 "$real_cargo" build --quiet --offline)
+  printf 'fn main() { std::process::exit(%s); }\n' "$current" >"$tmp/tree/src/main.rs"
+  touch -t 200001010000 "$tmp/tree/src/main.rs"
+  (cd "$tmp/tree" && timeout 20 "$real_cargo" run --quiet --locked --offline) || status=$?
+  [ "$status" -eq "$old" ] || fail 'fixture did not reproduce a stale Cargo executable'
+}
+
+run_gate() {
+  PATH="$tmp/bin:$PATH" timeout 30 "$tmp/tree/scripts/gate" "$@"
+}
+
+seed_stale_binary 1 0
+status=0
+run_gate full >"$tmp/false-failure.log" 2>&1 || status=$?
+if [ "$status" -ne 0 ]; then
+  while IFS= read -r line; do printf '%s\n' "$line" >&2; done <"$tmp/false-failure.log"
+  printf 'FAIL: valid current source rejected using stale executable (exit %s)\n' "$status" >&2
+  exit 1
+fi
+grep -q 'gate: PASSED, every step ran' "$tmp/false-failure.log" \
+  || fail 'full gate did not report every step'
+grep -q '^clean --locked --offline -p xtask ' "$tmp/cargo-args" \
+  || fail 'full gate did not clean the workspace crate'
+grep -q '^taplo fmt --check ' "$tmp/tool-args" \
+  || fail 'gate did not invoke the formatter with its expected arguments'
+printf 'PASS: stale failure cannot reject valid source\n'
+
+seed_stale_binary 0 1
+status=0
+run_gate full >"$tmp/false-pass.log" 2>&1 || status=$?
+[ "$status" -eq 1 ] || fail 'invalid current source accepted using stale executable'
+grep -q 'gate: FAILED: repo-checks' "$tmp/false-pass.log" \
+  || fail 'invalid source did not fail repository checks'
+printf 'PASS: stale success cannot accept invalid source\n'
+
+status=0
+: >"$tmp/cargo-args"
+timeout 10 flock -w 2 "$tmp/target/.gate.lock" env GATE_LOCK_WAIT=0 \
+  PATH="$tmp/bin:$PATH" timeout 5 "$tmp/tree/scripts/gate" full \
+  >"$tmp/locked.log" 2>&1 || status=$?
+[ "$status" -eq 1 ] || fail 'full gate did not respect another target lock'
+if grep -q '==> gate:' "$tmp/locked.log"; then
+  fail 'full gate ran checks while another invocation held the target lock'
+fi
+[ ! -s "$tmp/cargo-args" ] || fail 'locked gate invoked Cargo before acquiring its lock'
+printf 'PASS: full gate waits for the shared target lock\n'
+
+status=0
+timeout 10 flock -w 2 "$tmp/target/.gate.lock" env GATE_LOCK_WAIT=0 \
+  PATH="$tmp/bin:$PATH" timeout 5 "$tmp/tree/scripts/gate" check \
+  >"$tmp/check-locked.log" 2>&1 || status=$?
+[ "$status" -eq 1 ] || fail 'fast check did not respect another target lock'
+if grep -q '==> gate:' "$tmp/check-locked.log"; then
+  fail 'fast check ran while another invocation held the target lock'
+fi
+printf 'PASS: fast checks cannot modify a locked full-gate target\n'
+
+seed_stale_binary 1 0
+status=0
+: >"$tmp/cargo-args"
+run_gate check >"$tmp/incremental.log" 2>&1 || status=$?
+[ "$status" -eq 1 ] || fail 'non-snapshot fast check unexpectedly rebuilt cached workspace crates'
+if grep -q '^clean ' "$tmp/cargo-args"; then
+  fail 'incremental fast check invoked workspace cleanup'
+fi
+GATE_SNAPSHOT=1 run_gate check >"$tmp/snapshot.log" 2>&1 \
+  || fail 'snapshot fast check did not rebuild workspace crates'
+printf 'PASS: incremental and snapshot fast checks retain their behavior\n'
+
+touch "$tmp/fail-metadata"
+status=0
+run_gate full >"$tmp/metadata-failure.log" 2>&1 || status=$?
+[ "$status" -eq 1 ] || fail 'metadata failure did not fail the full gate'
+grep -q 'gate: FAILED: clean-local' "$tmp/metadata-failure.log" \
+  || fail 'workspace discovery failure was not reported as failed cleanup'
+printf 'PASS: failed workspace discovery cannot silently skip cleanup\n'

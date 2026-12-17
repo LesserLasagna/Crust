@@ -25,9 +25,8 @@
 #   GATE_REPORTS_DIR   where the reports go (default <target>/gate-reports):
 #                      junit.xml, lcov.info, coverage.txt, timings.tsv and,
 #                      in full mode, summary.md
-#   GATE_SNAPSHOT=1    the tree is an export (hooks, CI): serialize on the
-#                      target directory's lock and rebuild the workspace's own
-#                      crates, so another tree's build is never taken as fresh
+#   GATE_SNAPSHOT=1    also rebuild workspace crates in check mode (exports
+#                      used by hooks and CI); full mode always rebuilds them
 #
 # Runs where the tools are: inside the dev container, or on the host through
 # scripts/in-container. scripts/preflight.sh checks the tools first.
@@ -54,7 +53,7 @@ esac
 
 # One gate at a time per target directory: the hooks of several worktrees
 # share one cache volume, and cargo judges a local crate fresh by mtime.
-if [ "${GATE_SNAPSHOT:-0}" = 1 ] && [ -z "${GATE_LOCKED:-}" ]; then
+if [ -z "${GATE_LOCKED:-}" ]; then
   mkdir -p "$target"
   export GATE_LOCKED=1
   exec flock -w "${GATE_LOCK_WAIT:-1800}" "$target/.gate.lock" "$0" "$@"
@@ -156,12 +155,13 @@ has_lib() {
       >/dev/null
 }
 
-# Rebuild the workspace's own crates (GATE_SNAPSHOT): never its dependencies.
+# Only workspace artifacts are untrusted; dependency builds remain reusable.
 clean_local() {
-  local name
+  local name packages
+  packages=$(cargo metadata --locked --offline --no-deps --format-version 1 | jq -r '.packages[].name') || return
   while IFS= read -r name; do
     cargo clean --locked --offline -p "$name" || return
-  done < <(cargo metadata --locked --offline --no-deps --format-version 1 | jq -r '.packages[].name')
+  done <<<"$packages"
   cargo llvm-cov clean --workspace
 }
 
@@ -200,7 +200,7 @@ gitleaks_args=(dir . --redact --no-banner --exit-code 1)
 mapfile -d '' shells < <(shell_files)
 mapfile -d '' docker_files < <(dockerfiles)
 
-if [ "${GATE_SNAPSHOT:-0}" = 1 ]; then
+if [ "$mode" = full ] || [ "${GATE_SNAPSHOT:-0}" = 1 ]; then
   step clean-local cargo cargo-llvm-cov jq -- clean_local
 fi
 
