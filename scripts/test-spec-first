@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Offline, deterministic test suite for scripts/check-spec-first.
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+checker="$repo_root/scripts/check-spec-first"
+
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+# 1. --help exits 0 and bad subcommand exits 2.
+help_out=$("$checker" --help)
+case "$help_out" in
+  *"check-spec-first"*) ;;
+  *) fail "--help output missing usage" ;;
+esac
+
+bad_rc=0
+"$checker" bogus >/dev/null 2>&1 || bad_rc=$?
+[ "$bad_rc" -eq 2 ] || fail "bogus subcommand returned $bad_rc, expected 2"
+
+# 2. Real repository specs pass cross-specs cleanly.
+"$checker" cross-specs --root "$repo_root" >/dev/null \
+  || fail "real repository cross-specs failed"
+
+# Fixture helper: builds minimal two-capability spec tree under a root dir.
+setup_fixture_specs() {
+  local root=$1
+  mkdir -p "$root/openspec/specs/cap-a" "$root/openspec/specs/cap-b"
+  cat >"$root/openspec/specs/cap-a/spec.md" <<'EOF'
+# cap-a Specification
+
+## Requirements
+
+### Requirement: Alpha Behavior
+`cap-a` SHALL perform alpha cleanly.
+
+#### Scenario: Alpha works
+- GIVEN alpha input
+- WHEN alpha runs
+- THEN alpha succeeds
+EOF
+
+  cat >"$root/openspec/specs/cap-b/spec.md" <<'EOF'
+# cap-b Specification
+
+## Requirements
+
+### Requirement: Beta Behavior
+`cap-b` SHALL perform beta cleanly.
+
+#### Scenario: Beta works
+- GIVEN beta input
+- WHEN beta runs
+- THEN beta succeeds
+EOF
+}
+
+# 3. cross-specs rejects duplicate requirement titles across capabilities.
+dup_root="$tmp/dup"
+setup_fixture_specs "$dup_root"
+cat >>"$dup_root/openspec/specs/cap-b/spec.md" <<'EOF'
+
+### Requirement: Alpha Behavior
+`cap-b` SHALL duplicate alpha.
+
+#### Scenario: Duplicate
+- GIVEN duplicate
+- WHEN checked
+- THEN fails
+EOF
+
+dup_rc=0
+"$checker" cross-specs --root "$dup_root" >/dev/null 2>"$tmp/dup.err" || dup_rc=$?
+[ "$dup_rc" -eq 1 ] || fail "duplicate cross-spec returned $dup_rc, expected 1"
+grep -q "duplicate requirement title 'Alpha Behavior'" "$tmp/dup.err" \
+  || fail "missing duplicate requirement diagnostic"
+
+# 4a. cross-specs --change rejects missing Cross-Spec Impact section.
+chg_root="$tmp/chg"
+setup_fixture_specs "$chg_root"
+mkdir -p "$chg_root/openspec/changes/my-change/specs/cap-a"
+printf '## Why\nAdd feature.\n' >"$chg_root/openspec/changes/my-change/proposal.md"
+cat >"$chg_root/openspec/changes/my-change/specs/cap-a/spec.md" <<'EOF'
+## ADDED Requirements
+
+### Requirement: Gamma Addition
+`cap-a` SHALL add gamma cleanly.
+
+#### Scenario: Gamma works
+- GIVEN gamma
+- WHEN gamma runs
+- THEN gamma passes
+EOF
+
+impact_rc=0
+"$checker" cross-specs --root "$chg_root" --change my-change >/dev/null 2>"$tmp/impact.err" \
+  || impact_rc=$?
+[ "$impact_rc" -eq 1 ] || fail "missing Cross-Spec Impact returned $impact_rc, expected 1"
+grep -q 'Cross-Spec Impact' "$tmp/impact.err" \
+  || fail "missing Cross-Spec Impact diagnostic"
+
+# 4b. cross-specs --change rejects dangling MODIFIED and colliding ADDED targets.
+printf '## Why\nAdd.\n\n## Cross-Spec Impact\nChecked against cap-a and cap-b.\n' \
+  >"$chg_root/openspec/changes/my-change/proposal.md"
+cat >"$chg_root/openspec/changes/my-change/specs/cap-a/spec.md" <<'EOF'
+## MODIFIED Requirements
+
+### Requirement: Missing Requirement
+`cap-a` SHALL fail when dangling.
+
+## ADDED Requirements
+
+### Requirement: Beta Behavior
+`cap-a` SHALL collide with cap-b.
+EOF
+
+conflict_rc=0
+"$checker" cross-specs --root "$chg_root" --change my-change >/dev/null 2>"$tmp/conflict.err" \
+  || conflict_rc=$?
+[ "$conflict_rc" -eq 1 ] || fail "dangling/colliding delta returned $conflict_rc, expected 1"
+grep -q "dangling MODIFIED requirement 'Missing Requirement'" "$tmp/conflict.err" \
+  || fail "missing dangling MODIFIED diagnostic"
+grep -q "collides with 'Beta Behavior'" "$tmp/conflict.err" \
+  || fail "missing cross-spec collision diagnostic"
+
+# 5. cross-specs --change passes when Cross-Spec Impact + deltas are valid and conflict-free.
+cat >"$chg_root/openspec/changes/my-change/specs/cap-a/spec.md" <<'EOF'
+## MODIFIED Requirements
+
+### Requirement: Alpha Behavior
+`cap-a` SHALL perform updated alpha cleanly.
+
+## ADDED Requirements
+
+### Requirement: Gamma Addition
+`cap-a` SHALL add gamma without conflicts.
+EOF
+
+"$checker" cross-specs --root "$chg_root" --change my-change >/dev/null \
+  || fail "valid change failed cross-specs"
+
+# 6. pr-diff enforces OpenSpec updates for governed code changes.
+printf 'crates/crust-app/src/app.rs\ncrates/crust-app/tests/gui.rs\n' >"$tmp/diff-no-spec.txt"
+pr_fail_rc=0
+"$checker" pr-diff --root "$repo_root" --files-file "$tmp/diff-no-spec.txt" \
+  >/dev/null 2>"$tmp/pr-fail.err" || pr_fail_rc=$?
+[ "$pr_fail_rc" -eq 1 ] || fail "pr-diff without spec returned $pr_fail_rc, expected 1"
+grep -q 'crates/crust-app/src/app.rs' "$tmp/pr-fail.err" \
+  || fail "pr-diff failure did not name un-specced file"
+
+printf 'crates/crust-app/src/app.rs\nopenspec/specs/paint-ui/spec.md\n' >"$tmp/diff-with-spec.txt"
+"$checker" pr-diff --root "$repo_root" --files-file "$tmp/diff-with-spec.txt" >/dev/null \
+  || fail "pr-diff with living spec failed"
+
+printf 'crates/crust-core/src/tools.rs\nopenspec/changes/new-tool/specs/canvas-core/spec.md\n' \
+  >"$tmp/diff-with-delta.txt"
+"$checker" pr-diff --root "$repo_root" --files-file "$tmp/diff-with-delta.txt" >/dev/null \
+  || fail "pr-diff with active change delta failed"
+
+printf 'README.md\ndocs/qa.md\n' >"$tmp/diff-docs-only.txt"
+"$checker" pr-diff --root "$repo_root" --files-file "$tmp/diff-docs-only.txt" >/dev/null \
+  || fail "pr-diff failed on docs-only change"
+
+printf 'test-spec-first: PASSED\n'
