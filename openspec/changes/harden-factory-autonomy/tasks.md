@@ -61,27 +61,34 @@
 
 ## Verification evidence
 
-- Offline pipeline CLI: 39 tests passed in each of five repetitions (195 cases).
-  Coverage includes concurrent same-issue and repository-wide admission,
-  inherited issue/repository locks, audited WIP=1 closeout, the real jq scan
-  bound, sequential identifiers beyond WI-999, and terminal replay.
-- Python factory suite: 85 tests, 84 passed and one opt-in container smoke
-  skipped in the default run. Review regressions cover trusted launchers and
-  gate controls, base-bound review, recovered delivery markers, partial
-  score/handoff transitions, strict standalone done validation, closeout audit
-  retry, stored gh authentication, and persisted scorer encoding limits.
-  The opt-in real-container smoke passed separately with
-  `FACTORY_REAL_WORKER_SMOKE=1`, without a model request.
-- The merged literal manifest accepts folded text, WIP=1, ready-by-default
-  PRs, and the independent review gate; regression fixtures reject unsupported
-  fields, folded indentation, parallel delivery, and draft defaults.
-- Five owned-process cancellation/deadline cases ran five times: all 25 passed.
-- The persisted revision-budget loop, total-deadline, standalone worker
-  cancellation, and inherited-lock cases ran five more times with the pipeline
-  suite after the latest review fixes: every run passed.
-- Full pinned-container gate printed `gate: PASSED, every step ran`; Rust tests
-  all 224 passed and line coverage was 96.15%, above the unchanged 90% floor.
-- Strict OpenSpec validation and `scripts/factory-intake harden-factory-autonomy`
-  passed.
+- Final Python factory suite: 91 tests, 90 passed and one opt-in real-container
+  worker smoke skipped. The suite completed in 203.708 seconds. An initial
+  120-second outer command deadline was insufficient; the verbose bounded run
+  completed, as did the final run after all source changes.
+- Offline pipeline CLI: all 39 tests passed in each of five repetitions
+  (195 cases), including exactly one WIP scan for an unstaged run and the
+  occupied-slot no-project-mutation guarantee.
+- Eight process, cancellation, timeout, inherited-lock, total-deadline and
+  persisted-revision-budget cases passed in each of five repetitions
+  (40 cases). These include a real pidfd at descriptor 1024 or higher.
+- The readiness CLI passed real pinned-image preflight using disposable
+  dependency/build caches and reports. The only required blocker remained
+  worker-inference-isolation; no authenticated model request was made.
+- The pinned Droid action's lifecycle, same-head planner, identical-diff guard
+  and security reuse predicate reproduced the retarget skip before the exact
+  workflow patch and passed afterward. The harness also preserves ordinary
+  synchronize reuse. The upstream Bun suite was not run because Bun is not
+  provisioned locally; no runtime installation repair was attempted.
+- Workflow governance tests passed, including rejection of unpinned, missing,
+  unrelated, late and other-event-only local reviewer checkouts.
+- After integrating current main, the full pinned-container gate printed
+  `gate: PASSED, every step ran`: all 251 Rust tests passed and line coverage
+  was 95.27%, above the unchanged 90% floor.
+- `scripts/test-spec-first`, cross-spec consistency (10 specs, 69 requirements),
+  strict OpenSpec validation (11 items), and
+  `scripts/factory-intake harden-factory-autonomy` passed after integration.
+- The earlier opt-in real-container worker smoke passed separately with
+  `FACTORY_REAL_WORKER_SMOKE=1`, without a model request. This final default
+  suite did not repeat that optional smoke.
 - Task 9.4 is not run. Offline delivery fakes and real-container isolation do
   not establish actual inference, hosted review, or two-PR delivery acceptance.
