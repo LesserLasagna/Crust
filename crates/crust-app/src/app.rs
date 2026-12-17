@@ -185,107 +185,114 @@ impl PaintApp {
         }
     }
 
+    fn ctrl_g_pressed(i: &egui::InputState) -> bool {
+        (i.modifiers.command && i.key_pressed(egui::Key::G))
+            || i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::G,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if modifiers.command
+                )
+            })
+    }
+
+    fn shortcut_from_input(
+        &self,
+        i: &egui::InputState,
+        text_focus: bool,
+        text_edit_focused: bool,
+    ) -> Option<ShortcutCommand> {
+        if i.key_pressed(egui::Key::Escape) {
+            return Some(ShortcutCommand::CancelOrCloseModal);
+        }
+        if self.state.modal != ActiveModal::None {
+            return None;
+        }
+        let ctrl = i.modifiers.command;
+        let shift = i.modifiers.shift;
+        if !text_edit_focused && Self::ctrl_g_pressed(i) {
+            return Some(ShortcutCommand::TogglePixelGrid);
+        }
+        if text_focus {
+            if self.state.text_entry.is_some() && ctrl && i.key_pressed(egui::Key::S) {
+                return Some(if shift {
+                    ShortcutCommand::SaveAs
+                } else {
+                    ShortcutCommand::Save
+                });
+            }
+            return None;
+        }
+        if let Some(clip_cmd) = i.events.iter().find_map(|event| match event {
+            egui::Event::Cut => Some(ShortcutCommand::Cut),
+            egui::Event::Copy => Some(ShortcutCommand::Copy),
+            egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some(ShortcutCommand::Paste),
+            _ => None,
+        }) {
+            return Some(clip_cmd);
+        }
+        if ctrl {
+            return Self::command_shortcut(i, shift);
+        }
+        if let Some(tool) = pixel_icons::TOOL_BINDINGS
+            .iter()
+            .find_map(|&(tool, key, _)| i.key_pressed(key).then_some(tool))
+        {
+            return Some(ShortcutCommand::SelectTool(tool));
+        }
+        if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
+            Some(ShortcutCommand::DeleteSelection)
+        } else if i.key_pressed(egui::Key::Enter) {
+            Some(ShortcutCommand::ConfirmSelection)
+        } else if i.key_pressed(egui::Key::OpenBracket) {
+            Some(ShortcutCommand::DecreaseBrushSize)
+        } else if i.key_pressed(egui::Key::CloseBracket) {
+            Some(ShortcutCommand::IncreaseBrushSize)
+        } else {
+            None
+        }
+    }
+
+    fn command_shortcut(i: &egui::InputState, shift: bool) -> Option<ShortcutCommand> {
+        if shift && i.key_pressed(egui::Key::Z) {
+            return Some(ShortcutCommand::Redo);
+        }
+        if shift && i.key_pressed(egui::Key::S) {
+            return Some(ShortcutCommand::SaveAs);
+        }
+        [
+            (egui::Key::Z, ShortcutCommand::Undo),
+            (egui::Key::Y, ShortcutCommand::Redo),
+            (egui::Key::S, ShortcutCommand::Save),
+            (egui::Key::O, ShortcutCommand::Open),
+            (egui::Key::N, ShortcutCommand::New),
+            (egui::Key::X, ShortcutCommand::Cut),
+            (egui::Key::C, ShortcutCommand::Copy),
+            (egui::Key::V, ShortcutCommand::Paste),
+            (egui::Key::Equals, ShortcutCommand::ZoomIn),
+            (egui::Key::Plus, ShortcutCommand::ZoomIn),
+            (egui::Key::Minus, ShortcutCommand::ZoomOut),
+            (egui::Key::Num0, ShortcutCommand::ResetZoom),
+        ]
+        .into_iter()
+        .find_map(|(key, cmd)| i.key_pressed(key).then_some(cmd))
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        let modal_open = self.state.modal != ActiveModal::None;
         let text_focus = ctx.egui_wants_keyboard_input();
-        let text_entry_open = self.state.text_entry.is_some();
+        let text_edit_focused = ctx.text_edit_focused();
 
         if text_focus {
             self.forward_text_clipboard_events(ctx);
         }
 
-        let cmd = ctx.input(|i| {
-            if i.key_pressed(egui::Key::Escape) {
-                return Some(ShortcutCommand::CancelOrCloseModal);
-            }
-            if modal_open {
-                return None;
-            }
-            let ctrl = i.modifiers.command;
-            let shift = i.modifiers.shift;
-            if text_focus {
-                if text_entry_open && ctrl && i.key_pressed(egui::Key::S) {
-                    return Some(if shift {
-                        ShortcutCommand::SaveAs
-                    } else {
-                        ShortcutCommand::Save
-                    });
-                }
-                return None;
-            }
-            if let Some(clip_cmd) = i.events.iter().find_map(|event| match event {
-                egui::Event::Cut => Some(ShortcutCommand::Cut),
-                egui::Event::Copy => Some(ShortcutCommand::Copy),
-                egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some(ShortcutCommand::Paste),
-                _ => None,
-            }) {
-                return Some(clip_cmd);
-            }
-            if ctrl && shift && i.key_pressed(egui::Key::Z) {
-                return Some(ShortcutCommand::Redo);
-            }
-            if ctrl && shift && i.key_pressed(egui::Key::S) {
-                return Some(ShortcutCommand::SaveAs);
-            }
-            if ctrl {
-                if i.key_pressed(egui::Key::Z) {
-                    return Some(ShortcutCommand::Undo);
-                }
-                if i.key_pressed(egui::Key::Y) {
-                    return Some(ShortcutCommand::Redo);
-                }
-                if i.key_pressed(egui::Key::S) {
-                    return Some(ShortcutCommand::Save);
-                }
-                if i.key_pressed(egui::Key::O) {
-                    return Some(ShortcutCommand::Open);
-                }
-                if i.key_pressed(egui::Key::N) {
-                    return Some(ShortcutCommand::New);
-                }
-                if i.key_pressed(egui::Key::X) {
-                    return Some(ShortcutCommand::Cut);
-                }
-                if i.key_pressed(egui::Key::C) {
-                    return Some(ShortcutCommand::Copy);
-                }
-                if i.key_pressed(egui::Key::V) {
-                    return Some(ShortcutCommand::Paste);
-                }
-                if i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus) {
-                    return Some(ShortcutCommand::ZoomIn);
-                }
-                if i.key_pressed(egui::Key::Minus) {
-                    return Some(ShortcutCommand::ZoomOut);
-                }
-                if i.key_pressed(egui::Key::Num0) {
-                    return Some(ShortcutCommand::ResetZoom);
-                }
-                if i.key_pressed(egui::Key::G) {
-                    return Some(ShortcutCommand::TogglePixelGrid);
-                }
-                return None;
-            }
-
-            if let Some(tool) = pixel_icons::TOOL_BINDINGS
-                .iter()
-                .find_map(|&(tool, key, _)| i.key_pressed(key).then_some(tool))
-            {
-                return Some(ShortcutCommand::SelectTool(tool));
-            }
-            if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
-                Some(ShortcutCommand::DeleteSelection)
-            } else if i.key_pressed(egui::Key::Enter) {
-                Some(ShortcutCommand::ConfirmSelection)
-            } else if i.key_pressed(egui::Key::OpenBracket) {
-                Some(ShortcutCommand::DecreaseBrushSize)
-            } else if i.key_pressed(egui::Key::CloseBracket) {
-                Some(ShortcutCommand::IncreaseBrushSize)
-            } else {
-                None
-            }
-        });
+        let cmd = ctx.input(|i| self.shortcut_from_input(i, text_focus, text_edit_focused));
 
         if let Some(command) = cmd {
             self.state.handle_shortcut(command);

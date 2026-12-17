@@ -542,6 +542,47 @@ fn headless_ctrl_g_toggles_the_grid_drawn_only_at_high_zoom() {
     assert_eq!(grid_line_count(&ctx, &mut app), 0);
 }
 
+#[test]
+fn headless_ctrl_g_with_early_ctrl_release_toggles_grid_without_selecting_fill() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    assert!(app.state.canvas.set_pixel(2, 2, Color::RED));
+    run_frame(&ctx, &mut app, key_press(egui::Key::S, false, false));
+    app.state
+        .begin_stroke(Point::new(2, 2), PointerButton::Primary);
+    app.state.continue_stroke(Point::new(2, 2));
+    app.state.end_stroke();
+    run_frame(&ctx, &mut app, key_press(egui::Key::C, true, false));
+    run_frame(&ctx, &mut app, key_press(egui::Key::V, true, false));
+    assert_eq!(app.state.tool, Tool::Select);
+    assert!(app.state.selection.as_ref().unwrap().floating.is_some());
+
+    let command_modifiers = egui::Modifiers {
+        ctrl: true,
+        command: true,
+        ..Default::default()
+    };
+    let early_release_frame = egui::RawInput {
+        events: vec![
+            egui::Event::ModifiersChanged(command_modifiers),
+            egui::Event::Key {
+                key: egui::Key::G,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: command_modifiers,
+            },
+            egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+        ],
+        ..Default::default()
+    };
+    run_frame(&ctx, &mut app, early_release_frame);
+
+    assert!(app.state.show_pixel_grid);
+    assert_eq!(app.state.tool, Tool::Select);
+    assert!(app.state.selection.as_ref().unwrap().floating.is_some());
+}
+
 fn run_frame_shapes(
     ctx: &egui::Context,
     app: &mut PaintApp,

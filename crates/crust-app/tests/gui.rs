@@ -625,3 +625,28 @@ fn view_menu_and_ctrl_g_toggle_the_pixel_grid() {
     harness.run();
     assert!(harness.query_by_label("Pixel grid on").is_none());
 }
+
+#[test]
+fn ctrl_g_toggles_pixel_grid_while_non_text_button_has_focus() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    for _ in 0..20 {
+        harness.key_press(Key::Tab);
+        harness.run();
+        if harness.get_by_label("Saved").is_focused() {
+            break;
+        }
+    }
+    assert!(
+        harness.get_by_label("Saved").is_focused(),
+        "Tab should reach top-bar Saved button"
+    );
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::G);
+    harness.run();
+    harness.get_by_label("Pixel grid on");
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::G);
+    harness.run();
+    harness.get_by_label("Pixel grid off");
+}
