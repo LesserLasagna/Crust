@@ -4,6 +4,12 @@
 
 Defines Crust's minimal desktop Paint interface built on pure-Rust `eframe` (`glow`/`x11`/`wayland`) with headless-testable state in `PaintAppState`.
 
+## Surface Parity
+
+- Desktop GUI: renders the pixel viewport, toolboxes, menus, modals, and Forge-over-Nocturne hover highlights in `crust-app`.
+- CLI/OpenAPI/MCP: shares canvas, tool, selection, transform, history, and view mutations via `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp`.
+- `gui-only:` menu hover and widget visual styling only affect desktop widget rendering and have no document-state or CLI/OpenAPI surface.
+
 ## Requirements
 
 ### Requirement: Headless-Testable Application State Separation
@@ -244,3 +250,11 @@ Defines Crust's minimal desktop Paint interface built on pure-Rust `eframe` (`gl
 - GIVEN an empty or unavailable OS image clipboard
 - WHEN `Paste` is triggered
 - THEN `crust-app` falls back to the in-app clipboard if present, or leaves the canvas unmodified with a non-failing status message
+
+### Requirement: Menu Bar and Dropdown Item Hover Highlight
+`crust-app` SHALL highlight hovered menu bar headers and dropdown menu items with `SURFACE_HOVER` (`#3a415c`, distinct from `GROUND` and `PANEL`), an `ACCENT_LAVENDER` hover stroke, and `TEXT` foreground, and render active `widgets.open` headers with `SURFACE_HOVER` weak fill and `ACCENT_LAVENDER` border.
+
+#### Scenario: Hovered and open menu widgets visibly contrast with menu bar and dropdown surfaces
+- GIVEN `forge_visuals()` applied to the `crust-app` `egui::Context`
+- WHEN inspecting `widgets.hovered` and `widgets.open` alongside `GROUND` (`#202538`) and `PANEL` (`#292f44`)
+- THEN `SURFACE_HOVER` differs from both `GROUND` and `PANEL`, `widgets.hovered.weak_bg_fill` and `widgets.hovered.bg_fill` equal `SURFACE_HOVER` with `ACCENT_LAVENDER` stroke and `TEXT` foreground, and `widgets.open` uses `SURFACE_HOVER` weak fill and `ACCENT_LAVENDER` stroke

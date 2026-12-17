@@ -288,8 +288,27 @@ impl PaintApp {
         }
     }
 
+    fn menu_button(ui: &mut egui::Ui, label: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+        let popup_key = ui.scope_id().with(("crust_menu_popup_id", label));
+        let is_open = ui
+            .data(|d| d.get_temp::<egui::Id>(popup_key))
+            .is_some_and(|popup_id| egui::Popup::is_id_open(ui.ctx(), popup_id));
+        let mut button = egui::Button::new(label);
+        if is_open {
+            button = button.fill(theme::SURFACE_HOVER).stroke(egui::Stroke::new(
+                theme::HAIRLINE_WIDTH,
+                theme::ACCENT_LAVENDER,
+            ));
+        }
+        let (resp, _) = egui::containers::menu::MenuButton::from_button(button)
+            .config(egui::containers::menu::MenuConfig::new().style(theme::crust_menu_style))
+            .ui(ui, add_contents);
+        let popup_id = egui::Popup::default_response_id(&resp);
+        ui.data_mut(|d| d.insert_temp(popup_key, popup_id));
+    }
+
     fn ui_file_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("File", |ui| {
+        Self::menu_button(ui, "File", |ui| {
             if ui.button("New... (Ctrl+N)").clicked() {
                 self.state.request_new_canvas();
                 ui.close();
@@ -315,7 +334,7 @@ impl PaintApp {
     }
 
     fn ui_edit_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Edit", |ui| {
+        Self::menu_button(ui, "Edit", |ui| {
             let can_undo = self.state.history.can_undo();
             if ui
                 .add_enabled(can_undo, egui::Button::new("Undo (Ctrl+Z)"))
@@ -376,7 +395,7 @@ impl PaintApp {
     }
 
     fn ui_image_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Image", |ui| {
+        Self::menu_button(ui, "Image", |ui| {
             for (label, transform) in [
                 ("Rotate 90° CW", ImageTransform::Rotate90Cw),
                 ("Rotate 90° CCW", ImageTransform::Rotate90Ccw),
@@ -406,7 +425,7 @@ impl PaintApp {
     }
 
     fn ui_view_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("View", |ui| {
+        Self::menu_button(ui, "View", |ui| {
             if ui.button("Zoom In (Ctrl+=)").clicked() {
                 self.state.zoom_in();
                 ui.close();
@@ -1345,5 +1364,130 @@ mod tests {
         assert_eq!(app.state.pending_after_save, Some(PendingAction::NewCanvas));
         run_frame(&ctx, &mut app, egui::RawInput::default());
         assert_eq!(app.last_modal_kind, OpenModalKind::SaveAsPath);
+    }
+
+    fn run_frame_shapes(
+        ctx: &egui::Context,
+        app: &mut PaintApp,
+        input: egui::RawInput,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let mut output = ctx.run_ui(input, |ui| app.render_ui(ui));
+        output.textures_delta.clear();
+        output.shapes
+    }
+
+    fn walk_shapes(
+        shape: &egui::Shape,
+        highlight_rects: &mut Vec<egui::Rect>,
+        texts: &mut Vec<(String, egui::Rect)>,
+    ) {
+        match shape {
+            egui::Shape::Vec(items) => {
+                for item in items {
+                    walk_shapes(item, highlight_rects, texts);
+                }
+            }
+            egui::Shape::Rect(rect) => {
+                if rect.fill == crate::theme::SURFACE_HOVER
+                    && rect.stroke.color == crate::theme::ACCENT_LAVENDER
+                    && rect.stroke.width > 0.0
+                {
+                    highlight_rects.push(rect.rect);
+                }
+            }
+            egui::Shape::Text(text) => {
+                texts.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    fn extract_highlights_and_texts(
+        clipped: &[egui::epaint::ClippedShape],
+    ) -> (Vec<egui::Rect>, Vec<(String, egui::Rect)>) {
+        let mut highlight_rects = Vec::new();
+        let mut texts = Vec::new();
+        for entry in clipped {
+            walk_shapes(&entry.shape, &mut highlight_rects, &mut texts);
+        }
+        (highlight_rects, texts)
+    }
+
+    #[test]
+    fn headless_menu_hover_and_open_header_highlight_painted() {
+        let ctx = egui::Context::default();
+        let mut app = PaintApp::new();
+
+        // Initial frame to lay out top menu bar and locate the "File" header.
+        let shapes = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
+        let (_, texts) = extract_highlights_and_texts(&shapes);
+        let file_pos = texts
+            .iter()
+            .find(|(label, _)| label == "File")
+            .expect("missing File menu label")
+            .1
+            .center();
+
+        // Hovering "File" highlights the header with SURFACE_HOVER + ACCENT_LAVENDER border.
+        let hover_shapes = run_frame_shapes(
+            &ctx,
+            &mut app,
+            viewport_input(vec![egui::Event::PointerMoved(file_pos)]),
+        );
+        let (hover_rects, _) = extract_highlights_and_texts(&hover_shapes);
+        assert!(
+            hover_rects.iter().any(|r| r.contains(file_pos)),
+            "hovered File menu header was not painted with SURFACE_HOVER + ACCENT_LAVENDER"
+        );
+
+        // Clicking "File" opens the dropdown popup.
+        run_frame_shapes(
+            &ctx,
+            &mut app,
+            viewport_input(vec![egui::Event::PointerButton {
+                pos: file_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+        );
+        run_frame_shapes(
+            &ctx,
+            &mut app,
+            viewport_input(vec![egui::Event::PointerButton {
+                pos: file_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+        );
+        // Popup opens cleanly on the following frame after toggle.
+        let open_shapes = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
+        let (_, open_texts) = extract_highlights_and_texts(&open_shapes);
+        let new_item_pos = open_texts
+            .iter()
+            .find(|(label, _)| label == "New... (Ctrl+N)")
+            .expect("missing opened File dropdown item")
+            .1
+            .center();
+
+        // Moving pointer onto "New... (Ctrl+N)" keeps "File" header highlighted AND highlights the item.
+        let item_hover_shapes = run_frame_shapes(
+            &ctx,
+            &mut app,
+            viewport_input(vec![egui::Event::PointerMoved(new_item_pos)]),
+        );
+        let (item_hover_rects, _) = extract_highlights_and_texts(&item_hover_shapes);
+        assert!(
+            item_hover_rects.iter().any(|r| r.contains(file_pos)),
+            "open File header lost highlight when pointer moved into dropdown"
+        );
+        assert!(
+            item_hover_rects.iter().any(|r| r.contains(new_item_pos)),
+            "hovered dropdown item did not render SURFACE_HOVER + ACCENT_LAVENDER border"
+        );
     }
 }
