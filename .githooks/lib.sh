@@ -35,5 +35,7 @@ hooks_new_tree() {
 hooks_gate() {
   [ -x "$HOOKS_TREE/scripts/gate" ] \
     || hooks_fail 'the tree has no scripts/gate, so the hooks cannot gate it.'
-  GATE_SNAPSHOT=1 "$HOOKS_SELF/scripts/in-container" --tree "$HOOKS_TREE" just "$1"
+  # Reports stay beside the export: gated code must not write into the hooks' checkout.
+  RDC_REPORTS=$HOOKS_TMP/reports GATE_SNAPSHOT=1 \
+    "$HOOKS_SELF/scripts/in-container" --tree "$HOOKS_TREE" just "$1"
 }

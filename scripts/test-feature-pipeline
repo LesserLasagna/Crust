@@ -317,6 +317,7 @@ cat >"$bin_dir/mock-git" <<'EOF'
 case "$1" in
   rev-parse) printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' ;;
   status) exit 0 ;;
+  -c) [ "${7:-}" = checkout ] || exit 1 ;;
   *) exit 1 ;;
 esac
 EOF

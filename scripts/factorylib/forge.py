@@ -43,6 +43,24 @@ class Forge:
         return json.loads(body), set(scopes.group(1).strip().split(", ")) if scopes else set()
 
 
+def resolved_findings(findings):
+    if not isinstance(findings, list):
+        return False
+    for entry in findings:
+        if not isinstance(entry, dict) or entry.get("state") not in ("resolved", "dismissed"):
+            return False
+        finding = entry.get("finding")
+        if finding is not None:
+            if not isinstance(finding, dict):
+                return False
+            identifier, severity = finding.get("id"), finding.get("sev")
+        else:
+            identifier, severity = entry.get("id"), entry.get("sev")
+        if not isinstance(identifier, str) or not identifier or severity not in ("P0", "P1", "P2"):
+            return False
+    return True
+
+
 def completed_review(forge, comments, head, pr_number, base_ref, base_sha):
     for comment in comments:
         if comment.get("user", {}).get("login") not in ("github-actions[bot]", "factory-droid[bot]"):
@@ -53,7 +71,9 @@ def completed_review(forge, comments, head, pr_number, base_ref, base_sha):
         if not marker or marker[1] != head or not state or "<!-- droid-review-summary:v1 -->" not in body:
             continue
         value = json.loads(state[1])
-        if value.get("head") != head or value.get("findings") != []:
+        if (not isinstance(value, dict) or value.get("head") != head
+                or value.get("securityReviewedHead") != head
+                or not resolved_findings(value.get("findings"))):
             continue
         if not re.search(r"security review:\s*no findings\.", body, re.I):
             continue

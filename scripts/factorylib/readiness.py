@@ -13,7 +13,7 @@ from .contract import read_contract
 from .process import run
 from .forge import completed_review, Forge
 from .protection import required_checks
-from .quality import SECRETS, remove_owned_build, volume_names
+from .quality import SECRETS, remove_owned_build, remove_owned_containers, volume_names
 from .worker import ROOT
 
 
@@ -34,6 +34,8 @@ class Report:
 def offline(tree, report, budget=None, env=None):
     env = {key: value for key, value in (os.environ if env is None else env).items()
            if key not in SECRETS}
+    # Readiness assesses the validated pin, never a caller-selected image.
+    env.pop("RDC_IMAGE", None)
     for name in ("python3", "git", "gh", "docker", "jq", "droid"):
         executable = os.environ.get(f"FACTORY_{name.upper()}_BIN", name)
         present = shutil.which(executable) is not None
@@ -143,13 +145,23 @@ def droid_in_image(report, contract, budget, env):
         report.add("droid-in-image", "not-run", "Pinned image or Droid binary unavailable.",
                    "Resolve the manifest and command blockers first.")
         return
-    argv = sandbox(droid, "--network", "none", "--env", "HOME=/tmp") + [
+    owner = uuid.uuid4().hex
+    argv = sandbox(droid, "--network", "none", "--env", "HOME=/tmp",
+                   "--label", f"crust.factory.run={owner}",
+                   name=f"crust-factory-droid-probe-{owner}") + [
         "--entrypoint", "/opt/droid", contract["image"], "--version"]
+    passed = False
     try:
         code, _ = run(argv, timeout=60, budget=budget, env=env)
         passed = code == 0
     except (OSError, ValueError, subprocess.TimeoutExpired):
         passed = False
+    finally:
+        # Killing the Docker client on timeout or cancellation leaves the daemon-owned container running.
+        try:
+            remove_owned_containers(os.environ.get("FACTORY_DOCKER_BIN", "docker"), owner, env=env)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            passed = False
     report.add("droid-in-image", "passed" if passed else "blocked",
                "Configured Droid binary executes in the pinned worker image." if passed
                else "Configured Droid binary cannot execute in the pinned worker image.",

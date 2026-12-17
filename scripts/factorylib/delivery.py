@@ -14,7 +14,7 @@ from .quality import SECRETS, remove_owned_containers
 from .forge import Forge
 from .protection import required_checks
 from .process import run
-from .worker import ROOT
+from .worker import exact_work_item, ROOT
 
 
 CLOSING = re.compile(
@@ -23,6 +23,32 @@ CLOSING = re.compile(
 HANDOFF = "- **Status**: `handoff`"
 DONE = "- **Status**: `done`"
 
+
+FEATURE_TESTS = "test-pipeline"
+# Changes under these paths are covered by the offline pipeline suite, which `just gate` omits.
+FEATURE_PATHS = ("scripts/factorylib/", "scripts/tests/", "factory/stages/", "factory/scorers/",
+                 "factory/runners/", "scripts/factory-", "scripts/feature-pipeline",
+                 "scripts/run-droid-pipeline", "scripts/test-feature-pipeline", "factory/factory.yaml",
+                 "factory/runtime-policy.json", ".github/workflows/feature-pipeline.yml")
+
+
+def owned_prs(forge, repository, branch, fields):
+    """Every non-closed same-repository PR for an owned branch; ambiguity and truncation fail closed."""
+    values = forge.read("pr", "list", "--repo", repository, "--state", "all",
+                        "--head", branch, "--base", "main", "--limit", "100",
+                        "--json", fields + ",headRefName,baseRefName,state,isCrossRepository")
+    if len(values) >= 100:
+        raise ValueError("owned PR readback exceeds its bound; verify recovery")
+    # A fork can reuse the branch name; only same-repository PRs belong to this issue.
+    # Closed, unmerged PRs are abandoned attempts.
+    values = [value for value in values if value.get("state") != "CLOSED"
+              and value.get("isCrossRepository") is False]
+    if len(values) > 1:
+        raise ValueError("multiple delivery PRs match this issue branch; ownership is ambiguous")
+    for value in values:
+        if value.get("headRefName") != branch or value.get("baseRefName") != "main":
+            raise ValueError("delivery PR identity does not match the owned branch")
+    return values
 
 def delivery_marker(issue, kind):
     return f"<!-- crust-factory-delivery:v1 issue={issue} kind={kind} -->"
@@ -49,15 +75,8 @@ def verify_done(tree, repository, issue, slug, execute=None):
     forge = Forge(repository, execute=execute)
     for kind, branch in (("implementation", f"feat/issue-{issue}-{slug}"),
                          ("metadata", f"meta/issue-{issue}-{slug}")):
-        prs = forge.read("pr", "list", "--repo", repository, "--state", "all",
-                         "--head", branch, "--base", "main", "--limit", "100",
-                         "--json", "number,state,mergedAt,mergeCommit,headRefName,baseRefName,body,"
-                         "isCrossRepository")
-        marker = delivery_marker(issue, kind)
-        # Closed, unmerged PRs are abandoned attempts, matching delivery recovery.
-        prs = [pr for pr in prs if marker in pr.get("body", "") and pr.get("state") != "CLOSED"
-               and pr.get("isCrossRepository") is False]
-        if len(prs) != 1:
+        prs = owned_prs(forge, repository, branch, "number,mergedAt,mergeCommit,body")
+        if len(prs) != 1 or delivery_marker(issue, kind) not in (prs[0].get("body") or ""):
             raise ValueError(f"done requires exactly one verified {kind} PR")
         pr = prs[0]
         if (pr.get("state") != "MERGED" or not pr.get("mergedAt")
@@ -103,9 +122,9 @@ def verify_done(tree, repository, issue, slug, execute=None):
     if len(local) != 1 or local[0].is_symlink():
         raise ValueError("done requires one work-item with this issue identity")
     body = forge.file(local[0].relative_to(tree).as_posix(), ref=main)
-    if (body != local[0].read_text() or body.splitlines().count("- **Status**: `done`") != 1
-            or f"- **GitHub Issue**: `#{issue}`" not in body.splitlines()):
+    if body != local[0].read_text() or body.splitlines().count("- **Status**: `done`") != 1:
         raise ValueError("done requires finalized matching work-item metadata on main")
+    exact_work_item(body, issue)
     if forge.api("branches/main")["commit"]["sha"] != main:
         raise ValueError("main changed during terminal validation; validate the current main checkout")
 
@@ -129,21 +148,8 @@ class Delivery:
             "number,title,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,state,mergedAt,mergeCommit,body,url")
 
     def prs(self, branch):
-        values = self.c.forge.read("pr", "list", "--repo", self.c.repository, "--state", "all",
-                                   "--head", branch, "--base", "main", "--limit", "100",
-                                   "--json", "number,title,headRefName,headRefOid,baseRefName,isDraft,state,"
-                                   "mergedAt,mergeCommit,body,url,isCrossRepository")
-        if len(values) >= 100:
-            raise ValueError("PR recovery exceeds bounded readback")
-        # A fork can reuse the branch name; only same-repository PRs belong to this issue.
-        values = [value for value in values if value.get("state") != "CLOSED"
-                  and value.get("isCrossRepository") is False]
-        if len(values) > 1:
-            raise ValueError("multiple delivery PRs match this issue branch; verify recovery")
-        for value in values:
-            if value.get("headRefName") != branch or value.get("baseRefName") != "main":
-                raise ValueError("delivery PR identity does not match the owned branch")
-        return values
+        return owned_prs(self.c.forge, self.c.repository, branch,
+                         "number,title,headRefOid,isDraft,mergedAt,mergeCommit,body,url")
 
     def openspec(self, *args):
         """Run the controller's OpenSpec launcher over the checkout, never the candidate's."""
@@ -167,8 +173,7 @@ class Delivery:
             raise ValueError("delivery requires one archived specification for this issue")
         work = self.c.checkout / self.work
         body = work.read_text()
-        if f"- **GitHub Issue**: `#{self.c.issue_number}`" not in body.splitlines():
-            raise ValueError("delivery work-item identity mismatch")
+        exact_work_item(body, self.c.issue_number, self.c.state["branch"])
         statuses = re.findall(r"^- \*\*Status\*\*: `([^`]+)`$", body, re.M)
         # The previous runner marked its unmerged draft done; adoption corrects that to handoff.
         allowed = ("triage", "spec", "implement", "score", "handoff") + (("done",) if adopting else ())
@@ -241,6 +246,10 @@ class Delivery:
         runs = c.forge.api(f"commits/{head}/check-runs?per_page=100")["check_runs"]
         if len(runs) >= 100:
             raise ValueError("required CI readback exceeds its bound")
+        changed = c.git("diff", "--no-renames", "--name-only", f"origin/main...{head}").splitlines()
+        if any(path.startswith(FEATURE_PATHS) for path in changed):
+            # Branch protection need not list the feature suite; handoff still requires it.
+            required = [*required, {"context": FEATURE_TESTS, "feature": True}]
         for requirement in required:
             matching = [run for run in runs if run.get("name") == requirement["context"]
                         and run.get("head_sha") == head
@@ -251,7 +260,8 @@ class Delivery:
             if not matching or matching[0].get("status") != "completed":
                 raise Pending("required current-head CI is pending")
             if matching[0].get("conclusion") != "success":
-                raise ValueError("required current-head CI failed or was skipped")
+                kind = "feature-specific test-pipeline" if requirement.get("feature") else "current-head CI"
+                raise ValueError(f"required {kind} failed or was skipped")
         owner, repo = c.repository.split("/")
         query = ("query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo)"
                  "{pullRequest(number:$number){reviewThreads(first:100){pageInfo{hasNextPage}"
@@ -273,7 +283,14 @@ class Delivery:
         c.state["evidence"] = [f"https://github.com/{c.repository}/actions/runs/{run_id}"]
         c.save()
 
+    def main_moved(self):
+        remote = self.c.git("ls-remote", "origin", "refs/heads/main").split()
+        if len(remote) != 2 or not re.fullmatch(r"[a-f0-9]{40}", remote[0]):
+            raise ValueError("cannot read current main during the delivery wait")
+        return remote[0] != self.c.git("rev-parse", "origin/main")
+
     def wait(self, number):
+        """True once current-head evidence passes; False when main moved and must be integrated."""
         deadline = time.monotonic() + self.c.policy["external_wait_seconds"]
         while True:
             self.c.budget.remaining(1)
@@ -281,8 +298,11 @@ class Delivery:
                 self.checks(self.view(number))
                 if time.monotonic() > deadline:
                     raise ValueError("external wait budget exhausted during verification; resume this PR")
-                return
+                return True
             except Pending as error:
+                # Main movement does not re-trigger review of an unchanged head, so waiting longer cannot help.
+                if self.main_moved():
+                    return False
                 remaining = min(deadline - time.monotonic(), self.c.budget.remaining(5))
                 if remaining <= 0:
                     raise ValueError(f"external wait budget exhausted: {error}; resume this PR") from None
@@ -334,17 +354,18 @@ class Delivery:
         while True:
             self.refresh(branch)
             c.quality().handoff()
-            self.wait(pr["number"])
-            if self.refresh(branch):
+            if not self.wait(pr["number"]) or self.refresh(branch):
                 continue
-            current = self.view(pr["number"])
+            # One final readback immediately precedes the merge. GitHub pins only the head, so a
+            # retarget after this read is caught by the merged() readback, which never closes the issue.
+            current = c.forge.read("pr", "view", str(pr["number"]), "--repo", c.repository, "--json",
+                                   "headRefOid,baseRefName,isDraft,state,closingIssuesReferences")
             if current.get("headRefOid") != c.state["head"]:
                 raise ValueError("PR head changed before merge; revalidate before resuming")
             if (current.get("baseRefName") != "main" or current.get("isDraft")
                     or current.get("state") != "OPEN"):
                 raise ValueError("PR target or state changed before merge; revalidate before resuming")
-            links = c.forge.read("pr", "view", str(pr["number"]), "--repo", c.repository,
-                                 "--json", "closingIssuesReferences").get("closingIssuesReferences")
+            links = current.get("closingIssuesReferences")
             if not isinstance(links, list) or links:
                 raise ValueError("delivery PR is linked to close an issue; remove the link before merging")
             # Explicit squash text keeps any PR-provided closing reference out of main.
@@ -354,12 +375,25 @@ class Delivery:
                        "--body", f"Factory {kind} delivery for issue-{c.issue_number}.")
             return self.merged(pr["number"], c.state["head"])
 
+    def blob(self, revision):
+        """Exact work-item bytes and tree-entry mode; Controller.git strips output, so read raw."""
+        c = self.c
+        entry = c.git("ls-tree", revision, "--", self.work)
+        match = re.fullmatch(r"(100644|100755) blob ([a-f0-9]{40})\t" + re.escape(self.work), entry)
+        if not match:
+            raise ValueError("metadata work-item is not a regular tracked file")
+        code, body = c.execute([c.git_binary, "cat-file", "blob", match[2]], cwd=c.checkout, env=c.clean_env())
+        if code:
+            raise ValueError("cannot read exact metadata work-item bytes")
+        return match[1], body
+
     def verify_metadata(self):
         c = self.c
         base = c.git("merge-base", "origin/main", "HEAD")
         if c.git("diff", "--no-renames", "--name-only", base, "HEAD").splitlines() != [self.work]:
             raise ValueError("existing metadata branch includes changes outside the assigned work-item")
-        if c.git("show", f"HEAD:{self.work}") != finalized(c.git("show", f"{base}:{self.work}")).strip():
+        base_mode, base_body = self.blob(base)
+        if self.blob("HEAD") != (base_mode, finalized(base_body)):
             raise ValueError("existing metadata branch changes more than the work-item status")
 
     def run(self):
@@ -418,12 +452,13 @@ class Delivery:
             raise ValueError("metadata merged but main work-item readback is not done")
         c.state["delivery_pr"] = implementation["number"]
         c.state["metadata_pr"] = metadata["number"]
-        c.pipeline("advance", "--to", "done", "--slug", c.state["slug"],
-                   "--reason", "Both protected PR merges and current-main metadata are verified")
+        reason = "Both protected PR merges and current-main metadata are verified"
+        c.pipeline("advance", "--to", "done", "--slug", c.state["slug"], "--reason", reason)
         _, stage = c.stage()
         if stage != "done":
             raise ValueError("terminal stage readback failed")
         c.state["stage"] = "done"
+        c.state["reason"] = reason
         c.save()
         c.publish()
         value = c.forge.read("issue", "view", str(c.issue_number), "--repo", c.repository, "--json", "state")
