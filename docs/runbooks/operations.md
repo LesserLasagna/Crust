@@ -190,20 +190,33 @@ the review cannot be skipped silently. At each review the owner:
 
 ## Releases and rollback
 
+### Continuous deployment on `main`
+
+Every green push to `main` automatically runs [Release](../../.github/workflows/release.yml):
+
+1. `scripts/release-meta` derives a deterministic monotonic semver tag
+   `v<workspace_version>-main.<run_number>.<short_sha>` from `Cargo.toml`.
+2. The job verifies `scripts/in-container just gate`, builds the Linux release
+   binary, and packages `crust-linux-x86_64.tar.gz` plus `SHA256SUMS`.
+3. `git-cliff` generates changelog notes for unreleased commits, publishes the
+   GitHub Release targeting the pushed commit, and runs `scripts/release-notify`
+   for Sentry release/deploy markers and webhook notifications when configured.
+
 ### Release cadence
 
 Crust follows a regular **biweekly** release cadence for planned minor and patch
 releases (or whenever a planned milestone completes), plus ad-hoc patch releases
 for critical regressions or security fixes.
 
-### Cutting the next release
+### Cutting a manual release
 
 1. Verify `[workspace.package].version` in `Cargo.toml` matches the target
-   `vX.Y.Z` tag (`.github/workflows/release.yml` enforces an exact match).
+   `vX.Y.Z` tag (`scripts/release-meta` and `.github/workflows/release.yml`
+   enforce an exact match and ignore automated `-main.` tags).
 2. Confirm `main` is up to date and passes `scripts/in-container --no-fetch just gate`.
 3. Create and push an annotated tag on `main`:
    `git tag -a vX.Y.Z -m "Release vX.Y.Z" && git push origin vX.Y.Z`.
-4. Wait for the `Draft release` workflow to verify the gate, build the Linux
+4. Wait for the `Release` workflow to verify the gate, build the Linux
    artifact (`crust-linux-x86_64.tar.gz` and `SHA256SUMS`), generate changelog
    notes with `git-cliff`, and create the draft release.
 5. Inspect the draft release notes and assets, run the automated and native
@@ -216,7 +229,7 @@ for critical regressions or security fixes.
    [release health dashboard](../dashboards/release-health.json) for the new
    release's crash-free sessions and errors.
 
-The release workflow verifies the gate before creating a draft release.
+The manual tag flow verifies the gate before creating a draft release.
 Review its generated changelog and artifact, run desktop QA, then explicitly
 publish it. Draft releases are not automatically promoted to stable.
 

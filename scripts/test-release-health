@@ -196,6 +196,62 @@ if run sentry-dashboard SENTRY_AUTH_TOKEN=test-token SENTRY_ORG=acme; then
 fi
 pass 'dashboard rejects missing settings, bad responses and failures'
 
+# --- release-meta ---------------------------------------------------------
+
+version=$(
+  python3 - "$top/Cargo.toml" <<'PY'
+import sys
+import tomllib
+from pathlib import Path
+
+print(tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))["workspace"]["package"]["version"])
+PY
+)
+
+reset
+run release-meta CARGO_TOML="$top/Cargo.toml" GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main \
+  GITHUB_RUN_NUMBER=42 RELEASE_SHA=ABCDEF123456 ||
+  fail "release-meta main failed: $(cat "$tmpdir/out")"
+expected_tag="v${version}-main.42.abcdef1"
+grep -qx "tag=${expected_tag}" "$tmpdir/out" || fail 'release-meta main tag mismatch'
+grep -qx 'mode=publish' "$tmpdir/out" || fail 'release-meta main mode mismatch'
+grep -qx "cliff_args=--tag ${expected_tag} --unreleased --strip header --output .reports/RELEASE_NOTES.md" "$tmpdir/out" ||
+  fail 'release-meta main cliff_args mismatch'
+run release-notify RELEASE_TAG="$expected_tag" RELEASE_URL=https://example.invalid/r ||
+  fail "release-notify rejected continuous deployment tag $expected_tag: $(cat "$tmpdir/out")"
+pass 'release-meta computes main continuous deployment tag compatible with release-notify'
+
+reset
+gh_out="$tmpdir/gh_output"
+env -i PATH="$bin:$PATH" HOME="$tmpdir" CARGO_TOML="$top/Cargo.toml" \
+  GITHUB_REF_TYPE=tag GITHUB_REF_NAME="v${version}" SKIP_ANCESTOR_CHECK=1 \
+  GITHUB_OUTPUT="$gh_out" "$top/scripts/release-meta" --github-output >"$tmpdir/out" 2>&1 ||
+  fail "release-meta tag failed: $(cat "$tmpdir/out")"
+grep -qx "tag=v${version}" "$gh_out" || fail 'release-meta tag output mismatch'
+grep -qx 'mode=draft' "$gh_out" || fail 'release-meta tag mode mismatch'
+grep -qx 'cliff_args=--latest --strip header --output .reports/RELEASE_NOTES.md' "$gh_out" ||
+  fail 'release-meta tag cliff_args mismatch'
+pass 'release-meta preserves manual semver draft releases'
+
+reset
+if run release-meta CARGO_TOML="$top/Cargo.toml" GITHUB_REF_TYPE=tag GITHUB_REF_NAME=v9.9.9 \
+  SKIP_ANCESTOR_CHECK=1; then
+  fail 'mismatched version tag accepted'
+fi
+if run release-meta CARGO_TOML="$top/Cargo.toml" GITHUB_REF_TYPE=tag \
+  GITHUB_REF_NAME="v${version}-main.42.abcdef1" SKIP_ANCESTOR_CHECK=1; then
+  fail '-main. tag accepted as tag push'
+fi
+if run release-meta CARGO_TOML="$top/Cargo.toml" GITHUB_REF_TYPE=branch GITHUB_REF_NAME=feat/x \
+  GITHUB_RUN_NUMBER=42 RELEASE_SHA=abcdef1; then
+  fail 'non-main branch accepted'
+fi
+if run release-meta CARGO_TOML="$top/Cargo.toml" GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main \
+  GITHUB_RUN_NUMBER=abc RELEASE_SHA=abcdef1; then
+  fail 'non-numeric GITHUB_RUN_NUMBER accepted'
+fi
+pass 'release-meta rejects invalid branches, tags and run numbers'
+
 if [ "$failures" -gt 0 ]; then
   printf 'test-release-health: %d failure(s)\n' "$failures" >&2
   exit 1
