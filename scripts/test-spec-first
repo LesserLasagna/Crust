@@ -87,6 +87,8 @@ grep -q "duplicate requirement title 'Alpha Behavior'" "$tmp/dup.err" \
 impact_root="$tmp/impact"
 install_checker_fixture "$impact_root"
 mkdir -p "$impact_root/openspec/changes/chg/specs/cap-a"
+printf '## Surface Parity\nDesktop GUI and CLI/MCP behavior defined.\n' \
+  >"$impact_root/openspec/changes/chg/design.md"
 cat >"$impact_root/openspec/changes/chg/specs/cap-a/spec.md" <<'EOF'
 ## ADDED Requirements
 
@@ -105,8 +107,12 @@ for case_file in closing-hash suffixed fenced; do
         >"$impact_root/openspec/changes/chg/proposal.md"
       ;;
     fenced)
-      printf '```markdown\n## Cross-Spec Impact\nInside fence\n```\n' \
-        >"$impact_root/openspec/changes/chg/proposal.md"
+      cat >"$impact_root/openspec/changes/chg/proposal.md" <<'EOF'
+```markdown
+## Cross-Spec Impact
+Inside fence
+```
+EOF
       ;;
   esac
   rc=0
@@ -121,8 +127,8 @@ multi_root="$tmp/multi"
 install_checker_fixture "$multi_root"
 mkdir -p "$multi_root/openspec/changes/c1/specs/cap-a" \
   "$multi_root/openspec/changes/c2/specs/cap-b"
-printf '## Cross-Spec Impact\nCompatible.\n' >"$multi_root/openspec/changes/c1/proposal.md"
-printf '## Cross-Spec Impact\nCompatible.\n' >"$multi_root/openspec/changes/c2/proposal.md"
+printf '## Cross-Spec Impact\nCompatible.\n\n## Surface Parity\nDesktop GUI and CLI/MCP covered.\n' >"$multi_root/openspec/changes/c1/proposal.md"
+printf '## Cross-Spec Impact\nCompatible.\n\n## Surface Parity\nDesktop GUI and CLI/MCP covered.\n' >"$multi_root/openspec/changes/c2/proposal.md"
 cat >"$multi_root/openspec/changes/c1/specs/cap-a/spec.md" <<'EOF'
 ## ADDED Requirements
 
@@ -145,7 +151,7 @@ grep -q "duplicate ADDED requirement 'Shared Feature'" "$tmp/multi.err" \
 ren_root="$tmp/ren"
 install_checker_fixture "$ren_root"
 mkdir -p "$ren_root/openspec/changes/ren/specs/cap-a"
-printf '## Cross-Spec Impact\nClean.\n' >"$ren_root/openspec/changes/ren/proposal.md"
+printf '## Cross-Spec Impact\nClean.\n\n## Surface Parity\nDesktop GUI and CLI/MCP covered.\n' >"$ren_root/openspec/changes/ren/proposal.md"
 cat >"$ren_root/openspec/changes/ren/specs/cap-a/spec.md" <<'EOF'
 ## RENAMED Requirements
 - FROM: `### Requirement: Alpha Behavior`
@@ -174,7 +180,7 @@ EOF
 move_root="$tmp/move"
 install_checker_fixture "$move_root"
 mkdir -p "$move_root/openspec/changes/mv/specs/cap-a" "$move_root/openspec/changes/mv/specs/cap-b"
-printf '## Cross-Spec Impact\nMoves Alpha from cap-a to cap-b.\n' >"$move_root/openspec/changes/mv/proposal.md"
+printf '## Cross-Spec Impact\nMoves Alpha from cap-a to cap-b.\n\n## Surface Parity\nDesktop GUI and CLI/MCP covered.\n' >"$move_root/openspec/changes/mv/proposal.md"
 cat >"$move_root/openspec/changes/mv/specs/cap-a/spec.md" <<'EOF'
 ## REMOVED Requirements
 
@@ -201,7 +207,7 @@ EOF
 chmod +x "$intake_root/scripts/openspec"
 mkdir -p "$intake_root/openspec/changes/good/specs/cap-a" \
   "$intake_root/openspec/changes/bad-other/specs/cap-b"
-printf '## Cross-Spec Impact\nClean.\n' >"$intake_root/openspec/changes/good/proposal.md"
+printf '## Cross-Spec Impact\nClean.\n\n## Surface Parity\nDesktop GUI and CLI/MCP covered.\n' >"$intake_root/openspec/changes/good/proposal.md"
 printf 'Design\n' >"$intake_root/openspec/changes/good/design.md"
 printf 'Tasks\n' >"$intake_root/openspec/changes/good/tasks.md"
 cat >"$intake_root/openspec/changes/good/specs/cap-a/spec.md" <<'EOF'
@@ -210,7 +216,14 @@ cat >"$intake_root/openspec/changes/good/specs/cap-a/spec.md" <<'EOF'
 ### Requirement: Good Change
 `cap-a` SHALL work.
 EOF
-printf '## Why\nNo impact section.\n' >"$intake_root/openspec/changes/bad-other/proposal.md"
+cat >"$intake_root/openspec/changes/bad-other/proposal.md" <<'EOF'
+## Why
+No impact section.
+
+## Surface Parity
+- GUI: desktop canvas action.
+- CLI: crust-cli subcommand parity.
+EOF
 printf 'Design\n' >"$intake_root/openspec/changes/bad-other/design.md"
 printf 'Tasks\n' >"$intake_root/openspec/changes/bad-other/tasks.md"
 cat >"$intake_root/openspec/changes/bad-other/specs/cap-b/spec.md" <<'EOF'
@@ -224,6 +237,8 @@ intake_rc=0
 [ "$intake_rc" -eq 1 ] || fail "factory-intake ignored sibling active change missing impact"
 grep -q 'bad-other' "$tmp/intake.err" \
   || fail "factory-intake diagnostic missed sibling active change bad-other"
+grep -q 'Cross-Spec Impact' "$tmp/intake.err" \
+  || fail "factory-intake diagnostic missed Cross-Spec Impact failure"
 
 # 9. Real Git pr-diff tests across renames, non-ASCII, deletes, hidden dirs, and head mismatch.
 git_root="$tmp/gitrepo"
@@ -284,8 +299,11 @@ hid_rc=0
 # 9f. Selected --head branch invalid specs cannot be masked by local uncommitted checkout fixes.
 git -C "$git_root" checkout -q -b feat-badhead main
 printf 'fn qux() {}\n' >>"$git_root/crates/crust-app/src/foo.rs"
-printf '\n### Requirement: Alpha Behavior\n`cap-b` SHALL collide.\n' \
-  >>"$git_root/openspec/specs/cap-b/spec.md"
+cat >>"$git_root/openspec/specs/cap-b/spec.md" <<'EOF'
+
+### Requirement: Alpha Behavior
+`cap-b` SHALL collide.
+EOF
 git -C "$git_root" commit -q -am "feat: commit duplicate spec"
 git -C "$git_root" checkout -q main
 # Working tree is clean/valid on main, but inspecting feat-badhead MUST still fail.
@@ -293,10 +311,28 @@ badhead_rc=0
 "$git_root/scripts/check-spec-first" pr-diff --base main --head feat-badhead >/dev/null 2>"$tmp/bh.err" || badhead_rc=$?
 [ "$badhead_rc" -eq 1 ] || fail "invalid --head masked by clean main checkout (rc=$badhead_rc)"
 
-# 9g. Valid governed PR + living spec passes; docs-only PR passes.
+# 9g. Valid governed PR + living spec with Surface Parity passes; direct living spec without parity fails; docs-only PR passes.
+git -C "$git_root" checkout -q -b feat-living-noparity main
+printf 'fn noparity() {}\n' >>"$git_root/crates/crust-app/src/foo.rs"
+cat >>"$git_root/openspec/specs/cap-a/spec.md" <<'EOF'
+
+### Requirement: Living No Parity
+`cap-a` SHALL fail without a Surface Parity section.
+EOF
+git -C "$git_root" commit -q -am "feat: living spec missing parity"
+lnp_rc=0
+"$git_root/scripts/check-spec-first" pr-diff --base main --head HEAD >/dev/null 2>"$tmp/lnp.err" || lnp_rc=$?
+[ "$lnp_rc" -eq 1 ] || fail "direct living spec without Surface Parity returned $lnp_rc, expected 1"
+grep -q 'Surface Parity' "$tmp/lnp.err" \
+  || fail "missing living-spec Surface Parity diagnostic"
+
 git -C "$git_root" checkout -q -b feat-valid main
 printf 'fn valid() {}\n' >>"$git_root/crates/crust-app/src/foo.rs"
 cat >>"$git_root/openspec/specs/cap-a/spec.md" <<'EOF'
+
+## Surface Parity
+- GUI: desktop canvas behavior.
+- CLI: `crust-cli` parity command.
 
 ### Requirement: Valid Update
 `cap-a` SHALL support valid updates cleanly.
@@ -312,5 +348,166 @@ git -C "$git_root" add docs/guide.md
 git -C "$git_root" commit -q -m "docs: guide"
 "$git_root/scripts/check-spec-first" pr-diff --base main --head HEAD >/dev/null \
   || fail "docs-only PR failed pr-diff"
+
+# 10. Active change without valid two-surface or justified Surface Parity section is rejected; justified exception passes.
+parity_root="$tmp/parity"
+install_checker_fixture "$parity_root"
+mkdir -p "$parity_root/openspec/changes/noparity/specs/cap-a"
+cat >"$parity_root/openspec/changes/noparity/specs/cap-a/spec.md" <<'EOF'
+## ADDED Requirements
+
+### Requirement: Missing Parity Feature
+`cap-a` SHALL define a feature without parity section.
+EOF
+
+for parity_case in missing comment-only one-sided empty-exception; do
+  case "$parity_case" in
+    missing)
+      printf '## Cross-Spec Impact\nCompatible.\n' >"$parity_root/openspec/changes/noparity/proposal.md"
+      ;;
+    comment-only)
+      cat >"$parity_root/openspec/changes/noparity/proposal.md" <<'EOF'
+## Cross-Spec Impact
+Compatible.
+
+## Surface Parity
+<!-- TODO: fill in later -->
+EOF
+      ;;
+    one-sided)
+      cat >"$parity_root/openspec/changes/noparity/proposal.md" <<'EOF'
+## Cross-Spec Impact
+Compatible.
+
+## Surface Parity
+GUI keeps the toolbar button.
+EOF
+      ;;
+    empty-exception)
+      cat >"$parity_root/openspec/changes/noparity/proposal.md" <<'EOF'
+## Cross-Spec Impact
+Compatible.
+
+## Surface Parity
+gui-only:
+EOF
+      ;;
+  esac
+  parity_rc=0
+  "$parity_root/scripts/check-spec-first" cross-specs --change noparity >/dev/null 2>"$tmp/parity.err" || parity_rc=$?
+  [ "$parity_rc" -eq 1 ] || fail "$parity_case Surface Parity returned $parity_rc, expected 1"
+  grep -q 'Surface Parity' "$tmp/parity.err" \
+    || fail "$parity_case missing Surface Parity diagnostic"
+done
+
+cat >"$parity_root/openspec/changes/noparity/proposal.md" <<'EOF'
+## Cross-Spec Impact
+Compatible.
+
+## Surface Parity
+gui-only: hover cursor feedback has no document or CLI state effect.
+EOF
+"$parity_root/scripts/check-spec-first" cross-specs --change noparity >/dev/null \
+  || fail "justified gui-only Surface Parity failed cross-specs"
+
+# 11. CLI, MCP, and OpenAPI contract paths are governed, malformed/missing contracts fail, and valid contract + comment passes.
+for governed_target in "crates/crust-cli/src/main.rs" "crates/crust-mcp/src/main.rs" "openapi/crust-api.yaml"; do
+  branch="feat-${governed_target//[^a-zA-Z0-9]/-}"
+  git -C "$git_root" checkout -q -b "$branch" main
+  mkdir -p "$git_root/$(dirname "$governed_target")"
+  if [ "$governed_target" = "openapi/crust-api.yaml" ]; then
+    printf 'openapi: 3.1.0\npaths: {}\ncomponents: {}\n' >"$git_root/$governed_target"
+  else
+    printf 'fn main() {}\n' >"$git_root/$governed_target"
+  fi
+  git -C "$git_root" add -A
+  git -C "$git_root" commit -q -m "feat: touch $governed_target"
+  gov_rc=0
+  "$git_root/scripts/check-spec-first" pr-diff --base main --head HEAD >/dev/null 2>"$tmp/gov.err" || gov_rc=$?
+  [ "$gov_rc" -eq 1 ] || fail "ungoverned change to $governed_target returned $gov_rc, expected 1"
+done
+
+git -C "$git_root" checkout -q -b feat-openapi-valid main
+mkdir -p "$git_root/openapi"
+printf 'openapi: 3.1.0 # valid inline comment\npaths: {}\ncomponents: {}\n' >"$git_root/openapi/crust-api.yaml"
+cat >>"$git_root/openspec/specs/cap-a/spec.md" <<'EOF'
+
+## Surface Parity
+- GUI: desktop state sync.
+- CLI: `crust-api` OpenAPI contract sync.
+
+### Requirement: OpenAPI Contract Sync
+`cap-a` SHALL stay aligned with `openapi/crust-api.yaml`.
+EOF
+git -C "$git_root" add -A
+git -C "$git_root" commit -q -m "feat: valid openapi contract update"
+"$git_root/scripts/check-spec-first" pr-diff --base main --head HEAD >/dev/null \
+  || fail "valid OpenAPI PR with spec failed pr-diff"
+
+for bad_oapi_case in version null-maps invalid-yaml broken-ref; do
+  git -C "$git_root" checkout -q -b "feat-openapi-bad-$bad_oapi_case" feat-openapi-valid
+  case "$bad_oapi_case" in
+    version)
+      printf 'openapi: 2.0\npaths: {}\ncomponents: {}\n' >"$git_root/openapi/crust-api.yaml"
+      ;;
+    null-maps)
+      printf 'openapi: 3.1.0\npaths:\ncomponents:\n' >"$git_root/openapi/crust-api.yaml"
+      ;;
+    invalid-yaml)
+      printf 'openapi: 3.1.0\ninvalid: [\npaths: {}\ncomponents: {}\n' >"$git_root/openapi/crust-api.yaml"
+      ;;
+    broken-ref)
+      cat >"$git_root/openapi/crust-api.yaml" <<'EOF'
+openapi: 3.1.0
+paths:
+  /v1/health:
+    get:
+      responses:
+        "200":
+          $ref: "#/components/responses/Missing"
+components: {}
+EOF
+      ;;
+  esac
+  git -C "$git_root" commit -q -am "feat: bad openapi $bad_oapi_case"
+  bad_oapi_rc=0
+  "$git_root/scripts/check-spec-first" pr-diff --base main --head HEAD >/dev/null 2>"$tmp/oapi.err" || bad_oapi_rc=$?
+  [ "$bad_oapi_rc" -eq 1 ] || fail "malformed OpenAPI ($bad_oapi_case) returned $bad_oapi_rc, expected 1"
+  grep -q 'openapi/crust-api.yaml' "$tmp/oapi.err" \
+    || fail "missing malformed OpenAPI diagnostic for $bad_oapi_case"
+done
+
+git -C "$git_root" checkout -q -b feat-openapi-missing feat-openapi-valid
+mkdir -p "$git_root/openspec/specs/crust-api"
+cat >"$git_root/openspec/specs/crust-api/spec.md" <<'EOF'
+# crust-api Specification
+
+## Surface Parity
+- GUI: embedded in `crust-app`.
+- CLI: `openapi/crust-api.yaml` consumed by `crust-cli`.
+
+## Requirements
+
+### Requirement: Api Contract Exists
+`crust-api` SHALL require its OpenAPI contract.
+EOF
+git -C "$git_root" rm -q openapi/crust-api.yaml
+git -C "$git_root" add openspec/specs/crust-api/spec.md
+git -C "$git_root" commit -q -m "chore: delete openapi contract while crust-api spec exists"
+miss_oapi_rc=0
+"$git_root/scripts/check-spec-first" pr-diff --base feat-openapi-valid --head HEAD >/dev/null 2>"$tmp/miss-oapi.err" || miss_oapi_rc=$?
+[ "$miss_oapi_rc" -eq 1 ] || fail "deleted openapi contract with crust-api spec returned $miss_oapi_rc, expected 1"
+grep -q 'openapi/crust-api.yaml' "$tmp/miss-oapi.err" \
+  || fail "missing required OpenAPI diagnostic"
+
+# 12. Fallback stdlib YAML validator handles block scalars (apostrophes) and rejects bad $ref without PyYAML.
+mkdir -p "$tmp/noyaml"
+printf 'raise ImportError("no pyyaml")\n' >"$tmp/noyaml/yaml.py"
+PYTHONPATH="$tmp/noyaml${PYTHONPATH:+:$PYTHONPATH}" "$real_checker" cross-specs >/dev/null \
+  || fail "no-PyYAML fallback failed on real repository specs and openapi/crust-api.yaml"
+PYTHONPATH="$tmp/noyaml${PYTHONPATH:+:$PYTHONPATH}" \
+  "$git_root/scripts/check-spec-first" pr-diff --base main --head feat-openapi-bad-broken-ref >/dev/null 2>"$tmp/noyaml-ref.err" && fail "no-PyYAML fallback accepted broken OpenAPI ref"
+grep -q 'openapi/crust-api.yaml' "$tmp/noyaml-ref.err" \
+  || fail "no-PyYAML fallback missing broken-ref diagnostic"
 
 printf 'test-spec-first: PASSED\n'
