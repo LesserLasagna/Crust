@@ -1,9 +1,13 @@
 //! User-facing GUI checks through the rendered accessibility tree.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crust_app::PaintApp;
+use crust_app::clipboard::ImageClipboard;
+use crust_core::SelectionBuffer;
 use eframe::egui::{Event, Key, Modifiers, PointerButton};
 use egui_kittest::{Harness, kittest::Queryable};
 
@@ -472,4 +476,71 @@ fn bottom_bar_long_path_truncates_before_undo_redo_at_min_width() {
     harness.get_by_label("◆ modified");
 
     let _ = std::fs::remove_file(&long_path);
+}
+
+#[derive(Debug, Clone, Default)]
+struct TestGuiClipboard {
+    image: Rc<RefCell<Option<SelectionBuffer>>>,
+    writes: Rc<RefCell<usize>>,
+}
+
+impl ImageClipboard for TestGuiClipboard {
+    fn get_image(&mut self) -> Result<Option<SelectionBuffer>, String> {
+        Ok(self.image.borrow().clone())
+    }
+
+    fn set_image(&mut self, image: &SelectionBuffer) -> Result<(), String> {
+        *self.image.borrow_mut() = Some(image.clone());
+        *self.writes.borrow_mut() += 1;
+        Ok(())
+    }
+}
+
+#[test]
+fn edit_menu_copies_whole_canvas_and_pastes_external_clipboard_image() {
+    // 1. Copy with no selection copies the whole 800x600 canvas to the system clipboard.
+    let copy_clip = TestGuiClipboard::default();
+    let mut copy_harness = Harness::new_ui_state(
+        |ui, app| app.render_ui(ui),
+        PaintApp::with_clipboard(Box::new(copy_clip.clone())),
+    );
+    copy_harness.get_by_label("Edit").click();
+    copy_harness.run();
+    copy_harness.get_by_label("Copy (Ctrl+C)").click();
+    copy_harness.run();
+    copy_harness.get_by_label("Copied canvas");
+    assert_eq!(*copy_clip.writes.borrow(), 1);
+    let copied = copy_clip
+        .image
+        .borrow()
+        .clone()
+        .expect("whole canvas copied");
+    assert_eq!((copied.width(), copied.height()), (800, 600));
+
+    // 2. Fresh instance with empty in-app clipboard pastes external 820x610 OS image via Edit menu.
+    let ext_rgba = vec![0x22_u8; 820 * 610 * 4];
+    let external = SelectionBuffer::from_rgba(820, 610, ext_rgba).expect("valid 820x610 patch");
+    let paste_clip = TestGuiClipboard {
+        image: Rc::new(RefCell::new(Some(external))),
+        writes: Rc::new(RefCell::new(0)),
+    };
+    let mut paste_harness = Harness::new_ui_state(
+        |ui, app| app.render_ui(ui),
+        PaintApp::with_clipboard(Box::new(paste_clip)),
+    );
+    paste_harness.get_by_label("Edit").click();
+    paste_harness.run();
+    paste_harness.get_by_label("Paste (Ctrl+V)").click();
+    paste_harness.run();
+
+    paste_harness.get_by_label_contains("820x610 · Select (1 px)");
+    paste_harness.key_press(Key::Enter);
+    paste_harness.run();
+    paste_harness.get_by_label("◆ modified");
+
+    // Ctrl+Z undoes the committed oversized paste and restores 800x600 clean canvas.
+    paste_harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    paste_harness.run();
+    paste_harness.get_by_label_contains("800x600 · Select (1 px)");
+    paste_harness.get_by_label("✔ clean");
 }
