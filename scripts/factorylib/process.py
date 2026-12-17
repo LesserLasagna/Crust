@@ -1,6 +1,7 @@
 """Bounded external commands with owned process-group cleanup."""
 
 import os
+import select
 import signal
 import subprocess
 import tempfile
@@ -42,7 +43,12 @@ def run(argv, cwd=None, env=None, timeout=60, budget=None, pass_fds=()):
                                  stdout=output, stderr=subprocess.STDOUT,
                                  start_new_session=not nested, pass_fds=pass_fds)
         deadline = time.monotonic() + timeout
+        pidfd = None
         try:
+            try:
+                pidfd = os.pidfd_open(child.pid)
+            except (AttributeError, OSError):
+                pass
             while True:
                 if budget:
                     budget.remaining(timeout)
@@ -54,7 +60,11 @@ def run(argv, cwd=None, env=None, timeout=60, budget=None, pass_fds=()):
                     raise ValueError("command output exceeds 1 MiB")
                 if time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(argv, timeout)
-                time.sleep(min(0.02, max(0, deadline - time.monotonic())))
+                delay = min(0.02, max(0, deadline - time.monotonic()))
+                if pidfd is None:
+                    time.sleep(delay)
+                else:
+                    select.select([pidfd], [], [], delay)
         finally:
             try:
                 if nested:
@@ -63,7 +73,11 @@ def run(argv, cwd=None, env=None, timeout=60, budget=None, pass_fds=()):
                     os.killpg(child.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            child.wait(timeout=5)
+            try:
+                child.wait(timeout=5)
+            finally:
+                if pidfd is not None:
+                    os.close(pidfd)
         code = child.returncode
         if budget:
             budget.remaining(timeout)

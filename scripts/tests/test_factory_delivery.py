@@ -335,15 +335,16 @@ os.execv(real,[real,*args])
         intake = self.directory / "intake"
         intake.write_text("#!/bin/sh\nexit 0\n")
         intake.chmod(0o755)
+        # Three full revision cycles run about 370 bounded commands; slower CI runners need more room.
         self.env["FACTORY_INTAKE_BIN"] = str(intake)
-        result = self.controller()
+        result = self.controller(timeout=60)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("revision budget exhausted", result.stderr)
         report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
         self.assertEqual(report["checkpoint"]["attempts"]["revision"], 3)
         calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
         self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 3)
-        result = self.controller()
+        result = self.controller(timeout=60)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("revision budget exhausted", result.stderr)
         calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
@@ -434,7 +435,16 @@ os.execv(real,[real,*args])
         main = "c" * 40
         merges = {"implementation": "a" * 40, "metadata": "b" * 40}
 
+        validation_owner = []
+        cleanup = []
+        timed_out = False
+
         def execute(argv, cwd=None, timeout=30, env=None, **kwargs):
+            if argv[0] == "docker":
+                cleanup.append(argv)
+                self.assertEqual(argv, ["docker", "ps", "--all", "--quiet", "--filter",
+                                       "label=crust.factory.run=" + validation_owner[-1]])
+                return (0, "")
             if argv[0] == "git":
                 return (0, "" if argv[1] == "status" else main + "\n")
             if argv[0] == "gh" and argv[1:3] == ["pr", "list"]:
@@ -454,11 +464,20 @@ os.execv(real,[real,*args])
                 return (0, json.dumps({"encoding": "base64",
                                        "content": base64.b64encode(body.encode()).decode()}))
             if argv[0] == str(ROOT / "scripts/openspec"):
+                validation_owner.append(env["RDC_OWNER"])
+                if timed_out:
+                    raise subprocess.TimeoutExpired(argv, timeout)
                 return (1, "strict OpenSpec validation failed")
             raise AssertionError(f"unexpected terminal verification command: {argv}")
 
         with self.assertRaisesRegex(ValueError, "strict OpenSpec"):
             verify_done(tree, "LesserLasagna/Crust", 1001, "fresh-spec", execute=execute)
+        self.assertEqual(len(cleanup), 1)
+        timed_out = True
+        with self.assertRaises(subprocess.TimeoutExpired):
+            verify_done(tree, "LesserLasagna/Crust", 1001, "fresh-spec", execute=execute)
+        self.assertEqual(len(cleanup), 2)
+        self.assertNotEqual(validation_owner[0], validation_owner[1])
 
     def rejects_legacy_merged_implementation_before_metadata_merge(self):
         (self.directory / "deny-metadata").touch()

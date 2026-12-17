@@ -71,6 +71,10 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertLess(body.index("scripts/in-container just preflight"), body.index("Factory-AI/droid-action@"))
         self.assertNotIn("continue-on-error", body)
         self.assertIn("automatic_security_review: true", body)
+        triggers = re.search(r"review_auto_triggers: (.*)", body)
+        self.assertIsNotNone(triggers)
+        self.assertEqual(set(triggers[1].split(",")),
+                         {"opened", "edited", "reopened", "synchronize", "ready_for_review"})
         self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", body)
         self.assertIn("run: .reports/review-base/scripts/in-container just preflight", body)
 

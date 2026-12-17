@@ -19,8 +19,12 @@ if [ -n "${FACTORY_OPENSPEC_BIN:-}" ]; then
     printf "openspec: configured FACTORY_OPENSPEC_BIN is not executable.\\n" >&2
     exit 1
   }
+  executable=$(command -v "$FACTORY_OPENSPEC_BIN")
+  if [[ "$executable" != /* ]]; then
+    executable="$PWD/$executable"
+  fi
   cd "$top"
-  exec "$FACTORY_OPENSPEC_BIN" "$@"
+  exec "$executable" "$@"
 fi
 
 if command -v openspec >/dev/null 2>&1; then

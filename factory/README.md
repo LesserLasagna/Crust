@@ -47,7 +47,8 @@ validation), posts terse board status comments, and optionally syncs Project #4
 `scripts/run-droid-pipeline <issue> --repo LesserLasagna/Crust` owns one
 issue lock and a repository admission lock shared with the label CLI. Both
 locks propagate to controller children. Admission enforces WIP=1: another
-staged issue occupies the slot until it is closed at `stage:done` with passing
+issue with any `stage:*` label, with or without `feature-pipeline`, occupies
+the slot until it is closed at `stage:done` with passing
 label and configured project closeout audits. It verifies the triggering actor
 and effective user token before admission. It never chooses backlog work.
 The runner must supply Droid, the pinned build environment, OpenSpec, and a
@@ -98,8 +99,9 @@ are removed. Main movement requires normal branch integration and fresh evidence
 After confirmed implementation merge, a metadata-only PR from current main
 changes only this work-item's status. The same quality/review/protection checks
 apply. `stage:done` and issue closure require its merge, current-main metadata,
-and strict specs. Closure also requires passing label and project audits;
-a failed audit retains the checkout for same-issue recovery.
+and strict specs. After confirming issue closure, the controller runs the label
+and project audits. A failed audit leaves delivery incomplete on that closed
+issue and retains the checkout; retry closeout on the same issue.
 `scripts/factory-delivery done --tree <repository-path>
 --repo LesserLasagna/Crust --issue <number> --slug <change-name>` verifies the
 remote terminal contract independently of saved reports. It refuses a checkout

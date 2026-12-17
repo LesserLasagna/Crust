@@ -76,15 +76,20 @@ def offline(tree, report, budget=None, env=None):
     command = os.environ.get("FACTORY_PREFLIGHT_CMD")
     argv = shlex.split(command) if command else [str(ROOT / "scripts/in-container"),
                                                 "--tree", str(tree), "--no-fetch", "just", "preflight"]
-    try:
-        code, output = run(argv, cwd=tree, timeout=90, budget=budget, env=env)
-        passed = code == 0 and "preflight: ready" in output.splitlines()
-        report.add("preflight", "passed" if passed else "blocked",
-                   "Pinned environment preflight passed." if passed else "Preflight did not complete successfully.",
-                   "" if passed else "Run scripts/in-container just preflight; report missing tools without installing them.")
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        report.add("preflight", "not-run", "Preflight could not finish.",
-                   "Check runner availability and the bounded preflight command.")
+    if not command and contract and contract["image"] != read_contract(ROOT)["image"]:
+        # The trusted launcher would assess its own image, not the validated target pin.
+        report.add("preflight", "blocked", "Target image differs from the trusted preflight image.",
+                   "Use a controller with the same validated image pin as the target checkout.")
+    else:
+        try:
+            code, output = run(argv, cwd=tree, timeout=90, budget=budget, env=env)
+            passed = code == 0 and "preflight: ready" in output.splitlines()
+            report.add("preflight", "passed" if passed else "blocked",
+                       "Pinned environment preflight passed." if passed else "Preflight did not complete successfully.",
+                       "" if passed else "Run scripts/in-container just preflight; report missing tools without installing them.")
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            report.add("preflight", "not-run", "Preflight could not finish.",
+                       "Check runner availability and the bounded preflight command.")
     inference_isolation(report)
     return contract
 
