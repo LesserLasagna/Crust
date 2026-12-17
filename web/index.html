@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Crust — Pixel Paint</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #131726;
+        color: #e0e4ef;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      }
+
+      #crust-canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+
+      #crust-error {
+        display: none;
+        position: fixed;
+        inset: 24px;
+        padding: 20px;
+        border: 1px solid #9184d9;
+        border-radius: 8px;
+        background: #202538;
+        color: #ff7a73;
+        z-index: 10;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="crust-canvas"></canvas>
+    <div id="crust-error" role="alert"></div>
+    <script type="module">
+      window.addEventListener("keydown", (event) => {
+        if (!(event.ctrlKey || event.metaKey)) return;
+        const tag = event.target?.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA") return;
+        if (
+          event.key === "+" ||
+          event.key === "=" ||
+          event.key === "-" ||
+          event.key === "_" ||
+          event.key === "0"
+        ) {
+          event.preventDefault();
+        }
+      });
+
+      async function boot() {
+        const { default: init, start_crust } = await import("./crust_app.js");
+        await init();
+        await start_crust("crust-canvas");
+      }
+
+      boot().catch((err) => {
+        const banner = document.getElementById("crust-error");
+        if (banner) {
+          banner.textContent = "Crust failed to initialize WebAssembly/WebGL: " + String(err);
+          banner.style.display = "block";
+        }
+        console.error(err);
+      });
+    </script>
+  </body>
+</html>

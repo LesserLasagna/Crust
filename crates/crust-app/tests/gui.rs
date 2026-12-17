@@ -1,5 +1,7 @@
 //! User-facing GUI checks through the rendered accessibility tree.
 
+#![cfg(not(target_arch = "wasm32"))]
+
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
