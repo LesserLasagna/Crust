@@ -304,6 +304,26 @@ fn skips_pull_request(condition: &str) -> bool {
     !branches.is_empty() && branches.into_iter().all(branch_excludes_pull_request)
 }
 
+fn pinned_local_reviewer(
+    lines: &[&str],
+    step: &Range<usize>,
+    job: &Range<usize>,
+    steps: &[Range<usize>],
+) -> bool {
+    step_uses_line(lines, step, "./.reports/droid-action").is_some()
+        && steps.iter().any(|checkout| {
+            job.contains(&checkout.start)
+                && checkout.end <= step.start
+                && !skips_pull_request(&if_condition(lines, checkout))
+                && step_uses_line(lines, checkout, "actions/checkout@").is_some()
+                && step_with_input(lines, checkout, "repository") == Some("Factory-AI/droid-action")
+                && step_with_input(lines, checkout, "path") == Some(".reports/droid-action")
+                && step_with_input(lines, checkout, "ref").is_some_and(|sha| {
+                    sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+        })
+}
+
 /// What one workflow file contributes to the check.
 struct Workflow {
     findings: Vec<Finding>,
@@ -358,7 +378,8 @@ fn inspect(rel: &Path, text: &str) -> Workflow {
                     .filter(|step| job.contains(&step.start))
                     .any(|step| {
                         !skips_pull_request(&if_condition(&lines, step))
-                            && step_uses_line(&lines, step, "Factory-AI/droid-action@").is_some()
+                            && (step_uses_line(&lines, step, "Factory-AI/droid-action@").is_some()
+                                || pinned_local_reviewer(&lines, step, job, &all_steps))
                             && step_with_input(&lines, step, "automatic_review") == Some("true")
                     })
             });
@@ -459,6 +480,33 @@ mod tests {
         let schedule = "on:\n  schedule:\n    - cron: '0 0 * * 1'\njobs:\n  x:\n    steps:\n      - uses: actions/checkout@abc\n        with:\n          token: t\n";
         assert!(run(&[("review.yml", REVIEW), ("weekly.yaml", schedule)]).is_empty());
         assert!(run(&[]).is_empty());
+    }
+
+    #[test]
+    fn local_review_requires_an_earlier_pinned_upstream_checkout_in_the_same_job() {
+        let local = REVIEW.replace("Factory-AI/droid-action@def", "./.reports/droid-action");
+        assert_eq!(run(&[("review.yml", &local)]).len(), 1);
+        let checkout = "      - uses: actions/checkout@abc\n        with:\n          repository: Factory-AI/droid-action\n          ref: 035954f0d86a72304d87a75a8625aa34699e1274\n          path: .reports/droid-action\n          persist-credentials: false\n";
+        let pinned = local.replace(
+            "      - uses: ./.reports/droid-action",
+            &format!("{checkout}      - uses: ./.reports/droid-action"),
+        );
+        assert!(run(&[("review.yml", &pinned)]).is_empty());
+        for invalid in [
+            pinned.replace("035954f0d86a72304d87a75a8625aa34699e1274", "main"),
+            pinned.replace(
+                "repository: Factory-AI/droid-action",
+                "repository: other/action",
+            ),
+            pinned.replace("path: .reports/droid-action", "path: .reports/other"),
+            pinned.replace(
+                "        with:\n          repository:",
+                "        if: github.event_name == 'push'\n        with:\n          repository:",
+            ),
+            format!("{local}{checkout}"),
+        ] {
+            assert_eq!(run(&[("review.yml", &invalid)]).len(), 1);
+        }
     }
 
     #[test]

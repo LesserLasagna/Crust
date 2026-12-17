@@ -6,13 +6,14 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 import uuid
 
 from .contract import read_contract
 from .process import run
 from .forge import completed_review, Forge
 from .protection import required_checks
-from .quality import SECRETS
+from .quality import SECRETS, remove_owned_build, volume_names
 from .worker import ROOT
 
 
@@ -75,21 +76,41 @@ def offline(tree, report, budget=None, env=None):
     droid_in_image(report, contract, budget, env)
     command = os.environ.get("FACTORY_PREFLIGHT_CMD")
     argv = shlex.split(command) if command else [str(ROOT / "scripts/in-container"),
-                                                "--tree", str(tree), "--no-fetch", "just", "preflight"]
-    if not command and contract and contract["image"] != read_contract(ROOT)["image"]:
+                                                "--tree", str(tree), "just", "preflight"]
+    if not contract or env.get("RUST_DEVCONTAINER") == "1":
+        report.add("preflight", "blocked", "Validated manifest and enforced host sandbox required.",
+                   "Resolve manifest failures and run readiness from the host.")
+    elif not command and contract["image"] != read_contract(ROOT)["image"]:
         # The trusted launcher would assess its own image, not the validated target pin.
         report.add("preflight", "blocked", "Target image differs from the trusted preflight image.",
                    "Use a controller with the same validated image pin as the target checkout.")
     else:
+        owner = uuid.uuid4().hex
+        reports = None
+        if not command:
+            reports = tempfile.mkdtemp(prefix="crust-factory-preflight-reports-")
+            env.update(RDC_OWNER=owner, COMPOSE_DISABLE_ENV_FILE="1", RDC_REPORTS=reports)
+            env["RDC_CARGO_HOME_VOLUME"], env["RDC_GATE_TARGET_VOLUME"] = volume_names(owner)
+        passed = False
+        failure = False
         try:
             code, output = run(argv, cwd=tree, timeout=90, budget=budget, env=env)
             passed = code == 0 and "preflight: ready" in output.splitlines()
-            report.add("preflight", "passed" if passed else "blocked",
-                       "Pinned environment preflight passed." if passed else "Preflight did not complete successfully.",
-                       "" if passed else "Run scripts/in-container just preflight; report missing tools without installing them.")
         except (OSError, ValueError, subprocess.TimeoutExpired):
-            report.add("preflight", "not-run", "Preflight could not finish.",
-                       "Check runner availability and the bounded preflight command.")
+            failure = True
+        finally:
+            if reports:
+                try:
+                    remove_owned_build(env.get("FACTORY_DOCKER_BIN", "docker"), owner, env=env)
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    passed = False
+                    failure = True
+                finally:
+                    shutil.rmtree(reports, ignore_errors=True)
+        report.add("preflight", "passed" if passed else "not-run" if failure else "blocked",
+                   "Pinned environment preflight passed." if passed
+                   else "Preflight or owned-resource cleanup did not complete successfully.",
+                   "" if passed else "Check runner availability and the bounded preflight command.")
     inference_isolation(report)
     return contract
 

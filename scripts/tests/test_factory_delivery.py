@@ -8,11 +8,13 @@ import shutil
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 from test_factory_controller import FactoryControllerTests
 from test_factory_worker import ROOT
 
 sys.path.insert(0, str(ROOT / "scripts"))
+from factorylib import quality as quality_module
 from factorylib.delivery import finalized, verify_done  # noqa: E402
 
 
@@ -438,8 +440,13 @@ os.execv(real,[real,*args])
         validation_owner = []
         cleanup = []
         timed_out = False
+        validation_code = 1
+        backend = 'docker'
+        moved = False
+        validated = False
 
         def execute(argv, cwd=None, timeout=30, env=None, **kwargs):
+            nonlocal validated
             if argv[0] == "docker":
                 cleanup.append(argv)
                 self.assertEqual(argv, ["docker", "ps", "--all", "--quiet", "--filter",
@@ -457,27 +464,42 @@ os.execv(real,[real,*args])
                     "mergeCommit": {"oid": merges[kind]},
                 }]))
             if argv[0] == "gh" and argv[1:3] == ["api", "repos/LesserLasagna/Crust/branches/main"]:
-                return (0, json.dumps({"commit": {"sha": main}}))
+                return (0, json.dumps({"commit": {"sha": "d" * 40 if moved and validated else main}}))
             if argv[0] == "gh" and "compare/" in argv[2]:
                 return (0, json.dumps({"status": "ahead"}))
             if argv[0] == "gh" and "contents/" in argv[2]:
+                self.assertIn("?ref=" + main, argv[2])
                 return (0, json.dumps({"encoding": "base64",
                                        "content": base64.b64encode(body.encode()).decode()}))
             if argv[0] == str(ROOT / "scripts/openspec"):
+                validated = True
+                Path(argv[argv.index("--backend-file") + 1]).write_text(backend)
                 validation_owner.append(env["RDC_OWNER"])
                 if timed_out:
                     raise subprocess.TimeoutExpired(argv, timeout)
-                return (1, "strict OpenSpec validation failed")
+                return (validation_code, "strict OpenSpec validation failed")
             raise AssertionError(f"unexpected terminal verification command: {argv}")
 
-        with self.assertRaisesRegex(ValueError, "strict OpenSpec"):
+        with patch.object(quality_module, "run", side_effect=execute):
+            with self.assertRaisesRegex(ValueError, "strict OpenSpec"):
+                verify_done(tree, "LesserLasagna/Crust", 1001, "fresh-spec", execute=execute)
+            self.assertEqual(len(cleanup), 1)
+            timed_out = True
+            with self.assertRaises(subprocess.TimeoutExpired):
+                verify_done(tree, "LesserLasagna/Crust", 1001, "fresh-spec", execute=execute)
+            self.assertEqual(len(cleanup), 2)
+            self.assertNotEqual(validation_owner[0], validation_owner[1])
+            timed_out = False
+            validation_code = 0
+            moved = True
+            validated = False
+            with self.assertRaisesRegex(ValueError, "main.*changed"):
+                verify_done(tree, "LesserLasagna/Crust", 1001, "fresh-spec", execute=execute)
+            moved = False
+            backend = "local"
+            before = len(cleanup)
             verify_done(tree, "LesserLasagna/Crust", 1001, "fresh-spec", execute=execute)
-        self.assertEqual(len(cleanup), 1)
-        timed_out = True
-        with self.assertRaises(subprocess.TimeoutExpired):
-            verify_done(tree, "LesserLasagna/Crust", 1001, "fresh-spec", execute=execute)
-        self.assertEqual(len(cleanup), 2)
-        self.assertNotEqual(validation_owner[0], validation_owner[1])
+            self.assertEqual(len(cleanup), before)
 
     def rejects_legacy_merged_implementation_before_metadata_merge(self):
         (self.directory / "deny-metadata").touch()

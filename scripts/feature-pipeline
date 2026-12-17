@@ -958,11 +958,6 @@ cmd_run() {
   read_checkpoint "$issue" "$repo"
   [ -z "$cp_slug" ] || [ "$cp_slug" = "$slug" ] || die "issue #$issue is already bound to slug '$cp_slug'" 1
   if [ -z "$stage_lines" ]; then
-    require_wip_slot "$issue" "$repo"
-  fi
-  sync_project_item "$issue" "$repo"
-
-  if [ -z "$stage_lines" ]; then
     local start_args=("$issue" --slug "$slug" --repo "$repo")
     if [ -n "$wi" ]; then
       start_args+=(--wi "$wi")
@@ -973,6 +968,7 @@ cmd_run() {
     cmd_start "${start_args[@]}"
     current="triage"
   else
+    sync_project_item "$issue" "$repo"
     current=${stage_lines%%$'\n'*}
     current=${current#stage:}
     if [ -n "$cp_stage" ] && [ "$cp_stage" != "$current" ] && [ "$current" != "blocked" ]; then

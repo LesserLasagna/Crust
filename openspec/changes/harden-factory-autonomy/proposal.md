@@ -31,3 +31,9 @@ Crust has a working label pipeline and Droid reviews, but its manifest promises 
 - Use existing Bash, Python standard-library, jq, Git, GitHub CLI, OpenSpec, and pinned-container tools. No installation repairs, generic YAML parser dependency, or Open Factory Spec version migration.
 - Out of scope: Paint features, spontaneous backlog selection, new account integrations, telemetry services, published-history rewrites, permission bypasses, automatic dependency approval, and claims of a complete 84-criterion readiness evaluation.
 - This change contains planning artifacts only. Implementation and live acceptance runs follow a separate apply request.
+
+## Cross-Spec Impact
+
+This change refines factory-pipeline admission, review and delivery while preserving
+its spec-first and cross-spec checks. It adds factory-readiness without changing
+paint-ui, canvas, image I/O, telemetry or development-loop capabilities.
