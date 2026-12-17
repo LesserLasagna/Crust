@@ -40,7 +40,7 @@ Usage: `scripts/wiki-publish PAGES_DIR`. Environment: `WIKI_REMOTE` (default `ht
 ## Workflow (`.github/workflows/wiki.yml`)
 
 - Triggers: `push` to `main` and `pull_request`, both filtered to `README.md`, `CONTRIBUTING.md`, `docs/**`, `openspec/specs/**`, `scripts/wiki-generate`, `scripts/wiki-publish`, `scripts/test-wiki`, and `.github/workflows/wiki.yml`; plus `workflow_dispatch`.
-- Workflow permissions `contents: read`; concurrency group `wiki` with `cancel-in-progress: false`, so two publishes never race on the wiki branch.
+- Workflow permissions `contents: read`; concurrency group `wiki-publish` for pushes and manual runs (`wiki-<ref>` for pull requests) with `cancel-in-progress: false`, so two publishes never race on the wiki branch.
 - `verify` job: checkout (pinned SHA, `persist-credentials: false`), `scripts/test-wiki`, then `scripts/wiki-generate .reports/wiki` and an uploaded `wiki-pages` artifact for review.
 - `publish` job: `needs: verify`, runs only for `push` or `workflow_dispatch` on `refs/heads/main`, has `contents: write`, regenerates the pages from the same commit and runs `scripts/wiki-publish` with `GITHUB_TOKEN` and `WIKI_SOURCE_SHA`.
 

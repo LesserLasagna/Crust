@@ -29,12 +29,12 @@
 Copied content SHALL have relative Markdown links, images, reference definitions, and same-file anchors rewritten to `https://github.com/<repo>/blob/<ref>/<path>` resolved from the source file's directory. Absolute URLs MUST stay unchanged, and fenced code blocks MUST be copied verbatim, with no heading shift or link rewrite inside them.
 
 #### Scenario: Relative and anchor links point at GitHub
-- GIVEN `docs/architecture.md` linking `[privacy](../PRIVACY.md)` and a runbook section linking `[QA](../qa.md)` and `(#releases-and-rollback)`
+- GIVEN `docs/architecture.md` linking the relative target `../PRIVACY.md`, and a `docs/runbooks/operations.md` section linking the relative target `../qa.md` and the anchor `#releases-and-rollback`
 - WHEN the wiki is generated for repository `LesserLasagna/Crust` and ref `main`
 - THEN the links become `https://github.com/LesserLasagna/Crust/blob/main/PRIVACY.md`, `https://github.com/LesserLasagna/Crust/blob/main/docs/qa.md`, and `https://github.com/LesserLasagna/Crust/blob/main/docs/runbooks/operations.md#releases-and-rollback`
 
 #### Scenario: Absolute URLs and fenced code stay unchanged
-- GIVEN a section with an `https://` link and a fenced `sh` block containing `# comment` and `[x](y.md)`
+- GIVEN a section with an `https://` link and a fenced `sh` block containing a `# comment` line and a Markdown link to a relative target
 - WHEN the wiki is generated
 - THEN the URL and the fenced lines appear unchanged
 

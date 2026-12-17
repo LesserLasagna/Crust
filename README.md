@@ -62,6 +62,9 @@ cargo run --release -p crust-app --bin crust --locked
 - [Code review](docs/code-review.md): automated pull request reviewers and
   how to answer them.
 - [Operations and CI recovery](docs/runbooks/operations.md).
+- The [wiki](https://github.com/LesserLasagna/Crust/wiki) is generated from
+  these documents and the OpenSpec specs on every push to `main`; edit the
+  sources here, not the wiki pages.
 - [Observability](docs/observability.md) and [privacy](PRIVACY.md).
 
 Remote telemetry is opt-in and off by default. Configuration names and safe

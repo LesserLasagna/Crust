@@ -1,0 +1,418 @@
+#!/usr/bin/env bash
+# Build Crust's GitHub Wiki pages, offline and deterministically, from named
+# sections of README.md, CONTRIBUTING.md, docs/ and openspec/specs/. The wiki
+# workflow (.github/workflows/wiki.yml) publishes them with
+# scripts/wiki-publish; docs/runbooks/operations.md describes the pipeline.
+#
+#   scripts/wiki-generate [--source DIR] [--repo OWNER/NAME] [--ref REF] OUT_DIR
+#
+# --source defaults to this checkout, --repo to GITHUB_REPOSITORY (else
+# LesserLasagna/Crust) and --ref to main; relative links in copied text are
+# rewritten to https://github.com/<repo>/blob/<ref>/<path>. OUT_DIR must be
+# empty or missing. Exit 1: a source file or section is missing (no page is
+# written). Exit 2: usage error.
+set -euo pipefail
+
+top=$(cd "$(dirname "$0")/.." && pwd)
+
+exec python3 - "$top" "$@" <<'PY'
+import os
+import posixpath
+import re
+import sys
+from pathlib import Path
+
+USAGE = "usage: scripts/wiki-generate [--source DIR] [--repo OWNER/NAME] [--ref REF] OUT_DIR"
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+REF_RE = re.compile(r"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$")
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.*)$")
+INLINE_LINK_RE = re.compile(r"(!?\[[^\]]*\]\()([^()\s]+)((?:\s+\"[^\"]*\")?\))")
+REFERENCE_RE = re.compile(r"^( {0,3}\[[^\]]+\]:[ \t]*)(\S+)(.*)$")
+SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+
+PAGES = [
+    ("Home", "Home"),
+    ("User-Guide", "User Guide: Tools & Shortcuts"),
+    ("Installation-and-Releases", "Installation & Releases"),
+    ("FAQ-and-Troubleshooting", "FAQ & Troubleshooting"),
+    ("Contributing-and-Architecture", "Contributing & Architecture"),
+]
+USER_GUIDE_SPECS = [
+    ("paint-ui", "Interface and shortcuts"),
+    ("canvas-core", "Drawing tools and canvas"),
+    ("png-io", "PNG files"),
+]
+
+
+class SourceError(Exception):
+    """A source file or section the wiki needs is missing."""
+
+
+def usage_error(message):
+    sys.stderr.write(f"wiki-generate: {message}\n{USAGE}\n")
+    sys.exit(2)
+
+
+def heading_of(line):
+    match = HEADING_RE.match(line)
+    if match is None:
+        return None
+    text = re.sub(r"[ \t]+#+[ \t]*$", "", match.group(2)).strip()
+    return len(match.group(1)), text
+
+
+def with_fences(lines):
+    """Yield (line, in_fence); fence delimiter lines count as fenced."""
+    fence = None
+    for line in lines:
+        match = FENCE_RE.match(line)
+        if fence is None:
+            if match:
+                fence = match.group(1)
+                yield line, True
+            else:
+                yield line, False
+            continue
+        if match and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence):
+            if line.strip().strip(fence[0]) == "":
+                fence = None
+        yield line, True
+
+
+class Doc:
+    """One Markdown source file and its headings outside code fences."""
+
+    def __init__(self, root, rel):
+        path = root / rel
+        if not path.is_file():
+            raise SourceError(f"{rel}: missing source file")
+        self.rel = rel
+        self.lines = path.read_text(encoding="utf-8").rstrip("\n").split("\n")
+        self.headings = []
+        for index, (line, fenced) in enumerate(with_fences(self.lines)):
+            heading = None if fenced else heading_of(line)
+            if heading is not None:
+                self.headings.append((index, heading[0], heading[1]))
+
+    def section(self, title):
+        """The lines of section TITLE, its heading first, and the heading level."""
+        for position, (index, level, text) in enumerate(self.headings):
+            if text != title:
+                continue
+            end = len(self.lines)
+            for later, later_level, _ in self.headings[position + 1 :]:
+                if later_level <= level:
+                    end = later
+                    break
+            return self.lines[index:end], level
+        raise SourceError(f"{self.rel}: missing section '{title}'")
+
+    def section_body(self, title):
+        lines, level = self.section(title)
+        return lines[1:], level
+
+    def body(self):
+        """Everything after the leading level-1 title."""
+        if self.headings and self.headings[0][1] == 1:
+            return self.lines[self.headings[0][0] + 1 :]
+        return list(self.lines)
+
+    def preamble(self):
+        """The text between the level-1 title and the next heading."""
+        start = self.headings[0][0] + 1 if self.headings and self.headings[0][1] == 1 else 0
+        following = [index for index, _, _ in self.headings if index >= start]
+        end = following[0] if following else len(self.lines)
+        return self.lines[start:end]
+
+
+class Linker:
+    """Rewrites repository-relative links to GitHub URLs."""
+
+    def __init__(self, repo, ref):
+        self.base = f"https://github.com/{repo}"
+        self.ref = ref
+
+    def resolve(self, target, rel):
+        if target.startswith("//") or SCHEME_RE.match(target):
+            return target
+        path, sep, fragment = target.partition("#")
+        if not path:
+            resolved = rel
+        else:
+            if path.startswith("/"):
+                resolved = posixpath.normpath(path.lstrip("/"))
+            else:
+                resolved = posixpath.normpath(posixpath.join(posixpath.dirname(rel), path))
+            if resolved == ".." or resolved.startswith("../"):
+                return target
+        if resolved == ".":
+            url = f"{self.base}/tree/{self.ref}"
+        else:
+            url = f"{self.base}/blob/{self.ref}/{resolved}"
+        return url + sep + fragment
+
+    def rewrite(self, line, rel):
+        reference = REFERENCE_RE.match(line)
+        if reference:
+            return reference.group(1) + self.resolve(reference.group(2), rel) + reference.group(3)
+        parts = line.split("`")
+        for index in range(0, len(parts), 2):
+            parts[index] = INLINE_LINK_RE.sub(
+                lambda m: m.group(1) + self.resolve(m.group(2), rel) + m.group(3),
+                parts[index],
+            )
+        return "`".join(parts)
+
+
+def adapt(lines, rel, shift, linker):
+    """Copy LINES from REL, moving headings by SHIFT levels and rewriting links."""
+    out = []
+    for line, fenced in with_fences(lines):
+        if fenced:
+            out.append(line)
+            continue
+        heading = heading_of(line)
+        if heading is not None:
+            level = min(6, max(1, heading[0] + shift))
+            line = "#" * level + " " + heading[1]
+        out.append(linker.rewrite(line, rel))
+    return out
+
+
+def block(lines):
+    """LINES as text without surrounding blank lines."""
+    return "\n".join(lines).strip("\n")
+
+
+class Page:
+    def __init__(self, name):
+        self.name = name
+        self.sources = []
+        self.blocks = []
+
+    def source(self, rel):
+        if rel not in self.sources:
+            self.sources.append(rel)
+
+    def add(self, text):
+        text = text.strip("\n")
+        if text:
+            self.blocks.append(text)
+
+    def render(self):
+        notice = (
+            "<!-- Generated by scripts/wiki-generate from "
+            + ", ".join(self.sources)
+            + ". Manual edits are overwritten on the next publish; change the sources instead. -->"
+        )
+        text = "\n\n".join([notice, *self.blocks])
+        return re.sub(r"\n{3,}", "\n\n", text) + "\n"
+
+
+class Wiki:
+    def __init__(self, root, repo, ref):
+        self.root = root
+        self.repo = repo
+        self.linker = Linker(repo, ref)
+        self.docs = {}
+
+    def doc(self, rel):
+        if rel not in self.docs:
+            self.docs[rel] = Doc(self.root, rel)
+        return self.docs[rel]
+
+    def copy_section(self, page, rel, title, level=2):
+        doc = self.doc(rel)
+        lines, base = doc.section(title)
+        page.source(rel)
+        page.add(block(adapt(lines, rel, level - base, self.linker)))
+
+    def copy_body(self, page, rel, level):
+        doc = self.doc(rel)
+        lines = doc.body()
+        levels = [heading_level for index, heading_level, _ in doc.headings if heading_level > 1]
+        shift = level - min(levels) if levels else 0
+        page.source(rel)
+        page.add(block(adapt(lines, rel, shift, self.linker)))
+
+    def requirements(self, rel):
+        """(title, statement lines) for each requirement of one capability spec."""
+        doc = self.doc(rel)
+        body, level = doc.section_body("Requirements")
+        found = []
+        current = None
+        for line, fenced in with_fences(body):
+            heading = None if fenced else heading_of(line)
+            if heading is not None and heading[0] <= level + 1:
+                current = None
+                if heading[1].startswith("Requirement: "):
+                    current = []
+                    found.append((heading[1][len("Requirement: ") :].strip(), current))
+                continue
+            if heading is not None and heading[1].startswith("Scenario:"):
+                current = None
+                continue
+            if current is not None:
+                current.append(line)
+        if not found:
+            raise SourceError(f"{rel}: no '### Requirement:' entries under 'Requirements'")
+        return found
+
+    def capabilities(self):
+        specs = self.root / "openspec" / "specs"
+        names = sorted(p.name for p in specs.iterdir() if (p / "spec.md").is_file()) if specs.is_dir() else []
+        if not names:
+            raise SourceError("openspec/specs: no capability spec.md files")
+        return names
+
+    def home(self):
+        page = Page("Home")
+        readme = "README.md"
+        page.source(readme)
+        page.add(block(adapt(self.doc(readme).preamble(), readme, 0, self.linker)))
+        self.copy_section(page, readme, "Overview")
+        index = ["## Wiki pages", ""]
+        summaries = {
+            "User-Guide": "what each tool, shortcut and menu does, from the living specs",
+            "Installation-and-Releases": "running Crust, the development environment, and how releases ship",
+            "FAQ-and-Troubleshooting": "where to look when the gate, a document or telemetry fails",
+            "Contributing-and-Architecture": "how to contribute, how Crust is built, and every capability spec",
+        }
+        for name, title in PAGES[1:]:
+            index.append(f"- [{title}]({name}): {summaries[name]}.")
+        index += [
+            "",
+            f"These pages are generated from [{self.repo}](https://github.com/{self.repo}) on every "
+            "push to `main`. To change them, edit the repository docs in a pull request.",
+        ]
+        page.add(block(index))
+        return page
+
+    def user_guide(self):
+        page = Page("User-Guide")
+        page.add(
+            "Crust is a fast, minimal desktop paint application. This guide lists what "
+            "its tools, shortcuts and menus do, taken from the living OpenSpec capabilities "
+            "that the tests verify."
+        )
+        for capability, title in USER_GUIDE_SPECS:
+            rel = f"openspec/specs/{capability}/spec.md"
+            page.source(rel)
+            spec_url = self.linker.resolve(rel, "")
+            parts = [f"## {title}", "", f"From the [`{capability}`]({spec_url}) capability.", ""]
+            for name, statement in self.requirements(rel):
+                parts += [f"### {name}", "", block(adapt(statement, rel, 0, self.linker)), ""]
+            page.add(block(parts))
+        self.copy_section(page, "docs/qa.md", "Native desktop smoke test")
+        return page
+
+    def installation(self):
+        page = Page("Installation-and-Releases")
+        page.add("How to run Crust, set up the development environment, and how releases are published.")
+        self.copy_section(page, "README.md", "Development")
+        self.copy_section(page, "CONTRIBUTING.md", "1. Quick Start & Local Setup")
+        self.copy_section(page, "docs/runbooks/operations.md", "Releases and rollback")
+        return page
+
+    def faq(self):
+        page = Page("FAQ-and-Troubleshooting")
+        page.add("Answers to common questions and the recovery steps for gate, document and telemetry failures.")
+        self.copy_section(page, "README.md", "Quality and operations")
+        for title in ("Gate failure", "Document or telemetry failures", "Sentry error issue"):
+            self.copy_section(page, "docs/runbooks/operations.md", title)
+        return page
+
+    def contributing(self):
+        page = Page("Contributing-and-Architecture")
+        page.add("How to contribute to Crust, how it is built, and the capabilities its specs define.")
+        page.add("## Contributing")
+        self.copy_body(page, "CONTRIBUTING.md", 3)
+        page.add("## Architecture")
+        self.copy_body(page, "docs/architecture.md", 3)
+        parts = ["## Capabilities", ""]
+        for name in self.capabilities():
+            rel = f"openspec/specs/{name}/spec.md"
+            purpose, _ = self.doc(rel).section_body("Purpose")
+            page.source(rel)
+            parts += [
+                f"### [{name}]({self.linker.resolve(rel, '')})",
+                "",
+                block(adapt(purpose, rel, 0, self.linker)),
+                "",
+            ]
+        page.add(block(parts))
+        return page
+
+    def sidebar(self):
+        lines = ["**[Crust wiki](Home)**", ""]
+        lines += [f"- [{title}]({name})" for name, title in PAGES]
+        lines += ["", f"[Repository](https://github.com/{self.repo})"]
+        return "\n".join(lines) + "\n"
+
+    def build(self):
+        pages = [self.home(), self.user_guide(), self.installation(), self.faq(), self.contributing()]
+        files = {f"{page.name}.md": page.render() for page in pages}
+        files["_Sidebar.md"] = self.sidebar()
+        return files
+
+
+def main(argv):
+    top = argv[0]
+    args = argv[1:]
+    source = top
+    repo = os.environ.get("GITHUB_REPOSITORY") or "LesserLasagna/Crust"
+    ref = "main"
+    out = None
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in ("--source", "--repo", "--ref"):
+            if index + 1 >= len(args):
+                usage_error(f"{arg} needs a value")
+            value = args[index + 1]
+            index += 2
+            if arg == "--source":
+                source = value
+            elif arg == "--repo":
+                repo = value
+            else:
+                ref = value
+        elif arg.startswith("-"):
+            usage_error(f"unknown option: {arg}")
+        elif out is None:
+            out = arg
+            index += 1
+        else:
+            usage_error(f"unexpected argument: {arg}")
+    if out is None:
+        usage_error("missing OUT_DIR")
+    if not REPO_RE.match(repo) or ".." in repo:
+        usage_error(f"--repo must be OWNER/NAME (got '{repo}')")
+    if not REF_RE.match(ref) or ".." in ref:
+        usage_error(f"--ref must be a branch or tag name (got '{ref}')")
+    root = Path(source)
+    if not root.is_dir():
+        usage_error(f"source directory not found: {source}")
+    out_dir = Path(out)
+    if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
+        usage_error(f"output directory must be empty: {out}")
+
+    try:
+        files = Wiki(root, repo, ref).build()
+    except SourceError as error:
+        sys.stderr.write(f"wiki-generate: {error}\n")
+        return 1
+    except (OSError, UnicodeDecodeError) as error:
+        sys.stderr.write(f"wiki-generate: cannot read sources: {error}\n")
+        return 1
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for name in sorted(files):
+        (out_dir / name).write_text(files[name], encoding="utf-8")
+    sys.stdout.write(f"wiki-generate: wrote {len(files)} pages to {out}\n")
+    return 0
+
+
+sys.exit(main(sys.argv[1:]))
+PY

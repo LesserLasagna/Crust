@@ -87,6 +87,10 @@ test-posthog:
 test-release-health:
     scripts/test-release-health
 
+# Run the offline wiki generator and publisher tests.
+test-wiki:
+    scripts/test-wiki
+
 # Run Crust in dev mode with auto-rebuild and relaunch on source changes.
 [positional-arguments]
 dev *args:

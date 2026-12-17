@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Mirror generated wiki pages (scripts/wiki-generate) into the repository's
+# GitHub wiki and push them only when they changed. The wiki workflow
+# (.github/workflows/wiki.yml) runs it on main; the one-time bootstrap is in
+# docs/runbooks/operations.md.
+#
+#   scripts/wiki-publish PAGES_DIR
+#
+# Environment:
+#   WIKI_REMOTE        wiki Git remote; default https://github.com/$GITHUB_REPOSITORY.wiki.git
+#   GITHUB_REPOSITORY  OWNER/NAME, used when WIKI_REMOTE is unset
+#   GITHUB_TOKEN       optional; sent only as an HTTP authorization header
+#                      through GIT_CONFIG_* variables, never in argv, the
+#                      remote URL or the clone's .git/config
+#   WIKI_SOURCE_SHA    optional; the source commit named in the wiki commit
+#
+# Exit 0: published or already up to date. Exit 1: clone, commit or push
+# failed. Exit 2: usage error.
+set -euo pipefail
+
+usage() {
+  printf 'wiki-publish: %s\nusage: scripts/wiki-publish PAGES_DIR\n' "$1" >&2
+  exit 2
+}
+
+[ "$#" -eq 1 ] || usage 'expected exactly one PAGES_DIR'
+pages=$1
+[ -d "$pages" ] || usage "pages directory not found: $pages"
+if [ -z "$(find "$pages" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+  usage "pages directory is empty: $pages"
+fi
+pages=$(cd "$pages" && pwd)
+
+remote=${WIKI_REMOTE:-}
+if [ -z "$remote" ]; then
+  repository=${GITHUB_REPOSITORY:-}
+  [[ $repository =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] ||
+    usage 'set WIKI_REMOTE or GITHUB_REPOSITORY=OWNER/NAME'
+  remote="https://github.com/${repository}.wiki.git"
+fi
+
+source_sha=${WIKI_SOURCE_SHA:-}
+if [ -n "$source_sha" ]; then
+  [[ $source_sha =~ ^[0-9a-fA-F]{7,64}$ ]] || usage "WIKI_SOURCE_SHA must be a commit SHA (got '$source_sha')"
+fi
+
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+  auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')
+  export GIT_CONFIG_COUNT=1
+  export GIT_CONFIG_KEY_0=http.extraHeader
+  export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+fi
+export GIT_TERMINAL_PROMPT=0
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+clone="$work/wiki"
+
+if ! git clone --quiet --depth 1 -- "$remote" "$clone"; then
+  printf '::error::wiki-publish: cannot clone %s. Enable the wiki and save its first page once in the GitHub web UI; see "GitHub wiki" in docs/runbooks/operations.md.\n' \
+    "$remote" >&2
+  exit 1
+fi
+
+find "$clone" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+cp -R "$pages"/. "$clone"/
+git -C "$clone" add --all
+
+if git -C "$clone" diff --cached --quiet; then
+  printf 'wiki-publish: wiki already up to date\n'
+  exit 0
+fi
+
+message='docs(wiki): regenerate from repository docs'
+if [ -n "$source_sha" ]; then
+  message="docs(wiki): regenerate from ${source_sha:0:12}"
+fi
+git -C "$clone" \
+  -c user.name='github-actions[bot]' \
+  -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+  commit --quiet -m "$message"
+
+branch=$(git -C "$clone" symbolic-ref --short HEAD)
+if ! git -C "$clone" push --quiet origin "HEAD:refs/heads/$branch"; then
+  printf '::error::wiki-publish: push to %s failed\n' "$remote" >&2
+  exit 1
+fi
+printf 'wiki-publish: published %s to %s (%s)\n' \
+  "$(git -C "$clone" rev-parse --short HEAD)" "$remote" "$branch"

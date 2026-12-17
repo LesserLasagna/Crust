@@ -12,7 +12,7 @@ GitHub issue `#87` asks for Crust's GitHub Wiki (`https://github.com/LesserLasag
 - Add `.github/workflows/wiki.yml`: runs on pushes to `main` that touch the wiki sources or the wiki tooling and on `workflow_dispatch` (verify, then publish with `contents: write`), and on pull requests touching the same paths (verify only, no publish). Actions are pinned by commit SHA and every checkout sets `persist-credentials: false`.
 - Document the wiki pipeline and its one-time bootstrap (GitHub creates `Crust.wiki.git` only after the first page is saved in the web UI) in `docs/runbooks/operations.md`, and link the wiki from `README.md`.
 
-Affected files: `.github/workflows/wiki.yml`, `scripts/wiki-generate`, `scripts/wiki-publish`, `scripts/test-wiki`, `justfile`, `README.md`, `docs/runbooks/operations.md`, and the new `openspec/specs/wiki-publishing/spec.md` capability. No changes to `crust-core`, `crust-app`, `crust-cli`, `openapi/crust-api.yaml`, `crust-mcp`, `Cargo.toml`, `Cargo.lock`, or `deny.toml` (no new dependencies or licenses).
+Affected files: `.github/workflows/wiki.yml`, `scripts/wiki-generate`, `scripts/wiki-publish`, `scripts/test-wiki`, `justfile`, `README.md`, `docs/runbooks/operations.md`, and the new `wiki-publishing` capability. No changes to `crust-core`, `crust-app`, `crust-cli`, `openapi/crust-api.yaml`, `crust-mcp`, `Cargo.toml`, `Cargo.lock`, or `deny.toml` (no new dependencies or licenses).
 
 ## Out of Scope
 
@@ -24,7 +24,7 @@ Affected files: `.github/workflows/wiki.yml`, `scripts/wiki-generate`, `scripts/
 ## Cross-Spec Impact
 
 - `wiki-publishing` (new): owns the generator, the publisher, the workflow, and the bootstrap runbook requirements. Its requirement titles are unique across all capabilities.
-- `release-observability`: unaffected. `Continuous Deployment on Main` keeps running `.github/workflows/release.yml` on `main`; the wiki workflow is a separate workflow with its own concurrency group (`wiki`) and only reads the `Releases and rollback` runbook section as wiki source text.
+- `release-observability`: unaffected. `Continuous Deployment on Main` keeps running `.github/workflows/release.yml` on `main`; the wiki workflow is a separate workflow with its own concurrency group (`wiki-publish`) and only reads the `Releases and rollback` runbook section as wiki source text.
 - `code-review`: compatible. `Reviewer Trust Boundary` stays satisfied: `.github/workflows/wiki.yml` never triggers on `pull_request_target`, and every checkout sets `persist-credentials: false`, which the `cargo xtask check` workflow checks enforce for `pull_request` workflows.
 - `quality-gate`: unaffected. `just gate` is unchanged apart from `shellcheck` and `actionlint` covering the new scripts and workflow, which it already discovers automatically.
 - `factory-pipeline`: compatible. The change is spec-first and declares `internal-only` surface parity, as `Dual-Surface Feature Parity Enforcement` requires.

@@ -244,6 +244,46 @@ rollback; installed users must choose which version to run.
 Analytics rollout steps are in
 [Rollout owner and review](#rollout-owner-and-review).
 
+## GitHub wiki
+
+The [wiki](https://github.com/LesserLasagna/Crust/wiki) is generated, never
+edited by hand. [wiki](../../.github/workflows/wiki.yml) runs on pushes to
+`main` that touch `README.md`, `CONTRIBUTING.md`, `docs/`, `openspec/specs/`
+or the wiki tooling, and on manual dispatch from `main`:
+
+1. `scripts/test-wiki` runs the offline generator and publisher tests.
+2. `scripts/wiki-generate` builds `Home`, `_Sidebar`, User Guide (Tools &
+   Shortcuts), Installation & Releases, FAQ & Troubleshooting, and
+   Contributing & Architecture from named sections of those files, rewriting
+   relative links to GitHub URLs. A renamed or removed source section fails
+   the run instead of publishing a partial page; update the section list in
+   the script with the docs.
+3. `scripts/wiki-publish` clones `Crust.wiki.git` with the workflow's
+   `GITHUB_TOKEN` (sent as an HTTP header, never stored), replaces every page
+   with the generated set, and commits and pushes only when something changed.
+
+Pull requests touching the same paths run steps 1 and 2 and upload the pages
+as the `wiki-pages` artifact for review; they never publish. Preview locally
+with `scripts/wiki-generate /tmp/crust-wiki` and `just test-wiki`.
+
+### One-time bootstrap
+
+GitHub creates the wiki's Git repository only after its first page is saved
+in the web UI, so the first publish fails with `cannot clone` until then. As
+a repository admin, once:
+
+1. Open **Settings > General > Features** and turn on **Wikis**. Optionally
+   turn off **Restrict editing to collaborators only** only if outside edits
+   are wanted; they are overwritten by the next publish anyway.
+2. Open the **Wiki** tab, choose **Create the first page**, and save the
+   default `Home` page unchanged.
+3. Run the `wiki` workflow from the **Actions** tab (**Run workflow** on
+   `main`). It replaces the placeholder `Home` page and adds the rest.
+
+If a publish later fails, read the run log: `cannot clone` means the wiki was
+disabled or never bootstrapped, and a rejected push means the workflow token
+lost `contents: write`. Rerun the workflow after fixing either; it is safe to
+rerun because an up-to-date wiki makes no commit.
 ## Project board
 
 Every issue and pull request in `LesserLasagna/Crust` should land on the
