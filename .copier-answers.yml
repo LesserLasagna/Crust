@@ -1,5 +1,5 @@
 # Changes here will be overwritten by Copier; never edit by hand.
-_commit: v0.1.0
+_commit: v0.2.0
 _src_path: /home/blarn/repo/rust-devcontainer
 coverage_min: 90
 msrv: 1.98.1

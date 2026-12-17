@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Build Crust for wasm32-unknown-unknown and bundle static web assets.
+#
+# Usage: scripts/build-wasm [OUT_DIR]
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+out_dir=${1:-.reports/wasm-dist}
+rm -rf "$out_dir"
+mkdir -p "$out_dir"
+
+cargo build --release --target wasm32-unknown-unknown -p crust-app --lib --locked --offline
+
+target_dir=${CARGO_TARGET_DIR:-target}
+wasm_path="$target_dir/wasm32-unknown-unknown/release/crust_app.wasm"
+[ -f "$wasm_path" ] || {
+  printf 'build-wasm: missing %s\n' "$wasm_path" >&2
+  exit 1
+}
+
+wasm-bindgen --out-dir "$out_dir" --target web --no-typescript "$wasm_path"
+cp web/index.html "$out_dir/index.html"
+
+for required in index.html crust_app.js crust_app_bg.wasm; do
+  if [ ! -s "$out_dir/$required" ]; then
+    printf 'build-wasm: missing or empty output %s/%s\n' "$out_dir" "$required" >&2
+    exit 1
+  fi
+done
+
+printf 'build-wasm: packaged WebAssembly bundle in %s\n' "$out_dir"
