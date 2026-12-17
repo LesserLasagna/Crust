@@ -26,7 +26,7 @@ tracing = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 arboard = { workspace = true }
-eframe = { version = "0.38", default-features = false, features = ["x11", "wayland"] }
+eframe = { workspace = true, features = ["x11", "wayland"] }
 sentry = { workspace = true }
 tracing-subscriber = { workspace = true }
 ureq = { workspace = true }

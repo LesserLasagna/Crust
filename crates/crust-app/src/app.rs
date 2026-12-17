@@ -6,8 +6,6 @@ use eframe::egui;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::clipboard::ArboardClipboard;
 use crate::clipboard::ImageClipboard;
-#[cfg(target_arch = "wasm32")]
-use crate::clipboard::NoopClipboard;
 use crate::state::{ActiveModal, PaintAppState, PendingAction, PointerButton, ShortcutCommand};
 use crate::theme;
 
@@ -132,10 +130,16 @@ impl PaintApp {
     pub fn new_with_ctx(ctx: &egui::Context) -> Self {
         theme::apply_forge_theme(ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        let mut app = Self::with_clipboard(Box::new(ArboardClipboard::default()));
+        let app = {
+            let mut app = Self::with_clipboard(Box::new(ArboardClipboard::default()));
+            app.theme_applied = true;
+            app
+        };
         #[cfg(target_arch = "wasm32")]
-        let mut app = Self::with_clipboard(Box::new(NoopClipboard));
-        app.theme_applied = true;
+        let app = Self {
+            theme_applied: true,
+            ..Self::default()
+        };
         app
     }
 
@@ -226,6 +230,7 @@ impl PaintApp {
             return Some(ShortcutCommand::TogglePixelGrid);
         }
         if text_focus {
+            #[cfg(not(target_arch = "wasm32"))]
             if self.state.text_entry.is_some() && ctrl && i.key_pressed(egui::Key::S) {
                 return Some(if shift {
                     ShortcutCommand::SaveAs
@@ -269,13 +274,16 @@ impl PaintApp {
         if shift && i.key_pressed(egui::Key::Z) {
             return Some(ShortcutCommand::Redo);
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if shift && i.key_pressed(egui::Key::S) {
             return Some(ShortcutCommand::SaveAs);
         }
         [
             (egui::Key::Z, ShortcutCommand::Undo),
             (egui::Key::Y, ShortcutCommand::Redo),
+            #[cfg(not(target_arch = "wasm32"))]
             (egui::Key::S, ShortcutCommand::Save),
+            #[cfg(not(target_arch = "wasm32"))]
             (egui::Key::O, ShortcutCommand::Open),
             (egui::Key::N, ShortcutCommand::New),
             (egui::Key::X, ShortcutCommand::Cut),
@@ -331,22 +339,25 @@ impl PaintApp {
                 self.state.request_new_canvas();
                 ui.close();
             }
-            if ui.button("Open... (Ctrl+O)").clicked() {
-                self.state.request_open_path();
-                ui.close();
-            }
-            if ui.button("Save (Ctrl+S)").clicked() {
-                self.state.save();
-                ui.close();
-            }
-            if ui.button("Save As... (Ctrl+Shift+S)").clicked() {
-                self.state.open_save_as_modal();
-                ui.close();
-            }
-            ui.separator();
-            if ui.button("Quit").clicked() {
-                self.state.request_quit();
-                ui.close();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if ui.button("Open... (Ctrl+O)").clicked() {
+                    self.state.request_open_path();
+                    ui.close();
+                }
+                if ui.button("Save (Ctrl+S)").clicked() {
+                    self.state.save();
+                    ui.close();
+                }
+                if ui.button("Save As... (Ctrl+Shift+S)").clicked() {
+                    self.state.open_save_as_modal();
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Quit").clicked() {
+                    self.state.request_quit();
+                    ui.close();
+                }
             }
         });
     }
@@ -719,6 +730,7 @@ impl PaintApp {
     fn ui_modal_body(&mut self, ui: &mut egui::Ui, just_opened: bool) {
         match &mut self.state.modal {
             ActiveModal::ConfirmUnsaved { action } => {
+                #[cfg(not(target_arch = "wasm32"))]
                 let prompt = match action {
                     PendingAction::NewCanvas => {
                         "You have unsaved changes. Save before creating a new canvas?"
@@ -727,6 +739,12 @@ impl PaintApp {
                         "You have unsaved changes. Save before opening another file?"
                     }
                     PendingAction::Quit => "You have unsaved changes. Save before quitting?",
+                };
+                #[cfg(target_arch = "wasm32")]
+                let prompt = match action {
+                    PendingAction::NewCanvas | PendingAction::OpenPath | PendingAction::Quit => {
+                        "You have unsaved changes. Discard them and create a new canvas?"
+                    }
                 };
                 ui.label(prompt);
             }
@@ -774,17 +792,32 @@ impl PaintApp {
         let is_confirm_unsaved = matches!(self.state.modal, ActiveModal::ConfirmUnsaved { .. });
         ui.horizontal(|ui| {
             if is_confirm_unsaved {
-                let save_clicked = forge_primary_button(ui, "Save").clicked();
-                let discard_clicked = forge_secondary_button(ui, "Discard").clicked();
-                let cancel_clicked = forge_secondary_button(ui, "Cancel").clicked();
-                if cancel_clicked {
-                    ModalOutcome::Cancel
-                } else if discard_clicked {
-                    ModalOutcome::Discard
-                } else if save_clicked || enter_pressed {
-                    ModalOutcome::Confirm
-                } else {
-                    ModalOutcome::None
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let save_clicked = forge_primary_button(ui, "Save").clicked();
+                    let discard_clicked = forge_secondary_button(ui, "Discard").clicked();
+                    let cancel_clicked = forge_secondary_button(ui, "Cancel").clicked();
+                    if cancel_clicked {
+                        ModalOutcome::Cancel
+                    } else if discard_clicked {
+                        ModalOutcome::Discard
+                    } else if save_clicked || enter_pressed {
+                        ModalOutcome::Confirm
+                    } else {
+                        ModalOutcome::None
+                    }
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let discard_clicked = forge_primary_button(ui, "Discard").clicked();
+                    let cancel_clicked = forge_secondary_button(ui, "Cancel").clicked();
+                    if cancel_clicked {
+                        ModalOutcome::Cancel
+                    } else if discard_clicked || enter_pressed {
+                        ModalOutcome::Discard
+                    } else {
+                        ModalOutcome::None
+                    }
                 }
             } else {
                 let ok_clicked = forge_primary_button(ui, "OK").clicked();
@@ -861,6 +894,7 @@ impl PaintApp {
             theme::apply_forge_theme(&ctx);
             self.theme_applied = true;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if ctx.input(|i| i.viewport().close_requested()) && !self.state.should_quit {
             if self.state.canvas.is_dirty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -885,6 +919,7 @@ impl PaintApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.last_title = title;
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if self.state.should_quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }

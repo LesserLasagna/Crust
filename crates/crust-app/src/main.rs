@@ -38,7 +38,7 @@ fn main() -> eframe::Result {
     run()
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(test)))]
 fn main() {}
 
 #[cfg(test)]
