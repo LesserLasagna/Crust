@@ -602,3 +602,26 @@ fn clipboard_events_and_shortcuts_reach_canvas_without_disrupting_text_edit() {
     harness.run();
     assert!(harness.query_by_label("Save PNG As").is_none());
 }
+
+#[test]
+fn view_menu_and_ctrl_g_toggle_the_pixel_grid() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.get_by_label("View").click();
+    harness.run();
+    harness.get_by_label("Pixel Grid (Ctrl+G)").click();
+    harness.run();
+    harness.get_by_label("Pixel grid on");
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::G);
+    harness.run();
+    harness.get_by_label("Pixel grid off");
+    harness.get_by_label_contains(" · Pencil (1 px) · ");
+
+    harness.key_press(Key::T);
+    harness.run();
+    click_canvas(&mut harness);
+    harness.get_by_label("Place Text");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::G);
+    harness.run();
+    assert!(harness.query_by_label("Pixel grid on").is_none());
+}

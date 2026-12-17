@@ -41,7 +41,7 @@ pub(super) fn paint_pixel_grid(painter: &egui::Painter, rect: egui::Rect, zoom: 
 - Lines sit at boundaries `1..len` (interior only), at `origin + i * zoom`.
 - Each line spans only the visible part of the canvas (`painter.clip_rect() ∩ rect`), and only boundaries inside that span are emitted, so a `16384`-pixel canvas at `1600%` emits at most one line per visible screen column of canvas cells.
 - The stroke is `1.0 / pixels_per_point` points wide (one physical pixel) and each coordinate goes through `Painter::round_to_pixel_center`, so lines are crisp at any display scale.
-- Color `theme::PIXEL_GRID` is `TEXT_SECONDARY` at 50% alpha (premultiplied `#53555c80`), which stays visible on both white and black pixels.
+- Color `theme::PIXEL_GRID` is `TEXT_SECONDARY` at 50% alpha (premultiplied `#53555d80`), which stays visible on both white and black pixels.
 - `ui_viewport` calls `paint_pixel_grid` after the canvas texture and before the viewport border and selection outline, only when `pixel_grid_visible()` returns `true`.
 
 No `unsafe`, `unwrap`, `expect`, panics, or slice indexing in shipping code. The only casts are `u32 -> f32` for canvas indices `<= 16_384`, which are exact in `f32` (`#[expect(clippy::cast_precision_loss, reason = ...)]`).
