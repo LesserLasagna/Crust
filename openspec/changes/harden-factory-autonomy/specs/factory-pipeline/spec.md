@@ -274,6 +274,12 @@ Delivery SHALL detect main movement during external waits and use bounded refres
 - WHEN the controller cannot pin the merge destination atomically
 - THEN it fails closed without requesting a merge
 
+#### Scenario: GitHub adapter cannot atomically pin the destination
+- GIVEN current-head quality and review evidence pass but the GitHub merge command pins only the head
+- WHEN automatic delivery reaches an open PR
+- THEN it records an atomic-destination blocker without requesting any merge or closing the issue
+- AND a later run may recover a separately merged PR only after verifying its exact head, main destination, and merge ancestry
+
 #### Scenario: Terminal verification rejects ambiguous ownership
 - GIVEN multiple or truncated PR results share the owned branch, including an unmarked open PR
 - WHEN recovery or terminal verification runs

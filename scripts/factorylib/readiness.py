@@ -169,6 +169,9 @@ def droid_in_image(report, contract, budget, env):
 
 
 def online(report, contract):
+    report.add("atomic-merge-destination", "blocked",
+               "The GitHub merge adapter pins only the head, not the destination; automatic merging is blocked.",
+               "Provide a verified atomic destination guarantee before enabling automatic merge requests.")
     forge = Forge(contract["repository"])
 
     def check(name, operation, remediation):

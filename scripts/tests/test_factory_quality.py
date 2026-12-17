@@ -148,11 +148,13 @@ esac
         self.assertNotEqual(volumes[0], volumes[1])
         calls = list(map(json.loads, (self.directory / "volume-calls.jsonl").read_text().splitlines()))
         self.assertEqual([call["argv"][3:] for call in calls], volumes)
-        self.env["GATE_COVERAGE_MIN"] = "97"
-        result = self.quality("gate")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        captured = json.loads((self.directory / "gate-env.json").read_text())
-        self.assertEqual(captured["env"]["GATE_COVERAGE_MIN"], "97")
+        for configured in ("97", "92.5", "100.0"):
+            with self.subTest(configured=configured):
+                self.env["GATE_COVERAGE_MIN"] = configured
+                result = self.quality("gate")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                captured = json.loads((self.directory / "gate-env.json").read_text())
+                self.assertEqual(captured["env"]["GATE_COVERAGE_MIN"], configured)
 
     def rejects_escaped_raw_issue_body_in_scorer_results(self):
         issue = json.loads(self.issue.read_text())

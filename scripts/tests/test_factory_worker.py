@@ -94,6 +94,8 @@ record = {'argv':args, 'mounts':mounts,
 with (root/'calls.jsonl').open('a') as stream:
     stream.write(json.dumps(record)+'\\n')
 mode = (root/'mode').read_text() if (root/'mode').exists() else 'valid'
+if context['stage'] == 'triage' and mode == 'spec-valid': mode = 'valid'
+if context['stage'] == 'implement' and mode == 'scorer-revise': mode = 'missing'
 if mode == 'wait':
     child = subprocess.Popen([sys.executable,'-c','import time; time.sleep(2)'])
     (root/'worker-pids.json').write_text(json.dumps([os.getpid(),child.pid]))
@@ -393,6 +395,7 @@ if mode == 'leak-duplicate':
                 result = self.worker("spec")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("work-item metadata", result.stderr)
+
     def rejects_either_forge_token_in_the_container_smoke_precondition(self):
         for env in ({}, {"GH_TOKEN": "gh-dummy"}, {"GITHUB_TOKEN": "github-dummy"}):
             with self.subTest(names=sorted(env)):
@@ -401,6 +404,7 @@ if mode == 'leak-duplicate':
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode == 0, not env)
                 self.assertEqual("clean" in result.stdout, not env)
+
     @unittest.skipUnless(os.environ.get("FACTORY_REAL_WORKER_SMOKE") == "1",
                          "opt-in real-container smoke, no model request")
     def runs_in_the_pinned_container_without_forge_credentials_or_socket(self):
