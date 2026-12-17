@@ -44,6 +44,7 @@ jobs:
           scripts/in-container --no-fetch scripts/kit-drift
           scripts/in-container just gate
           scripts/in-container --no-fetch just test-posthog
+          scripts/in-container --no-fetch just test-dev-watch
       - name: Gate summary
         if: always()
         run: |
