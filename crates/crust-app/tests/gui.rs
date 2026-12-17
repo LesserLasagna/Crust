@@ -266,6 +266,27 @@ fn pixel_chrome_quick_controls_and_palette_swap() {
         doc_chip_rect.max.x <= 800.0 && doc_chip_rect.min.x >= 0.0,
         "document chip clipped outside viewport: {doc_chip_rect:?}"
     );
+    let status_rect = harness.get_by_label("✔ clean").rect();
+    let undo_rect = harness.get_by_label("Quick Undo").rect();
+    let redo_rect = harness.get_by_label("Quick Redo").rect();
+    let plus_rect = harness.get_by_label("+").rect();
+    assert!(
+        undo_rect.min.y > doc_chip_rect.max.y && redo_rect.min.y > doc_chip_rect.max.y,
+        "undo/redo should sit below the top bar: top={doc_chip_rect:?}, undo={undo_rect:?}, redo={redo_rect:?}"
+    );
+    assert!(
+        (undo_rect.center().y - status_rect.center().y).abs() <= 8.0
+            && (redo_rect.center().y - status_rect.center().y).abs() <= 8.0,
+        "undo/redo should align with bottom status bar: status={status_rect:?}, undo={undo_rect:?}, redo={redo_rect:?}"
+    );
+    assert!(
+        undo_rect.max.x <= redo_rect.min.x,
+        "Quick Undo should appear to the left of Quick Redo: undo={undo_rect:?}, redo={redo_rect:?}"
+    );
+    assert!(
+        (plus_rect.center().y - doc_chip_rect.center().y).abs() <= 8.0,
+        "zoom controls should remain in the top bar: top={doc_chip_rect:?}, plus={plus_rect:?}"
+    );
     harness.get_by_label("Fill").click();
     harness.run();
     harness.get_by_label("8").click();

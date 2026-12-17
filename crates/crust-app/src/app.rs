@@ -390,7 +390,7 @@ impl PaintApp {
         self.render_left_sidebar(ui);
     }
 
-    fn ui_status_bar(&self, ui: &mut egui::Ui) {
+    fn ui_status_bar(&mut self, ui: &mut egui::Ui) {
         self.render_status_bar(ui);
     }
 
