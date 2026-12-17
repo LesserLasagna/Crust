@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+# Zero-dependency dev-mode hot-reload watcher for Crust.
+# Builds Crust incrementally and restarts the running window whenever watched
+# source files change, keeping the current window alive if a build fails.
+#
+# Usage:
+#   scripts/dev-watch [--release] [--once] [-h|--help] [-- <app-args>...]
+#
+# Options:
+#   --release        Build and run the release binary instead of debug.
+#   --once           Build once, run the app once, and propagate its exit code.
+#   -h, --help       Show this help text and exit 0.
+#   --               Pass all following arguments directly to the crust binary.
+#
+# Environment overrides:
+#   CRUST_DEV_ROOT           Repository root (default: parent of scripts/).
+#   CRUST_DEV_WATCH_PATHS    Colon-separated paths relative to root to watch
+#                            (default: crates:Cargo.toml:Cargo.lock).
+#   CRUST_DEV_BUILD_CMD      Custom shell command run inside root to build.
+#   CRUST_DEV_BIN            Custom path to the built executable.
+#   CRUST_DEV_WATCHER        Watch backend: auto (default), inotify, or poll.
+#   CRUST_DEV_POLL_INTERVAL  Seconds between poll scans (default: 0.5).
+#   CRUST_DEV_DEBOUNCE       Debounce delay after file events in seconds (default: 0.15).
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/dev-watch [--release] [--once] [-h|--help] [-- <app-args>...]
+
+Build Crust incrementally and restart the running window whenever watched
+source files change. If a rebuild fails, the currently running window stays open.
+EOF
+}
+
+profile=debug
+once=0
+app_args=()
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --release)
+      profile=release
+      shift
+      ;;
+    --once)
+      once=1
+      shift
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      app_args=("$@")
+      break
+      ;;
+    -*)
+      printf 'dev-watch: unknown option: %s\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      printf 'dev-watch: unexpected argument: %s (pass app args after --)\n' "$1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+default_root=$(cd "$(dirname "$0")/.." && pwd)
+root=${CRUST_DEV_ROOT:-$default_root}
+watch_paths_spec=${CRUST_DEV_WATCH_PATHS:-crates:Cargo.toml:Cargo.lock}
+watcher_mode=${CRUST_DEV_WATCHER:-auto}
+poll_interval=${CRUST_DEV_POLL_INTERVAL:-0.5}
+debounce=${CRUST_DEV_DEBOUNCE:-0.15}
+
+if [ -n "${CRUST_DEV_BIN:-}" ]; then
+  app_bin=$CRUST_DEV_BIN
+else
+  target_dir=${CARGO_TARGET_DIR:-$root/target}
+  case "$target_dir" in
+    /*) ;;
+    *) target_dir="$root/$target_dir" ;;
+  esac
+  app_bin="$target_dir/$profile/crust"
+fi
+
+case "$watcher_mode" in
+  auto)
+    if command -v inotifywait >/dev/null 2>&1; then
+      watcher_backend=inotify
+    else
+      watcher_backend=poll
+    fi
+    ;;
+  inotify)
+    if ! command -v inotifywait >/dev/null 2>&1; then
+      printf 'dev-watch: CRUST_DEV_WATCHER=inotify requested, but inotifywait is missing\n' >&2
+      exit 2
+    fi
+    watcher_backend=inotify
+    ;;
+  poll)
+    watcher_backend=poll
+    ;;
+  *)
+    printf 'dev-watch: invalid CRUST_DEV_WATCHER=%s (expected auto, inotify, or poll)\n' "$watcher_mode" >&2
+    exit 2
+    ;;
+esac
+
+watch_targets=()
+IFS=: read -r -a raw_paths <<<"$watch_paths_spec"
+for rel in "${raw_paths[@]}"; do
+  [ -n "$rel" ] || continue
+  case "$rel" in
+    /*) candidate=$rel ;;
+    *) candidate="$root/$rel" ;;
+  esac
+  if [ -e "$candidate" ]; then
+    watch_targets+=("$candidate")
+  fi
+done
+
+if [ "${#watch_targets[@]}" -eq 0 ]; then
+  printf 'dev-watch: no existing paths to watch under %s (from %s)\n' "$root" "$watch_paths_spec" >&2
+  exit 2
+fi
+
+app_pid=""
+watcher_pid=""
+
+stop_pid() {
+  local pid=$1
+  [ -n "$pid" ] || return 0
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    local i=0
+    while [ "$i" -lt 20 ]; do
+      if ! kill -0 "$pid" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1
+      i=$((i + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  fi
+  wait "$pid" 2>/dev/null || true
+}
+
+cleanup_children() {
+  if [ -n "$watcher_pid" ]; then
+    kill -TERM "$watcher_pid" 2>/dev/null || true
+    wait "$watcher_pid" 2>/dev/null || true
+    watcher_pid=""
+  fi
+  if [ -n "$app_pid" ]; then
+    stop_pid "$app_pid"
+    app_pid=""
+  fi
+}
+
+on_exit() {
+  local exit_code=$?
+  trap - EXIT INT TERM
+  cleanup_children
+  exit "$exit_code"
+}
+
+on_signal() {
+  trap - EXIT INT TERM
+  cleanup_children
+  exit 0
+}
+
+trap on_exit EXIT
+trap on_signal INT TERM
+
+log() {
+  printf '[dev-watch] %s\n' "$1" >&2
+}
+
+run_build() {
+  if [ -n "${CRUST_DEV_BUILD_CMD:-}" ]; then
+    (cd "$root" && bash -c "$CRUST_DEV_BUILD_CMD")
+    return
+  fi
+
+  local cargo_args=(build -p crust-app --bin crust --locked)
+  if [ "$profile" = release ]; then
+    cargo_args+=(--release)
+  fi
+  (cd "$root" && cargo "${cargo_args[@]}")
+}
+
+launch_app() {
+  if [ ! -x "$app_bin" ]; then
+    log "binary is missing or not executable: $app_bin"
+    return 1
+  fi
+  "$app_bin" ${app_args[@]+"${app_args[@]}"} &
+  app_pid=$!
+  log "started app (pid $app_pid)"
+}
+
+compute_snapshot() {
+  find "${watch_targets[@]}" \
+    -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \) \
+    -printf '%p %T@ %s\n' 2>/dev/null | LC_ALL=C sort
+}
+
+sleep_debounce() {
+  case "$debounce" in
+    '' | 0 | 0.0 | 0.00) ;;
+    *) sleep "$debounce" ;;
+  esac
+}
+
+wait_for_change_inotify() {
+  inotifywait -qq -r -e modify,create,delete,move \
+    --exclude '(^|/)(target|\.git)(/|$)|(\.sw[px]|~|\.tmp)$' \
+    "${watch_targets[@]}" &
+  watcher_pid=$!
+  local status=0
+  wait "$watcher_pid" || status=$?
+  watcher_pid=""
+  [ "$status" -eq 0 ] || return "$status"
+  sleep_debounce
+}
+
+wait_for_change_poll() {
+  local prev=$1
+  local next
+  while true; do
+    sleep "$poll_interval"
+    next=$(compute_snapshot)
+    if [ "$next" != "$prev" ]; then
+      sleep_debounce
+      return 0
+    fi
+  done
+}
+
+build_and_restart() {
+  log "building ($profile)..."
+  if ! run_build; then
+    if [ -n "$app_pid" ] && kill -0 "$app_pid" 2>/dev/null; then
+      log "build failed; keeping current app running (pid $app_pid)"
+    else
+      log "build failed; waiting for changes"
+    fi
+    return 1
+  fi
+
+  if [ -n "$app_pid" ]; then
+    log "restarting app..."
+    stop_pid "$app_pid"
+    app_pid=""
+  fi
+  launch_app
+}
+
+if [ "$once" -eq 1 ]; then
+  run_build
+  launch_app
+  status=0
+  wait "$app_pid" || status=$?
+  app_pid=""
+  exit "$status"
+fi
+
+log "watching (${watcher_backend}) under $root"
+build_and_restart || true
+
+snapshot=""
+if [ "$watcher_backend" = poll ]; then
+  snapshot=$(compute_snapshot)
+fi
+
+while true; do
+  if [ "$watcher_backend" = inotify ]; then
+    wait_for_change_inotify || break
+  else
+    wait_for_change_poll "$snapshot" || break
+    snapshot=$(compute_snapshot)
+  fi
+  build_and_restart || true
+done

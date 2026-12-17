@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# Offline, deterministic test suite for scripts/dev-watch.
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+dev_watch="$repo_root/scripts/dev-watch"
+
+tmp=$(mktemp -d)
+bg_pids=()
+
+cleanup() {
+  local pid
+  for pid in "${bg_pids[@]+"${bg_pids[@]}"}"; do
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
+  rm -rf -- "$tmp"
+}
+trap cleanup EXIT
+
+fail() {
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+wait_for_line_count() {
+  local file=$1 expected=$2 i=0
+  while [ "$i" -lt 50 ]; do
+    if [ -f "$file" ]; then
+      local count
+      count=$(wc -l <"$file" | tr -d ' ')
+      if [ "$count" -ge "$expected" ]; then
+        return 0
+      fi
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  fail "timed out waiting for $expected line(s) in $file"
+}
+
+wait_for_pid_exit() {
+  local pid=$1 i=0
+  while [ "$i" -lt 50 ]; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.1
+    i=$((i + 1))
+  done
+  fail "timed out waiting for pid $pid to exit"
+}
+
+write_exec() {
+  local dst=$1 src=$2
+  cp "$src" "$dst"
+  chmod +x "$dst"
+}
+
+# 1. --help exits 0 and --bogus exits 2.
+help_out=$("$dev_watch" --help)
+case "$help_out" in
+  *"scripts/dev-watch"*) ;;
+  *) fail "--help output missing usage header" ;;
+esac
+
+if "$dev_watch" --bogus >/dev/null 2>&1; then
+  fail "--bogus should fail"
+fi
+status=0
+"$dev_watch" --bogus >/dev/null 2>&1 || status=$?
+[ "$status" -eq 2 ] || fail "--bogus exited with $status, expected 2"
+
+# Prepare fake workspace and executables via copy to avoid ETXTBSY.
+fake_root="$tmp/workspace"
+mkdir -p "$fake_root/crates/app/src" "$tmp/bin"
+printf 'fn main() {}\n' >"$fake_root/crates/app/src/main.rs"
+printf '[workspace]\n' >"$fake_root/Cargo.toml"
+
+cat >"$tmp/build-src.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state_dir=${TEST_STATE_DIR:?}
+if [ -f "$state_dir/fail-build" ]; then
+  exit 1
+fi
+count=0
+if [ -f "$state_dir/build-count" ]; then
+  count=$(cat "$state_dir/build-count")
+fi
+count=$((count + 1))
+printf '%s' "$count" >"$state_dir/build-count"
+EOF
+write_exec "$tmp/bin/fake-build" "$tmp/build-src.sh"
+
+cat >"$tmp/app-src.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state_dir=${TEST_STATE_DIR:?}
+version=$(cat "$state_dir/build-count")
+printf 'run-%s %s %s\n' "$version" "$$" "$*" >>"$state_dir/app-runs"
+if [ -n "${FAKE_APP_EXIT:-}" ]; then
+  exit "$FAKE_APP_EXIT"
+fi
+trap 'exit 0' TERM INT
+while true; do
+  sleep 0.1
+done
+EOF
+write_exec "$tmp/bin/fake-app" "$tmp/app-src.sh"
+
+# 2. --once builds once, forwards args after --, and returns app exit code.
+once_state="$tmp/state-once"
+mkdir -p "$once_state"
+once_status=0
+TEST_STATE_DIR="$once_state" \
+  FAKE_APP_EXIT=7 \
+  CRUST_DEV_ROOT="$fake_root" \
+  CRUST_DEV_BUILD_CMD="$tmp/bin/fake-build" \
+  CRUST_DEV_BIN="$tmp/bin/fake-app" \
+  "$dev_watch" --once -- --hello world || once_status=$?
+[ "$once_status" -eq 7 ] || fail "--once returned $once_status, expected 7"
+grep -qx 'run-1 [0-9]\+ --hello world' "$once_state/app-runs" \
+  || fail "--once did not forward args cleanly"
+
+# 3-5. Poll-mode reload, failed build keeping app alive, recovery, and SIGTERM shutdown.
+poll_state="$tmp/state-poll"
+mkdir -p "$poll_state"
+poll_log="$tmp/poll.log"
+
+TEST_STATE_DIR="$poll_state" \
+  CRUST_DEV_ROOT="$fake_root" \
+  CRUST_DEV_BUILD_CMD="$tmp/bin/fake-build" \
+  CRUST_DEV_BIN="$tmp/bin/fake-app" \
+  CRUST_DEV_WATCHER=poll \
+  CRUST_DEV_POLL_INTERVAL=0.05 \
+  CRUST_DEV_DEBOUNCE=0 \
+  "$dev_watch" >"$poll_log" 2>&1 &
+watcher_pid=$!
+bg_pids+=("$watcher_pid")
+
+wait_for_line_count "$poll_state/app-runs" 1
+pid1=$(awk 'NR == 1 { print $2 }' "$poll_state/app-runs")
+kill -0 "$pid1" 2>/dev/null || fail "run-1 pid $pid1 should be running"
+
+# Trigger reload to v2.
+sleep 0.05
+printf 'fn main() { let _v = 2; }\n' >"$fake_root/crates/app/src/main.rs"
+wait_for_line_count "$poll_state/app-runs" 2
+pid2=$(awk 'NR == 2 { print $2 }' "$poll_state/app-runs")
+[ "$pid2" != "$pid1" ] || fail "expected new pid on reload"
+wait_for_pid_exit "$pid1"
+kill -0 "$pid2" 2>/dev/null || fail "run-2 pid $pid2 should be running"
+
+# Break build and trigger edit: pid2 must remain alive.
+: >"$poll_state/fail-build"
+sleep 0.05
+printf 'fn main() { broken\n' >"$fake_root/crates/app/src/main.rs"
+i=0
+while [ "$i" -lt 50 ]; do
+  if grep -q 'keeping current app running' "$poll_log" 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+  i=$((i + 1))
+done
+grep -q 'keeping current app running' "$poll_log" \
+  || fail "expected log about keeping current app running after failed build"
+kill -0 "$pid2" 2>/dev/null || fail "pid2 $pid2 should stay alive when rebuild fails"
+run_count=$(wc -l <"$poll_state/app-runs" | tr -d ' ')
+[ "$run_count" -eq 2 ] || fail "failed build should not launch a new app"
+
+# Fix build and trigger edit: should stop pid2 and launch v3.
+rm -f "$poll_state/fail-build"
+sleep 0.05
+printf 'fn main() { let _v = 3; }\n' >"$fake_root/crates/app/src/main.rs"
+wait_for_line_count "$poll_state/app-runs" 3
+pid3=$(awk 'NR == 3 { print $2 }' "$poll_state/app-runs")
+wait_for_pid_exit "$pid2"
+kill -0 "$pid3" 2>/dev/null || fail "run-3 pid $pid3 should be running"
+
+# SIGTERM shuts down dev-watch cleanly and stops pid3.
+kill -TERM "$watcher_pid"
+wait "$watcher_pid"
+wait_for_pid_exit "$pid3"
+
+# 6. inotify-mode smoke reload test when inotifywait is available.
+if command -v inotifywait >/dev/null 2>&1; then
+  ino_state="$tmp/state-ino"
+  mkdir -p "$ino_state"
+  TEST_STATE_DIR="$ino_state" \
+    CRUST_DEV_ROOT="$fake_root" \
+    CRUST_DEV_BUILD_CMD="$tmp/bin/fake-build" \
+    CRUST_DEV_BIN="$tmp/bin/fake-app" \
+    CRUST_DEV_WATCHER=inotify \
+    CRUST_DEV_DEBOUNCE=0 \
+    "$dev_watch" >"$tmp/ino.log" 2>&1 &
+  ino_pid=$!
+  bg_pids+=("$ino_pid")
+
+  wait_for_line_count "$ino_state/app-runs" 1
+  ino_pid1=$(awk 'NR == 1 { print $2 }' "$ino_state/app-runs")
+  sleep 0.1
+  printf 'fn main() { let _v = 4; }\n' >"$fake_root/crates/app/src/main.rs"
+  wait_for_line_count "$ino_state/app-runs" 2
+  ino_pid2=$(awk 'NR == 2 { print $2 }' "$ino_state/app-runs")
+  wait_for_pid_exit "$ino_pid1"
+
+  kill -TERM "$ino_pid"
+  wait "$ino_pid"
+  wait_for_pid_exit "$ino_pid2"
+fi
+
+printf 'test-dev-watch: PASSED\n'
