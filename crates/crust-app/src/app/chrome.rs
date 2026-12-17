@@ -251,10 +251,79 @@ fn render_quick_actions_ui(
     .unwrap_or(QuickAction::None)
 }
 
+fn compact_save_status_button(
+    ui: &mut egui::Ui,
+    dirty: bool,
+    has_active_path: bool,
+    controls_enabled: bool,
+) -> bool {
+    let sense = if controls_enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 20.0), sense);
+    let fill = if controls_enabled && resp.hovered() {
+        theme::PANEL
+    } else {
+        theme::GROUND
+    };
+    let stroke = if resp.has_focus() {
+        egui::Stroke::new(theme::HAIRLINE_WIDTH, theme::SPARK)
+    } else if controls_enabled && resp.hovered() {
+        egui::Stroke::new(theme::HAIRLINE_WIDTH, theme::ACCENT_LAVENDER)
+    } else if dirty {
+        egui::Stroke::new(theme::HAIRLINE_WIDTH, theme::STATUS_WAITING)
+    } else {
+        theme::subtle_stroke()
+    };
+    let fg = if !controls_enabled {
+        theme::BORDER_SUBTLE
+    } else if dirty {
+        theme::STATUS_WAITING
+    } else {
+        theme::STATUS_LIVE
+    };
+    ui.painter().rect(
+        rect,
+        theme::RADIUS_FRAME,
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let (glyph, a11y_label, tooltip) = if dirty {
+        (
+            ActionGlyph::Save,
+            "Save (unsaved)",
+            "Unsaved changes — click to save (Ctrl+S)",
+        )
+    } else if has_active_path {
+        (
+            ActionGlyph::Saved,
+            "Saved",
+            "Saved — click to save (Ctrl+S)",
+        )
+    } else {
+        (
+            ActionGlyph::Saved,
+            "Saved",
+            "No changes yet — click to save (Ctrl+S)",
+        )
+    };
+    paint_bitmap(ui.painter(), rect, &action_bitmap(glyph), fg);
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, controls_enabled, a11y_label)
+    });
+    let clicked = resp.clicked();
+    resp.on_hover_text(tooltip);
+    controls_enabled && clicked
+}
+
 impl PaintApp {
     /// Renders the top OpenCode-style menu bar, document status chip, and quick controls.
     pub(super) fn render_top_bar(&mut self, ui: &mut egui::Ui) {
         let mut quick = QuickAction::None;
+        let mut save_clicked = false;
         let zoom_label = self.state.zoom_percent_label();
         let can_undo = self.state.history.can_undo();
         let can_redo = self.state.history.can_redo();
@@ -278,7 +347,7 @@ impl PaintApp {
                         self.ui_view_menu(ui);
 
                         ui.separator();
-                        self.render_doc_chip(ui);
+                        save_clicked = self.render_doc_chip(ui, !modal_open);
                     },
                     |ui| {
                         quick = render_quick_actions_ui(
@@ -293,6 +362,9 @@ impl PaintApp {
             })
             .response;
         if !modal_open {
+            if save_clicked {
+                self.state.save();
+            }
             match quick {
                 QuickAction::None => {}
                 QuickAction::Undo => {
@@ -313,11 +385,13 @@ impl PaintApp {
         );
     }
 
-    fn render_doc_chip(&self, ui: &mut egui::Ui) {
+    fn render_doc_chip(&self, ui: &mut egui::Ui, controls_enabled: bool) -> bool {
         let name = self.state.document_name();
         let w = self.state.canvas.width();
         let h = self.state.canvas.height();
         let dirty = self.state.canvas.is_dirty();
+        let has_active_path = self.state.active_path.is_some();
+        let max_title_w = (ui.available_width() - 215.0).max(72.0);
         egui::Frame::new()
             .fill(theme::PANEL)
             .stroke(theme::subtle_stroke())
@@ -325,17 +399,23 @@ impl PaintApp {
             .inner_margin(egui::Margin::symmetric(6, 2))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    if dirty {
-                        ui.label(mono("◆", 10.5, theme::STATUS_WAITING));
-                    }
-                    ui.label(mono(
-                        format!("{name} · {w}×{h}"),
-                        11.0,
-                        theme::TEXT_SECONDARY,
-                    ));
-                });
-            });
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.scope(|ui| {
+                        ui.set_max_width(max_title_w);
+                        ui.add(
+                            egui::Label::new(mono(
+                                format!("{name} · {w}×{h}"),
+                                11.0,
+                                theme::TEXT_SECONDARY,
+                            ))
+                            .truncate(),
+                        );
+                    });
+                    compact_save_status_button(ui, dirty, has_active_path, controls_enabled)
+                })
+                .inner
+            })
+            .inner
     }
 
     /// Renders the left pixel-art tool grid, brush size section, and palette sidebar.
