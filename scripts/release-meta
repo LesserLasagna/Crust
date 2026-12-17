@@ -2,16 +2,12 @@
 # Compute deterministic release metadata for GitHub Actions release builds.
 #
 # Environment:
-#   CARGO_TOML           Optional path to Cargo.toml (default: Cargo.toml)
 #   GITHUB_REF_TYPE      "branch" or "tag"
 #   GITHUB_REF_NAME      "main" (for branch) or "v<workspace_version>" (for tag)
 #   GITHUB_RUN_NUMBER    Numeric workflow run number (required for branch=main)
-#   RELEASE_SHA          Optional commit SHA override (default: GITHUB_SHA or HEAD)
-#   GITHUB_SHA           Commit SHA from Actions
-#   SKIP_ANCESTOR_CHECK  Set to "1" in offline tests to skip origin/main ancestry check
-#   GITHUB_OUTPUT        Required when passing --github-output
+#   GITHUB_SHA           Commit SHA from Actions (falls back to local HEAD)
 #
-# Output keys (stdout or $GITHUB_OUTPUT):
+# Stdout output:
 #   tag, mode, cliff_args
 set -euo pipefail
 
@@ -20,21 +16,12 @@ die() {
   exit 1
 }
 
-write_github_output=0
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --github-output)
-      write_github_output=1
-      shift
-      ;;
-    *)
-      die "unknown argument: $1"
-      ;;
-  esac
-done
+if [ "$#" -gt 0 ]; then
+  die "unknown argument: $1"
+fi
 
-cargo_toml=${CARGO_TOML:-Cargo.toml}
-[ -f "$cargo_toml" ] || die "Cargo.toml not found: $cargo_toml"
+cargo_toml="Cargo.toml"
+[ -f "$cargo_toml" ] || die "Cargo.toml not found in working directory"
 
 version=$(
   python3 - "$cargo_toml" <<'PY'
@@ -50,7 +37,8 @@ print(version)
 PY
 ) || exit 1
 
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "unsupported workspace version '$version'"
+semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+[[ $version =~ $semver ]] || die "unsupported workspace version '$version'"
 
 ref_type=${GITHUB_REF_TYPE:-}
 ref_name=${GITHUB_REF_NAME:-}
@@ -60,43 +48,37 @@ case "$ref_type" in
     [ "$ref_name" = "main" ] || die "branch releases require GITHUB_REF_NAME=main (got '$ref_name')"
     run_number=${GITHUB_RUN_NUMBER:-}
     [[ $run_number =~ ^[0-9]+$ ]] || die "GITHUB_RUN_NUMBER must be numeric (got '$run_number')"
-    raw_sha=${RELEASE_SHA:-${GITHUB_SHA:-}}
+    raw_sha=${GITHUB_SHA:-}
     if [ -z "$raw_sha" ]; then
       raw_sha=$(git rev-parse --short=7 HEAD) || die "failed to resolve HEAD commit SHA"
     fi
     [[ $raw_sha =~ ^[0-9a-fA-F]{7,40}$ ]] || die "commit SHA must be 7..40 hex chars (got '$raw_sha')"
     short_sha=${raw_sha:0:7}
     short_sha=${short_sha,,}
-    tag="v${version}-main.${run_number}.${short_sha}"
+    base_version=${version%%+*}
+    if [[ $base_version == *-* ]]; then
+      tag="v${base_version}.main.${run_number}.g${short_sha}"
+    else
+      tag="v${base_version}-main.${run_number}.g${short_sha}"
+    fi
     mode="publish"
     cliff_args="--tag ${tag} --unreleased --strip header --output .reports/RELEASE_NOTES.md"
     ;;
   tag)
-    if [[ $ref_name == *-main.* ]]; then
-      die "automated -main. tags cannot trigger tag draft releases: '$ref_name'"
+    if [[ $ref_name == *-main.* || $ref_name == *.main.* ]]; then
+      die "automated CD tags cannot trigger tag draft releases: '$ref_name'"
     fi
     expected="v${version}"
     [ "$ref_name" = "$expected" ] || die "release tag '$ref_name' must match workspace version '$expected'"
-    if [ "${SKIP_ANCESTOR_CHECK:-0}" != "1" ]; then
-      git merge-base --is-ancestor HEAD origin/main ||
-        die "tag commit HEAD is not an ancestor of origin/main"
-    fi
+    git merge-base --is-ancestor HEAD origin/main ||
+      die "tag commit HEAD is not an ancestor of origin/main"
     tag="$ref_name"
     mode="draft"
-    cliff_args="--latest --strip header --output .reports/RELEASE_NOTES.md"
+    cliff_args='--latest --ignore-tags .*[-.]main\. --strip header --output .reports/RELEASE_NOTES.md'
     ;;
   *)
     die "unsupported GITHUB_REF_TYPE: '$ref_type'"
     ;;
 esac
 
-if [ "$write_github_output" -eq 1 ]; then
-  [ -n "${GITHUB_OUTPUT:-}" ] || die "GITHUB_OUTPUT is required with --github-output"
-  {
-    printf 'tag=%s\n' "$tag"
-    printf 'mode=%s\n' "$mode"
-    printf 'cliff_args=%s\n' "$cliff_args"
-  } >>"$GITHUB_OUTPUT"
-else
-  printf 'tag=%s\nmode=%s\ncliff_args=%s\n' "$tag" "$mode" "$cliff_args"
-fi
+printf 'tag=%s\nmode=%s\ncliff_args=%s\n' "$tag" "$mode" "$cliff_args"
