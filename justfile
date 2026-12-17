@@ -62,6 +62,15 @@ openspec-validate:
 factory-intake change:
     scripts/factory-intake {{ change }}
 
+# Enforce spec-first diffs and cross-spec consistency checks.
+[positional-arguments]
+check-spec-first *args:
+    scripts/check-spec-first "$@"
+
+# Run the offline spec-first and cross-spec consistency test suite.
+test-spec-first:
+    scripts/test-spec-first
+
 # Run the offline feature-pipeline CLI test suite.
 test-pipeline:
     scripts/test-feature-pipeline

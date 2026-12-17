@@ -91,3 +91,29 @@ Every issue in `LesserLasagna/Crust` SHALL carry exactly one `type:*` label (`ty
 - GIVEN a maintainer with admin access to Project `#4`
 - WHEN they follow the runbook and open a test issue in `LesserLasagna/Crust`
 - THEN the issue appears in the `Todo` column without manual action, `just audit-project` exits `0`, and closing the issue moves it to `Done`
+
+### Requirement: Spec-First Pull Request Enforcement
+`scripts/check-spec-first pr-diff` SHALL require every pull request altering `crates/crust-core/src/`, `crates/crust-app/src/`, or factory scripts to update an OpenSpec capability spec (`openspec/specs/*/spec.md`) or active change delta (`openspec/changes/*/specs/*/spec.md`), enforced in `.github/workflows/openspec.yml`.
+
+#### Scenario: Pull request modifies governed code without a spec update
+- GIVEN a pull request diff modifying `crates/crust-app/src/app.rs` with no matching update under `openspec/`
+- WHEN `scripts/check-spec-first pr-diff` inspects the diff
+- THEN the command names the un-specced files on stderr and exits `1`
+
+#### Scenario: Pull request updates a spec alongside governed code
+- GIVEN a pull request diff modifying `crates/crust-app/src/app.rs` and `openspec/specs/paint-ui/spec.md` (or an active change delta)
+- WHEN `scripts/check-spec-first pr-diff` runs
+- THEN the spec-first diff check and cross-spec check pass with exit code `0`
+
+### Requirement: Cross-Spec Consistency and Conflict Check
+`scripts/check-spec-first cross-specs` and `scripts/factory-intake` SHALL cross-check all `openspec/specs/*/spec.md` files and active change deltas, rejecting duplicate requirement titles, dangling `MODIFIED`/`REMOVED` targets, oversized (>500 char) requirements, and changes missing `## Cross-Spec Impact`.
+
+#### Scenario: Duplicate requirement or missing Cross-Spec Impact fails validation
+- GIVEN two capability specs defining the same `### Requirement:` title or an active change proposal lacking `## Cross-Spec Impact`
+- WHEN `scripts/check-spec-first cross-specs` (or `scripts/factory-intake`) executes
+- THEN it reports the exact conflict or missing section on stderr and exits `1`
+
+#### Scenario: Valid delta spec compatible with existing specs passes
+- GIVEN a change under `openspec/changes/<slug>/` with `## Cross-Spec Impact` and valid `ADDED`/`MODIFIED` deltas targeting existing capability requirements
+- WHEN `scripts/check-spec-first cross-specs --change <slug>` runs
+- THEN it verifies all deltas against existing `openspec/specs/*/spec.md` and exits `0`

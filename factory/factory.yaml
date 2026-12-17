@@ -34,7 +34,11 @@ blueprint:
       gates:
         openspec_valid:
           when: Always before advancing any work item from spec to implement.
-          prompt: Run `scripts/factory-intake <change-name>` and confirm all artifacts and strict OpenSpec validation pass.
+          prompt: >-
+            Run `scripts/factory-intake <change-name>` and confirm all OpenSpec
+            artifacts, cross-spec compatibility checks
+            (`scripts/check-spec-first cross-specs --change <change-name>`),
+            and strict OpenSpec validation pass.
           outputs: "'approved' only when scripts/factory-intake exits 0, or 'revise' with validation errors."
       to:
         - stage: spec
