@@ -4,10 +4,15 @@
 
 Defines Crust's full-fledged Model Context Protocol server (`crust-mcp`) exposing tools, resources, and prompts over stdio while delegating execution cleanly through `crust-cli`.
 
+## Surface Parity
+
+- Desktop GUI: interoperates with live `crust-app` sessions through `crust-cli` and `crust-api` so MCP tool calls update the desktop canvas live or target headless PNG files via `--file`.
+- CLI/OpenAPI/MCP: maps the full `crust-cli` operation set (`canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`) to typed MCP tools backed strictly by `crust-cli --json`.
+
 ## Requirements
 
 ### Requirement: MCP Stdio Protocol and CLI-Backed Tool Execution
-`crust-mcp` SHALL implement the JSON-RPC 2.0 MCP stdio protocol (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`) delegating every tool strictly to `crust-cli --json` via direct argv spawning with bounded timeouts and zero shell interpolation.
+`crust-mcp` SHALL implement the JSON-RPC 2.0 MCP stdio protocol (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`) covering the full `crust-cli` operation set (`canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`) and delegating every tool strictly to `crust-cli --json` via direct argv spawning with bounded timeouts and zero shell interpolation.
 
 #### Scenario: MCP tool invocation delegates strictly via argv to crust-cli
 - GIVEN an MCP client completing `initialize` over stdio

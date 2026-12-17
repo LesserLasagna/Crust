@@ -159,7 +159,7 @@ paths:
       operationId: canvasSave
       summary: Save the current canvas to its active path or an explicit path
       requestBody:
-        required: true
+        required: false
         content:
           application/json:
             schema:
@@ -381,7 +381,7 @@ paths:
     post:
       tags: [selection]
       operationId: selectionSet
-      summary: Select a rectangular region and lift it into a floating buffer
+      summary: Select a rectangular region on the canvas (stationary until moved, transformed, or cut)
       requestBody:
         required: true
         content:
@@ -409,7 +409,7 @@ paths:
     post:
       tags: [selection]
       operationId: selectionMove
-      summary: Translate the active floating selection by pixel delta
+      summary: Lift stationary selection if needed and translate it by pixel delta
       requestBody:
         required: true
         content:
@@ -437,7 +437,7 @@ paths:
     post:
       tags: [selection]
       operationId: selectionCommit
-      summary: Stamp active floating selection back onto the canvas
+      summary: Commit active selection (lifted or stationary) back onto the canvas
       responses:
         "200":
           description: Selection committed
@@ -455,7 +455,7 @@ paths:
     post:
       tags: [selection]
       operationId: selectionCancel
-      summary: Discard active floating selection without committing changes
+      summary: Dismiss the active selection
       responses:
         "200":
           description: Selection dismissed
@@ -573,7 +573,7 @@ paths:
     post:
       tags: [transform]
       operationId: applyTransform
-      summary: Flip or rotate either the active selection or the entire canvas
+      summary: Flip, rotate, or invert colors on either the active selection or the entire canvas
       requestBody:
         required: true
         content:
@@ -619,6 +619,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
           $ref: "#/components/responses/UnprocessableEntity"
         "503":
@@ -645,6 +647,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
           $ref: "#/components/responses/UnprocessableEntity"
         "503":
@@ -749,6 +753,10 @@ components:
         height:
           type: integer
           minimum: 1
+    CanvasDimension:
+      type: integer
+      minimum: 1
+      maximum: 16384
     RgbaHex:
       type: string
       pattern: "^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$"
@@ -775,17 +783,16 @@ components:
         - zoom
         - primary_color
         - secondary_color
+        - active_tool
         - undo_depth
         - redo_depth
         - can_undo
         - can_redo
       properties:
         width:
-          type: integer
-          minimum: 1
+          $ref: "#/components/schemas/CanvasDimension"
         height:
-          type: integer
-          minimum: 1
+          $ref: "#/components/schemas/CanvasDimension"
         dirty:
           type: boolean
         file_path:
@@ -793,13 +800,14 @@ components:
         zoom:
           type: number
           minimum: 0.25
-          maximum: 32.0
+          maximum: 16.0
         primary_color:
           $ref: "#/components/schemas/RgbaHex"
         secondary_color:
           $ref: "#/components/schemas/RgbaHex"
         active_tool:
           type: string
+          enum: [pencil, eraser, fill, line, rect, ellipse, eyedropper, select, text]
         undo_depth:
           type: integer
           minimum: 0
@@ -842,13 +850,9 @@ components:
       required: [width, height]
       properties:
         width:
-          type: integer
-          minimum: 1
-          maximum: 16384
+          $ref: "#/components/schemas/CanvasDimension"
         height:
-          type: integer
-          minimum: 1
-          maximum: 16384
+          $ref: "#/components/schemas/CanvasDimension"
         fill:
           $ref: "#/components/schemas/RgbaHex"
     FilePathRequest:
@@ -864,20 +868,19 @@ components:
       additionalProperties: false
       properties:
         path:
-          type: ["string", "null"]
+          oneOf:
+            - type: string
+              minLength: 1
+            - type: "null"
     CanvasResizeRequest:
       type: object
       additionalProperties: false
       required: [width, height]
       properties:
         width:
-          type: integer
-          minimum: 1
-          maximum: 16384
+          $ref: "#/components/schemas/CanvasDimension"
         height:
-          type: integer
-          minimum: 1
-          maximum: 16384
+          $ref: "#/components/schemas/CanvasDimension"
         mode:
           type: string
           enum: [crop, stretch]
@@ -897,7 +900,7 @@ components:
       properties:
         tool:
           type: string
-          enum: [pencil, brush, eraser]
+          enum: [pencil, eraser]
         color:
           $ref: "#/components/schemas/RgbaHex"
         size:
@@ -967,8 +970,9 @@ components:
         scale:
           type: integer
           minimum: 1
-          maximum: 32
+          maximum: 16
           default: 2
+          description: Scale multiplier applied to 8px bitmap glyphs (1..=16 maps to 8..=128 px)
         color:
           $ref: "#/components/schemas/RgbaHex"
     EyedropperRequest:
@@ -1024,7 +1028,7 @@ components:
       properties:
         operation:
           type: string
-          enum: [flip_horizontal, flip_vertical, rotate_90_cw, rotate_90_ccw, rotate_180]
+          enum: [flip_horizontal, flip_vertical, rotate_90_cw, rotate_90_ccw, rotate_180, invert_colors]
         target:
           type: string
           enum: [auto, selection, canvas]
@@ -1039,13 +1043,19 @@ components:
           maximum: 100
           default: 1
     ViewZoomRequest:
-      type: object
-      additionalProperties: false
-      properties:
-        factor:
-          type: number
-          minimum: 0.25
-          maximum: 32.0
-        step:
-          type: string
-          enum: [in, out, reset]
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [factor]
+          properties:
+            factor:
+              type: number
+              minimum: 0.25
+              maximum: 16.0
+        - type: object
+          additionalProperties: false
+          required: [step]
+          properties:
+            step:
+              type: string
+              enum: [in, out, reset]
