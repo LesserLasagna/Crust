@@ -737,7 +737,7 @@ impl PaintApp {
         let just_opened = self.last_modal_kind != kind;
         self.last_modal_kind = kind;
 
-        let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let enter_pressed = !just_opened && ctx.input(|i| i.key_pressed(egui::Key::Enter));
         let mut outcome = ModalOutcome::None;
 
         let title = match &self.state.modal {

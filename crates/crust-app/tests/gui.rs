@@ -310,3 +310,96 @@ fn pixel_chrome_quick_controls_and_palette_swap() {
     harness.run();
     harness.get_by_label("◆ modified");
 }
+
+#[test]
+fn top_bar_save_status_icon_reflects_dirty_state_and_saves_on_click() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    let title_rect = harness.get_by_label("Untitled · 800×600").rect();
+    let saved_rect = harness.get_by_label("Saved").rect();
+    assert!(
+        saved_rect.min.x >= title_rect.max.x,
+        "save icon ({saved_rect:?}) should appear to the right of title ({title_rect:?})"
+    );
+
+    // Clicking Saved on an untitled canvas opens Save PNG As.
+    harness.get_by_label("Saved").click();
+    harness.run();
+    harness.get_by_label("Save PNG As");
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Save PNG As").is_none());
+
+    // Mutating canvas switches icon to Save (unsaved).
+    harness.get_by_label("Fill").click();
+    harness.run();
+    click_canvas(&mut harness);
+    assert!(harness.query_by_label("Saved").is_none());
+    let unsaved_rect = harness.get_by_label("Save (unsaved)").rect();
+    assert!(unsaved_rect.min.x >= title_rect.max.x);
+
+    // Clicking Save (unsaved) without active path opens Save PNG As; confirming saves to disk.
+    let save_path = unique_temp_png("top_bar_save_chip");
+    let _ = std::fs::remove_file(&save_path);
+    harness.get_by_label("Save (unsaved)").click();
+    harness.run();
+    harness.get_by_label("Save PNG As");
+    harness
+        .get_by_label("PNG file path:")
+        .set_text_value_accesskit(&save_path.to_string_lossy());
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert!(save_path.exists(), "expected saved PNG at {save_path:?}");
+    assert!(harness.query_by_label("Save (unsaved)").is_none());
+    harness.get_by_label("Saved");
+    harness.get_by_label("✔ clean");
+
+    // Mutating with an active path allows one-click direct save without opening Save As.
+    harness.get_by_label("Swap").click();
+    harness.run();
+    click_canvas(&mut harness);
+    harness.get_by_label("Save (unsaved)").click();
+    harness.run();
+    assert!(harness.query_by_label("Save PNG As").is_none());
+    harness.get_by_label("Saved");
+    harness.get_by_label("✔ clean");
+    let _ = std::fs::remove_file(&save_path);
+
+    // Save button stays inert behind an open modal (including when active_path is set).
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    harness.run();
+    harness.get_by_label("New Canvas");
+    harness.get_by_label("Saved").click();
+    harness.run();
+    harness.get_by_label("New Canvas");
+    assert!(harness.query_by_label("Save PNG As").is_none());
+    let png_was_recreated = save_path.exists();
+    let _ = std::fs::remove_file(&save_path);
+    assert!(!png_was_recreated, "save icon wrote a PNG behind the modal");
+}
+
+#[test]
+fn focused_save_icon_enter_opens_save_as_without_confirming() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    for _ in 0..20 {
+        harness.key_press(Key::Tab);
+        harness.run();
+        if harness.get_by_label("Saved").is_focused() {
+            break;
+        }
+    }
+    assert!(
+        harness.get_by_label("Saved").is_focused(),
+        "Tab should reach top-bar Saved button"
+    );
+
+    // One Enter activates the button and opens Save PNG As without confirming untitled.png.
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_label("Save PNG As");
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Save PNG As").is_none());
+}
