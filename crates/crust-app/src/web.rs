@@ -25,7 +25,9 @@ pub async fn start_crust(canvas_id: &str) -> Result<(), wasm_bindgen::JsValue> {
     let element = document
         .get_element_by_id(canvas_id)
         .ok_or_else(|| wasm_bindgen::JsValue::from_str("canvas element was not found"))?;
-    let canvas: web_sys::HtmlCanvasElement = element.dyn_into()?;
+    let canvas: web_sys::HtmlCanvasElement = element.dyn_into().map_err(|_| {
+        wasm_bindgen::JsValue::from_str("canvas_id element is not an HTML <canvas>")
+    })?;
 
     eframe::WebRunner::new()
         .start(

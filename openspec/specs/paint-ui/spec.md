@@ -6,7 +6,7 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 
 ## Surface Parity
 
-- Desktop/Web GUI: `crust-app` implements every requirement in this capability across native desktop (`x11`/`wayland`) and browser WebAssembly (`wasm32-unknown-unknown` via `eframe::WebRunner`), including the layout, tools, selection, modals, shortcuts, theme, Forge-over-Nocturne menu hover/open highlights, clipboard, and pixel grid overlay.
+- Desktop/Web GUI: `crust-app` implements Crust's interactive layout, tools, selection, canvas transforms, undo/redo history, zoom, modals, shortcuts, Forge-over-Nocturne theme, menu hover/open highlights, and pixel grid overlay across native desktop (`x11`/`wayland`) and browser WebAssembly (`wasm32-unknown-unknown` via `eframe::WebRunner`). Desktop-only exceptions on `wasm32` in this release: OS image clipboard falls back to `NoopClipboard`, native local PNG `Open`/`Save`/`Save As` controls and save confirmations are disabled (browser file I/O is tracked separately in `#86`), and desktop `File -> Quit` exit closing is omitted.
 - CLI/OpenAPI/MCP: document operations (canvas, draw, selection, transform, history, zoom, and state) are mirrored natively by `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` under their own capabilities (`wasm32` web builds run in the browser without a local TCP server).
 - `gui-only:` theme styling, menu hover/open highlights, chrome layout, the text overlay window, browser `<canvas>` WebAssembly mounting (`start_crust` / `web/index.html`), and the pixel grid overlay only affect interactive viewport rendering and have no CLI/OpenAPI/MCP counterpart.
 

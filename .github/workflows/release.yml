@@ -47,7 +47,7 @@ jobs:
           scripts/in-container --no-fetch just test-dev-watch
           scripts/test-release-health
           scripts/in-container --no-fetch sh -c '
-            cargo build --release -p crust-app --locked &&
+            cargo build --release -p crust-app --locked --offline &&
             mkdir -p /reports/release &&
             tar -C /cache/target/release -czf /reports/release/crust-linux-x86_64.tar.gz crust &&
             scripts/build-wasm /reports/wasm-dist &&

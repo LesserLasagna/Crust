@@ -1,6 +1,6 @@
 # Delta Specification: Paint UI
 
-## MODIFIED Requirements
+## ADDED Requirements
 
 ### Requirement: WebAssembly Browser Entry Point
 `crust-app` SHALL compile its library target (`cdylib` + `rlib`) cleanly for `wasm32-unknown-unknown` by gating native-only clipboard, telemetry, timing, and TCP dependencies behind `#[cfg(not(target_arch = "wasm32"))]`, and MUST export `start_crust` via `wasm-bindgen` paired with `web/index.html` mounting `PaintApp` onto `<canvas id="crust-canvas">`.
