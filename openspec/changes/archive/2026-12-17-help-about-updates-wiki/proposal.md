@@ -21,5 +21,5 @@ GitHub issue `#88` completes user discovery and support workflows built on top o
 
 ## Surface Parity
 
-- Desktop/Web GUI: `crust-app` implements `Help -> About Crust`, `Help -> Check for Updates...` (explicit desktop worker vs `wasm32` `WebManaged` zero-network reload notice), and `Help -> Wiki / Documentation` (`ctx.open_url`).
-- CLI/OpenAPI/MCP: `openapi/crust-api.yaml` (`GET /v1/meta`, `GET /v1/updates/check`), `crust-cli` (`version`, `update check --json`), and `crust-mcp` (`crust_get_meta`, `crust_check_updates`).
+- Desktop/Web GUI: `crust-app` implements `Help -> About Crust`, `Help -> Check for Updates...` (explicit desktop worker vs `wasm32` `WebManaged` zero-network reload notice), and `Help -> Wiki / Documentation` (native desktop OS opener + browser tab).
+- CLI/OpenAPI/MCP: `openapi/crust-api.yaml` (`GET /v1/meta`, `GET /v1/updates/check`), `crust-cli` (`version`, `update check --json`), and `crust-mcp` (`crust_get_meta`, `crust_check_updates`) specify the forward contract matching `#88`; runnable `crust-api`, `crust-cli`, and `crust-mcp` workspace crates are tracked in `#74` and `#75`.

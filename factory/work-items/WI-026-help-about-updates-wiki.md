@@ -8,6 +8,6 @@
 ## Acceptance Criteria
 
 1. `crust-app` exposes a top-level `Help` menu (`About Crust`, `Check for Updates...`, `Wiki / Documentation`) across desktop and WebAssembly.
-2. `Help -> About Crust` displays version (`CARGO_PKG_VERSION`), OS/architecture target, MIT license, and clickable Repository, Releases, and Wiki (`https://github.com/LesserLasagna/Crust/wiki`) links.
-3. `Help -> Check for Updates...` executes strictly on explicit user click (never startup/background polling), checks `https://api.github.com/repos/LesserLasagna/Crust/releases/latest` non-blockingly on desktop via SemVer comparison, and preserves strict `wasm32` zero-knowledge privacy (`connect-src 'self'`, reload notice without browser fetch).
-4. Dual-surface parity is specified across `openapi/crust-api.yaml` (`/v1/meta`, `/v1/updates/check`), `crust-cli` (`version`, `update check --json`), and `crust-mcp` (`crust_get_meta`, `crust_check_updates`).
+2. `Help -> About Crust` displays running version (`CRUST_RELEASE_TAG` / `CARGO_PKG_VERSION`), OS/architecture target, MIT license, and clickable Repository, Releases, and Wiki (`https://github.com/LesserLasagna/Crust/wiki`) links via native desktop browser launch and browser tabs.
+3. `Help -> Check for Updates...` executes strictly on explicit user click (never startup/background polling), checks `https://api.github.com/repos/LesserLasagna/Crust/releases/latest` non-blockingly on desktop via SemVer comparison, preserves open document dialogs and unplaced text drafts, and preserves strict `wasm32` zero-knowledge privacy (`connect-src 'self'`, reload notice without browser fetch).
+4. Dual-surface parity is specified spec-first across `openapi/crust-api.yaml` (`/v1/meta`, `/v1/updates/check`), `crust-cli` (`version`, `update check --json`), and `crust-mcp` (`crust_get_meta`, `crust_check_updates`); runnable `crust-api`, `crust-cli`, and `crust-mcp` workspace crates are tracked separately in `#74` and `#75`.

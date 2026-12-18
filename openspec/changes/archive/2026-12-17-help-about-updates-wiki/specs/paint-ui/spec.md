@@ -1,5 +1,10 @@
 # Delta Specification: Paint UI Help Menu (#88)
 
+## MODIFIED Requirements
+
+### Requirement: Classic Paint Layout and Crisp Pixel Viewport
+`crust-app` SHALL present a top menu bar (`File`, `Edit`, `Image`, `View`, `Help`), left tool and color panel (`PALETTE_16`, FG/BG swatches, swap, RGB picker), bottom status bar, and central scrollable viewport with checkerboard backdrop and nearest-neighbor `0.25x` to `16x` zoom.
+
 ## ADDED Requirements
 
 ### Requirement: Help Menu, About Dialog, On-Demand Update Check, and Wiki Link
@@ -8,7 +13,7 @@
 #### Scenario: Help About dialog displays metadata and opens external documentation links
 - GIVEN `crust-app` on desktop or `wasm32`
 - WHEN the user opens `Help -> About Crust`
-- THEN `ActiveModal::About` displays `CARGO_PKG_VERSION`, target OS/arch metadata, `MIT` license, and clickable `Repository`, `Releases`, and `Wiki` links (`https://github.com/LesserLasagna/Crust/wiki`), closing cleanly via `Close` or `Escape`
+- THEN `ActiveModal::About` displays running version (`CRUST_RELEASE_TAG` or `CARGO_PKG_VERSION`), target OS/arch metadata, `MIT` license, and clickable `Wiki`, `Releases`, and `Repository` links (`https://github.com/LesserLasagna/Crust/wiki`) launching via the desktop OS opener or browser tab, preserving unplaced text drafts and closing cleanly via `Close` or `Escape` without clobbering open document modals
 
 #### Scenario: Help Wiki action opens the repository Wiki without leaving the canvas
 - GIVEN `crust-app` with no blocking modal open
