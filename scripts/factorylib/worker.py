@@ -139,9 +139,8 @@ def command(argv, tree, env, timeout=60, budget=None):
 
 
 def secret_free(data, *secrets_to_check):
-    for secret in secrets_to_check:
-        if secret and secret.encode() in data:
-            raise ValueError("worker output contains inference credentials")
+    if contains_any_secret(data, (secret.encode() for secret in secrets_to_check if secret)):
+        raise ValueError("worker output contains inference credentials")
     return data
 
 
@@ -263,7 +262,7 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
             code, _ = run(argv, env=worker_docker_env, timeout=contract["policy"]["worker_seconds"],
                           budget=budget)
         finally:
-            cleanup_error = None
+            cleanup_errors = []
             if worker_started:
                 # Killing a Docker client does not stop its daemon-owned container.
                 try:
@@ -271,13 +270,15 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
                 except (ValueError, OSError, subprocess.TimeoutExpired):
                     cleanup_code = 1
                 if cleanup_code:
-                    cleanup_error = "owned container cleanup failed; verify and remove only this run's container"
+                    cleanup_errors.append(
+                        f"owned container cleanup failed ({name}); verify and remove only this run's container"
+                    )
             try:
                 broker.close()
             except ValueError as err:
-                cleanup_error = cleanup_error or f"owned broker cleanup failed: {err}"
-            if cleanup_error:
-                raise ValueError(cleanup_error)
+                cleanup_errors.append(f"owned broker cleanup failed (run {broker.owner}): {err}")
+            if cleanup_errors:
+                raise ValueError("; ".join(cleanup_errors))
         if code:
             raise ValueError("isolated worker exited unsuccessfully")
         remove_worker_git(checkout / ".git")

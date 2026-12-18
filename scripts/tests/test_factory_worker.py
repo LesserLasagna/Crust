@@ -456,10 +456,22 @@ if mode == 'leak-duplicate':
         self.assertIn("cleanup", result.stderr)
 
     def rejects_unverified_container_cleanup_before_returning_success(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from factorylib.worker import secret_free
+
+        # secret_free handles empty, nonmatching, and matching credentials without leaking them.
+        self.assertEqual(secret_free(b"clean output", "", "other-secret"), b"clean output")
+        with self.assertRaisesRegex(ValueError, "worker output contains inference credentials"):
+            secret_free(b"leaked fk-secret value", "", "fk-secret")
+
         (self.directory / "mode").write_text("cleanup-fail")
         result = self.worker()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("cleanup", result.stderr)
+        # Simultaneous worker and broker cleanup failures preserve both diagnostics and non-secret run owner.
+        self.assertIn("owned container cleanup failed (crust-worker-", result.stderr)
+        self.assertRegex(result.stderr, r"owned broker cleanup failed \(run [0-9a-f]{32}\):")
+        self.assertNotIn(self.env["FACTORY_API_KEY"], result.stderr)
         calls = list(map(json.loads, (self.directory / "cleanup-calls.jsonl").read_text().splitlines()))
         self.assertGreaterEqual(len(calls), 2)
         self.assertNotIn("GH_TOKEN", calls[0]["environment_names"])
