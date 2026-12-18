@@ -47,12 +47,17 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 - THEN the preview is discarded without mutating the canvas or pushing history
 
 ### Requirement: Built-In Modals and PNG File Lifecycle
-`crust-app` SHALL provide built-in modal dialogs for `NewCanvas`, `ResizeCanvas`, `OpenPath`, and `SaveAsPath` with inline validation errors, clearing `is_dirty()` on successful save and resetting history on `New` or `Open`.
+`crust-app` SHALL provide built-in modals for `NewCanvas`, `ResizeCanvas` (via `Image -> Resize Canvas...` and `Edit -> Resize...`, offering `Crop / Extend` vs `Stretch (nearest-neighbor)`, optional `Lock aspect ratio`, and `1..=16384` validation), `OpenPath`, and `SaveAsPath` with inline errors, clearing `is_dirty()` on save and resetting history on `New` or `Open`.
 
 #### Scenario: Invalid modal input preserves state and surfaces error
 - GIVEN an open `NewCanvas`, `ResizeCanvas`, `OpenPath`, or `SaveAsPath` modal
-- WHEN invalid dimensions, empty paths, or unreadable PNG paths are confirmed
+- WHEN invalid dimensions (including `0` or `> 16384` for `ResizeCanvas`), empty paths, or unreadable PNG paths are confirmed
 - THEN the modal stays open with a descriptive inline `error` and leaves the existing canvas and undo history intact
+
+#### Scenario: Resize modal applies Crop or Stretch with aspect lock and single undo
+- GIVEN an open `ResizeCanvas` modal with `Lock aspect ratio` toggled on or off
+- WHEN the user edits width or height, selects `Crop / Extend` or `Stretch (nearest-neighbor)`, and confirms new valid dimensions
+- THEN aspect lock keeps the paired dimension synchronized on valid input, the chosen mode matches `POST /v1/canvas/resize` semantics, and a single `undo()` restores original dimensions and pixels (same-size confirms remain no-ops)
 
 #### Scenario: Save As, edit, save, and reopen round-trip
 - GIVEN a modified canvas with no active path
@@ -341,3 +346,21 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - GIVEN `crust-app` compiled for `wasm32-unknown-unknown`
 - WHEN the user selects `Help -> Check for Updates...`
 - THEN zero HTTP requests are initiated (`UpdateCheckState::WebManaged`), preserving `connect-src 'self'`, and the modal informs the user that `https://crust.lesserlasagna.com` updates automatically on reload with a link to GitHub Releases
+
+### Requirement: Interactive Canvas Resize Handles and Preview
+`crust-app` SHALL render right, bottom, and bottom-right resize handles outside the canvas border (inert behind modals) with directional cursors, a non-mutating dashed outline preview, and live `WxH → PWxPH` status-bar dimensions while dragging, clamping to `1..=16384`. Releasing commits a single undoable `Crop / Extend` resize (ignoring no-ops); `Escape` cancels without mutating canvas or history.
+
+#### Scenario: Dragging edge or corner handle previews dimensions without mutating canvas
+- GIVEN a canvas with no modal open and a pointer drag starting on the right, bottom, or bottom-right resize handle
+- WHEN the pointer moves to a new target coordinate (including beyond canvas bounds or below `1`)
+- THEN `Right` updates only width, `Bottom` updates only height, `BottomRight` updates both clamped to `1..=16384`, `status_bar_summary()` shows `WxH → PWxPH`, a dashed outline previews the target bounds, and `canvas`, `is_dirty()`, and `history` stay unchanged
+
+#### Scenario: Releasing resize handle commits once or ignores no-op
+- GIVEN an active interactive canvas resize drag
+- WHEN the pointer releases at changed dimensions vs unchanged dimensions
+- THEN changed dimensions commit one `Crop / Extend` resize (filling exposed area with `secondary_color`) with a single undo/redo snapshot, while unchanged dimensions close the drag as a no-op
+
+#### Scenario: Escape cancels active resize drag cleanly
+- GIVEN an active interactive canvas resize drag
+- WHEN `Escape` (`ShortcutCommand::CancelOrCloseModal`) is dispatched
+- THEN the resize drag cancels, the preview clears, and canvas dimensions, pixels, selection, dirty state, and history remain unchanged

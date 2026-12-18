@@ -10,7 +10,7 @@ pub mod text;
 pub mod tools;
 pub mod transforms;
 
-pub use canvas::{Canvas, CanvasError, Point};
+pub use canvas::{Canvas, CanvasError, Point, ResizeMode};
 pub use color::{Color, PALETTE_16};
 pub use constrain::constrain_shape_end;
 pub use history::{DEFAULT_MAX_SNAPSHOTS, History};
