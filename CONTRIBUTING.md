@@ -38,6 +38,8 @@ scripts/install-hooks
 | Live dev mode (hot reload) | `just dev` | Rebuilds and relaunches `crust` on changes; keeps the current window alive if a compile fails |
 | Fast check loop | `scripts/in-container just check` | Runs `fmt`, `taplo`, `typos`, `gitleaks`, `clippy`, `xtask`, and nextest without coverage |
 | Full release gate | `scripts/in-container just gate` | Must print `gate: PASSED, every step ran` before any PR is ready to merge |
+| WebAssembly build | `scripts/in-container just build-wasm` | Checks/builds `wasm32-unknown-unknown` and packages `wasm-dist` |
+| Auto-Wiki check | `scripts/test-build-wiki` | Verifies deterministic generation of all 6 wiki pages |
 | Strict OpenSpec validation | `scripts/openspec validate --all --strict --no-interactive` | Validates all living specs and active changes |
 | Security advisory check | `scripts/in-container --network just audit` | Runs `cargo deny check advisories` (requires network) |
 
@@ -75,8 +77,8 @@ gh issue create --repo LesserLasagna/Crust \
 A strong factory-ready issue body includes:
 1. **Goal**: concise problem statement and boundaries (keeping Crust fast and minimal).
 2. **Scope & Acceptance Criteria**: testable outcomes and failure cases.
-3. **Surface Parity**: how the feature behaves in both Desktop GUI (`crust-app`) and CLI/OpenAPI/MCP (`crust-cli`, [openapi/crust-api.yaml](openapi/crust-api.yaml), `crust-mcp`) — or which explicit exception (`gui-only:`, `cli-only:`, `api-only:`, `mcp-only:`, `internal-only:`) applies.
-4. **Affected Components**: `crust-core`, `crust-app`, `crust-cli`, `crust-mcp`, or `ci`.
+3. **Surface Parity**: how the feature behaves across Desktop GUI (`crust-app`), WebAssembly (`wasm32`), and CLI/OpenAPI/MCP (`crust-cli`, [openapi/crust-api.yaml](openapi/crust-api.yaml), `crust-mcp`) — or which explicit exception (`gui-only:`, `web-only:`, `desktop-only:`, `cli-only:`, `api-only:`, `mcp-only:`, `internal-only:`) applies.
+4. **Affected Components**: `crust-core`, `crust-app`, `crust-cli`, `crust-mcp`, `web/`, or `ci`.
 
 Verify your issue passes the label policy immediately:
 
@@ -156,19 +158,32 @@ scripts/feature-pipeline audit-project
 
 ---
 
-## 3. Spec-First & Dual-Surface Parity
+## 3. Spec-First, Tri-Surface Parity & 7-Step Core+CLI-First Order
 
 Every behavioral change in `crates/crust-core/src/`, `crates/crust-app/src/`, `crust-cli`, `crust-mcp`, [openapi/crust-api.yaml](openapi/crust-api.yaml), or factory scripts **must update OpenSpec before implementation**.
+
+### Default 7-Step Delivery Order
+
+1. **Spec-first** (`openspec/` + `scripts/factory-intake`)
+2. **Core + CLI-first TDD** (`crust-core`, `crust-cli`, `openapi/crust-api.yaml`, `crust-mcp`)
+3. **Desktop TDD** (`PaintAppState` + native adapters + `egui_kittest`)
+4. **WebAssembly TDD/build** (`PaintAppState` + `wasm32` + `scripts/build-wasm` + `scripts/test-deploy-web`)
+5. **E2E & gate** (cross-surface verification + `scripts/in-container just gate`)
+6. **Docs** (`README.md`, `CONTRIBUTING.md`, `docs/architecture.md`, runbooks)
+7. **Auto-Wiki** (`scripts/build-wiki` + `scripts/test-build-wiki`)
+
+Single-surface or platform changes skip only non-applicable surface steps via an explicit justified exception below.
 
 ### OpenSpec Requirements
 
 Whether you open an active change under `openspec/changes/<slug>/` (`proposal.md`, `design.md`, `tasks.md`, and `specs/<capability>/spec.md`) or update a living capability under `openspec/specs/<capability>/spec.md`:
 
 1. **Cross-Spec Impact**: active changes need a non-empty `## Cross-Spec Impact` section explaining compatibility against all existing capabilities in `openspec/specs/`.
-2. **Dual-Surface Parity (`## Surface Parity`)**: every behavioral spec or active change must describe **both**:
+2. **Tri-Surface Parity (`## Surface Parity`)**: every active change must describe all three surfaces (legacy living specs remain compatible until updated):
    - **Desktop GUI** (`crust-app`)
+   - **WebAssembly** (`wasm32` browser target)
    - **CLI / OpenAPI / MCP** (`crust-cli`, [openapi/crust-api.yaml](openapi/crust-api.yaml), `crust-mcp`, where MCP delegates strictly via argv to `crust-cli --json`)
-   - Or, if truly single-surface/internal, begin with a justified prefix (`gui-only:`, `cli-only:`, `api-only:`, `mcp-only:`, or `internal-only:` followed by rationale). Placeholder comments (`<!-- ... -->`) and one-sided descriptions without an exception are rejected mechanically.
+   - Or, if truly single-surface/internal, begin with a justified prefix (`gui-only:`, `web-only:`, `desktop-only:`, `cli-only:`, `api-only:`, `mcp-only:`, or `internal-only:` followed by rationale). Placeholder comments (`<!-- ... -->`) and incomplete descriptions without an exception are rejected mechanically.
 3. **Requirement Format** ([openspec/config.yaml](openspec/config.yaml)):
    - `### Requirement: <Unique Title>` (unique across all capabilities) with `SHALL` or `MUST` statements under 500 characters.
    - At least one `#### Scenario: <Name>` using `- GIVEN`, `- WHEN`, and `- THEN`.

@@ -87,7 +87,7 @@ grep -q "duplicate requirement title 'Alpha Behavior'" "$tmp/dup.err" \
 impact_root="$tmp/impact"
 install_checker_fixture "$impact_root"
 mkdir -p "$impact_root/openspec/changes/chg/specs/cap-a"
-printf '## Surface Parity\nDesktop GUI and CLI/MCP behavior defined.\n' \
+printf '## Surface Parity\nDesktop GUI, WebAssembly, and CLI/MCP behavior defined.\n' \
   >"$impact_root/openspec/changes/chg/design.md"
 cat >"$impact_root/openspec/changes/chg/specs/cap-a/spec.md" <<'EOF'
 ## ADDED Requirements
@@ -127,8 +127,8 @@ multi_root="$tmp/multi"
 install_checker_fixture "$multi_root"
 mkdir -p "$multi_root/openspec/changes/c1/specs/cap-a" \
   "$multi_root/openspec/changes/c2/specs/cap-b"
-printf '## Cross-Spec Impact\nCompatible.\n\n## Surface Parity\nDesktop GUI and CLI/MCP covered.\n' >"$multi_root/openspec/changes/c1/proposal.md"
-printf '## Cross-Spec Impact\nCompatible.\n\n## Surface Parity\nDesktop GUI and CLI/MCP covered.\n' >"$multi_root/openspec/changes/c2/proposal.md"
+printf '## Cross-Spec Impact\nCompatible.\n\n## Surface Parity\nDesktop GUI, WebAssembly, and CLI/MCP covered.\n' >"$multi_root/openspec/changes/c1/proposal.md"
+printf '## Cross-Spec Impact\nCompatible.\n\n## Surface Parity\nDesktop GUI, WebAssembly, and CLI/MCP covered.\n' >"$multi_root/openspec/changes/c2/proposal.md"
 cat >"$multi_root/openspec/changes/c1/specs/cap-a/spec.md" <<'EOF'
 ## ADDED Requirements
 
@@ -151,7 +151,7 @@ grep -q "duplicate ADDED requirement 'Shared Feature'" "$tmp/multi.err" \
 ren_root="$tmp/ren"
 install_checker_fixture "$ren_root"
 mkdir -p "$ren_root/openspec/changes/ren/specs/cap-a"
-printf '## Cross-Spec Impact\nClean.\n\n## Surface Parity\nDesktop GUI and CLI/MCP covered.\n' >"$ren_root/openspec/changes/ren/proposal.md"
+printf '## Cross-Spec Impact\nClean.\n\n## Surface Parity\nDesktop GUI, WebAssembly, and CLI/MCP covered.\n' >"$ren_root/openspec/changes/ren/proposal.md"
 cat >"$ren_root/openspec/changes/ren/specs/cap-a/spec.md" <<'EOF'
 ## RENAMED Requirements
 - FROM: `### Requirement: Alpha Behavior`
@@ -180,7 +180,7 @@ EOF
 move_root="$tmp/move"
 install_checker_fixture "$move_root"
 mkdir -p "$move_root/openspec/changes/mv/specs/cap-a" "$move_root/openspec/changes/mv/specs/cap-b"
-printf '## Cross-Spec Impact\nMoves Alpha from cap-a to cap-b.\n\n## Surface Parity\nDesktop GUI and CLI/MCP covered.\n' >"$move_root/openspec/changes/mv/proposal.md"
+printf '## Cross-Spec Impact\nMoves Alpha from cap-a to cap-b.\n\n## Surface Parity\nDesktop GUI, WebAssembly, and CLI/MCP covered.\n' >"$move_root/openspec/changes/mv/proposal.md"
 cat >"$move_root/openspec/changes/mv/specs/cap-a/spec.md" <<'EOF'
 ## REMOVED Requirements
 
@@ -207,7 +207,7 @@ EOF
 chmod +x "$intake_root/scripts/openspec"
 mkdir -p "$intake_root/openspec/changes/good/specs/cap-a" \
   "$intake_root/openspec/changes/bad-other/specs/cap-b"
-printf '## Cross-Spec Impact\nClean.\n\n## Surface Parity\nDesktop GUI and CLI/MCP covered.\n' >"$intake_root/openspec/changes/good/proposal.md"
+printf '## Cross-Spec Impact\nClean.\n\n## Surface Parity\nDesktop GUI, WebAssembly, and CLI/MCP covered.\n' >"$intake_root/openspec/changes/good/proposal.md"
 printf 'Design\n' >"$intake_root/openspec/changes/good/design.md"
 printf 'Tasks\n' >"$intake_root/openspec/changes/good/tasks.md"
 cat >"$intake_root/openspec/changes/good/specs/cap-a/spec.md" <<'EOF'
@@ -360,7 +360,7 @@ cat >"$parity_root/openspec/changes/noparity/specs/cap-a/spec.md" <<'EOF'
 `cap-a` SHALL define a feature without parity section.
 EOF
 
-for parity_case in missing comment-only one-sided empty-exception; do
+for parity_case in missing comment-only one-sided missing-wasm empty-exception; do
   case "$parity_case" in
     missing)
       printf '## Cross-Spec Impact\nCompatible.\n' >"$parity_root/openspec/changes/noparity/proposal.md"
@@ -383,6 +383,16 @@ Compatible.
 GUI keeps the toolbar button.
 EOF
       ;;
+    missing-wasm)
+      cat >"$parity_root/openspec/changes/noparity/proposal.md" <<'EOF'
+## Cross-Spec Impact
+Compatible.
+
+## Surface Parity
+- Desktop GUI: adds resize handles.
+- CLI/MCP: invokes canvas resize.
+EOF
+      ;;
     empty-exception)
       cat >"$parity_root/openspec/changes/noparity/proposal.md" <<'EOF'
 ## Cross-Spec Impact
@@ -400,15 +410,20 @@ EOF
     || fail "$parity_case missing Surface Parity diagnostic"
 done
 
-cat >"$parity_root/openspec/changes/noparity/proposal.md" <<'EOF'
+for exc_prefix in \
+  "gui-only: hover cursor feedback has no document or CLI state effect." \
+  "web-only: browser File System Access API picker adapter." \
+  "desktop-only: native X11/Wayland clipboard ownership adapter."; do
+  cat >"$parity_root/openspec/changes/noparity/proposal.md" <<EOF
 ## Cross-Spec Impact
 Compatible.
 
 ## Surface Parity
-gui-only: hover cursor feedback has no document or CLI state effect.
+$exc_prefix
 EOF
-"$parity_root/scripts/check-spec-first" cross-specs --change noparity >/dev/null \
-  || fail "justified gui-only Surface Parity failed cross-specs"
+  "$parity_root/scripts/check-spec-first" cross-specs --change noparity >/dev/null \
+    || fail "justified exception '$exc_prefix' failed cross-specs"
+done
 
 # 11. CLI, MCP, and OpenAPI contract paths are governed, malformed/missing contracts fail, and valid contract + comment passes.
 for governed_target in "crates/crust-cli/src/main.rs" "crates/crust-mcp/src/main.rs" "openapi/crust-api.yaml"; do
