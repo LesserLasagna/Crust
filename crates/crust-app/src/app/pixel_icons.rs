@@ -160,21 +160,7 @@ pub(super) enum ActionGlyph {
     Undo,
     Redo,
     Swap,
-    #[cfg_attr(
-        all(target_arch = "wasm32", not(test)),
-        expect(
-            dead_code,
-            reason = "save status glyph is desktop-only until browser file I/O (#86)"
-        )
-    )]
     Save,
-    #[cfg_attr(
-        all(target_arch = "wasm32", not(test)),
-        expect(
-            dead_code,
-            reason = "saved status glyph is desktop-only until browser file I/O (#86)"
-        )
-    )]
     Saved,
 }
 

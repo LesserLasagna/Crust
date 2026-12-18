@@ -8,6 +8,8 @@ use crate::clipboard::ArboardClipboard;
 use crate::clipboard::ImageClipboard;
 use crate::state::{ActiveModal, PaintAppState, PendingAction, PointerButton, ShortcutCommand};
 use crate::theme;
+#[cfg(target_arch = "wasm32")]
+use crate::web_io::{WebIoBridge, WebIoEvent};
 
 mod chrome;
 mod pixel_grid;
@@ -98,6 +100,9 @@ pub struct PaintApp {
     text_overlay_entry_id: Option<u64>,
     /// Measured screen rectangle of the `Place Text` overlay window from the latest frame.
     text_overlay_rect: Option<egui::Rect>,
+    /// Non-blocking browser file I/O bridge for `wasm32`.
+    #[cfg(target_arch = "wasm32")]
+    web_io: WebIoBridge,
 }
 
 impl Default for PaintApp {
@@ -114,6 +119,8 @@ impl Default for PaintApp {
             canvas_rect: None,
             text_overlay_entry_id: None,
             text_overlay_rect: None,
+            #[cfg(target_arch = "wasm32")]
+            web_io: WebIoBridge::default(),
         }
     }
 }
@@ -230,7 +237,6 @@ impl PaintApp {
             return Some(ShortcutCommand::TogglePixelGrid);
         }
         if text_focus {
-            #[cfg(not(target_arch = "wasm32"))]
             if self.state.text_entry.is_some() && ctrl && i.key_pressed(egui::Key::S) {
                 return Some(if shift {
                     ShortcutCommand::SaveAs
@@ -274,16 +280,13 @@ impl PaintApp {
         if shift && i.key_pressed(egui::Key::Z) {
             return Some(ShortcutCommand::Redo);
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if shift && i.key_pressed(egui::Key::S) {
             return Some(ShortcutCommand::SaveAs);
         }
         [
             (egui::Key::Z, ShortcutCommand::Undo),
             (egui::Key::Y, ShortcutCommand::Redo),
-            #[cfg(not(target_arch = "wasm32"))]
             (egui::Key::S, ShortcutCommand::Save),
-            #[cfg(not(target_arch = "wasm32"))]
             (egui::Key::O, ShortcutCommand::Open),
             (egui::Key::N, ShortcutCommand::New),
             (egui::Key::X, ShortcutCommand::Cut),
@@ -310,8 +313,98 @@ impl PaintApp {
         let cmd = ctx.input(|i| self.shortcut_from_input(i, text_focus, text_edit_focused));
 
         if let Some(command) = cmd {
+            #[cfg(not(target_arch = "wasm32"))]
             self.state.handle_shortcut(command);
+            #[cfg(target_arch = "wasm32")]
+            if self.state.modal == ActiveModal::None {
+                match command {
+                    ShortcutCommand::Save => self.trigger_save(),
+                    ShortcutCommand::SaveAs => self.trigger_save_as(),
+                    _ => self.state.handle_shortcut(command),
+                }
+            } else {
+                self.state.handle_shortcut(command);
+            }
         }
+    }
+
+    pub(super) fn trigger_save(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.state.save();
+        #[cfg(target_arch = "wasm32")]
+        self.state.queue_web_save(
+            WebIoBridge::has_fs_access(),
+            WebIoBridge::has_retained_handle(),
+        );
+    }
+
+    pub(super) fn trigger_save_as(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.state.open_save_as_modal();
+        #[cfg(target_arch = "wasm32")]
+        self.state.queue_web_save_as(WebIoBridge::has_fs_access());
+    }
+
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(
+            clippy::needless_pass_by_ref_mut,
+            reason = "desktop handler mutates state directly; wasm32 queues async read via channel"
+        )
+    )]
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        if self.state.modal != ActiveModal::None {
+            return;
+        }
+        let dropped = ctx.input(|i| i.raw.dropped_files.first().cloned());
+        let Some(file) = dropped else {
+            return;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let name = file.path().file_name().map_or_else(
+                || file.path().display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            match file.bytes() {
+                Ok(bytes) => self.state.request_open_dropped_png(name, bytes),
+                Err(err) => self.state.status_message = err,
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.web_io.open_dropped(file, ctx);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn pump_web_io(&mut self, ctx: &egui::Context) {
+        for event in self.web_io.drain_events() {
+            match event {
+                WebIoEvent::Opened { name, bytes } => {
+                    let _ = self.state.open_png_bytes(&name, &bytes);
+                }
+                WebIoEvent::DroppedOpened { name, bytes } => {
+                    self.state.request_open_dropped_png(name, bytes);
+                }
+                WebIoEvent::OpenFailed(msg) => {
+                    self.state.status_message = msg;
+                }
+                WebIoEvent::Saved { name } => {
+                    self.state.finish_external_save(&name, Ok(()));
+                }
+                WebIoEvent::SaveFailed(msg) => {
+                    self.state.finish_external_save("", Err(msg));
+                }
+                WebIoEvent::Cancelled => {
+                    self.state.cancel_external_file_op();
+                }
+            }
+        }
+        while let Some(intent) = self.state.take_web_intent() {
+            self.web_io.dispatch(intent, ctx);
+        }
+        self.web_io.sync_dirty_guard(self.state.canvas.is_dirty());
     }
 
     fn menu_button(ui: &mut egui::Ui, label: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -339,20 +432,20 @@ impl PaintApp {
                 self.state.request_new_canvas();
                 ui.close();
             }
+            if ui.button("Open... (Ctrl+O)").clicked() {
+                self.state.request_open_path();
+                ui.close();
+            }
+            if ui.button("Save (Ctrl+S)").clicked() {
+                self.trigger_save();
+                ui.close();
+            }
+            if ui.button("Save As... (Ctrl+Shift+S)").clicked() {
+                self.trigger_save_as();
+                ui.close();
+            }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                if ui.button("Open... (Ctrl+O)").clicked() {
-                    self.state.request_open_path();
-                    ui.close();
-                }
-                if ui.button("Save (Ctrl+S)").clicked() {
-                    self.state.save();
-                    ui.close();
-                }
-                if ui.button("Save As... (Ctrl+Shift+S)").clicked() {
-                    self.state.open_save_as_modal();
-                    ui.close();
-                }
                 ui.separator();
                 if ui.button("Quit").clicked() {
                     self.state.request_quit();
@@ -730,21 +823,14 @@ impl PaintApp {
     fn ui_modal_body(&mut self, ui: &mut egui::Ui, just_opened: bool) {
         match &mut self.state.modal {
             ActiveModal::ConfirmUnsaved { action } => {
-                #[cfg(not(target_arch = "wasm32"))]
                 let prompt = match action {
                     PendingAction::NewCanvas => {
                         "You have unsaved changes. Save before creating a new canvas?"
                     }
-                    PendingAction::OpenPath => {
+                    PendingAction::OpenPath | PendingAction::OpenDropped => {
                         "You have unsaved changes. Save before opening another file?"
                     }
                     PendingAction::Quit => "You have unsaved changes. Save before quitting?",
-                };
-                #[cfg(target_arch = "wasm32")]
-                let prompt = match action {
-                    PendingAction::NewCanvas | PendingAction::OpenPath | PendingAction::Quit => {
-                        "You have unsaved changes. Discard them and create a new canvas?"
-                    }
                 };
                 ui.label(prompt);
             }
@@ -775,7 +861,11 @@ impl PaintApp {
             }
             ActiveModal::OpenPath { path_text, error }
             | ActiveModal::SaveAsPath { path_text, error } => {
-                let label = ui.label("PNG file path:");
+                #[cfg(target_arch = "wasm32")]
+                let field_label = "PNG filename:";
+                #[cfg(not(target_arch = "wasm32"))]
+                let field_label = "PNG file path:";
+                let label = ui.label(field_label);
                 let field = ui.text_edit_singleline(path_text).labelled_by(label.id);
                 if just_opened {
                     field.request_focus();
@@ -792,32 +882,17 @@ impl PaintApp {
         let is_confirm_unsaved = matches!(self.state.modal, ActiveModal::ConfirmUnsaved { .. });
         ui.horizontal(|ui| {
             if is_confirm_unsaved {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let save_clicked = forge_primary_button(ui, "Save").clicked();
-                    let discard_clicked = forge_secondary_button(ui, "Discard").clicked();
-                    let cancel_clicked = forge_secondary_button(ui, "Cancel").clicked();
-                    if cancel_clicked {
-                        ModalOutcome::Cancel
-                    } else if discard_clicked {
-                        ModalOutcome::Discard
-                    } else if save_clicked || enter_pressed {
-                        ModalOutcome::Confirm
-                    } else {
-                        ModalOutcome::None
-                    }
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    let discard_clicked = forge_primary_button(ui, "Discard").clicked();
-                    let cancel_clicked = forge_secondary_button(ui, "Cancel").clicked();
-                    if cancel_clicked {
-                        ModalOutcome::Cancel
-                    } else if discard_clicked || enter_pressed {
-                        ModalOutcome::Discard
-                    } else {
-                        ModalOutcome::None
-                    }
+                let save_clicked = forge_primary_button(ui, "Save").clicked();
+                let discard_clicked = forge_secondary_button(ui, "Discard").clicked();
+                let cancel_clicked = forge_secondary_button(ui, "Cancel").clicked();
+                if cancel_clicked {
+                    ModalOutcome::Cancel
+                } else if discard_clicked {
+                    ModalOutcome::Discard
+                } else if save_clicked || enter_pressed {
+                    ModalOutcome::Confirm
+                } else {
+                    ModalOutcome::None
                 }
             } else {
                 let ok_clicked = forge_primary_button(ui, "OK").clicked();
@@ -843,11 +918,24 @@ impl PaintApp {
             },
             ModalOutcome::Discard => self.state.confirm_unsaved_discard(),
             ModalOutcome::Confirm => match self.state.modal {
-                ActiveModal::ConfirmUnsaved { .. } => self.state.confirm_unsaved_save(),
+                ActiveModal::ConfirmUnsaved { .. } => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.state.confirm_unsaved_save();
+                    #[cfg(target_arch = "wasm32")]
+                    self.state.confirm_unsaved_save_web(
+                        WebIoBridge::has_fs_access(),
+                        WebIoBridge::has_retained_handle(),
+                    );
+                }
                 ActiveModal::NewCanvas { .. } => self.state.confirm_new_canvas(),
                 ActiveModal::ResizeCanvas { .. } => self.state.confirm_resize_canvas(),
                 ActiveModal::OpenPath { .. } => self.state.confirm_open_path(),
-                ActiveModal::SaveAsPath { .. } => self.state.confirm_save_as_path(),
+                ActiveModal::SaveAsPath { .. } => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.state.confirm_save_as_path();
+                    #[cfg(target_arch = "wasm32")]
+                    self.state.confirm_web_download_filename();
+                }
                 ActiveModal::None => {}
             },
         }
@@ -871,6 +959,9 @@ impl PaintApp {
             ActiveModal::NewCanvas { .. } => "New Canvas",
             ActiveModal::ResizeCanvas { .. } => "Resize Canvas",
             ActiveModal::OpenPath { .. } => "Open PNG",
+            #[cfg(target_arch = "wasm32")]
+            ActiveModal::SaveAsPath { .. } => "Download PNG",
+            #[cfg(not(target_arch = "wasm32"))]
             ActiveModal::SaveAsPath { .. } => "Save PNG As",
         };
 
@@ -903,9 +994,12 @@ impl PaintApp {
                 self.state.should_quit = true;
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        self.pump_web_io(&ctx);
         self.state
             .set_max_texture_side(ctx.input(|i| u32::try_from(i.max_texture_side).ok()));
         self.handle_shortcuts(&ctx);
+        self.handle_dropped_files(&ctx);
         self.ui_menu_bar(ui);
         self.ui_tool_panel(ui);
         self.ui_status_bar(ui);
@@ -913,6 +1007,8 @@ impl PaintApp {
         self.ui_viewport(ui);
         self.ui_text_overlay(&ctx);
         self.ui_modals(&ctx);
+        #[cfg(target_arch = "wasm32")]
+        self.pump_web_io(&ctx);
 
         let title = self.state.window_title();
         if title != self.last_title {

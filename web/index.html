@@ -49,7 +49,9 @@
           event.key === "=" ||
           event.key === "-" ||
           event.key === "_" ||
-          event.key === "0"
+          event.key === "0" ||
+          event.key.toLowerCase() === "o" ||
+          event.key.toLowerCase() === "s"
         ) {
           event.preventDefault();
         }
