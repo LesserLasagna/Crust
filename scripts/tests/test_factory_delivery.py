@@ -15,7 +15,8 @@ from test_factory_worker import ROOT
 
 sys.path.insert(0, str(ROOT / "scripts"))
 from factorylib import quality as quality_module
-from factorylib.delivery import finalized, verify_done  # noqa: E402
+from factorylib.delivery import Delivery, finalized, verify_done  # noqa: E402
+from factorylib.process import BudgetExhausted, Cancelled  # noqa: E402
 
 
 class FactoryDeliveryTests(FactoryControllerTests):
@@ -601,6 +602,36 @@ os.execv(real,[real,*args])
         body = handoff + "\r\n- **Quoted example**: " + handoff + "\r\n"
         self.assertEqual(finalized(body), done + "\r\n- **Quoted example**: " + handoff + "\r\n")
 
+    def translates_missing_identity_and_preserves_cancellation_in_identity_env(self):
+        class FakeController:
+            def __init__(self, handler):
+                self.handler = handler
+                self.calls = []
+                self.state = {"work_item": "WI-1001", "slug": "issue-1001"}
+
+            def git(self, *args):
+                self.calls.append(args)
+                return self.handler(*args)
+
+        ok = FakeController(lambda *_: "Factory Bot <bot@example.test> 1700000000 +0000")
+        self.assertEqual(
+            Delivery(ok, 1001).identity_env("AUTHOR"),
+            {"GIT_AUTHOR_NAME": "Factory Bot", "GIT_AUTHOR_EMAIL": "bot@example.test"},
+        )
+        self.assertEqual(ok.calls, [("-c", "user.useConfigOnly=true", "var", "GIT_AUTHOR_IDENT")])
+
+        def raise_err(exc):
+            def _run(*_):
+                raise exc
+            return _run
+
+        with self.assertRaisesRegex(ValueError, "environment configuration failure"):
+            Delivery(FakeController(raise_err(ValueError("remote command failed"))), 1001).identity_env("COMMITTER")
+        with self.assertRaises(Cancelled):
+            Delivery(FakeController(raise_err(Cancelled("stopped"))), 1001).identity_env("AUTHOR")
+        with self.assertRaises(BudgetExhausted):
+            Delivery(FakeController(raise_err(BudgetExhausted("timeout"))), 1001).identity_env("AUTHOR")
+
     def rejects_done_when_current_main_fails_strict_spec_validation(self):
         tree = Path(self.temp.name) / "terminal-tree"
         work = tree / "factory/work-items/WI-019-fresh-spec.md"
@@ -1153,6 +1184,7 @@ def load_tests(loader, tests, pattern):
                               "recovers_partial_score_transition_before_protected_delivery",
                               "recovers_partial_handoff_transition_before_protected_delivery",
                               "finalizes_only_the_standalone_status_field_and_preserves_crlf",
+                              "translates_missing_identity_and_preserves_cancellation_in_identity_env",
                               "rejects_done_when_current_main_fails_strict_spec_validation",
                               "rejects_legacy_merged_implementation_before_metadata_merge",
                               "retries_closeout_after_label_audit_failure_on_closed_issue",
