@@ -71,6 +71,10 @@ if args and args[0] == 'create':
     sys.exit(fb.handle_broker_create(root, args, fail=(mode == 'create-fail')))
 if args and args[0] == 'start':
     sys.exit(fb.handle_broker_start(root, args, fail=(mode == 'start-fail')))
+if args[:2] == ['volume', 'ls']:
+    sys.exit(fb.handle_volume_ls(root, args))
+if args[:2] == ['volume', 'rm']:
+    sys.exit(fb.handle_volume_rm(root, args))
 if args[:1] == ['ps']:
     for cid in fb.list_containers(root, args):
         print(cid)
@@ -136,6 +140,48 @@ sys.exit(99)
             (self.bin / "broker-mode").unlink()
         finally:
             self.env["PATH"] = saved_path
+
+    def factory_volumes(self, *args):
+        return subprocess.run(
+            ["python3", "-B", str(ROOT / "scripts/factory-volumes"), *args],
+            env=self.env, capture_output=True, text=True, timeout=15,
+        )
+
+    def reports_and_cleans_only_unused_per_run_factory_volumes(self):
+        orphan = "crust-factory-target-" + "a" * 32
+        used = "crust-factory-cargo-" + "b" * 32
+        (self.bin / "volumes.json").write_text(json.dumps(
+            {orphan: {}, used: {}, "crust-factory-scratch": {}, "crust-factory-target-short": {}}))
+        (self.bin / "containers.json").write_text(json.dumps(
+            {"c" * 12: {"name": "user", "label": "", "networks": [], "volumes": [used]}}))
+        result = self.readiness("--offline")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["orphaned-volumes"]["state"], "blocked", result.stdout)
+        self.assertTrue(checks["orphaned-volumes"]["required"])
+        self.assertIn(orphan, checks["orphaned-volumes"]["evidence"])
+        self.assertNotIn(used, checks["orphaned-volumes"]["evidence"])
+        self.assertNotIn("crust-factory-scratch", checks["orphaned-volumes"]["evidence"])
+        self.assertIn("scripts/factory-volumes cleanup", checks["orphaned-volumes"]["remediation"])
+        cleanup = self.factory_volumes("cleanup")
+        self.assertEqual(cleanup.returncode, 0, cleanup.stdout + cleanup.stderr)
+        remaining = json.loads((self.bin / "volumes.json").read_text())
+        self.assertEqual(sorted(remaining), sorted(["crust-factory-scratch", "crust-factory-target-short", used]))
+        self.assert_ready(self.readiness("--offline"))
+
+    def volume_listing_is_read_only_and_cleanup_without_orphans_removes_nothing(self):
+        orphan = "crust-factory-cargo-" + "c" * 32
+        (self.bin / "volumes.json").write_text(json.dumps({orphan: {}}))
+        listing = self.factory_volumes("list")
+        self.assertEqual(listing.returncode, 0, listing.stdout + listing.stderr)
+        self.assertEqual(listing.stdout.split(), [orphan])
+        self.assertEqual(json.loads((self.bin / "volumes.json").read_text()), {orphan: {}})
+        first = self.factory_volumes("cleanup")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertIn(orphan, first.stdout)
+        second = self.factory_volumes("cleanup")
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertIn("no unused", second.stdout)
+        self.assertEqual(json.loads((self.bin / "volumes.json").read_text()), {})
 
     def blocks_an_explicit_openspec_override_that_does_not_resolve(self):
         self.write_fake_docker(allow_image_inspect=True)
