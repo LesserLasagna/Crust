@@ -101,8 +101,22 @@ elif args[:2] == ['pr','view']:
     value = dict(pr)
     state['review_base_ref'] = value['baseRefName']
     state['review_base_sha'] = value['baseRefOid']
+    if not final_read and (root/'release-during-wait').exists():
+        value['baseRefName'] = 'release'
+        state['review_base_ref'] = 'release'
     if (root/'changed-head').exists(): value['headRefOid'] = 'b'*40
     value['closingIssuesReferences'] = [{'number':1001}] if (root/'manual-link').exists() else []
+    if (root/'approved-pr').exists():
+        value['reviewDecision'] = 'APPROVED'
+    elif (root/'require-human-approval').exists() or (root/'require-codeowner-approval').exists() or (root/'require-classic-approval').exists():
+        value['reviewDecision'] = None if (root/'null-review-decision').exists() else 'REVIEW_REQUIRED'
+    else:
+        value['reviewDecision'] = None
+    value['mergeStateStatus'] = 'BLOCKED' if (root/'merge-state-blocked').exists() else 'CLEAN'
+    if (root/'cancel-during-merged-readback').exists() and pr['state'] == 'OPEN' and subprocess.run(
+            ['git','--git-dir',str(root/'remote.git'),'merge-base','--is-ancestor',
+             pr['headRefOid'],'main']).returncode == 0:
+        os.kill(os.getppid(), signal.SIGTERM)
     if final_read and (root/'retarget-after-final-read').exists():
         # The race: the stored target flips only after the verified readback was served.
         pr['baseRefName'] = 'release'
@@ -111,10 +125,14 @@ elif args[:2] == ['issue','close']:
 elif args[:3] == ['auth','setup-git']:
     pass
 elif args[0] == 'api' and '/rules/branches/main' in args[1]:
+    if '--include' in args: print('HTTP/2.0 200 OK\\n')
+    pr_params = {'required_review_thread_resolution':True, 'allowed_merge_methods':['squash']}
+    if (root/'require-human-approval').exists(): pr_params['required_approving_review_count'] = 1
+    if (root/'require-codeowner-approval').exists(): pr_params['require_code_owner_review'] = True
+    if (root/'require-last-push-approval').exists(): pr_params['require_last_push_approval'] = True
     value = [
-        {'type':'pull_request','parameters':{'required_review_thread_resolution':True,
-                                           'allowed_merge_methods':['squash']}},
-        {'type':'required_status_checks','parameters':{
+        {'type':'pull_request','ruleset_id':123,'parameters':pr_params},
+        {'type':'required_status_checks','ruleset_id':123,'parameters':{
             'strict_required_status_checks_policy':True,
             'required_status_checks':[{'context':'gate'}]}}]
 elif args[0] == 'api' and '/commits/' in args[1] and '/check-runs' in args[1]:
@@ -153,9 +171,29 @@ elif args[:2] == ['api','graphql']:
                          for workflow in workflows]
         value = {'data':{'user':{'projectV2':{'workflows':{'nodes':workflows}}}}}
     else:
-        value = {'data':{'repository':{'pullRequest':{
-            'reviewThreads':{'pageInfo':{'hasNextPage':False},'nodes':
-                [{'isResolved':False}] if (root/'unresolved-thread').exists() else []}}}}}
+        pr = state['prs'][-1] if state['prs'] else {'headRefOid': ''}
+        decision = None
+        if (root/'approved-pr').exists():
+            decision = 'APPROVED'
+        elif (root/'require-human-approval').exists() or (root/'require-codeowner-approval').exists() or (root/'require-classic-approval').exists():
+            decision = None if (root/'null-review-decision').exists() else 'REVIEW_REQUIRED'
+        reviews = []
+        if (root/'approved-last-push').exists():
+            reviews = [{'state':'APPROVED','viewerDidAuthor':False,'commit':{'oid':pr['headRefOid']}}]
+        classic_nodes = []
+        if (root/'require-classic-approval').exists():
+            classic_nodes = [{'pattern':'main','requiresApprovingReviews':True,
+                              'requiredApprovingReviewCount':1,'requiresCodeOwnerReviews':False,
+                              'requireLastPushApproval':False,
+                              'matchingRefs':{'pageInfo':{'hasNextPage':False},'nodes':[{'name':'main'}]}}]
+        value = {'data':{'repository':{
+            'pullRequest':{
+                'reviewDecision':decision,
+                'mergeStateStatus':'BLOCKED' if (root/'merge-state-blocked').exists() else 'CLEAN',
+                'reviewThreads':{'pageInfo':{'hasNextPage':False},'nodes':
+                    [{'isResolved':False}] if (root/'unresolved-thread').exists() else []},
+                'latestOpinionatedReviews':{'pageInfo':{'hasNextPage':False},'nodes':reviews}},
+            'branchProtectionRules':{'pageInfo':{'hasNextPage':False},'nodes':classic_nodes}}}}
 elif args[0] == 'api' and '/jobs?' in args[1]:
     value = {'jobs':[{'status':'completed','conclusion':'success','steps':[
         {'name':name,'status':'completed','conclusion':
@@ -189,9 +227,10 @@ for pr in state['prs']:
         pr['headRefOid'] = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),
                                                    'rev-parse',pr['headRefName']],text=True).strip()
         # GitHub marks a PR merged once its head reaches the base branch.
-        if pr['baseRefName'] == 'main' and subprocess.run(
-                ['git','--git-dir',str(root/'remote.git'),'merge-base','--is-ancestor',
-                 pr['headRefOid'],'main']).returncode == 0:
+        if (not (root/'hold-merged-readback').exists() and pr['baseRefName'] == 'main'
+                and subprocess.run(
+                    ['git','--git-dir',str(root/'remote.git'),'merge-base','--is-ancestor',
+                     pr['headRefOid'],'main']).returncode == 0):
             pr.update(state='MERGED', mergedAt='2026-12-17T00:00:00Z',
                       mergeCommit={'oid': subprocess.check_output(
                           ['git','--git-dir',str(root/'remote.git'),'rev-parse','main'],
@@ -234,9 +273,38 @@ with (root/'git-secrets.jsonl').open('a') as stream:
                              os.environ.get('RDC_GATE_TARGET_VOLUME','')])+'\\n')
 real={shutil.which('git')!r}
 if args[0] == 'push' and (root/'deny-push').exists(): sys.exit(1)
+if args[:3] == ['fetch','origin','main'] and (root/'move-main-before-atomic-fetch').exists():
+    calls = (root/'forge-calls.jsonl').read_text() if (root/'forge-calls.jsonl').exists() else ''
+    if 'closingIssuesReferences' in calls:
+        parent = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'rev-parse','main'],
+                                         text=True).strip()
+        mtree = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),
+                                         'rev-parse','main^{{tree}}'],text=True).strip()
+        body = ('tree '+mtree+'\\nparent '+parent+'\\nauthor Fixture <fixture@example.test> 0 +0000\\n'
+                'committer Fixture <fixture@example.test> 0 +0000\\n\\nprep race main update\\n')
+        moved = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'hash-object',
+                                         '-t','commit','-w','--stdin'],input=body,text=True).strip()
+        subprocess.run([real,'--git-dir',str(root/'remote.git'),'update-ref','refs/heads/main',moved],
+                       check=True)
+        (root/'move-main-before-atomic-fetch').unlink()
 if args[0] == 'push' and any(a.endswith(':refs/heads/main') for a in args):
     refspec = next(a for a in args if a.endswith(':refs/heads/main'))
     sha = refspec.split(':')[0]
+    if (root/'server-stale-ref-push').exists():
+        parent = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'rev-parse','main'],
+                                         text=True).strip()
+        mtree = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),
+                                         'rev-parse','main^{{tree}}'],text=True).strip()
+        body = ('tree '+mtree+'\\nparent '+parent+'\\nauthor Fixture <fixture@example.test> 0 +0000\\n'
+                'committer Fixture <fixture@example.test> 0 +0000\\n\\nserver race main update\\n')
+        moved = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'hash-object',
+                                         '-t','commit','-w','--stdin'],input=body,text=True).strip()
+        subprocess.run([real,'--git-dir',str(root/'remote.git'),'update-ref','refs/heads/main',moved],
+                       check=True)
+        (root/'server-stale-ref-push').unlink()
+        print('! [remote rejected] main (cannot lock ref refs/heads/main: incorrect old value provided)',
+              file=sys.stderr)
+        sys.exit(1)
     if (root/'move-main-before-atomic-push').exists():
         parent = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'rev-parse','main'],
                                          text=True).strip()
@@ -744,6 +812,93 @@ os.execv(real,[real,*args])
                                             text=True, timeout=30).strip()
         self.assertEqual(tree, head_tree)
 
+    def rejects_direct_delivery_when_required_pr_approval_is_missing(self):
+        remote = ["git", "--git-dir", str(self.remote)]
+        initial_main = subprocess.check_output(remote + ["rev-parse", "main"], text=True, timeout=30).strip()
+        for markers in (
+            ("require-human-approval",),
+            ("require-human-approval", "null-review-decision"),
+            ("require-codeowner-approval",),
+            ("require-classic-approval",),
+            ("require-last-push-approval", "approved-pr"),
+            ("merge-state-blocked",),
+        ):
+            with self.subTest(markers=markers):
+                for name in markers:
+                    (self.directory / name).touch()
+                result = self.controller()
+                self.assertNotEqual(result.returncode, 0)
+                current_main = subprocess.check_output(remote + ["rev-parse", "main"],
+                                                       text=True, timeout=30).strip()
+                self.assertEqual(current_main, initial_main)
+                for name in markers:
+                    (self.directory / name).unlink()
+        for name in ("require-human-approval", "require-last-push-approval",
+                     "approved-pr", "approved-last-push"):
+            (self.directory / name).touch()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+
+    def rejects_review_evidence_for_non_main_base_after_retarget(self):
+        remote = ["git", "--git-dir", str(self.remote)]
+        initial_main = subprocess.check_output(remote + ["rev-parse", "main"], text=True, timeout=30).strip()
+        (self.directory / "release-during-wait").touch()
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("target", result.stderr.lower())
+        current_main = subprocess.check_output(remote + ["rev-parse", "main"], text=True, timeout=30).strip()
+        self.assertEqual(current_main, initial_main)
+
+    def refreshes_when_main_moves_before_atomic_merge_fetch(self):
+        (self.directory / "move-main-before-atomic-fetch").touch()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["main_refresh"], 1)
+
+    def refreshes_on_server_side_stale_ref_push_rejection(self):
+        (self.directory / "server-stale-ref-push").touch()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["main_refresh"], 1)
+
+    def propagates_cancellation_during_merged_readback(self):
+        (self.directory / "hold-merged-readback").touch()
+        (self.directory / "cancel-during-merged-readback").touch()
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cancelled", result.stderr.lower())
+        self.assertNotIn("reconcile", result.stderr.lower())
+
+    def propagates_total_budget_exhaustion_during_merged_readback(self):
+        policy = self.tree / "factory/runtime-policy.json"
+        settings = json.loads(policy.read_text())
+        settings["total_seconds"] = 3
+        settings["worker_seconds"] = 3
+        settings["external_wait_seconds"] = 3
+        policy.write_text(json.dumps(settings))
+        subprocess.run(["git", "-C", str(self.tree), "add", "factory/runtime-policy.json"], check=True)
+        tree = subprocess.check_output(["git", "-C", str(self.tree), "write-tree"], text=True).strip()
+        body = (f"tree {tree}\nparent {self.head}\nauthor Fixture <fixture@example.test> 0 +0000\n"
+                "committer Fixture <fixture@example.test> 0 +0000\n\ntight budget\n")
+        self.head = subprocess.check_output(
+            ["git", "-C", str(self.tree), "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=body, text=True).strip()
+        subprocess.run(["git", "-C", str(self.tree), "update-ref", "refs/heads/main", self.head], check=True)
+        subprocess.run(["git", "-C", str(self.tree), "push", "-q", str(self.remote), "main"], check=True)
+        (self.directory / "hold-merged-readback").touch()
+        result = self.controller(timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("total execution deadline exhausted", result.stderr.lower())
+        self.assertNotIn("reconcile", result.stderr.lower())
+
     def requires_feature_pipeline_tests_for_factory_script_changes(self):
         self.push_branch_change("feat/issue-1001-issue-1001", "main",
                                 "scripts/factorylib/feature.py", "VALUE = 1\n")
@@ -945,6 +1100,12 @@ def load_tests(loader, tests, pattern):
                               "merges_through_an_atomic_main_ref_update",
                               "retarget_race_cannot_merge_into_another_branch",
                               "retries_the_atomic_update_when_main_moves_under_the_push",
+                              "rejects_direct_delivery_when_required_pr_approval_is_missing",
+                              "rejects_review_evidence_for_non_main_base_after_retarget",
+                              "refreshes_when_main_moves_before_atomic_merge_fetch",
+                              "refreshes_on_server_side_stale_ref_push_rejection",
+                              "propagates_cancellation_during_merged_readback",
+                              "propagates_total_budget_exhaustion_during_merged_readback",
                               "requires_feature_pipeline_tests_for_factory_script_changes",
                               "rejects_metadata_recovery_with_extra_trailing_bytes",
                               "rejects_metadata_recovery_with_a_mode_change",

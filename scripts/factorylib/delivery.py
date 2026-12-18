@@ -12,8 +12,18 @@ import uuid
 from .forge import completed_review
 from .quality import SECRETS, remove_owned_containers
 from .forge import Forge
-from .protection import required_checks
-from .process import run
+from .protection import approval_requirements, matching_classic_rules, required_checks
+from .process import BudgetExhausted, Cancelled, run
+
+
+PR_CHECKS_QUERY = (
+    "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){"
+    "pullRequest(number:$number){reviewDecision mergeStateStatus "
+    "reviewThreads(first:100){pageInfo{hasNextPage}nodes{isResolved}}"
+    "latestOpinionatedReviews(first:100){pageInfo{hasNextPage}nodes{state viewerDidAuthor commit{oid}}}}"
+    "branchProtectionRules(first:50){pageInfo{hasNextPage}nodes{pattern requiresApprovingReviews "
+    "requiredApprovingReviewCount requiresCodeOwnerReviews requireLastPushApproval "
+    "matchingRefs(first:100){pageInfo{hasNextPage}nodes{name}}}}}}")
 from .worker import exact_work_item, ROOT
 
 
@@ -242,7 +252,11 @@ class Delivery:
         head = c.state["head"]
         if pr.get("headRefOid") != head or pr.get("state") != "OPEN":
             raise ValueError("PR head changed or is not open; invalidate all delivery evidence")
-        required = required_checks(c.forge.api("rules/branches/main"))
+        base_oid = pr.get("baseRefOid") or ""
+        if pr.get("baseRefName") != "main" or pr.get("isDraft") or not re.fullmatch(r"[a-f0-9]{40}", base_oid):
+            raise ValueError("PR target or draft state changed; invalidate all delivery evidence")
+        rules = c.forge.api_paginated("rules/branches/main")
+        required = required_checks(rules)
         runs = c.forge.api(f"commits/{head}/check-runs?per_page=100")["check_runs"]
         if len(runs) >= 100:
             raise ValueError("required CI readback exceeds its bound")
@@ -263,25 +277,47 @@ class Delivery:
                 kind = "feature-specific test-pipeline" if requirement.get("feature") else "current-head CI"
                 raise ValueError(f"required {kind} failed or was skipped")
         owner, repo = c.repository.split("/")
-        query = ("query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo)"
-                 "{pullRequest(number:$number){reviewThreads(first:100){pageInfo{hasNextPage}"
-                 "nodes{isResolved}}}}}")
-        value = c.forge.read("api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}",
+        value = c.forge.read("api", "graphql", "-f", f"query={PR_CHECKS_QUERY}", "-f", f"owner={owner}",
                              "-f", f"repo={repo}", "-F", f"number={pr['number']}")
-        threads = value["data"]["repository"]["pullRequest"]["reviewThreads"]
+        repository = value["data"]["repository"]
+        pr_data = repository["pullRequest"]
+        threads = pr_data["reviewThreads"]
         if threads["pageInfo"]["hasNextPage"] or any(
                 thread.get("isResolved") is not True for thread in threads["nodes"]):
             raise ValueError("review threads are unresolved or exceed bounded readback")
+        classic = matching_classic_rules(repository["branchProtectionRules"], "main")
+        needs_approval, needs_last_push = approval_requirements(rules, classic)
+        decision = pr_data.get("reviewDecision")
+        if decision == "CHANGES_REQUESTED":
+            raise ValueError("PR has requested changes; resolve before merging")
+        if decision == "REVIEW_REQUIRED" or (needs_approval and decision != "APPROVED"):
+            raise ValueError("required PR approval is missing; cannot bypass approval rules")
+        if needs_last_push:
+            reviews = pr_data.get("latestOpinionatedReviews") or {}
+            if reviews.get("pageInfo", {}).get("hasNextPage") is not False:
+                raise ValueError("PR review readback exceeds its bound")
+            if not any(item.get("state") == "APPROVED" and item.get("viewerDidAuthor") is False
+                       and (item.get("commit") or {}).get("oid") == head
+                       for item in reviews.get("nodes", [])):
+                raise ValueError("required last-push PR approval is missing; cannot bypass approval rules")
+        merge_state = pr_data.get("mergeStateStatus")
+        if merge_state == "UNKNOWN":
+            raise Pending("PR mergeability status is pending")
+        if merge_state == "BEHIND":
+            raise Pending("PR branch is behind main")
+        if merge_state not in ("CLEAN", "HAS_HOOKS"):
+            raise ValueError(f"PR is not mergeable under branch protection ({merge_state}); "
+                             "cannot bypass protection")
         comments = c.forge.api(f"issues/{pr['number']}/comments?per_page=100")
         if len(comments) >= 100:
             raise ValueError("review comment readback exceeds its bound")
         try:
-            run_id = completed_review(c.forge, comments, head, pr["number"],
-                                          pr["baseRefName"], pr["baseRefOid"])
+            run_id = completed_review(c.forge, comments, head, pr["number"], "main", base_oid)
         except ValueError:
             raise Pending("trusted current-head code/security review is pending") from None
         c.state["evidence"] = [f"https://github.com/{c.repository}/actions/runs/{run_id}"]
         c.save()
+        return base_oid, needs_approval
 
     def main_moved(self):
         remote = self.c.git("ls-remote", "origin", "refs/heads/main").split()
@@ -290,23 +326,23 @@ class Delivery:
         return remote[0] != self.c.git("rev-parse", "origin/main")
 
     def wait(self, number):
-        """True once current-head evidence passes; False when main moved and must be integrated."""
+        """Return (verified_base_oid, needs_approval) once evidence passes, or None when main moved."""
         deadline = time.monotonic() + self.c.policy["external_wait_seconds"]
         while True:
             self.c.budget.remaining(1)
             try:
-                self.checks(self.view(number))
+                verified = self.checks(self.view(number))
                 if time.monotonic() > deadline:
                     raise ValueError("external wait budget exhausted during verification; resume this PR")
-                return True
+                return verified
             except Pending as error:
                 # Main movement does not re-trigger review of an unchanged head, so waiting longer cannot help.
                 if self.main_moved():
-                    return False
+                    return None
                 remaining = min(deadline - time.monotonic(), self.c.budget.remaining(5))
                 if remaining <= 0:
                     raise ValueError(f"external wait budget exhausted: {error}; resume this PR") from None
-                time.sleep(min(1, remaining))
+                time.sleep(min(0.2, remaining))
 
     def refresh(self, branch):
         c = self.c
@@ -354,10 +390,14 @@ class Delivery:
         while True:
             self.refresh(branch)
             c.quality().handoff()
-            if not self.wait(pr["number"]) or self.refresh(branch):
+            verified = self.wait(pr["number"])
+            if verified is None or self.refresh(branch):
                 continue
-            current = c.forge.read("pr", "view", str(pr["number"]), "--repo", c.repository, "--json",
-                                   "headRefOid,baseRefName,isDraft,state,closingIssuesReferences")
+            verified_base, needs_approval = verified
+            current = c.forge.read(
+                "pr", "view", str(pr["number"]), "--repo", c.repository, "--json",
+                "headRefOid,baseRefName,baseRefOid,isDraft,state,closingIssuesReferences,"
+                "reviewDecision,mergeStateStatus")
             if current.get("headRefOid") != c.state["head"]:
                 raise ValueError("PR head changed before merge; revalidate before resuming")
             if (current.get("baseRefName") != "main" or current.get("isDraft")
@@ -366,7 +406,15 @@ class Delivery:
             links = current.get("closingIssuesReferences")
             if not isinstance(links, list) or links:
                 raise ValueError("delivery PR is linked to close an issue; remove the link before merging")
-            merged = self.atomic_merge(branch, pr)
+            decision = current.get("reviewDecision")
+            if decision in ("REVIEW_REQUIRED", "CHANGES_REQUESTED") or (
+                    needs_approval and decision != "APPROVED"):
+                raise ValueError("required PR approval is missing before merge; cannot bypass approval rules")
+            if current.get("mergeStateStatus") not in ("CLEAN", "HAS_HOOKS"):
+                raise ValueError("PR mergeability changed before merge; revalidate before resuming")
+            if current.get("baseRefOid") != verified_base:
+                continue
+            merged = self.atomic_merge(branch, pr, verified_base)
             if merged is None:
                 continue
             return merged
@@ -379,10 +427,10 @@ class Delivery:
             raise ValueError("Git author identity is not configured; environment configuration failure")
         return {f"GIT_{kind}_NAME": match[1], f"GIT_{kind}_EMAIL": match[2]}
 
-    def atomic_merge(self, branch, pr):
+    def atomic_merge(self, branch, pr, verified_base):
         """Land exactly the verified head on refs/heads/main; None when the ref update lost a race.
 
-        The merge commit is built locally from the verified head tree and current main, so a
+        The merge commit is built locally from the verified head tree and verified main, so a
         concurrent retarget or head change cannot alter what lands. The non-force push is the
         compare-and-swap: it is rejected whenever main moved, and it can only update main.
         """
@@ -398,8 +446,15 @@ class Delivery:
             return self.await_merged(pr["number"], head)
         if code != 1:
             raise ValueError("cannot verify whether the verified head already landed on main")
-        c.git("merge-base", "--is-ancestor", "origin/main", "HEAD")
         main = c.git("rev-parse", "origin/main")
+        if main != verified_base:
+            return None
+        code, _ = c.execute([c.git_binary, "merge-base", "--is-ancestor", "origin/main", "HEAD"],
+                            cwd=c.checkout, env=c.clean_env())
+        if code == 1:
+            return None
+        if code != 0:
+            raise ValueError("cannot verify current main ancestry before atomic merge")
         if main == head:
             raise ValueError("delivery branch has no change beyond main; nothing to merge")
         tree = c.git("rev-parse", "HEAD^{tree}")
@@ -418,8 +473,10 @@ class Delivery:
                                  cwd=c.checkout, env=c.clean_env(),
                                  timeout=c.budget.remaining(600))
         if code:
-            # A non-fast-forward rejection means main moved; re-validate the new base. Any other
-            # rejection (protection, permissions) fails closed without having modified any ref.
+            # Re-read remote main to distinguish server-side stale-ref races from bypass failures.
+            remote = c.git("ls-remote", "origin", "refs/heads/main").split()
+            if len(remote) == 2 and re.fullmatch(r"[a-f0-9]{40}", remote[0]) and remote[0] != main:
+                return None
             if re.search(r"non-fast-forward|fetch first|stale info", output):
                 return None
             raise ValueError("atomic main ref update was rejected; verify the controller identity "
@@ -433,15 +490,19 @@ class Delivery:
         deadline = time.monotonic() + self.c.budget.remaining(
             min(60, self.c.policy["external_wait_seconds"]))
         while True:
+            self.c.budget.remaining(1)
             try:
                 return self.merged(number, head)
+            except (Cancelled, BudgetExhausted):
+                raise
             except ValueError:
+                self.c.budget.remaining(1)
                 if time.monotonic() >= deadline:
                     raise ValueError(
                         "merge landed only on refs/heads/main, but the PR merged readback stayed "
                         "unverified (possible concurrent retarget); reconcile the PR manually, "
                         "then resume: no other branch was modified") from None
-                time.sleep(min(1, max(0, deadline - time.monotonic())))
+                time.sleep(min(0.1, max(0, deadline - time.monotonic())))
 
     def blob(self, revision):
         """Exact work-item bytes and tree-entry mode; Controller.git strips output, so read raw."""

@@ -12,6 +12,10 @@ class Cancelled(ValueError):
     """Execution cancellation must prohibit every subsequent mutation."""
 
 
+class BudgetExhausted(ValueError):
+    """Total execution deadline exhaustion must propagate immediately."""
+
+
 class Budget:
     def __init__(self, seconds):
         self.started = time.monotonic()
@@ -23,7 +27,7 @@ class Budget:
             raise Cancelled("execution cancelled; resume the same issue")
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
-            raise ValueError("total execution deadline exhausted; resume the same issue")
+            raise BudgetExhausted("total execution deadline exhausted; resume the same issue")
         return min(maximum, remaining)
 
 
