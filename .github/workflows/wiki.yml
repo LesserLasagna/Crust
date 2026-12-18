@@ -11,6 +11,7 @@ on:
       - docs/**
       - openspec/specs/**
       - scripts/build-wiki
+      - scripts/publish-wiki
       - scripts/test-build-wiki
       - .github/workflows/wiki.yml
   pull_request:
@@ -20,6 +21,7 @@ on:
       - docs/**
       - openspec/specs/**
       - scripts/build-wiki
+      - scripts/publish-wiki
       - scripts/test-build-wiki
       - .github/workflows/wiki.yml
   workflow_dispatch:
@@ -58,38 +60,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
+          SOURCE_REF: ${{ github.ref }}
           SOURCE_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          auth_header=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          git_auth() {
-            GIT_TERMINAL_PROMPT=0 git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth_header" "$@"
-          }
-
-          wiki_dir=$(mktemp -d)
-          trap 'rm -rf "$wiki_dir"' EXIT
-          wiki_url="https://github.com/${REPO}.wiki.git"
-
-          if ! git_auth clone --depth 1 "$wiki_url" "$wiki_dir" 2>/tmp/wiki-clone.err; then
-            cat /tmp/wiki-clone.err >&2 || true
-            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-              printf '::error::Failed to clone %s. Ensure the repository Wiki is initialized in GitHub UI (create an initial page) before dispatching.\n' "$wiki_url" >&2
-              exit 1
-            fi
-            printf '::notice::GitHub Wiki repository %s is not initialized yet; create the first Wiki page in GitHub UI to enable auto-publishing.\n' "$wiki_url"
-            exit 0
-          fi
-
-          scripts/build-wiki "$wiki_dir"
-
-          cd "$wiki_dir"
-          if [ -z "$(git status --porcelain)" ]; then
-            printf 'Wiki is already up to date.\n'
-            exit 0
-          fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
-          git commit -m "docs(wiki): sync generated documentation from ${SOURCE_SHA:0:7}"
-          git_auth push origin HEAD
+        run: scripts/publish-wiki
