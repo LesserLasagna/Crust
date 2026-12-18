@@ -707,3 +707,40 @@ fn headless_menu_hover_and_open_header_highlight_painted() {
         "hovered dropdown item did not render SURFACE_HOVER + ACCENT_LAVENDER border"
     );
 }
+
+#[derive(Debug)]
+struct TestDroppedFile {
+    path: std::path::PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl egui::DroppedFile for TestDroppedFile {
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        Ok(self.bytes.clone())
+    }
+}
+
+#[test]
+fn headless_dropped_png_bytes_loads_into_app() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    let mut png_canvas = crust_core::Canvas::new(6, 4, Color::RED).unwrap();
+    png_canvas.set_pixel(1, 1, Color::BLUE);
+    let bytes = png_canvas.to_png_bytes().unwrap();
+
+    let mut raw = viewport_input(Vec::new());
+    raw.dropped_files.push(std::sync::Arc::new(TestDroppedFile {
+        path: std::path::PathBuf::from("dropped_art.png"),
+        bytes,
+    }));
+    run_frame_shapes(&ctx, &mut app, raw);
+
+    assert_eq!(app.state.canvas.width(), 6);
+    assert_eq!(app.state.canvas.height(), 4);
+    assert_eq!(app.state.document_name(), "dropped_art.png");
+    assert!(!app.state.canvas.is_dirty());
+}
