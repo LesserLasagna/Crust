@@ -7,6 +7,16 @@ import re
 
 from .process import run
 
+PER_PAGE = 100
+MAX_PAGES = 10
+
+
+def _split_http_envelope(output, error_message):
+    match = re.search(r"\r?\n\r?\n", output)
+    if not match:
+        raise ValueError(error_message)
+    return output[:match.start()], output[match.end():]
+
 
 class Forge:
     def __init__(self, repository, execute=None):
@@ -25,6 +35,32 @@ class Forge:
     def api(self, suffix):
         return self.read("api", f"repos/{self.repository}/{suffix}")
 
+    def read_paginated(self, path):
+        """Enumerate a list endpoint within strict internal page bounds; fail closed if truncated."""
+        items = []
+        separator = "&" if "?" in path else "?"
+        for page in range(1, MAX_PAGES + 1):
+            code, output = self.execute(
+                [self.binary, "api", f"{path}{separator}per_page={PER_PAGE}&page={page}", "--include"],
+                timeout=30)
+            if code:
+                raise ValueError("forge read failed; verify effective token access")
+            headers, body = _split_http_envelope(output, "forge paginated response headers unavailable")
+            batch = json.loads(body)
+            if not isinstance(batch, list):
+                raise ValueError("forge paginated readback is malformed")
+            items.extend(batch)
+            link = re.search(r"^link:\s*(.*)$", headers, re.I | re.M)
+            has_next = bool(link and 'rel="next"' in link.group(1))
+            if not link and len(batch) >= PER_PAGE:
+                has_next = True
+            if not has_next:
+                return items
+        raise ValueError("forge paginated readback exceeds its bound")
+
+    def main_rules(self):
+        return self.read_paginated(f"repos/{self.repository}/rules/branches/main")
+
     def file(self, path, ref="main"):
         value = self.api(f"contents/{path}?ref={ref}")
         if value.get("encoding") != "base64":
@@ -35,10 +71,7 @@ class Forge:
         code, output = self.execute([self.binary, "api", f"repos/{self.repository}", "--include"], timeout=30)
         if code:
             raise ValueError("repository access unavailable")
-        match = re.search(r"\r?\n\r?\n", output)
-        if not match:
-            raise ValueError("repository capability headers unavailable")
-        headers, body = output[:match.start()], output[match.end():]
+        headers, body = _split_http_envelope(output, "repository capability headers unavailable")
         scopes = re.search(r"^x-oauth-scopes:\s*(.*)$", headers, re.I | re.M)
         return json.loads(body), set(scopes.group(1).strip().split(", ")) if scopes else set()
 

@@ -15,22 +15,16 @@ from test_factory_worker import ROOT
 
 sys.path.insert(0, str(ROOT / "scripts"))
 from factorylib import quality as quality_module
-from factorylib.delivery import finalized, verify_done  # noqa: E402
+from factorylib.delivery import Delivery, finalized, verify_done  # noqa: E402
+from factorylib.process import BudgetExhausted, Cancelled  # noqa: E402
 
 
 class FactoryDeliveryTests(FactoryControllerTests):
     def controller(self, timeout=15):
         for _ in range(3):
             result = super().controller(timeout=timeout)
-            if (self.directory / "no-external-merges").exists() or "destination atomically" not in result.stderr:
-                return result
-            state = json.loads((self.directory / "forge-state.json").read_text())
-            pr = next(pr for pr in state["prs"] if pr["state"] == "OPEN")
-            merged = subprocess.run(
-                [str(self.forge), "pr", "merge", str(pr["number"]), "--squash",
-                 "--match-head-commit", pr["headRefOid"], "--subject", "Separately authorized fixture merge"],
-                env=self.env, capture_output=True, text=True, timeout=10)
-            if merged.returncode:
+            if (not (self.directory / "externally-merge-at-final-read").exists()
+                    or result.returncode == 0 or "state changed before merge" not in result.stderr):
                 return result
         return result
 
@@ -42,7 +36,8 @@ class FactoryDeliveryTests(FactoryControllerTests):
         policy.write_text(json.dumps(settings))
         work = self.tree / "factory/work-items/WI-1001-issue-1001.md"
         work.parent.mkdir(parents=True, exist_ok=True)
-        work.write_text("- **Status**: `handoff`\n- **GitHub Issue**: `#1001`\n"
+        # The score-to-handoff correction gives the delivery branch a real commit beyond main.
+        work.write_text("- **Status**: `score`\n- **GitHub Issue**: `#1001`\n"
                         "- **Target Branch**: `feat/issue-1001-issue-1001`\n")
         archive = self.tree / "openspec/changes/archive/2026-12-16-issue-1001"
         archive.mkdir(parents=True)
@@ -92,32 +87,61 @@ elif args[:2] == ['pr','create']:
     value = pr
 elif args[:2] == ['pr','view']:
     pr = next(pr for pr in state['prs'] if pr['number'] == int(args[2]))
-    if (root/'retarget-at-final-read').exists() and 'closingIssuesReferences' in args[args.index('--json')+1]:
+    final_read = 'closingIssuesReferences' in args[args.index('--json')+1]
+    if (root/'retarget-at-final-read').exists() and final_read:
         pr['baseRefName'] = 'release'
+    if final_read and (root/'externally-merge-at-final-read').exists() and pr['state'] == 'OPEN':
+        # A separately authorized merge lands between evidence and the final readback.
+        subprocess.run(['git','--git-dir',str(root/'remote.git'),'update-ref',
+                        'refs/heads/main',pr['headRefOid']],check=True)
+        pr.update(state='MERGED',mergedAt='2026-12-17T00:00:00Z',mergeCommit={'oid':pr['headRefOid']})
+        with (root/'forge-calls.jsonl').open('a') as stream:
+            stream.write(json.dumps(['pr','merge',str(pr['number']),'--squash','--match-head-commit',
+                                     pr['headRefOid'],'--subject',
+                                     'Separately authorized fixture merge'])+'\\n')
     value = dict(pr)
-    state['review_base_ref'] = value['baseRefName']
-    state['review_base_sha'] = value['baseRefOid']
+    runs = state.setdefault('review_runs', {})
+    run_key = f"{pr['number']}:{pr['headRefOid']}"
+    if run_key not in runs:
+        runs[run_key] = {'ref': value['baseRefName'], 'sha': value['baseRefOid']}
+    if not final_read and (root/'release-during-wait').exists():
+        value['baseRefName'] = 'release'
+        runs[run_key]['ref'] = 'release'
     if (root/'changed-head').exists(): value['headRefOid'] = 'b'*40
     value['closingIssuesReferences'] = [{'number':1001}] if (root/'manual-link').exists() else []
-elif args[:2] == ['pr','merge']:
-    pr = next(pr for pr in state['prs'] if pr['number'] == int(args[2]))
-    if (root/'deny-merge').exists() or (root/'deny-metadata').exists() and pr['headRefName'].startswith('meta/'): sys.exit(1)
-    expected = args[args.index('--match-head-commit')+1]
-    if expected != pr['headRefOid']: sys.exit(1)
-    subprocess.run(['git','--git-dir',str(root/'remote.git'),'update-ref',
-                    'refs/heads/main',expected],check=True)
-    pr.update(state='MERGED',mergedAt='2026-12-16T00:00:00Z',mergeCommit={'oid':expected})
+    if (root/'approved-pr').exists():
+        value['reviewDecision'] = 'APPROVED'
+    elif (root/'require-human-approval').exists() or (root/'require-codeowner-approval').exists() or (root/'require-classic-approval').exists():
+        value['reviewDecision'] = None if (root/'null-review-decision').exists() else 'REVIEW_REQUIRED'
+    else:
+        value['reviewDecision'] = None
+    value['mergeStateStatus'] = 'BLOCKED' if (root/'merge-state-blocked').exists() else 'CLEAN'
+    if pr['state'] == 'OPEN' and subprocess.run(
+            ['git','--git-dir',str(root/'remote.git'),'merge-base','--is-ancestor',
+             pr['headRefOid'],'main']).returncode == 0:
+        (root/'merged-readback-polled').touch()
+        if (root/'cancel-during-merged-readback').exists():
+            os.kill(os.getppid(), signal.SIGTERM)
+    if final_read and (root/'retarget-after-final-read').exists():
+        # The race: the stored target flips only after the verified readback was served.
+        pr['baseRefName'] = 'release'
 elif args[:2] == ['issue','close']:
     state['closed'] = True
 elif args[:3] == ['auth','setup-git']:
     pass
 elif args[0] == 'api' and '/rules/branches/main' in args[1]:
+    if '--include' in args: print('HTTP/2.0 200 OK\\n')
+    pr_params = {'required_review_thread_resolution':True, 'allowed_merge_methods':['squash']}
+    if (root/'require-human-approval').exists(): pr_params['required_approving_review_count'] = 1
+    if (root/'require-codeowner-approval').exists(): pr_params['require_code_owner_review'] = True
+    if (root/'require-last-push-approval').exists(): pr_params['require_last_push_approval'] = True
     value = [
-        {'type':'pull_request','parameters':{'required_review_thread_resolution':True,
-                                           'allowed_merge_methods':['squash']}},
-        {'type':'required_status_checks','parameters':{
+        {'type':'pull_request','ruleset_id':123,'parameters':pr_params},
+        {'type':'required_status_checks','ruleset_id':123,'parameters':{
             'strict_required_status_checks_policy':True,
             'required_status_checks':[{'context':'gate'}]}}]
+    if (root/'require-signatures').exists():
+        value.append({'type':'required_signatures','ruleset_id':123})
 elif args[0] == 'api' and '/commits/' in args[1] and '/check-runs' in args[1]:
     if (root/'cancel-wait').exists(): os.kill(os.getppid(), signal.SIGTERM)
     stall = (root/'stall-moved-main').exists()
@@ -154,9 +178,34 @@ elif args[:2] == ['api','graphql']:
                          for workflow in workflows]
         value = {'data':{'user':{'projectV2':{'workflows':{'nodes':workflows}}}}}
     else:
-        value = {'data':{'repository':{'pullRequest':{
-            'reviewThreads':{'pageInfo':{'hasNextPage':False},'nodes':
-                [{'isResolved':False}] if (root/'unresolved-thread').exists() else []}}}}}
+        pr = state['prs'][-1] if state['prs'] else {'headRefOid': ''}
+        decision = None
+        if (root/'approved-pr').exists():
+            decision = 'APPROVED'
+        elif (root/'require-human-approval').exists() or (root/'require-codeowner-approval').exists() or (root/'require-classic-approval').exists():
+            decision = None if (root/'null-review-decision').exists() else 'REVIEW_REQUIRED'
+        reviews = []
+        if (root/'approved-last-push').exists():
+            reviews = [{'state':'APPROVED','commit':{'oid':pr['headRefOid']}}]
+        elif (root/'approved-pr').exists():
+            reviews = [{'state':'APPROVED','commit':{'oid':'0'*40}}]
+        classic_rule = None
+        if (root/'require-classic-approval').exists():
+            classic_rule = {'pattern':'main','requiresApprovingReviews':True,
+                            'requiredApprovingReviewCount':1,'requiresCodeOwnerReviews':False,
+                            'requireLastPushApproval':False,'requiresCommitSignatures':False}
+        if (root/'require-classic-signatures').exists():
+            classic_rule = {'pattern':'main','requiresApprovingReviews':False,
+                            'requiredApprovingReviewCount':0,'requiresCodeOwnerReviews':False,
+                            'requireLastPushApproval':False,'requiresCommitSignatures':True}
+        value = {'data':{'repository':{
+            'pullRequest':{
+                'reviewDecision':decision,
+                'mergeStateStatus':'BLOCKED' if (root/'merge-state-blocked').exists() else 'CLEAN',
+                'reviewThreads':{'pageInfo':{'hasNextPage':False},'nodes':
+                    [{'isResolved':False}] if (root/'unresolved-thread').exists() else []},
+                'latestOpinionatedReviews':{'pageInfo':{'hasNextPage':False},'nodes':reviews}},
+            'ref':{'name':'main','branchProtectionRule':classic_rule}}}}
 elif args[0] == 'api' and '/jobs?' in args[1]:
     value = {'jobs':[{'status':'completed','conclusion':'success','steps':[
         {'name':name,'status':'completed','conclusion':
@@ -167,7 +216,7 @@ elif args[0] == 'api' and '/actions/runs/' in args[1]:
              'head_sha':'b'*40 if (root/'stale-review').exists() else state['review_head'],
              'path':'.github/workflows/droid-review.yml',
              'run_attempt':1,'pull_requests':[{'number':state['review_pr'],
-                 'base':{'ref':state['review_base_ref'],'sha':state['review_base_sha']}}]}
+                 'base':state['review_runs'][f"{state['review_pr']}:{state['review_head']}"]}]}
 elif args[0] == 'api' and '/compare/' in args[1]:
     value = {'status':'ahead'}
 elif args[0] == 'api' and '/branches/main' in args[1]:
@@ -189,6 +238,15 @@ for pr in state['prs']:
     if pr['state'] == 'OPEN':
         pr['headRefOid'] = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),
                                                    'rev-parse',pr['headRefName']],text=True).strip()
+        # GitHub marks a PR merged once its head reaches the base branch.
+        if (not (root/'hold-merged-readback').exists() and pr['baseRefName'] == 'main'
+                and subprocess.run(
+                    ['git','--git-dir',str(root/'remote.git'),'merge-base','--is-ancestor',
+                     pr['headRefOid'],'main']).returncode == 0):
+            pr.update(state='MERGED', mergedAt='2026-12-17T00:00:00Z',
+                      mergeCommit={'oid': subprocess.check_output(
+                          ['git','--git-dir',str(root/'remote.git'),'rev-parse','main'],
+                          text=True).strip()})
     pr['baseRefOid'] = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),
                                                'rev-parse','main'],text=True).strip()
 """)
@@ -212,7 +270,7 @@ for pr in state['prs']:
                 'Code review: no findings.\\nSecurity review: no findings.\\n'
                 '<!-- droid-review-completed:v1 head='+head+' run=7 attempt=1 -->')
         if (root/'missing-security').exists(): body = body.replace('Security review: no findings.','')
-        if (root/'retargeted-review').exists(): state['review_base_ref'] = 'release'
+        if (root/'retargeted-review').exists(): state['review_runs'][f"{pr['number']}:{head}"]['ref'] = 'release'
         value = [{'user':{'login':'untrusted' if (root/'forged-review').exists() else 'github-actions[bot]'},'body':body}]"""
         )
         self.forge.write_text(source)
@@ -227,6 +285,65 @@ with (root/'git-secrets.jsonl').open('a') as stream:
                              os.environ.get('RDC_GATE_TARGET_VOLUME','')])+'\\n')
 real={shutil.which('git')!r}
 if args[0] == 'push' and (root/'deny-push').exists(): sys.exit(1)
+if args[:3] == ['fetch','origin','main'] and (root/'move-main-before-atomic-fetch').exists():
+    calls = (root/'forge-calls.jsonl').read_text() if (root/'forge-calls.jsonl').exists() else ''
+    if 'closingIssuesReferences' in calls:
+        parent = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'rev-parse','main'],
+                                         text=True, timeout=30).strip()
+        mtree = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),
+                                         'rev-parse','main^{{tree}}'],text=True, timeout=30).strip()
+        body = ('tree '+mtree+'\\nparent '+parent+'\\nauthor Fixture <fixture@example.test> 0 +0000\\n'
+                'committer Fixture <fixture@example.test> 0 +0000\\n\\nprep race main update\\n')
+        moved = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'hash-object',
+                                         '-t','commit','-w','--stdin'],input=body,text=True,timeout=30).strip()
+        subprocess.run([real,'--git-dir',str(root/'remote.git'),'update-ref','refs/heads/main',moved],
+                       check=True, timeout=30)
+        (root/'move-main-before-atomic-fetch').unlink()
+if args[0] == 'push' and any(a.endswith(':refs/heads/main') for a in args):
+    refspec = next(a for a in args if a.endswith(':refs/heads/main'))
+    sha = refspec.split(':')[0]
+    if (root/'server-stale-ref-push').exists():
+        parent = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'rev-parse','main'],
+                                         text=True, timeout=30).strip()
+        mtree = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),
+                                         'rev-parse','main^{{tree}}'],text=True, timeout=30).strip()
+        body = ('tree '+mtree+'\\nparent '+parent+'\\nauthor Fixture <fixture@example.test> 0 +0000\\n'
+                'committer Fixture <fixture@example.test> 0 +0000\\n\\nserver race main update\\n')
+        moved = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'hash-object',
+                                         '-t','commit','-w','--stdin'],input=body,text=True,timeout=30).strip()
+        subprocess.run([real,'--git-dir',str(root/'remote.git'),'update-ref','refs/heads/main',moved],
+                       check=True, timeout=30)
+        (root/'server-stale-ref-push').unlink()
+        print('! [remote rejected] main (cannot lock ref refs/heads/main: incorrect old value provided)',
+              file=sys.stderr)
+        sys.exit(1)
+    if (root/'advance-main-to-branch-ancestor').exists():
+        first_parent = subprocess.check_output([real,'rev-parse',sha+'^1'],text=True,timeout=30).strip()
+        ancestor = subprocess.check_output([real,'rev-parse',sha+'^2~1'],text=True,timeout=30).strip()
+        if ancestor == first_parent:
+            sys.exit(2)
+        subprocess.run([real,'--git-dir',str(root/'remote.git'),'update-ref','refs/heads/main',ancestor],
+                       check=True, timeout=30)
+        (root/'advanced-ancestor-main').write_text(ancestor)
+        (root/'advance-main-to-branch-ancestor').unlink()
+    if (root/'move-main-before-atomic-push').exists():
+        parent = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'rev-parse','main'],
+                                         text=True, timeout=30).strip()
+        mtree = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),
+                                         'rev-parse','main^{{tree}}'],text=True, timeout=30).strip()
+        body = ('tree '+mtree+'\\nparent '+parent+'\\nauthor Fixture <fixture@example.test> 0 +0000\\n'
+                'committer Fixture <fixture@example.test> 0 +0000\\n\\nracing main update\\n')
+        moved = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'hash-object',
+                                         '-t','commit','-w','--stdin'],input=body,text=True,timeout=30).strip()
+        subprocess.run([real,'--git-dir',str(root/'remote.git'),'update-ref','refs/heads/main',moved],
+                       check=True, timeout=30)
+        (root/'move-main-before-atomic-push').unlink()
+    if (root/'deny-metadata').exists():
+        second = subprocess.run([real,'rev-parse',sha+'^2'],capture_output=True,text=True,timeout=30)
+        meta = subprocess.run([real,'--git-dir',str(root/'remote.git'),'rev-parse',
+                               'refs/heads/meta/issue-1001-issue-1001'],capture_output=True,text=True,timeout=30)
+        if second.returncode == 0 and meta.returncode == 0 and second.stdout.strip() == meta.stdout.strip():
+            sys.exit(1)
 if args[:3] == ['remote','set-url','origin']:
     args[3]=str(root/'remote.git')
 if args[-2:] in (['var','GIT_AUTHOR_IDENT'], ['var','GIT_COMMITTER_IDENT']):
@@ -256,6 +373,7 @@ os.execv(real,[real,*args])
             self.env["FACTORY_GATE_CMD" if name == "gate" else "FACTORY_OPENSPEC_BIN"] = str(path)
 
     def recovers_two_separately_merged_prs_before_closing_the_issue(self):
+        (self.directory / "externally-merge-at-final-read").touch()
         result = self.controller()
         self.assertEqual(result.returncode, 0, result.stderr)
         state = json.loads((self.directory / "forge-state.json").read_text())
@@ -308,7 +426,7 @@ os.execv(real,[real,*args])
 
     def rejects_skipped_ci_missing_security_and_protection_failure(self):
         for marker in ("skipped-ci", "missing-security", "missing-security-head",
-                       "open-review-finding", "malformed-review-finding", "skipped-review", "deny-merge",
+                       "open-review-finding", "malformed-review-finding", "skipped-review",
                        "changed-head", "unresolved-thread", "stale-review", "forged-review",
                        "forged-workflow", "manual-link", "retargeted-review"):
             with self.subTest(marker=marker):
@@ -343,8 +461,11 @@ os.execv(real,[real,*args])
         self.assertNotEqual(state["prs"][0]["headRefOid"], self.head)
         calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
         heads = {call["context"]["head"] for call in calls}
-        self.assertIn(self.head, heads)
-        self.assertIn(state["prs"][0]["headRefOid"], heads)
+        integrated = state["prs"][0]["headRefOid"]
+        before = subprocess.check_output(["git", "--git-dir", str(self.remote), "rev-parse",
+                                          f"{integrated}^1"], text=True, timeout=30).strip()
+        self.assertIn(before, heads)
+        self.assertIn(integrated, heads)
         git_calls = list(map(json.loads, (self.directory / "git-calls.jsonl").read_text().splitlines()))
         self.assertIn(["merge", "--no-edit", "origin/main"], git_calls)
         report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
@@ -480,6 +601,36 @@ os.execv(real,[real,*args])
         done = "- **Status**: `done`"
         body = handoff + "\r\n- **Quoted example**: " + handoff + "\r\n"
         self.assertEqual(finalized(body), done + "\r\n- **Quoted example**: " + handoff + "\r\n")
+
+    def translates_missing_identity_and_preserves_cancellation_in_identity_env(self):
+        class FakeController:
+            def __init__(self, handler):
+                self.handler = handler
+                self.calls = []
+                self.state = {"work_item": "WI-1001", "slug": "issue-1001"}
+
+            def git(self, *args):
+                self.calls.append(args)
+                return self.handler(*args)
+
+        ok = FakeController(lambda *_: "Factory Bot <bot@example.test> 1700000000 +0000")
+        self.assertEqual(
+            Delivery(ok, 1001).identity_env("AUTHOR"),
+            {"GIT_AUTHOR_NAME": "Factory Bot", "GIT_AUTHOR_EMAIL": "bot@example.test"},
+        )
+        self.assertEqual(ok.calls, [("-c", "user.useConfigOnly=true", "var", "GIT_AUTHOR_IDENT")])
+
+        def raise_err(exc):
+            def _run(*_):
+                raise exc
+            return _run
+
+        with self.assertRaisesRegex(ValueError, "environment configuration failure"):
+            Delivery(FakeController(raise_err(ValueError("remote command failed"))), 1001).identity_env("COMMITTER")
+        with self.assertRaises(Cancelled):
+            Delivery(FakeController(raise_err(Cancelled("stopped"))), 1001).identity_env("AUTHOR")
+        with self.assertRaises(BudgetExhausted):
+            Delivery(FakeController(raise_err(BudgetExhausted("timeout"))), 1001).identity_env("AUTHOR")
 
     def rejects_done_when_current_main_fails_strict_spec_validation(self):
         tree = Path(self.temp.name) / "terminal-tree"
@@ -644,15 +795,214 @@ os.execv(real,[real,*args])
         state = json.loads((self.directory / "forge-state.json").read_text())
         self.assertFalse(state["closed"])
 
-    def blocks_merge_when_only_the_head_can_be_pinned(self):
-        (self.directory / "no-external-merges").touch()
+    def merges_through_an_atomic_main_ref_update(self):
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
+        self.assertEqual(self.merge_calls(), [])
+        git_calls = list(map(json.loads, (self.directory / "git-calls.jsonl").read_text().splitlines()))
+        self.assertFalse(any("--force" in call or "-f" in call for call in git_calls))
+        main_pushes = [call for call in git_calls if call[0] == "push"
+                       and any(a.endswith(":refs/heads/main") for a in call)]
+        updates = [next(a for a in call if a.endswith(":refs/heads/main")) for call in main_pushes]
+        self.assertEqual(len(updates), 2)
+        remote = ["git", "--git-dir", str(self.remote)]
+        main = subprocess.check_output(remote + ["rev-parse", "main"], text=True, timeout=30).strip()
+        for call, refspec in zip(main_pushes, updates):
+            self.assertFalse(refspec.startswith("+"))
+            pushed = refspec.split(":")[0]
+            self.assertRegex(pushed, r"^[a-f0-9]{40}$")
+            parents = subprocess.check_output(
+                remote + ["rev-parse", f"{pushed}^1", f"{pushed}^2"], text=True, timeout=30).split()
+            self.assertIn(f"--force-with-lease=refs/heads/main:{parents[0]}", call)
+            self.assertEqual(parents[1], state["prs"][updates.index(refspec)]["headRefOid"])
+            tree = subprocess.check_output(remote + ["rev-parse", f"{pushed}^{{tree}}"],
+                                           text=True, timeout=30).strip()
+            head_tree = subprocess.check_output(
+                remote + ["rev-parse", f"{parents[1]}^{{tree}}"], text=True, timeout=30).strip()
+            self.assertEqual(tree, head_tree)
+        self.assertEqual(main, updates[-1].split(":")[0])
+
+    def retarget_race_cannot_merge_into_another_branch(self):
+        (self.directory / "retarget-after-final-read").touch()
         result = self.controller()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("atomic", result.stderr)
+        self.assertIn("reconcile", result.stderr)
         self.assertEqual(self.merge_calls(), [])
         state = json.loads((self.directory / "forge-state.json").read_text())
         self.assertFalse(state["closed"])
-        self.assertEqual([pr["state"] for pr in state["prs"]], ["OPEN"])
+        self.assertEqual(state["prs"][0]["state"], "OPEN")
+        self.assertEqual(state["prs"][0]["baseRefName"], "release")
+        remote = ["git", "--git-dir", str(self.remote)]
+        head = state["prs"][0]["headRefOid"]
+        landed = subprocess.run(remote + ["merge-base", "--is-ancestor", head, "main"], timeout=30)
+        self.assertEqual(landed.returncode, 0)
+        refs = subprocess.check_output(remote + ["for-each-ref", "--format=%(refname)"],
+                                       text=True, timeout=30)
+        self.assertNotIn("refs/heads/release", refs)
+        tree = subprocess.check_output(remote + ["rev-parse", "main^{tree}"], text=True,
+                                       timeout=30).strip()
+        head_tree = subprocess.check_output(remote + ["rev-parse", f"{head}^{{tree}}"],
+                                            text=True, timeout=30).strip()
+        self.assertEqual(tree, head_tree)
+
+    def retries_the_atomic_update_when_main_moves_under_the_push(self):
+        (self.directory / "move-main-before-atomic-push").touch()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["main_refresh"], 1)
+        remote = ["git", "--git-dir", str(self.remote)]
+        head = state["prs"][1]["headRefOid"]
+        tree = subprocess.check_output(remote + ["rev-parse", "main^{tree}"], text=True,
+                                       timeout=30).strip()
+        head_tree = subprocess.check_output(remote + ["rev-parse", f"{head}^{{tree}}"],
+                                            text=True, timeout=30).strip()
+        self.assertEqual(tree, head_tree)
+
+    def rejects_direct_delivery_when_required_pr_approval_is_missing(self):
+        remote = ["git", "--git-dir", str(self.remote)]
+        initial_main = subprocess.check_output(remote + ["rev-parse", "main"], text=True, timeout=30).strip()
+        for markers in (
+            ("require-human-approval",),
+            ("require-human-approval", "null-review-decision"),
+            ("require-codeowner-approval",),
+            ("require-classic-approval",),
+            ("require-last-push-approval", "approved-pr"),
+            ("merge-state-blocked",),
+        ):
+            with self.subTest(markers=markers):
+                for name in markers:
+                    (self.directory / name).touch()
+                result = self.controller()
+                self.assertNotEqual(result.returncode, 0)
+                current_main = subprocess.check_output(remote + ["rev-parse", "main"],
+                                                       text=True, timeout=30).strip()
+                self.assertEqual(current_main, initial_main)
+                for name in markers:
+                    (self.directory / name).unlink()
+        for name in ("require-human-approval", "require-last-push-approval",
+                     "approved-pr", "approved-last-push"):
+            (self.directory / name).touch()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+
+    def rejects_review_evidence_for_non_main_base_after_retarget(self):
+        remote = ["git", "--git-dir", str(self.remote)]
+        initial_main = subprocess.check_output(remote + ["rev-parse", "main"], text=True, timeout=30).strip()
+        (self.directory / "release-during-wait").touch()
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("target", result.stderr.lower())
+        current_main = subprocess.check_output(remote + ["rev-parse", "main"], text=True, timeout=30).strip()
+        self.assertEqual(current_main, initial_main)
+
+    def refreshes_when_main_moves_before_atomic_merge_fetch(self):
+        (self.directory / "move-main-before-atomic-fetch").touch()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["main_refresh"], 1)
+
+    def refreshes_on_server_side_stale_ref_push_rejection(self):
+        (self.directory / "server-stale-ref-push").touch()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["main_refresh"], 1)
+
+    def propagates_cancellation_during_merged_readback(self):
+        (self.directory / "hold-merged-readback").touch()
+        (self.directory / "cancel-during-merged-readback").touch()
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cancelled", result.stderr.lower())
+        self.assertNotIn("reconcile", result.stderr.lower())
+
+    def rejects_fast_forward_push_when_main_advances_to_branch_ancestor(self):
+        self.push_branch_change("feat/issue-1001-issue-1001", "main", "docs/intermediate.md", "step B\n")
+        (self.directory / "advance-main-to-branch-ancestor").touch()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ancestor = (self.directory / "advanced-ancestor-main").read_text().strip()
+        git_calls = list(map(json.loads, (self.directory / "git-calls.jsonl").read_text().splitlines()))
+        main_pushes = [call for call in git_calls if call[0] == "push"
+                       and any(a.endswith(":refs/heads/main") for a in call)]
+        # First push was pinned to A and rejected when main advanced to B (ancestor of HEAD);
+        # second push pinned B for implementation, third pushed metadata.
+        self.assertEqual(len(main_pushes), 3)
+        self.assertNotIn(f"--force-with-lease=refs/heads/main:{ancestor}", main_pushes[0])
+        self.assertIn(f"--force-with-lease=refs/heads/main:{ancestor}", main_pushes[1])
+        remote = ["git", "--git-dir", str(self.remote)]
+        landed_impl = next(a for a in main_pushes[1] if a.endswith(":refs/heads/main")).split(":")[0]
+        first_parent = subprocess.check_output(remote + ["rev-parse", f"{landed_impl}^1"],
+                                               text=True, timeout=30).strip()
+        second_parent = subprocess.check_output(remote + ["rev-parse", f"{landed_impl}^2"],
+                                                text=True, timeout=30).strip()
+        self.assertEqual(first_parent, ancestor)
+        forge_state = json.loads((self.directory / "forge-state.json").read_text())
+        impl_runs = {k: v for k, v in forge_state["review_runs"].items() if k.startswith("80:")}
+        # Main advanced to ancestor B, so delivery pushed a fresh head H2 to trigger a B-bound review.
+        self.assertEqual(len(impl_runs), 2)
+        self.assertEqual(impl_runs[f"80:{second_parent}"]["sha"], ancestor)
+
+    def rejects_delivery_when_commit_signatures_are_required(self):
+        remote = ["git", "--git-dir", str(self.remote)]
+        initial_main = subprocess.check_output(remote + ["rev-parse", "main"], text=True, timeout=30).strip()
+        for marker in ("require-signatures", "require-classic-signatures"):
+            with self.subTest(marker=marker):
+                flag = self.directory / marker
+                flag.touch()
+                result = self.controller()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("signature", result.stderr.lower())
+                current_main = subprocess.check_output(remote + ["rev-parse", "main"],
+                                                       text=True, timeout=30).strip()
+                self.assertEqual(current_main, initial_main)
+                flag.unlink()
+
+    def propagates_total_budget_exhaustion_during_merged_readback(self):
+        policy = self.tree / "factory/runtime-policy.json"
+        settings = json.loads(policy.read_text())
+        settings["total_seconds"] = 12
+        settings["worker_seconds"] = 12
+        settings["external_wait_seconds"] = 12
+        policy.write_text(json.dumps(settings))
+        subprocess.run(["git", "-C", str(self.tree), "add", "factory/runtime-policy.json"],
+                       check=True, timeout=30)
+        tree = subprocess.check_output(["git", "-C", str(self.tree), "write-tree"],
+                                       text=True, timeout=30).strip()
+        body = (f"tree {tree}\nparent {self.head}\nauthor Fixture <fixture@example.test> 0 +0000\n"
+                "committer Fixture <fixture@example.test> 0 +0000\n\ntight budget\n")
+        self.head = subprocess.check_output(
+            ["git", "-C", str(self.tree), "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=body, text=True, timeout=30).strip()
+        subprocess.run(["git", "-C", str(self.tree), "update-ref", "refs/heads/main", self.head],
+                       check=True, timeout=30)
+        subprocess.run(["git", "-C", str(self.tree), "push", "-q", str(self.remote), "main"],
+                       check=True, timeout=30)
+        initial_main = self.head
+        (self.directory / "hold-merged-readback").touch()
+        result = self.controller(timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        current_main = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", "main"],
+            text=True, timeout=30).strip()
+        self.assertNotEqual(current_main, initial_main)
+        self.assertTrue((self.directory / "merged-readback-polled").exists())
+        self.assertIn("total execution deadline exhausted", result.stderr.lower())
+        self.assertNotIn("reconcile", result.stderr.lower())
 
     def requires_feature_pipeline_tests_for_factory_script_changes(self):
         self.push_branch_change("feat/issue-1001-issue-1001", "main",
@@ -772,7 +1122,7 @@ os.execv(real,[real,*args])
                 (change / name).parent.mkdir(parents=True, exist_ok=True)
                 (change / name).write_text(body)
         work = self.tree / "factory/work-items/WI-1001-issue-1001.md"
-        work.write_text(work.read_text().replace("`handoff`", "`spec`" if stage == "implement" else "`triage`"))
+        work.write_text(work.read_text().replace("`score`", "`spec`" if stage == "implement" else "`triage`"))
         subprocess.run(["git", "-C", str(self.tree), "add", "-A"], check=True, timeout=30)
         tree = subprocess.check_output(["git", "-C", str(self.tree), "write-tree"], text=True, timeout=30).strip()
         commit = (f"tree {tree}\nparent {self.head}\nauthor Fixture <fixture@example.test> 0 +0000\n"
@@ -834,6 +1184,7 @@ def load_tests(loader, tests, pattern):
                               "recovers_partial_score_transition_before_protected_delivery",
                               "recovers_partial_handoff_transition_before_protected_delivery",
                               "finalizes_only_the_standalone_status_field_and_preserves_crlf",
+                              "translates_missing_identity_and_preserves_cancellation_in_identity_env",
                               "rejects_done_when_current_main_fails_strict_spec_validation",
                               "rejects_legacy_merged_implementation_before_metadata_merge",
                               "retries_closeout_after_label_audit_failure_on_closed_issue",
@@ -852,7 +1203,17 @@ def load_tests(loader, tests, pattern):
                               "resumes_metadata_delivery_without_reimplementation_or_duplicate_prs",
                               "recovers_main_movement_while_review_is_pending",
                               "rejects_retargeting_before_merge_without_merging",
-                              "blocks_merge_when_only_the_head_can_be_pinned",
+                              "merges_through_an_atomic_main_ref_update",
+                              "retarget_race_cannot_merge_into_another_branch",
+                              "retries_the_atomic_update_when_main_moves_under_the_push",
+                              "rejects_direct_delivery_when_required_pr_approval_is_missing",
+                              "rejects_review_evidence_for_non_main_base_after_retarget",
+                              "refreshes_when_main_moves_before_atomic_merge_fetch",
+                              "refreshes_on_server_side_stale_ref_push_rejection",
+                              "rejects_fast_forward_push_when_main_advances_to_branch_ancestor",
+                              "rejects_delivery_when_commit_signatures_are_required",
+                              "propagates_cancellation_during_merged_readback",
+                              "propagates_total_budget_exhaustion_during_merged_readback",
                               "requires_feature_pipeline_tests_for_factory_script_changes",
                               "rejects_metadata_recovery_with_extra_trailing_bytes",
                               "rejects_metadata_recovery_with_a_mode_change",

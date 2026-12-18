@@ -153,29 +153,44 @@ access, and an explicit container preflight so these observed failures are not
 hidden by a successful review summary. A standalone check still does not replace
 the current-head published code/security result.
 
-Use an exact-head immediate squash merge through GitHub's normal protection.
-If main moved, integrate origin/main in the isolated feature branch, rerun
-validation and review, and retry within the budget. Never force-push or invoke
-admin/bypass options.
+Deliver each verified PR head through a locally built two-parent merge commit
+(exact verified head tree on top of the verified `origin/main` base SHA) pushed
+to `refs/heads/main` only with `--force-with-lease=refs/heads/main:<verified_base>`
+over a strict fast-forward descendant of `verified_base`. Because GitHub's PR
+merge API pins only the head SHA and cannot prevent a concurrent retarget race,
+and a bare fast-forward push accepts an advanced `main` already in `HEAD`,
+pinning `verified_base` as the expected old OID enforces exact compare-and-swap
+against `refs/heads/main` without ever rewriting history.
 
-External waits also watch for base movement and return to bounded refresh. If
-the forge cannot guarantee the checked destination at merge time, the
-controller fails closed. Recovery and terminal verification share the same
-complete PR-ownership check; metadata recovery compares exact blob bytes and
-tree-entry mode rather than normalized text.
+Online readiness verifies protection and atomic-destination permission from one
+shared paginated snapshot of `rules/branches/main`, without requiring unused
+squash merge settings. It inspects every active ruleset restricting a two-parent
+ref update (including `pull_request`, `required_linear_history`, and
+`required_status_checks`) under the user-token actor contract and classic
+`branchProtectionRules` (including `lockBranch` and `pushAllowances`), and
+fails closed when `required_signatures` or classic `requiresCommitSignatures`
+cannot be satisfied by unsigned local merge commits. Before pushing, the
+controller enforces every PR requirement itself, including current-head CI,
+resolved threads, `main`-bound Droid code/security review for the exact base SHA,
+and every required PR approval (human count, Code Owners, last-push approval,
+and required reviewers); it never bypasses required checks, reviews, approvals,
+or commit-signature requirements and never rewrites history.
 
-The current GitHub adapter pins only the head, not the destination. Automatic
-merge requests therefore remain blocked even after quality and review pass.
-Already merged PRs remain recoverable through exact-head, main-target and
-merge-ancestry readback. A pre-merge read followed by a post-merge check is not
-an atomic destination guarantee and must not enable automatic merging.
+If `main` moves during waits, preparation, or push (including server-side stale
+ref rejections), the controller integrates `origin/main` in the isolated feature
+branch, reruns validation and review, and retries within the bounded budget.
+Controller cancellation and total-budget exhaustion propagate promptly during
+merged readback. Already merged PRs remain recoverable through exact-head,
+main-target, and merge-ancestry readback. Recovery and terminal verification
+share the same complete PR-ownership check; metadata recovery compares exact
+blob bytes and tree-entry mode rather than normalized text.
 
 After merge readback, create or reuse a metadata-only PR from current main to
 mark the work-item done. Validate and review that PR under the same protected
-delivery rules. Only its verified merge permits stage:done and issue closure.
-This second PR costs another gate/review cycle, but avoids a direct main push or
-premature done metadata. If it stalls, report "code merged; finalization pending"
-and recover it without reimplementing the feature.
+atomic delivery rules. Only its verified merge permits stage:done and issue
+closure. This second PR costs another gate/review cycle, but avoids unreviewed
+metadata changes or premature done state. If it stalls, report "code merged;
+finalization pending" and recover it without reimplementing the feature.
 
 ### 6. Validate credentials before admission mutations
 

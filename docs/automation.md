@@ -68,9 +68,12 @@ Revision and blocked recovery require `--reason` and recheck target guards.
 The implementation PR archives specs, leaves the work-item at handoff, and
 references the issue without a closing keyword. It is non-draft. The controller
 requires current-head CI, gate, both scorers, a trusted completed Droid
-code/security summary, and resolved findings/threads before exact-head
-protected squash merging. Main movement requires normal branch integration and
-fresh evidence. No direct main push, force push, or protection bypass is used.
+code/security summary bound to the verified `main` base, resolved findings and
+threads, and every required PR approval before building a local merge commit of
+the verified head tree and pushing it without force to `refs/heads/main`. Main
+movement requires normal branch integration and fresh evidence. Workers never
+push to `main`, and the controller never force-pushes or bypasses required
+checks, reviews, or approvals.
 
 After merge readback, a metadata-only PR from current main changes only the
 owned work-item's status. The same checks apply. Done requires this second
