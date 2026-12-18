@@ -25,6 +25,36 @@ class Forge:
     def api(self, suffix):
         return self.read("api", f"repos/{self.repository}/{suffix}")
 
+    def read_paginated(self, path, per_page=100, max_pages=10):
+        """Enumerate a list endpoint within a strict page bound; fail closed if truncated."""
+        items = []
+        separator = "&" if "?" in path else "?"
+        for page in range(1, max_pages + 1):
+            code, output = self.execute(
+                [self.binary, "api", f"{path}{separator}per_page={per_page}&page={page}", "--include"],
+                timeout=30)
+            if code:
+                raise ValueError("forge read failed; verify effective token access")
+            match = re.search(r"\r?\n\r?\n", output)
+            if not match:
+                raise ValueError("forge paginated response headers unavailable")
+            headers, body = output[:match.start()], output[match.end():]
+            batch = json.loads(body)
+            if not isinstance(batch, list):
+                raise ValueError("forge paginated readback is malformed")
+            items.extend(batch)
+            link = re.search(r"^link:\s*(.*)$", headers, re.I | re.M)
+            has_next = bool(link and 'rel="next"' in link.group(1))
+            if not link and len(batch) >= per_page:
+                has_next = True
+            if not has_next:
+                return items
+        raise ValueError("forge paginated readback exceeds its bound")
+
+    def api_paginated(self, suffix, per_page=100, max_pages=10):
+        return self.read_paginated(f"repos/{self.repository}/{suffix}",
+                                   per_page=per_page, max_pages=max_pages)
+
     def file(self, path, ref="main"):
         value = self.api(f"contents/{path}?ref={ref}")
         if value.get("encoding") != "base64":

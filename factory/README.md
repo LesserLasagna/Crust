@@ -147,6 +147,6 @@ user authority. No automatic ticket creation, dependency approval, forge-setting
 change, or backlog selection is part of this controller.
 
 Rollback is a normal reviewed revert. Stop automatic dispatch explicitly and
-preserve open PRs/checkpoints; never rewrite published history or bypass protection.
+preserve open PRs/checkpoints; never rewrite published history or bypass required checks, reviews, or approvals.
 Live end-to-end acceptance still requires a separately authorized disposable
 work-item. Offline fixtures and readiness alone are not proof of live delivery.
