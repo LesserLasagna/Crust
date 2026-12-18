@@ -288,59 +288,59 @@ if args[:3] == ['fetch','origin','main'] and (root/'move-main-before-atomic-fetc
     calls = (root/'forge-calls.jsonl').read_text() if (root/'forge-calls.jsonl').exists() else ''
     if 'closingIssuesReferences' in calls:
         parent = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'rev-parse','main'],
-                                         text=True).strip()
+                                         text=True, timeout=30).strip()
         mtree = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),
-                                         'rev-parse','main^{{tree}}'],text=True).strip()
+                                         'rev-parse','main^{{tree}}'],text=True, timeout=30).strip()
         body = ('tree '+mtree+'\\nparent '+parent+'\\nauthor Fixture <fixture@example.test> 0 +0000\\n'
                 'committer Fixture <fixture@example.test> 0 +0000\\n\\nprep race main update\\n')
         moved = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'hash-object',
-                                         '-t','commit','-w','--stdin'],input=body,text=True).strip()
+                                         '-t','commit','-w','--stdin'],input=body,text=True,timeout=30).strip()
         subprocess.run([real,'--git-dir',str(root/'remote.git'),'update-ref','refs/heads/main',moved],
-                       check=True)
+                       check=True, timeout=30)
         (root/'move-main-before-atomic-fetch').unlink()
 if args[0] == 'push' and any(a.endswith(':refs/heads/main') for a in args):
     refspec = next(a for a in args if a.endswith(':refs/heads/main'))
     sha = refspec.split(':')[0]
     if (root/'server-stale-ref-push').exists():
         parent = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'rev-parse','main'],
-                                         text=True).strip()
+                                         text=True, timeout=30).strip()
         mtree = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),
-                                         'rev-parse','main^{{tree}}'],text=True).strip()
+                                         'rev-parse','main^{{tree}}'],text=True, timeout=30).strip()
         body = ('tree '+mtree+'\\nparent '+parent+'\\nauthor Fixture <fixture@example.test> 0 +0000\\n'
                 'committer Fixture <fixture@example.test> 0 +0000\\n\\nserver race main update\\n')
         moved = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'hash-object',
-                                         '-t','commit','-w','--stdin'],input=body,text=True).strip()
+                                         '-t','commit','-w','--stdin'],input=body,text=True,timeout=30).strip()
         subprocess.run([real,'--git-dir',str(root/'remote.git'),'update-ref','refs/heads/main',moved],
-                       check=True)
+                       check=True, timeout=30)
         (root/'server-stale-ref-push').unlink()
         print('! [remote rejected] main (cannot lock ref refs/heads/main: incorrect old value provided)',
               file=sys.stderr)
         sys.exit(1)
     if (root/'advance-main-to-branch-ancestor').exists():
-        first_parent = subprocess.check_output([real,'rev-parse',sha+'^1'],text=True).strip()
-        ancestor = subprocess.check_output([real,'rev-parse',sha+'^2~1'],text=True).strip()
+        first_parent = subprocess.check_output([real,'rev-parse',sha+'^1'],text=True,timeout=30).strip()
+        ancestor = subprocess.check_output([real,'rev-parse',sha+'^2~1'],text=True,timeout=30).strip()
         if ancestor == first_parent:
             sys.exit(2)
         subprocess.run([real,'--git-dir',str(root/'remote.git'),'update-ref','refs/heads/main',ancestor],
-                       check=True)
+                       check=True, timeout=30)
         (root/'advanced-ancestor-main').write_text(ancestor)
         (root/'advance-main-to-branch-ancestor').unlink()
     if (root/'move-main-before-atomic-push').exists():
         parent = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'rev-parse','main'],
-                                         text=True).strip()
+                                         text=True, timeout=30).strip()
         mtree = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),
-                                         'rev-parse','main^{{tree}}'],text=True).strip()
+                                         'rev-parse','main^{{tree}}'],text=True, timeout=30).strip()
         body = ('tree '+mtree+'\\nparent '+parent+'\\nauthor Fixture <fixture@example.test> 0 +0000\\n'
                 'committer Fixture <fixture@example.test> 0 +0000\\n\\nracing main update\\n')
         moved = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'hash-object',
-                                         '-t','commit','-w','--stdin'],input=body,text=True).strip()
+                                         '-t','commit','-w','--stdin'],input=body,text=True,timeout=30).strip()
         subprocess.run([real,'--git-dir',str(root/'remote.git'),'update-ref','refs/heads/main',moved],
-                       check=True)
+                       check=True, timeout=30)
         (root/'move-main-before-atomic-push').unlink()
     if (root/'deny-metadata').exists():
-        second = subprocess.run([real,'rev-parse',sha+'^2'],capture_output=True,text=True)
+        second = subprocess.run([real,'rev-parse',sha+'^2'],capture_output=True,text=True,timeout=30)
         meta = subprocess.run([real,'--git-dir',str(root/'remote.git'),'rev-parse',
-                               'refs/heads/meta/issue-1001-issue-1001'],capture_output=True,text=True)
+                               'refs/heads/meta/issue-1001-issue-1001'],capture_output=True,text=True,timeout=30)
         if second.returncode == 0 and meta.returncode == 0 and second.stdout.strip() == meta.stdout.strip():
             sys.exit(1)
 if args[:3] == ['remote','set-url','origin']:

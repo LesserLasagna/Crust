@@ -186,18 +186,27 @@ def droid_in_image(report, contract, budget, env):
 
 def online(report, contract):
     forge = Forge(contract["repository"])
-    rules_cache = {}
+    snapshots = {}
 
-    def main_rules_snapshot():
-        if "result" not in rules_cache:
+    def snapshot(key, load):
+        if key not in snapshots:
             try:
-                rules_cache["result"] = (True, forge.main_rules())
+                snapshots[key] = (True, load())
             except Exception as error:
-                rules_cache["result"] = (False, error)
-        ok, value = rules_cache["result"]
+                snapshots[key] = (False, error)
+        ok, value = snapshots[key]
         if not ok:
             raise value
         return value
+
+    def main_rules_snapshot():
+        return snapshot("main_rules", forge.main_rules)
+
+    def effective_login():
+        login = snapshot("user", lambda: forge.read("api", "user")).get("login")
+        if not login or login == "github-actions[bot]":
+            raise ValueError("effective user identity unavailable")
+        return login
 
     def check(name, operation, remediation):
         try:
@@ -208,9 +217,7 @@ def online(report, contract):
                        remediation)
 
     def identity():
-        user = forge.read("api", "user")
-        if not user.get("login") or user["login"] == "github-actions[bot]":
-            raise ValueError("effective user identity unavailable")
+        effective_login()
         return "Effective forge user identity verified."
 
     def repository():
@@ -235,9 +242,7 @@ def online(report, contract):
 
     def atomic_destination():
         """Delivery updates refs/heads/main directly, so the controller identity must be allowed to."""
-        login = forge.read("api", "user").get("login")
-        if not login or login == "github-actions[bot]":
-            raise ValueError("effective user identity unavailable")
+        login = effective_login()
         owner, repo = contract["repository"].split("/")
         rules = main_rules_snapshot()
         blocking = [rule for rule in rules if rule.get("type") not in NON_BLOCKING_PUSH_RULES]

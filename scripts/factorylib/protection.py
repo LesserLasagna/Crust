@@ -21,7 +21,7 @@ def classic_protection_selection(extra_fields=""):
     """Shared GraphQL selection for the effective classic branchProtectionRule on refs/heads/main."""
     extra = f" {extra_fields.strip()}" if extra_fields.strip() else ""
     return (
-        'ref(qualifiedName:"refs/heads/main"){name branchProtectionRule{pattern '
+        'ref(qualifiedName:"refs/heads/main"){name branchProtectionRule{'
         "requiresApprovingReviews requiredApprovingReviewCount "
         "requiresCodeOwnerReviews requireLastPushApproval requiresCommitSignatures"
         f"{extra}}}}}")
