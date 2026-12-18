@@ -92,7 +92,21 @@ case "$sub" in
 
     case "$action" in
       view)
-        cat "$labels_file"
+        wants_json=0
+        wants_jq=0
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --json) wants_json=1; shift 2 ;;
+            --jq) wants_jq=1; shift 2 ;;
+            --repo) shift 2 ;;
+            *) shift ;;
+          esac
+        done
+        if [ "$wants_json" -eq 1 ] && [ "$wants_jq" -eq 0 ]; then
+          printf '{"number":%s,"title":"Test issue","body":"","labels":[]}\n' "$issue"
+        else
+          cat "$labels_file"
+        fi
         ;;
       edit)
         add_csv="" remove_csv=""
@@ -515,5 +529,111 @@ rc=0
 "$pipeline" audit-project --bogus >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 2 ] || fail "audit-project should exit 2 on an unknown option (got $rc)"
 pass "audit-project enforces auto-add, item added, item closed, and pull request merged"
+
+# 18. run-droid-pipeline classifies HTTP 402 quota errors, extracts reset hint, and pauses cleanly.
+stub_droid="$bin_dir/droid"
+cat >"$stub_droid" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${MOCK_DROID_MODE:-ok}" in
+  quota402)
+    printf 'sample resets in 99h\n'
+    printf 'Error during droid execution: 402 {"detail":"You'\''ve reached your 5-hour standard usage limit (resets in 2h 18min) and your Extra Usage balance is empty.","status":402,"title":"Payment Required"}\n' >&2
+    exit 1
+    ;;
+  ratelimit429)
+    printf 'Error during droid execution: 429 Too Many Requests: rate limit exceeded\n' >&2
+    exit 1
+    ;;
+  maskedcrash)
+    printf 'Implementing usage limit checks (resets in 99h)\n'
+    printf 'Error during droid execution: unexpected internal failure\n' >&2
+    exit 1
+    ;;
+  crash)
+    printf 'unexpected internal error (context issue #402 mention only)\n' >&2
+    exit 1
+    ;;
+  ok)
+    printf 'droid exec completed cleanly\n'
+    exit 0
+    ;;
+esac
+EOF
+chmod +x "$stub_droid"
+unset FACTORY_NONFATAL_QUOTA GITHUB_STEP_SUMMARY
+
+init_issue 87 "feature-pipeline" "stage:triage" "type: feature" "area: ci" "P2"
+rc=0
+out402=$(FACTORY_API_KEY="test-key" FACTORY_DROID_BIN="$stub_droid" \
+  FACTORY_PIPELINE_BIN="$pipeline" MOCK_DROID_MODE="quota402" \
+  "$runner" 87 --repo "$FACTORY_REPO" 2>&1) || rc=$?
+[ "$rc" -eq 75 ] || fail "quota 402 default mode should exit 75 (got $rc)"
+assert_stage_is 87 "blocked"
+grep -q 'resets in 2h 18min' "$state_dir/issues/87/comments" || \
+  fail "quota 402 comment should preserve reset hint"
+grep -q '::warning::Paused: Factory Droid quota or rate limit reached (resets in 2h 18min)' <<<"$out402" || \
+  fail "quota 402 should emit warning annotation"
+
+summary_file="$tmpdir/step-summary.md"
+: >"$summary_file"
+rc=0
+FACTORY_API_KEY="test-key" FACTORY_DROID_BIN="$stub_droid" \
+  FACTORY_PIPELINE_BIN="$pipeline" MOCK_DROID_MODE="quota402" \
+  FACTORY_NONFATAL_QUOTA="1" GITHUB_STEP_SUMMARY="$summary_file" \
+  "$runner" 87 --repo "$FACTORY_REPO" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 0 ] || fail "quota 402 with FACTORY_NONFATAL_QUOTA=1 should exit 0 (got $rc)"
+grep -q 'Droid pipeline paused' "$summary_file" || fail "quota 402 should write GITHUB_STEP_SUMMARY"
+
+# Re-dispatching an already-blocked issue records updated quota reason on the issue.
+MOCK_DROID_MODE="quota402" FACTORY_API_KEY="test-key" FACTORY_DROID_BIN="$stub_droid" \
+  FACTORY_PIPELINE_BIN="$pipeline" FACTORY_NONFATAL_QUOTA="1" \
+  "$runner" 87 --repo "$FACTORY_REPO" >/dev/null 2>&1
+comment_count=$(grep -c 'resets in 2h 18min' "$state_dir/issues/87/comments")
+[ "$comment_count" -ge 3 ] || fail "blocked re-dispatch should post fresh quota reason (got $comment_count)"
+if grep -q 'resets in 99h' "$state_dir/issues/87/comments"; then
+  fail "reset hint must come from terminal error, never earlier transcript lines"
+fi
+pass "run-droid-pipeline pauses cleanly on HTTP 402 (exit 75 default, exit 0 when non-fatal)"
+
+# 19. run-droid-pipeline handles HTTP 429 rate-limit pauses without failing main when non-fatal.
+init_issue 88 "feature-pipeline" "stage:implement" "type: feature" "area: ui" "P2"
+rc=0
+FACTORY_API_KEY="test-key" FACTORY_DROID_BIN="$stub_droid" \
+  FACTORY_PIPELINE_BIN="$pipeline" MOCK_DROID_MODE="ratelimit429" \
+  FACTORY_NONFATAL_QUOTA="1" "$runner" 88 --repo "$FACTORY_REPO" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 0 ] || fail "rate limit 429 with FACTORY_NONFATAL_QUOTA=1 should exit 0 (got $rc)"
+assert_stage_is 88 "blocked"
+pass "run-droid-pipeline classifies HTTP 429 rate limits as non-fatal quota pauses"
+
+# 20. Non-quota crash still exits 1 even when FACTORY_NONFATAL_QUOTA=1, and success leaves stage intact.
+init_issue 89 "feature-pipeline" "stage:triage" "type: bug" "area: ci" "P1"
+rc=0
+FACTORY_API_KEY="test-key" FACTORY_DROID_BIN="$stub_droid" \
+  FACTORY_PIPELINE_BIN="$pipeline" MOCK_DROID_MODE="crash" \
+  FACTORY_NONFATAL_QUOTA="1" "$runner" 89 --repo "$FACTORY_REPO" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 1 ] || fail "non-quota crash must still exit 1 (got $rc)"
+assert_stage_is 89 "blocked"
+grep -q 'Autonomous Droid CI run failed' "$state_dir/issues/89/comments" || \
+  fail "non-quota crash should record failure reason"
+
+init_issue 91 "feature-pipeline" "stage:triage" "type: bug" "area: ci" "P1"
+rc=0
+FACTORY_API_KEY="test-key" FACTORY_DROID_BIN="$stub_droid" \
+  FACTORY_PIPELINE_BIN="$pipeline" MOCK_DROID_MODE="maskedcrash" \
+  FACTORY_NONFATAL_QUOTA="1" "$runner" 91 --repo "$FACTORY_REPO" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 1 ] || fail "unrelated crash after quota-related progress output must exit 1 (got $rc)"
+assert_stage_is 91 "blocked"
+grep -q 'Autonomous Droid CI run failed' "$state_dir/issues/91/comments" || \
+  fail "unrelated crash after quota progress must record failure reason"
+
+init_issue 90 "feature-pipeline" "stage:triage" "type: feature" "area: ci" "P2"
+rc=0
+FACTORY_API_KEY="test-key" FACTORY_DROID_BIN="$stub_droid" \
+  FACTORY_PIPELINE_BIN="$pipeline" MOCK_DROID_MODE="ok" \
+  FACTORY_NONFATAL_QUOTA="1" "$runner" 90 --repo "$FACTORY_REPO" >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 0 ] || fail "happy path should exit 0 (got $rc)"
+assert_stage_is 90 "triage"
+pass "run-droid-pipeline preserves exit 1 on non-quota crashes and exit 0 on success"
 
 printf 'test-feature-pipeline: all %d tests passed\n' "$tests_run"
