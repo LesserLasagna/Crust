@@ -454,7 +454,12 @@ class Delivery:
 
     def identity_env(self, kind):
         """Explicit author/committer variables for plumbing that never consults global config."""
-        line = self.c.git("-c", "user.useConfigOnly=true", "var", f"GIT_{kind}_IDENT")
+        try:
+            line = self.c.git("-c", "user.useConfigOnly=true", "var", f"GIT_{kind}_IDENT")
+        except (Cancelled, BudgetExhausted):
+            raise
+        except ValueError:
+            raise ValueError("Git author identity is not configured; environment configuration failure") from None
         match = re.fullmatch(r"(.*) <([^>]+)> [0-9]+ [+-][0-9]{4}", line)
         if not match:
             raise ValueError("Git author identity is not configured; environment configuration failure")
