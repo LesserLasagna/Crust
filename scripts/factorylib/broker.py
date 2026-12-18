@@ -1,19 +1,21 @@
 """Per-run inference broker lifecycle, ephemeral PKI, and topology verification."""
 
+import json
 import os
 from pathlib import Path
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
 from .process import run
 
 
-SECRETS = ("GH_TOKEN", "GITHUB_TOKEN", "FACTORY_API_KEY", "PIPELINE_GH_TOKEN")
 ROOT = Path(__file__).resolve().parents[2]
 BROKER_SCRIPT = ROOT / "scripts/factorylib/broker_server.py"
 ALLOWLIST = (
@@ -27,59 +29,95 @@ BROKER_PORT = 3128
 CA_MOUNT_TARGET = "/run/factory-broker/ca.pem"
 READY_TIMEOUT_SECONDS = 15.0
 
-PROBE_SCRIPT = """import os, socket, ssl, sys
+PROBE_SCRIPT = """import os, socket, ssl, sys, urllib.parse
 token = os.environ.get('FACTORY_API_KEY', '')
 if not token.startswith('fk-session-'):
     sys.exit(2)
 ca = os.environ.get('NODE_EXTRA_CA_CERTS', '')
 if not ca or not os.path.isfile(ca) or os.path.exists('/run/factory-broker/server.key'):
     sys.exit(3)
+proxy = urllib.parse.urlparse(os.environ['HTTPS_PROXY'])
+broker_host = proxy.hostname
+broker_port = proxy.port
+allow_host = os.environ['PROBE_ALLOW_HOST']
 try:
     sock = socket.create_connection(('192.0.2.1', 443), timeout=1.0)
     sock.close()
     sys.exit(4)
 except OSError:
     pass
-sock = socket.create_connection(('factory-broker', 3128), timeout=5.0)
+for item in os.environ.get('PROBE_HOST_TARGETS', '').split(','):
+    if not item:
+        continue
+    ip, port = item.rsplit(':', 1)
+    try:
+        sock = socket.create_connection((ip, int(port)), timeout=1.0)
+        sock.close()
+        sys.exit(7)
+    except OSError:
+        pass
+sock = socket.create_connection((broker_host, broker_port), timeout=5.0)
 sock.settimeout(5.0)
 sock.sendall(b'CONNECT example.com:443 HTTP/1.1\\r\\nHost: example.com:443\\r\\n\\r\\n')
 resp = sock.recv(512)
 sock.close()
 if not resp.startswith((b'HTTP/1.1 403', b'HTTP/1.0 403')):
     sys.exit(5)
-sock = socket.create_connection(('factory-broker', 3128), timeout=5.0)
+sock = socket.create_connection((broker_host, broker_port), timeout=5.0)
 sock.settimeout(5.0)
-sock.sendall(b'CONNECT api.factory.ai:443 HTTP/1.1\\r\\nHost: api.factory.ai:443\\r\\n\\r\\n')
+sock.sendall(f'CONNECT {allow_host}:443 HTTP/1.1\\r\\nHost: {allow_host}:443\\r\\n\\r\\n'.encode('ascii'))
 resp = sock.recv(512)
 if not resp.startswith((b'HTTP/1.1 200', b'HTTP/1.0 200')):
     sock.close()
     sys.exit(6)
 ctx = ssl.create_default_context(cafile=ca)
-tls = ctx.wrap_socket(sock, server_hostname='api.factory.ai')
+tls = ctx.wrap_socket(sock, server_hostname=allow_host)
 tls.close()
 print('broker-isolation: ok')
 """
 
 
-def _base_docker_env(env=None):
+def base_docker_env(env=None):
+    """Minimal Docker-client environment allowlist shared by worker, broker, and readiness."""
     source = os.environ if env is None else env
     return {
         key: source[key]
         for key in ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG")
-        if key in source and key not in SECRETS
+        if key in source
     }
 
 
-def _openssl_bin(env=None):
-    source = os.environ if env is None else env
-    return source.get("FACTORY_OPENSSL_BIN", "openssl")
+def _host_probe_ips(docker, clean_env):
+    """Collect host-side IPv4 addresses to verify a worker cannot reach runner services."""
+    ips = []
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("192.0.2.1", 80))
+        ip = probe.getsockname()[0]
+        if ip and not ip.startswith("127."):
+            ips.append(ip)
+    except OSError:
+        pass
+    finally:
+        probe.close()
+    try:
+        code, output = run([docker, "network", "inspect", "bridge"], env=clean_env, timeout=10)
+        if code == 0:
+            entries = json.loads(output)
+            for cfg in (entries[0].get("IPAM") or {}).get("Config") or []:
+                gw = cfg.get("Gateway")
+                if gw and gw not in ips:
+                    ips.append(gw)
+    except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.TimeoutExpired):
+        pass
+    if "172.17.0.1" not in ips:
+        ips.append("172.17.0.1")
+    return ips
 
 
-def mint_pki(pki_dir, hosts=ALLOWLIST, budget=None, env=None):
-    """Mint an ephemeral per-run CA and SAN leaf cert, then discard ca.key."""
-    openssl = shutil.which(_openssl_bin(env))
-    if not openssl:
-        raise ValueError("openssl binary is required to mint ephemeral broker certificates")
+def mint_pki(pki_dir, image, docker=None, owner=None, budget=None, env=None):
+    """Mint an ephemeral per-run CA and ALLOWLIST SAN leaf cert inside the pinned image, then discard ca.key."""
+    from .quality import remove_owned_containers
     pki = Path(pki_dir)
     pki.mkdir(parents=True, exist_ok=True)
     os.chmod(pki, 0o700)
@@ -87,31 +125,50 @@ def mint_pki(pki_dir, hosts=ALLOWLIST, budget=None, env=None):
     ca_pem = pki / "ca.pem"
     server_key = pki / "server.key"
     server_pem = pki / "server.pem"
-    clean_env = _base_docker_env(env)
-    san = ",".join(f"DNS:{host}" for host in hosts)
-    commands = [
-        [openssl, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-         "-nodes", "-keyout", str(ca_key), "-out", str(ca_pem), "-sha256", "-days", "1",
-         "-subj", "/CN=Crust Factory Ephemeral Broker CA",
-         "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
-         "-addext", "keyUsage=critical,keyCertSign,cRLSign"],
-        [openssl, "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-         "-nodes", "-keyout", str(server_key), "-out", str(server_pem),
-         "-CA", str(ca_pem), "-CAkey", str(ca_key), "-sha256", "-days", "1",
-         "-subj", f"/CN={hosts[0]}",
-         "-addext", "basicConstraints=critical,CA:FALSE",
-         "-addext", "keyUsage=critical,digitalSignature",
-         "-addext", "extendedKeyUsage=serverAuth",
-         "-addext", f"subjectAltName={san}"],
+    clean_env = base_docker_env(env)
+    docker_bin = docker or (os.environ if env is None else env).get("FACTORY_DOCKER_BIN", "docker")
+    pki_owner = owner or uuid.uuid4().hex
+    san = ",".join(f"DNS:{host}" for host in ALLOWLIST)
+    mint_cmd = (
+        'set -eu; '
+        'openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 '
+        '-nodes -keyout /tmp/ca.key -out /pki/ca.pem -sha256 -days 1 '
+        '-subj "/CN=Crust Factory Ephemeral Broker CA" '
+        '-addext "basicConstraints=critical,CA:TRUE,pathlen:0" '
+        '-addext "keyUsage=critical,keyCertSign,cRLSign" && '
+        'openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 '
+        '-nodes -keyout /pki/server.key -out /pki/server.pem '
+        '-CA /pki/ca.pem -CAkey /tmp/ca.key '
+        f'-sha256 -days 1 -subj "/CN={ALLOWLIST[0]}" '
+        '-addext "basicConstraints=critical,CA:FALSE" '
+        '-addext "keyUsage=critical,digitalSignature" '
+        '-addext "extendedKeyUsage=serverAuth" '
+        f'-addext "subjectAltName={san}"'
+    )
+    argv = [
+        docker_bin, "run", "--rm", "--pull", "never",
+        "--network", "none",
+        "--label", f"crust.factory.run={pki_owner}",
+        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+        "--pids-limit", "64", "--memory", "128m", "--cpus", "1",
+        "--user", f"{os.getuid()}:{os.getgid()}",
+        "--tmpfs", "/tmp:rw,nosuid,nodev,size=32m,mode=1777",
+        "--mount", f"type=bind,source={pki.resolve()},target=/pki",
+        "--entrypoint", "/bin/sh", image, "-c", mint_cmd,
     ]
     try:
-        for argv in commands:
-            code, _ = run(argv, env=clean_env, timeout=30, budget=budget)
-            if code:
-                raise ValueError("failed to mint ephemeral broker PKI")
+        code, _ = run(argv, env=clean_env, timeout=30, budget=budget)
+        if code:
+            raise ValueError("failed to mint ephemeral broker PKI inside the pinned image")
         os.chmod(server_key, 0o600)
         os.chmod(ca_pem, 0o644)
         os.chmod(server_pem, 0o644)
+    except BaseException:
+        try:
+            remove_owned_containers(docker_bin, pki_owner, env=clean_env)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        raise
     finally:
         for artifact in (ca_key, pki / "ca.srl"):
             try:
@@ -121,15 +178,42 @@ def mint_pki(pki_dir, hosts=ALLOWLIST, budget=None, env=None):
     return ca_pem, server_pem, server_key
 
 
+def _verify_isolated_network(docker, network, clean_env, budget=None):
+    """Verify the per-run network is internal with host IPv4 inhibited and no IPAM gateway."""
+    code, output = run(
+        [docker, "network", "inspect", network],
+        env=clean_env, timeout=15, budget=budget,
+    )
+    if code:
+        raise ValueError("per-run broker network inspection failed")
+    try:
+        details = json.loads(output)
+    except ValueError:
+        raise ValueError("per-run broker network inspection is malformed") from None
+    if not isinstance(details, list) or len(details) != 1 or not isinstance(details[0], dict):
+        raise ValueError("per-run broker network inspection is malformed")
+    info = details[0]
+    if info.get("Internal") is not True:
+        raise ValueError("per-run broker network is not enforced as internal")
+    if info.get("EnableIPv6") is True:
+        raise ValueError("per-run broker network must not enable IPv6")
+    options = info.get("Options") or {}
+    if options.get("com.docker.network.bridge.inhibit_ipv4") != "true":
+        raise ValueError("per-run broker network did not inhibit host IPv4 bridge addressing")
+    configs = (info.get("IPAM") or {}).get("Config") or []
+    if any(isinstance(cfg, dict) and cfg.get("Gateway") for cfg in configs):
+        raise ValueError("per-run broker network still exposes a host bridge gateway")
+
+
 class InferenceBroker:
-    """Controller-owned per-run HTTPS CONNECT broker on an isolated internal network."""
+    """Controller-owned per-run HTTPS CONNECT broker on a host-isolated internal network."""
 
     def __init__(self, image, upstream_key, docker=None, owner=None, env=None, budget=None):
         if not upstream_key:
             raise ValueError("inference broker requires an upstream inference key")
         self.image = image
         self.upstream_key = upstream_key
-        self.env = _base_docker_env(env)
+        self.env = base_docker_env(env)
         self.docker = docker or (os.environ if env is None else env).get("FACTORY_DOCKER_BIN", "docker")
         self.owner = owner or uuid.uuid4().hex
         self.budget = budget
@@ -142,8 +226,8 @@ class InferenceBroker:
         self.server_cert = None
         self.server_key = None
         self.state_dir = None
-        self._network_created = False
-        self._container_created = False
+        self._network_attempted = False
+        self._container_attempted = False
 
     def worker_args(self):
         """Docker flags that wire a worker solely to this broker on the internal network."""
@@ -176,24 +260,22 @@ class InferenceBroker:
         os.chmod(self.scratch, 0o700)
         self.state_dir = self.scratch / "state"
         self.state_dir.mkdir(mode=0o700)
+        self._container_attempted = True
         self.ca_cert, self.server_cert, self.server_key = mint_pki(
-            self.scratch / "pki", hosts=ALLOWLIST, budget=self.budget, env=self.env
+            self.scratch / "pki", self.image, docker=self.docker,
+            owner=self.owner, budget=self.budget, env=self.env,
         )
+        self._network_attempted = True
         code, _ = run(
             [self.docker, "network", "create", "--internal",
+             "-o", "com.docker.network.bridge.inhibit_ipv4=true",
              "--label", f"crust.factory.run={self.owner}", self.network],
             env=self.env, timeout=30, budget=self.budget,
         )
         if code:
-            raise ValueError("failed to create per-run internal broker network")
-        self._network_created = True
+            raise ValueError("failed to create per-run host-isolated internal broker network")
 
-        code, output = run(
-            [self.docker, "network", "inspect", "--format", "{{.Internal}}", self.network],
-            env=self.env, timeout=15, budget=self.budget,
-        )
-        if code or output.strip().lower() != "true":
-            raise ValueError("per-run broker network is not enforced as internal")
+        _verify_isolated_network(self.docker, self.network, self.env, budget=self.budget)
 
         broker_env = {
             **self.env,
@@ -211,6 +293,7 @@ class InferenceBroker:
             "--env", "FACTORY_API_KEY",
             "--env", "BROKER_SESSION_TOKEN",
             "--env", f"BROKER_ALLOWLIST={','.join(ALLOWLIST)}",
+            "--env", f"BROKER_BIND_HOST={BROKER_ALIAS}",
             "--env", f"BROKER_PORT={BROKER_PORT}",
             "--env", "BROKER_CERT=/run/factory-broker/server.pem",
             "--env", "BROKER_KEY=/run/factory-broker/server.key",
@@ -224,7 +307,6 @@ class InferenceBroker:
         code, _ = run(create_argv, env=broker_env, timeout=30, budget=self.budget)
         if code:
             raise ValueError("failed to create per-run inference broker container")
-        self._container_created = True
 
         code, _ = run(
             [self.docker, "network", "connect", "--alias", BROKER_ALIAS,
@@ -254,65 +336,93 @@ class InferenceBroker:
     def close(self):
         from .quality import remove_owned_containers
         errors = []
-        if self._container_created:
+        if self._container_attempted:
             try:
                 remove_owned_containers(self.docker, self.owner, env=self.env)
-                self._container_created = False
+                self._container_attempted = False
             except (ValueError, OSError, subprocess.TimeoutExpired) as err:
                 errors.append(str(err))
-        if self._network_created:
+        if self._network_attempted:
             try:
-                code, _ = run(
-                    [self.docker, "network", "rm", self.network],
-                    env=self.env, timeout=30,
+                net_label = f"label=crust.factory.run={self.owner}"
+                code, listed = run(
+                    [self.docker, "network", "ls", "-q", "--filter", net_label],
+                    env=self.env, timeout=15,
                 )
-                if code:
-                    errors.append("per-run internal broker network cleanup failed")
+                net_ids = listed.split()
+                if code or len(net_ids) > 100 or any(not re.fullmatch(r"[a-f0-9]{12,64}", nid) for nid in net_ids):
+                    errors.append("per-run internal broker network inspection failed")
                 else:
-                    self._network_created = False
-            except (OSError, subprocess.TimeoutExpired) as err:
+                    net_failed = False
+                    for net_id in net_ids:
+                        rm_code, _ = run(
+                            [self.docker, "network", "rm", net_id],
+                            env=self.env, timeout=30,
+                        )
+                        if rm_code:
+                            net_failed = True
+                    if net_failed:
+                        errors.append("per-run internal broker network cleanup failed")
+                    elif net_ids:
+                        rb_code, remaining = run(
+                            [self.docker, "network", "ls", "-q", "--filter", net_label],
+                            env=self.env, timeout=15,
+                        )
+                        if rb_code or remaining.strip():
+                            errors.append("per-run internal broker network remains after cleanup")
+                        else:
+                            self._network_attempted = False
+                    else:
+                        self._network_attempted = False
+            except (OSError, ValueError, subprocess.TimeoutExpired) as err:
                 errors.append(str(err))
         if self.scratch and self.scratch.exists():
             shutil.rmtree(self.scratch, ignore_errors=True)
         if errors:
             raise ValueError("; ".join(errors))
 
-    def __enter__(self):
-        try:
-            return self.start()
-        except BaseException:
-            try:
-                self.close()
-            except ValueError:
-                pass
-            raise
 
-    def __exit__(self, exc_type, _exc, _tb):
-        if exc_type is None:
-            self.close()
-        else:
+def _start_host_listener():
+    """Benign TCP listener bound to 0.0.0.0 to prove worker containers cannot reach host services."""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", 0))
+    srv.listen(5)
+    srv.settimeout(0.2)
+    stop = threading.Event()
+
+    def serve():
+        while not stop.is_set():
             try:
-                self.close()
-            except ValueError:
-                pass
+                conn, _ = srv.accept()
+                try:
+                    conn.sendall(b"HOST_SERVICE_REACHABLE")
+                finally:
+                    conn.close()
+            except OSError:
+                continue
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return srv, stop, thread
 
 
 def verify_topology(image, docker=None, budget=None, env=None):
-    """Verify broker key isolation, internal network, and allowlist without a model request."""
+    """Verify broker key isolation, host-service isolation, internal network, and allowlist."""
     upstream_sentinel = f"fk-probe-upstream-{secrets.token_hex(12)}"
-    clean_env = _base_docker_env(env)
+    clean_env = base_docker_env(env)
     docker_bin = docker or (os.environ if env is None else env).get("FACTORY_DOCKER_BIN", "docker")
     owner = uuid.uuid4().hex
     probe_name = f"crust-factory-broker-probe-{owner}"
     broker = InferenceBroker(
         image, upstream_sentinel, docker=docker_bin, owner=owner, env=clean_env, budget=budget
     )
-    started = False
-    probe_ran = False
+    listener, stop_listener, listener_thread = _start_host_listener()
+    host_port = listener.getsockname()[1]
+    host_targets = ",".join(f"{ip}:{host_port}" for ip in _host_probe_ips(docker_bin, clean_env))
     passed = False
     try:
         broker.start()
-        started = True
         probe_env = {**clean_env, **broker.worker_env_overlay()}
         argv = [
             docker_bin, "run", "--rm", "--pull", "never",
@@ -321,10 +431,12 @@ def verify_topology(image, docker=None, budget=None, env=None):
             "--pids-limit", "128", "--memory", "256m", "--cpus", "1",
             "--user", f"{os.getuid()}:{os.getgid()}",
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777",
+            "--env", f"PROBE_ALLOW_HOST={ALLOWLIST[0]}",
+            "--env", f"PROBE_HOST_TARGETS={host_targets}",
             *broker.worker_args(),
             "--entrypoint", "python3", image, "-B", "-c", PROBE_SCRIPT,
         ]
-        probe_ran = True
+        broker._container_attempted = True
         code, output = run(argv, env=probe_env, timeout=45, budget=budget)
         if upstream_sentinel in output:
             raise ValueError("probe output contained synthetic upstream sentinel")
@@ -332,11 +444,19 @@ def verify_topology(image, docker=None, budget=None, env=None):
             raise ValueError("worker inference isolation topology probe failed")
         passed = True
     finally:
+        stop_listener.set()
+        try:
+            with socket.create_connection(("127.0.0.1", host_port), timeout=0.5):
+                pass
+        except OSError:
+            pass
+        try:
+            listener.close()
+        except OSError:
+            pass
+        listener_thread.join(timeout=2.0)
         cleanup_error = None
-        if probe_ran or started or broker._network_created or broker._container_created or broker.scratch:
-            # Ensure probe container is also removed if started before broker.close().
-            if probe_ran:
-                broker._container_created = True
+        if broker._network_attempted or broker._container_attempted or broker.scratch:
             try:
                 broker.close()
             except ValueError as err:

@@ -43,7 +43,7 @@ class FactoryReadinessTests(unittest.TestCase):
     def write_fake_docker(self, calls_path=None, allow_image_inspect=False, smoke_output=None, smoke_fail=False):
         script = self.bin / "docker"
         script.write_text(f"""#!/usr/bin/env python3
-import os, pathlib, sys
+import json, os, pathlib, sys, uuid
 root = pathlib.Path({str(self.bin)!r})
 args = sys.argv[1:]
 calls = {str(calls_path) if calls_path else ''!r}
@@ -51,23 +51,91 @@ if calls:
     with open(calls, 'a') as stream:
         stream.write('\\n'.join(args) + '\\n--\\n')
 mode = (root/'broker-mode').read_text().strip() if (root/'broker-mode').exists() else ''
+cfile = root/'containers.json'
+nfile = root/'networks.json'
+def load_map(p):
+    return json.loads(p.read_text()) if p.exists() else {{}}
+def save_map(p, d):
+    p.write_text(json.dumps(d))
+def label_of(argv):
+    for i, a in enumerate(argv):
+        if a == '--label' and i + 1 < len(argv) and argv[i + 1].startswith('crust.factory.run='):
+            return argv[i + 1]
+    return ''
 if args[:2] == ['image', 'inspect'] and {bool(allow_image_inspect)!r}:
     sys.exit(0)
+if '--mount' in args and any('target=/pki' in a for a in args):
+    mounts = [args[i+1] for i, a in enumerate(args) if a == '--mount']
+    pm = next(m for m in mounts if 'target=/pki' in m)
+    pki = pathlib.Path(pm.split('source=', 1)[1].split(',', 1)[0])
+    (pki/'ca.pem').write_text('fake-ca-cert\\n')
+    (pki/'server.key').write_text('fake-server-key\\n')
+    (pki/'server.pem').write_text('fake-server-cert\\n')
+    sys.exit(0)
 if args[:2] == ['network', 'create']:
-    sys.exit(1 if mode == 'net-fail' else 0)
+    if mode == 'net-fail':
+        sys.exit(1)
+    nets = load_map(nfile)
+    nid = uuid.uuid4().hex[:12]
+    nets[nid] = {{'name': args[-1], 'label': label_of(args)}}
+    save_map(nfile, nets)
+    print(nid)
+    sys.exit(0)
 if args[:2] == ['network', 'inspect']:
-    print('false' if mode == 'not-internal' else 'true')
+    if args[-1] == 'bridge':
+        print(json.dumps([{{'IPAM': {{'Config': [{{'Gateway': '172.17.0.1'}}]}}}}]))
+    elif mode == 'not-internal':
+        print(json.dumps([{{'Internal': False, 'EnableIPv6': False, 'Options': {{'com.docker.network.bridge.inhibit_ipv4': 'true'}}, 'IPAM': {{'Config': []}}}}]))
+    elif mode == 'host-exposed':
+        print(json.dumps([{{'Internal': True, 'EnableIPv6': False, 'Options': {{}}, 'IPAM': {{'Config': []}}}}]))
+    elif mode == 'has-gateway':
+        print(json.dumps([{{'Internal': True, 'EnableIPv6': False, 'Options': {{'com.docker.network.bridge.inhibit_ipv4': 'true'}}, 'IPAM': {{'Config': [{{'Gateway': '172.25.0.1'}}]}}}}]))
+    else:
+        print(json.dumps([{{'Internal': True, 'EnableIPv6': False, 'Options': {{'com.docker.network.bridge.inhibit_ipv4': 'true'}}, 'IPAM': {{'Config': [{{'Subnet': '172.30.0.0/16'}}]}}}}]))
+    sys.exit(0)
+if args[:2] == ['network', 'ls']:
+    flt = args[args.index('--filter')+1] if '--filter' in args else ''
+    lbl = flt[6:] if flt.startswith('label=') else ''
+    for nid, info in load_map(nfile).items():
+        if not lbl or info.get('label') == lbl:
+            print(nid)
     sys.exit(0)
 if args[:2] == ['network', 'connect']:
+    net_name, cname = args[-2], args[-1]
+    ctrs = load_map(cfile)
+    for info in ctrs.values():
+        if info.get('name') == cname and net_name not in info['networks']:
+            info['networks'].append(net_name)
+    save_map(cfile, ctrs)
     sys.exit(0)
 if args[:2] == ['network', 'rm']:
-    sys.exit(1 if mode == 'net-rm-fail' else 0)
+    if mode == 'net-rm-fail':
+        sys.exit(1)
+    target = args[2]
+    nets = load_map(nfile)
+    nid = target if target in nets else next((k for k, v in nets.items() if v['name'] == target), None)
+    if nid is None:
+        sys.exit(1)
+    net_name = nets[nid]['name']
+    if any(net_name in info.get('networks', []) for info in load_map(cfile).values()):
+        sys.exit(1)
+    del nets[nid]
+    save_map(nfile, nets)
+    sys.exit(0)
 if args and args[0] == 'create':
     mounts = [args[i+1] for i, a in enumerate(args) if a == '--mount']
     sm = next((m for m in mounts if 'target=/run/factory-broker-state' in m), '')
     sd = sm.split('source=', 1)[1].split(',', 1)[0] if sm else ''
-    (root/('state-' + args[args.index('--name')+1])).write_text(sd)
-    sys.exit(1 if mode == 'create-fail' else 0)
+    cname = args[args.index('--name')+1]
+    (root/('state-' + cname)).write_text(sd)
+    if mode == 'create-fail':
+        sys.exit(1)
+    ctrs = load_map(cfile)
+    cid = uuid.uuid4().hex[:12]
+    ctrs[cid] = {{'name': cname, 'label': label_of(args), 'networks': []}}
+    save_map(cfile, ctrs)
+    print(cid)
+    sys.exit(0)
 if args and args[0] == 'start':
     if mode == 'start-fail':
         sys.exit(1)
@@ -76,8 +144,19 @@ if args and args[0] == 'start':
         (pathlib.Path(sf.read_text())/'ready').write_text('ready\\n')
     sys.exit(0)
 if args[:1] == ['ps']:
+    flt = args[args.index('--filter')+1] if '--filter' in args else ''
+    lbl = flt[6:] if flt.startswith('label=') else ''
+    for cid, info in load_map(cfile).items():
+        if not lbl or info.get('label') == lbl:
+            print(cid)
     sys.exit(0)
 if args[:2] == ['rm', '--force']:
+    targets = [a for a in args[1:] if not a.startswith('-')]
+    ctrs = load_map(cfile)
+    for k in list(ctrs):
+        if k in targets or ctrs[k].get('name') in targets:
+            del ctrs[k]
+    save_map(cfile, ctrs)
     sys.exit(0)
 if '--name' in args and args[args.index('--name')+1].startswith('crust-factory-broker-probe-'):
     if mode == 'probe-fail':
@@ -114,18 +193,30 @@ sys.exit(99)
 
     def blocks_autonomy_when_worker_inference_isolation_fails_verification(self):
         self.env["FACTORY_API_KEY"] = "fk-secret-test-value"
-        result = self.readiness("--offline")
-        checks = self.assert_ready(result)
-        self.assertEqual(checks["worker-inference-isolation"]["state"], "passed")
-        self.assertTrue(checks["worker-inference-isolation"]["required"])
-        self.assertNotIn("fk-secret-test-value", result.stdout + result.stderr)
-        for mode in ("net-fail", "not-internal", "create-fail", "start-fail", "probe-fail", "net-rm-fail"):
-            with self.subTest(mode=mode):
-                (self.bin / "broker-mode").write_text(mode)
-                failed = self.readiness("--offline")
-                self.assertEqual(self.blockers(failed), {"worker-inference-isolation"})
-                self.assertNotIn("fk-secret-test-value", failed.stdout + failed.stderr)
-        (self.bin / "broker-mode").unlink()
+        # Works even when host PATH has no openssl binary (mint_pki runs inside the pinned image).
+        python_link = self.bin / "python3"
+        if not python_link.exists():
+            python_link.symlink_to(sys.executable)
+        saved_path = self.env["PATH"]
+        self.env["PATH"] = str(self.bin)
+        try:
+            result = self.readiness("--offline")
+            checks = self.assert_ready(result)
+            self.assertEqual(checks["worker-inference-isolation"]["state"], "passed")
+            self.assertTrue(checks["worker-inference-isolation"]["required"])
+            self.assertNotIn("fk-secret-test-value", result.stdout + result.stderr)
+            self.assertEqual(json.loads((self.bin / "containers.json").read_text()), {})
+            self.assertEqual(json.loads((self.bin / "networks.json").read_text()), {})
+            for mode in ("net-fail", "not-internal", "host-exposed", "has-gateway",
+                         "create-fail", "start-fail", "probe-fail", "net-rm-fail"):
+                with self.subTest(mode=mode):
+                    (self.bin / "broker-mode").write_text(mode)
+                    failed = self.readiness("--offline")
+                    self.assertEqual(self.blockers(failed), {"worker-inference-isolation"})
+                    self.assertNotIn("fk-secret-test-value", failed.stdout + failed.stderr)
+            (self.bin / "broker-mode").unlink()
+        finally:
+            self.env["PATH"] = saved_path
 
     def blocks_an_explicit_openspec_override_that_does_not_resolve(self):
         self.write_fake_docker(allow_image_inspect=True)

@@ -135,29 +135,28 @@ def offline(tree, report, budget=None, env=None):
 
 
 def inference_isolation(report, contract=None, budget=None, env=None):
-    """Verify per-run internal network and credential-injecting broker without a model request."""
+    """Verify per-run host-isolated internal network and credential-injecting broker without a model request."""
     docker = shutil.which(os.environ.get("FACTORY_DOCKER_BIN", "docker"))
-    openssl = shutil.which(os.environ.get("FACTORY_OPENSSL_BIN", "openssl"))
     if not contract:
         report.add("worker-inference-isolation", "not-run",
                    "Validated manifest required before verifying brokered worker isolation.",
                    "Resolve the manifest blocker first.")
         return
-    if not docker or not openssl:
+    if not docker:
         report.add("worker-inference-isolation", "blocked",
-                   "Docker and OpenSSL are required to verify per-run brokered inference isolation.",
-                   "Use a runner with Docker and OpenSSL provisioned; do not install a repair.")
+                   "Docker is required to verify per-run brokered inference isolation.",
+                   "Use a runner with Docker provisioned; do not install a repair.")
         return
     try:
         verify_topology(contract["image"], docker=docker, budget=budget, env=env)
     except (ValueError, OSError, subprocess.TimeoutExpired) as error:
         report.add("worker-inference-isolation", "blocked",
                    f"Per-run brokered inference topology failed verification: {error}.",
-                   "Ensure Docker supports --internal networks and the per-run broker passes verification.")
+                   "Ensure Docker supports --internal networks with host IPv4 inhibition and the per-run broker passes verification.")
         return
     report.add("worker-inference-isolation", "passed",
-               "Per-run internal network, allowlisted HTTPS CONNECT broker, and session-token "
-               "isolation verified without a model request.")
+               "Per-run host-isolated internal network, pinned-image PKI, allowlisted HTTPS CONNECT "
+               "broker, and session-token isolation verified without a model request.")
 
 
 def sandbox(droid, *extra, name=None):

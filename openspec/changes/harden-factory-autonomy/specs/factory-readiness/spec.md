@@ -92,7 +92,7 @@ A Factory-key smoke request SHALL run only when explicitly requested, perform no
 - THEN either token independently makes the fixture fail before successful worker output is written
 
 ### Requirement: Worker Inference Isolation Evidence
-Readiness SHALL report `worker-inference-isolation` as passed only from verifiable topology evidence: a per-run broker holding the upstream key, an internal worker network with no direct egress, broker refusal of non-allowlisted hosts, and worker configuration carrying only a disposable session token rather than the upstream key. Readiness SHALL verify this without performing a model request and SHALL report the blocker with remediation otherwise.
+Readiness SHALL report `worker-inference-isolation` as passed only from verifiable topology evidence: a per-run broker with pinned-image PKI, a host-isolated internal network denying external and host-service egress, broker refusal of non-allowlisted hosts, and a disposable worker session token. Readiness SHALL verify this without a model request and SHALL block with remediation otherwise.
 
 #### Scenario: Workers would receive the upstream key or unrestricted egress
 - GIVEN the runner cannot enforce an internal worker network and allowlisted credential-injecting broker, or worker containers would receive the upstream key

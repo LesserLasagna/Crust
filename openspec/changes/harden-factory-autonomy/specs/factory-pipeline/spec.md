@@ -313,7 +313,7 @@ Delivery SHALL handle main movement across waits, preparation, and stale-ref rej
 - THEN it rejects the PR because bytes or mode differ beyond the authorized status update
 
 ### Requirement: Brokered Worker Inference
-Before starting a tool-capable worker, the controller SHALL start a per-run HTTPS CONNECT broker that alone holds the upstream `FACTORY_API_KEY`. Workers SHALL receive only a disposable per-run session token, proxy variables, and the ephemeral public CA; their environment and files SHALL NOT contain the upstream key, their internal network SHALL reach only the broker, and the broker SHALL allow only allowlisted Factory hosts. Cleanup SHALL remove the broker and network.
+Before starting a worker, the controller SHALL start a per-run HTTPS CONNECT broker holding `FACTORY_API_KEY` with pinned-image PKI. Workers SHALL hold only a disposable session token, proxy variables, and public CA on a host-isolated internal network (`inhibit_ipv4=true`). The broker SHALL bind only to its internal interface, allow only allowlisted hosts, and authenticate requests before dialing upstream. Cleanup SHALL remove owned containers and networks.
 
 #### Scenario: Worker holds no upstream key
 - GIVEN a tool-capable worker started by the controller

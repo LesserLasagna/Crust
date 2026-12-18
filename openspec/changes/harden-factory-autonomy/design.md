@@ -64,18 +64,22 @@ tools into the image.
 
 Inference is brokered per run (#78): the controller starts a capability-free
 broker container (Python standard library + OpenSSL from the pinned
-`rust-devcontainer` image) that alone holds the upstream `FACTORY_API_KEY`,
-attached to a per-run Docker `--internal` network and upstream egress. The
-controller mints an ephemeral per-run CA, allowlisted Factory leaf certificates,
-and a random per-run session token. Workers join only the internal network (no
-direct egress), receive `HTTPS_PROXY`/`HTTP_PROXY`, the public ephemeral CA
+`rust-devcontainer` image, keeping `ca.key` confined to container tmpfs) that
+alone holds the upstream `FACTORY_API_KEY`, attached to a per-run Docker
+`--internal` bridge with `com.docker.network.bridge.inhibit_ipv4=true` (no host
+bridge IPv4 gateway) and upstream egress. The broker binds its listener strictly
+to its internal worker-facing alias, enforces a short pre-authentication timeout
+and bounded connection slots, rejects `CONNECT` to non-allowlisted hosts,
+rejects unsupported HTTP `Upgrade` requests (`501`), handles `Expect: 100-continue`,
+caps aggregate fixed-length and chunked request bodies, and requires the verified
+per-run session token before dialing or writing upstream. Workers join only the
+host-isolated internal network (no direct external or host-service egress),
+receive `HTTPS_PROXY`/`HTTP_PROXY`, the public ephemeral CA
 (`NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE`), and the disposable session token
-instead of the upstream key. The broker rejects `CONNECT` to any non-allowlisted
-host, verifies the per-run session token, and swaps only that token to the real
-upstream key over verified upstream TLS. Readiness verifies the internal
-network, broker egress policy, and key isolation without performing a model
-request. A broker that cannot start or verify fails closed; no direct-key
-fallback exists.
+instead of the upstream key. Readiness verifies the internal network policy,
+denial of a benign host-side TCP listener, broker egress policy, and key
+isolation without performing a model request. A broker that cannot start or
+verify fails closed; no direct-key fallback exists.
 
 Trusted host-side validation must not resolve Python imports from a candidate
 working directory. Worker artifacts are path/type/size checked before host reads,

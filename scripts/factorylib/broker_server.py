@@ -1,12 +1,15 @@
 """Standalone per-run HTTPS CONNECT credential-injecting inference broker.
 
 Runs inside a capability-free container using only the Python standard library.
-Allows only CONNECT to explicitly allowlisted Factory inference hosts on port 443,
-terminates TLS with an ephemeral per-run certificate, swaps ONLY the verified
-per-run session token in standard auth headers for the upstream FACTORY_API_KEY,
-connects upstream with verified TLS, and redacts any reflected upstream key.
+Binds only to the worker-facing internal network interface, allows only CONNECT
+to explicitly allowlisted Factory inference hosts on port 443, terminates TLS
+with an ephemeral per-run certificate, requires the verified per-run session
+token before dialing or writing upstream, swaps it for the upstream
+FACTORY_API_KEY, connects upstream with verified TLS, and redacts any reflected
+upstream key.
 """
 
+import hmac
 import os
 from pathlib import Path
 import signal
@@ -15,13 +18,18 @@ import socketserver
 import ssl
 import sys
 import threading
+import time
 
 
 MAX_HEADER_BYTES = 65536
 MAX_HEADERS = 128
 MAX_BODY_BYTES = 64 * 1024 * 1024
+PRE_AUTH_TIMEOUT = 5.0
 IO_TIMEOUT = 120.0
 UPSTREAM_CONNECT_TIMEOUT = 30.0
+UPSTREAM_PORT = 443
+MAX_CONCURRENT_CONNS = 32
+CHUNK_SLICE_BYTES = 65536
 AUTH_HEADERS = frozenset({"authorization", "x-api-key", "x-factory-api-key"})
 HOP_BY_HOP = frozenset({"proxy-connection", "proxy-authorization"})
 
@@ -71,7 +79,7 @@ class BufferedReader:
         self.sock = sock
         self.buf = bytearray()
 
-    def _fill(self, limit=65536):
+    def _fill(self, limit=CHUNK_SLICE_BYTES):
         chunk = self.sock.recv(limit)
         if not chunk:
             return False
@@ -96,13 +104,13 @@ class BufferedReader:
 
     def read_exact(self, count):
         while len(self.buf) < count:
-            if not self._fill(min(65536, max(4096, count - len(self.buf)))):
+            if not self._fill(min(CHUNK_SLICE_BYTES, max(4096, count - len(self.buf)))):
                 raise ProtocolError(400, "Unexpected EOF in body")
         out = bytes(self.buf[:count])
         del self.buf[:count]
         return out
 
-    def read_some(self, limit=65536):
+    def read_some(self, limit=CHUNK_SLICE_BYTES):
         if self.buf:
             out = bytes(self.buf[:limit])
             del self.buf[:limit]
@@ -167,21 +175,24 @@ def normalize_host_header(value):
 
 
 def swap_auth_header(name_lower, value, session_token, upstream_key):
-    """Replace ONLY the exact disposable session token inside standard auth headers."""
+    """Replace ONLY the exact disposable session token inside standard auth headers.
+
+    Returns (rewritten_value, matched).
+    """
     if not session_token or name_lower not in AUTH_HEADERS:
-        return value
-    if value == session_token:
-        return upstream_key
+        return value, False
+    if hmac.compare_digest(value, session_token):
+        return upstream_key, True
     if name_lower == "authorization" and len(value) > 7:
         prefix, rest = value[:7], value[7:]
-        if prefix.lower() == "bearer " and rest == session_token:
-            return prefix + upstream_key
-    return value
+        if prefix.lower() == "bearer " and hmac.compare_digest(rest, session_token):
+            return prefix + upstream_key, True
+    return value, False
 
 
-def connect_upstream(host, port, timeout=UPSTREAM_CONNECT_TIMEOUT):
+def connect_upstream(host):
     """Open a verified TLS 1.2+ HTTP/1.1 connection to an allowlisted upstream host."""
-    raw = socket.create_connection((host, port), timeout=timeout)
+    raw = socket.create_connection((host, UPSTREAM_PORT), timeout=UPSTREAM_CONNECT_TIMEOUT)
     try:
         ctx = ssl.create_default_context()
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -234,7 +245,7 @@ def parse_framing(headers, is_request):
 def relay_length(reader, writer, length, redactor=None):
     remaining = length
     while remaining > 0:
-        chunk = reader.read_some(min(65536, remaining))
+        chunk = reader.read_some(min(CHUNK_SLICE_BYTES, remaining))
         if not chunk:
             raise ProtocolError(502, "Premature EOF in body")
         remaining -= len(chunk)
@@ -247,7 +258,9 @@ def relay_length(reader, writer, length, redactor=None):
             writer.sendall(tail)
 
 
-def relay_chunked(reader, writer, redactor=None):
+def relay_chunked(reader, writer, redactor=None, max_bytes=None):
+    """Stream chunked bodies in bounded slices while enforcing aggregate max_bytes when set."""
+    total = 0
     while True:
         size_line = reader.read_line()
         if size_line is None:
@@ -257,8 +270,10 @@ def relay_chunked(reader, writer, redactor=None):
             size = int(size_part, 16)
         except ValueError:
             raise ProtocolError(400, "Invalid chunk size") from None
-        if size < 0 or size > MAX_BODY_BYTES:
+        if size < 0:
             raise ProtocolError(400, "Invalid chunk size")
+        if max_bytes is not None and (size > max_bytes or total + size > max_bytes):
+            raise ProtocolError(413, "Request body too large")
         if size == 0:
             if redactor:
                 tail = redactor.flush()
@@ -274,18 +289,24 @@ def relay_chunked(reader, writer, redactor=None):
                     writer.sendall(b"\r\n")
                     return
                 writer.sendall(trailer + b"\r\n")
-        payload = reader.read_exact(size)
+        total += size
+        remaining = size
+        while remaining > 0:
+            part = reader.read_some(min(CHUNK_SLICE_BYTES, remaining))
+            if not part:
+                raise ProtocolError(502, "Premature EOF in chunked stream")
+            remaining -= len(part)
+            out = redactor.feed(part) if redactor else part
+            if out:
+                writer.sendall(f"{len(out):x}\r\n".encode("ascii") + out + b"\r\n")
         crlf = reader.read_exact(2)
         if crlf != b"\r\n":
             raise ProtocolError(400, "Malformed chunk terminator")
-        out = redactor.feed(payload) if redactor else payload
-        if out:
-            writer.sendall(f"{len(out):x}\r\n".encode("ascii") + out + b"\r\n")
 
 
 def relay_eof(reader, writer, redactor=None):
     while True:
-        chunk = reader.read_some(65536)
+        chunk = reader.read_some(CHUNK_SLICE_BYTES)
         if not chunk:
             break
         out = redactor.feed(chunk) if redactor else chunk
@@ -295,28 +316,6 @@ def relay_eof(reader, writer, redactor=None):
         tail = redactor.flush()
         if tail:
             writer.sendall(tail)
-
-
-def relay_bidirectional(client_reader, client_sock, upstream_reader, upstream_sock, upstream_key):
-    """Relay upgraded streams (e.g., WebSocket 101) while redacting upstream_key."""
-    def pump(src_reader, dst_sock, secret):
-        redactor = StreamRedactor(secret) if secret else None
-        try:
-            relay_eof(src_reader, dst_sock, redactor=redactor)
-        except OSError:
-            pass
-        finally:
-            try:
-                dst_sock.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
-
-    t1 = threading.Thread(target=pump, args=(client_reader, upstream_sock, None), daemon=True)
-    t2 = threading.Thread(target=pump, args=(upstream_reader, client_sock, upstream_key), daemon=True)
-    t1.start()
-    t2.start()
-    t1.join()
-    t2.join()
 
 
 def connection_closes(version, headers):
@@ -332,9 +331,29 @@ def connection_closes(version, headers):
     return False
 
 
+def expects_continue(headers):
+    return any(
+        k.lower() == "expect" and "100-continue" in v.lower()
+        for k, v in headers
+    )
+
+
+def format_response_head(resp_start, resp_headers, secret):
+    mask = "*" * len(secret) if secret else ""
+    safe_headers = [
+        (k, v.replace(secret, mask) if secret and secret in v else v)
+        for k, v in resp_headers
+    ]
+    return (
+        resp_start + "\r\n"
+        + "".join(f"{k}: {v}\r\n" for k, v in safe_headers)
+        + "\r\n"
+    ).encode("latin-1")
+
+
 class BrokerHandler(socketserver.BaseRequestHandler):
     def handle(self):
-        self.request.settimeout(IO_TIMEOUT)
+        self.request.settimeout(PRE_AUTH_TIMEOUT)
         reader = BufferedReader(self.request)
         try:
             head = read_http_head(reader)
@@ -357,13 +376,13 @@ class BrokerHandler(socketserver.BaseRequestHandler):
         except ProtocolError as err:
             send_error(self.request, err.status, err.reason)
             return
-        if port != 443 or host not in self.server.allowlist:
+        if port != UPSTREAM_PORT or host not in self.server.allowlist:
             send_error(self.request, 403, "Forbidden")
             return
         try:
             self.request.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             tls_client = self.server.server_ssl.wrap_socket(self.request, server_side=True)
-            tls_client.settimeout(IO_TIMEOUT)
+            tls_client.settimeout(PRE_AUTH_TIMEOUT)
         except OSError:
             return
         try:
@@ -373,6 +392,16 @@ class BrokerHandler(socketserver.BaseRequestHandler):
                 tls_client.close()
             except OSError:
                 pass
+
+    def _read_upstream_head(self, upstream_reader):
+        resp_head = read_http_head(upstream_reader)
+        if resp_head is None:
+            raise ProtocolError(502, "Empty upstream response")
+        resp_start, resp_headers = resp_head
+        resp_parts = resp_start.split(" ", 2)
+        if len(resp_parts) < 2 or not resp_parts[1].isdigit():
+            raise ProtocolError(502, "Malformed upstream status")
+        return resp_start, resp_headers, resp_parts[0], int(resp_parts[1])
 
     def _serve_tunnel(self, tls_client, target_host):
         client_reader = BufferedReader(tls_client)
@@ -401,23 +430,29 @@ class BrokerHandler(socketserver.BaseRequestHandler):
                         raise ProtocolError(400, "Duplicate Host header")
                     if host_headers and normalize_host_header(host_headers[0]) != target_host:
                         raise ProtocolError(403, "Host mismatch")
+                    if any(k.lower() == "upgrade" for k, _ in headers):
+                        raise ProtocolError(501, "Upgrade Not Supported")
                     req_mode, req_length = parse_framing(headers, is_request=True)
                 except ProtocolError as err:
                     send_error(tls_client, err.status, err.reason)
                     return
 
                 out_headers = []
-                upgraded = False
+                authenticated = False
                 for name, value in headers:
                     lower = name.lower()
                     if lower in HOP_BY_HOP:
                         continue
-                    if lower == "upgrade":
-                        upgraded = True
-                    rewritten = swap_auth_header(
+                    rewritten, matched = swap_auth_header(
                         lower, value, self.server.session_token, self.server.upstream_key
                     )
+                    if matched:
+                        authenticated = True
                     out_headers.append((name, rewritten))
+                if not authenticated:
+                    send_error(tls_client, 403, "Missing or invalid session token")
+                    return
+                tls_client.settimeout(IO_TIMEOUT)
                 if not host_headers:
                     out_headers.insert(0, ("Host", target_host))
 
@@ -427,59 +462,67 @@ class BrokerHandler(socketserver.BaseRequestHandler):
                     + "\r\n"
                 ).encode("latin-1")
 
-                # Lazily connect upstream on first real request (never on CONNECT alone).
+                # Lazily connect upstream on first authenticated request (never on CONNECT alone).
                 if upstream is None:
                     try:
-                        upstream = connect_upstream(target_host, 443)
+                        upstream = connect_upstream(target_host)
                         upstream_reader = BufferedReader(upstream)
                     except OSError:
                         send_error(tls_client, 502, "Bad Gateway")
                         return
 
+                early_final = None
                 try:
                     upstream.sendall(req_wire)
-                    if req_mode == "length":
+                    has_body = (req_mode == "length" and req_length > 0) or req_mode == "chunked"
+                    if has_body and expects_continue(headers):
+                        while True:
+                            resp_start, resp_headers, resp_version, status = self._read_upstream_head(
+                                upstream_reader
+                            )
+                            if status == 101:
+                                raise ProtocolError(502, "Unexpected upstream upgrade")
+                            tls_client.sendall(
+                                format_response_head(resp_start, resp_headers, self.server.upstream_key)
+                            )
+                            if status == 100:
+                                if req_mode == "length":
+                                    relay_length(client_reader, upstream, req_length)
+                                else:
+                                    relay_chunked(client_reader, upstream, max_bytes=MAX_BODY_BYTES)
+                                break
+                            if 100 < status < 200:
+                                continue
+                            early_final = (resp_start, resp_headers, resp_version, status)
+                            break
+                    elif req_mode == "length":
                         relay_length(client_reader, upstream, req_length)
                     elif req_mode == "chunked":
-                        relay_chunked(client_reader, upstream)
-                except (ProtocolError, OSError):
+                        relay_chunked(client_reader, upstream, max_bytes=MAX_BODY_BYTES)
+                except ProtocolError as err:
+                    send_error(tls_client, err.status, err.reason)
+                    return
+                except OSError:
                     send_error(tls_client, 502, "Bad Gateway")
                     return
 
-                # Read upstream response (forwarding any 1xx interim responses other than 101).
+                # Read upstream response (forwarding any 1xx interim responses).
                 try:
-                    while True:
-                        resp_head = read_http_head(upstream_reader)
-                        if resp_head is None:
-                            raise ProtocolError(502, "Empty upstream response")
-                        resp_start, resp_headers = resp_head
-                        resp_parts = resp_start.split(" ", 2)
-                        if len(resp_parts) < 2 or not resp_parts[1].isdigit():
-                            raise ProtocolError(502, "Malformed upstream status")
-                        resp_version = resp_parts[0]
-                        status = int(resp_parts[1])
-                        secret = self.server.upstream_key
-                        mask = "*" * len(secret)
-                        safe_headers = [
-                            (k, v.replace(secret, mask) if secret and secret in v else v)
-                            for k, v in resp_headers
-                        ]
-                        resp_wire = (
-                            resp_start + "\r\n"
-                            + "".join(f"{k}: {v}\r\n" for k, v in safe_headers)
-                            + "\r\n"
-                        ).encode("latin-1")
-                        tls_client.sendall(resp_wire)
-                        if 100 <= status < 200 and status != 101:
-                            continue
-                        break
-
-                    if status == 101 and upgraded:
-                        relay_bidirectional(
-                            client_reader, tls_client, upstream_reader, upstream,
-                            self.server.upstream_key,
-                        )
-                        return
+                    if early_final is not None:
+                        resp_start, resp_headers, resp_version, status = early_final
+                    else:
+                        while True:
+                            resp_start, resp_headers, resp_version, status = self._read_upstream_head(
+                                upstream_reader
+                            )
+                            if status == 101:
+                                raise ProtocolError(502, "Unexpected upstream upgrade")
+                            tls_client.sendall(
+                                format_response_head(resp_start, resp_headers, self.server.upstream_key)
+                            )
+                            if 100 <= status < 200:
+                                continue
+                            break
 
                     no_body = method == "HEAD" or (100 <= status < 200) or status in (204, 304)
                     if not no_body:
@@ -495,7 +538,9 @@ class BrokerHandler(socketserver.BaseRequestHandler):
                 except (ProtocolError, OSError):
                     return
 
-                if connection_closes(req_version, headers) or connection_closes(resp_version, resp_headers):
+                if (early_final is not None
+                        or connection_closes(req_version, headers)
+                        or connection_closes(resp_version, resp_headers)):
                     return
         finally:
             if upstream is not None:
@@ -513,12 +558,46 @@ class BrokerServer(socketserver.ThreadingTCPServer):
         self.allowlist = frozenset(h.strip().lower().rstrip(".") for h in allowlist if h.strip())
         self.session_token = session_token
         self.upstream_key = upstream_key
+        self.conn_slots = threading.BoundedSemaphore(MAX_CONCURRENT_CONNS)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
         ctx.set_alpn_protocols(["http/1.1"])
         self.server_ssl = ctx
         super().__init__(server_address, BrokerHandler)
+
+    def process_request(self, request, client_address):
+        if not self.conn_slots.acquire(blocking=False):
+            try:
+                send_error(request, 503, "Service Unavailable")
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.conn_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.conn_slots.release()
+
+
+def resolve_bind_address(bind_host):
+    """Resolve worker-facing alias (retrying briefly while container DNS settles)."""
+    if bind_host in ("127.0.0.1", "localhost", "::1"):
+        return bind_host
+    deadline = time.monotonic() + 3.0
+    while True:
+        try:
+            return socket.gethostbyname(bind_host)
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
 
 
 def write_ready_marker(path):
@@ -529,6 +608,7 @@ def write_ready_marker(path):
 
 
 def main():
+    bind_host = os.environ.get("BROKER_BIND_HOST", "127.0.0.1")
     port = int(os.environ.get("BROKER_PORT", "3128"))
     cert_file = os.environ["BROKER_CERT"]
     key_file = os.environ["BROKER_KEY"]
@@ -536,8 +616,9 @@ def main():
     session_token = os.environ["BROKER_SESSION_TOKEN"]
     upstream_key = os.environ["FACTORY_API_KEY"]
     ready_file = os.environ.get("BROKER_READY_FILE", "")
+    bind_ip = resolve_bind_address(bind_host)
     server = BrokerServer(
-        ("0.0.0.0", port), cert_file, key_file, allowlist, session_token, upstream_key
+        (bind_ip, port), cert_file, key_file, allowlist, session_token, upstream_key
     )
 
     def stop(_signum, _frame):

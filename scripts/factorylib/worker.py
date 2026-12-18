@@ -11,7 +11,7 @@ import uuid
 import subprocess
 import tomllib
 
-from .broker import InferenceBroker
+from .broker import InferenceBroker, base_docker_env as build_docker_env
 from .contract import fields, read_contract
 from .evidence import load_result, relative_path, strings, validate_result
 from .process import run
@@ -233,8 +233,7 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
                "areas (core/io/ui/ci/deps/telemetry), dependencies (string list), risks (string list).")
         )
         (internal / "prompt.md").write_text(prompt)
-        base_docker_env = {key: os.environ[key] for key in ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG")
-                           if key in os.environ}
+        base_docker_env = build_docker_env()
         broker = InferenceBroker(
             contract["image"], os.environ["FACTORY_API_KEY"],
             docker=docker, owner=owner, env=base_docker_env, budget=budget,
@@ -266,7 +265,10 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
             cleanup_error = None
             if worker_started:
                 # Killing a Docker client does not stop its daemon-owned container.
-                cleanup_code, _ = run([docker, "rm", "--force", name], env=base_docker_env, timeout=15)
+                try:
+                    cleanup_code, _ = run([docker, "rm", "--force", name], env=base_docker_env, timeout=15)
+                except (ValueError, OSError, subprocess.TimeoutExpired):
+                    cleanup_code = 1
                 if cleanup_code:
                     cleanup_error = "owned container cleanup failed; verify and remove only this run's container"
             try:

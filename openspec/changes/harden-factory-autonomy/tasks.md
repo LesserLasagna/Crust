@@ -159,21 +159,21 @@
 
 ## 13. Brokered worker inference (#78)
 
-- [ ] 13.1 Implement `scripts/factorylib/broker.py`: a per-run HTTPS CONNECT
+- [x] 13.1 Implement `scripts/factorylib/broker.py`: a per-run HTTPS CONNECT
   credential-injecting broker (Python stdlib + OpenSSL from the pinned
   `rust-devcontainer` image) with an ephemeral per-run CA, allowlisted Factory
   hosts only, per-run disposable session token exchange, and bounded cleanup of
   the broker container, internal network, and ephemeral certificates.
-- [ ] 13.2 Wire `scripts/factorylib/worker.py` so tool-capable workers join
+- [x] 13.2 Wire `scripts/factorylib/worker.py` so tool-capable workers join
   only the per-run `--internal` Docker network, receive `HTTPS_PROXY`/
   `HTTP_PROXY`, `NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE`, and the disposable
   session token (never the upstream `FACTORY_API_KEY`), and fail closed with
   no direct-key fallback if broker setup or verification fails.
-- [ ] 13.3 Update `scripts/factorylib/readiness.py` so
+- [x] 13.3 Update `scripts/factorylib/readiness.py` so
   `worker-inference-isolation` verifies the brokered internal-network
   topology without a model request, and lift the static autonomy block in
   `.github/workflows/feature-pipeline.yml`.
-- [ ] 13.4 Offline tests prove a worker cannot read the upstream key, cannot
+- [x] 13.4 Offline tests prove a worker cannot read the upstream key, cannot
   connect directly or via broker CONNECT to non-allowlisted hosts, and cleans
   up broker resources on exit or cancellation; specification, README, and tasks
   evidence updated; full gate and repeated process tests pass.
