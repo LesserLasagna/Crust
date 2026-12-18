@@ -113,6 +113,12 @@ pub struct PaintApp {
     /// Receiver for explicit desktop `Help -> Check for Updates...` worker results.
     #[cfg(not(target_arch = "wasm32"))]
     update_rx: Option<mpsc::Receiver<UpdateCheckState>>,
+    /// Embedded loopback `OpenAPI` server lifetime handle (`crust-api`).
+    #[cfg(not(target_arch = "wasm32"))]
+    api_server: Option<crate::api::ApiServerHandle>,
+    /// UI-thread command bridge for the embedded loopback `OpenAPI` server.
+    #[cfg(not(target_arch = "wasm32"))]
+    api_bridge: Option<crate::api::ApiBridge>,
     /// Non-blocking browser file I/O bridge for `wasm32`.
     #[cfg(target_arch = "wasm32")]
     web_io: WebIoBridge,
@@ -134,6 +140,10 @@ impl Default for PaintApp {
             text_overlay_rect: None,
             #[cfg(not(target_arch = "wasm32"))]
             update_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            api_server: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            api_bridge: None,
             #[cfg(target_arch = "wasm32")]
             web_io: WebIoBridge::default(),
         }
@@ -155,6 +165,20 @@ impl PaintApp {
         let app = {
             let mut app = Self::with_clipboard(Box::new(ArboardClipboard::default()));
             app.theme_applied = true;
+            #[cfg(not(test))]
+            {
+                let wake_ctx = ctx.clone();
+                let waker = std::sync::Arc::new(move || wake_ctx.request_repaint());
+                match crate::api::ApiServerHandle::start_default(Some(waker)) {
+                    Ok((server, bridge)) => {
+                        app.api_server = Some(server);
+                        app.api_bridge = Some(bridge);
+                    }
+                    Err(err) => {
+                        tracing::warn!("failed to start embedded crust-api server: {err}");
+                    }
+                }
+            }
             app
         };
         #[cfg(target_arch = "wasm32")]
@@ -163,6 +187,31 @@ impl PaintApp {
             ..Self::default()
         };
         app
+    }
+
+    /// Starts (or replaces) the embedded loopback `OpenAPI` server on this desktop [`PaintApp`]
+    /// using an explicit [`crate::api::ApiConfig`] and wiring `ctx.request_repaint()`.
+    ///
+    /// # Errors
+    /// Returns an `io::Error` if binding `127.0.0.1:0` or writing the configured `session.json` fails.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_api_server(
+        &mut self,
+        ctx: &egui::Context,
+        mut config: crate::api::ApiConfig,
+    ) -> std::io::Result<&crate::api::SessionInfo> {
+        if config.repaint_waker.is_none() {
+            let wake_ctx = ctx.clone();
+            config.repaint_waker = Some(std::sync::Arc::new(move || wake_ctx.request_repaint()));
+        }
+        if let Some(mut existing) = self.api_server.take() {
+            existing.shutdown();
+        }
+        self.api_bridge = None;
+        let (server, bridge) = crate::api::ApiServerHandle::start(config)?;
+        self.api_bridge = Some(bridge);
+        let stored = self.api_server.insert(server);
+        Ok(stored.session())
     }
 
     /// Creates a [`PaintApp`] backed by the provided [`ImageClipboard`] backend (for tests).
@@ -1022,6 +1071,10 @@ impl PaintApp {
             self.theme_applied = true;
         }
         #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref bridge) = self.api_bridge {
+            bridge.drain(&mut self.state);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if ctx.input(|i| i.viewport().close_requested()) && !self.state.should_quit {
             if self.state.canvas.is_dirty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1057,6 +1110,9 @@ impl PaintApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.state.should_quit {
+            if let Some(mut server) = self.api_server.take() {
+                server.shutdown();
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }

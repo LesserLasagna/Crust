@@ -533,6 +533,21 @@ fn fetch_latest_release_with_agent(
     }
 }
 
+/// Checks GitHub Releases synchronously on desktop (intended for explicit API worker threads).
+#[cfg(not(target_arch = "wasm32"))]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn check_for_updates_blocking() -> UpdateCheckState {
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(5)))
+        .max_redirects(3)
+        .build()
+        .new_agent();
+    fetch_latest_release_with_agent(&agent, LATEST_RELEASE_API_URL, running_version())
+}
+
 /// Spawns a background desktop worker to check GitHub Releases without blocking UI rendering.
 #[cfg(not(target_arch = "wasm32"))]
 #[expect(
