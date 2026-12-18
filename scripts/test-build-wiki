@@ -32,10 +32,15 @@ grep -q 'User-Guide' "$out1/_Sidebar.md"
 grep -q 'Installation-and-Releases' "$out1/_Sidebar.md"
 grep -q 'FAQ-and-Troubleshooting' "$out1/_Sidebar.md"
 grep -q 'Contributing-and-Architecture' "$out1/_Sidebar.md"
+grep -q 'Edit -> Crop to Selection' "$out1/User-Guide.md"
 grep -q 'showOpenFilePicker' "$out1/User-Guide.md"
 grep -q 'sha256sum -c SHA256SUMS' "$out1/Installation-and-Releases.md"
 grep -q "connect-src 'self'" "$out1/FAQ-and-Troubleshooting.md"
 grep -q '## Boundaries and contracts' "$out1/Contributing-and-Architecture.md"
+if grep -nE '\]\([^h#]' "$out1"/*.md; then
+  printf 'test-build-wiki: found non-HTTPS relative markdown link in generated wiki\n' >&2
+  exit 1
+fi
 printf 'ok: generated all 6 wiki pages with expected links and content\n'
 
 # 2. Determinism check: second generation matches byte-for-byte.
