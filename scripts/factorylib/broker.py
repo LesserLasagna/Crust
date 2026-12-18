@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 
-from .process import run
+from .process import BudgetExhausted, Cancelled, run
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -87,7 +87,7 @@ def base_docker_env(env=None):
     }
 
 
-def _host_probe_ips(docker, clean_env):
+def _host_probe_ips(docker, clean_env, budget=None):
     """Collect host-side IPv4 addresses to verify a worker cannot reach runner services."""
     ips = []
     probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -101,13 +101,18 @@ def _host_probe_ips(docker, clean_env):
     finally:
         probe.close()
     try:
-        code, output = run([docker, "network", "inspect", "bridge"], env=clean_env, timeout=10)
+        code, output = run(
+            [docker, "network", "inspect", "bridge"],
+            env=clean_env, timeout=10, budget=budget,
+        )
         if code == 0:
             entries = json.loads(output)
             for cfg in (entries[0].get("IPAM") or {}).get("Config") or []:
                 gw = cfg.get("Gateway")
                 if gw and gw not in ips:
                     ips.append(gw)
+    except (Cancelled, BudgetExhausted):
+        raise
     except (OSError, ValueError, KeyError, IndexError, TypeError, subprocess.TimeoutExpired):
         pass
     if "172.17.0.1" not in ips:
@@ -115,9 +120,11 @@ def _host_probe_ips(docker, clean_env):
     return ips
 
 
-def mint_pki(pki_dir, image, docker=None, owner=None, budget=None, env=None):
+def mint_pki(pki_dir, image, docker, owner, budget=None, env=None):
     """Mint an ephemeral per-run CA and ALLOWLIST SAN leaf cert inside the pinned image, then discard ca.key."""
     from .quality import remove_owned_containers
+    if not docker or not owner:
+        raise ValueError("mint_pki requires resolved docker executable and run owner")
     pki = Path(pki_dir)
     pki.mkdir(parents=True, exist_ok=True)
     os.chmod(pki, 0o700)
@@ -126,8 +133,8 @@ def mint_pki(pki_dir, image, docker=None, owner=None, budget=None, env=None):
     server_key = pki / "server.key"
     server_pem = pki / "server.pem"
     clean_env = base_docker_env(env)
-    docker_bin = docker or (os.environ if env is None else env).get("FACTORY_DOCKER_BIN", "docker")
-    pki_owner = owner or uuid.uuid4().hex
+    docker_bin = docker
+    pki_owner = owner
     san = ",".join(f"DNS:{host}" for host in ALLOWLIST)
     mint_cmd = (
         'set -eu; '
@@ -208,14 +215,16 @@ def _verify_isolated_network(docker, network, clean_env, budget=None):
 class InferenceBroker:
     """Controller-owned per-run HTTPS CONNECT broker on a host-isolated internal network."""
 
-    def __init__(self, image, upstream_key, docker=None, owner=None, env=None, budget=None):
+    def __init__(self, image, upstream_key, docker, owner, env=None, budget=None):
         if not upstream_key:
             raise ValueError("inference broker requires an upstream inference key")
+        if not docker or not owner:
+            raise ValueError("inference broker requires resolved docker executable and run owner")
         self.image = image
         self.upstream_key = upstream_key
         self.env = base_docker_env(env)
-        self.docker = docker or (os.environ if env is None else env).get("FACTORY_DOCKER_BIN", "docker")
-        self.owner = owner or uuid.uuid4().hex
+        self.docker = docker
+        self.owner = owner
         self.budget = budget
         self.network = f"crust-factory-net-{self.owner}"
         self.container = f"crust-factory-broker-{self.owner}"
@@ -407,11 +416,13 @@ def _start_host_listener():
     return srv, stop, thread
 
 
-def verify_topology(image, docker=None, budget=None, env=None):
+def verify_topology(image, docker, budget=None, env=None):
     """Verify broker key isolation, host-service isolation, internal network, and allowlist."""
+    if not docker:
+        raise ValueError("verify_topology requires resolved docker executable")
     upstream_sentinel = f"fk-probe-upstream-{secrets.token_hex(12)}"
     clean_env = base_docker_env(env)
-    docker_bin = docker or (os.environ if env is None else env).get("FACTORY_DOCKER_BIN", "docker")
+    docker_bin = docker
     owner = uuid.uuid4().hex
     probe_name = f"crust-factory-broker-probe-{owner}"
     broker = InferenceBroker(
@@ -419,9 +430,11 @@ def verify_topology(image, docker=None, budget=None, env=None):
     )
     listener, stop_listener, listener_thread = _start_host_listener()
     host_port = listener.getsockname()[1]
-    host_targets = ",".join(f"{ip}:{host_port}" for ip in _host_probe_ips(docker_bin, clean_env))
     passed = False
     try:
+        host_targets = ",".join(
+            f"{ip}:{host_port}" for ip in _host_probe_ips(docker_bin, clean_env, budget=budget)
+        )
         broker.start()
         probe_env = {**clean_env, **broker.worker_env_overlay()}
         argv = [
@@ -436,7 +449,6 @@ def verify_topology(image, docker=None, budget=None, env=None):
             *broker.worker_args(),
             "--entrypoint", "python3", image, "-B", "-c", PROBE_SCRIPT,
         ]
-        broker._container_attempted = True
         code, output = run(argv, env=probe_env, timeout=45, budget=budget)
         if upstream_sentinel in output:
             raise ValueError("probe output contained synthetic upstream sentinel")
