@@ -6,7 +6,7 @@ Defines Crust's release observability: the release health dashboard kept as code
 
 ## Surface Parity
 
-- internal-only: configures GitHub Actions CI/CD release publishing (`.github/workflows/release.yml`, `.github/workflows/deploy-web.yml`), release metadata/deploy scripts (`scripts/release-meta`, `scripts/build-wasm`, `scripts/deploy-web`, `scripts/release-notify`, `scripts/sentry-dashboard`), and Cloudflare config (`web/cloudflare.config.ts`, `web/_headers`) rather than end-user commands in `crust-app`, `crust-cli`, `openapi/crust-api.yaml`, or `crust-mcp`.
+- internal-only: configures GitHub Actions CI/CD release publishing (`.github/workflows/release.yml`, `.github/workflows/deploy-web.yml`), release metadata/deploy scripts (`scripts/release-meta`, `scripts/build-wasm`, `scripts/deploy-web`, `scripts/release-notify`, `scripts/sentry-dashboard`), and Cloudflare static assets (`web/cloudflare.config.ts`, `web/_headers`, `web/index.html`, `web/boot.js`) preserving Desktop local document privacy alongside Web HTTPS + zero-knowledge client-side execution rather than adding commands to `crust-cli`, `openapi/crust-api.yaml`, or `crust-mcp`.
 
 ## Requirements
 
@@ -92,3 +92,16 @@ Publishing a release SHALL verify `SHA256SUMS`, deploy `crust-web-wasm.tar.gz` (
 - GIVEN `web/_headers` defining `index.html`, `.js`, and `application/wasm` `.wasm` headers
 - WHEN `scripts/build-wasm` packages the bundle
 - THEN `_headers` is included and verified alongside `index.html`, `crust_app.js`, and `crust_app_bg.wasm`
+
+### Requirement: Strict HTTPS and Zero-Knowledge Web Privacy
+`crust.lesserlasagna.com` SHALL enforce HTTPS-only serving (`http://` -> `https://` `301`/`308` redirect, HSTS, `upgrade-insecure-requests`), hardened security headers in `web/_headers` (`Content-Security-Policy` with `connect-src 'self'` and external `web/boot.js`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Permissions-Policy`), and strict zero-knowledge client-side isolation with zero server storage bindings, third-party URLs, cookies, or `wasm32` telemetry beacons.
+
+#### Scenario: Deploy smoke verification enforces HTTPS redirect and security headers
+- GIVEN a deployed bundle at `https://crust.lesserlasagna.com` or an insecure `http://` `--smoke-url`
+- WHEN `scripts/deploy-web` validates the target URL and runs post-deploy smoke checks
+- THEN non-HTTPS `--smoke-url` values are rejected before deployment, HTTP requests verify a permanent `301`/`308` `Location: https://` redirect, and HTTPS `/` responses verify `Strict-Transport-Security`, hardened `Content-Security-Policy`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, and `Permissions-Policy` alongside `/boot.js`, `/crust_app.js`, and `application/wasm`
+
+#### Scenario: Zero-knowledge bundle contains no server persistence or third-party origins
+- GIVEN `web/cloudflare.config.ts`, `web/index.html`, `web/boot.js`, and `crates/crust-app/Cargo.toml`
+- WHEN pre-deploy bundle verification and `scripts/test-deploy-web` inspect them
+- THEN `cloudflare.config.ts` declares zero server persistence bindings (`entrypoint`, `kv_namespaces`, `r2_buckets`, `d1_databases`), `index.html` and `boot.js` contain no external URLs or inline script bodies, and `sentry`/`ureq` network clients stay gated off `wasm32`
