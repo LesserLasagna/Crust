@@ -61,6 +61,16 @@ while [ "$#" -gt 0 ]; do
 done
 printf '%s\n' "$url" >>"$dir/curl.urls"
 case "$url" in
+  http://*)
+    if [ -f "$dir/redirect.bad" ]; then
+      printf 'HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\r\n' >"$hdr_file"
+    else
+      printf 'HTTP/1.1 301 Moved Permanently\r\nLocation: https://%s\r\n\r\n' "${url#http://}" >"$hdr_file"
+    fi
+    ;;
+  */boot.js)
+    printf 'export {};\n' >"$out_file"
+    ;;
   */crust_app.js)
     printf 'export default function init() {}\n' >"$out_file"
     ;;
@@ -75,6 +85,20 @@ case "$url" in
     if [ -f "$dir/index.bad" ]; then
       exit 22
     fi
+    if [ -n "$hdr_file" ]; then
+      if [ -f "$dir/headers.missing" ]; then
+        printf 'HTTP/2 200\r\ncontent-type: text/html\r\n\r\n' >"$hdr_file"
+      else
+        printf '%s\r\n' \
+          'HTTP/2 200' \
+          'strict-transport-security: max-age=31536000; includeSubDomains; preload' \
+          "content-security-policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' blob: data:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; upgrade-insecure-requests" \
+          'referrer-policy: no-referrer' \
+          'x-content-type-options: nosniff' \
+          'permissions-policy: camera=(), microphone=(), geolocation=()' \
+          '' >"$hdr_file"
+      fi
+    fi
     cat "$dir/mock_index.html" >"$out_file"
     ;;
 esac
@@ -86,6 +110,7 @@ cp "$top/web/index.html" "$bin/mock_index.html"
 sample_bundle="$tmpdir/sample_bundle"
 mkdir -p "$sample_bundle"
 cp "$top/web/index.html" "$sample_bundle/index.html"
+cp "$top/web/boot.js" "$sample_bundle/boot.js"
 printf 'export default async function init() {}\n' >"$sample_bundle/crust_app.js"
 printf '\000asm\001\000\000\000' >"$sample_bundle/crust_app_bg.wasm"
 
@@ -95,14 +120,31 @@ tar -C "$sample_bundle" -czf "$bin/release_assets/crust-web-wasm.tar.gz" .
 
 reset_stubs() {
   rm -f "$bin"/cf.count "$bin"/cf.*.cwd "$bin"/cf.*.args "$bin"/cf.*.bundle "$bin"/cf.fail \
-    "$bin"/gh.args "$bin"/curl.urls "$bin"/wasm.badtype "$bin"/index.bad
+    "$bin"/gh.args "$bin"/curl.urls "$bin"/wasm.badtype "$bin"/index.bad \
+    "$bin"/redirect.bad "$bin"/headers.missing
 }
 
-# 1. Verify _headers rules and cloudflare.config.ts exist with expected declarations.
+# 1. Verify _headers security/cache rules, external boot.js, and zero-knowledge config.
+grep -q '^/\*' "$top/web/_headers"
+grep -q 'Strict-Transport-Security:' "$top/web/_headers"
+grep -q "Content-Security-Policy: default-src 'self'" "$top/web/_headers"
+grep -q 'Referrer-Policy: no-referrer' "$top/web/_headers"
+grep -q 'X-Content-Type-Options: nosniff' "$top/web/_headers"
+grep -q 'Permissions-Policy:' "$top/web/_headers"
 grep -q '^/index\.html' "$top/web/_headers"
 grep -q 'Content-Type: application/wasm' "$top/web/_headers"
+grep -q '<script type="module" src="./boot.js"></script>' "$top/web/index.html"
+if grep -qiE 'https?://' "$top/web/index.html" "$top/web/boot.js"; then
+  printf 'unexpected external URL in web/index.html or web/boot.js\n' >&2
+  exit 1
+fi
 grep -q 'crust.lesserlasagna.com' "$top/web/cloudflare.config.ts"
-printf 'ok: config and _headers definitions\n'
+if grep -qE '\b(entrypoint|kv_namespaces|r2_buckets|d1_databases)\b' "$top/web/cloudflare.config.ts"; then
+  printf 'unexpected server persistence binding in web/cloudflare.config.ts\n' >&2
+  exit 1
+fi
+grep -qF "[target.'cfg(not(target_arch = \"wasm32\"))'.dependencies]" "$top/crates/crust-app/Cargo.toml"
+printf 'ok: config, security headers, and zero-knowledge invariants\n'
 
 # 2. Unconfigured token with --allow-unconfigured skips cleanly without calling cf.
 reset_stubs
@@ -138,7 +180,10 @@ grep -qx 'deploy' "$bin/cf.1.args"
 grep -qx -- '--tag' "$bin/cf.1.args"
 grep -qx 'v0.1.0-main.4.g6066433' "$bin/cf.1.args"
 grep -qx '_headers' "$bin/cf.1.bundle"
+grep -qx 'boot.js' "$bin/cf.1.bundle"
 grep -qx 'crust_app_bg.wasm' "$bin/cf.1.bundle"
+grep -qx 'http://crust.lesserlasagna.com/' "$bin/curl.urls"
+grep -qx 'https://crust.lesserlasagna.com/boot.js' "$bin/curl.urls"
 grep -qx 'https://crust.lesserlasagna.com/crust_app_bg.wasm' "$bin/curl.urls"
 printf 'ok: release checksum, cf deploy, _headers, and smoke checks\n'
 
@@ -198,5 +243,33 @@ env -u CLOUDFLARE_API_TOKEN -u CLOUDFLARE_ACCOUNT_ID PATH="$bin:$PATH" \
 grep -qx -- '--dry-run' "$bin/cf.1.args"
 [ ! -f "$bin/curl.urls" ]
 printf 'ok: --dry-run skips smoke checks and forwards --dry-run\n'
+
+# 9. Non-HTTPS --smoke-url is rejected before deployment.
+reset_stubs
+if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --dir "$sample_bundle" --smoke-url http://crust.lesserlasagna.com 2>/dev/null; then
+  printf 'expected rejection for insecure http:// --smoke-url\n' >&2
+  exit 1
+fi
+[ ! -f "$bin/cf.count" ]
+
+# 10. Missing HTTP->HTTPS 301/308 redirect fails smoke check.
+reset_stubs
+touch "$bin/redirect.bad"
+if CLOUDFLARE_API_TOKEN=secret-token-value SMOKE_RETRIES=1 SMOKE_RETRY_DELAY=0 PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --dir "$sample_bundle" --smoke-url https://crust.lesserlasagna.com 2>/dev/null; then
+  printf 'expected smoke failure when HTTP does not redirect to HTTPS\n' >&2
+  exit 1
+fi
+
+# 11. Missing HSTS/CSP security headers fail smoke check.
+reset_stubs
+touch "$bin/headers.missing"
+if CLOUDFLARE_API_TOKEN=secret-token-value SMOKE_RETRIES=1 SMOKE_RETRY_DELAY=0 PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --dir "$sample_bundle" --smoke-url https://crust.lesserlasagna.com 2>/dev/null; then
+  printf 'expected smoke failure when hardened security headers are absent\n' >&2
+  exit 1
+fi
+printf 'ok: insecure URL, missing HTTPS redirect, and missing security headers rejected\n'
 
 printf 'test-deploy-web: all passed\n'
