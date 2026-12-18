@@ -25,7 +25,7 @@ flowchart LR
 (`crates/crust-app/src/state.rs`) compiles identically for Desktop and
 WebAssembly (`wasm32`), keeping interaction state and command reduction shared
 so the two UI targets do not drift. Only thin adapters sit behind `#[cfg(...)]`
-(`api.rs`/`arboard`/native FS on Desktop vs `web.rs`/`web_io.rs` in browser).
+(`api/`/`arboard`/native FS on Desktop vs `web.rs`/`web_io.rs` in browser).
 
 `crust-cli` drives both headless PNG editing (`--file` over `crust-core`) and
 live Desktop sessions (`crust-api` loopback HTTP/JSON). `crust-mcp` exposes
