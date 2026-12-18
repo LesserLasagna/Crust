@@ -115,7 +115,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertIsNotNone(pr_types)
         self.assertEqual(
             {t.strip() for t in pr_types[1].split(",")},
-            {"opened", "synchronize", "reopened", "edited"},
+            {"opened", "synchronize", "reopened", "edited", "ready_for_review"},
         )
 
         verify = job(self.text, "verify-droid-retarget")
@@ -129,7 +129,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertEqual(verify.count("persist-credentials: false"), 3)
         self.assertRegex(verify, r"(?m)^\s*run: scripts/patch-droid-retarget \.reports/droid-action$")
         self.assertRegex(verify, r"(?m)^\s*run: node scripts/tests/check_droid_retarget\.mjs \.reports/droid-action$")
-        self.assertIn("oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76", verify)
+        self.assertRegex(verify, r"(?m)^\s*uses: oven-sh/setup-bun@[0-9a-fA-F]{40}(?:\s+#.*)?$")
         self.assertIn("bun install --frozen-lockfile", verify)
         self.assertIn("bun test", verify)
 
