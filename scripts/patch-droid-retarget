@@ -49,17 +49,22 @@ def _parse_flow_mapping(value):
     return entries
 
 
+BLOCK_SCALAR_RE = re.compile(r"^[|>](?:[+-]?[1-9]?|[1-9]?[+-]?)$")
+
+
 def extract_pinned_ref(workflow_path=WORKFLOW_PATH):
-    """Extract the single 40-char Factory-AI/droid-action ref from jobs.droid-review."""
-    text = Path(workflow_path).read_text(encoding="utf-8")
-    lines = [_strip_comment(raw) for raw in text.splitlines()]
+    """Extract the single 40-char Factory-AI/droid-action ref from jobs.droid-review.steps."""
+    raw_lines = Path(workflow_path).read_text(encoding="utf-8").splitlines()
     in_jobs = False
     in_job = False
     job_indent = None
-    in_step = False
+    in_steps = False
+    steps_indent = None
     step_indent = None
+    in_step = False
     in_with = False
     with_indent = None
+    block_scalar_indent = None
     step_uses_checkout = False
     step_with = {}
     matches = []
@@ -72,7 +77,15 @@ def extract_pinned_ref(workflow_path=WORKFLOW_PATH):
         ):
             matches.append(step_with.get("ref", ""))
 
-    for line in lines:
+    for raw in raw_lines:
+        if not raw.strip():
+            continue
+        raw_ind = _indent(raw)
+        if block_scalar_indent is not None:
+            if raw_ind > block_scalar_indent:
+                continue
+            block_scalar_indent = None
+        line = _strip_comment(raw)
         if not line.strip():
             continue
         ind = _indent(line)
@@ -82,7 +95,7 @@ def extract_pinned_ref(workflow_path=WORKFLOW_PATH):
                 in_jobs = True
             continue
         if ind == 0:
-            if in_job:
+            if in_step:
                 flush()
             break
         if not in_job:
@@ -91,10 +104,34 @@ def extract_pinned_ref(workflow_path=WORKFLOW_PATH):
                 job_indent = ind
             continue
         if ind <= job_indent:
-            flush()
+            if in_step:
+                flush()
             break
-        if stripped.startswith("- "):
-            flush()
+        if not in_steps:
+            if stripped == "steps:" and ind > job_indent:
+                in_steps = True
+                steps_indent = ind
+                step_indent = None
+            elif ":" in stripped:
+                _, raw_val = stripped.split(":", 1)
+                if BLOCK_SCALAR_RE.fullmatch(raw_val.strip()):
+                    block_scalar_indent = ind
+            continue
+        if ind < steps_indent or (ind == steps_indent and not stripped.startswith("- ")):
+            if in_step:
+                flush()
+            in_steps = False
+            in_step = False
+            in_with = False
+            if ":" in stripped:
+                _, raw_val = stripped.split(":", 1)
+                if BLOCK_SCALAR_RE.fullmatch(raw_val.strip()):
+                    block_scalar_indent = ind
+            continue
+        from_dash = False
+        if stripped.startswith("- ") and (step_indent is None or ind == step_indent):
+            if in_step:
+                flush()
             in_step = True
             step_indent = ind
             in_with = False
@@ -103,6 +140,7 @@ def extract_pinned_ref(workflow_path=WORKFLOW_PATH):
             step_with = {}
             stripped = stripped[2:].strip()
             key_ind = step_indent + 2
+            from_dash = True
         elif in_step and ind <= step_indent:
             flush()
             in_step = False
@@ -118,6 +156,9 @@ def extract_pinned_ref(workflow_path=WORKFLOW_PATH):
         unquoted = value.strip("\"'")
         if in_with and key_ind <= with_indent:
             in_with = False
+        if BLOCK_SCALAR_RE.fullmatch(value):
+            block_scalar_indent = step_indent if from_dash else key_ind
+            continue
         if not in_with and key_ind == step_indent + 2:
             if key == "uses" and unquoted.startswith("actions/checkout@"):
                 step_uses_checkout = True
@@ -130,7 +171,7 @@ def extract_pinned_ref(workflow_path=WORKFLOW_PATH):
         elif in_with and key_ind > with_indent:
             step_with[key] = unquoted
     else:
-        if in_job:
+        if in_step:
             flush()
 
     if len(matches) != 1:
