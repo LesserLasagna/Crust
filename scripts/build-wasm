@@ -45,9 +45,10 @@ fi
 
 wasm-bindgen --out-dir "$stage_dir" --target web --no-typescript "$wasm_path"
 cp web/index.html "$stage_dir/index.html"
+cp web/boot.js "$stage_dir/boot.js"
 cp web/_headers "$stage_dir/_headers"
 
-for required in _headers index.html crust_app.js crust_app_bg.wasm; do
+for required in _headers index.html boot.js crust_app.js crust_app_bg.wasm; do
   if [ ! -s "$stage_dir/$required" ]; then
     printf 'build-wasm: missing or empty output %s/%s\n' "$stage_dir" "$required" >&2
     exit 1
@@ -56,7 +57,7 @@ done
 
 mkdir -p "$out_dir"
 rm -rf "$out_dir/snippets"
-cp "$stage_dir/_headers" "$stage_dir/index.html" "$stage_dir/crust_app.js" "$stage_dir/crust_app_bg.wasm" "$out_dir/"
+cp "$stage_dir/_headers" "$stage_dir/index.html" "$stage_dir/boot.js" "$stage_dir/crust_app.js" "$stage_dir/crust_app_bg.wasm" "$out_dir/"
 if [ -d "$stage_dir/snippets" ]; then
   cp -R "$stage_dir/snippets" "$out_dir/snippets"
 fi

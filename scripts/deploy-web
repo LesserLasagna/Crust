@@ -109,6 +109,11 @@ curl_bin=${CURL_BIN:-curl}
 repo=${GITHUB_REPOSITORY:-LesserLasagna/Crust}
 smoke_url=${smoke_url%/}
 
+case "$smoke_url" in
+  https://*) ;;
+  *) die "--smoke-url must use https:// (got: $smoke_url)" ;;
+esac
+
 token=${CLOUDFLARE_API_TOKEN:-}
 account_id=${CLOUDFLARE_ACCOUNT_ID:-}
 
@@ -157,9 +162,26 @@ if [ ! -f "$stage_bundle/_headers" ] && [ -f "$top/web/_headers" ]; then
   cp "$top/web/_headers" "$stage_bundle/_headers"
 fi
 
-for required in _headers index.html crust_app.js crust_app_bg.wasm; do
+for required in _headers index.html boot.js crust_app.js crust_app_bg.wasm; do
   if [ ! -s "$stage_bundle/$required" ]; then
     die "bundle missing or empty file: $required"
+  fi
+done
+
+inline_scripts=$(grep -ci '<script' "$stage_bundle/index.html" || true)
+external_boot=$(grep -c '<script type="module" src="./boot.js"></script>' "$stage_bundle/index.html" || true)
+if [ "$external_boot" -lt 1 ] || [ "$inline_scripts" -ne "$external_boot" ]; then
+  die "index.html must load ./boot.js with zero inline scripts"
+fi
+if grep -qiE 'https?://' "$stage_bundle/index.html" "$stage_bundle/boot.js"; then
+  die "zero-knowledge web assets must not embed external URLs"
+fi
+if grep -qE '\b(entrypoint|kv_namespaces|r2_buckets|d1_databases)\b' "$top/web/cloudflare.config.ts"; then
+  die "cloudflare.config.ts must not configure server-side storage or Worker code"
+fi
+for required_hdr in 'Strict-Transport-Security:' 'Content-Security-Policy:' 'Referrer-Policy:[[:space:]]*no-referrer' 'X-Content-Type-Options:[[:space:]]*nosniff' 'Permissions-Policy:'; do
+  if ! grep -qiE "$required_hdr" "$stage_bundle/_headers"; then
+    die "_headers missing required security policy ($required_hdr)"
   fi
 done
 
@@ -183,14 +205,36 @@ if [ "$dry_run" -eq 1 ] || [ "$skip_smoke" -eq 1 ]; then
   exit 0
 fi
 
+verify_security_headers() {
+  local headers_file=$1
+  grep -qiE '^strict-transport-security:.*max-age=' "$headers_file" || return 1
+  grep -qiE "^content-security-policy:.*default-src 'self'" "$headers_file" || return 1
+  grep -qiE "^content-security-policy:.*script-src 'self' 'wasm-unsafe-eval'" "$headers_file" || return 1
+  grep -qiE "^content-security-policy:.*connect-src 'self'" "$headers_file" || return 1
+  grep -qiE "^content-security-policy:.*frame-ancestors 'none'" "$headers_file" || return 1
+  grep -qiE "^content-security-policy:.*upgrade-insecure-requests" "$headers_file" || return 1
+  grep -qiE '^referrer-policy:[[:space:]]*no-referrer\b' "$headers_file" || return 1
+  grep -qiE '^x-content-type-options:[[:space:]]*nosniff\b' "$headers_file" || return 1
+  grep -qiE '^permissions-policy:' "$headers_file" || return 1
+}
+
+http_url="http://${smoke_url#https://}"
 smoke_retries=${SMOKE_RETRIES:-5}
 smoke_delay=${SMOKE_RETRY_DELAY:-2}
 attempt=1
 while :; do
   html_body="$workdir/index.html"
+  index_headers="$workdir/index.headers"
+  redirect_headers="$workdir/redirect.headers"
   wasm_headers="$workdir/wasm.headers"
-  if "$curl_bin" -fsS --max-time 15 -o "$html_body" "$smoke_url/" \
+  if "$curl_bin" -sS --max-time 15 -D "$redirect_headers" -o /dev/null "$http_url/" \
+    && grep -qiE '^HTTP/[0-9.]+[[:space:]]+30[18]\b' "$redirect_headers" \
+    && grep -qiE '^location:[[:space:]]*https://' "$redirect_headers" \
+    && "$curl_bin" -fsS --max-time 15 -D "$index_headers" -o "$html_body" "$smoke_url/" \
     && grep -q 'id="crust-canvas"' "$html_body" \
+    && verify_security_headers "$index_headers" \
+    && "$curl_bin" -fsS --max-time 15 -o "$workdir/boot.js" "$smoke_url/boot.js" \
+    && [ -s "$workdir/boot.js" ] \
     && "$curl_bin" -fsS --max-time 15 -o "$workdir/crust_app.js" "$smoke_url/crust_app.js" \
     && [ -s "$workdir/crust_app.js" ] \
     && "$curl_bin" -fsS --max-time 15 -D "$wasm_headers" -o /dev/null "$smoke_url/crust_app_bg.wasm" \

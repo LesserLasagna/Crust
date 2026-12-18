@@ -268,6 +268,28 @@ and `web/cloudflare.config.ts` (`crust-web` Workers Static Assets with
   known-good release `tag`, or inspect/roll back versions inside `web/` via
   `cf workers deployments list` (`cf cli search "rollback worker"`).
 
+#### Transport security and zero-knowledge privacy
+
+- **Cloudflare TLS settings (`lesserlasagna.com` zone):** keep SSL/TLS mode on
+  **Full (strict)** with **Always Use HTTPS**, **Minimum TLS Version: 1.2**
+  (TLS 1.3 enabled), and **Automatic HTTPS Rewrites** enabled on the zone.
+- **Hardened response headers (`web/_headers`):** sets
+  `Strict-Transport-Security: max-age=31536000; includeSubDomains; preload`,
+  `Content-Security-Policy` (`default-src 'self'`, `script-src 'self'
+  'wasm-unsafe-eval'` loading external `web/boot.js`, `connect-src 'self'`
+  strictly for same-origin WebAssembly asset loading, `frame-ancestors 'none'`,
+  `upgrade-insecure-requests`), `Referrer-Policy: no-referrer`,
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy:
+  same-origin`, and restrictive `Permissions-Policy`.
+- **Zero-knowledge guarantee:** `crust-app` on `wasm32` executes 100% locally in
+  the browser sandbox (images, edits, undo history, PNG encode/decode, and
+  File System Access / download flows never leave the device; `sentry`/`ureq`
+  network clients stay gated off `wasm32`, `web/cloudflare.config.ts` declares
+  no KV/R2/D1 persistence bindings, and zero cookies or tracking scripts exist).
+  `scripts/deploy-web` validates both these static invariants and post-deploy
+  HTTP `301`/`308` redirects + security headers on every deploy.
+
 Analytics rollout steps are in
 [Rollout owner and review](#rollout-owner-and-review).
 
