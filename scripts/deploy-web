@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Verify and deploy Crust's WebAssembly bundle to Cloudflare Workers Static Assets
-# (`https://crust.lesserlasagna.com`) using the official `cf` CLI.
+# (`https://crust.run`, with `crust.lesserlasagna.com` alias) using the official `cf` CLI.
 #
 # Usage:
 #   scripts/deploy-web (--dir BUNDLE_DIR | --release TAG) [OPTIONS]
@@ -10,7 +10,7 @@
 #   --release TAG           Download crust-web-wasm.tar.gz + SHA256SUMS for TAG
 #   --tag LABEL             Version tag metadata forwarded to `cf deploy`
 #   --message TEXT          Version message metadata forwarded to `cf deploy`
-#   --smoke-url URL         Base URL for post-deploy checks (default https://crust.lesserlasagna.com)
+#   --smoke-url URL         Base URL for post-deploy checks (default https://crust.run)
 #   --skip-smoke            Skip HTTP smoke verification after deploy
 #   --allow-unconfigured    Exit 0 with a notice when CLOUDFLARE_API_TOKEN is unset
 #   --local-auth            Allow local `cf auth` credentials without CLOUDFLARE_API_TOKEN
@@ -37,7 +37,7 @@ bundle_dir=
 release_tag=
 version_tag=
 version_message=
-smoke_url=${SMOKE_URL:-https://crust.lesserlasagna.com}
+smoke_url=${SMOKE_URL:-https://crust.run}
 skip_smoke=0
 allow_unconfigured=0
 local_auth=0
