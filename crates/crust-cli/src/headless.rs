@@ -57,36 +57,6 @@ fn save_headless_canvas(canvas: &mut Canvas, target: &Path) -> Result<(), Runtim
     Ok(())
 }
 
-fn scale_nearest_neighbor(src: &Canvas, width: u32, height: u32) -> Result<Canvas, RuntimeError> {
-    let old_w = u64::from(src.width());
-    let old_h = u64::from(src.height());
-    let dst_w =
-        usize::try_from(width).map_err(|_| RuntimeError("Width overflows usize".to_owned()))?;
-    let dst_h =
-        usize::try_from(height).map_err(|_| RuntimeError("Height overflows usize".to_owned()))?;
-    let bytes = dst_w
-        .checked_mul(dst_h)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| RuntimeError("Canvas byte size overflows".to_owned()))?;
-    let mut pixels = vec![0_u8; bytes];
-    for y in 0..height {
-        let src_y = i32::try_from((u64::from(y) * old_h) / u64::from(height)).unwrap_or(0);
-        let row_base = usize::try_from(y).unwrap_or(0).saturating_mul(dst_w);
-        for x in 0..width {
-            let src_x = i32::try_from((u64::from(x) * old_w) / u64::from(width)).unwrap_or(0);
-            let px = src.get_pixel(src_x, src_y).unwrap_or(Color::TRANSPARENT);
-            let offset = row_base
-                .saturating_add(usize::try_from(x).unwrap_or(0))
-                .saturating_mul(4);
-            if let Some(chunk) = pixels.get_mut(offset..offset.saturating_add(4)) {
-                chunk.copy_from_slice(&px.to_rgba_bytes());
-            }
-        }
-    }
-    Canvas::from_rgba(width, height, pixels)
-        .map_err(|err| RuntimeError(format!("Failed constructing resized canvas: {err}")))
-}
-
 fn apply_shape(canvas: &mut Canvas, args: &ShapeSpec) {
     let outline = args.color.unwrap_or(Color::BLACK);
     let fill = args.fill_color.unwrap_or(match args.fill_mode {
@@ -282,7 +252,9 @@ fn execute_headless_canvas(
                 ResizeMode::Crop => canvas
                     .resize(*width, *height, fill.unwrap_or(Color::WHITE))
                     .map_err(|err| RuntimeError(err.to_string()))?,
-                ResizeMode::Stretch => canvas = scale_nearest_neighbor(&canvas, *width, *height)?,
+                ResizeMode::Stretch => canvas
+                    .resize_stretch(*width, *height)
+                    .map_err(|err| RuntimeError(err.to_string()))?,
             }
             save_headless_canvas(&mut canvas, file)?;
             Ok(mutation_json(

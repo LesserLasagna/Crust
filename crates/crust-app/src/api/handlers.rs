@@ -552,38 +552,6 @@ fn exec_canvas_save(
     Ok(mutation_ok(state, state.status_message.clone()))
 }
 
-fn stretch_canvas(src: &Canvas, new_w: u32, new_h: u32) -> Result<Canvas, ApiError> {
-    let old_w = u64::from(src.width());
-    let old_h = u64::from(src.height());
-    let nw = usize::try_from(new_w)
-        .map_err(|_| ApiError::unprocessable("invalid_dimensions", "Width overflows usize"))?;
-    let nh = usize::try_from(new_h)
-        .map_err(|_| ApiError::unprocessable("invalid_dimensions", "Height overflows usize"))?;
-    let byte_len = nw
-        .checked_mul(nh)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| ApiError::unprocessable("invalid_dimensions", "Canvas size overflow"))?;
-    let mut out = vec![0_u8; byte_len];
-    for y in 0..new_h {
-        let sy = i32::try_from((u64::from(y) * old_h) / u64::from(new_h)).unwrap_or(0);
-        let row_offset = usize::try_from(y).unwrap_or(0).saturating_mul(nw);
-        for x in 0..new_w {
-            let sx = i32::try_from((u64::from(x) * old_w) / u64::from(new_w)).unwrap_or(0);
-            let color = src.get_pixel(sx, sy).unwrap_or(Color::TRANSPARENT);
-            let idx = row_offset
-                .saturating_add(usize::try_from(x).unwrap_or(0))
-                .saturating_mul(4);
-            if let Some(slot) = out.get_mut(idx..idx.saturating_add(4)) {
-                slot.copy_from_slice(&color.to_rgba_bytes());
-            }
-        }
-    }
-    let mut resized = Canvas::from_rgba(new_w, new_h, out)
-        .map_err(|err| ApiError::unprocessable("resize_failed", err.to_string()))?;
-    resized.mark_dirty();
-    Ok(resized)
-}
-
 fn exec_canvas_resize(
     state: &mut PaintAppState,
     width: u32,
@@ -607,7 +575,10 @@ fn exec_canvas_resize(
                 .map_err(|err| ApiError::unprocessable("resize_failed", err.to_string()))?;
         }
         ResizeMode::Stretch => {
-            state.canvas = stretch_canvas(&state.canvas, width, height)?;
+            state
+                .canvas
+                .resize_stretch(width, height)
+                .map_err(|err| ApiError::unprocessable("resize_failed", err.to_string()))?;
         }
     }
     state.history.push(&before);

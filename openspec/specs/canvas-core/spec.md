@@ -4,6 +4,12 @@
 
 Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools, non-mutating shape preview helpers, and bounded undo/redo history in `crust-core`.
 
+## Surface Parity
+
+- Desktop GUI: `crust-app` renders and mutates `Canvas` directly on native desktop, including `ResizeMode` (`Crop`, `Stretch`) and `Canvas::resize_stretch`.
+- WebAssembly: `crust-app` compiled for `wasm32-unknown-unknown` runs the exact same `crust-core` `Canvas`, `ResizeMode`, `History`, and raster logic 100% client-side.
+- CLI/OpenAPI/MCP: `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` expose the same `Canvas` operations and `crop`/`stretch` resize semantics (`crust-cli canvas resize`, `POST /v1/canvas/resize`, `crust-mcp canvas_resize`).
+
 ## Requirements
 
 ### Requirement: Color Representation and Classic 16-Color Palette
@@ -33,7 +39,7 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - THEN construction succeeds with `is_dirty() == false`, whereas any other length returns `CanvasError::BufferLengthMismatch`
 
 ### Requirement: Pixel Access, Dirty Tracking, Clear, and Resize
-`Canvas` SHALL support bounds-safe pixel reads and writes, explicit `dirty` tracking, full-canvas `clear`, and top-left-preserving `resize`.
+`Canvas` SHALL support bounds-safe pixel reads and writes, explicit `dirty` tracking, full-canvas `clear`, top-left-preserving `resize`, and `ResizeMode` (`Crop`, `Stretch`) with nearest-neighbor `resize_stretch` matching integer floor mapping (`src = dst * old / new`).
 
 #### Scenario: Out-of-bounds pixel writes are safe no-ops
 - GIVEN an initialized clean canvas
@@ -45,9 +51,14 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - WHEN `Canvas::resize` is called with different valid dimensions
 - THEN overlapping top-left pixels are preserved, newly exposed pixels equal `fill`, and `is_dirty()` becomes `true`
 
+#### Scenario: Nearest-neighbor stretch resamples canvas cleanly
+- GIVEN a canvas with painted pixels and valid target `(new_width, new_height)`
+- WHEN `Canvas::resize_stretch` is called with different dimensions
+- THEN each destination pixel `(x, y)` copies source `(x * old_w / new_w, y * old_h / new_h)` and `is_dirty()` becomes `true`, while invalid dimensions return `CanvasError` without mutating state
+
 #### Scenario: Same-dimension resize is a no-op
 - GIVEN a clean canvas of size `(w, h)`
-- WHEN `Canvas::resize(w, h, fill)` is called
+- WHEN `Canvas::resize(w, h, fill)` or `Canvas::resize_stretch(w, h)` is called
 - THEN it returns `Ok(())` and leaves `is_dirty()` unchanged
 
 ### Requirement: Smooth Brush, Eraser, and Line Rasterization
