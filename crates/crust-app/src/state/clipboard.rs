@@ -65,26 +65,6 @@ impl PaintAppState {
             return Err(msg.to_owned());
         }
 
-        self.confirm_text_entry();
-        self.cancel_stroke();
-        self.commit_floating_selection();
-
-        let needs_expand =
-            patch.width() > self.canvas.width() || patch.height() > self.canvas.height();
-        let origin_snapshot = if needs_expand {
-            let before = self.canvas.clone();
-            let new_w = self.canvas.width().max(patch.width());
-            let new_h = self.canvas.height().max(patch.height());
-            if let Err(err) = self.canvas.resize(new_w, new_h, self.secondary_color) {
-                let msg = format!("Paste failed: {err}");
-                self.status_message.clone_from(&msg);
-                return Err(msg);
-            }
-            Some(before)
-        } else {
-            None
-        };
-
         let Ok(pw) = i32::try_from(patch.width()) else {
             return Err("Pasted image width overflows coordinate bounds".to_owned());
         };
@@ -97,10 +77,31 @@ impl PaintAppState {
                 origin.x.saturating_add(pw.saturating_sub(1)),
                 origin.y.saturating_add(ph.saturating_sub(1)),
             ),
-            self.canvas.width(),
-            self.canvas.height(),
+            projected_w,
+            projected_h,
         )
         .ok_or_else(|| "Pasted selection does not intersect the canvas".to_owned())?;
+
+        self.confirm_text_entry();
+        self.cancel_stroke();
+        self.commit_floating_selection();
+
+        let needs_expand =
+            patch.width() > self.canvas.width() || patch.height() > self.canvas.height();
+        let origin_snapshot = if needs_expand {
+            let before = self.canvas.clone();
+            if let Err(err) = self
+                .canvas
+                .resize(projected_w, projected_h, self.secondary_color)
+            {
+                let msg = format!("Paste failed: {err}");
+                self.status_message.clone_from(&msg);
+                return Err(msg);
+            }
+            Some(before)
+        } else {
+            None
+        };
 
         self.tool = Tool::Select;
         self.selection = Some(ActiveSelection {
