@@ -90,3 +90,16 @@ A Factory-key smoke request SHALL run only when explicitly requested, perform no
 - GIVEN a real-container worker smoke fixture receives `GH_TOKEN` or `GITHUB_TOKEN`
 - WHEN the credential-isolation assertions run
 - THEN either token independently makes the fixture fail before successful worker output is written
+
+### Requirement: Worker Inference Isolation Evidence
+Readiness SHALL report `worker-inference-isolation` as passed only from verifiable topology evidence: a per-run broker holding the upstream key, an internal worker network with no direct egress, broker refusal of non-allowlisted hosts, and worker configuration carrying only a disposable session token rather than the upstream key. Readiness SHALL verify this without performing a model request and SHALL report the blocker with remediation otherwise.
+
+#### Scenario: Workers would receive the upstream key or unrestricted egress
+- GIVEN the runner cannot enforce an internal worker network and allowlisted credential-injecting broker, or worker containers would receive the upstream key
+- WHEN readiness runs
+- THEN it reports `worker-inference-isolation` as blocked with remediation and does not launch a worker
+
+#### Scenario: Brokered topology verifies without a model request
+- GIVEN an internal per-run network and credential-injecting broker isolate the upstream key and reject non-allowlisted CONNECT targets
+- WHEN readiness runs
+- THEN it reports `worker-inference-isolation` as passed from container and network topology evidence without contacting the inference endpoint

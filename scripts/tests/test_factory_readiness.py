@@ -32,8 +32,7 @@ class FactoryReadinessTests(unittest.TestCase):
             script = self.bin / name
             script.write_text("#!/bin/sh\nexit 99\n")
             script.chmod(0o755)
-        (self.bin / "docker").write_text(
-            "#!/bin/sh\ncase \" $* \" in *' --entrypoint /opt/droid '*|' ps --all --quiet '*) exit 0 ;; esac\nexit 99\n")
+        self.write_fake_docker()
         preflight = self.bin / "preflight"
         preflight.write_text("#!/bin/sh\nprintf 'preflight: ready\\n'\n")
         preflight.chmod(0o755)
@@ -41,38 +40,102 @@ class FactoryReadinessTests(unittest.TestCase):
                     "FACTORY_PREFLIGHT_CMD": str(preflight),
                     "FACTORY_OPENSPEC_BIN": str(self.bin / "openspec")}
 
+    def write_fake_docker(self, calls_path=None, allow_image_inspect=False, smoke_output=None, smoke_fail=False):
+        script = self.bin / "docker"
+        script.write_text(f"""#!/usr/bin/env python3
+import os, pathlib, sys
+root = pathlib.Path({str(self.bin)!r})
+args = sys.argv[1:]
+calls = {str(calls_path) if calls_path else ''!r}
+if calls:
+    with open(calls, 'a') as stream:
+        stream.write('\\n'.join(args) + '\\n--\\n')
+mode = (root/'broker-mode').read_text().strip() if (root/'broker-mode').exists() else ''
+if args[:2] == ['image', 'inspect'] and {bool(allow_image_inspect)!r}:
+    sys.exit(0)
+if args[:2] == ['network', 'create']:
+    sys.exit(1 if mode == 'net-fail' else 0)
+if args[:2] == ['network', 'inspect']:
+    print('false' if mode == 'not-internal' else 'true')
+    sys.exit(0)
+if args[:2] == ['network', 'connect']:
+    sys.exit(0)
+if args[:2] == ['network', 'rm']:
+    sys.exit(1 if mode == 'net-rm-fail' else 0)
+if args and args[0] == 'create':
+    mounts = [args[i+1] for i, a in enumerate(args) if a == '--mount']
+    sm = next((m for m in mounts if 'target=/run/factory-broker-state' in m), '')
+    sd = sm.split('source=', 1)[1].split(',', 1)[0] if sm else ''
+    (root/('state-' + args[args.index('--name')+1])).write_text(sd)
+    sys.exit(1 if mode == 'create-fail' else 0)
+if args and args[0] == 'start':
+    if mode == 'start-fail':
+        sys.exit(1)
+    sf = root/('state-' + args[1])
+    if sf.exists() and sf.read_text():
+        (pathlib.Path(sf.read_text())/'ready').write_text('ready\\n')
+    sys.exit(0)
+if args[:1] == ['ps']:
+    sys.exit(0)
+if args[:2] == ['rm', '--force']:
+    sys.exit(0)
+if '--name' in args and args[args.index('--name')+1].startswith('crust-factory-broker-probe-'):
+    if mode == 'probe-fail':
+        sys.exit(5)
+    print('broker-isolation: ok')
+    sys.exit(0)
+if '--entrypoint' in args and args[args.index('--entrypoint')+1] == '/opt/droid':
+    sys.exit(0)
+if 'FACTORY_API_KEY' in args and {smoke_output is not None!r}:
+    print({smoke_output or ''!r})
+    sys.exit(1 if {bool(smoke_fail)!r} else 0)
+sys.exit(99)
+""")
+        script.chmod(0o755)
+
     def readiness(self, *args, human=False):
         return subprocess.run(
             ["python3", "-B", str(ROOT / "scripts/factory-readiness"),
              "--tree", str(self.tree), *([] if human else ["--json"]), *args],
-            env=self.env, capture_output=True, text=True, timeout=10,
+            env=self.env, capture_output=True, text=True, timeout=15,
         )
 
+    def assert_ready(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertTrue(report["ready"], report)
+        return {check["id"]: check for check in report["checks"]}
+
     def blockers(self, result):
-        """Required checks that did not pass; worker inference isolation always blocks today."""
+        """Required checks that did not pass."""
         self.assertEqual(result.returncode, 1)
         return {check["id"] for check in json.loads(result.stdout)["checks"]
                 if check["required"] and check["state"] != "passed"}
 
-    def blocks_autonomy_until_worker_inference_is_brokered(self):
-        result = self.readiness("--offline")
-        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
-        self.assertEqual(checks["worker-inference-isolation"]["state"], "blocked")
-        self.assertTrue(checks["worker-inference-isolation"]["required"])
+    def blocks_autonomy_when_worker_inference_isolation_fails_verification(self):
         self.env["FACTORY_API_KEY"] = "fk-secret-test-value"
         result = self.readiness("--offline")
-        self.assertEqual(self.blockers(result), {"worker-inference-isolation"})
+        checks = self.assert_ready(result)
+        self.assertEqual(checks["worker-inference-isolation"]["state"], "passed")
+        self.assertTrue(checks["worker-inference-isolation"]["required"])
         self.assertNotIn("fk-secret-test-value", result.stdout + result.stderr)
+        for mode in ("net-fail", "not-internal", "create-fail", "start-fail", "probe-fail", "net-rm-fail"):
+            with self.subTest(mode=mode):
+                (self.bin / "broker-mode").write_text(mode)
+                failed = self.readiness("--offline")
+                self.assertEqual(self.blockers(failed), {"worker-inference-isolation"})
+                self.assertNotIn("fk-secret-test-value", failed.stdout + failed.stderr)
+        (self.bin / "broker-mode").unlink()
 
     def blocks_an_explicit_openspec_override_that_does_not_resolve(self):
-        (self.bin / "docker").write_text("#!/bin/sh\nexit 0\n")
+        self.write_fake_docker(allow_image_inspect=True)
         (self.tree / "scripts").mkdir()
         shutil.copy(ROOT / "scripts/openspec", self.tree / "scripts/openspec")
         self.env["FACTORY_OPENSPEC_BIN"] = str(self.bin / "missing-openspec")
         result = self.readiness()
         self.assertIn("command-openspec", self.blockers(result))
         self.env["FACTORY_OPENSPEC_BIN"] = str(self.bin / "openspec")
-        self.assertEqual(self.blockers(self.readiness()), {"worker-inference-isolation"})
+        self.assert_ready(self.readiness())
 
     def uses_the_trusted_openspec_launcher_and_explicit_override_for_intake(self):
         change = self.tree / "openspec/changes/override-only"
@@ -142,24 +205,21 @@ class FactoryReadinessTests(unittest.TestCase):
         self.env.pop("FACTORY_OPENSPEC_BIN")
         (self.bin / "openspec").unlink()
         calls = self.bin / "docker-calls"
-        (self.bin / "docker").write_text(
-            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{calls}'\n"
-            "case \" $* \" in *' image inspect '*|*' --entrypoint /opt/droid '*|' ps --all --quiet '*) exit 0 ;; esac\n"
-            "exit 99\n")
+        self.write_fake_docker(calls_path=calls, allow_image_inspect=True)
         self.env["OPENSPEC_IMAGE"] = "factory-openspec:explicit-test-pin"
         self.env["PATH"] = f"{self.bin}:/usr/bin:/bin"
         result = self.readiness("--offline")
-        self.assertEqual(self.blockers(result), {"worker-inference-isolation"}, result.stderr)
-        self.assertIn("image inspect factory-openspec:explicit-test-pin", calls.read_text())
+        self.assert_ready(result)
+        self.assertIn("image\ninspect\nfactory-openspec:explicit-test-pin", calls.read_text())
 
     def reports_offline_integrity_without_touching_remote_services(self):
         result = self.readiness("--offline")
-        self.assertEqual(self.blockers(result), {"worker-inference-isolation"}, result.stderr)
+        checks = self.assert_ready(result)
         report = json.loads(result.stdout)
         self.assertEqual(report["mode"], "offline")
-        checks = {check["id"]: check for check in report["checks"]}
         self.assertEqual(checks["manifest"]["state"], "passed")
         self.assertEqual(checks["preflight"]["state"], "passed")
+        self.assertEqual(checks["worker-inference-isolation"]["state"], "passed")
         self.assertEqual(checks["key-validity"]["state"], "not-run")
         self.assertFalse((self.tree / ".reports").exists())
 
@@ -193,26 +253,25 @@ class FactoryReadinessTests(unittest.TestCase):
 
     def reports_key_smoke_only_when_requested_without_exposing_the_key(self):
         calls = self.bin / "docker-calls"
-        (self.bin / "docker").write_text(
-            f"#!/bin/sh\nprintf '%s\\n' \"$@\" -- >>'{calls}'\n"
-            "case \" $* \" in ' ps --all --quiet '*) exit 0 ;; esac\n"
-            "printf '%s\\n' '{\"type\":\"result\",\"is_error\":false,\"result\":\"FACTORY_KEY_OK\"}'\n")
+        self.write_fake_docker(
+            calls_path=calls,
+            smoke_output='{"type":"result","is_error":false,"result":"FACTORY_KEY_OK"}',
+        )
         self.env["FACTORY_API_KEY"] = "fk-secret-test-value"
         result = self.readiness()
-        self.assertEqual(self.blockers(result), {"worker-inference-isolation"}, result.stderr)
-        self.assertNotIn("FACTORY_API_KEY", calls.read_text())
+        checks = self.assert_ready(result)
+        self.assertNotIn("crust-factory-key-smoke-", calls.read_text())
+        self.assertNotIn("fk-secret-test-value", calls.read_text())
         self.assertIn("--network\nnone", calls.read_text())
         calls.unlink()
-        checks = {c["id"]: c for c in json.loads(result.stdout)["checks"]}
         self.assertEqual(checks["key-validity"]["state"], "not-run")
         self.assertEqual(checks["droid-in-image"]["state"], "passed")
         result = self.readiness("--key-smoke")
-        self.assertEqual(self.blockers(result), {"worker-inference-isolation"}, result.stderr)
-        checks = {c["id"]: c for c in json.loads(result.stdout)["checks"]}
+        checks = self.assert_ready(result)
         self.assertEqual(checks["key-validity"]["state"], "passed")
         self.assertEqual(checks["end-to-end-delivery"]["state"], "not-run")
         invocations = calls.read_text().split("--\n")
-        argv = next(call for call in invocations if "FACTORY_API_KEY" in call).splitlines()
+        argv = next(call for call in invocations if "crust-factory-key-smoke-" in call).splitlines()
         name = argv[argv.index("--name") + 1]
         self.assertIn(f"rm\n--force\n{name}\n", invocations[-2] + "\n")
         self.assertNotIn("fk-secret-test-value", calls.read_text() + result.stdout + result.stderr)
@@ -222,8 +281,10 @@ class FactoryReadinessTests(unittest.TestCase):
         mounts = [argv[i + 1] for i, arg in enumerate(argv) if arg in ("--mount", "-v", "--volume")]
         self.assertEqual(len(mounts), 1)
         self.assertTrue(mounts[0].endswith(",target=/opt/droid,readonly"))
-        (self.bin / "docker").write_text(
-            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"is_error\":true,\"result\":\"Authentication failed\"}'\nexit 1\n")
+        self.write_fake_docker(
+            smoke_output='{"type":"result","is_error":true,"result":"Authentication failed"}',
+            smoke_fail=True,
+        )
         result = self.readiness("--key-smoke")
         checks = {c["id"]: c for c in json.loads(result.stdout)["checks"]}
         self.assertEqual(result.returncode, 1)
@@ -317,8 +378,7 @@ class FactoryReadinessTests(unittest.TestCase):
             "print(json.dumps(entry))\n")
         (self.bin / "gh").write_text(f'#!/bin/sh\nexec python3 "{script}" "$@"\n')
         result = self.readiness("--online")
-        self.assertEqual(self.blockers(result), {"worker-inference-isolation"}, result.stderr)
-        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        checks = self.assert_ready(result)
         self.assertEqual(checks["atomic-merge-destination"]["state"], "passed")
         self.assertEqual(checks["branch-protection"]["state"], "passed")
         self.assertEqual(checks["review-evidence"]["state"], "passed")

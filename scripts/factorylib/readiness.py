@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import uuid
 
+from .broker import verify_topology
 from .contract import read_contract
 from .process import run
 from .forge import completed_review, Forge
@@ -129,16 +130,34 @@ def offline(tree, report, budget=None, env=None):
                    "Pinned environment preflight passed." if passed
                    else "Preflight or owned-resource cleanup did not complete successfully.",
                    "" if passed else "Check runner availability and the bounded preflight command.")
-    inference_isolation(report)
+    inference_isolation(report, contract, budget, env)
     return contract
 
 
-def inference_isolation(report):
-    """Tool-capable workers hold the reusable upstream key until inference is brokered."""
-    report.add("worker-inference-isolation", "blocked",
-               "Workers would receive the reusable FACTORY_API_KEY alongside shell tools and open "
-               "egress; no brokered inference proxy exists.",
-               "Provide brokered inference with restricted worker egress before autonomous execution.")
+def inference_isolation(report, contract=None, budget=None, env=None):
+    """Verify per-run internal network and credential-injecting broker without a model request."""
+    docker = shutil.which(os.environ.get("FACTORY_DOCKER_BIN", "docker"))
+    openssl = shutil.which(os.environ.get("FACTORY_OPENSSL_BIN", "openssl"))
+    if not contract:
+        report.add("worker-inference-isolation", "not-run",
+                   "Validated manifest required before verifying brokered worker isolation.",
+                   "Resolve the manifest blocker first.")
+        return
+    if not docker or not openssl:
+        report.add("worker-inference-isolation", "blocked",
+                   "Docker and OpenSSL are required to verify per-run brokered inference isolation.",
+                   "Use a runner with Docker and OpenSSL provisioned; do not install a repair.")
+        return
+    try:
+        verify_topology(contract["image"], docker=docker, budget=budget, env=env)
+    except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+        report.add("worker-inference-isolation", "blocked",
+                   f"Per-run brokered inference topology failed verification: {error}.",
+                   "Ensure Docker supports --internal networks and the per-run broker passes verification.")
+        return
+    report.add("worker-inference-isolation", "passed",
+               "Per-run internal network, allowlisted HTTPS CONNECT broker, and session-token "
+               "isolation verified without a model request.")
 
 
 def sandbox(droid, *extra, name=None):

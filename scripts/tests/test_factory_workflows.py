@@ -37,9 +37,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertIn("gh project view 4", droid[credentials:droid.index("Checkout repository")])
         self.assertLess(credentials, droid.index("sync-labels"))
         self.assertLess(droid.index("factory-readiness --online --json"), droid.index("sync-labels"))
-        block = droid.index("Block autonomy until worker inference is brokered")
-        self.assertLess(block, credentials)
-        self.assertIn("exit 1", droid[block:credentials])
+        self.assertNotIn("Block autonomy until worker inference is brokered", droid)
         self.assertLess(droid.index("sync-labels"), droid.index("scripts/run-droid-pipeline"))
         # The controller performs admission itself, so it can recover partial transitions.
         self.assertNotIn("feature-pipeline start", droid)

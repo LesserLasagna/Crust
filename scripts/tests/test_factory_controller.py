@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from factorylib.controller import Controller  # noqa: E402
 
 
-HARNESS = Path(__file__).resolve().parent / "controller_harness.py"
+HARNESS = ROOT / "scripts/factory-controller"
 
 
 class FactoryControllerTests(FactoryWorkerTests):
@@ -234,6 +234,7 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
         self.assertEqual(report["checkpoint"]["work_item"], "WI-019")
 
     def blocks_the_real_entry_point_before_any_worker_holds_the_inference_key(self):
+        (self.directory / "mode").write_text("broker-not-internal")
         result = subprocess.run([str(ROOT / "scripts/run-droid-pipeline"), "1001"],
                                 env=self.env, capture_output=True, text=True, timeout=15)
         self.assertNotEqual(result.returncode, 0)

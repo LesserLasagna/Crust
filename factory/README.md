@@ -65,12 +65,18 @@ The controller verifies scope, OpenSpec admission, commits, full-gate evidence
 and independent scorer records for the exact head. Numeric CLI scores cannot
 replace those records.
 
-Autonomy is currently blocked. Workers still receive `FACTORY_API_KEY`
-directly, so candidate-controlled code could read it. Readiness always reports
-the required `worker-inference-isolation` check as blocked, with no bypass,
-and the hosted `droid-pipeline` job fails in its first step before any
-credential check or board write. Lifting the block requires brokering model
-access outside the worker container.
+Worker inference is brokered per run (`scripts/factorylib/broker.py`): before
+starting a worker, the controller creates a per-run Docker `--internal`
+network, mints an ephemeral CA and allowlisted Factory leaf certificates, and
+starts a capability-free HTTPS CONNECT broker container that alone holds the
+upstream `FACTORY_API_KEY`. Workers join only that internal network (no direct
+egress), trust only the mounted public ephemeral CA, and receive a disposable
+per-run session token instead of the upstream key. The broker rejects `CONNECT`
+to non-allowlisted hosts, swaps only the verified session token in auth headers
+for the upstream key over verified TLS, and redacts any reflected key.
+Readiness verifies this topology (`worker-inference-isolation`) without
+performing a model request, and run cleanup removes the broker container,
+internal network, and ephemeral certificates.
 
 Programs that read a candidate tree as data (`factory-intake`, OpenSpec, the
 gate launcher, Git hooks) come from the controller's own checkout, never from
