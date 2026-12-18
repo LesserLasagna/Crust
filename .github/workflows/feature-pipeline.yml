@@ -20,7 +20,7 @@ jobs:
   test-pipeline:
     if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -118,12 +118,6 @@ jobs:
       contents: read
       packages: read
     steps:
-      # Workers would receive FACTORY_API_KEY directly; until model access is
-      # brokered outside the worker, readiness blocks and so does this job.
-      - name: Block autonomy until worker inference is brokered
-        run: |
-          echo "::error::Worker inference isolation is not brokered; autonomous delivery is blocked. See factory/README.md."
-          exit 1
       # Delivery needs a user token whose pushes and PRs trigger the required
       # CI; GITHUB_TOKEN suppresses those events, so it is never a fallback.
       # Every required credential is verified before the first board write.

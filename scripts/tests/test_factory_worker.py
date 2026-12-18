@@ -52,19 +52,29 @@ class FactoryWorkerTests(unittest.TestCase):
         self.docker = self.directory / "docker"
         self.docker.write_text("""#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys
+sys.path.insert(0, """ + repr(str(Path(__file__).resolve().parent)) + """)
+import fake_broker_docker as fb
 root = pathlib.Path(__file__).parent
 args = sys.argv[1:]
+mode = (root/'mode').read_text() if (root/'mode').exists() else 'valid'
 if '--entrypoint' in args and args[args.index('--entrypoint')+1] == '/opt/droid':
     with (root/'probe-labels').open('a') as stream:
         stream.write(args[args.index('--label')+1]+'\\n')
     print('droid 0.0.0-fixture')
     sys.exit(0)
+if '--mount' in args and any('target=/pki' in a for a in args):
+    sys.exit(fb.handle_pki_mint(args))
 if args and args[0] == 'ps':
+    lbl = fb.filter_label(args)
+    for cid in fb.list_containers(root, args):
+        print(cid)
     labels = root/'probe-labels'
-    if labels.exists() and args[args.index('--filter')+1][6:] in labels.read_text().splitlines():
-        sys.exit(0)
-    if (root/'cleanup-read-fail').exists(): sys.exit(1)
-    if (root/'owned-build').exists(): print((root/'owned-build').read_text())
+    known_probe = labels.exists() and lbl in labels.read_text().splitlines()
+    if not known_probe:
+        if (root/'cleanup-read-fail').exists():
+            sys.exit(1)
+        if (root/'owned-build').exists():
+            print((root/'owned-build').read_text())
     sys.exit(0)
 if args[:2] == ['volume', 'rm']:
     with (root/'cleanup-order').open('a') as stream:
@@ -72,28 +82,64 @@ if args[:2] == ['volume', 'rm']:
     with (root/'volume-calls.jsonl').open('a') as stream:
         stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
     sys.exit(1 if (root/'volume-cleanup-fail').exists() else 0)
+if args[:2] == ['network', 'create']:
+    with (root/'broker-calls.jsonl').open('a') as stream:
+        stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
+    lbl = fb.label_of(args)
+    if lbl:
+        with (root/'probe-labels').open('a') as stream:
+            stream.write(lbl+'\\n')
+    sys.exit(fb.handle_network_create(root, args, fail=(mode == 'broker-net-fail')))
+if args[:2] == ['network', 'inspect']:
+    sys.exit(fb.handle_network_inspect(args, mode=mode))
+if args[:2] == ['network', 'ls']:
+    sys.exit(fb.handle_network_ls(root, args))
+if args[:2] == ['network', 'connect']:
+    with (root/'broker-calls.jsonl').open('a') as stream:
+        stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
+    sys.exit(fb.handle_network_connect(root, args))
+if args[:2] == ['network', 'rm']:
+    with (root/'broker-calls.jsonl').open('a') as stream:
+        stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
+    sys.exit(fb.handle_network_rm(root, args, fail=(mode == 'broker-net-rm-fail')))
+if args and args[0] == 'create':
+    mounts = [args[i+1] for i,a in enumerate(args) if a == '--mount']
+    with (root/'broker-calls.jsonl').open('a') as stream:
+        stream.write(json.dumps({
+            'argv':args, 'mounts':mounts,
+            'environment_names':sorted(os.environ),
+            'upstream_key':os.environ.get('FACTORY_API_KEY'),
+            'session_token':os.environ.get('BROKER_SESSION_TOKEN'),
+        })+'\\n')
+    sys.exit(fb.handle_broker_create(root, args, fail=(mode == 'broker-create-fail')))
+if args and args[0] == 'start':
+    with (root/'broker-calls.jsonl').open('a') as stream:
+        stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
+    sys.exit(fb.handle_broker_start(root, args, fail=(mode == 'broker-start-fail')))
+if args and args[0] == 'run' and '--name' in args and args[args.index('--name')+1].startswith('crust-factory-broker-probe-'):
+    print('broker-isolation: ok')
+    sys.exit(0)
 if args and args[0] == 'rm':
     with (root/'cleanup-order').open('a') as stream:
         stream.write('rm\\n')
     with (root/'cleanup-calls.jsonl').open('a') as stream:
         stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
-    if (root/'mode').exists() and (root/'mode').read_text() == 'cleanup-fail':
-        sys.exit(1)
+    targets = [a for a in args[1:] if not a.startswith('-')]
     owned = root/'owned-build'
-    if owned.exists() and owned.read_text().strip() in args:
+    if owned.exists() and owned.read_text().strip() in targets:
         owned.unlink()
-    sys.exit(0)
+    sys.exit(fb.remove_containers(root, args, fail=(mode == 'cleanup-fail')))
 mounts = [args[i+1] for i,a in enumerate(args) if a == '--mount']
 job = next(m for m in mounts if 'target=/work' in m)
 tree = pathlib.Path(job.split('source=',1)[1].split(',',1)[0])
 context = json.loads((tree/'.factory/context.json').read_text())
 record = {'argv':args, 'mounts':mounts,
           'environment_names': sorted(os.environ),
+          'worker_api_key': os.environ.get('FACTORY_API_KEY', ''),
           'git_config':(tree/'.git/config').read_text(),
           'context':context}
 with (root/'calls.jsonl').open('a') as stream:
     stream.write(json.dumps(record)+'\\n')
-mode = (root/'mode').read_text() if (root/'mode').exists() else 'valid'
 if context['stage'] == 'triage' and mode == 'spec-valid': mode = 'valid'
 if context['stage'] == 'implement' and mode == 'scorer-revise': mode = 'missing'
 if mode == 'wait':
@@ -315,7 +361,12 @@ if mode == 'leak-duplicate':
             path = Path(f"/proc/{pid}/stat")
             self.assertTrue(not path.exists() or path.read_text().split(") ", 1)[1][0] == "Z",
                             f"owned process {pid} is still running")
-        self.assertEqual(len((self.directory / "cleanup-calls.jsonl").read_text().splitlines()), 1)
+        cleanup_calls = list(map(json.loads, (self.directory / "cleanup-calls.jsonl").read_text().splitlines()))
+        self.assertEqual(len(cleanup_calls), 2)
+        self.assertTrue(any(c["argv"][2].startswith("crust-worker-") for c in cleanup_calls))
+        self.assertTrue(any(len(c["argv"][2]) == 12 for c in cleanup_calls))
+        self.assertEqual(json.loads((self.directory / "containers.json").read_text()), {})
+        self.assertEqual(json.loads((self.directory / "networks.json").read_text()), {})
 
     def isolates_untrusted_issue_content_and_returns_verified_artifacts(self):
         result = self.worker()
@@ -331,10 +382,33 @@ if mode == 'leak-duplicate':
         self.assertNotIn("GITHUB_TOKEN", record["environment_names"])
         self.assertNotIn("forge-test-value", result.stdout + result.stderr + str(record))
         self.assertNotIn("docker.sock", str(record["mounts"]))
-        self.assertEqual(len(record["mounts"]), 2)
+        self.assertEqual(len(record["mounts"]), 3)
         self.assertFalse(any(f"source={self.tree}," in mount for mount in record["mounts"]))
         self.assertNotIn("[remote", record["git_config"])
         self.assertTrue(any("HOME=/tmp/" in arg for arg in record["argv"]))
+        # Worker holds only a disposable session token, never the upstream FACTORY_API_KEY.
+        self.assertTrue(record["worker_api_key"].startswith("fk-session-"))
+        self.assertNotEqual(record["worker_api_key"], "inference-test-value")
+        self.assertNotIn("inference-test-value", json.dumps(record))
+        self.assertIn("--network", record["argv"])
+        worker_net = record["argv"][record["argv"].index("--network") + 1]
+        self.assertTrue(worker_net.startswith("crust-factory-net-"))
+        self.assertTrue(any("target=/run/factory-broker/ca.pem,readonly" in m for m in record["mounts"]))
+        self.assertFalse(any("server.key" in m or "ca.key" in m for m in record["mounts"]))
+        self.assertIn("HTTPS_PROXY=http://factory-broker:3128", record["argv"])
+        broker_calls = list(map(json.loads, (self.directory / "broker-calls.jsonl").read_text().splitlines()))
+        create_call = next(c for c in broker_calls if c["argv"][0] == "create")
+        self.assertEqual(create_call["upstream_key"], "inference-test-value")
+        self.assertEqual(create_call["session_token"], record["worker_api_key"])
+        self.assertTrue(any(c["argv"][:3] == ["network", "create", "--internal"]
+                            and "com.docker.network.bridge.inhibit_ipv4=true" in c["argv"]
+                            and worker_net in c["argv"]
+                            for c in broker_calls))
+        self.assertTrue(any(c["argv"][:2] == ["network", "rm"] for c in broker_calls))
+        cleanup_calls = list(map(json.loads, (self.directory / "cleanup-calls.jsonl").read_text().splitlines()))
+        self.assertTrue(any(len(c["argv"][2]) == 12 for c in cleanup_calls))
+        self.assertEqual(json.loads((self.directory / "containers.json").read_text()), {})
+        self.assertEqual(json.loads((self.directory / "networks.json").read_text()), {})
 
     def rejects_privileged_worker_edits_and_unrelated_spec_artifacts(self):
         for mode, stage in (("privileged", "implement"), ("unscoped", "spec")):
@@ -360,15 +434,72 @@ if mode == 'leak-duplicate':
                 result = self.worker()
                 self.assertNotEqual(result.returncode, 0)
 
-    def rejects_unverified_container_cleanup_before_returning_success(self):
-        (self.directory / "mode").write_text("cleanup-fail")
+    def rejects_worker_launch_when_broker_setup_or_network_cleanup_fails(self):
+        for mode in ("broker-net-fail", "broker-not-internal", "broker-host-exposed",
+                     "broker-has-gateway", "broker-create-fail", "broker-start-fail"):
+            with self.subTest(mode=mode):
+                (self.directory / "mode").write_text(mode)
+                calls_file = self.directory / "calls.jsonl"
+                if calls_file.exists():
+                    calls_file.unlink()
+                result = self.worker()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(calls_file.exists())
+                self.assertNotIn("inference-test-value", result.stdout + result.stderr)
+                if (self.directory / "containers.json").exists():
+                    self.assertEqual(json.loads((self.directory / "containers.json").read_text()), {})
+                if (self.directory / "networks.json").exists():
+                    self.assertEqual(json.loads((self.directory / "networks.json").read_text()), {})
+        (self.directory / "mode").write_text("broker-net-rm-fail")
         result = self.worker()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cleanup", result.stderr)
+
+    def rejects_unverified_container_cleanup_before_returning_success(self):
+        import sys
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from factorylib.worker import secret_free
+
+        # secret_free handles empty, nonmatching, and matching credentials without leaking them.
+        self.assertEqual(secret_free(b"clean output", "", "other-secret"), b"clean output")
+        with self.assertRaisesRegex(ValueError, "worker output contains inference credentials"):
+            secret_free(b"leaked fk-secret value", "", "fk-secret")
+
+        (self.directory / "mode").write_text("cleanup-fail")
+        result = self.worker()
+        self.assertNotEqual(result.returncode, 0)
+        # Simultaneous worker and broker cleanup failures preserve both diagnostics and non-secret run owner.
+        self.assertIn("owned container cleanup failed (crust-worker-", result.stderr)
+        self.assertRegex(result.stderr, r"owned broker cleanup failed \(run [0-9a-f]{32}\):")
+        self.assertNotIn(self.env["FACTORY_API_KEY"], result.stderr)
         calls = list(map(json.loads, (self.directory / "cleanup-calls.jsonl").read_text().splitlines()))
-        self.assertEqual(len(calls), 1)
+        self.assertGreaterEqual(len(calls), 2)
         self.assertNotIn("GH_TOKEN", calls[0]["environment_names"])
         self.assertEqual(calls[0]["argv"][:2], ["rm", "--force"])
+
+    def tears_down_broker_when_worker_removal_raises_timeout(self):
+        import sys
+        from unittest.mock import patch
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from factorylib import worker as worker_mod
+        real_run = worker_mod.run
+        expected = {
+            "version": 1, "repository": "LesserLasagna/Crust", "issue": 1001,
+            "slug": "issue-1001", "head": self.head, "stage": "triage",
+        }
+        issue_payload = json.loads(self.issue.read_text())
+
+        def run_with_rm_timeout(argv, *args, **kwargs):
+            if len(argv) >= 4 and argv[1:3] == ["rm", "--force"] and argv[3].startswith("crust-worker-"):
+                raise subprocess.TimeoutExpired(argv, 15)
+            return real_run(argv, *args, **kwargs)
+
+        with patch.dict(os.environ, self.env, clear=True):
+            with patch.object(worker_mod, "run", side_effect=run_with_rm_timeout):
+                with self.assertRaisesRegex(ValueError, "owned container cleanup failed"):
+                    worker_mod.execute_worker(self.tree, expected, issue_payload, "WI-1001")
+        self.assertEqual(json.loads((self.directory / "containers.json").read_text()), {})
+        self.assertEqual(json.loads((self.directory / "networks.json").read_text()), {})
 
     def rejects_incomplete_or_wrong_identity_specs_and_dependency_edits(self):
         (self.directory / "mode").write_text("spec-valid")
@@ -408,12 +539,52 @@ if mode == 'leak-duplicate':
     @unittest.skipUnless(os.environ.get("FACTORY_REAL_WORKER_SMOKE") == "1",
                          "opt-in real-container smoke, no model request")
     def runs_in_the_pinned_container_without_forge_credentials_or_socket(self):
-        self.env["FACTORY_DOCKER_BIN"] = shutil.which("docker")
+        import socket as sock_mod
+        import sys
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from factorylib.broker import ALLOWLIST, _host_probe_ips, base_docker_env
+        docker_bin = shutil.which("docker")
+        self.env["FACTORY_DOCKER_BIN"] = docker_bin
+        srv = sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM)
+        srv.setsockopt(sock_mod.SOL_SOCKET, sock_mod.SO_REUSEADDR, 1)
+        srv.bind(("0.0.0.0", 0))
+        srv.listen(5)
+        host_port = srv.getsockname()[1]
+        self.addCleanup(srv.close)
+        allow_host = ALLOWLIST[0]
+        probe_targets = [("192.0.2.1", 443)] + [
+            (ip, host_port) for ip in _host_probe_ips(docker_bin, base_docker_env(self.env))
+        ]
         self.droid.write_text("#!/bin/sh\nset -eu\n" + CREDENTIAL_FREE + """[ ! -e /var/run/docker.sock ]
 [ "$HOME" = /tmp/crust-worker-home ]
+[ "$FACTORY_API_KEY" != "inference-test-value" ]
+[ ! -e /run/factory-broker/server.key ]
 python3 - <<'PY'
-import json
+import json, os, socket, ssl, urllib.parse
 from pathlib import Path
+assert os.environ['FACTORY_API_KEY'].startswith('fk-session-')
+for target in __PROBE_TARGETS__:
+    try:
+        s = socket.create_connection(target, timeout=1.0)
+        s.close()
+        raise SystemExit(f'direct egress to {target!r} unexpectedly succeeded')
+    except OSError:
+        pass
+proxy = urllib.parse.urlparse(os.environ['HTTPS_PROXY'])
+assert proxy.hostname and proxy.port
+allow_host = '__ALLOW_HOST__'
+crlf = bytes([13, 10])
+s = socket.create_connection((proxy.hostname, proxy.port), timeout=5.0)
+s.sendall(b'CONNECT example.com:443 HTTP/1.1' + crlf + b'Host: example.com:443' + crlf + crlf)
+assert s.recv(512).startswith(b'HTTP/1.1 403')
+s.close()
+s = socket.create_connection((proxy.hostname, proxy.port), timeout=5.0)
+s.sendall(b'CONNECT ' + allow_host.encode() + b':443 HTTP/1.1' + crlf + b'Host: ' + allow_host.encode() + b':443' + crlf + crlf)
+assert s.recv(512).startswith(b'HTTP/1.1 200')
+ctx = ssl.create_default_context(cafile=os.environ['NODE_EXTRA_CA_CERTS'])
+tls = ctx.wrap_socket(s, server_hostname=allow_host)
+tls.close()
+""".replace("__PROBE_TARGETS__", repr(probe_targets)).replace("__ALLOW_HOST__", allow_host) + """
 context = json.loads(Path('.factory/context.json').read_text())
 scope = {key:context[key] for key in ('repository','issue','slug','work_item')}
 scope.update(areas=['core'], dependencies=[], risks=['bounded history'])
@@ -431,4 +602,4 @@ PY
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryWorkerTests(name) for name in dir(FactoryWorkerTests)
-                             if name.startswith(("isolates_", "rejects_", "runs_", "cancels_", "accounts_")))
+                             if name.startswith(("isolates_", "rejects_", "runs_", "cancels_", "accounts_", "tears_")))
