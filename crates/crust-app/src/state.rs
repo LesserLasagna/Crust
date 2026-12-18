@@ -4,6 +4,9 @@ use std::path::PathBuf;
 
 use crate::clipboard::{ImageClipboard, NoopClipboard};
 use crate::telemetry::{self, Event};
+#[cfg(target_arch = "wasm32")]
+use crate::updates;
+use crate::updates::UpdateCheckState;
 use crust_core::{
     Canvas, Color, DEFAULT_FONT_SIZE, History, Point, SelectionBuffer, SelectionRect, StrokeStyle,
     Tool,
@@ -223,6 +226,10 @@ pub(crate) enum ActiveModal {
         /// Validation or I/O error shown inside the dialog, if any.
         error: Option<String>,
     },
+    /// Application version, license, and documentation links dialog.
+    About,
+    /// Explicit on-demand GitHub release update check dialog.
+    CheckUpdates,
 }
 
 /// Semantic commands triggered by keyboard shortcuts.
@@ -368,6 +375,8 @@ pub(crate) struct PaintAppState {
     pub(crate) cursor_pos: Option<Point>,
     /// Currently visible modal dialog.
     pub(crate) modal: ActiveModal,
+    /// Latest status of any explicit `Help -> Check for Updates...` request.
+    pub(crate) update_check: UpdateCheckState,
     /// Deferred action waiting for an untitled `Save As` completion.
     pub(crate) pending_after_save: Option<PendingAction>,
     /// Deferred drag-and-dropped PNG `(name, bytes)` awaiting confirmation.
@@ -438,6 +447,7 @@ impl PaintAppState {
             status_message: "Ready".to_owned(),
             cursor_pos: None,
             modal: ActiveModal::None,
+            update_check: UpdateCheckState::Idle,
             pending_after_save: None,
             pending_dropped_file: None,
             pending_web_intent: None,
@@ -1219,6 +1229,29 @@ impl PaintAppState {
         self.pending_after_save = None;
         self.pending_dropped_file = None;
         self.modal = ActiveModal::None;
+    }
+
+    /// Opens the `Help -> About Crust` modal dialog.
+    pub(crate) fn open_about_modal(&mut self) {
+        self.pending_after_save = None;
+        self.pending_dropped_file = None;
+        self.cancel_stroke();
+        self.modal = ActiveModal::About;
+    }
+
+    /// Opens the `Help -> Check for Updates...` modal dialog.
+    pub(crate) fn open_check_updates_modal(&mut self) {
+        self.pending_after_save = None;
+        self.pending_dropped_file = None;
+        self.cancel_stroke();
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.update_check = UpdateCheckState::WebManaged {
+                current: env!("CARGO_PKG_VERSION").to_owned(),
+                releases_url: updates::RELEASES_URL.to_owned(),
+            };
+        }
+        self.modal = ActiveModal::CheckUpdates;
     }
 
     /// Dispatches a keyboard shortcut command.
