@@ -19,12 +19,14 @@ invalidates old factory delivery evidence. Edited events also force fresh full
 code and security review, including same-head base retargets. The workflow checks
 out the pinned upstream action and applies a bounded compatibility patch because
 that release otherwise remembers only the head and can reuse an identical diff.
-The patch checks its source anchors and fails closed if they change. Verify its
-behavior without credentials with
-`node scripts/tests/check_droid_retarget.mjs <pinned-action-checkout>` after
-applying the workflow's inline patch. This exercises the pinned lifecycle,
-same-head planner, identical-diff guard and security reuse guard. The upstream
-Bun suite requires a separately provisioned Bun runtime.
+The shared patch script (`scripts/patch-droid-retarget`) checks its source
+anchors and fails closed if they change. CI (`verify-droid-retarget` in
+[feature-pipeline.yml](../.github/workflows/feature-pipeline.yml)) resolves the
+pinned commit SHA from `droid-review.yml`, applies `scripts/patch-droid-retarget`,
+runs `node scripts/tests/check_droid_retarget.mjs`, and runs the upstream Bun
+test suite with a pinned Bun runtime so any pin or patch drift fails CI without
+secrets. You can also run the same two commands locally against a checkout of
+the pinned action.
 
 For an additional manual pass,
 comment `@droid review` on the pull request (contributors without repository

@@ -2,6 +2,8 @@
 
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 import unittest
 
 
@@ -71,8 +73,11 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertIn("automatic_security_review: true", body)
         self.assertIn("uses: ./.reports/droid-action", body)
         self.assertIn("ref: 035954f0d86a72304d87a75a8625aa34699e1274", body)
-        self.assertIn('options.context.eventAction === "edited"', body)
-        self.assertIn('context.eventAction === "edited"', body)
+        self.assertIn("scripts/patch-droid-retarget .reports/droid-action", body)
+        self.assertNotIn("python3 - <<", body)
+        patch_script = (ROOT / "scripts/patch-droid-retarget").read_text()
+        self.assertIn('options.context.eventAction === "edited"', patch_script)
+        self.assertIn('context.eventAction === "edited"', patch_script)
         triggers = re.search(r"review_auto_triggers: (.*)", body)
         self.assertIsNotNone(triggers)
         self.assertEqual(set(triggers[1].split(",")),
@@ -95,6 +100,74 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(int(re.search(r"timeout-minutes: (\d+)", body)[1]), 75)
         self.assertIn("path: .reports/factory/*.json", body)
         self.assertNotIn("path: .reports/\n", body)
+
+    def requires_ci_verification_of_shared_droid_retarget_patch(self):
+        verify = job(self.text, "verify-droid-retarget")
+        self.assertIn("contents: read", verify)
+        self.assertNotIn("secrets.", verify)
+        self.assertIn("scripts/patch-droid-retarget --print-pin .github/workflows/droid-review.yml", verify)
+        self.assertIn("repository: Factory-AI/droid-action", verify)
+        self.assertIn("ref: ${{ steps.pin.outputs.sha }}", verify)
+        self.assertEqual(verify.count("persist-credentials: false"), 2)
+        self.assertIn("scripts/patch-droid-retarget .reports/droid-action", verify)
+        self.assertIn("node scripts/tests/check_droid_retarget.mjs .reports/droid-action", verify)
+        self.assertIn("oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76", verify)
+        self.assertIn("bun install --frozen-lockfile", verify)
+        self.assertIn("bun test", verify)
+
+        script = str(ROOT / "scripts/patch-droid-retarget")
+        pin = subprocess.run(
+            [script, "--print-pin", str(WORKFLOWS / "droid-review.yml")],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(pin.returncode, 0, pin.stderr)
+        self.assertEqual(pin.stdout.strip(), "035954f0d86a72304d87a75a8625aa34699e1274")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Invalid or missing pin fails closed.
+            bad_wf = root / "bad.yml"
+            bad_wf.write_text("jobs:\n  droid-review:\n    steps:\n      - uses: actions/checkout@abc\n        with:\n          repository: Factory-AI/droid-action\n          ref: v14\n          path: .reports/droid-action\n")
+            bad_pin = subprocess.run([script, "--print-pin", str(bad_wf)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(bad_pin.returncode, 1)
+
+            # Applying the patch transforms both files atomically and fails closed on anchor drift.
+            lc = root / "src/github/operations/review-lifecycle.ts"
+            tag = root / "src/tag/index.ts"
+            lc.parent.mkdir(parents=True)
+            tag.parent.mkdir(parents=True)
+            lc_orig = (
+                "export async function prepareReviewLifecycle(options) {\n"
+                "  const plan = planIncrementalReview({\n"
+                "    full: options.full,\n"
+                "  });\n"
+                "  return { full: options.full, plan };\n"
+                "}\n"
+            )
+            tag_orig = (
+                "export async function hasExistingSecurityReview(octokit, context): Promise<boolean> {\n"
+                "  const { owner, repo } = context.repository;\n"
+                "  return Boolean(owner && repo);\n"
+                "}\n"
+            )
+            lc.write_text(lc_orig)
+            tag.write_text(tag_orig)
+            ok = subprocess.run([script, str(root)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn('const full = options.full || options.context.eventAction === "edited";', lc.read_text())
+            self.assertNotIn("full: options.full,", lc.read_text())
+            self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
+
+            # Re-applying against already-patched files fails closed.
+            again = subprocess.run([script, str(root)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(again.returncode, 1)
+
+            # Drift in the second file leaves the first file untouched.
+            lc.write_text(lc_orig)
+            tag.write_text("export async function hasExistingSecurityReview() { return false; }\n")
+            drift = subprocess.run([script, str(root)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(drift.returncode, 1)
+            self.assertEqual(lc.read_text(), lc_orig)
 
 
 def load_tests(loader, tests, pattern):

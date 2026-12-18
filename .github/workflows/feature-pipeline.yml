@@ -32,6 +32,48 @@ jobs:
       - name: Run offline factory controller tests
         run: python3 -B -m unittest discover -s scripts/tests -p 'test_factory_*.py'
 
+  verify-droid-retarget:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve pinned review action commit
+        id: pin
+        run: |
+          set -euo pipefail
+          sha="$(scripts/patch-droid-retarget --print-pin .github/workflows/droid-review.yml)"
+          printf 'sha=%s\n' "$sha" >>"$GITHUB_OUTPUT"
+      - name: Checkout pinned review action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Factory-AI/droid-action
+          ref: ${{ steps.pin.outputs.sha }}
+          path: .reports/droid-action
+          persist-credentials: false
+      - name: Apply shared retarget compatibility patch
+        run: scripts/patch-droid-retarget .reports/droid-action
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - name: Verify retarget patch behavior
+        run: node scripts/tests/check_droid_retarget.mjs .reports/droid-action
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2.0.2
+        with:
+          bun-version: 1.2.11
+      - name: Run upstream droid-action Bun tests against patched checkout
+        working-directory: .reports/droid-action
+        run: |
+          bun install --frozen-lockfile
+          bun test
+
   label-policy:
     if: github.event_name == 'issues'
     runs-on: ubuntu-latest
