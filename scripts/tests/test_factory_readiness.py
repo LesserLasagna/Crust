@@ -245,11 +245,18 @@ class FactoryReadinessTests(unittest.TestCase):
             "project": {"id": "PVT_test"},
             "graphql": {"data": {"node": {"id": "PVT_test", "viewerCanUpdate": True}}},
             "repos/LesserLasagna/Crust/rules/branches/main": [
-                {"type": "pull_request", "parameters": {"required_review_thread_resolution": True,
-                                                       "allowed_merge_methods": ["squash"]}},
+                {"type": "pull_request", "ruleset_id": 123,
+                 "parameters": {"required_review_thread_resolution": True,
+                                "allowed_merge_methods": ["squash"]}},
                 {"type": "required_status_checks", "parameters": {
                     "strict_required_status_checks_policy": True,
                     "required_status_checks": [{"context": "gate"}]}}],
+            "repos/LesserLasagna/Crust/collaborators/maintainer/permission": {
+                "permission": "admin", "role_name": "admin"},
+            "graphql:rulesets": {"data": {"repository": {"rulesets": {"nodes": [
+                {"databaseId": 123, "enforcement": "ACTIVE", "bypassActors": {"nodes": [
+                    {"bypassMode": "ALWAYS",
+                     "actor": {"__typename": "RepositoryRole", "name": "Admin"}}]}}]}}}},
             "repos/LesserLasagna/Crust/actions/workflows": {"workflows": [
                 {"path": f".github/workflows/{name}.yml", "state": "active"}
                 for name in ("gate", "droid-review", "feature-pipeline")]},
@@ -282,14 +289,17 @@ class FactoryReadinessTests(unittest.TestCase):
             "with (root/'calls').open('a') as out: out.write(json.dumps(args)+'\\n')\n"
             "data=json.loads((root/'responses.json').read_text())\n"
             "key=args[1] if args[0]=='api' else 'project' if args[:2]==['project','view'] else 'pulls'\n"
+            "if key=='graphql':\n"
+            "    query=next((a for a in args if a.startswith('query=')),'')\n"
+            "    key='graphql:rulesets' if 'rulesets' in query else 'graphql'\n"
             "if key not in data: sys.exit(1)\n"
             "if '--include' in args: print('HTTP/2.0 200 OK\\nX-OAuth-Scopes: repo, workflow, project\\n')\n"
             "print(json.dumps(data[key]))\n")
         (self.bin / "gh").write_text(f'#!/bin/sh\nexec python3 "{script}" "$@"\n')
         result = self.readiness("--online")
-        self.assertEqual(self.blockers(result), {"worker-inference-isolation", "atomic-merge-destination"},
-                         result.stderr)
+        self.assertEqual(self.blockers(result), {"worker-inference-isolation"}, result.stderr)
         checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["atomic-merge-destination"]["state"], "passed")
         self.assertEqual(checks["branch-protection"]["state"], "passed")
         self.assertEqual(checks["review-evidence"]["state"], "passed")
         self.assertEqual(checks["key-presence"]["state"], "passed")
@@ -331,6 +341,17 @@ class FactoryReadinessTests(unittest.TestCase):
              [{"user": {"login": "github-actions[bot]"},
                "body": body.replace("Security review: no findings.", "")}], "review-evidence"),
             ("repos/LesserLasagna/Crust/rules/branches/main", [], "branch-protection"),
+            ("repos/LesserLasagna/Crust/collaborators/maintainer/permission",
+             {"permission": "read", "role_name": "read"}, "atomic-merge-destination"),
+            ("graphql:rulesets", {"data": {"repository": {"rulesets": {"nodes": []}}}},
+             "atomic-merge-destination"),
+            ("repos/LesserLasagna/Crust/rules/branches/main", [
+                {"type": "pull_request",
+                 "parameters": {"required_review_thread_resolution": True,
+                                "allowed_merge_methods": ["squash"]}},
+                {"type": "required_status_checks", "parameters": {
+                    "strict_required_status_checks_policy": True,
+                    "required_status_checks": [{"context": "gate"}]}}], "atomic-merge-destination"),
         ]
         for endpoint, value, rejected in cases:
             with self.subTest(check=rejected, endpoint=endpoint):
@@ -339,6 +360,13 @@ class FactoryReadinessTests(unittest.TestCase):
                 checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(checks[rejected]["state"], "blocked")
+        evaluate = json.loads(json.dumps(baseline))
+        evaluate["graphql:rulesets"]["data"]["repository"]["rulesets"]["nodes"][0][
+            "enforcement"] = "EVALUATE"
+        response_path.write_text(json.dumps(evaluate))
+        result = self.readiness("--online")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["atomic-merge-destination"]["state"], "passed")
 
 
     def blocks_candidate_preflight_launcher_and_scrubs_credentials_after_manifest_failure(self):

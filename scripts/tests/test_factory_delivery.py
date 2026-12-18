@@ -22,15 +22,8 @@ class FactoryDeliveryTests(FactoryControllerTests):
     def controller(self, timeout=15):
         for _ in range(3):
             result = super().controller(timeout=timeout)
-            if (self.directory / "no-external-merges").exists() or "destination atomically" not in result.stderr:
-                return result
-            state = json.loads((self.directory / "forge-state.json").read_text())
-            pr = next(pr for pr in state["prs"] if pr["state"] == "OPEN")
-            merged = subprocess.run(
-                [str(self.forge), "pr", "merge", str(pr["number"]), "--squash",
-                 "--match-head-commit", pr["headRefOid"], "--subject", "Separately authorized fixture merge"],
-                env=self.env, capture_output=True, text=True, timeout=10)
-            if merged.returncode:
+            if (not (self.directory / "externally-merge-at-final-read").exists()
+                    or result.returncode == 0 or "state changed before merge" not in result.stderr):
                 return result
         return result
 
@@ -42,7 +35,8 @@ class FactoryDeliveryTests(FactoryControllerTests):
         policy.write_text(json.dumps(settings))
         work = self.tree / "factory/work-items/WI-1001-issue-1001.md"
         work.parent.mkdir(parents=True, exist_ok=True)
-        work.write_text("- **Status**: `handoff`\n- **GitHub Issue**: `#1001`\n"
+        # The score-to-handoff correction gives the delivery branch a real commit beyond main.
+        work.write_text("- **Status**: `score`\n- **GitHub Issue**: `#1001`\n"
                         "- **Target Branch**: `feat/issue-1001-issue-1001`\n")
         archive = self.tree / "openspec/changes/archive/2026-12-16-issue-1001"
         archive.mkdir(parents=True)
@@ -92,21 +86,26 @@ elif args[:2] == ['pr','create']:
     value = pr
 elif args[:2] == ['pr','view']:
     pr = next(pr for pr in state['prs'] if pr['number'] == int(args[2]))
-    if (root/'retarget-at-final-read').exists() and 'closingIssuesReferences' in args[args.index('--json')+1]:
+    final_read = 'closingIssuesReferences' in args[args.index('--json')+1]
+    if (root/'retarget-at-final-read').exists() and final_read:
         pr['baseRefName'] = 'release'
+    if final_read and (root/'externally-merge-at-final-read').exists() and pr['state'] == 'OPEN':
+        # A separately authorized merge lands between evidence and the final readback.
+        subprocess.run(['git','--git-dir',str(root/'remote.git'),'update-ref',
+                        'refs/heads/main',pr['headRefOid']],check=True)
+        pr.update(state='MERGED',mergedAt='2026-12-17T00:00:00Z',mergeCommit={'oid':pr['headRefOid']})
+        with (root/'forge-calls.jsonl').open('a') as stream:
+            stream.write(json.dumps(['pr','merge',str(pr['number']),'--squash','--match-head-commit',
+                                     pr['headRefOid'],'--subject',
+                                     'Separately authorized fixture merge'])+'\\n')
     value = dict(pr)
     state['review_base_ref'] = value['baseRefName']
     state['review_base_sha'] = value['baseRefOid']
     if (root/'changed-head').exists(): value['headRefOid'] = 'b'*40
     value['closingIssuesReferences'] = [{'number':1001}] if (root/'manual-link').exists() else []
-elif args[:2] == ['pr','merge']:
-    pr = next(pr for pr in state['prs'] if pr['number'] == int(args[2]))
-    if (root/'deny-merge').exists() or (root/'deny-metadata').exists() and pr['headRefName'].startswith('meta/'): sys.exit(1)
-    expected = args[args.index('--match-head-commit')+1]
-    if expected != pr['headRefOid']: sys.exit(1)
-    subprocess.run(['git','--git-dir',str(root/'remote.git'),'update-ref',
-                    'refs/heads/main',expected],check=True)
-    pr.update(state='MERGED',mergedAt='2026-12-16T00:00:00Z',mergeCommit={'oid':expected})
+    if final_read and (root/'retarget-after-final-read').exists():
+        # The race: the stored target flips only after the verified readback was served.
+        pr['baseRefName'] = 'release'
 elif args[:2] == ['issue','close']:
     state['closed'] = True
 elif args[:3] == ['auth','setup-git']:
@@ -189,6 +188,14 @@ for pr in state['prs']:
     if pr['state'] == 'OPEN':
         pr['headRefOid'] = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),
                                                    'rev-parse',pr['headRefName']],text=True).strip()
+        # GitHub marks a PR merged once its head reaches the base branch.
+        if pr['baseRefName'] == 'main' and subprocess.run(
+                ['git','--git-dir',str(root/'remote.git'),'merge-base','--is-ancestor',
+                 pr['headRefOid'],'main']).returncode == 0:
+            pr.update(state='MERGED', mergedAt='2026-12-17T00:00:00Z',
+                      mergeCommit={'oid': subprocess.check_output(
+                          ['git','--git-dir',str(root/'remote.git'),'rev-parse','main'],
+                          text=True).strip()})
     pr['baseRefOid'] = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),
                                                'rev-parse','main'],text=True).strip()
 """)
@@ -227,6 +234,27 @@ with (root/'git-secrets.jsonl').open('a') as stream:
                              os.environ.get('RDC_GATE_TARGET_VOLUME','')])+'\\n')
 real={shutil.which('git')!r}
 if args[0] == 'push' and (root/'deny-push').exists(): sys.exit(1)
+if args[0] == 'push' and any(a.endswith(':refs/heads/main') for a in args):
+    refspec = next(a for a in args if a.endswith(':refs/heads/main'))
+    sha = refspec.split(':')[0]
+    if (root/'move-main-before-atomic-push').exists():
+        parent = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'rev-parse','main'],
+                                         text=True).strip()
+        mtree = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),
+                                         'rev-parse','main^{{tree}}'],text=True).strip()
+        body = ('tree '+mtree+'\\nparent '+parent+'\\nauthor Fixture <fixture@example.test> 0 +0000\\n'
+                'committer Fixture <fixture@example.test> 0 +0000\\n\\nracing main update\\n')
+        moved = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'hash-object',
+                                         '-t','commit','-w','--stdin'],input=body,text=True).strip()
+        subprocess.run([real,'--git-dir',str(root/'remote.git'),'update-ref','refs/heads/main',moved],
+                       check=True)
+        (root/'move-main-before-atomic-push').unlink()
+    if (root/'deny-metadata').exists():
+        second = subprocess.run([real,'rev-parse',sha+'^2'],capture_output=True,text=True)
+        meta = subprocess.run([real,'--git-dir',str(root/'remote.git'),'rev-parse',
+                               'refs/heads/meta/issue-1001-issue-1001'],capture_output=True,text=True)
+        if second.returncode == 0 and meta.returncode == 0 and second.stdout.strip() == meta.stdout.strip():
+            sys.exit(1)
 if args[:3] == ['remote','set-url','origin']:
     args[3]=str(root/'remote.git')
 if args[-2:] in (['var','GIT_AUTHOR_IDENT'], ['var','GIT_COMMITTER_IDENT']):
@@ -256,6 +284,7 @@ os.execv(real,[real,*args])
             self.env["FACTORY_GATE_CMD" if name == "gate" else "FACTORY_OPENSPEC_BIN"] = str(path)
 
     def recovers_two_separately_merged_prs_before_closing_the_issue(self):
+        (self.directory / "externally-merge-at-final-read").touch()
         result = self.controller()
         self.assertEqual(result.returncode, 0, result.stderr)
         state = json.loads((self.directory / "forge-state.json").read_text())
@@ -308,7 +337,7 @@ os.execv(real,[real,*args])
 
     def rejects_skipped_ci_missing_security_and_protection_failure(self):
         for marker in ("skipped-ci", "missing-security", "missing-security-head",
-                       "open-review-finding", "malformed-review-finding", "skipped-review", "deny-merge",
+                       "open-review-finding", "malformed-review-finding", "skipped-review",
                        "changed-head", "unresolved-thread", "stale-review", "forged-review",
                        "forged-workflow", "manual-link", "retargeted-review"):
             with self.subTest(marker=marker):
@@ -343,8 +372,11 @@ os.execv(real,[real,*args])
         self.assertNotEqual(state["prs"][0]["headRefOid"], self.head)
         calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
         heads = {call["context"]["head"] for call in calls}
-        self.assertIn(self.head, heads)
-        self.assertIn(state["prs"][0]["headRefOid"], heads)
+        integrated = state["prs"][0]["headRefOid"]
+        before = subprocess.check_output(["git", "--git-dir", str(self.remote), "rev-parse",
+                                          f"{integrated}^1"], text=True, timeout=30).strip()
+        self.assertIn(before, heads)
+        self.assertIn(integrated, heads)
         git_calls = list(map(json.loads, (self.directory / "git-calls.jsonl").read_text().splitlines()))
         self.assertIn(["merge", "--no-edit", "origin/main"], git_calls)
         report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
@@ -644,15 +676,73 @@ os.execv(real,[real,*args])
         state = json.loads((self.directory / "forge-state.json").read_text())
         self.assertFalse(state["closed"])
 
-    def blocks_merge_when_only_the_head_can_be_pinned(self):
-        (self.directory / "no-external-merges").touch()
+    def merges_through_an_atomic_main_ref_update(self):
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
+        self.assertEqual(self.merge_calls(), [])
+        git_calls = list(map(json.loads, (self.directory / "git-calls.jsonl").read_text().splitlines()))
+        self.assertFalse(any("--force" in call or "--force-with-lease" in call for call in git_calls))
+        updates = [next(a for a in call if a.endswith(":refs/heads/main"))
+                   for call in git_calls if call[0] == "push"
+                   and any(a.endswith(":refs/heads/main") for a in call)]
+        self.assertEqual(len(updates), 2)
+        remote = ["git", "--git-dir", str(self.remote)]
+        main = subprocess.check_output(remote + ["rev-parse", "main"], text=True, timeout=30).strip()
+        for refspec in updates:
+            pushed = refspec.split(":")[0]
+            self.assertRegex(pushed, r"^[a-f0-9]{40}$")
+            parents = subprocess.check_output(
+                remote + ["rev-parse", f"{pushed}^1", f"{pushed}^2"], text=True, timeout=30).split()
+            self.assertEqual(parents[1], state["prs"][updates.index(refspec)]["headRefOid"])
+            tree = subprocess.check_output(remote + ["rev-parse", f"{pushed}^{{tree}}"],
+                                           text=True, timeout=30).strip()
+            head_tree = subprocess.check_output(
+                remote + ["rev-parse", f"{parents[1]}^{{tree}}"], text=True, timeout=30).strip()
+            self.assertEqual(tree, head_tree)
+        self.assertEqual(main, updates[-1].split(":")[0])
+
+    def retarget_race_cannot_merge_into_another_branch(self):
+        (self.directory / "retarget-after-final-read").touch()
         result = self.controller()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("atomic", result.stderr)
+        self.assertIn("reconcile", result.stderr)
         self.assertEqual(self.merge_calls(), [])
         state = json.loads((self.directory / "forge-state.json").read_text())
         self.assertFalse(state["closed"])
-        self.assertEqual([pr["state"] for pr in state["prs"]], ["OPEN"])
+        self.assertEqual(state["prs"][0]["state"], "OPEN")
+        self.assertEqual(state["prs"][0]["baseRefName"], "release")
+        remote = ["git", "--git-dir", str(self.remote)]
+        head = state["prs"][0]["headRefOid"]
+        landed = subprocess.run(remote + ["merge-base", "--is-ancestor", head, "main"], timeout=30)
+        self.assertEqual(landed.returncode, 0)
+        refs = subprocess.check_output(remote + ["for-each-ref", "--format=%(refname)"],
+                                       text=True, timeout=30)
+        self.assertNotIn("refs/heads/release", refs)
+        tree = subprocess.check_output(remote + ["rev-parse", "main^{tree}"], text=True,
+                                       timeout=30).strip()
+        head_tree = subprocess.check_output(remote + ["rev-parse", f"{head}^{{tree}}"],
+                                            text=True, timeout=30).strip()
+        self.assertEqual(tree, head_tree)
+
+    def retries_the_atomic_update_when_main_moves_under_the_push(self):
+        (self.directory / "move-main-before-atomic-push").touch()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["main_refresh"], 1)
+        remote = ["git", "--git-dir", str(self.remote)]
+        head = state["prs"][1]["headRefOid"]
+        tree = subprocess.check_output(remote + ["rev-parse", "main^{tree}"], text=True,
+                                       timeout=30).strip()
+        head_tree = subprocess.check_output(remote + ["rev-parse", f"{head}^{{tree}}"],
+                                            text=True, timeout=30).strip()
+        self.assertEqual(tree, head_tree)
 
     def requires_feature_pipeline_tests_for_factory_script_changes(self):
         self.push_branch_change("feat/issue-1001-issue-1001", "main",
@@ -772,7 +862,7 @@ os.execv(real,[real,*args])
                 (change / name).parent.mkdir(parents=True, exist_ok=True)
                 (change / name).write_text(body)
         work = self.tree / "factory/work-items/WI-1001-issue-1001.md"
-        work.write_text(work.read_text().replace("`handoff`", "`spec`" if stage == "implement" else "`triage`"))
+        work.write_text(work.read_text().replace("`score`", "`spec`" if stage == "implement" else "`triage`"))
         subprocess.run(["git", "-C", str(self.tree), "add", "-A"], check=True, timeout=30)
         tree = subprocess.check_output(["git", "-C", str(self.tree), "write-tree"], text=True, timeout=30).strip()
         commit = (f"tree {tree}\nparent {self.head}\nauthor Fixture <fixture@example.test> 0 +0000\n"
@@ -852,7 +942,9 @@ def load_tests(loader, tests, pattern):
                               "resumes_metadata_delivery_without_reimplementation_or_duplicate_prs",
                               "recovers_main_movement_while_review_is_pending",
                               "rejects_retargeting_before_merge_without_merging",
-                              "blocks_merge_when_only_the_head_can_be_pinned",
+                              "merges_through_an_atomic_main_ref_update",
+                              "retarget_race_cannot_merge_into_another_branch",
+                              "retries_the_atomic_update_when_main_moves_under_the_push",
                               "requires_feature_pipeline_tests_for_factory_script_changes",
                               "rejects_metadata_recovery_with_extra_trailing_bytes",
                               "rejects_metadata_recovery_with_a_mode_change",

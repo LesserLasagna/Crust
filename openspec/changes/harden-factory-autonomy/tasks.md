@@ -139,3 +139,19 @@
   `gate: PASSED, every step ran` with 252 Rust tests and 95.29% line coverage.
 - The missing atomic destination guarantee is tracked in #85. Task 9.4 remains
   unauthorized and not run.
+
+## 12. Atomic merge destination (#85)
+
+- [x] 12.1 Delivery merges through a locally built merge commit (verified head
+  tree, parents current main and verified head) pushed without force to
+  `refs/heads/main` only; a non-fast-forward rejection revalidates, any other
+  rejection fails closed, and a crash between accepted update and readback
+  resumes through the ancestry check.
+- [x] 12.2 Online readiness reports `atomic-merge-destination` as passed only
+  from real remote evidence that the controller identity may update
+  `refs/heads/main` under every active pull-request ruleset.
+- [x] 12.3 Offline tests prove a retarget race cannot merge into another branch,
+  a rejected ref update retries through bounded refresh, and separately merged
+  PRs are still recovered.
+- [ ] 12.4 Specification, README, and tasks evidence updated; full gate and
+  repeated process tests pass.
