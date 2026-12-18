@@ -75,7 +75,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", body)
         self.assertIn("automatic_security_review: true", body)
         self.assertIn("uses: ./.reports/droid-action", body)
-        self.assertIn("ref: 035954f0d86a72304d87a75a8625aa34699e1274", body)
+        self.assertRegex(body, r"(?m)repository:\s+Factory-AI/droid-action\n\s+ref:\s+[0-9a-f]{40}(?:\s+#.*)?$")
         # Prefer the trusted base checkout; bootstrap only with an exact SHA-256 digest pin.
         self.assertIn(".reports/review-base/scripts/patch-droid-retarget .reports/droid-action", body)
         self.assertNotIn("python3 - <<", body)
@@ -109,18 +109,26 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertNotIn("path: .reports/\n", body)
 
     def requires_ci_verification_of_shared_droid_retarget_patch(self):
+        pr_trigger = re.search(r"^  pull_request:\n((?:    .*\n)+)", self.text, re.M)
+        self.assertIsNotNone(pr_trigger)
+        pr_types = re.search(r"types:\s*\[([^\]]+)\]", pr_trigger[1])
+        self.assertIsNotNone(pr_types)
+        self.assertEqual(
+            {t.strip() for t in pr_types[1].split(",")},
+            {"opened", "synchronize", "reopened", "edited"},
+        )
+
         verify = job(self.text, "verify-droid-retarget")
         self.assertIn("contents: read", verify)
         self.assertNotIn("secrets.", verify)
         self.assertIn("repository: Factory-AI/droid-action", verify)
-        self.assertIn("ref: 035954f0d86a72304d87a75a8625aa34699e1274", verify)
         self.assertNotRegex(verify, r"repository:\s+Factory-AI/droid-action\n\s+ref:\s+\$\{\{")
         self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", verify)
         self.assertIn(".reports/review-base/scripts/patch-droid-retarget .reports/droid-action-base", verify)
         self.assertIn("scripts/patch-droid-retarget --print-pin", verify)
         self.assertEqual(verify.count("persist-credentials: false"), 3)
-        self.assertIn("scripts/patch-droid-retarget .reports/droid-action", verify)
-        self.assertIn("node scripts/tests/check_droid_retarget.mjs .reports/droid-action", verify)
+        self.assertRegex(verify, r"(?m)^\s*run: scripts/patch-droid-retarget \.reports/droid-action$")
+        self.assertRegex(verify, r"(?m)^\s*run: node scripts/tests/check_droid_retarget\.mjs \.reports/droid-action$")
         self.assertIn("oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76", verify)
         self.assertIn("bun install --frozen-lockfile", verify)
         self.assertIn("bun test", verify)
@@ -128,7 +136,11 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         script = str(ROOT / "scripts/patch-droid-retarget")
         pin = subprocess.run([script, "--print-pin"], capture_output=True, text=True, timeout=15)
         self.assertEqual(pin.returncode, 0, pin.stderr)
-        self.assertEqual(pin.stdout.strip(), "035954f0d86a72304d87a75a8625aa34699e1274")
+        pinned_sha = pin.stdout.strip()
+        self.assertRegex(pinned_sha, r"^[0-9a-f]{40}$")
+        review = (WORKFLOWS / "droid-review.yml").read_text()
+        self.assertRegex(review, rf"(?m)^\s*ref:\s+{re.escape(pinned_sha)}(?:\s+#.*)?$")
+        self.assertRegex(verify, rf"(?m)^\s*ref:\s+{re.escape(pinned_sha)}(?:\s+#.*)?$")
 
         loader = SourceFileLoader("patch_droid_retarget", script)
         spec = spec_from_loader(loader.name, loader)
@@ -146,6 +158,23 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 f"        with: {{repository: Factory-AI/droid-action, ref: {flow_sha}, path: .reports/droid-action}}\n"
             )
             self.assertEqual(patch_mod.extract_pinned_ref(flow_wf), flow_sha)
+
+            # Multiline block scalar on the step's opening dash key does not swallow sibling keys,
+            # and uppercase/mixed-case 40-char hex SHAs normalize to lowercase.
+            multiline_wf = root / "multiline.yml"
+            mixed_sha = "AbCdEf0123456789" * 2 + "DeAdBeEf"
+            multiline_wf.write_text(
+                "jobs:\n  droid-review:\n    steps:\n"
+                "      - name: >-\n"
+                "          Checkout pinned review action\n"
+                "          across multiple lines\n"
+                "        uses: actions/checkout@abc\n"
+                "        with:\n"
+                "          repository: Factory-AI/droid-action\n"
+                f"          ref: {mixed_sha}\n"
+                "          path: .reports/droid-action\n"
+            )
+            self.assertEqual(patch_mod.extract_pinned_ref(multiline_wf), mixed_sha.lower())
 
             # Checkout-shaped text inside a run block scalar or outside jobs.droid-review.steps is ignored.
             heredoc_wf = root / "heredoc.yml"
