@@ -909,4 +909,16 @@ fn cancel_save_as_and_direct_modal_openers_clear_pending_after_save() {
     state.pending_after_save = Some(PendingAction::Quit);
     state.open_save_as_modal();
     assert_eq!(state.pending_after_save, None);
+    state.pending_after_save = Some(PendingAction::Quit);
+    state.open_about_modal();
+    assert_eq!(state.modal, ActiveModal::About);
+    assert_eq!(state.pending_after_save, None);
+    state.handle_shortcut(ShortcutCommand::CancelOrCloseModal);
+    assert_eq!(state.modal, ActiveModal::None);
+    state.pending_after_save = Some(PendingAction::Quit);
+    state.open_check_updates_modal();
+    assert_eq!(state.modal, ActiveModal::CheckUpdates);
+    assert_eq!(state.pending_after_save, None);
+    state.handle_shortcut(ShortcutCommand::CancelOrCloseModal);
+    assert_eq!(state.modal, ActiveModal::None);
 }

@@ -377,6 +377,7 @@ impl PaintApp {
                         self.ui_edit_menu(ui);
                         self.ui_image_menu(ui);
                         self.ui_view_menu(ui);
+                        self.ui_help_menu(ui);
 
                         ui.separator();
                         save_clicked = self.render_doc_chip(ui, !modal_open);
