@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline tests for scripts/build-wiki determinism, completeness, and .git preservation.
+# Offline tests for scripts/build-wiki and scripts/publish-wiki.
 set -euo pipefail
 
 top=$(cd "$(dirname "$0")/.." && pwd)
@@ -9,7 +9,7 @@ trap 'rm -rf "$tmpdir"' EXIT
 out1="$tmpdir/wiki1"
 out2="$tmpdir/wiki2"
 
-# 1. Generate wiki pages and assert all expected pages and cross-links exist.
+# 1. Generate wiki pages and assert all expected pages, links, and wording exist.
 "$top/scripts/build-wiki" "$out1"
 
 for page in \
@@ -35,7 +35,10 @@ grep -q 'Contributing-and-Architecture' "$out1/_Sidebar.md"
 grep -q 'Edit -> Crop to Selection' "$out1/User-Guide.md"
 grep -q 'showOpenFilePicker' "$out1/User-Guide.md"
 grep -q 'sha256sum -c SHA256SUMS' "$out1/Installation-and-Releases.md"
-grep -q "connect-src 'self'" "$out1/FAQ-and-Troubleshooting.md"
+grep -q 'Continuous deployment on' "$out1/Installation-and-Releases.md"
+grep -q 'Save prompts for a normalized' "$out1/FAQ-and-Troubleshooting.md"
+grep -q 'Save As always prompts' "$out1/FAQ-and-Troubleshooting.md"
+grep -q 'Automated GUI checks' "$out1/FAQ-and-Troubleshooting.md"
 grep -q '## Boundaries and contracts' "$out1/Contributing-and-Architecture.md"
 if grep -nE '\]\([^h#]' "$out1"/*.md; then
   printf 'test-build-wiki: found non-HTTPS relative markdown link in generated wiki\n' >&2
@@ -66,4 +69,195 @@ if "$top/scripts/build-wiki" --unknown-flag 2>/dev/null; then
   printf 'test-build-wiki: expected non-zero exit on unknown option\n' >&2
   exit 1
 fi
+
+# 5. Checkout-root, equivalent relative path, and symlink-alias guards + doc propagation.
+src_copy="$tmpdir/src_copy"
+mkdir -p "$src_copy/docs/runbooks" "$src_copy/openspec/specs/paint-ui" "$src_copy/scripts"
+cp "$top/README.md" "$src_copy/README.md"
+cp "$top/CONTRIBUTING.md" "$src_copy/CONTRIBUTING.md"
+cp "$top/Cargo.toml" "$src_copy/Cargo.toml"
+cp "$top/docs/architecture.md" "$src_copy/docs/architecture.md"
+cp "$top/docs/qa.md" "$src_copy/docs/qa.md"
+cp "$top/docs/observability.md" "$src_copy/docs/observability.md"
+cp "$top/docs/runbooks/operations.md" "$src_copy/docs/runbooks/operations.md"
+cp "$top/openspec/specs/paint-ui/spec.md" "$src_copy/openspec/specs/paint-ui/spec.md"
+cp "$top/scripts/build-wiki" "$src_copy/scripts/build-wiki"
+chmod +x "$src_copy/scripts/build-wiki"
+ln -s "$src_copy" "$tmpdir/checkout-alias"
+
+if (cd "$src_copy" && scripts/build-wiki . 2>/dev/null); then
+  printf 'test-build-wiki: expected failure when OUT_DIR is checkout root\n' >&2
+  exit 1
+fi
+if "$src_copy/scripts/build-wiki" "$src_copy/scripts/.." 2>/dev/null; then
+  printf 'test-build-wiki: expected failure for equivalent checkout root path\n' >&2
+  exit 1
+fi
+if "$src_copy/scripts/build-wiki" "$tmpdir/checkout-alias" 2>/dev/null; then
+  printf 'test-build-wiki: expected failure for symlink alias to checkout root\n' >&2
+  exit 1
+fi
+[ -f "$src_copy/README.md" ]
+[ -f "$src_copy/CONTRIBUTING.md" ]
+printf 'ok: guarded source checkout root, equivalent paths, and symlink aliases\n'
+
+# Source doc edits propagate to Installation-and-Releases.md and FAQ-and-Troubleshooting.md.
+printf '\n- CANARY_QA_SYNC_MARKER\n' >>"$src_copy/docs/qa.md"
+sed -i 's|### Release cadence|CANARY_OPS_SYNC_MARKER\n\n### Release cadence|' "$src_copy/docs/runbooks/operations.md"
+"$src_copy/scripts/build-wiki" "$tmpdir/propagated"
+grep -q 'CANARY_OPS_SYNC_MARKER' "$tmpdir/propagated/Installation-and-Releases.md"
+grep -q 'CANARY_QA_SYNC_MARKER' "$tmpdir/propagated/FAQ-and-Troubleshooting.md"
+printf 'ok: source doc edits propagate to Installation and FAQ wiki pages\n'
+
+# 6. Checksum verification snippet stops extraction and execution on bad SHA256.
+install_dir="$tmpdir/install_check"
+mkdir -p "$install_dir"
+snippet_file="$tmpdir/install.sh"
+awk '
+  /^```sh$/ { in_sh = 1; buf = ""; next }
+  in_sh && /^```$/ {
+    in_sh = 0
+    if (buf ~ /sha256sum -c SHA256SUMS/) { print buf; exit }
+    next
+  }
+  in_sh { buf = buf $0 "\n" }
+' "$out1/Installation-and-Releases.md" >"$snippet_file"
+[ -s "$snippet_file" ]
+
+printf '#!/usr/bin/env sh\ntouch ran\n' >"$install_dir/crust"
+chmod +x "$install_dir/crust"
+tar -C "$install_dir" -czf "$install_dir/crust-linux-x86_64.tar.gz" crust
+rm -f "$install_dir/crust" "$install_dir/ran"
+printf '0000000000000000000000000000000000000000000000000000000000000000  crust-linux-x86_64.tar.gz\n' >"$install_dir/SHA256SUMS"
+if (cd "$install_dir" && sh "$snippet_file" 2>/dev/null); then
+  printf 'test-build-wiki: expected checksum failure to abort install snippet\n' >&2
+  exit 1
+fi
+if [ -e "$install_dir/crust" ] || [ -e "$install_dir/ran" ]; then
+  printf 'test-build-wiki: corrupted archive was extracted or executed\n' >&2
+  exit 1
+fi
+(cd "$install_dir" && sha256sum crust-linux-x86_64.tar.gz >SHA256SUMS && sh "$snippet_file")
+[ -e "$install_dir/ran" ]
+printf 'ok: install snippet aborts on checksum mismatch and succeeds when valid\n'
+
+# 7. Offline tests for scripts/publish-wiki error classification, ref/freshness guards, and happy path.
+fake_bin="$tmpdir/fake_bin"
+mkdir -p "$fake_bin"
+git_log="$tmpdir/git.log"
+cat >"$fake_bin/git" <<'GITSTUB'
+#!/usr/bin/env bash
+set -euo pipefail
+while [ "${1:-}" = "-c" ]; do
+  shift 2
+done
+cmd=${1:-}
+shift || true
+printf '%s %s\n' "$cmd" "$*" >>"$GIT_LOG"
+case "$cmd" in
+  ls-remote)
+    printf '%s\trefs/heads/main\n' "${GIT_MAIN_SHA:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}"
+    ;;
+  clone)
+    case "${GIT_CLONE_MODE:-ok}" in
+      ok)
+        dest=${*: -1}
+        mkdir -p "$dest"
+        printf '# Old Wiki\n' >"$dest/Home.md"
+        ;;
+      missing)
+        printf 'remote: Repository not found.\n' >&2
+        printf "fatal: repository 'https://github.com/LesserLasagna/Crust.wiki.git/' not found\n" >&2
+        exit 128
+        ;;
+      auth)
+        printf 'remote: Invalid username or token.\n' >&2
+        printf 'fatal: Authentication failed for repo (returned error: 403)\n' >&2
+        exit 128
+        ;;
+      server)
+        printf 'fatal: unable to access repo: The requested URL returned error: 503\n' >&2
+        exit 128
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
+    ;;
+  status)
+    if [ "${GIT_DIRTY:-1}" = "1" ]; then
+      printf ' M Home.md\n'
+    fi
+    ;;
+  config|add|commit|push)
+    ;;
+  *)
+    printf 'unexpected git subcommand: %s\n' "$cmd" >&2
+    exit 1
+    ;;
+esac
+GITSTUB
+chmod +x "$fake_bin/git"
+
+# 7a. Non-main ref rejected even on workflow_dispatch.
+: >"$git_log"
+if GH_TOKEN=tok REPO=LesserLasagna/Crust EVENT_NAME=workflow_dispatch \
+  SOURCE_REF=refs/heads/feat/other SOURCE_SHA=1111111111111111111111111111111111111111 \
+  GIT_BIN="$fake_bin/git" GIT_LOG="$git_log" \
+  "$top/scripts/publish-wiki" 2>/dev/null; then
+  printf 'test-build-wiki: expected publish-wiki failure on non-main ref\n' >&2
+  exit 1
+fi
+[ ! -s "$git_log" ]
+
+# 7b. Superseded commit SHA skips without cloning or pushing.
+: >"$git_log"
+stale_out=$(GH_TOKEN=tok REPO=LesserLasagna/Crust EVENT_NAME=push \
+  SOURCE_REF=refs/heads/main SOURCE_SHA=1111111111111111111111111111111111111111 \
+  GIT_MAIN_SHA=2222222222222222222222222222222222222222 \
+  GIT_BIN="$fake_bin/git" GIT_LOG="$git_log" \
+  "$top/scripts/publish-wiki")
+[[ $stale_out == *'superseded'* ]]
+! grep -q '^clone ' "$git_log" || { printf 'unexpected clone on superseded SHA\n' >&2; exit 1; }
+
+# 7c. Confirmed uninitialized Wiki skips cleanly on push, fails on workflow_dispatch.
+: >"$git_log"
+miss_out=$(GH_TOKEN=tok REPO=LesserLasagna/Crust EVENT_NAME=push \
+  SOURCE_REF=refs/heads/main SOURCE_SHA=2222222222222222222222222222222222222222 \
+  GIT_MAIN_SHA=2222222222222222222222222222222222222222 \
+  GIT_CLONE_MODE=missing GIT_BIN="$fake_bin/git" GIT_LOG="$git_log" \
+  "$top/scripts/publish-wiki")
+[[ $miss_out == *'::notice::GitHub Wiki repository'* ]]
+if GH_TOKEN=tok REPO=LesserLasagna/Crust EVENT_NAME=workflow_dispatch \
+  SOURCE_REF=refs/heads/main SOURCE_SHA=2222222222222222222222222222222222222222 \
+  GIT_MAIN_SHA=2222222222222222222222222222222222222222 \
+  GIT_CLONE_MODE=missing GIT_BIN="$fake_bin/git" GIT_LOG="$git_log" \
+  "$top/scripts/publish-wiki" 2>/dev/null; then
+  printf 'test-build-wiki: expected workflow_dispatch failure when wiki is uninitialized\n' >&2
+  exit 1
+fi
+
+# 7d. Auth and 5xx server failures fail loudly even on push.
+for fail_mode in auth server; do
+  if GH_TOKEN=tok REPO=LesserLasagna/Crust EVENT_NAME=push \
+    SOURCE_REF=refs/heads/main SOURCE_SHA=2222222222222222222222222222222222222222 \
+    GIT_MAIN_SHA=2222222222222222222222222222222222222222 \
+    GIT_CLONE_MODE="$fail_mode" GIT_BIN="$fake_bin/git" GIT_LOG="$git_log" \
+    "$top/scripts/publish-wiki" 2>/dev/null; then
+    printf 'test-build-wiki: expected push failure for clone mode %s\n' "$fail_mode" >&2
+    exit 1
+  fi
+done
+
+# 7e. Happy path commits and pushes generated docs.
+: >"$git_log"
+GH_TOKEN=tok REPO=LesserLasagna/Crust EVENT_NAME=push \
+  SOURCE_REF=refs/heads/main SOURCE_SHA=2222222222222222222222222222222222222222 \
+  GIT_MAIN_SHA=2222222222222222222222222222222222222222 \
+  GIT_CLONE_MODE=ok GIT_DIRTY=1 GIT_BIN="$fake_bin/git" GIT_LOG="$git_log" \
+  "$top/scripts/publish-wiki"
+grep -q '^commit .*2222222' "$git_log"
+grep -q '^push origin HEAD$' "$git_log"
+printf 'ok: publish-wiki guards non-main refs, superseded SHAs, auth/5xx errors, and pushes diffs\n'
+
 printf 'test-build-wiki: all passed\n'
