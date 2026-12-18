@@ -49,7 +49,10 @@ blueprint:
     implement:
       worker: implementer
       inputs: Approved OpenSpec change/specs and work-item acceptance criteria.
-      outputs: Feature branch commits, unit/integration tests, and passing gate output.
+      outputs: >-
+        Feature branch commits implementing the 7-step Core+CLI-first order
+        (Core+CLI TDD -> Desktop TDD -> WebAssembly TDD/build -> E2E & just gate
+        -> Docs -> Auto-Wiki), skipping only justified surface exceptions.
       prompt: file: stages/implement.md
       to: score
 
