@@ -153,29 +153,38 @@ access, and an explicit container preflight so these observed failures are not
 hidden by a successful review summary. A standalone check still does not replace
 the current-head published code/security result.
 
-Use an exact-head immediate squash merge through GitHub's normal protection.
-If main moved, integrate origin/main in the isolated feature branch, rerun
-validation and review, and retry within the budget. Never force-push or invoke
-admin/bypass options.
+Deliver each verified PR head through a locally built two-parent merge commit
+(exact verified head tree on top of the verified `origin/main` base SHA) pushed
+without force to `refs/heads/main` only. Because GitHub's PR merge API pins only
+the head SHA and cannot prevent a concurrent retarget race, the non-force
+`refs/heads/main` update is the compare-and-swap destination guarantee: it can
+modify only `refs/heads/main` and is rejected whenever `main` moved.
 
-External waits also watch for base movement and return to bounded refresh. If
-the forge cannot guarantee the checked destination at merge time, the
-controller fails closed. Recovery and terminal verification share the same
-complete PR-ownership check; metadata recovery compares exact blob bytes and
-tree-entry mode rather than normalized text.
+The controller's ruleset `ALWAYS` bypass is verified explicitly by online
+readiness across all paginated branch rules, every active ruleset restricting a
+two-parent ref update (including `pull_request`, `required_linear_history`, and
+`required_status_checks`), and classic `branchProtectionRules`. Before pushing,
+the controller enforces every PR requirement itself, including current-head CI,
+resolved threads, `main`-bound Droid code/security review for the exact base SHA,
+and every required PR approval (human count, Code Owners, last-push approval,
+and required reviewers); it never bypasses required checks, reviews, or
+approvals and never force-pushes.
 
-The current GitHub adapter pins only the head, not the destination. Automatic
-merge requests therefore remain blocked even after quality and review pass.
-Already merged PRs remain recoverable through exact-head, main-target and
-merge-ancestry readback. A pre-merge read followed by a post-merge check is not
-an atomic destination guarantee and must not enable automatic merging.
+If `main` moves during waits, preparation, or push (including server-side stale
+ref rejections), the controller integrates `origin/main` in the isolated feature
+branch, reruns validation and review, and retries within the bounded budget.
+Controller cancellation and total-budget exhaustion propagate promptly during
+merged readback. Already merged PRs remain recoverable through exact-head,
+main-target, and merge-ancestry readback. Recovery and terminal verification
+share the same complete PR-ownership check; metadata recovery compares exact
+blob bytes and tree-entry mode rather than normalized text.
 
 After merge readback, create or reuse a metadata-only PR from current main to
 mark the work-item done. Validate and review that PR under the same protected
-delivery rules. Only its verified merge permits stage:done and issue closure.
-This second PR costs another gate/review cycle, but avoids a direct main push or
-premature done metadata. If it stalls, report "code merged; finalization pending"
-and recover it without reimplementing the feature.
+atomic delivery rules. Only its verified merge permits stage:done and issue
+closure. This second PR costs another gate/review cycle, but avoids unreviewed
+metadata changes or premature done state. If it stalls, report "code merged;
+finalization pending" and recover it without reimplementing the feature.
 
 ### 6. Validate credentials before admission mutations
 

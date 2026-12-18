@@ -134,7 +134,7 @@ Before merging a delivery or metadata PR, the controller SHALL require a complet
 - THEN the old review is rejected and a new automatic review must complete
 
 ### Requirement: Protected Automatic Delivery
-For explicitly authorized work, the controller SHALL merge a ready PR only after current-head gate, scorer, and Droid evidence pass and GitHub's protection permits the exact head to merge. It SHALL not push directly to main, force-update published branches, bypass protection, or treat unavailable downstream CI as successful delivery.
+For explicitly authorized work, the controller SHALL deliver a ready PR only after current-head gate, scorer, Droid review, resolved-thread, and required PR approval evidence pass for the exact head and `main` base, pushing a locally built merge commit without force to `refs/heads/main` via a verified controller bypass. It SHALL not force-push, bypass required checks, reviews, or approvals, touch other branches, or treat unavailable CI as success.
 
 #### Scenario: Merge the verified current head
 - GIVEN a non-draft PR with passing evidence, resolved findings, and satisfied branch protection
@@ -262,7 +262,7 @@ Review SHALL reject open or malformed findings, accept historical entries only w
 - THEN the unrelated local action path is rejected
 
 ### Requirement: Race-Safe Delivery and Exact Metadata Recovery
-Delivery SHALL detect main movement during external waits and use bounded refresh. Before merge, it SHALL verify the destination and exact head, then deliver through a locally built merge commit of the verified head tree, pushed without force to `refs/heads/main` only; a rejected or unverifiable update SHALL fail closed. Recovery and terminal checks SHALL share the same ownership and ambiguity validation. Metadata recovery SHALL verify exact blob bytes and unchanged tree-entry mode.
+Delivery SHALL handle main movement across waits, preparation, and stale-ref push rejections via bounded refresh. It SHALL bind review evidence to `main` and `baseRefOid`, enforce required PR approvals, and push a non-force local merge commit to `refs/heads/main` only, failing closed on rejection and propagating cancellation or budget exhaustion during readback. Recovery and terminal checks SHALL share ownership checks and verify exact metadata bytes and mode.
 
 #### Scenario: Main advances while review evidence is pending
 - GIVEN required review or CI evidence is pending and main advances
@@ -281,11 +281,21 @@ Delivery SHALL detect main movement during external waits and use bounded refres
 - AND the non-force update touches only `refs/heads/main`, so no other branch is modified
 - AND delivery stops with a reconciliation error when the PR merged readback stays unverified
 
+#### Scenario: Required PR approvals block direct delivery even with controller bypass
+- GIVEN a ruleset or classic branch protection rule requires human, Code Owner, or last-push PR approval and the controller holds an `ALWAYS` bypass
+- WHEN automated checks and Droid review pass without the required approval
+- THEN delivery refuses to update `refs/heads/main` and leaves `main` unchanged
+
+#### Scenario: Review evidence for a non-main base cannot be reused after retargeting
+- GIVEN a PR temporarily targets a non-`main` branch with valid review evidence for that base
+- WHEN the PR returns to `main` before final readback without fresh `main`-based review evidence
+- THEN delivery rejects the non-`main` evidence and does not update `refs/heads/main`
+
 #### Scenario: Merge readiness requires a verified atomic destination guarantee
-- GIVEN the online readiness assessment inspects the rules protecting main
-- WHEN an active pull-request rule would reject a direct ref update by the controller identity
+- GIVEN the online readiness assessment inspects all paginated branch rules, active rulesets, and classic branch protection rules protecting main
+- WHEN any active rule restricting a two-parent `refs/heads/main` ref update (such as `pull_request`, `required_linear_history`, or `required_status_checks`) or classic protection denies the controller identity
 - THEN readiness reports the atomic-merge-destination check as blocked with remediation
-- AND it reports passed only when real remote evidence shows the identity may update `refs/heads/main`
+- AND it reports passed only when real schema-valid remote evidence shows the identity may update `refs/heads/main`
 
 #### Scenario: Separately merged PRs are recovered without automatic merging
 - GIVEN automatic delivery is unavailable or a merge was separately authorized

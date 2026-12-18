@@ -12,7 +12,22 @@ import uuid
 from .contract import read_contract
 from .process import run
 from .forge import completed_review, Forge
-from .protection import required_checks
+from .protection import (NON_BLOCKING_PUSH_RULES, classic_blocks_direct_push,
+                         matching_classic_rules, required_checks)
+
+
+ATOMIC_DESTINATION_QUERY = (
+    "query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){"
+    "rulesets(first:50,includeParents:true){pageInfo{hasNextPage}nodes{databaseId enforcement "
+    "bypassActors(first:50){pageInfo{hasNextPage}nodes{bypassMode organizationAdmin "
+    "repositoryRoleName repositoryRoleDatabaseId deployKey enterpriseOwner enterpriseRole "
+    "actor{__typename ... on Team{slug organization{login}} ... on App{slug name} "
+    "... on User{login}}}}}}"
+    "branchProtectionRules(first:50){pageInfo{hasNextPage}nodes{pattern isAdminEnforced "
+    "requiresLinearHistory requiresApprovingReviews requiredApprovingReviewCount "
+    "requiresCodeOwnerReviews requireLastPushApproval restrictsPushes requiresStatusChecks "
+    "requiresCommitSignatures requiresConversationResolution requiresDeployments "
+    "matchingRefs(first:100){pageInfo{hasNextPage}nodes{name}}}}}}")
 from .quality import SECRETS, remove_owned_build, remove_owned_containers, volume_names
 from .worker import ROOT
 
@@ -204,8 +219,8 @@ def online(report, contract):
         value, _ = forge.capabilities()
         if value.get("allow_squash_merge") is not True:
             raise ValueError("protected squash unavailable")
-        required_checks(forge.api("rules/branches/main"))
-        return "Protected immediate squash with up-to-date gate and resolved threads verified; queued auto-merge not required."
+        required_checks(forge.api_paginated("rules/branches/main"))
+        return "Protected immediate delivery with up-to-date gate and resolved threads verified; queued auto-merge not required."
 
     def atomic_destination():
         """Delivery updates refs/heads/main directly, so the controller identity must be allowed to."""
@@ -213,47 +228,71 @@ def online(report, contract):
         if not login or login == "github-actions[bot]":
             raise ValueError("effective user identity unavailable")
         owner, repo = contract["repository"].split("/")
-        rules = forge.api("rules/branches/main")
-        if not isinstance(rules, list):
-            raise ValueError("branch rules readback unavailable")
-        if any(rule.get("type") == "pull_request" and not rule.get("ruleset_id") for rule in rules):
-            raise ValueError("classic pull-request protection has no verifiable bypass evidence")
-        ids = sorted({rule["ruleset_id"] for rule in rules
-                      if rule.get("type") == "pull_request" and rule.get("ruleset_id")})
-        if not ids:
-            return "No pull-request rule restricts the atomic main ref update."
-        query = ("query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){rulesets("
-                 "first:50,includeParents:true){nodes{databaseId enforcement bypassActors(first:50){"
-                 "nodes{bypassMode actor{__typename ... on RepositoryRole{name} ... on Team{slug} "
-                 "... on Integration{name}}}}}}}}}")
-        value = forge.read("api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}",
-                           "-f", f"repo={repo}")
-        nodes = value["data"]["repository"]["rulesets"]["nodes"]
-        if len(nodes) >= 50:
+        rules = forge.api_paginated("rules/branches/main")
+        blocking = [rule for rule in rules if rule.get("type") not in NON_BLOCKING_PUSH_RULES]
+        if any(not isinstance(rule.get("ruleset_id"), int) or isinstance(rule.get("ruleset_id"), bool)
+               for rule in blocking):
+            raise ValueError("unidentified branch rule has no verifiable bypass evidence")
+        ids = sorted({rule["ruleset_id"] for rule in blocking})
+        value = forge.read("api", "graphql", "-f", f"query={ATOMIC_DESTINATION_QUERY}",
+                           "-f", f"owner={owner}", "-f", f"repo={repo}")
+        repository = value["data"]["repository"]
+        rulesets_conn = repository["rulesets"]
+        if rulesets_conn.get("pageInfo", {}).get("hasNextPage") is not False:
             raise ValueError("ruleset bypass readback exceeds its bound")
-        by_id = {node.get("databaseId"): node for node in nodes}
+        by_id = {node.get("databaseId"): node for node in rulesets_conn["nodes"]}
         resolved = {}
 
-        def identity_matches(actor):
-            kind = actor.get("__typename")
-            if kind == "OrganizationAdmin":
-                membership = forge.api(f"orgs/{owner}/memberships/{login}")
+        def repo_permission():
+            if "permission" not in resolved:
+                resolved["permission"] = forge.api(f"collaborators/{login}/permission")
+            return resolved["permission"]
+
+        for rule in matching_classic_rules(repository["branchProtectionRules"], "main"):
+            if not classic_blocks_direct_push(rule):
+                continue
+            if rule.get("isAdminEnforced") is not False:
+                raise ValueError("classic branch protection disallows direct ref updates")
+            perm = repo_permission()
+            if perm.get("permission") != "admin" and str(perm.get("role_name", "")).lower() != "admin":
+                raise ValueError("controller identity lacks admin bypass for classic branch protection")
+
+        def identity_matches(entry):
+            if entry.get("organizationAdmin") is True:
+                try:
+                    membership = forge.read("api", f"orgs/{owner}/memberships/{login}")
+                except ValueError:
+                    return False
                 return membership.get("role") == "admin" and membership.get("state") == "active"
-            if kind == "RepositoryRole":
-                if "role" not in resolved:
-                    resolved["role"] = forge.api(f"collaborators/{login}/permission").get("role_name", "")
-                return bool(resolved["role"]) and resolved["role"].lower() == str(
-                    actor.get("name", "")).lower()
+            role_name = entry.get("repositoryRoleName")
+            if role_name:
+                role = str(repo_permission().get("role_name", "")).lower()
+                expected = str(role_name).lower()
+                return bool(role) and (role == expected or (role == "admin" and expected == "repository admin"))
+            actor = entry.get("actor") or {}
+            kind = actor.get("__typename")
+            if kind == "User":
+                return actor.get("login") == login
             if kind == "Team":
+                actor_org = (actor.get("organization") or {}).get("login")
+                if actor_org and actor_org != owner:
+                    return False
                 if "teams" not in resolved:
-                    resolved["teams"] = forge.read("api", "user/teams")
+                    resolved["teams"] = forge.read_paginated("user/teams")
                 return any(team.get("slug") == actor.get("slug")
                            and team.get("organization", {}).get("login") == owner
                            for team in resolved["teams"])
-            if kind == "Integration":
+            if kind == "App":
                 if "app" not in resolved:
-                    resolved["app"] = forge.read("api", "app")
-                return actor.get("name") in (resolved["app"].get("slug"), resolved["app"].get("name"))
+                    try:
+                        resolved["app"] = forge.read("api", "app")
+                    except ValueError:
+                        resolved["app"] = None
+                app = resolved["app"]
+                if not app:
+                    return False
+                return (bool(actor.get("slug")) and actor.get("slug") == app.get("slug")) or (
+                    bool(actor.get("name")) and actor.get("name") == app.get("name"))
             return False
 
         for ruleset_id in ids:
@@ -262,12 +301,16 @@ def online(report, contract):
                 raise ValueError("ruleset bypass readback unavailable")
             if node.get("enforcement") != "ACTIVE":
                 continue
-            bypass = node.get("bypassActors", {}).get("nodes", [])
-            if not any(entry.get("bypassMode") == "ALWAYS" and identity_matches(entry.get("actor") or {})
-                       for entry in bypass):
-                raise ValueError("controller identity cannot bypass an active pull-request ruleset")
-        return ("Controller identity may update refs/heads/main under every active pull-request "
-                "ruleset; the atomic destination guarantee is available.")
+            bypass_conn = node.get("bypassActors") or {}
+            if bypass_conn.get("pageInfo", {}).get("hasNextPage") is not False:
+                raise ValueError("ruleset bypass actor readback exceeds its bound")
+            if not any(entry.get("bypassMode") == "ALWAYS" and identity_matches(entry)
+                       for entry in bypass_conn.get("nodes", [])):
+                raise ValueError("controller identity cannot bypass an active main-protecting ruleset")
+        if not ids:
+            return "No active ruleset or classic protection blocks the atomic main ref update."
+        return ("Controller identity may update refs/heads/main under every active main-protecting "
+                "ruleset and classic protection rule; the atomic destination guarantee is available.")
 
     def workflows():
         active = {w["path"] for w in forge.api("actions/workflows")["workflows"] if w["state"] == "active"}
@@ -310,7 +353,7 @@ def online(report, contract):
     check("project-access", project, "Grant the effective token access to the configured project.")
     check("branch-protection", protection, "Verify existing protected immediate delivery rules; do not bypass or change them automatically.")
     check("atomic-merge-destination", atomic_destination,
-          "Grant the controller identity an always-bypass on every active pull-request ruleset protecting main.")
+          "Grant the controller identity an always-bypass on every active ruleset and classic protection rule restricting main updates.")
     check("workflow-triggers", workflows, "Enable required workflows and ensure review runs on synchronize.")
     check("review-evidence", reviews, "Verify a real current-head code/security completion, not a skipped green job.")
     check("key-presence", key_presence, "Configure the Factory key using the protected secret UI.")
