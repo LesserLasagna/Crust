@@ -72,7 +72,14 @@ to its internal worker-facing alias, enforces a short pre-authentication timeout
 and bounded connection slots, rejects `CONNECT` to non-allowlisted hosts,
 rejects unsupported HTTP `Upgrade` requests (`501`), handles `Expect: 100-continue`,
 caps aggregate fixed-length and chunked request bodies, and requires the verified
-per-run session token before dialing or writing upstream. Workers join only the
+per-run session token before dialing or writing upstream. A persistent upstream
+connection that closes while idle is retired before the next request is read and
+re-dialed lazily, so a worker request is never written into a dead connection and
+no already-written request bytes are ever replayed. The broker entry point takes
+its bind alias, port, and readiness marker from controller-provided settings only.
+Readiness skips the topology probe entirely when the trusted-image pin check
+blocked, and host-address discovery honors the run budget and cancellation.
+Workers join only the
 host-isolated internal network (no direct external or host-service egress),
 receive `HTTPS_PROXY`/`HTTP_PROXY`, the public ephemeral CA
 (`NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE`), and the disposable session token

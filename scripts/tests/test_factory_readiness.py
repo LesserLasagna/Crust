@@ -43,7 +43,9 @@ class FactoryReadinessTests(unittest.TestCase):
     def write_fake_docker(self, calls_path=None, allow_image_inspect=False, smoke_output=None, smoke_fail=False):
         script = self.bin / "docker"
         script.write_text(f"""#!/usr/bin/env python3
-import json, os, pathlib, sys, uuid
+import pathlib, sys
+sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
+import fake_broker_docker as fb
 root = pathlib.Path({str(self.bin)!r})
 args = sys.argv[1:]
 calls = {str(calls_path) if calls_path else ''!r}
@@ -51,113 +53,30 @@ if calls:
     with open(calls, 'a') as stream:
         stream.write('\\n'.join(args) + '\\n--\\n')
 mode = (root/'broker-mode').read_text().strip() if (root/'broker-mode').exists() else ''
-cfile = root/'containers.json'
-nfile = root/'networks.json'
-def load_map(p):
-    return json.loads(p.read_text()) if p.exists() else {{}}
-def save_map(p, d):
-    p.write_text(json.dumps(d))
-def label_of(argv):
-    for i, a in enumerate(argv):
-        if a == '--label' and i + 1 < len(argv) and argv[i + 1].startswith('crust.factory.run='):
-            return argv[i + 1]
-    return ''
 if args[:2] == ['image', 'inspect'] and {bool(allow_image_inspect)!r}:
     sys.exit(0)
 if '--mount' in args and any('target=/pki' in a for a in args):
-    mounts = [args[i+1] for i, a in enumerate(args) if a == '--mount']
-    pm = next(m for m in mounts if 'target=/pki' in m)
-    pki = pathlib.Path(pm.split('source=', 1)[1].split(',', 1)[0])
-    (pki/'ca.pem').write_text('fake-ca-cert\\n')
-    (pki/'server.key').write_text('fake-server-key\\n')
-    (pki/'server.pem').write_text('fake-server-cert\\n')
-    sys.exit(0)
+    sys.exit(fb.handle_pki_mint(args))
 if args[:2] == ['network', 'create']:
-    if mode == 'net-fail':
-        sys.exit(1)
-    nets = load_map(nfile)
-    nid = uuid.uuid4().hex[:12]
-    nets[nid] = {{'name': args[-1], 'label': label_of(args)}}
-    save_map(nfile, nets)
-    print(nid)
-    sys.exit(0)
+    sys.exit(fb.handle_network_create(root, args, fail=(mode == 'net-fail')))
 if args[:2] == ['network', 'inspect']:
-    if args[-1] == 'bridge':
-        print(json.dumps([{{'IPAM': {{'Config': [{{'Gateway': '172.17.0.1'}}]}}}}]))
-    elif mode == 'not-internal':
-        print(json.dumps([{{'Internal': False, 'EnableIPv6': False, 'Options': {{'com.docker.network.bridge.inhibit_ipv4': 'true'}}, 'IPAM': {{'Config': []}}}}]))
-    elif mode == 'host-exposed':
-        print(json.dumps([{{'Internal': True, 'EnableIPv6': False, 'Options': {{}}, 'IPAM': {{'Config': []}}}}]))
-    elif mode == 'has-gateway':
-        print(json.dumps([{{'Internal': True, 'EnableIPv6': False, 'Options': {{'com.docker.network.bridge.inhibit_ipv4': 'true'}}, 'IPAM': {{'Config': [{{'Gateway': '172.25.0.1'}}]}}}}]))
-    else:
-        print(json.dumps([{{'Internal': True, 'EnableIPv6': False, 'Options': {{'com.docker.network.bridge.inhibit_ipv4': 'true'}}, 'IPAM': {{'Config': [{{'Subnet': '172.30.0.0/16'}}]}}}}]))
-    sys.exit(0)
+    sys.exit(fb.handle_network_inspect(args, mode=mode))
 if args[:2] == ['network', 'ls']:
-    flt = args[args.index('--filter')+1] if '--filter' in args else ''
-    lbl = flt[6:] if flt.startswith('label=') else ''
-    for nid, info in load_map(nfile).items():
-        if not lbl or info.get('label') == lbl:
-            print(nid)
-    sys.exit(0)
+    sys.exit(fb.handle_network_ls(root, args))
 if args[:2] == ['network', 'connect']:
-    net_name, cname = args[-2], args[-1]
-    ctrs = load_map(cfile)
-    for info in ctrs.values():
-        if info.get('name') == cname and net_name not in info['networks']:
-            info['networks'].append(net_name)
-    save_map(cfile, ctrs)
-    sys.exit(0)
+    sys.exit(fb.handle_network_connect(root, args))
 if args[:2] == ['network', 'rm']:
-    if mode == 'net-rm-fail':
-        sys.exit(1)
-    target = args[2]
-    nets = load_map(nfile)
-    nid = target if target in nets else next((k for k, v in nets.items() if v['name'] == target), None)
-    if nid is None:
-        sys.exit(1)
-    net_name = nets[nid]['name']
-    if any(net_name in info.get('networks', []) for info in load_map(cfile).values()):
-        sys.exit(1)
-    del nets[nid]
-    save_map(nfile, nets)
-    sys.exit(0)
+    sys.exit(fb.handle_network_rm(root, args, fail=(mode == 'net-rm-fail')))
 if args and args[0] == 'create':
-    mounts = [args[i+1] for i, a in enumerate(args) if a == '--mount']
-    sm = next((m for m in mounts if 'target=/run/factory-broker-state' in m), '')
-    sd = sm.split('source=', 1)[1].split(',', 1)[0] if sm else ''
-    cname = args[args.index('--name')+1]
-    (root/('state-' + cname)).write_text(sd)
-    if mode == 'create-fail':
-        sys.exit(1)
-    ctrs = load_map(cfile)
-    cid = uuid.uuid4().hex[:12]
-    ctrs[cid] = {{'name': cname, 'label': label_of(args), 'networks': []}}
-    save_map(cfile, ctrs)
-    print(cid)
-    sys.exit(0)
+    sys.exit(fb.handle_broker_create(root, args, fail=(mode == 'create-fail')))
 if args and args[0] == 'start':
-    if mode == 'start-fail':
-        sys.exit(1)
-    sf = root/('state-' + args[1])
-    if sf.exists() and sf.read_text():
-        (pathlib.Path(sf.read_text())/'ready').write_text('ready\\n')
-    sys.exit(0)
+    sys.exit(fb.handle_broker_start(root, args, fail=(mode == 'start-fail')))
 if args[:1] == ['ps']:
-    flt = args[args.index('--filter')+1] if '--filter' in args else ''
-    lbl = flt[6:] if flt.startswith('label=') else ''
-    for cid, info in load_map(cfile).items():
-        if not lbl or info.get('label') == lbl:
-            print(cid)
+    for cid in fb.list_containers(root, args):
+        print(cid)
     sys.exit(0)
 if args[:2] == ['rm', '--force']:
-    targets = [a for a in args[1:] if not a.startswith('-')]
-    ctrs = load_map(cfile)
-    for k in list(ctrs):
-        if k in targets or ctrs[k].get('name') in targets:
-            del ctrs[k]
-    save_map(cfile, ctrs)
-    sys.exit(0)
+    sys.exit(fb.remove_containers(root, args))
 if '--name' in args and args[args.index('--name')+1].startswith('crust-factory-broker-probe-'):
     if mode == 'probe-fail':
         sys.exit(5)
@@ -285,12 +204,19 @@ sys.exit(99)
                      self.tree / ".devcontainer/compose.yaml",
                      self.tree / "factory/runners/rust-devcontainer.yaml"):
             path.write_text(path.read_text().replace(old, "a" * 64))
+        calls = self.bin / "docker-diff-image-calls"
+        self.write_fake_docker(calls_path=calls)
         self.env.pop("FACTORY_PREFLIGHT_CMD")
         result = self.readiness("--offline")
         checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
         self.assertEqual(checks["manifest"]["state"], "passed")
         self.assertEqual(checks["preflight"]["state"], "blocked")
         self.assertIn("image", checks["preflight"]["evidence"])
+        self.assertEqual(checks["worker-inference-isolation"]["state"], "not-run")
+        logged = calls.read_text() if calls.exists() else ""
+        self.assertNotIn("target=/pki", logged)
+        self.assertNotIn("network\ncreate", logged)
+        self.assertNotIn("crust-factory-broker-", logged)
 
     def uses_the_pinned_openspec_image_for_readiness_fallback(self):
         self.env.pop("FACTORY_OPENSPEC_BIN")

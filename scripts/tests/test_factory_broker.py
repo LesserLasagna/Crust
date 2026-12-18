@@ -132,6 +132,15 @@ class _UpstreamHandler(socketserver.BaseRequestHandler):
                         b"Transfer-Encoding: chunked\r\n\r\n"
                         + f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n0\r\n\r\n"
                     )
+                elif path == "/close-after-response":
+                    payload = json.dumps({"ok": True, "path": path, "len": len(body)}).encode("utf-8")
+                    tls.sendall(
+                        f"HTTP/1.1 200 OK\r\n"
+                        f"Content-Length: {len(payload)}\r\n"
+                        f"\r\n".encode("ascii") + payload
+                    )
+                    tls.close()
+                    return
                 else:
                     payload = json.dumps({"ok": True, "path": path, "len": len(body)}).encode("utf-8")
                     tls.sendall(
@@ -173,10 +182,12 @@ class FactoryBrokerTests(unittest.TestCase):
         self.session_token = "fk-session-" + "1" * 24
         self.upstream_key = "fk-upstream-" + "9" * 24
         self.broker_ca, self.broker_cert, self.broker_key = mint_pki(
-            self.root / "broker-pki", "pinned-image@sha256:fixture", docker=str(self.fake_docker)
+            self.root / "broker-pki", "pinned-image@sha256:fixture",
+            docker=str(self.fake_docker), owner="b" * 32,
         )
         self.up_ca, self.up_cert, self.up_key = mint_pki(
-            self.root / "upstream-pki", "pinned-image@sha256:fixture", docker=str(self.fake_docker)
+            self.root / "upstream-pki", "pinned-image@sha256:fixture",
+            docker=str(self.fake_docker), owner="e" * 32,
         )
         self.upstream = _UpstreamServer(self.up_cert, self.up_key, self.upstream_key)
         self.up_thread = threading.Thread(target=self.upstream.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
@@ -231,7 +242,7 @@ class FactoryBrokerTests(unittest.TestCase):
         sub = self.root / "pki-check-bin"
         sub.mkdir()
         fake = _write_pki_docker_fake(sub)
-        ca, cert, key = mint_pki(pki_dir, "pinned-image@sha256:abc", docker=str(fake))
+        ca, cert, key = mint_pki(pki_dir, "pinned-image@sha256:abc", docker=str(fake), owner="f" * 32)
         self.assertTrue(ca.is_file())
         self.assertTrue(cert.is_file())
         self.assertTrue(key.is_file())
@@ -252,7 +263,7 @@ class FactoryBrokerTests(unittest.TestCase):
         fail_dir.mkdir()
         failing_fake = _write_pki_docker_fake(fail_dir, fail_on_call=1)
         with self.assertRaises(ValueError):
-            mint_pki(self.root / "fail-pki", "pinned-image@sha256:abc", docker=str(failing_fake))
+            mint_pki(self.root / "fail-pki", "pinned-image@sha256:abc", docker=str(failing_fake), owner="d" * 32)
         self.assertFalse((self.root / "fail-pki" / "ca.key").exists())
         fail_calls = [json.loads(line) for line in (fail_dir / "pki-calls.jsonl").read_text().splitlines()]
         self.assertTrue(any(c[:1] == ["ps"] for c in fail_calls))
@@ -487,6 +498,84 @@ class FactoryBrokerTests(unittest.TestCase):
                     reader.read_exact(2)
                 self.assertEqual(len(b"".join(parts)), 2048)
 
+        # Controlled reader: the relay must forward each source chunk in bounded slices,
+        # never requesting or buffering the whole chunk before writing any payload.
+        class ControlledReader:
+            def __init__(self, wire):
+                self.wire = bytearray(wire)
+                self.max_requested = 0
+
+            def read_line(self, max_len=broker_server.MAX_HEADER_BYTES):
+                idx = self.wire.find(b"\r\n")
+                if idx == -1:
+                    raise AssertionError("controlled wire missing line terminator")
+                line = bytes(self.wire[:idx])
+                del self.wire[: idx + 2]
+                return line
+
+            def read_some(self, limit):
+                self.max_requested = max(self.max_requested, limit)
+                if not self.wire:
+                    return b""
+                data = bytes(self.wire[:limit])
+                del self.wire[:limit]
+                return data
+
+            def read_exact(self, count):
+                data = bytes(self.wire[:count])
+                del self.wire[:count]
+                return data
+
+        class RecordingWriter:
+            def __init__(self):
+                self.writes = []
+
+            def sendall(self, data):
+                self.writes.append(bytes(data))
+
+        payload = b"Z" * 600
+        wire = f"{len(payload):x}\r\n".encode("ascii") + payload + b"\r\n0\r\n\r\n"
+        controlled = ControlledReader(wire)
+        sink = RecordingWriter()
+        with patch.object(broker_server, "CHUNK_SLICE_BYTES", 256):
+            broker_server.relay_chunked(controlled, sink, max_bytes=1024)
+        self.assertLessEqual(controlled.max_requested, 256)
+        self.assertEqual(sink.writes[0], b"100\r\n" + b"Z" * 256 + b"\r\n")
+        self.assertEqual(sink.writes[-2:], [b"0\r\n", b"\r\n"])
+
+    def reconnects_after_idle_upstream_close_without_replaying_requests(self):
+        with (
+            patch.dict(os.environ, {"SSL_CERT_FILE": str(self.up_ca)}),
+            self._patch_upstream(),
+        ):
+            with self._open_tunnel("api.factory.ai") as tls:
+                reader = broker_server.BufferedReader(tls)
+                tls.sendall(
+                    f"GET /close-after-response HTTP/1.1\r\n"
+                    f"Host: api.factory.ai\r\n"
+                    f"X-Api-Key: {self.session_token}\r\n\r\n".encode("ascii")
+                )
+                start, headers = broker_server.read_http_head(reader)
+                self.assertTrue(start.startswith("HTTP/1.1 200"), start)
+                cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
+                self.assertEqual(json.loads(reader.read_exact(cl))["path"], "/close-after-response")
+                # The upstream closed while idle; the next request must use a fresh connection.
+                tls.sendall(
+                    f"POST /v1/after-idle-close HTTP/1.1\r\n"
+                    f"Host: api.factory.ai\r\n"
+                    f"X-Api-Key: {self.session_token}\r\n"
+                    f"Content-Length: 4\r\n\r\nbody".encode("ascii")
+                )
+                start, headers = broker_server.read_http_head(reader)
+                self.assertTrue(start.startswith("HTTP/1.1 200"), start)
+                cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
+                self.assertEqual(json.loads(reader.read_exact(cl))["len"], 4)
+        # The POST was written exactly once; nothing written before the close was replayed.
+        posts = [item for item in self.upstream.received
+                 if item["start"].startswith("POST /v1/after-idle-close")]
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]["body"], "body")
+
     def enforces_host_isolation_network_policy_bind_host_and_connection_limit(self):
         # _verify_isolated_network rejects ordinary --internal bridges, IPv6, and host gateways.
         bad_payloads = [
@@ -539,20 +628,36 @@ class FactoryBrokerTests(unittest.TestCase):
             self.assertIn("urllib.parse.urlparse(os.environ['HTTPS_PROXY'])", broker.PROBE_SCRIPT)
 
     def cleans_up_interrupted_network_and_container_creates_by_ownership_label(self):
+        other = "9" * 32
+        unrelated_net = {"name": f"crust-factory-net-{other}", "label": f"crust.factory.run={other}"}
+        unrelated_ctr = {"name": f"crust-factory-broker-{other}", "label": f"crust.factory.run={other}"}
+        list_filters = []
+
+        def owner_label(argv):
+            return next(argv[i + 1] for i, a in enumerate(argv) if a == "--label")
+
+        def scoped(argv, items):
+            self.assertIn("--filter", argv, f"unscoped listing in {argv!r}")
+            flt = argv[argv.index("--filter") + 1]
+            self.assertTrue(flt.startswith("label=crust.factory.run="), flt)
+            list_filters.append(flt)
+            label = flt[6:]
+            return [key for key, info in items.items() if info["label"] == label]
+
         # Case 1: network create committed on daemon before client timed out -> close() removes it.
-        created_nets = {}
+        created_nets = {"netother0000": dict(unrelated_net)}
         created_ctrs = {}
 
         def fake_run_net_timeout(argv, **_kwargs):
             if argv[1:3] == ["run", "--rm"]:
                 return 0, ""
             if argv[1:3] == ["network", "create"]:
-                created_nets["abcdef012345"] = argv[-1]
+                created_nets["abcdef012345"] = {"name": argv[-1], "label": owner_label(argv)}
                 raise subprocess.TimeoutExpired(argv, 30)
             if argv[1:3] == ["ps", "--all"]:
-                return 0, "\n".join(created_ctrs)
+                return 0, "\n".join(scoped(argv, created_ctrs))
             if argv[1:3] == ["network", "ls"]:
-                return 0, "\n".join(created_nets)
+                return 0, "\n".join(scoped(argv, created_nets))
             if argv[1:3] == ["network", "rm"]:
                 created_nets.pop(argv[3], None)
                 return 0, ""
@@ -566,33 +671,37 @@ class FactoryBrokerTests(unittest.TestCase):
         ):
             with self.assertRaises(subprocess.TimeoutExpired):
                 inst.start()
-            self.assertTrue(created_nets)
+            self.assertEqual(set(created_nets), {"netother0000", "abcdef012345"})
             inst.close()
-            self.assertEqual(created_nets, {})
+            # The unrelated run's network survives; every listing was owner-scoped.
+            self.assertEqual(created_nets, {"netother0000": unrelated_net})
+            self.assertTrue(list_filters)
+            self.assertEqual(set(list_filters), {f"label=crust.factory.run={'b' * 32}"})
 
         # Case 2: docker create committed on daemon before budget check raised -> close() removes both.
-        created_nets.clear()
-        created_ctrs.clear()
+        created_nets = {"netother0000": dict(unrelated_net)}
+        created_ctrs = {"ctrother00000": dict(unrelated_ctr)}
+        list_filters.clear()
 
         def fake_run_ctr_timeout(argv, **_kwargs):
             if argv[1:3] == ["network", "create"]:
-                created_nets["1234567890ab"] = argv[-1]
+                created_nets["1234567890ab"] = {"name": argv[-1], "label": owner_label(argv)}
                 return 0, ""
             if argv[1:3] == ["network", "inspect"]:
                 return 0, json.dumps([{"Internal": True, "EnableIPv6": False, "Options": {"com.docker.network.bridge.inhibit_ipv4": "true"}, "IPAM": {"Config": []}}])
             if argv[1] == "create":
-                created_ctrs["fedcba987654"] = inst2.container
+                created_ctrs["fedcba987654"] = {"name": inst2.container, "label": owner_label(argv)}
                 raise ValueError("total runtime budget exhausted")
             if argv[1:3] == ["ps", "--all"]:
-                return 0, "\n".join(created_ctrs)
+                return 0, "\n".join(scoped(argv, created_ctrs))
             if argv[1:3] == ["rm", "--force"]:
                 for cid in argv[3:]:
                     created_ctrs.pop(cid, None)
                 return 0, ""
             if argv[1:3] == ["network", "ls"]:
-                return 0, "\n".join(created_nets)
+                return 0, "\n".join(scoped(argv, created_nets))
             if argv[1:3] == ["network", "rm"]:
-                if created_ctrs:
+                if any(key != "ctrother00000" for key in created_ctrs):
                     return 1, "active endpoints"
                 created_nets.pop(argv[3], None)
                 return 0, ""
@@ -606,17 +715,20 @@ class FactoryBrokerTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 inst2.start()
-            self.assertTrue(created_ctrs)
-            self.assertTrue(created_nets)
+            self.assertIn("fedcba987654", created_ctrs)
+            self.assertIn("1234567890ab", created_nets)
             inst2.close()
-            self.assertEqual(created_ctrs, {})
-            self.assertEqual(created_nets, {})
+            # The unrelated run's container and network survive; every listing was owner-scoped.
+            self.assertEqual(created_ctrs, {"ctrother00000": unrelated_ctr})
+            self.assertEqual(created_nets, {"netother0000": unrelated_net})
+            self.assertTrue(list_filters)
+            self.assertEqual(set(list_filters), {f"label=crust.factory.run={'c' * 32}"})
 
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(
         FactoryBrokerTests(name) for name in dir(FactoryBrokerTests)
-        if name.startswith(("mints_", "rejects_", "completes_", "swaps_", "relays_", "enforces_", "cleans_"))
+        if name.startswith(("mints_", "rejects_", "completes_", "swaps_", "relays_", "enforces_", "cleans_", "reconnects_"))
     )
 
 

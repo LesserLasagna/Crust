@@ -12,6 +12,7 @@ upstream key.
 import hmac
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import socketserver
@@ -168,7 +169,7 @@ def normalize_host_header(value):
         raise ProtocolError(400, "Invalid Host header")
     if ":" in host:
         name, port = host.rsplit(":", 1)
-        if port != "443":
+        if port != str(UPSTREAM_PORT):
             raise ProtocolError(403, "Disallowed Host port")
         host = name
     return host.lower().rstrip(".")
@@ -403,6 +404,51 @@ class BrokerHandler(socketserver.BaseRequestHandler):
             raise ProtocolError(502, "Malformed upstream status")
         return resp_start, resp_headers, resp_parts[0], int(resp_parts[1])
 
+    @staticmethod
+    def _close_quietly(sock):
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    @staticmethod
+    def _upstream_idle_readable(upstream, upstream_reader):
+        """True when an idle upstream socket has unread data, close_notify, or EOF."""
+        if upstream_reader.buf or upstream.pending() > 0:
+            return True
+        try:
+            ready, _, _ = select.select([upstream], [], [], 0)
+            return bool(ready)
+        except OSError:
+            return True
+
+    @staticmethod
+    def _relay_request_body(client_reader, upstream, req_mode, req_length):
+        if req_mode == "length":
+            relay_length(client_reader, upstream, req_length)
+        elif req_mode == "chunked":
+            relay_chunked(client_reader, upstream, max_bytes=MAX_BODY_BYTES)
+
+    def _wait_for_next_request(self, tls_client, client_reader, upstream, upstream_reader):
+        """Observe idle upstream closure before accepting the next keep-alive request."""
+        if upstream is None or client_reader.buf or tls_client.pending() > 0:
+            return upstream, upstream_reader
+        if self._upstream_idle_readable(upstream, upstream_reader):
+            self._close_quietly(upstream)
+            return None, None
+        timeout = tls_client.gettimeout()
+        try:
+            readable, _, _ = select.select([tls_client, upstream], [], [], timeout)
+        except OSError:
+            self._close_quietly(upstream)
+            return None, None
+        if not readable:
+            raise socket.timeout("idle tunnel timeout")
+        if upstream in readable:
+            self._close_quietly(upstream)
+            return None, None
+        return upstream, upstream_reader
+
     def _serve_tunnel(self, tls_client, target_host):
         client_reader = BufferedReader(tls_client)
         upstream = None
@@ -410,6 +456,9 @@ class BrokerHandler(socketserver.BaseRequestHandler):
         try:
             while True:
                 try:
+                    upstream, upstream_reader = self._wait_for_next_request(
+                        tls_client, client_reader, upstream, upstream_reader
+                    )
                     head = read_http_head(client_reader)
                 except ProtocolError as err:
                     send_error(tls_client, err.status, err.reason)
@@ -462,6 +511,11 @@ class BrokerHandler(socketserver.BaseRequestHandler):
                     + "\r\n"
                 ).encode("latin-1")
 
+                # Reconnect before writing if an idle upstream closed (never replay after writing).
+                if upstream is not None and self._upstream_idle_readable(upstream, upstream_reader):
+                    self._close_quietly(upstream)
+                    upstream = None
+                    upstream_reader = None
                 # Lazily connect upstream on first authenticated request (never on CONNECT alone).
                 if upstream is None:
                     try:
@@ -475,7 +529,9 @@ class BrokerHandler(socketserver.BaseRequestHandler):
                 try:
                     upstream.sendall(req_wire)
                     has_body = (req_mode == "length" and req_length > 0) or req_mode == "chunked"
+                    send_body = True
                     if has_body and expects_continue(headers):
+                        send_body = False
                         while True:
                             resp_start, resp_headers, resp_version, status = self._read_upstream_head(
                                 upstream_reader
@@ -486,19 +542,14 @@ class BrokerHandler(socketserver.BaseRequestHandler):
                                 format_response_head(resp_start, resp_headers, self.server.upstream_key)
                             )
                             if status == 100:
-                                if req_mode == "length":
-                                    relay_length(client_reader, upstream, req_length)
-                                else:
-                                    relay_chunked(client_reader, upstream, max_bytes=MAX_BODY_BYTES)
+                                send_body = True
                                 break
                             if 100 < status < 200:
                                 continue
                             early_final = (resp_start, resp_headers, resp_version, status)
                             break
-                    elif req_mode == "length":
-                        relay_length(client_reader, upstream, req_length)
-                    elif req_mode == "chunked":
-                        relay_chunked(client_reader, upstream, max_bytes=MAX_BODY_BYTES)
+                    if send_body:
+                        self._relay_request_body(client_reader, upstream, req_mode, req_length)
                 except ProtocolError as err:
                     send_error(tls_client, err.status, err.reason)
                     return
@@ -608,14 +659,14 @@ def write_ready_marker(path):
 
 
 def main():
-    bind_host = os.environ.get("BROKER_BIND_HOST", "127.0.0.1")
-    port = int(os.environ.get("BROKER_PORT", "3128"))
+    bind_host = os.environ["BROKER_BIND_HOST"]
+    port = int(os.environ["BROKER_PORT"])
     cert_file = os.environ["BROKER_CERT"]
     key_file = os.environ["BROKER_KEY"]
     allowlist = os.environ["BROKER_ALLOWLIST"].split(",")
     session_token = os.environ["BROKER_SESSION_TOKEN"]
     upstream_key = os.environ["FACTORY_API_KEY"]
-    ready_file = os.environ.get("BROKER_READY_FILE", "")
+    ready_file = os.environ["BROKER_READY_FILE"]
     bind_ip = resolve_bind_address(bind_host)
     server = BrokerServer(
         (bind_ip, port), cert_file, key_file, allowlist, session_token, upstream_key
@@ -626,8 +677,7 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    if ready_file:
-        write_ready_marker(ready_file)
+    write_ready_marker(ready_file)
     try:
         server.serve_forever(poll_interval=0.2)
     finally:
