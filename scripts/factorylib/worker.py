@@ -11,7 +11,12 @@ import uuid
 import subprocess
 import tomllib
 
-from .broker import InferenceBroker, base_docker_env as build_docker_env, container_sandbox_args
+from .broker import (
+    InferenceBroker,
+    base_docker_env as build_docker_env,
+    container_sandbox_args,
+    contains_any_secret,
+)
 from .contract import fields, read_contract
 from .evidence import load_result, relative_path, strings, validate_result
 from .process import run
@@ -47,8 +52,7 @@ CONTROL_DIRECTORIES = (".githooks/", ".devcontainer/", ".config/", "scripts/fact
 
 class WorkerFailure(ValueError):
     def __init__(self, reason, checkout, extra_secrets=()):
-        secrets_to_scrub = [os.environ.get("FACTORY_API_KEY", ""), *extra_secrets]
-        if any(secret and secret in reason for secret in secrets_to_scrub):
+        if contains_any_secret(reason, (os.environ.get("FACTORY_API_KEY", ""), *extra_secrets)):
             reason = "worker diagnostics contained inference credentials"
         super().__init__(f"{reason}; checkout preserved at {checkout}")
         self.checkout = checkout

@@ -400,10 +400,14 @@ def _bind_host_listener():
     return srv
 
 
+def contains_any_secret(text, secrets_to_check):
+    """True when text contains any non-empty secret value."""
+    return any(secret and secret in text for secret in secrets_to_check)
+
+
 def _sanitize_error_text(text, *secrets_to_scrub):
-    for secret in secrets_to_scrub:
-        if secret and secret in text:
-            return "error text contained redacted probe credentials"
+    if contains_any_secret(text, secrets_to_scrub):
+        return "error text contained redacted probe credentials"
     return text
 
 
