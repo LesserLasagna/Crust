@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines Crust's release observability: the release health dashboard kept as code (crash-free sessions, error count, and operation success rate per release), the operation transaction status it relies on, continuous deployment of `main` builds and the WebAssembly bundle to `https://crust.lesserlasagna.com`, automated GitHub Wiki publishing, and release notifications/Sentry markers.
+Defines Crust's release observability: the release health dashboard kept as code (crash-free sessions, error count, and operation success rate per release), the operation transaction status it relies on, continuous deployment of `main` builds and the WebAssembly bundle to `https://crust.run` (and alias `crust.lesserlasagna.com`), automated GitHub Wiki publishing, and release notifications/Sentry markers.
 
 ## Surface Parity
 
@@ -76,7 +76,7 @@ Pushing to `main` SHALL run `.github/workflows/release.yml` with the full gate s
 - THEN it exits non-zero with a clear diagnostic and emits no release outputs
 
 ### Requirement: Continuous Deployment of WebAssembly Build to Cloudflare
-Publishing a release SHALL verify `SHA256SUMS`, deploy `crust-web-wasm.tar.gz` (with `web/_headers`) to `https://crust.lesserlasagna.com` via `cf deploy` and `web/cloudflare.config.ts`, and verify `/`, `/crust_app.js`, and `application/wasm` `/crust_app_bg.wasm`. Automatic runs without `CLOUDFLARE_API_TOKEN` SHALL skip cleanly with a notice when allowed; manual dispatch or partial config MUST fail loudly.
+Publishing a release SHALL verify `SHA256SUMS`, deploy `crust-web-wasm.tar.gz` (with `web/_headers`) to `https://crust.run` (and `crust.lesserlasagna.com`) via `cf deploy` and `web/cloudflare.config.ts`, and verify `/`, `/crust_app.js`, and `application/wasm` `/crust_app_bg.wasm`. Automatic runs without `CLOUDFLARE_API_TOKEN` SHALL skip cleanly with a notice when allowed; manual dispatch or partial config MUST fail loudly.
 
 #### Scenario: Published release verifies checksums, deploys via cf, and passes smoke checks
 - GIVEN a published release containing `crust-web-wasm.tar.gz` and `SHA256SUMS` plus valid Cloudflare credentials
@@ -94,10 +94,10 @@ Publishing a release SHALL verify `SHA256SUMS`, deploy `crust-web-wasm.tar.gz` (
 - THEN `_headers` is included and verified alongside `index.html`, `crust_app.js`, and `crust_app_bg.wasm`
 
 ### Requirement: Strict HTTPS and Zero-Knowledge Web Privacy
-`crust.lesserlasagna.com` SHALL enforce HTTPS-only serving (`http://` -> `https://` `301`/`308` redirect, HSTS, `upgrade-insecure-requests`), hardened security headers in `web/_headers` (`Content-Security-Policy` with `connect-src 'self'` and external `web/boot.js`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Permissions-Policy`), and strict zero-knowledge client-side isolation with zero server storage bindings, third-party URLs, cookies, or `wasm32` telemetry beacons.
+`crust.run` and `crust.lesserlasagna.com` SHALL enforce HTTPS-only serving (`http://` -> `https://` `301`/`308`, HSTS, `upgrade-insecure-requests`), hardened `web/_headers` (`Content-Security-Policy` with `connect-src 'self'` and external `web/boot.js`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Permissions-Policy`), and strict zero-knowledge client-side isolation (no server storage bindings, third-party URLs, cookies, or `wasm32` telemetry).
 
 #### Scenario: Deploy smoke verification enforces HTTPS redirect and security headers
-- GIVEN a deployed bundle at `https://crust.lesserlasagna.com` or an insecure `http://` `--smoke-url`
+- GIVEN a deployed bundle at `https://crust.run` or an insecure `http://` `--smoke-url`
 - WHEN `scripts/deploy-web` validates the target URL and runs post-deploy smoke checks
 - THEN non-HTTPS `--smoke-url` values are rejected before deployment, HTTP requests verify a permanent `301`/`308` `Location: https://` redirect, and HTTPS `/` responses verify `Strict-Transport-Security`, hardened `Content-Security-Policy`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, and `Permissions-Policy` alongside `/boot.js`, `/crust_app.js`, and `application/wasm`
 
