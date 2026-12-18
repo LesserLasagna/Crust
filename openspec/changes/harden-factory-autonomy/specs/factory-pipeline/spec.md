@@ -262,7 +262,7 @@ Review SHALL reject open or malformed findings, accept historical entries only w
 - THEN the unrelated local action path is rejected
 
 ### Requirement: Race-Safe Delivery and Exact Metadata Recovery
-Delivery SHALL detect main movement during external waits and use bounded refresh. Before merge, it SHALL verify the destination still matches or fail closed if the forge cannot pin it atomically. Recovery and terminal checks SHALL share complete same-repository ownership and ambiguity validation. Metadata recovery SHALL verify exact blob bytes and unchanged tree-entry mode.
+Delivery SHALL detect main movement during external waits and use bounded refresh. Before merge, it SHALL verify the destination and exact head, then deliver through a locally built merge commit of the verified head tree, pushed without force to `refs/heads/main` only; a rejected or unverifiable update SHALL fail closed. Recovery and terminal checks SHALL share the same ownership and ambiguity validation. Metadata recovery SHALL verify exact blob bytes and unchanged tree-entry mode.
 
 #### Scenario: Main advances while review evidence is pending
 - GIVEN required review or CI evidence is pending and main advances
@@ -270,15 +270,27 @@ Delivery SHALL detect main movement during external waits and use bounded refres
 - THEN it returns to bounded main refresh and requires fresh exact-head evidence instead of exhausting the stale wait
 
 #### Scenario: PR target changes during merge preparation
-- GIVEN a PR is retargeted after target verification but before merge
-- WHEN the controller cannot pin the merge destination atomically
-- THEN it fails closed without requesting a merge
+- GIVEN a PR is retargeted after target verification but before the merge ref update
+- WHEN the final readback shows the new target
+- THEN it fails closed without requesting any ref update
 
-#### Scenario: GitHub adapter cannot atomically pin the destination
-- GIVEN current-head quality and review evidence pass but the GitHub merge command pins only the head
-- WHEN automatic delivery reaches an open PR
-- THEN it records an atomic-destination blocker without requesting any merge or closing the issue
-- AND a later run may recover a separately merged PR only after verifying its exact head, main destination, and merge ancestry
+#### Scenario: A retarget race cannot redirect the merge destination
+- GIVEN current-head quality and review evidence pass and the final readback verified the main destination
+- WHEN a concurrent retarget or head change happens before the merge commit reaches the remote
+- THEN the locally built merge commit still contains exactly the verified head tree
+- AND the non-force update touches only `refs/heads/main`, so no other branch is modified
+- AND delivery stops with a reconciliation error when the PR merged readback stays unverified
+
+#### Scenario: Merge readiness requires a verified atomic destination guarantee
+- GIVEN the online readiness assessment inspects the rules protecting main
+- WHEN an active pull-request rule would reject a direct ref update by the controller identity
+- THEN readiness reports the atomic-merge-destination check as blocked with remediation
+- AND it reports passed only when real remote evidence shows the identity may update `refs/heads/main`
+
+#### Scenario: Separately merged PRs are recovered without automatic merging
+- GIVEN automatic delivery is unavailable or a merge was separately authorized
+- WHEN a later run finds the delivery PR already merged
+- THEN it recovers only after verifying the exact head, main destination, and merge ancestry
 
 #### Scenario: Terminal verification rejects ambiguous ownership
 - GIVEN multiple or truncated PR results share the owned branch, including an unmarked open PR

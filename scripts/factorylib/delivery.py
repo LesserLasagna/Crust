@@ -366,10 +366,82 @@ class Delivery:
             links = current.get("closingIssuesReferences")
             if not isinstance(links, list) or links:
                 raise ValueError("delivery PR is linked to close an issue; remove the link before merging")
-            # --match-head-commit cannot prevent a concurrent base retarget. A post-merge
-            # check would detect the mistake only after an unauthorized branch was changed.
-            raise ValueError("automatic merge blocked: GitHub cannot pin the destination atomically; "
-                             "preserve this PR and resume after a separately verified merge")
+            merged = self.atomic_merge(branch, pr)
+            if merged is None:
+                continue
+            return merged
+
+    def identity_env(self, kind):
+        """Explicit author/committer variables for plumbing that never consults global config."""
+        line = self.c.git("-c", "user.useConfigOnly=true", "var", f"GIT_{kind}_IDENT")
+        match = re.fullmatch(r"(.*) <([^>]+)> [0-9]+ [+-][0-9]{4}", line)
+        if not match:
+            raise ValueError("Git author identity is not configured; environment configuration failure")
+        return {f"GIT_{kind}_NAME": match[1], f"GIT_{kind}_EMAIL": match[2]}
+
+    def atomic_merge(self, branch, pr):
+        """Land exactly the verified head on refs/heads/main; None when the ref update lost a race.
+
+        The merge commit is built locally from the verified head tree and current main, so a
+        concurrent retarget or head change cannot alter what lands. The non-force push is the
+        compare-and-swap: it is rejected whenever main moved, and it can only update main.
+        """
+        c = self.c
+        head = c.state["head"]
+        if c.git("rev-parse", "HEAD") != head:
+            raise ValueError("delivery checkout moved from the verified head; revalidate before merging")
+        c.git("fetch", "origin", "main")
+        code, _ = c.execute([c.git_binary, "merge-base", "--is-ancestor", "HEAD", "origin/main"],
+                            cwd=c.checkout, env=c.clean_env())
+        if code == 0:
+            # Resume after a stop between the accepted ref update and the merged readback.
+            return self.await_merged(pr["number"], head)
+        if code != 1:
+            raise ValueError("cannot verify whether the verified head already landed on main")
+        c.git("merge-base", "--is-ancestor", "origin/main", "HEAD")
+        main = c.git("rev-parse", "origin/main")
+        if main == head:
+            raise ValueError("delivery branch has no change beyond main; nothing to merge")
+        tree = c.git("rev-parse", "HEAD^{tree}")
+        c.verify_identity()
+        env = {**c.clean_env(), **self.identity_env("AUTHOR"), **self.identity_env("COMMITTER")}
+        owner = c.repository.split("/")[0]
+        message = f"Merge pull request #{pr['number']} from {owner}/{branch}\n\n{pr.get('title', '')}"
+        code, built = c.execute([c.git_binary, "commit-tree", tree, "-p", main, "-p", head,
+                                 "-m", message], cwd=c.checkout, env=env)
+        merge_commit = built.strip()
+        if code or not re.fullmatch(r"[a-f0-9]{40}", merge_commit):
+            raise ValueError("cannot build the local merge commit from the verified head")
+        if c.git("rev-parse", f"{merge_commit}^{{tree}}") != tree:
+            raise ValueError("local merge commit postcondition failed")
+        code, output = c.execute([c.git_binary, "push", "origin", f"{merge_commit}:refs/heads/main"],
+                                 cwd=c.checkout, env=c.clean_env(),
+                                 timeout=c.budget.remaining(600))
+        if code:
+            # A non-fast-forward rejection means main moved; re-validate the new base. Any other
+            # rejection (protection, permissions) fails closed without having modified any ref.
+            if re.search(r"non-fast-forward|fetch first|stale info", output):
+                return None
+            raise ValueError("atomic main ref update was rejected; verify the controller identity "
+                             "bypass with online readiness before resuming")
+        c.git("fetch", "origin", "main")
+        c.git("merge-base", "--is-ancestor", merge_commit, "origin/main")
+        return self.await_merged(pr["number"], head)
+
+    def await_merged(self, number, head):
+        """GitHub marks the PR merged asynchronously once its head reaches the base branch."""
+        deadline = time.monotonic() + self.c.budget.remaining(
+            min(60, self.c.policy["external_wait_seconds"]))
+        while True:
+            try:
+                return self.merged(number, head)
+            except ValueError:
+                if time.monotonic() >= deadline:
+                    raise ValueError(
+                        "merge landed only on refs/heads/main, but the PR merged readback stayed "
+                        "unverified (possible concurrent retarget); reconcile the PR manually, "
+                        "then resume: no other branch was modified") from None
+                time.sleep(min(1, max(0, deadline - time.monotonic())))
 
     def blob(self, revision):
         """Exact work-item bytes and tree-entry mode; Controller.git strips output, so read raw."""

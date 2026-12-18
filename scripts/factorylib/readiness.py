@@ -169,9 +169,6 @@ def droid_in_image(report, contract, budget, env):
 
 
 def online(report, contract):
-    report.add("atomic-merge-destination", "blocked",
-               "The GitHub merge adapter pins only the head, not the destination; automatic merging is blocked.",
-               "Provide a verified atomic destination guarantee before enabling automatic merge requests.")
     forge = Forge(contract["repository"])
 
     def check(name, operation, remediation):
@@ -209,6 +206,68 @@ def online(report, contract):
             raise ValueError("protected squash unavailable")
         required_checks(forge.api("rules/branches/main"))
         return "Protected immediate squash with up-to-date gate and resolved threads verified; queued auto-merge not required."
+
+    def atomic_destination():
+        """Delivery updates refs/heads/main directly, so the controller identity must be allowed to."""
+        login = forge.read("api", "user").get("login")
+        if not login or login == "github-actions[bot]":
+            raise ValueError("effective user identity unavailable")
+        owner, repo = contract["repository"].split("/")
+        rules = forge.api("rules/branches/main")
+        if not isinstance(rules, list):
+            raise ValueError("branch rules readback unavailable")
+        if any(rule.get("type") == "pull_request" and not rule.get("ruleset_id") for rule in rules):
+            raise ValueError("classic pull-request protection has no verifiable bypass evidence")
+        ids = sorted({rule["ruleset_id"] for rule in rules
+                      if rule.get("type") == "pull_request" and rule.get("ruleset_id")})
+        if not ids:
+            return "No pull-request rule restricts the atomic main ref update."
+        query = ("query($owner:String!,$repo:String!){repository(owner:$owner,name:$repo){rulesets("
+                 "first:50,includeParents:true){nodes{databaseId enforcement bypassActors(first:50){"
+                 "nodes{bypassMode actor{__typename ... on RepositoryRole{name} ... on Team{slug} "
+                 "... on Integration{name}}}}}}}}}")
+        value = forge.read("api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}",
+                           "-f", f"repo={repo}")
+        nodes = value["data"]["repository"]["rulesets"]["nodes"]
+        if len(nodes) >= 50:
+            raise ValueError("ruleset bypass readback exceeds its bound")
+        by_id = {node.get("databaseId"): node for node in nodes}
+        resolved = {}
+
+        def identity_matches(actor):
+            kind = actor.get("__typename")
+            if kind == "OrganizationAdmin":
+                membership = forge.api(f"orgs/{owner}/memberships/{login}")
+                return membership.get("role") == "admin" and membership.get("state") == "active"
+            if kind == "RepositoryRole":
+                if "role" not in resolved:
+                    resolved["role"] = forge.api(f"collaborators/{login}/permission").get("role_name", "")
+                return bool(resolved["role"]) and resolved["role"].lower() == str(
+                    actor.get("name", "")).lower()
+            if kind == "Team":
+                if "teams" not in resolved:
+                    resolved["teams"] = forge.read("api", "user/teams")
+                return any(team.get("slug") == actor.get("slug")
+                           and team.get("organization", {}).get("login") == owner
+                           for team in resolved["teams"])
+            if kind == "Integration":
+                if "app" not in resolved:
+                    resolved["app"] = forge.read("api", "app")
+                return actor.get("name") in (resolved["app"].get("slug"), resolved["app"].get("name"))
+            return False
+
+        for ruleset_id in ids:
+            node = by_id.get(ruleset_id)
+            if node is None:
+                raise ValueError("ruleset bypass readback unavailable")
+            if node.get("enforcement") != "ACTIVE":
+                continue
+            bypass = node.get("bypassActors", {}).get("nodes", [])
+            if not any(entry.get("bypassMode") == "ALWAYS" and identity_matches(entry.get("actor") or {})
+                       for entry in bypass):
+                raise ValueError("controller identity cannot bypass an active pull-request ruleset")
+        return ("Controller identity may update refs/heads/main under every active pull-request "
+                "ruleset; the atomic destination guarantee is available.")
 
     def workflows():
         active = {w["path"] for w in forge.api("actions/workflows")["workflows"] if w["state"] == "active"}
@@ -250,6 +309,8 @@ def online(report, contract):
     check("repository-pr-events", repository, "Provide verifiable repository/PR write and downstream event capability.")
     check("project-access", project, "Grant the effective token access to the configured project.")
     check("branch-protection", protection, "Verify existing protected immediate delivery rules; do not bypass or change them automatically.")
+    check("atomic-merge-destination", atomic_destination,
+          "Grant the controller identity an always-bypass on every active pull-request ruleset protecting main.")
     check("workflow-triggers", workflows, "Enable required workflows and ensure review runs on synchronize.")
     check("review-evidence", reviews, "Verify a real current-head code/security completion, not a skipped green job.")
     check("key-presence", key_presence, "Configure the Factory key using the protected secret UI.")
