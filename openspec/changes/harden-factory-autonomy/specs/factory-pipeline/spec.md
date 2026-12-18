@@ -128,6 +128,11 @@ Before merging a delivery or metadata PR, the controller SHALL require a complet
 - WHEN the PR is retargeted without a new head commit
 - THEN new full code and security review runs without head-only or identical-diff reuse
 
+#### Scenario: CI verifies the shared retarget patch against the pinned review action
+- GIVEN `.github/workflows/droid-review.yml` pins `Factory-AI/droid-action` and applies `scripts/patch-droid-retarget`
+- WHEN CI runs on a push or pull request without secrets
+- THEN `verify-droid-retarget` checks out that exact pinned SHA, applies the same shared patch script, runs `scripts/tests/check_droid_retarget.mjs`, and runs upstream Bun tests so pin or patch drift fails CI
+
 #### Scenario: Invalidate a review after a new push
 - GIVEN a review covers an earlier head
 - WHEN implementation pushes a replacement commit
