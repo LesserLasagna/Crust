@@ -2,6 +2,8 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod analytics;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod api;
 mod app;
 pub mod clipboard;
 #[cfg(not(target_arch = "wasm32"))]
