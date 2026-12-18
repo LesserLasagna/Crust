@@ -155,6 +155,7 @@ def list_containers(root, args):
     volumes = filter_values(args, "volume=")
     statuses = filter_values(args, "status=")
     fmt = args[args.index("--format") + 1] if "--format" in args else ""
+    no_trunc = "--no-trunc" in args
     out = []
     for cid, info in load_map(root / "containers.json").items():
         if labels and info.get("label") not in labels:
@@ -163,10 +164,11 @@ def list_containers(root, args):
             continue
         if statuses and info.get("status", "running") not in statuses:
             continue
+        shown_id = cid if no_trunc else cid[:12]
         if fmt == "{{.ID}}\t{{.Names}}":
-            out.append(f"{cid}\t{info.get('name', '')}")
+            out.append(f"{shown_id}\t{info.get('name', '')}")
         else:
-            out.append(cid)
+            out.append(shown_id)
     return out
 
 
@@ -268,12 +270,17 @@ def remove_containers(root, args, fail=False):
     cfile = root / "containers.json"
     ctrs = load_map(cfile)
     exit_code = 0
-    for cid in list(ctrs):
-        if cid in targets or ctrs[cid].get("name") in targets:
-            if not forced and ctrs[cid].get("status", "running") == "running":
-                sys.stderr.write(f"cannot remove running container {cid}\n")
-                exit_code = 1
-                continue
-            del ctrs[cid]
+    # Match Docker's resolution order: exact container name before ID/prefix match.
+    for target in targets:
+        match_cid = next((cid for cid, info in ctrs.items() if info.get("name") == target), None)
+        if match_cid is None:
+            match_cid = next((cid for cid in ctrs if cid == target or cid.startswith(target)), None)
+        if match_cid is None:
+            continue
+        if not forced and ctrs[match_cid].get("status", "running") == "running":
+            sys.stderr.write(f"cannot remove running container {match_cid}\n")
+            exit_code = 1
+            continue
+        del ctrs[match_cid]
     save_map(cfile, ctrs)
     return exit_code

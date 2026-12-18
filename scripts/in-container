@@ -78,28 +78,20 @@ if ! "$docker" image inspect "$image" >/dev/null 2>&1; then
 fi
 fetch_lease=""
 active_child=""
+starting_child=0
+pending_sig=""
+pending_code=""
 terminating=0
-term_code=0
-cleanup_fetch_lease() {
-  if [ -n "$fetch_lease" ]; then
-    "$docker" rm --force "$fetch_lease" >/dev/null 2>&1 || true
-    fetch_lease=""
-  fi
-}
+in_cleanup=0
+escalated=0
 escalate_signal() {
+  escalated=1
   if [ -n "$active_child" ]; then
     kill -s KILL "$active_child" 2>/dev/null || true
   fi
 }
-forward_signal() {
-  local sig=$1 code=$2
-  if [ "$terminating" = 1 ]; then
-    escalate_signal
-    return
-  fi
-  terminating=1
-  term_code=$code
-  trap escalate_signal INT TERM HUP
+stop_active_child() {
+  local sig=$1
   if [ -n "$active_child" ]; then
     kill -s "$sig" "$active_child" 2>/dev/null || true
     while kill -0 "$active_child" 2>/dev/null; do
@@ -108,7 +100,65 @@ forward_signal() {
     wait "$active_child" 2>/dev/null || true
     active_child=""
   fi
-  exit "$term_code"
+}
+cleanup_fetch_lease() {
+  if [ -z "$fetch_lease" ] || [ "$in_cleanup" = 1 ]; then
+    return
+  fi
+  in_cleanup=1
+  local lease=$fetch_lease
+  fetch_lease=""
+  escalated=0
+  trap escalate_signal INT TERM HUP
+  local deadline=$((SECONDS + 15))
+  "$docker" rm --force "$lease" </dev/null >/dev/null 2>&1 &
+  active_child=$!
+  if [ "$escalated" = 1 ]; then
+    kill -s KILL "$active_child" 2>/dev/null || true
+  fi
+  while kill -0 "$active_child" 2>/dev/null; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      kill -s KILL "$active_child" 2>/dev/null || true
+      break
+    fi
+    sleep 0.05 &
+    local sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null || {
+      kill "$sleep_pid" 2>/dev/null || true
+      wait "$sleep_pid" 2>/dev/null || true
+    }
+  done
+  wait "$active_child" 2>/dev/null || true
+  active_child=""
+}
+forward_signal() {
+  local sig=$1 code=$2
+  if [ "$starting_child" = 1 ]; then
+    pending_sig=$sig
+    pending_code=$code
+    return
+  fi
+  if [ "$terminating" = 1 ]; then
+    escalate_signal
+    return
+  fi
+  terminating=1
+  trap escalate_signal INT TERM HUP
+  stop_active_child "$sig"
+  exit "$code"
+}
+run_tracked() {
+  local rc=0
+  starting_child=1
+  "$@" <&0 &
+  active_child=$!
+  starting_child=0
+  if [ -n "$pending_sig" ]; then
+    forward_signal "$pending_sig" "$pending_code"
+  fi
+  wait "$active_child" || rc=$?
+  active_child=""
+  return "$rc"
 }
 trap cleanup_fetch_lease EXIT
 trap 'forward_signal INT 130' INT
@@ -121,12 +171,7 @@ if [ "$fetch" = 1 ]; then
     # the follow-up container finishes, so concurrent orphan cleanup cannot erase
     # freshly fetched dependencies during the interval between compose runs.
     fetch_lease="crust-fetch-lease-${RDC_OWNER}-$$"
-    "${compose[@]}" run "${common_run_args[@]}" --name "$fetch_lease" fetch >&2 &
-    active_child=$!
-    fetch_rc=0
-    wait "$active_child" || fetch_rc=$?
-    active_child=""
-    if [ "$fetch_rc" -ne 0 ]; then
+    if ! run_tracked "${compose[@]}" run "${common_run_args[@]}" --name "$fetch_lease" fetch </dev/null >&2; then
       printf 'in-container: cargo fetch --locked failed; going on with the cache as it is.\n' >&2
     fi
   elif ! "${compose[@]}" run "${run_args[@]}" fetch >&2; then
@@ -134,11 +179,8 @@ if [ "$fetch" = 1 ]; then
   fi
 fi
 if [ -n "$fetch_lease" ]; then
-  "${compose[@]}" run "${run_args[@]}" "$service" "$@" <&0 &
-  active_child=$!
   rc=0
-  wait "$active_child" || rc=$?
-  active_child=""
+  run_tracked "${compose[@]}" run "${run_args[@]}" "$service" "$@" || rc=$?
   exit "$rc"
 fi
 exec "${compose[@]}" run "${run_args[@]}" "$service" "$@"
