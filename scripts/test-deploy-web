@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# Offline tests for web/cloudflare.config.ts, web/_headers, and scripts/deploy-web.
+# Uses stub cf, gh, and curl executables in an isolated temp directory; no network required.
+set -euo pipefail
+
+top=$(cd "$(dirname "$0")/.." && pwd)
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+bin="$tmpdir/bin"
+mkdir -p "$bin"
+
+cat >"$bin/cf" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+dir=$(cd "$(dirname "$0")" && pwd)
+n=$(($(cat "$dir/cf.count" 2>/dev/null || printf 0) + 1))
+printf '%s' "$n" >"$dir/cf.count"
+pwd >"$dir/cf.$n.cwd"
+printf '%s\n' "$@" >"$dir/cf.$n.args"
+if [ -n "${2:-}" ] && [ -d "${2:-}" ]; then
+  ls -1 "$2" | sort >"$dir/cf.$n.bundle"
+fi
+if [ -f "$dir/cf.fail" ]; then
+  printf 'stub cf failure\n' >&2
+  exit 1
+fi
+STUB
+
+cat >"$bin/gh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+dir=$(cd "$(dirname "$0")" && pwd)
+printf '%s\n' "$@" >"$dir/gh.args"
+out_dir=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dir) out_dir=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$out_dir" ] || exit 2
+cp "$dir/release_assets/"* "$out_dir/"
+STUB
+
+cat >"$bin/curl" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+dir=$(cd "$(dirname "$0")" && pwd)
+out_file=
+hdr_file=
+url=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out_file=$2; shift 2 ;;
+    -D) hdr_file=$2; shift 2 ;;
+    --max-time) shift 2 ;;
+    -*) shift ;;
+    *) url=$1; shift ;;
+  esac
+done
+printf '%s\n' "$url" >>"$dir/curl.urls"
+case "$url" in
+  */crust_app.js)
+    printf 'export default function init() {}\n' >"$out_file"
+    ;;
+  */crust_app_bg.wasm)
+    if [ -f "$dir/wasm.badtype" ]; then
+      printf 'HTTP/2 200\r\ncontent-type: application/octet-stream\r\n\r\n' >"$hdr_file"
+    else
+      printf 'HTTP/2 200\r\ncontent-type: application/wasm\r\n\r\n' >"$hdr_file"
+    fi
+    ;;
+  *)
+    if [ -f "$dir/index.bad" ]; then
+      exit 22
+    fi
+    cat "$dir/mock_index.html" >"$out_file"
+    ;;
+esac
+STUB
+chmod +x "$bin/cf" "$bin/gh" "$bin/curl"
+
+cp "$top/web/index.html" "$bin/mock_index.html"
+
+sample_bundle="$tmpdir/sample_bundle"
+mkdir -p "$sample_bundle"
+cp "$top/web/index.html" "$sample_bundle/index.html"
+printf 'export default async function init() {}\n' >"$sample_bundle/crust_app.js"
+printf '\000asm\001\000\000\000' >"$sample_bundle/crust_app_bg.wasm"
+
+mkdir -p "$bin/release_assets"
+tar -C "$sample_bundle" -czf "$bin/release_assets/crust-web-wasm.tar.gz" .
+(cd "$bin/release_assets" && sha256sum crust-web-wasm.tar.gz >SHA256SUMS)
+
+reset_stubs() {
+  rm -f "$bin"/cf.count "$bin"/cf.*.cwd "$bin"/cf.*.args "$bin"/cf.*.bundle "$bin"/cf.fail \
+    "$bin"/gh.args "$bin"/curl.urls "$bin"/wasm.badtype "$bin"/index.bad
+}
+
+# 1. Verify _headers rules and cloudflare.config.ts exist with expected declarations.
+grep -q '^/index\.html' "$top/web/_headers"
+grep -q 'Content-Type: application/wasm' "$top/web/_headers"
+grep -q 'crust.lesserlasagna.com' "$top/web/cloudflare.config.ts"
+printf 'ok: config and _headers definitions\n'
+
+# 2. Unconfigured token with --allow-unconfigured skips cleanly without calling cf.
+reset_stubs
+out=$(env -u CLOUDFLARE_API_TOKEN -u CLOUDFLARE_ACCOUNT_ID PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --dir "$sample_bundle" --allow-unconfigured)
+[[ $out == *'::notice::deploy-web: CLOUDFLARE_API_TOKEN is not configured'* ]]
+[ ! -f "$bin/cf.count" ]
+printf 'ok: unconfigured --allow-unconfigured skips cleanly\n'
+
+# 3. Unconfigured token without --allow-unconfigured or partial account id fails loudly.
+reset_stubs
+if env -u CLOUDFLARE_API_TOKEN -u CLOUDFLARE_ACCOUNT_ID PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --dir "$sample_bundle" 2>/dev/null; then
+  printf 'expected failure when CLOUDFLARE_API_TOKEN is missing\n' >&2
+  exit 1
+fi
+if env -u CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID=acc123 PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --dir "$sample_bundle" --allow-unconfigured 2>/dev/null; then
+  printf 'expected failure on partial CLOUDFLARE_ACCOUNT_ID without token\n' >&2
+  exit 1
+fi
+printf 'ok: missing token and partial config rejected\n'
+
+# 4. --release downloads archive, verifies SHA256SUMS, adds _headers fallback, runs cf deploy & smoke checks.
+reset_stubs
+CLOUDFLARE_API_TOKEN=secret-token-value \
+  SMOKE_RETRY_DELAY=0 \
+  PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --release v0.1.0-main.4.g6066433 --smoke-url https://crust.lesserlasagna.com
+[ "$(cat "$bin/cf.count")" = 1 ]
+[ "$(cat "$bin/cf.1.cwd")" = "$top/web" ]
+grep -qx 'deploy' "$bin/cf.1.args"
+grep -qx -- '--tag' "$bin/cf.1.args"
+grep -qx 'v0.1.0-main.4.g6066433' "$bin/cf.1.args"
+grep -qx '_headers' "$bin/cf.1.bundle"
+grep -qx 'crust_app_bg.wasm' "$bin/cf.1.bundle"
+grep -qx 'https://crust.lesserlasagna.com/crust_app_bg.wasm' "$bin/curl.urls"
+printf 'ok: release checksum, cf deploy, _headers, and smoke checks\n'
+
+# 5. Tampered SHA256SUMS rejects deployment before calling cf.
+reset_stubs
+printf '0000000000000000000000000000000000000000000000000000000000000000  crust-web-wasm.tar.gz\n' >"$bin/release_assets/SHA256SUMS"
+if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --release v0.1.0 2>/dev/null; then
+  printf 'expected failure on SHA256 mismatch\n' >&2
+  exit 1
+fi
+[ ! -f "$bin/cf.count" ]
+printf 'ok: rejects corrupted release archive checksum\n'
+
+# 6. Wrong Content-Type on .wasm triggers smoke check failure.
+reset_stubs
+touch "$bin/wasm.badtype"
+if CLOUDFLARE_API_TOKEN=secret-token-value SMOKE_RETRIES=1 SMOKE_RETRY_DELAY=0 PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --dir "$sample_bundle" --smoke-url https://crust.lesserlasagna.com 2>/dev/null; then
+  printf 'expected smoke failure on non-wasm Content-Type\n' >&2
+  exit 1
+fi
+printf 'ok: smoke check rejects wrong .wasm Content-Type\n'
+
+# 7. --dry-run forwards flag to cf deploy and skips live smoke curl checks.
+reset_stubs
+env -u CLOUDFLARE_API_TOKEN -u CLOUDFLARE_ACCOUNT_ID PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --dir "$sample_bundle" --dry-run
+grep -qx -- '--dry-run' "$bin/cf.1.args"
+[ ! -f "$bin/curl.urls" ]
+printf 'ok: --dry-run skips smoke checks and forwards --dry-run\n'
+
+printf 'test-deploy-web: all passed\n'

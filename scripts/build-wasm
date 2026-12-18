@@ -45,8 +45,9 @@ fi
 
 wasm-bindgen --out-dir "$stage_dir" --target web --no-typescript "$wasm_path"
 cp web/index.html "$stage_dir/index.html"
+cp web/_headers "$stage_dir/_headers"
 
-for required in index.html crust_app.js crust_app_bg.wasm; do
+for required in _headers index.html crust_app.js crust_app_bg.wasm; do
   if [ ! -s "$stage_dir/$required" ]; then
     printf 'build-wasm: missing or empty output %s/%s\n' "$stage_dir" "$required" >&2
     exit 1
@@ -54,6 +55,6 @@ for required in index.html crust_app.js crust_app_bg.wasm; do
 done
 
 mkdir -p "$out_dir"
-cp "$stage_dir/index.html" "$stage_dir/crust_app.js" "$stage_dir/crust_app_bg.wasm" "$out_dir/"
+cp "$stage_dir/_headers" "$stage_dir/index.html" "$stage_dir/crust_app.js" "$stage_dir/crust_app_bg.wasm" "$out_dir/"
 
 printf 'build-wasm: packaged WebAssembly bundle in %s\n' "$out_dir"
