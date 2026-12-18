@@ -197,14 +197,15 @@ Every green push to `main` automatically runs [Release](../../.github/workflows/
 1. `scripts/release-meta` derives a deterministic monotonic SemVer tag
    `v<workspace_version>-main.<run_number>.g<short_sha>` from `Cargo.toml`.
 2. The job verifies the full gate suite (`kit-drift`, `just gate`,
-   `test-posthog`, `test-dev-watch`, `test-release-health`), builds the Linux
-   release binary and browser WebAssembly bundle (`scripts/build-wasm`), and
-   packages `crust-linux-x86_64.tar.gz`, `crust-web-wasm.tar.gz`, plus
-   combined `SHA256SUMS`.
+   `test-posthog`, `test-dev-watch`, `test-release-health`, `test-deploy-web`),
+   builds the Linux release binary and browser WebAssembly bundle
+   (`scripts/build-wasm`), and packages `crust-linux-x86_64.tar.gz`,
+   `crust-web-wasm.tar.gz`, plus combined `SHA256SUMS`.
 3. `git-cliff` generates changelog notes for unreleased commits, idempotently
-   publishes the GitHub Release targeting the pushed commit, and runs
+   publishes the GitHub Release targeting the pushed commit, runs
    `scripts/release-notify` for Sentry release/deploy markers (mapped to the
-   compiled `crust@<version>`) and webhook notifications when configured.
+   compiled `crust@<version>`) and webhook notifications when configured, and
+   runs `scripts/deploy-web --release "$RELEASE_TAG" --allow-unconfigured`.
 
 ### Release cadence
 
@@ -243,6 +244,29 @@ recommended download link, and direct users to the previous verified release.
 Revert the faulty source change through a reviewed PR and gate it before a
 replacement tag. This desktop app has no automatic updater or remote binary
 rollback; installed users must choose which version to run.
+
+### Cloudflare WebAssembly hosting (`crust.lesserlasagna.com`)
+
+Each published release containing `crust-web-wasm.tar.gz` deploys automatically
+to **`https://crust.lesserlasagna.com`** via [deploy-web](../../scripts/deploy-web)
+and `web/cloudflare.config.ts` (`crust-web` Workers Static Assets with
+`web/_headers`):
+
+- **Required GitHub Actions secret:** `CLOUDFLARE_API_TOKEN` with `Workers
+  Scripts: Edit`, `Workers Routes: Edit`, `Zone: Read`, and `DNS: Edit` on the
+  `lesserlasagna.com` zone.
+- **Optional GitHub Actions secret:** `CLOUDFLARE_ACCOUNT_ID` (must never be
+  set without `CLOUDFLARE_API_TOKEN`).
+- Automatic `release` triggers pass `--allow-unconfigured` so releases before the
+  Cloudflare token is provisioned succeed with a workflow notice; manual
+  `workflow_dispatch` triggers require `CLOUDFLARE_API_TOKEN` and fail loudly
+  when missing or when post-deploy HTTP/`application/wasm` smoke checks fail.
+- **Manual deploy from release or local bundle:**
+  `scripts/deploy-web --release vX.Y.Z` (or `scripts/deploy-web --dir
+  .reports/wasm-dist --local-auth` after `cf auth login`).
+- **Rollback:** dispatch `.github/workflows/deploy-web.yml` with an earlier
+  known-good release `tag`, or inspect/roll back versions inside `web/` via
+  `cf workers deployments list` (`cf cli search "rollback worker"`).
 
 Analytics rollout steps are in
 [Rollout owner and review](#rollout-owner-and-review).
