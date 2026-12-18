@@ -1,0 +1,669 @@
+//! Unit, integration, and `OpenAPI` contract parity tests for `crust-api`.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crust_core::Canvas;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use super::handlers::{OPENAPI_ROUTES, OPENAPI_YAML};
+use super::{ApiConfig, ApiServerHandle};
+use crate::app::PaintApp;
+use crate::state::PaintAppState;
+
+struct RawHttpResponse {
+    status: u16,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("crust-api-test-{label}-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn send_raw_http(base_url: &str, raw_request: &[u8]) -> RawHttpResponse {
+    let addr = base_url.strip_prefix("http://").unwrap_or(base_url);
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream.write_all(raw_request).unwrap();
+    stream.flush().unwrap();
+
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).unwrap();
+
+    let sep = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP header separator");
+    let header_str = std::str::from_utf8(&buf[..sep]).unwrap();
+    let body = buf[sep + 4..].to_vec();
+
+    let mut lines = header_str.lines();
+    let status_line = lines.next().unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut content_type = String::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-type")
+        {
+            content_type = v.trim().to_owned();
+        }
+    }
+    RawHttpResponse {
+        status,
+        content_type,
+        body,
+    }
+}
+
+fn http_call(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    json_body: Option<&Value>,
+) -> RawHttpResponse {
+    let body_bytes = json_body
+        .map(|v| serde_json::to_vec(v).unwrap())
+        .unwrap_or_default();
+    let auth_hdr = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let len_hdr = if json_body.is_some() || method == "POST" {
+        format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body_bytes.len()
+        )
+    } else {
+        String::new()
+    };
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_hdr}{len_hdr}Connection: close\r\n\r\n"
+    );
+    let mut wire = head.into_bytes();
+    wire.extend_from_slice(&body_bytes);
+    send_raw_http(base_url, &wire)
+}
+
+fn parse_json_body(resp: &RawHttpResponse) -> Value {
+    serde_json::from_slice(&resp.body).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON (status {}): {e}: {}",
+            resp.status,
+            String::from_utf8_lossy(&resp.body)
+        )
+    })
+}
+
+struct TestServer {
+    server: ApiServerHandle,
+    url: String,
+    token: String,
+    stop: Arc<AtomicBool>,
+    pump: Option<thread::JoinHandle<()>>,
+}
+
+impl TestServer {
+    fn start(repaint_waker: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        let (server, bridge) = ApiServerHandle::start(ApiConfig {
+            session_path: None,
+            write_session_file: false,
+            repaint_waker,
+        })
+        .unwrap();
+        let url = server.session().url.clone();
+        let token = server.session().token.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let pump = thread::spawn(move || {
+            let mut state = PaintAppState::new();
+            while !stop_flag.load(Ordering::Acquire) {
+                bridge.drain(&mut state);
+                thread::sleep(Duration::from_millis(2));
+            }
+            bridge.drain(&mut state);
+        });
+        Self {
+            server,
+            url,
+            token,
+            stop,
+            pump: Some(pump),
+        }
+    }
+
+    fn stop_bridge(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(pump) = self.pump.take() {
+            pump.join().unwrap();
+        }
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.stop_bridge();
+        self.server.shutdown();
+    }
+}
+
+#[test]
+fn session_file_lifecycle_and_unix_permissions() {
+    let dir = temp_dir("session");
+    let session_path = dir.join("crust").join("session.json");
+    let (mut server, _bridge) = ApiServerHandle::start(ApiConfig {
+        session_path: Some(session_path.clone()),
+        write_session_file: true,
+        repaint_waker: None,
+    })
+    .unwrap();
+
+    assert!(session_path.exists());
+    let contents: Value = serde_json::from_slice(&fs::read(&session_path).unwrap()).unwrap();
+    assert_eq!(contents["url"], server.session().url);
+    assert_eq!(contents["token"], server.session().token);
+    assert_eq!(contents["pid"], u64::from(std::process::id()));
+    assert_eq!(server.session().token.len(), 64);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&session_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    server.shutdown();
+    assert!(!session_path.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn openapi_yaml_unauthenticated_and_bearer_auth_matrix() {
+    let srv = TestServer::start(None);
+    let (url, token) = (srv.url.as_str(), srv.token.as_str());
+
+    let yaml = http_call(url, "GET", "/openapi.yaml", None, None);
+    assert_eq!(yaml.status, 200);
+    assert!(yaml.content_type.contains("application/yaml"));
+    assert!(String::from_utf8_lossy(&yaml.body).contains("openapi: 3.1.0"));
+
+    let wrong_method_yaml = http_call(url, "POST", "/openapi.yaml", None, None);
+    assert_eq!(wrong_method_yaml.status, 405);
+
+    let no_auth = http_call(url, "GET", "/v1/health", None, None);
+    assert_eq!(no_auth.status, 401);
+
+    let bad_scheme = send_raw_http(
+        url,
+        b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic abc\r\nConnection: close\r\n\r\n",
+    );
+    assert_eq!(bad_scheme.status, 401);
+
+    let wrong_token = http_call(url, "GET", "/v1/health", Some("deadbeef"), None);
+    assert_eq!(wrong_token.status, 401);
+
+    let health = http_call(url, "GET", "/v1/health", Some(token), None);
+    assert_eq!(health.status, 200);
+    let health_json = parse_json_body(&health);
+    assert_eq!(health_json["ok"], true);
+    assert_eq!(health_json["pid"], u64::from(std::process::id()));
+
+    let wrong_method_health = http_call(url, "POST", "/v1/health", Some(token), None);
+    assert_eq!(wrong_method_health.status, 405);
+
+    let unknown = http_call(url, "GET", "/v1/nonexistent", Some(token), None);
+    assert_eq!(unknown.status, 404);
+}
+
+#[test]
+fn oversized_body_malformed_json_and_validation_rejections() {
+    let mut srv = TestServer::start(None);
+    let url = srv.url.clone();
+    let token = srv.token.clone();
+
+    let oversized = send_raw_http(
+        &url,
+        format!(
+            "POST /v1/canvas/new HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 2000000\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(oversized.status, 413);
+
+    let malformed = send_raw_http(
+        &url,
+        format!(
+            "POST /v1/canvas/new HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Length: 4\r\nConnection: close\r\n\r\n{{bad"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(malformed.status, 400);
+
+    let bad_dims = http_call(
+        &url,
+        "POST",
+        "/v1/canvas/new",
+        Some(&token),
+        Some(&json!({"width": 0, "height": 10})),
+    );
+    assert_eq!(bad_dims.status, 422);
+
+    let unknown_field = http_call(
+        &url,
+        "POST",
+        "/v1/canvas/new",
+        Some(&token),
+        Some(&json!({"width": 10, "height": 10, "extra": 1})),
+    );
+    assert_eq!(unknown_field.status, 422);
+
+    let bad_hex = http_call(
+        &url,
+        "POST",
+        "/v1/canvas/new",
+        Some(&token),
+        Some(&json!({"width": 10, "height": 10, "fill": "#ZZZZZZ"})),
+    );
+    assert_eq!(bad_hex.status, 422);
+
+    let plus_hex = http_call(
+        &url,
+        "POST",
+        "/v1/canvas/new",
+        Some(&token),
+        Some(&json!({"width": 10, "height": 10, "fill": "#+1+2+3"})),
+    );
+    assert_eq!(plus_hex.status, 422);
+
+    let huge_header = format!(
+        "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {}\r\n\r\n",
+        "A".repeat(20_000)
+    );
+    assert_eq!(send_raw_http(&url, huge_header.as_bytes()).status, 413);
+
+    let bad_zoom = http_call(
+        &url,
+        "POST",
+        "/v1/view/zoom",
+        Some(&token),
+        Some(&json!({"factor": 2.0, "step": "in"})),
+    );
+    assert_eq!(bad_zoom.status, 422);
+
+    let missing_file = http_call(
+        &url,
+        "POST",
+        "/v1/canvas/open",
+        Some(&token),
+        Some(&json!({"path": "/tmp/crust-definitely-does-not-exist-12345.png"})),
+    );
+    assert_eq!(missing_file.status, 404);
+
+    let state = http_call(&url, "GET", "/v1/state", Some(&token), None);
+    assert_eq!(state.status, 200);
+    let state_json = parse_json_body(&state);
+    assert_eq!(state_json["width"], 800);
+    assert_eq!(state_json["height"], 600);
+    assert_eq!(state_json["dirty"], false);
+
+    srv.stop_bridge();
+
+    // Bridge is now dropped; live requests should fail cleanly with 503.
+    let closed = http_call(&url, "GET", "/v1/state", Some(&token), None);
+    assert_eq!(closed.status, 503);
+}
+
+#[test]
+fn live_loopback_canvas_and_drawing_roundtrip() {
+    let dir = temp_dir("draw-roundtrip");
+    let png_path = dir.join("roundtrip.png");
+    let waker_hits = Arc::new(AtomicUsize::new(0));
+    let waker_ref = Arc::clone(&waker_hits);
+    let srv = TestServer::start(Some(Arc::new(move || {
+        waker_ref.fetch_add(1, Ordering::Relaxed);
+    })));
+    let (url, token) = (srv.url.as_str(), srv.token.as_str());
+
+    let meta = http_call(url, "GET", "/v1/meta", Some(token), None);
+    assert_eq!(meta.status, 200);
+    assert_eq!(parse_json_body(&meta)["license"], "MIT");
+
+    let new_res = http_call(
+        url,
+        "POST",
+        "/v1/canvas/new",
+        Some(token),
+        Some(&json!({"width": 24, "height": 16, "fill": "#102030"})),
+    );
+    assert_eq!(new_res.status, 200);
+    assert_eq!(parse_json_body(&new_res)["state"]["width"], 24);
+
+    let png_res = http_call(url, "GET", "/v1/canvas/png", Some(token), None);
+    assert_eq!(png_res.status, 200);
+    assert_eq!(png_res.content_type, "image/png");
+    let decoded = Canvas::from_png_bytes(&png_res.body).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (24, 16));
+
+    let stroke = http_call(
+        url,
+        "POST",
+        "/v1/draw/stroke",
+        Some(token),
+        Some(
+            &json!({"tool": "pencil", "color": "#FF0000", "size": 2, "points": [{"x": 1, "y": 1}, {"x": 4, "y": 4}]}),
+        ),
+    );
+    assert_eq!(stroke.status, 200);
+    assert_eq!(parse_json_body(&stroke)["state"]["dirty"], true);
+
+    for (path, body) in [
+        (
+            "/v1/draw/shape",
+            json!({"kind": "rect", "from": {"x": 6, "y": 2}, "to": {"x": 12, "y": 8}, "color": "#00FF00", "fill_mode": "both", "fill_color": "#004400"}),
+        ),
+        (
+            "/v1/draw/shape",
+            json!({"kind": "ellipse", "from": {"x": 1, "y": 8}, "to": {"x": 5, "y": 12}, "color": "#FFFF00", "fill_mode": "filled"}),
+        ),
+        (
+            "/v1/draw/shape",
+            json!({"kind": "line", "from": {"x": 0, "y": 0}, "to": {"x": 3, "y": 3}, "color": "#FFFFFF"}),
+        ),
+        ("/v1/draw/fill", json!({"x": 0, "y": 0, "color": "#0000FF"})),
+        (
+            "/v1/draw/text",
+            json!({"x": 1, "y": 1, "text": "A", "scale": 1, "color": "#FFFFFF"}),
+        ),
+    ] {
+        assert_eq!(
+            http_call(url, "POST", path, Some(token), Some(&body)).status,
+            200
+        );
+    }
+
+    let picker = http_call(
+        url,
+        "POST",
+        "/v1/draw/eyedropper",
+        Some(token),
+        Some(&json!({"x": 0, "y": 0, "slot": "primary"})),
+    );
+    assert_eq!(picker.status, 200);
+    assert_eq!(parse_json_body(&picker)["color"], "#0000FF");
+
+    for (path, body) in [
+        (
+            "/v1/canvas/save",
+            json!({"path": png_path.display().to_string()}),
+        ),
+        ("/v1/canvas/clear", json!({"fill": "#112233"})),
+        (
+            "/v1/canvas/open",
+            json!({"path": png_path.display().to_string()}),
+        ),
+    ] {
+        assert_eq!(
+            http_call(url, "POST", path, Some(token), Some(&body)).status,
+            200
+        );
+    }
+
+    assert!(waker_hits.load(Ordering::Relaxed) >= 8);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_loopback_selection_and_transform_roundtrip() {
+    let srv = TestServer::start(None);
+    let (url, token) = (srv.url.as_str(), srv.token.as_str());
+
+    for (path, body) in [
+        (
+            "/v1/canvas/new",
+            Some(json!({"width": 20, "height": 16, "fill": "#102030"})),
+        ),
+        (
+            "/v1/selection/set",
+            Some(json!({"x": 0, "y": 0, "width": 6, "height": 6})),
+        ),
+        ("/v1/selection/cancel", None),
+        (
+            "/v1/selection/set",
+            Some(json!({"x": 0, "y": 0, "width": 6, "height": 6})),
+        ),
+        ("/v1/selection/delete", None),
+        (
+            "/v1/selection/set",
+            Some(json!({"x": 0, "y": 0, "width": 6, "height": 6})),
+        ),
+        ("/v1/selection/move", Some(json!({"dx": 2, "dy": 1}))),
+        (
+            "/v1/transform",
+            Some(json!({"operation": "flip_horizontal", "target": "selection"})),
+        ),
+        ("/v1/selection/copy", None),
+        ("/v1/selection/commit", None),
+        ("/v1/selection/paste", Some(json!({"at": {"x": 3, "y": 3}}))),
+        ("/v1/selection/cut", None),
+        (
+            "/v1/selection/set",
+            Some(json!({"x": 2, "y": 2, "width": 10, "height": 8})),
+        ),
+        ("/v1/selection/crop", None),
+    ] {
+        assert_eq!(
+            http_call(url, "POST", path, Some(token), body.as_ref()).status,
+            200,
+            "failed route {path}"
+        );
+    }
+
+    let rot = http_call(
+        url,
+        "POST",
+        "/v1/transform",
+        Some(token),
+        Some(&json!({"operation": "rotate_90_cw", "target": "canvas"})),
+    );
+    assert_eq!(rot.status, 200);
+    assert_eq!(parse_json_body(&rot)["state"]["width"], 8);
+    assert_eq!(parse_json_body(&rot)["state"]["height"], 10);
+
+    assert_eq!(
+        http_call(
+            url,
+            "POST",
+            "/v1/selection/paste",
+            Some(token),
+            Some(&json!({"at": {"x": 500, "y": 500}})),
+        )
+        .status,
+        422
+    );
+    assert_eq!(
+        http_call(
+            url,
+            "POST",
+            "/v1/selection/set",
+            Some(token),
+            Some(&json!({"x": 0, "y": 0, "width": 2, "height": 2})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            url,
+            "POST",
+            "/v1/selection/move",
+            Some(token),
+            Some(&json!({"dx": 500, "dy": 500})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(url, "POST", "/v1/selection/crop", Some(token), None).status,
+        422
+    );
+}
+
+#[test]
+fn live_loopback_resize_history_and_zoom_roundtrip() {
+    let srv = TestServer::start(None);
+    let (url, token) = (srv.url.as_str(), srv.token.as_str());
+
+    assert_eq!(
+        http_call(url, "POST", "/v1/history/undo", Some(token), None).status,
+        422
+    );
+    assert_eq!(
+        http_call(
+            url,
+            "POST",
+            "/v1/canvas/resize",
+            Some(token),
+            Some(&json!({"width": 12, "height": 12, "mode": "stretch"})),
+        )
+        .status,
+        200
+    );
+    for (path, body) in [
+        ("/v1/history/undo", Some(json!({"steps": 1}))),
+        ("/v1/history/redo", Some(json!({"steps": 1}))),
+        ("/v1/view/zoom", Some(json!({"step": "in"}))),
+        ("/v1/view/zoom", Some(json!({"step": "out"}))),
+        ("/v1/view/zoom", Some(json!({"factor": 4.0}))),
+    ] {
+        assert_eq!(
+            http_call(url, "POST", path, Some(token), body.as_ref()).status,
+            200,
+            "failed route {path}"
+        );
+    }
+    let reset = http_call(
+        url,
+        "POST",
+        "/v1/view/zoom",
+        Some(token),
+        Some(&json!({"step": "reset"})),
+    );
+    assert_eq!(reset.status, 200);
+    assert!((parse_json_body(&reset)["zoom"].as_f64().unwrap() - 1.0).abs() < f64::EPSILON);
+}
+
+#[test]
+fn paint_app_live_render_ui_integrates_api_requests() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new_with_ctx(&ctx);
+    let dir = temp_dir("ui-live");
+    let session_path = dir.join("session.json");
+    let session = app
+        .start_api_server(
+            &ctx,
+            ApiConfig {
+                session_path: Some(session_path.clone()),
+                write_session_file: true,
+                repaint_waker: None,
+            },
+        )
+        .unwrap()
+        .clone();
+    assert!(session_path.exists());
+
+    let url = session.url.clone();
+    let token = session.token;
+    let done = Arc::new(AtomicBool::new(false));
+    let done_clone = Arc::clone(&done);
+    let client = thread::spawn(move || {
+        let res = http_call(
+            &url,
+            "POST",
+            "/v1/draw/stroke",
+            Some(&token),
+            Some(
+                &json!({"tool": "pencil", "color": "#FF0000", "size": 3, "points": [{"x": 10, "y": 10}]}),
+            ),
+        );
+        done_clone.store(true, Ordering::Release);
+        res
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !done.load(Ordering::Acquire) && Instant::now() < deadline {
+        let raw = egui::RawInput::default();
+        let mut output = ctx.run_ui(raw, |ui| {
+            app.render_ui(ui);
+        });
+        output.textures_delta.clear();
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let res = client.join().unwrap();
+    assert_eq!(res.status, 200);
+    assert_eq!(parse_json_body(&res)["state"]["dirty"], true);
+
+    drop(app);
+    assert!(!session_path.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn openapi_spec_contract_parity_covers_all_routes() {
+    let mut in_paths = false;
+    let mut current_path: Option<String> = None;
+    let mut spec_routes = BTreeSet::new();
+
+    for line in OPENAPI_YAML.lines() {
+        if line == "paths:" {
+            in_paths = true;
+            continue;
+        }
+        if in_paths && !line.is_empty() && !line.starts_with(' ') {
+            break;
+        }
+        if !in_paths {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("  /")
+            && let Some(path) = rest.strip_suffix(':')
+        {
+            current_path = Some(format!("/{path}"));
+            continue;
+        }
+        if let Some(ref path) = current_path
+            && let Some(rest) = line.strip_prefix("    ")
+            && !rest.starts_with(' ')
+            && let Some(method) = rest.strip_suffix(':')
+        {
+            spec_routes.insert((method.to_ascii_uppercase(), path.clone()));
+        }
+    }
+
+    let impl_routes: BTreeSet<(String, String)> = OPENAPI_ROUTES
+        .iter()
+        .map(|(m, p)| ((*m).to_owned(), (*p).to_owned()))
+        .collect();
+
+    assert_eq!(
+        spec_routes, impl_routes,
+        "OPENAPI_ROUTES must stay 1:1 with openapi/crust-api.yaml"
+    );
+}
