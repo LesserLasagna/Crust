@@ -8,6 +8,7 @@ import sys
 
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+WORKFLOW_PATH = Path(__file__).resolve().parents[1] / ".github/workflows/droid-review.yml"
 LIFECYCLE_REL = Path("src/github/operations/review-lifecycle.ts")
 TAG_REL = Path("src/tag/index.ts")
 LIFECYCLE_ANCHOR = "  const plan = planIncrementalReview({"
@@ -35,7 +36,20 @@ def _indent(line):
     return len(line) - len(line.lstrip(" "))
 
 
-def extract_pinned_ref(workflow_path):
+def _parse_flow_mapping(value):
+    entries = {}
+    inner = value[1:-1].strip()
+    if not inner:
+        return entries
+    for item in inner.split(","):
+        if ":" not in item:
+            continue
+        k, v = item.split(":", 1)
+        entries[k.strip().strip("\"'")] = v.strip().strip("\"'")
+    return entries
+
+
+def extract_pinned_ref(workflow_path=WORKFLOW_PATH):
     """Extract the single 40-char Factory-AI/droid-action ref from jobs.droid-review."""
     text = Path(workflow_path).read_text(encoding="utf-8")
     lines = [_strip_comment(raw) for raw in text.splitlines()]
@@ -100,17 +114,21 @@ def extract_pinned_ref(workflow_path):
             continue
         key, value = stripped.split(":", 1)
         key = key.strip().strip("\"'")
-        value = value.strip().strip("\"'")
+        value = value.strip()
+        unquoted = value.strip("\"'")
         if in_with and key_ind <= with_indent:
             in_with = False
         if not in_with and key_ind == step_indent + 2:
-            if key == "uses" and value.startswith("actions/checkout@"):
+            if key == "uses" and unquoted.startswith("actions/checkout@"):
                 step_uses_checkout = True
-            elif key == "with" and not value:
-                in_with = True
-                with_indent = key_ind
+            elif key == "with":
+                if not value:
+                    in_with = True
+                    with_indent = key_ind
+                elif value.startswith("{") and value.endswith("}"):
+                    step_with.update(_parse_flow_mapping(value))
         elif in_with and key_ind > with_indent:
-            step_with[key] = value
+            step_with[key] = unquoted
     else:
         if in_job:
             flush()
@@ -162,7 +180,7 @@ def apply_patch(checkout_dir):
     tag.write_text(patched_tag, encoding="utf-8")
 
 
-def main(argv=None):
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
@@ -172,13 +190,13 @@ def main(argv=None):
     )
     mode.add_argument(
         "--print-pin",
-        metavar="WORKFLOW",
+        action="store_true",
         help="extract and print the pinned Factory-AI/droid-action commit SHA from droid-review.yml",
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_args()
     try:
         if args.print_pin:
-            print(extract_pinned_ref(args.print_pin))
+            print(extract_pinned_ref())
         else:
             apply_patch(args.checkout)
     except (OSError, ValueError) as error:

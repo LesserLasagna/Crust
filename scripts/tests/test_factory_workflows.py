@@ -1,5 +1,8 @@
 """Workflow admission and token policy checks on the checked-in workflows."""
 
+import hashlib
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 import re
 import subprocess
@@ -73,9 +76,13 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertIn("automatic_security_review: true", body)
         self.assertIn("uses: ./.reports/droid-action", body)
         self.assertIn("ref: 035954f0d86a72304d87a75a8625aa34699e1274", body)
-        self.assertIn("scripts/patch-droid-retarget .reports/droid-action", body)
+        # Prefer the trusted base checkout; bootstrap only with an exact SHA-256 digest pin.
+        self.assertIn(".reports/review-base/scripts/patch-droid-retarget .reports/droid-action", body)
         self.assertNotIn("python3 - <<", body)
-        patch_script = (ROOT / "scripts/patch-droid-retarget").read_text()
+        patch_bytes = (ROOT / "scripts/patch-droid-retarget").read_bytes()
+        patch_digest = hashlib.sha256(patch_bytes).hexdigest()
+        self.assertIn(f'expected="{patch_digest}"', body)
+        patch_script = patch_bytes.decode("utf-8")
         self.assertIn('options.context.eventAction === "edited"', patch_script)
         self.assertIn('context.eventAction === "edited"', patch_script)
         triggers = re.search(r"review_auto_triggers: (.*)", body)
@@ -105,9 +112,10 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         verify = job(self.text, "verify-droid-retarget")
         self.assertIn("contents: read", verify)
         self.assertNotIn("secrets.", verify)
-        self.assertIn("scripts/patch-droid-retarget --print-pin .github/workflows/droid-review.yml", verify)
         self.assertIn("repository: Factory-AI/droid-action", verify)
-        self.assertIn("ref: ${{ steps.pin.outputs.sha }}", verify)
+        self.assertIn("ref: 035954f0d86a72304d87a75a8625aa34699e1274", verify)
+        self.assertNotIn("ref: ${{", verify)
+        self.assertIn("scripts/patch-droid-retarget --print-pin", verify)
         self.assertEqual(verify.count("persist-credentials: false"), 2)
         self.assertIn("scripts/patch-droid-retarget .reports/droid-action", verify)
         self.assertIn("node scripts/tests/check_droid_retarget.mjs .reports/droid-action", verify)
@@ -116,20 +124,32 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertIn("bun test", verify)
 
         script = str(ROOT / "scripts/patch-droid-retarget")
-        pin = subprocess.run(
-            [script, "--print-pin", str(WORKFLOWS / "droid-review.yml")],
-            capture_output=True, text=True, timeout=15,
-        )
+        pin = subprocess.run([script, "--print-pin"], capture_output=True, text=True, timeout=15)
         self.assertEqual(pin.returncode, 0, pin.stderr)
         self.assertEqual(pin.stdout.strip(), "035954f0d86a72304d87a75a8625aa34699e1274")
 
+        loader = SourceFileLoader("patch_droid_retarget", script)
+        spec = spec_from_loader(loader.name, loader)
+        patch_mod = module_from_spec(spec)
+        loader.exec_module(patch_mod)
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            # Flow-style checkout mapping is supported and extracts the full 40-char SHA.
+            flow_wf = root / "flow.yml"
+            flow_sha = "a" * 40
+            flow_wf.write_text(
+                "jobs:\n  droid-review:\n    steps:\n"
+                "      - uses: actions/checkout@abc\n"
+                f"        with: {{repository: Factory-AI/droid-action, ref: {flow_sha}, path: .reports/droid-action}}\n"
+            )
+            self.assertEqual(patch_mod.extract_pinned_ref(flow_wf), flow_sha)
+
             # Invalid or missing pin fails closed.
             bad_wf = root / "bad.yml"
             bad_wf.write_text("jobs:\n  droid-review:\n    steps:\n      - uses: actions/checkout@abc\n        with:\n          repository: Factory-AI/droid-action\n          ref: v14\n          path: .reports/droid-action\n")
-            bad_pin = subprocess.run([script, "--print-pin", str(bad_wf)], capture_output=True, text=True, timeout=15)
-            self.assertEqual(bad_pin.returncode, 1)
+            with self.assertRaises(ValueError):
+                patch_mod.extract_pinned_ref(bad_wf)
 
             # Applying the patch transforms both files atomically and fails closed on anchor drift.
             lc = root / "src/github/operations/review-lifecycle.ts"
