@@ -82,7 +82,6 @@ starting_child=0
 pending_sig=""
 pending_code=""
 terminating=0
-in_cleanup=0
 escalated=0
 escalate_signal() {
   escalated=1
@@ -90,22 +89,26 @@ escalate_signal() {
     kill -s KILL "$active_child" 2>/dev/null || true
   fi
 }
-stop_active_child() {
-  local sig=$1
+reap_active_child() {
+  while [ -n "$active_child" ] && kill -0 "$active_child" 2>/dev/null; do
+    wait "$active_child" 2>/dev/null || true
+  done
   if [ -n "$active_child" ]; then
-    kill -s "$sig" "$active_child" 2>/dev/null || true
-    while kill -0 "$active_child" 2>/dev/null; do
-      wait "$active_child" 2>/dev/null || true
-    done
     wait "$active_child" 2>/dev/null || true
     active_child=""
   fi
 }
+stop_active_child() {
+  local sig=$1
+  if [ -n "$active_child" ]; then
+    kill -s "$sig" "$active_child" 2>/dev/null || true
+    reap_active_child
+  fi
+}
 cleanup_fetch_lease() {
-  if [ -z "$fetch_lease" ] || [ "$in_cleanup" = 1 ]; then
+  if [ -z "$fetch_lease" ]; then
     return
   fi
-  in_cleanup=1
   local lease=$fetch_lease
   fetch_lease=""
   escalated=0
@@ -115,24 +118,28 @@ cleanup_fetch_lease() {
   if [ "$escalated" = 1 ]; then
     kill -s KILL "$active_child" 2>/dev/null || true
   fi
-  local lease_pid=$active_child
-  # Bound lease removal without polling zombies: kill -0 stays true on an unreaped child.
-  (
-    spid=""
-    trap 'if [ -n "$spid" ]; then kill "$spid" 2>/dev/null || true; wait "$spid" 2>/dev/null || true; fi; exit 0' TERM INT HUP
-    sleep 15 &
-    spid=$!
-    wait "$spid" 2>/dev/null || exit 0
-    kill -s KILL "$lease_pid" 2>/dev/null || true
-  ) </dev/null >/dev/null 2>&1 &
-  local watchdog=$!
-  while kill -0 "$lease_pid" 2>/dev/null; do
-    wait "$lease_pid" 2>/dev/null || true
+  # Supervise both lease removal and the 15s timer in this shell so only the
+  # reaping parent ever signals active_child or the timer.
+  sleep 15 >/dev/null 2>&1 &
+  local timer=$!
+  local timer_alive=1
+  while [ -n "$active_child" ] && kill -0 "$active_child" 2>/dev/null; do
+    wait -n 2>/dev/null || true
+    if ! kill -0 "$active_child" 2>/dev/null; then
+      active_child=""
+      break
+    fi
+    if ! kill -0 "$timer" 2>/dev/null; then
+      timer_alive=0
+      kill -s KILL "$active_child" 2>/dev/null || true
+      break
+    fi
   done
-  wait "$lease_pid" 2>/dev/null || true
-  active_child=""
-  kill "$watchdog" 2>/dev/null || true
-  wait "$watchdog" 2>/dev/null || true
+  reap_active_child
+  if [ "$timer_alive" = 1 ]; then
+    kill "$timer" 2>/dev/null || true
+    wait "$timer" 2>/dev/null || true
+  fi
 }
 forward_signal() {
   local sig=$1 code=$2
