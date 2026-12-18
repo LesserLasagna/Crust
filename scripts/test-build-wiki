@@ -25,7 +25,7 @@ for page in \
   fi
 done
 
-grep -q 'https://crust.lesserlasagna.com' "$out1/Home.md"
+grep -q 'https://crust.run' "$out1/Home.md"
 grep -q "\`paint-ui\`" "$out1/Home.md"
 grep -q "\`release-observability\`" "$out1/Home.md"
 grep -q 'User-Guide' "$out1/_Sidebar.md"
