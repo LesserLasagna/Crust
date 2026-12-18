@@ -153,5 +153,6 @@
 - [x] 12.3 Offline tests prove a retarget race cannot merge into another branch,
   a rejected ref update retries through bounded refresh, and separately merged
   PRs are still recovered.
-- [ ] 12.4 Specification, README, and tasks evidence updated; full gate and
-  repeated process tests pass.
+- [x] 12.4 Specification, README, and tasks evidence updated; full gate
+  (`gate: PASSED, every step ran` on the pushed tip) and five repetitions of
+  the process tests pass.
