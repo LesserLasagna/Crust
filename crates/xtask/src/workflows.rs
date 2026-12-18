@@ -310,6 +310,130 @@ struct Workflow {
     reviews_pull_requests: bool,
 }
 
+/// Returns `true` when `on:` triggers `pull_request` with default activity types
+/// or explicitly includes `synchronize`.
+fn pull_request_triggers_on_synchronize(lines: &[&str]) -> bool {
+    let mut rest = lines.iter();
+    let Some(on_line) = rest.by_ref().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        (indent(line) == 0 && unquote(key) == "on").then_some(value.trim())
+    }) else {
+        return false;
+    };
+    if !on_line.is_empty() {
+        return true;
+    }
+    let Some((pr_indent, pr_value)) = rest.by_ref().find_map(|line| {
+        if line.trim().is_empty() {
+            return None;
+        }
+        let d = indent(line);
+        if d == 0 {
+            return None;
+        }
+        let (key, value) = line.split_once(':')?;
+        (unquote(key) == "pull_request").then_some((d, value.trim()))
+    }) else {
+        return false;
+    };
+    if !pr_value.is_empty() {
+        return true;
+    }
+    let mut saw_types = false;
+    let mut has_sync = false;
+    let mut child_iter = rest;
+    while let Some(line) = child_iter.next() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let d = indent(line);
+        if d <= pr_indent {
+            break;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if unquote(key) != "types" {
+            continue;
+        }
+        saw_types = true;
+        let v = value.trim();
+        if v.is_empty() {
+            for next in child_iter.by_ref() {
+                if next.trim().is_empty() {
+                    continue;
+                }
+                if indent(next) <= d {
+                    break;
+                }
+                let item = unquote(next.trim().trim_start_matches("- "));
+                if item == "synchronize" {
+                    has_sync = true;
+                }
+            }
+        } else {
+            let chunk = v.trim_start_matches('[').trim_end_matches(']');
+            has_sync |= chunk
+                .split(',')
+                .map(unquote)
+                .any(|item| item == "synchronize");
+            if v.starts_with('[') && !v.contains(']') {
+                for next in child_iter.by_ref() {
+                    if !next.trim().is_empty() && indent(next) <= d {
+                        break;
+                    }
+                    let part = next.trim().trim_start_matches('[').trim_end_matches(']');
+                    has_sync |= part
+                        .split(',')
+                        .map(unquote)
+                        .any(|item| item == "synchronize");
+                    if next.contains(']') {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    !saw_types || has_sync
+}
+
+/// Returns `true` when top-level `concurrency:` sets `cancel-in-progress: true`.
+fn cancels_in_progress(lines: &[&str]) -> bool {
+    let mut rest = lines.iter();
+    let Some(value) = rest.by_ref().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        (indent(line) == 0 && unquote(key) == "concurrency").then_some(value.trim())
+    }) else {
+        return false;
+    };
+    if value.starts_with('{') && value.ends_with('}') {
+        return value
+            .trim_start_matches('{')
+            .trim_end_matches('}')
+            .split(',')
+            .filter_map(key_value)
+            .any(|(k, v)| k == "cancel-in-progress" && v == "true");
+    }
+    if !value.is_empty() {
+        return false;
+    }
+    for line in rest {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if indent(line) == 0 {
+            break;
+        }
+        if let Some((k, v)) = key_value(line)
+            && k == "cancel-in-progress"
+            && v == "true"
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn inspect(rel: &Path, text: &str) -> Workflow {
     let lines: Vec<&str> = text.lines().map(strip_comment).collect();
     let events = triggers(&lines);
@@ -349,6 +473,8 @@ fn inspect(rel: &Path, text: &str) -> Workflow {
         }
     }
     let reviews_pull_requests = on_pull_request
+        && pull_request_triggers_on_synchronize(&lines)
+        && cancels_in_progress(&lines)
         && all_jobs
             .iter()
             .filter(|job| !skips_pull_request(&if_condition(&lines, job)))
@@ -401,7 +527,7 @@ mod tests {
     use crate::tests_support::TempDir;
     use std::path::PathBuf;
 
-    const REVIEW: &str = "on:\n  pull_request:\n    types: [opened]\njobs:\n  review:\n    steps:\n      - name: Checkout\n        uses: actions/checkout@abc # v7\n        with:\n          persist-credentials: false\n      - uses: Factory-AI/droid-action@def\n        with:\n          automatic_review: true\n";
+    const REVIEW: &str = "on:\n  pull_request:\n    types: [opened, synchronize]\nconcurrency:\n  group: review\n  cancel-in-progress: true\njobs:\n  review:\n    steps:\n      - name: Checkout\n        uses: actions/checkout@abc # v7\n        with:\n          persist-credentials: false\n      - uses: Factory-AI/droid-action@def\n        with:\n          automatic_review: true\n";
 
     fn names(text: &str) -> Vec<(String, usize)> {
         let lines: Vec<&str> = text.lines().map(strip_comment).collect();
@@ -550,6 +676,28 @@ mod tests {
         let push_guarded = "on: [push, pull_request]\njobs:\n  review:\n    if: github.event_name == 'push'\n    steps:\n      - uses: actions/checkout@abc\n        with:\n          persist-credentials: false\n      - uses: Factory-AI/droid-action@def\n        with:\n          automatic_review: true\n";
         assert_eq!(
             run(&[("review.yml", push_guarded)]),
+            vec![
+                "workflows: .github/workflows: no pull_request workflow runs an automatic code review (automatic_review: true)"
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_review_workflow_without_synchronize() {
+        let opened_only = REVIEW.replace("types: [opened, synchronize]", "types: [opened]");
+        assert_eq!(
+            run(&[("review.yml", &opened_only)]),
+            vec![
+                "workflows: .github/workflows: no pull_request workflow runs an automatic code review (automatic_review: true)"
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_review_workflow_without_cancel_in_progress() {
+        let no_cancel = REVIEW.replace("cancel-in-progress: true", "cancel-in-progress: false");
+        assert_eq!(
+            run(&[("review.yml", &no_cancel)]),
             vec![
                 "workflows: .github/workflows: no pull_request workflow runs an automatic code review (automatic_review: true)"
             ]

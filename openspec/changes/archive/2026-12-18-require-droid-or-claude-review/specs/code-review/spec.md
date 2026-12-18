@@ -9,6 +9,13 @@ It MUST retain automatic code and security review, the deep review preset,
 the 60-minute job deadline, and the existing reviewer trust boundary.
 An exhausted budget MUST remain a visible failure, never an approval.
 
+#### Scenario: A large review needs more than the default validator budget
+- GIVEN a large pull request whose validation requires between 41 and 100 turns
+- AND its review can complete within the 60-minute job deadline
+- WHEN automatic review validates its candidate findings
+- THEN the validator can continue up to 100 turns
+- AND the review publishes its completed code and security results
+
 #### Scenario: Validation still cannot complete
 - GIVEN validation exhausts the explicit budget or the job deadline
 - WHEN the review job fails
@@ -22,6 +29,11 @@ The repository SHALL run an automated code review on every non-draft pull reques
 - GIVEN a non-draft pull request opened against `main` and `FACTORY_API_KEY` configured
 - WHEN `.github/workflows/droid-review.yml` runs on `opened`, `ready_for_review`, `reopened`, or `synchronize`
 - THEN `Factory-AI/droid-action` cancels any superseded run and reviews the latest head with `automatic_review: true`, posting its comments on the pull request
+
+#### Scenario: Gate reports a missing reviewer
+- GIVEN a workflow tree in which no `pull_request` workflow contains `automatic_review: true`
+- WHEN `cargo xtask check` runs
+- THEN it reports a `workflows` finding naming the missing automatic code review and exits `1`
 
 ## ADDED Requirements
 
