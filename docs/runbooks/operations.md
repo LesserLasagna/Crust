@@ -244,6 +244,29 @@ Revert the faulty source change through a reviewed PR and gate it before a
 replacement tag. This desktop app has no automatic updater or remote binary
 rollback; installed users must choose which version to run.
 
+### Cloudflare WebAssembly hosting (`crust.lesserlasagna.com`)
+
+Each published release containing `crust-web-wasm.tar.gz` deploys automatically
+to **`https://crust.lesserlasagna.com`** via [deploy-web](../../scripts/deploy-web)
+and `web/cloudflare.config.ts` (`crust-web` Workers Static Assets with
+`web/_headers`):
+
+- **Required GitHub Actions secret:** `CLOUDFLARE_API_TOKEN` with `Workers
+  Scripts: Edit`, `Workers Routes: Edit`, `Zone: Read`, and `DNS: Edit` on the
+  `lesserlasagna.com` zone.
+- **Optional GitHub Actions secret:** `CLOUDFLARE_ACCOUNT_ID` (must never be
+  set without `CLOUDFLARE_API_TOKEN`).
+- Automatic `release` triggers pass `--allow-unconfigured` so releases before the
+  Cloudflare token is provisioned succeed with a workflow notice; manual
+  `workflow_dispatch` triggers require `CLOUDFLARE_API_TOKEN` and fail loudly
+  when missing or when post-deploy HTTP/`application/wasm` smoke checks fail.
+- **Manual deploy from release or local bundle:**
+  `scripts/deploy-web --release vX.Y.Z` (or `scripts/deploy-web --dir
+  .reports/wasm-dist --local-auth` after `cf auth login`).
+- **Rollback:** dispatch `.github/workflows/deploy-web.yml` with an earlier
+  known-good release `tag`, or run `cf workers deployments list` / revert via
+  `cf` inside `web/`.
+
 Analytics rollout steps are in
 [Rollout owner and review](#rollout-owner-and-review).
 
