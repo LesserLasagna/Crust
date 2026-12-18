@@ -2,11 +2,11 @@
 
 ## Purpose
 
-Defines Crust's release observability: the release health dashboard kept as code (crash-free sessions, error count, and operation success rate per release), the operation transaction status it relies on, continuous deployment of `main` builds and the WebAssembly bundle to `https://crust.lesserlasagna.com`, and release notifications/Sentry markers.
+Defines Crust's release observability: the release health dashboard kept as code (crash-free sessions, error count, and operation success rate per release), the operation transaction status it relies on, continuous deployment of `main` builds and the WebAssembly bundle to `https://crust.lesserlasagna.com`, automated GitHub Wiki publishing, and release notifications/Sentry markers.
 
 ## Surface Parity
 
-- internal-only: configures GitHub Actions CI/CD release publishing (`.github/workflows/release.yml`, `.github/workflows/deploy-web.yml`), release metadata/deploy scripts (`scripts/release-meta`, `scripts/build-wasm`, `scripts/deploy-web`, `scripts/release-notify`, `scripts/sentry-dashboard`), and Cloudflare static assets (`web/cloudflare.config.ts`, `web/_headers`, `web/index.html`, `web/boot.js`) preserving Desktop local document privacy alongside Web HTTPS + zero-knowledge client-side execution rather than adding commands to `crust-cli`, `openapi/crust-api.yaml`, or `crust-mcp`.
+- internal-only: configures GitHub Actions CI/CD release publishing (`.github/workflows/release.yml`, `.github/workflows/deploy-web.yml`, `.github/workflows/wiki.yml`), release metadata/deploy/wiki scripts (`scripts/release-meta`, `scripts/build-wasm`, `scripts/deploy-web`, `scripts/build-wiki`, `scripts/publish-wiki`, `scripts/release-notify`, `scripts/sentry-dashboard`), and Cloudflare static assets (`web/cloudflare.config.ts`, `web/_headers`, `web/index.html`, `web/boot.js`) preserving Desktop local document privacy alongside Web HTTPS + zero-knowledge client-side execution rather than adding commands to `crust-cli`, `openapi/crust-api.yaml`, or `crust-mcp`.
 
 ## Requirements
 
@@ -105,3 +105,16 @@ Publishing a release SHALL verify `SHA256SUMS`, deploy `crust-web-wasm.tar.gz` (
 - GIVEN `web/cloudflare.config.ts`, `web/index.html`, `web/boot.js`, and `crates/crust-app/Cargo.toml`
 - WHEN pre-deploy bundle verification and `scripts/test-deploy-web` inspect them
 - THEN `cloudflare.config.ts` declares zero server persistence bindings (`entrypoint`, `kv_namespaces`, `r2_buckets`, `d1_databases`), `index.html` and `boot.js` contain no external URLs or inline script bodies, and `sentry`/`ureq` network clients stay gated off `wasm32`
+
+### Requirement: Automated GitHub Wiki Publishing
+`scripts/build-wiki` SHALL deterministically generate `_Sidebar.md`, `Home.md`, `User-Guide.md`, `Installation-and-Releases.md`, `FAQ-and-Troubleshooting.md`, and `Contributing-and-Architecture.md` from repo docs and `openspec/specs/`, cleaning stale `.md` files while keeping `.git/`, and `.github/workflows/wiki.yml` SHALL publish diffs on `main` pushes and `workflow_dispatch` (notice+exit 0 if uninitialized on push; fail on dispatch).
+
+#### Scenario: Offline generator deterministically compiles repository docs and preserves git metadata
+- GIVEN `README.md`, `CONTRIBUTING.md`, `docs/`, `openspec/specs/`, and an output directory containing `.git/HEAD` plus a stale `Obsolete.md`
+- WHEN `scripts/build-wiki <OUT_DIR>` runs twice across two directories
+- THEN identical deterministic content is generated across runs, `.git/HEAD` is preserved, `Obsolete.md` is removed, and all six wiki pages link cleanly via `_Sidebar.md`
+
+#### Scenario: Wiki workflow publishes diffs safely and handles uninitialized wikis
+- GIVEN `.github/workflows/wiki.yml` triggered on `main` push or `workflow_dispatch` with SHA-pinned checkouts and `persist-credentials: false`
+- WHEN `Crust.wiki.git` already exists vs when the one-time GitHub Wiki UI bootstrap has not yet run
+- THEN existing wikis receive a clean commit and push only when content changed, whereas an uninitialized wiki emits a notice and exits `0` on push while failing loudly on `workflow_dispatch`
