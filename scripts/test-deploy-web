@@ -174,7 +174,7 @@ reset_stubs
 CLOUDFLARE_API_TOKEN=secret-token-value \
   SMOKE_RETRY_DELAY=0 \
   PATH="$bin:$PATH" \
-  "$top/scripts/deploy-web" --release v0.1.0-main.4.g6066433 --smoke-url https://crust.lesserlasagna.com
+  "$top/scripts/deploy-web" --release v0.1.0-main.4.g6066433
 [ "$(cat "$bin/cf.count")" = 1 ]
 [ "$(cat "$bin/cf.1.cwd")" = "$top/web" ]
 grep -qx 'deploy' "$bin/cf.1.args"
@@ -183,9 +183,9 @@ grep -qx 'v0.1.0-main.4.g6066433' "$bin/cf.1.args"
 grep -qx '_headers' "$bin/cf.1.bundle"
 grep -qx 'boot.js' "$bin/cf.1.bundle"
 grep -qx 'crust_app_bg.wasm' "$bin/cf.1.bundle"
-grep -qx 'http://crust.lesserlasagna.com/' "$bin/curl.urls"
-grep -qx 'https://crust.lesserlasagna.com/boot.js' "$bin/curl.urls"
-grep -qx 'https://crust.lesserlasagna.com/crust_app_bg.wasm' "$bin/curl.urls"
+grep -qx 'http://crust.run/' "$bin/curl.urls"
+grep -qx 'https://crust.run/boot.js' "$bin/curl.urls"
+grep -qx 'https://crust.run/crust_app_bg.wasm' "$bin/curl.urls"
 printf 'ok: release checksum, cf deploy, _headers, and smoke checks\n'
 
 # 5. Tampered SHA256SUMS rejects deployment before calling cf.
