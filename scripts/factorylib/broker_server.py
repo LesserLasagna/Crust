@@ -520,7 +520,7 @@ class BrokerHandler(socketserver.BaseRequestHandler):
             return True
 
     @staticmethod
-    def _relay_request_body(client_reader, upstream, req_mode, req_length, check_early=None):
+    def _relay_request_body(client_reader, upstream, req_mode, req_length, check_early):
         if req_mode == "length":
             return relay_length(client_reader, upstream, req_length, check_early=check_early)
         if req_mode == "chunked":
