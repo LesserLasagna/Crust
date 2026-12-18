@@ -26,6 +26,13 @@ def filter_label(argv):
     return flt[6:] if flt.startswith("label=") else ""
 
 
+def filter_volume(argv):
+    for i, arg in enumerate(argv):
+        if arg == "--filter" and i + 1 < len(argv) and argv[i + 1].startswith("volume="):
+            return argv[i + 1][len("volume="):]
+    return ""
+
+
 def handle_pki_mint(args):
     """Simulate pinned-image PKI minting into the bound /pki directory."""
     mounts = [args[i + 1] for i, a in enumerate(args) if a == "--mount"]
@@ -136,8 +143,33 @@ def handle_broker_start(root, args, fail=False):
 
 def list_containers(root, args):
     lbl = filter_label(args)
+    vol = filter_volume(args)
     return [cid for cid, info in load_map(root / "containers.json").items()
-            if not lbl or info.get("label") == lbl]
+            if (not lbl or info.get("label") == lbl)
+            and (not vol or vol in info.get("volumes", []))]
+
+
+def handle_volume_ls(root, args):
+    for name in sorted(load_map(root / "volumes.json")):
+        print(name)
+    return 0
+
+
+def handle_volume_rm(root, args, fail=False):
+    if fail:
+        return 1
+    targets = [a for a in args[2:] if not a.startswith("-")]
+    vfile = root / "volumes.json"
+    vols = load_map(vfile)
+    missing = [target for target in targets if target not in vols]
+    if missing:
+        sys.stderr.write(f"Error response from daemon: get {missing[0]}: no such volume\n")
+        return 1
+    for target in targets:
+        del vols[target]
+        print(target)
+    save_map(vfile, vols)
+    return 0
 
 
 def remove_containers(root, args, fail=False):

@@ -103,3 +103,21 @@ Readiness SHALL report `worker-inference-isolation` as passed only from verifiab
 - GIVEN an internal per-run network and credential-injecting broker isolate the upstream key and reject non-allowlisted CONNECT targets
 - WHEN readiness runs
 - THEN it reports `worker-inference-isolation` as passed from container and network topology evidence without contacting the inference endpoint
+
+### Requirement: Orphaned Factory Volume Hygiene
+Offline readiness SHALL report `orphaned-volumes` as blocked when per-run factory cache volumes exist that no container references, naming each leftover and remediating with the explicit cleanup command. The separate `scripts/factory-volumes cleanup` command SHALL remove only unused volumes matching the per-run factory naming pattern, SHALL leave in-use and unrecognized volumes untouched, and SHALL perform no automatic or broad deletion.
+
+#### Scenario: Interrupted run leftovers are reported
+- GIVEN a run killed before its owned-resource cleanup left a per-run factory cache volume no container references
+- WHEN offline readiness runs with a validated manifest
+- THEN it reports `orphaned-volumes` as blocked, names the leftover volumes, and remediates with the explicit cleanup command
+
+#### Scenario: Cleanup removes only unused factory volumes
+- GIVEN unused per-run factory volumes, an in-use per-run factory volume, and volumes outside the per-run naming pattern
+- WHEN the explicit cleanup command runs
+- THEN it removes exactly the unused per-run volumes and leaves every other volume untouched
+
+#### Scenario: No leftovers remain
+- GIVEN no unused per-run factory cache volumes
+- WHEN offline readiness runs
+- THEN it reports `orphaned-volumes` as passed

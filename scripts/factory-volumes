@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""List or remove unused per-run factory cache volumes; never touches in-use or unrecognized volumes."""
+
+import argparse
+import os
+import subprocess
+import sys
+
+from factorylib.process import BudgetExhausted, Cancelled
+from factorylib.quality import SECRETS, orphaned_factory_volumes, remove_orphaned_volumes
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("list", "cleanup"),
+                        help="list reports unused per-run volumes; cleanup removes exactly those")
+    args = parser.parse_args()
+    env = {key: value for key, value in os.environ.items() if key not in SECRETS}
+    docker = os.environ.get("FACTORY_DOCKER_BIN", "docker")
+    try:
+        if args.action == "list":
+            for name in sorted(orphaned_factory_volumes(docker, env=env)):
+                print(name)
+        else:
+            removed = remove_orphaned_volumes(docker, env=env)
+            for name in removed:
+                print(f"removed {name}")
+            if not removed:
+                print("no unused per-run factory cache volumes")
+    except (Cancelled, BudgetExhausted):
+        return 130
+    except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+        print(f"factory-volumes: blocked: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -32,6 +32,38 @@ def volume_names(owner):
     return [f"crust-factory-cargo-{owner}", f"crust-factory-target-{owner}"]
 
 
+FACTORY_VOLUME_PATTERN = re.compile(r"crust-factory-(?:cargo|target)-[0-9a-f]{32}")
+
+
+def orphaned_factory_volumes(docker, budget=None, env=None):
+    """Per-run factory cache volumes that no existing container references."""
+    code, output = run([docker, "volume", "ls", "--quiet"], timeout=30, budget=budget, env=env)
+    if code:
+        raise ValueError("factory cache volume listing failed")
+    orphans = []
+    for name in output.split():
+        if not FACTORY_VOLUME_PATTERN.fullmatch(name):
+            continue
+        code, users = run([docker, "ps", "--all", "--quiet", "--filter", f"volume={name}"],
+                          timeout=30, budget=budget, env=env)
+        if code:
+            raise ValueError(f"cannot verify usage of factory cache volume {name}")
+        if not users.split():
+            orphans.append(name)
+    return orphans
+
+
+def remove_orphaned_volumes(docker, budget=None, env=None):
+    """Remove only unused per-run factory cache volumes; return the removed names."""
+    orphans = sorted(orphaned_factory_volumes(docker, budget=budget, env=env))
+    if orphans:
+        code, _ = run([docker, "volume", "rm", "--force", *orphans],
+                      timeout=60, budget=budget, env=env)
+        if code:
+            raise ValueError("orphaned factory cache volume removal failed")
+    return orphans
+
+
 def remove_owned_containers(docker, owner, env=None):
     if not re.fullmatch(r"[a-f0-9]{32}", owner):
         raise ValueError("invalid owned-container cleanup identity")
