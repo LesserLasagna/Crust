@@ -232,7 +232,7 @@ Before opening a pull request, verify:
 ### PR & Review Workflow
 
 1. **Open PRs ready for review by default** (`--draft` only when genuine uncertainty requires feedback before completion).
-2. **Independent code review**: [.github/workflows/droid-review.yml](.github/workflows/droid-review.yml) runs automatically on PRs. Follow [docs/code-review.md](docs/code-review.md) to answer every review comment (fix valid issues or reply with justification). If Droid skips or hits usage quota, obtain an independent human or second-agent review across both **Standards** and **Spec** axes before merging.
+2. **Droid or Claude Code review**: [.github/workflows/droid-review.yml](.github/workflows/droid-review.yml) runs automatically on ready PRs and on every follow-up push (`synchronize`). Every PR MUST have a completed **Droid** or **Claude Code** review on its final head commit before merge (a skipped, superseded, failed run or generic subagent alone does not satisfy this gate). Follow [docs/code-review.md](docs/code-review.md) to answer every review comment (fix valid issues or reply with justification); if Droid skips or hits usage quota/turn limits, run a read-only **Claude Code** review across both **Standards** and **Spec** axes before merging.
 3. **All CI checks green**: wait for `gate`, `CodeQL`, `openspec`, `advisories`, and offline test workflows before merging.
 4. **Board closeout** ([factory/stages/handoff.md](factory/stages/handoff.md)):
    - Merge PR cleanly and sync local `main`.
