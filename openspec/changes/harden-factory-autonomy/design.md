@@ -62,6 +62,21 @@ Build/gate execution retains the repository's offline container path. If this
 runner cannot execute the pinned binary, readiness blocks; it does not install
 tools into the image.
 
+Inference is brokered per run (#78): the controller starts a capability-free
+broker container (Python standard library + OpenSSL from the pinned
+`rust-devcontainer` image) that alone holds the upstream `FACTORY_API_KEY`,
+attached to a per-run Docker `--internal` network and upstream egress. The
+controller mints an ephemeral per-run CA, allowlisted Factory leaf certificates,
+and a random per-run session token. Workers join only the internal network (no
+direct egress), receive `HTTPS_PROXY`/`HTTP_PROXY`, the public ephemeral CA
+(`NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE`), and the disposable session token
+instead of the upstream key. The broker rejects `CONNECT` to any non-allowlisted
+host, verifies the per-run session token, and swaps only that token to the real
+upstream key over verified upstream TLS. Readiness verifies the internal
+network, broker egress policy, and key isolation without performing a model
+request. A broker that cannot start or verify fails closed; no direct-key
+fallback exists.
+
 Trusted host-side validation must not resolve Python imports from a candidate
 working directory. Worker artifacts are path/type/size checked before host reads,
 and authoritative gate evidence uses an isolated snapshot of the verified

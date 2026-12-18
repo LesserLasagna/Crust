@@ -72,12 +72,57 @@ if args[:2] == ['volume', 'rm']:
     with (root/'volume-calls.jsonl').open('a') as stream:
         stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
     sys.exit(1 if (root/'volume-cleanup-fail').exists() else 0)
+mode = (root/'mode').read_text() if (root/'mode').exists() else 'valid'
+if args[:2] == ['network', 'create']:
+    with (root/'broker-calls.jsonl').open('a') as stream:
+        stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
+    if '--label' in args:
+        with (root/'probe-labels').open('a') as stream:
+            stream.write(args[args.index('--label')+1]+'\\n')
+    sys.exit(1 if mode == 'broker-net-fail' else 0)
+if args[:2] == ['network', 'inspect']:
+    print('false' if mode == 'broker-not-internal' else 'true')
+    sys.exit(0)
+if args[:2] == ['network', 'connect']:
+    with (root/'broker-calls.jsonl').open('a') as stream:
+        stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
+    sys.exit(0)
+if args[:2] == ['network', 'rm']:
+    with (root/'broker-calls.jsonl').open('a') as stream:
+        stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
+    sys.exit(1 if mode == 'broker-net-rm-fail' else 0)
+if args and args[0] == 'create':
+    mounts = [args[i+1] for i,a in enumerate(args) if a == '--mount']
+    state_mount = next((m for m in mounts if 'target=/run/factory-broker-state' in m), '')
+    state_dir = state_mount.split('source=',1)[1].split(',',1)[0] if state_mount else ''
+    cname = args[args.index('--name')+1]
+    (root/f'broker-state-{cname}').write_text(state_dir)
+    with (root/'broker-calls.jsonl').open('a') as stream:
+        stream.write(json.dumps({
+            'argv':args, 'mounts':mounts,
+            'environment_names':sorted(os.environ),
+            'upstream_key':os.environ.get('FACTORY_API_KEY'),
+            'session_token':os.environ.get('BROKER_SESSION_TOKEN'),
+        })+'\\n')
+    sys.exit(1 if mode == 'broker-create-fail' else 0)
+if args and args[0] == 'start':
+    with (root/'broker-calls.jsonl').open('a') as stream:
+        stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
+    if mode == 'broker-start-fail':
+        sys.exit(1)
+    state_file = root/f'broker-state-{args[1]}'
+    if state_file.exists() and state_file.read_text():
+        (pathlib.Path(state_file.read_text())/'ready').write_text('ready\\n')
+    sys.exit(0)
+if args and args[0] == 'run' and '--name' in args and args[args.index('--name')+1].startswith('crust-factory-broker-probe-'):
+    print('broker-isolation: ok')
+    sys.exit(0)
 if args and args[0] == 'rm':
     with (root/'cleanup-order').open('a') as stream:
         stream.write('rm\\n')
     with (root/'cleanup-calls.jsonl').open('a') as stream:
         stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
-    if (root/'mode').exists() and (root/'mode').read_text() == 'cleanup-fail':
+    if mode == 'cleanup-fail':
         sys.exit(1)
     owned = root/'owned-build'
     if owned.exists() and owned.read_text().strip() in args:
@@ -89,11 +134,11 @@ tree = pathlib.Path(job.split('source=',1)[1].split(',',1)[0])
 context = json.loads((tree/'.factory/context.json').read_text())
 record = {'argv':args, 'mounts':mounts,
           'environment_names': sorted(os.environ),
+          'worker_api_key': os.environ.get('FACTORY_API_KEY', ''),
           'git_config':(tree/'.git/config').read_text(),
           'context':context}
 with (root/'calls.jsonl').open('a') as stream:
     stream.write(json.dumps(record)+'\\n')
-mode = (root/'mode').read_text() if (root/'mode').exists() else 'valid'
 if context['stage'] == 'triage' and mode == 'spec-valid': mode = 'valid'
 if context['stage'] == 'implement' and mode == 'scorer-revise': mode = 'missing'
 if mode == 'wait':
@@ -331,10 +376,27 @@ if mode == 'leak-duplicate':
         self.assertNotIn("GITHUB_TOKEN", record["environment_names"])
         self.assertNotIn("forge-test-value", result.stdout + result.stderr + str(record))
         self.assertNotIn("docker.sock", str(record["mounts"]))
-        self.assertEqual(len(record["mounts"]), 2)
+        self.assertEqual(len(record["mounts"]), 3)
         self.assertFalse(any(f"source={self.tree}," in mount for mount in record["mounts"]))
         self.assertNotIn("[remote", record["git_config"])
         self.assertTrue(any("HOME=/tmp/" in arg for arg in record["argv"]))
+        # Worker holds only a disposable session token, never the upstream FACTORY_API_KEY.
+        self.assertTrue(record["worker_api_key"].startswith("fk-session-"))
+        self.assertNotEqual(record["worker_api_key"], "inference-test-value")
+        self.assertNotIn("inference-test-value", json.dumps(record))
+        self.assertIn("--network", record["argv"])
+        worker_net = record["argv"][record["argv"].index("--network") + 1]
+        self.assertTrue(worker_net.startswith("crust-factory-net-"))
+        self.assertTrue(any("target=/run/factory-broker/ca.pem,readonly" in m for m in record["mounts"]))
+        self.assertFalse(any("server.key" in m or "ca.key" in m for m in record["mounts"]))
+        self.assertIn("HTTPS_PROXY=http://factory-broker:3128", record["argv"])
+        broker_calls = list(map(json.loads, (self.directory / "broker-calls.jsonl").read_text().splitlines()))
+        create_call = next(c for c in broker_calls if c["argv"][0] == "create")
+        self.assertEqual(create_call["upstream_key"], "inference-test-value")
+        self.assertEqual(create_call["session_token"], record["worker_api_key"])
+        self.assertTrue(any(c["argv"][:3] == ["network", "create", "--internal"] and worker_net in c["argv"]
+                            for c in broker_calls))
+        self.assertTrue(any(c["argv"] == ["network", "rm", worker_net] for c in broker_calls))
 
     def rejects_privileged_worker_edits_and_unrelated_spec_artifacts(self):
         for mode, stage in (("privileged", "implement"), ("unscoped", "spec")):
@@ -359,6 +421,22 @@ if mode == 'leak-duplicate':
                 (self.directory / "mode").write_text(mode)
                 result = self.worker()
                 self.assertNotEqual(result.returncode, 0)
+
+    def rejects_worker_launch_when_broker_setup_or_network_cleanup_fails(self):
+        for mode in ("broker-net-fail", "broker-not-internal", "broker-create-fail", "broker-start-fail"):
+            with self.subTest(mode=mode):
+                (self.directory / "mode").write_text(mode)
+                calls_file = self.directory / "calls.jsonl"
+                if calls_file.exists():
+                    calls_file.unlink()
+                result = self.worker()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(calls_file.exists())
+                self.assertNotIn("inference-test-value", result.stdout + result.stderr)
+        (self.directory / "mode").write_text("broker-net-rm-fail")
+        result = self.worker()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cleanup", result.stderr)
 
     def rejects_unverified_container_cleanup_before_returning_success(self):
         (self.directory / "mode").write_text("cleanup-fail")
@@ -411,9 +489,29 @@ if mode == 'leak-duplicate':
         self.env["FACTORY_DOCKER_BIN"] = shutil.which("docker")
         self.droid.write_text("#!/bin/sh\nset -eu\n" + CREDENTIAL_FREE + """[ ! -e /var/run/docker.sock ]
 [ "$HOME" = /tmp/crust-worker-home ]
+[ "$FACTORY_API_KEY" != "inference-test-value" ]
+[ ! -e /run/factory-broker/server.key ]
 python3 - <<'PY'
-import json
+import json, os, socket, ssl
 from pathlib import Path
+assert os.environ['FACTORY_API_KEY'].startswith('fk-session-')
+try:
+    s = socket.create_connection(('192.0.2.1', 443), timeout=1.0)
+    s.close()
+    raise SystemExit('direct egress unexpectedly succeeded')
+except OSError:
+    pass
+crlf = bytes([13, 10])
+s = socket.create_connection(('factory-broker', 3128), timeout=5.0)
+s.sendall(b'CONNECT example.com:443 HTTP/1.1' + crlf + b'Host: example.com:443' + crlf + crlf)
+assert s.recv(512).startswith(b'HTTP/1.1 403')
+s.close()
+s = socket.create_connection(('factory-broker', 3128), timeout=5.0)
+s.sendall(b'CONNECT api.factory.ai:443 HTTP/1.1' + crlf + b'Host: api.factory.ai:443' + crlf + crlf)
+assert s.recv(512).startswith(b'HTTP/1.1 200')
+ctx = ssl.create_default_context(cafile=os.environ['NODE_EXTRA_CA_CERTS'])
+tls = ctx.wrap_socket(s, server_hostname='api.factory.ai')
+tls.close()
 context = json.loads(Path('.factory/context.json').read_text())
 scope = {key:context[key] for key in ('repository','issue','slug','work_item')}
 scope.update(areas=['core'], dependencies=[], risks=['bounded history'])
