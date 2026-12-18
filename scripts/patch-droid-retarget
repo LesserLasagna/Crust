@@ -7,7 +7,7 @@ import re
 import sys
 
 
-SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 WORKFLOW_PATH = Path(__file__).resolve().parents[1] / ".github/workflows/droid-review.yml"
 LIFECYCLE_REL = Path("src/github/operations/review-lifecycle.ts")
 TAG_REL = Path("src/tag/index.ts")
@@ -17,9 +17,10 @@ LIFECYCLE_REPLACEMENT = (
     + LIFECYCLE_ANCHOR
 )
 TAG_ANCHOR = "): Promise<boolean> {\n  const { owner, repo } = context.repository;"
-TAG_REPLACEMENT = (
-    '): Promise<boolean> {\n  if (context.eventAction === "edited") return false;\n'
-    "  const { owner, repo } = context.repository;"
+TAG_REPLACEMENT = TAG_ANCHOR.replace(
+    "\n",
+    '\n  if (context.eventAction === "edited") return false;\n',
+    1,
 )
 
 
@@ -128,7 +129,6 @@ def extract_pinned_ref(workflow_path=WORKFLOW_PATH):
                 if BLOCK_SCALAR_RE.fullmatch(raw_val.strip()):
                     block_scalar_indent = ind
             continue
-        from_dash = False
         if stripped.startswith("- ") and (step_indent is None or ind == step_indent):
             if in_step:
                 flush()
@@ -140,7 +140,6 @@ def extract_pinned_ref(workflow_path=WORKFLOW_PATH):
             step_with = {}
             stripped = stripped[2:].strip()
             key_ind = step_indent + 2
-            from_dash = True
         elif in_step and ind <= step_indent:
             flush()
             in_step = False
@@ -157,7 +156,7 @@ def extract_pinned_ref(workflow_path=WORKFLOW_PATH):
         if in_with and key_ind <= with_indent:
             in_with = False
         if BLOCK_SCALAR_RE.fullmatch(value):
-            block_scalar_indent = step_indent if from_dash else key_ind
+            block_scalar_indent = key_ind
             continue
         if not in_with and key_ind == step_indent + 2:
             if key == "uses" and unquoted.startswith("actions/checkout@"):
@@ -181,9 +180,9 @@ def extract_pinned_ref(workflow_path=WORKFLOW_PATH):
     sha = matches[0]
     if not SHA_RE.fullmatch(sha):
         raise ValueError(
-            f"Factory-AI/droid-action ref in {workflow_path} must be a 40-char lowercase hex SHA, got {sha!r}"
+            f"Factory-AI/droid-action ref in {workflow_path} must be a 40-char hex SHA, got {sha!r}"
         )
-    return sha
+    return sha.lower()
 
 
 def apply_patch(checkout_dir):
