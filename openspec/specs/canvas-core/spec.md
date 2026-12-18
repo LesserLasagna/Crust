@@ -33,7 +33,7 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - THEN construction succeeds with `is_dirty() == false`, whereas any other length returns `CanvasError::BufferLengthMismatch`
 
 ### Requirement: Pixel Access, Dirty Tracking, Clear, and Resize
-`Canvas` SHALL support bounds-safe pixel reads and writes, explicit `dirty` tracking, full-canvas `clear`, and top-left-preserving `resize`.
+`Canvas` SHALL support bounds-safe pixel reads and writes, explicit `dirty` tracking, full-canvas `clear`, top-left-preserving `resize`, and `ResizeMode` (`Crop`, `Stretch`) with nearest-neighbor `resize_stretch` matching integer floor mapping (`src = dst * old / new`).
 
 #### Scenario: Out-of-bounds pixel writes are safe no-ops
 - GIVEN an initialized clean canvas
@@ -45,9 +45,14 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - WHEN `Canvas::resize` is called with different valid dimensions
 - THEN overlapping top-left pixels are preserved, newly exposed pixels equal `fill`, and `is_dirty()` becomes `true`
 
+#### Scenario: Nearest-neighbor stretch resamples canvas cleanly
+- GIVEN a canvas with painted pixels and valid target `(new_width, new_height)`
+- WHEN `Canvas::resize_stretch` is called with different dimensions
+- THEN each destination pixel `(x, y)` copies source `(x * old_w / new_w, y * old_h / new_h)` and `is_dirty()` becomes `true`, while invalid dimensions return `CanvasError` without mutating state
+
 #### Scenario: Same-dimension resize is a no-op
 - GIVEN a clean canvas of size `(w, h)`
-- WHEN `Canvas::resize(w, h, fill)` is called
+- WHEN `Canvas::resize(w, h, fill)` or `Canvas::resize_stretch(w, h)` is called
 - THEN it returns `Ok(())` and leaves `is_dirty()` unchanged
 
 ### Requirement: Smooth Brush, Eraser, and Line Rasterization

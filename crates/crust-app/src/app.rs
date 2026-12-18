@@ -3,7 +3,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
 
-use crust_core::{Color, ImageTransform, Tool};
+use crust_core::{Color, ImageTransform, ResizeMode, Tool};
 use eframe::egui;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -20,6 +20,7 @@ mod chrome;
 mod help;
 mod pixel_grid;
 mod pixel_icons;
+mod resize_handles;
 mod text_overlay;
 
 const TOOLS: [Tool; 9] = [
@@ -607,6 +608,11 @@ impl PaintApp {
                 self.state.apply_transform(ImageTransform::InvertColors);
                 ui.close();
             }
+            ui.separator();
+            if ui.button("Resize Canvas...").clicked() {
+                self.state.open_resize_modal();
+                ui.close();
+            }
         });
     }
 
@@ -779,7 +785,7 @@ impl PaintApp {
     }
 
     fn handle_viewport_pointer(&mut self, response: &egui::Response, rect: egui::Rect) {
-        if self.state.modal != ActiveModal::None {
+        if self.state.modal != ActiveModal::None || self.state.resize_drag.is_some() {
             return;
         }
         let shift = response.ctx.input(|i| i.modifiers.shift);
@@ -841,8 +847,18 @@ impl PaintApp {
                         self.state.canvas.width() as f32 * self.state.zoom,
                         self.state.canvas.height() as f32 * self.state.zoom,
                     );
-                    let (rect, response) =
-                        ui.allocate_exact_size(canvas_size, egui::Sense::click_and_drag());
+                    let outer_size = canvas_size
+                        + egui::vec2(
+                            resize_handles::SCROLL_HANDLE_MARGIN,
+                            resize_handles::SCROLL_HANDLE_MARGIN,
+                        );
+                    let (outer_rect, _) = ui.allocate_exact_size(outer_size, egui::Sense::hover());
+                    let rect = egui::Rect::from_min_size(outer_rect.min, canvas_size);
+                    let response = ui.interact(
+                        rect,
+                        ui.scope_id().with("crust_canvas_viewport"),
+                        egui::Sense::click_and_drag(),
+                    );
                     self.canvas_rect = Some(rect);
 
                     let painter = ui.painter_at(rect);
@@ -879,9 +895,58 @@ impl PaintApp {
                     );
 
                     self.paint_selection_outline(&painter, rect);
+                    resize_handles::draw_and_handle_resize_handles(ui, rect, &mut self.state);
                     self.handle_viewport_pointer(&response, rect);
                 });
             });
+    }
+
+    fn ui_resize_canvas_modal_body(&mut self, ui: &mut egui::Ui, just_opened: bool) {
+        let mut width_changed = false;
+        let mut height_changed = false;
+        let mut toggle_lock = None;
+        if let ActiveModal::ResizeCanvas {
+            width_text,
+            height_text,
+            mode,
+            lock_aspect,
+            error,
+            ..
+        } = &mut self.state.modal
+        {
+            ui.horizontal(|ui| {
+                let label = ui.label("Width:");
+                let field = ui.text_edit_singleline(width_text).labelled_by(label.id);
+                if just_opened {
+                    field.request_focus();
+                }
+                width_changed = field.changed();
+            });
+            ui.horizontal(|ui| {
+                let label = ui.label("Height:");
+                let field = ui.text_edit_singleline(height_text).labelled_by(label.id);
+                height_changed = field.changed();
+            });
+            let mut locked = *lock_aspect;
+            if ui.checkbox(&mut locked, "Lock aspect ratio").changed() {
+                toggle_lock = Some(locked);
+            }
+            ui.horizontal(|ui| {
+                ui.radio_value(mode, ResizeMode::Crop, "Crop / Extend");
+                ui.radio_value(mode, ResizeMode::Stretch, "Stretch (nearest-neighbor)");
+            });
+            if let Some(msg) = error {
+                ui.colored_label(theme::STATUS_ERROR, msg.as_str());
+            }
+        }
+        if let Some(locked) = toggle_lock {
+            self.state.set_resize_lock_aspect(locked);
+        }
+        if width_changed {
+            self.state.sync_resize_width();
+        } else if height_changed {
+            self.state.sync_resize_height();
+        }
     }
 
     fn ui_modal_body(&mut self, ui: &mut egui::Ui, just_opened: bool) -> bool {
@@ -902,11 +967,6 @@ impl PaintApp {
                 width_text,
                 height_text,
                 error,
-            }
-            | ActiveModal::ResizeCanvas {
-                width_text,
-                height_text,
-                error,
             } => {
                 ui.horizontal(|ui| {
                     let label = ui.label("Width:");
@@ -922,6 +982,9 @@ impl PaintApp {
                 if let Some(msg) = error {
                     ui.colored_label(theme::STATUS_ERROR, msg.as_str());
                 }
+            }
+            ActiveModal::ResizeCanvas { .. } => {
+                self.ui_resize_canvas_modal_body(ui, just_opened);
             }
             ActiveModal::OpenPath { path_text, error }
             | ActiveModal::SaveAsPath { path_text, error } => {

@@ -32,6 +32,154 @@ fn run_frame(ctx: &egui::Context, app: &mut PaintApp, input: egui::RawInput) {
 }
 
 #[test]
+fn resize_handles_geometry_and_cursors() {
+    use super::resize_handles::{
+        RESIZE_HANDLE_HIT_SIZE, RESIZE_HANDLE_SIZE, handle_cursor, handle_hit_rect,
+        handle_visual_rect,
+    };
+    use crate::state::ResizeHandle;
+
+    let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(40.0, 30.0));
+    assert_eq!(
+        handle_cursor(ResizeHandle::Right),
+        egui::CursorIcon::ResizeHorizontal
+    );
+    assert_eq!(
+        handle_cursor(ResizeHandle::Bottom),
+        egui::CursorIcon::ResizeVertical
+    );
+    assert_eq!(
+        handle_cursor(ResizeHandle::BottomRight),
+        egui::CursorIcon::ResizeNwSe
+    );
+    for handle in [
+        ResizeHandle::Right,
+        ResizeHandle::Bottom,
+        ResizeHandle::BottomRight,
+    ] {
+        let vis = handle_visual_rect(rect, handle);
+        let hit = handle_hit_rect(rect, handle);
+        assert!((vis.width() - RESIZE_HANDLE_SIZE).abs() < f32::EPSILON);
+        assert!((hit.width() - RESIZE_HANDLE_HIT_SIZE).abs() < f32::EPSILON);
+    }
+}
+
+fn shapes_contain_spark_line(shapes: &[egui::epaint::ClippedShape]) -> bool {
+    shapes.iter().any(|clipped| match &clipped.shape {
+        egui::Shape::LineSegment { stroke, .. } => stroke.color == crate::theme::SPARK,
+        egui::Shape::Vec(inner) => inner.iter().any(|s| {
+            matches!(
+                s,
+                egui::Shape::LineSegment { stroke, .. } if stroke.color == crate::theme::SPARK
+            )
+        }),
+        _ => false,
+    })
+}
+
+fn pointer_frame(screen: Option<egui::Rect>, events: Vec<egui::Event>) -> egui::RawInput {
+    egui::RawInput {
+        screen_rect: screen,
+        events,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn resize_handles_drag_preview_commit_and_modal_inertness() {
+    use super::resize_handles::handle_hit_rect;
+    use crate::state::ResizeHandle;
+    use crust_core::Canvas;
+
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    app.state.canvas = Canvas::new(40, 30, Color::WHITE).unwrap();
+    app.state.texture_dirty = true;
+    let screen = Some(egui::Rect::from_min_size(
+        egui::pos2(0.0, 0.0),
+        egui::vec2(1024.0, 768.0),
+    ));
+
+    run_frame(&ctx, &mut app, pointer_frame(screen, Vec::new()));
+    let rect = app.canvas_rect.expect("canvas_rect recorded");
+    let start = handle_hit_rect(rect, ResizeHandle::BottomRight).center();
+    let target = start + egui::vec2(20.0, 10.0);
+
+    run_frame(
+        &ctx,
+        &mut app,
+        pointer_frame(
+            screen,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ),
+    );
+    let mut mid_output = ctx.run_ui(
+        pointer_frame(screen, vec![egui::Event::PointerMoved(target)]),
+        |ui| app.render_ui(ui),
+    );
+    mid_output.textures_delta.clear();
+    assert!(app.state.resize_drag.is_some());
+    assert_eq!(
+        (app.state.canvas.width(), app.state.canvas.height()),
+        (40, 30)
+    );
+    assert_eq!(
+        mid_output.platform_output.cursor_icon,
+        egui::CursorIcon::ResizeNwSe
+    );
+    assert!(
+        shapes_contain_spark_line(&mid_output.shapes),
+        "expected dashed SPARK preview outline"
+    );
+
+    run_frame(
+        &ctx,
+        &mut app,
+        pointer_frame(
+            screen,
+            vec![egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ),
+    );
+    assert!(app.state.resize_drag.is_none());
+    assert!(app.state.canvas.width() > 40 && app.state.canvas.height() > 30);
+    assert_eq!(app.state.history.undo_len(), 1);
+
+    app.state.open_resize_modal();
+    let hit = handle_hit_rect(app.canvas_rect.unwrap(), ResizeHandle::Right).center();
+    run_frame(
+        &ctx,
+        &mut app,
+        pointer_frame(
+            screen,
+            vec![
+                egui::Event::PointerMoved(hit),
+                egui::Event::PointerButton {
+                    pos: hit,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerMoved(hit + egui::vec2(30.0, 0.0)),
+            ],
+        ),
+    );
+    assert!(app.state.resize_drag.is_none());
+}
+
+#[test]
 fn color32_conversions_round_trip() {
     let opaque = Color::rgb(12, 34, 56);
     assert_eq!(from_color32(to_color32(opaque)), opaque);
@@ -316,6 +464,9 @@ fn headless_render_modals_confirm_and_cancel() {
     app.state.modal = ActiveModal::ResizeCanvas {
         width_text: "20".to_owned(),
         height_text: "20".to_owned(),
+        mode: crust_core::ResizeMode::Crop,
+        lock_aspect: false,
+        aspect_ratio: 1.0,
         error: Some("resize err".to_owned()),
     };
     run_frame(&ctx, &mut app, egui::RawInput::default());

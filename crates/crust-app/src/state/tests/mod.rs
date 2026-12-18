@@ -6,6 +6,7 @@ use crust_core::{Canvas, Color, Point, Tool};
 mod clipboard;
 mod constrain;
 mod pixel_grid;
+mod resize;
 mod text;
 mod transforms;
 mod web_io;
