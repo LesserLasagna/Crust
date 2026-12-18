@@ -26,7 +26,15 @@ This directory defines Crust's software factory according to the
   `--online` additionally reads effective user/token capabilities, project
   permissions, main protection and workflow triggers, secret metadata, and
   recent trusted review evidence. Unverifiable token permissions block delivery
-  readiness rather than falling back to `GITHUB_TOKEN`.
+  readiness rather than falling back to `GITHUB_TOKEN`. Offline readiness also
+  blocks on `orphaned-volumes` when an interrupted run left unused per-run
+  `crust-factory-cargo-*`/`crust-factory-target-*` cache volumes behind;
+  `python3 scripts/factory-volumes list [--owner <run>] [VOLUME ...]` reports
+  them and `python3 scripts/factory-volumes cleanup [--owner <run>] [--release-abandoned-lease] [VOLUME ...]`
+  removes only matching unused local factory-named volumes without `--force`
+  (with `--release-abandoned-lease` explicitly releasing exited fetch-lease
+  containers for the named `--owner` after a hard kill), never touching in-use,
+  unselected, cluster, or unrecognized ones.
 - `runners/rust-devcontainer.yaml` — Pinned container execution environment
   matching `.devcontainer/compose.yaml`.
 - `workers/` — Role definitions (`foreman`, `architect`, `implementer`,

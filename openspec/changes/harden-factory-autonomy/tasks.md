@@ -75,6 +75,21 @@
 - [x] 11.3 Cover spec-transition recovery, persisted revision reasons and timed-out probe cleanup at existing public entry points; repeat affected timing tests five times.
 - [x] 11.4 Run factory and pipeline suites, spec checks, intake and the complete gate; publish fixes and track missing capabilities without running task 9.4.
 
+## 14. Orphaned factory volumes (#81)
+
+- [x] 14.1 Report unused per-run factory cache volumes as an
+  `orphaned-volumes` offline readiness blocker naming each leftover, with
+  explicit cleanup remediation; keep the check not-run without a validated
+  manifest so untrusted trees trigger no Docker calls.
+- [x] 14.2 Add `scripts/factory-volumes list|cleanup`, re-verifying usage at
+  removal time and removing only unused volumes matching the strict per-run
+  factory naming pattern.
+- [x] 14.3 Extend the readiness fake-Docker seam with volume listing, usage
+  filtering, and removal; cover interrupted-run leftovers, in-use volumes, and
+  unrecognized names through the public CLIs.
+- [x] 14.4 Update specification, design, README, and tasks evidence; run the
+  factory suites, repeated process tests, and the full gate.
+
 ## Verification evidence
 
 - Final Python factory suite: 91 tests, 90 passed and one opt-in real-container
@@ -139,6 +154,15 @@
   `gate: PASSED, every step ran` with 252 Rust tests and 95.29% line coverage.
 - The missing atomic destination guarantee is tracked in #85. Task 9.4 remains
   unauthorized and not run.
+- Orphaned factory volumes (#81): the 133-test factory suite passed (one opt-in
+  real-container worker smoke skipped), and the two new subprocess volume tests
+  passed in each of five repetitions. Real dogfood: readiness blocked on the
+  interrupted run's leftover per-run volume, `scripts/factory-volumes cleanup`
+  removed exactly it (leaving in-use gate volumes untouched), and readiness
+  then passed. Cross-spec consistency (13 specs, 77 requirements), strict
+  OpenSpec validation (14 items), and the full pinned-container gate
+  (`gate: PASSED, every step ran`, 95.28% line coverage) passed on the pushed
+  tip.
 
 ## 12. Atomic merge destination (#85)
 

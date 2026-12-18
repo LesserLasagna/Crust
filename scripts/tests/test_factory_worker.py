@@ -76,6 +76,8 @@ if args and args[0] == 'ps':
         if (root/'owned-build').exists():
             print((root/'owned-build').read_text())
     sys.exit(0)
+if args[:2] == ['volume', 'ls']:
+    sys.exit(fb.handle_volume_ls(root, args))
 if args[:2] == ['volume', 'rm']:
     with (root/'cleanup-order').open('a') as stream:
         stream.write('volume\\n')

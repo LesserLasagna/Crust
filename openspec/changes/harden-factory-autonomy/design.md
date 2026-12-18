@@ -242,6 +242,24 @@ gate/scorer/review/merge links, and blockers. Emit a sanitized CI summary and
 retain safe diagnostic artifacts on failure. Do not present these checks as a
 new global 84-criterion Factory readiness score.
 
+### 8. Report and explicitly clean orphaned per-run cache volumes
+
+A run killed before its owned-resource cleanup (for example, an outer command
+timeout) can leave `crust-factory-cargo-<run>` / `crust-factory-target-<run>`
+volumes behind; their stale Compose labels then warn on every later container
+launch. Readiness therefore reports `orphaned-volumes`: a volume matches the
+per-run factory naming pattern and no container references it. The check is
+not-run without a validated manifest so an untrusted tree never triggers
+Docker calls. Removal is never automatic or broad: the explicit
+`scripts/factory-volumes cleanup [--owner <run>] [VOLUME ...]` command
+re-verifies local-only usage at removal time, excludes Swarm cluster volumes,
+removes matching volumes one by one without `--force` so Docker retains its
+in-use protection and partial failures report both confirmed deletions and
+failed volumes, and stops its active Docker child on `SIGTERM`. To protect live
+runs across the fetch-to-gate interval in `scripts/in-container`, owner-scoped
+`fetch` runs retain an owner-labeled container reference on `cargo-home` until
+the follow-up container finishes.
+
 ## Risks / Trade-offs
 
 - [Worker sandbox cannot run Droid] -> smoke the exact binary in the pinned

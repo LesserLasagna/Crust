@@ -16,7 +16,8 @@ from .forge import completed_review, Forge
 from .protection import (NON_BLOCKING_PUSH_RULES, classic_blocks_beyond_push_allowlist,
                          classic_blocks_direct_push, classic_protection_selection,
                          main_classic_rules, required_checks, validated_connection)
-from .quality import SECRETS, remove_owned_build, remove_owned_containers, volume_names
+from .quality import (SECRETS, orphaned_factory_volumes,
+                      remove_owned_build, remove_owned_containers, volume_names)
 from .worker import ROOT
 
 
@@ -133,7 +134,40 @@ def offline(tree, report, budget=None, env=None):
                    else "Preflight or owned-resource cleanup did not complete successfully.",
                    "" if passed else "Check runner availability and the bounded preflight command.")
     inference_isolation(report, contract, budget, env, trusted_image)
+    orphaned_volumes(report, contract, budget, env)
     return contract
+
+
+def orphaned_volumes(report, contract, budget=None, env=None):
+    """Report per-run factory cache volumes an interrupted run left behind."""
+    docker = shutil.which(os.environ.get("FACTORY_DOCKER_BIN", "docker"))
+    if not contract:
+        # An untrusted tree must not trigger Docker calls through readiness.
+        report.add("orphaned-volumes", "not-run",
+                   "A validated manifest is required before inspecting factory cache volumes.",
+                   "Resolve the manifest blocker first.")
+        return
+    if not docker:
+        report.add("orphaned-volumes", "not-run",
+                   "Docker is unavailable to inspect factory cache volumes.",
+                   "Use a runner with Docker provisioned; do not install a repair.")
+        return
+    try:
+        orphans = orphaned_factory_volumes(docker, budget=budget, env=env)
+    except (Cancelled, BudgetExhausted):
+        raise
+    except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+        report.add("orphaned-volumes", "blocked",
+                   f"Factory cache volume usage could not be verified: {error}.",
+                   "Inspect Docker volume state; do not remove volumes outside the factory naming scope.")
+        return
+    if orphans:
+        remediation = "Remove exactly these with: scripts/factory-volumes cleanup " + " ".join(orphans)
+        report.add("orphaned-volumes", "blocked",
+                   "Unused per-run factory cache volumes remain: " + ", ".join(orphans) + ".",
+                   remediation)
+    else:
+        report.add("orphaned-volumes", "passed", "No unused per-run factory cache volumes remain.")
 
 
 def inference_isolation(report, contract, budget, env, trusted_image):

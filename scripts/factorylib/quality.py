@@ -28,12 +28,138 @@ class RevisionNeeded(ValueError):
         self.findings = list(findings)
 
 
+FACTORY_VOLUME_PREFIX = "crust-factory"
+FACTORY_VOLUME_KINDS = ("cargo", "target")
+OWNER_HEX_PATTERN = r"[0-9a-f]{32}"
+FACTORY_VOLUME_PATTERN = re.compile(
+    rf"{re.escape(FACTORY_VOLUME_PREFIX)}-(?:{'|'.join(FACTORY_VOLUME_KINDS)})-({OWNER_HEX_PATTERN})"
+)
+
+
 def volume_names(owner):
-    return [f"crust-factory-cargo-{owner}", f"crust-factory-target-{owner}"]
+    return [f"{FACTORY_VOLUME_PREFIX}-{kind}-{owner}" for kind in FACTORY_VOLUME_KINDS]
+
+
+def validate_volume_selection(owners=None, volumes=None):
+    owner_set = set()
+    for owner in owners or ():
+        if not isinstance(owner, str) or not re.fullmatch(OWNER_HEX_PATTERN, owner):
+            raise ValueError(f"invalid factory volume owner: {owner!r}")
+        owner_set.add(owner)
+    volume_set = set()
+    for name in volumes or ():
+        if not isinstance(name, str) or not FACTORY_VOLUME_PATTERN.fullmatch(name):
+            raise ValueError(f"invalid factory cache volume name: {name!r}")
+        volume_set.add(name)
+    return owner_set, volume_set
+
+
+def orphaned_factory_volumes(docker, budget=None, env=None, owners=None, volumes=None):
+    """Sorted list of local per-run factory cache volumes no existing container references."""
+    owner_set, volume_set = validate_volume_selection(owners=owners, volumes=volumes)
+    code, output = run(
+        [docker, "volume", "ls", "--format", "{{json .}}"],
+        timeout=30, budget=budget, env=env,
+    )
+    if code:
+        raise ValueError("factory cache volume listing failed")
+    candidates = set()
+    for line in output.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            raise ValueError("factory cache volume listing is malformed") from None
+        if not isinstance(record, dict) or not isinstance(record.get("Name"), str):
+            raise ValueError("factory cache volume listing is malformed")
+        # Exclude Swarm cluster volumes: local `docker ps` cannot see remote-node mounts.
+        if record.get("Scope") != "local":
+            continue
+        if record.get("Availability") not in (None, "", "N/A"):
+            continue
+        name = record["Name"]
+        match = FACTORY_VOLUME_PATTERN.fullmatch(name)
+        if not match or name in candidates:
+            continue
+        owner = match.group(1)
+        if (owner_set and owner not in owner_set) or (volume_set and name not in volume_set):
+            continue
+        candidates.add(name)
+    orphans = []
+    for name in sorted(candidates):
+        code, users = run([docker, "ps", "--all", "--quiet", "--filter", f"volume={name}"],
+                          timeout=30, budget=budget, env=env)
+        if code:
+            raise ValueError(f"cannot verify usage of factory cache volume {name}")
+        if not users.split():
+            orphans.append(name)
+    return orphans
+
+
+def remove_orphaned_volumes(docker, env=None, owners=None, volumes=None):
+    """Remove selected unused local per-run factory cache volumes; return (removed, failed)."""
+    orphans = orphaned_factory_volumes(docker, env=env, owners=owners, volumes=volumes)
+    removed = []
+    failed = []
+    for name in orphans:
+        # Omit --force so Docker keeps in-use protection and never touches same-named cluster volumes.
+        code, _ = run([docker, "volume", "rm", name], timeout=60, env=env)
+        if code == 0:
+            removed.append(name)
+        else:
+            failed.append(name)
+    return removed, failed
+
+
+def release_abandoned_fetch_leases(docker, owners, env=None):
+    """Remove exited fetch-lease containers for explicitly selected owners; return (released, failed)."""
+    owner_set, _ = validate_volume_selection(owners=owners)
+    if not owner_set:
+        raise ValueError("abandoned fetch-lease recovery requires at least one --owner")
+    released = []
+    failed = []
+    for owner in sorted(owner_set):
+        lease_pattern = re.compile(rf"crust-fetch-lease-{owner}-[0-9]+")
+        seen_ids = set()
+        for status in ("exited", "dead"):
+            code, output = run(
+                [docker, "ps", "--all", "--no-trunc",
+                 "--filter", f"label=crust.factory.run={owner}",
+                 "--filter", f"status={status}",
+                 "--format", "{{.ID}}\t{{.Names}}"],
+                timeout=30, env=env,
+            )
+            if code:
+                raise ValueError(f"cannot inspect abandoned fetch leases for owner {owner}")
+            for line in output.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                parts = line.split("\t", 1)
+                if len(parts) != 2:
+                    raise ValueError("abandoned fetch-lease listing is malformed")
+                cid, cname = parts[0].strip(), parts[1].strip()
+                if not lease_pattern.fullmatch(cname):
+                    continue
+                # Require untruncated 64-char IDs so Docker cannot match a short ID against an unrelated name.
+                if not re.fullmatch(r"[0-9a-f]{64}", cid):
+                    raise ValueError(f"abandoned fetch-lease listing returned truncated container ID for {cname}")
+                if cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+                # Omit --force so Docker never kills a running container.
+                rm_code, _ = run([docker, "rm", cid], timeout=30, env=env)
+                if rm_code == 0:
+                    released.append(cname)
+                else:
+                    failed.append(cname)
+    return released, failed
 
 
 def remove_owned_containers(docker, owner, env=None):
-    if not re.fullmatch(r"[a-f0-9]{32}", owner):
+    if not re.fullmatch(OWNER_HEX_PATTERN, owner):
         raise ValueError("invalid owned-container cleanup identity")
     label = f"label=crust.factory.run={owner}"
     code, output = run([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)
