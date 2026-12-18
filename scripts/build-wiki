@@ -4,6 +4,7 @@
 # Usage: scripts/build-wiki [OUT_DIR]
 set -euo pipefail
 
+caller_pwd=$(pwd)
 top=$(cd "$(dirname "$0")/.." && pwd)
 cd "$top"
 
@@ -20,7 +21,7 @@ Default OUT_DIR: .reports/wiki
 EOF
 }
 
-out_dir=.reports/wiki
+out_dir="$top/.reports/wiki"
 case "${1:-}" in
   --help|-h)
     usage
@@ -39,7 +40,10 @@ case "${1:-}" in
       usage >&2
       exit 2
     fi
-    out_dir=$1
+    case "$1" in
+      /*) out_dir=$1 ;;
+      *) out_dir="$caller_pwd/$1" ;;
+    esac
     ;;
 esac
 
@@ -109,7 +113,7 @@ Fast, minimal Rust pixel paint application (`crust-core` + `crust-app`), running
 ## Repository Overview
 
 EOF
-  awk '/^## Overview$/,/^## Development$/ { if ($0 != "## Development") print }' README.md
+  awk '/^## Overview$/,/^## Development$/ { if ($0 != "## Overview" && $0 != "## Development") print }' README.md
   cat <<'EOF'
 
 ## OpenSpec Capabilities
@@ -150,7 +154,8 @@ Crust provides a focused classic Paint workspace with nearest-neighbor `0.25x` t
 - **Open PNG:** `Ctrl+O` (`File -> Open...`) or drag-and-drop a PNG directly onto the canvas.
 - **Save / Save As:** `Ctrl+S` / `Ctrl+Shift+S` or click the top-bar Save indicator icon right of the document chip.
 - **Undo / Redo:** `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` (also quick buttons below the canvas).
-- **Clipboard & Crop:** `Ctrl+X` (Cut), `Ctrl+C` (Copy selection or full canvas), `Ctrl+V` (Paste floating selection with auto-expand), `Image -> Crop to Selection`.
+- **Clipboard & Crop:** `Ctrl+X` (Cut), `Ctrl+C` (Copy selection or full canvas), `Ctrl+V` (Paste floating selection with auto-expand), `Edit -> Crop to Selection`.
+- **Image Transforms:** `Image -> Rotate 90° CW/CCW / 180°`, `Flip Horizontal / Vertical`, `Invert Colors`.
 - **Zoom & Pixel Grid:** `Ctrl+=` (Zoom In), `Ctrl+-` (Zoom Out), `Ctrl+0` (Reset `100%`), `Ctrl+G` (Toggle Pixel Grid at `>= 400%` zoom).
 
 ## Desktop vs Browser WebAssembly Workflows
@@ -237,7 +242,13 @@ EOF
 This page mirrors key engineering guidelines from [CONTRIBUTING.md](https://github.com/LesserLasagna/Crust/blob/main/CONTRIBUTING.md), [AGENTS.md](https://github.com/LesserLasagna/Crust/blob/main/AGENTS.md), and [docs/architecture.md](https://github.com/LesserLasagna/Crust/blob/main/docs/architecture.md).
 
 EOF
-  cat docs/architecture.md
+  sed \
+    -e 's|^# Architecture$|## Architecture|' \
+    -e 's|](../PRIVACY.md)|](https://github.com/LesserLasagna/Crust/blob/main/PRIVACY.md)|g' \
+    -e 's|](qa.md)|](https://github.com/LesserLasagna/Crust/blob/main/docs/qa.md)|g' \
+    -e 's|](runbooks/operations.md)|](https://github.com/LesserLasagna/Crust/blob/main/docs/runbooks/operations.md)|g' \
+    -e 's|](observability.md)|](https://github.com/LesserLasagna/Crust/blob/main/docs/observability.md)|g' \
+    docs/architecture.md
   cat <<'EOF'
 
 ## Engineering Contract & Spec-First Parity
@@ -248,7 +259,9 @@ EOF
 - **Software factory labels:** Every issue requires one Priority (`P0`-`P3` or `needs-triage`), one Type (`type: ...`), and at least one Area (`area: ...`), audited by `scripts/feature-pipeline audit-labels`.
 
 EOF
-  awk '/^## 1\. Quick Start/,/^## 2\. Queueing Work/' CONTRIBUTING.md | sed '/^## 2\. Queueing Work/d'
+  awk '/^## 1\. Quick Start/,/^## 2\. Queueing Work/' CONTRIBUTING.md \
+    | sed -e '/^## 2\. Queueing Work/d' \
+    | awk '{ lines[NR] = $0 } END { end = NR; while (end > 0 && (lines[end] == "" || lines[end] == "---")) end--; for (i = 1; i <= end; i++) print lines[i] }'
 } >"$out_dir/Contributing-and-Architecture.md"
 
 printf 'build-wiki: generated 6 wiki pages in %s\n' "$out_dir"
