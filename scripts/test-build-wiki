@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Offline tests for scripts/build-wiki determinism, completeness, and .git preservation.
+set -euo pipefail
+
+top=$(cd "$(dirname "$0")/.." && pwd)
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+out1="$tmpdir/wiki1"
+out2="$tmpdir/wiki2"
+
+# 1. Generate wiki pages and assert all expected pages and cross-links exist.
+"$top/scripts/build-wiki" "$out1"
+
+for page in \
+  _Sidebar.md \
+  Home.md \
+  User-Guide.md \
+  Installation-and-Releases.md \
+  FAQ-and-Troubleshooting.md \
+  Contributing-and-Architecture.md; do
+  if [ ! -s "$out1/$page" ]; then
+    printf 'test-build-wiki: missing or empty generated page %s\n' "$page" >&2
+    exit 1
+  fi
+done
+
+grep -q 'https://crust.lesserlasagna.com' "$out1/Home.md"
+grep -q "\`paint-ui\`" "$out1/Home.md"
+grep -q "\`release-observability\`" "$out1/Home.md"
+grep -q 'User-Guide' "$out1/_Sidebar.md"
+grep -q 'Installation-and-Releases' "$out1/_Sidebar.md"
+grep -q 'FAQ-and-Troubleshooting' "$out1/_Sidebar.md"
+grep -q 'Contributing-and-Architecture' "$out1/_Sidebar.md"
+grep -q 'showOpenFilePicker' "$out1/User-Guide.md"
+grep -q 'sha256sum -c SHA256SUMS' "$out1/Installation-and-Releases.md"
+grep -q "connect-src 'self'" "$out1/FAQ-and-Troubleshooting.md"
+grep -q '## Boundaries and contracts' "$out1/Contributing-and-Architecture.md"
+printf 'ok: generated all 6 wiki pages with expected links and content\n'
+
+# 2. Determinism check: second generation matches byte-for-byte.
+"$top/scripts/build-wiki" "$out2"
+diff -ru "$out1" "$out2"
+printf 'ok: output is deterministic across runs\n'
+
+# 3. Stale top-level .md files are pruned while .git metadata is preserved.
+mkdir -p "$out1/.git"
+printf 'ref: refs/heads/master\n' >"$out1/.git/HEAD"
+printf '# stale page\n' >"$out1/Obsolete.md"
+"$top/scripts/build-wiki" "$out1"
+if [ -e "$out1/Obsolete.md" ]; then
+  printf 'test-build-wiki: stale Obsolete.md was not removed\n' >&2
+  exit 1
+fi
+grep -qx 'ref: refs/heads/master' "$out1/.git/HEAD"
+printf 'ok: preserved .git metadata and pruned stale markdown\n'
+
+# 4. Usage flags check.
+"$top/scripts/build-wiki" --help >/dev/null
+if "$top/scripts/build-wiki" --unknown-flag 2>/dev/null; then
+  printf 'test-build-wiki: expected non-zero exit on unknown option\n' >&2
+  exit 1
+fi
+printf 'test-build-wiki: all passed\n'

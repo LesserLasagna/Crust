@@ -119,3 +119,11 @@ build-wasm out_dir="":
 # Run offline tests for Cloudflare WebAssembly deployment and _headers rules.
 test-deploy-web:
     scripts/test-deploy-web
+
+# Generate deterministic GitHub Wiki pages into .reports/wiki or OUT_DIR.
+build-wiki out_dir="":
+    @if [ -n {{ quote(out_dir) }} ]; then scripts/build-wiki {{ quote(out_dir) }}; else scripts/build-wiki; fi
+
+# Run offline tests for GitHub Wiki page generation.
+test-build-wiki:
+    scripts/test-build-wiki

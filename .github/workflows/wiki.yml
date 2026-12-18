@@ -1,0 +1,95 @@
+# Generates and publishes Crust's GitHub Wiki from repository documentation and
+# OpenSpec specifications whenever documentation changes land on main.
+name: wiki
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - README.md
+      - CONTRIBUTING.md
+      - docs/**
+      - openspec/specs/**
+      - scripts/build-wiki
+      - scripts/test-build-wiki
+      - .github/workflows/wiki.yml
+  pull_request:
+    paths:
+      - README.md
+      - CONTRIBUTING.md
+      - docs/**
+      - openspec/specs/**
+      - scripts/build-wiki
+      - scripts/test-build-wiki
+      - .github/workflows/wiki.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wiki-${{ github.event_name == 'pull_request' && github.ref || 'production' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run offline wiki generator tests
+        run: scripts/test-build-wiki
+
+  publish:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Generate and publish wiki pages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          auth_header=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git_auth() {
+            GIT_TERMINAL_PROMPT=0 git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth_header" "$@"
+          }
+
+          wiki_dir=$(mktemp -d)
+          trap 'rm -rf "$wiki_dir"' EXIT
+          wiki_url="https://github.com/${REPO}.wiki.git"
+
+          if ! git_auth clone --depth 1 "$wiki_url" "$wiki_dir" 2>/tmp/wiki-clone.err; then
+            cat /tmp/wiki-clone.err >&2 || true
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              printf '::error::Failed to clone %s. Ensure the repository Wiki is initialized in GitHub UI (create an initial page) before dispatching.\n' "$wiki_url" >&2
+              exit 1
+            fi
+            printf '::notice::GitHub Wiki repository %s is not initialized yet; create the first Wiki page in GitHub UI to enable auto-publishing.\n' "$wiki_url"
+            exit 0
+          fi
+
+          scripts/build-wiki "$wiki_dir"
+
+          cd "$wiki_dir"
+          if [ -z "$(git status --porcelain)" ]; then
+            printf 'Wiki is already up to date.\n'
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "docs(wiki): sync generated documentation from ${SOURCE_SHA:0:7}"
+          git_auth push origin HEAD
