@@ -113,10 +113,12 @@ elif args[:2] == ['pr','view']:
     else:
         value['reviewDecision'] = None
     value['mergeStateStatus'] = 'BLOCKED' if (root/'merge-state-blocked').exists() else 'CLEAN'
-    if (root/'cancel-during-merged-readback').exists() and pr['state'] == 'OPEN' and subprocess.run(
+    if pr['state'] == 'OPEN' and subprocess.run(
             ['git','--git-dir',str(root/'remote.git'),'merge-base','--is-ancestor',
              pr['headRefOid'],'main']).returncode == 0:
-        os.kill(os.getppid(), signal.SIGTERM)
+        (root/'merged-readback-polled').touch()
+        if (root/'cancel-during-merged-readback').exists():
+            os.kill(os.getppid(), signal.SIGTERM)
     if final_read and (root/'retarget-after-final-read').exists():
         # The race: the stored target flips only after the verified readback was served.
         pr['baseRefName'] = 'release'
@@ -135,6 +137,8 @@ elif args[0] == 'api' and '/rules/branches/main' in args[1]:
         {'type':'required_status_checks','ruleset_id':123,'parameters':{
             'strict_required_status_checks_policy':True,
             'required_status_checks':[{'context':'gate'}]}}]
+    if (root/'require-signatures').exists():
+        value.append({'type':'required_signatures','ruleset_id':123})
 elif args[0] == 'api' and '/commits/' in args[1] and '/check-runs' in args[1]:
     if (root/'cancel-wait').exists(): os.kill(os.getppid(), signal.SIGTERM)
     stall = (root/'stall-moved-main').exists()
@@ -179,13 +183,20 @@ elif args[:2] == ['api','graphql']:
             decision = None if (root/'null-review-decision').exists() else 'REVIEW_REQUIRED'
         reviews = []
         if (root/'approved-last-push').exists():
-            reviews = [{'state':'APPROVED','viewerDidAuthor':False,'commit':{'oid':pr['headRefOid']}}]
+            reviews = [{'state':'APPROVED','commit':{'oid':pr['headRefOid']}}]
+        elif (root/'approved-pr').exists():
+            reviews = [{'state':'APPROVED','commit':{'oid':'0'*40}}]
         classic_nodes = []
         if (root/'require-classic-approval').exists():
-            classic_nodes = [{'pattern':'main','requiresApprovingReviews':True,
-                              'requiredApprovingReviewCount':1,'requiresCodeOwnerReviews':False,
-                              'requireLastPushApproval':False,
-                              'matchingRefs':{'pageInfo':{'hasNextPage':False},'nodes':[{'name':'main'}]}}]
+            classic_nodes.append({'pattern':'main','requiresApprovingReviews':True,
+                                  'requiredApprovingReviewCount':1,'requiresCodeOwnerReviews':False,
+                                  'requireLastPushApproval':False,'requiresCommitSignatures':False,
+                                  'matchingRefs':{'pageInfo':{'hasNextPage':False},'nodes':[{'name':'main'}]}})
+        if (root/'require-classic-signatures').exists():
+            classic_nodes.append({'pattern':'main','requiresApprovingReviews':False,
+                                  'requiredApprovingReviewCount':0,'requiresCodeOwnerReviews':False,
+                                  'requireLastPushApproval':False,'requiresCommitSignatures':True,
+                                  'matchingRefs':{'pageInfo':{'hasNextPage':False},'nodes':[{'name':'main'}]}})
         value = {'data':{'repository':{
             'pullRequest':{
                 'reviewDecision':decision,
@@ -305,6 +316,15 @@ if args[0] == 'push' and any(a.endswith(':refs/heads/main') for a in args):
         print('! [remote rejected] main (cannot lock ref refs/heads/main: incorrect old value provided)',
               file=sys.stderr)
         sys.exit(1)
+    if (root/'advance-main-to-branch-ancestor').exists():
+        first_parent = subprocess.check_output([real,'rev-parse',sha+'^1'],text=True).strip()
+        ancestor = subprocess.check_output([real,'rev-parse',sha+'^2~1'],text=True).strip()
+        if ancestor == first_parent:
+            sys.exit(2)
+        subprocess.run([real,'--git-dir',str(root/'remote.git'),'update-ref','refs/heads/main',ancestor],
+                       check=True)
+        (root/'advanced-ancestor-main').write_text(ancestor)
+        (root/'advance-main-to-branch-ancestor').unlink()
     if (root/'move-main-before-atomic-push').exists():
         parent = subprocess.check_output([real,'--git-dir',str(root/'remote.git'),'rev-parse','main'],
                                          text=True).strip()
@@ -752,18 +772,20 @@ os.execv(real,[real,*args])
         self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
         self.assertEqual(self.merge_calls(), [])
         git_calls = list(map(json.loads, (self.directory / "git-calls.jsonl").read_text().splitlines()))
-        self.assertFalse(any("--force" in call or "--force-with-lease" in call for call in git_calls))
-        updates = [next(a for a in call if a.endswith(":refs/heads/main"))
-                   for call in git_calls if call[0] == "push"
-                   and any(a.endswith(":refs/heads/main") for a in call)]
+        self.assertFalse(any("--force" in call or "-f" in call for call in git_calls))
+        main_pushes = [call for call in git_calls if call[0] == "push"
+                       and any(a.endswith(":refs/heads/main") for a in call)]
+        updates = [next(a for a in call if a.endswith(":refs/heads/main")) for call in main_pushes]
         self.assertEqual(len(updates), 2)
         remote = ["git", "--git-dir", str(self.remote)]
         main = subprocess.check_output(remote + ["rev-parse", "main"], text=True, timeout=30).strip()
-        for refspec in updates:
+        for call, refspec in zip(main_pushes, updates):
+            self.assertFalse(refspec.startswith("+"))
             pushed = refspec.split(":")[0]
             self.assertRegex(pushed, r"^[a-f0-9]{40}$")
             parents = subprocess.check_output(
                 remote + ["rev-parse", f"{pushed}^1", f"{pushed}^2"], text=True, timeout=30).split()
+            self.assertIn(f"--force-with-lease=refs/heads/main:{parents[0]}", call)
             self.assertEqual(parents[1], state["prs"][updates.index(refspec)]["headRefOid"])
             tree = subprocess.check_output(remote + ["rev-parse", f"{pushed}^{{tree}}"],
                                            text=True, timeout=30).strip()
@@ -877,25 +899,70 @@ os.execv(real,[real,*args])
         self.assertIn("cancelled", result.stderr.lower())
         self.assertNotIn("reconcile", result.stderr.lower())
 
+    def rejects_fast_forward_push_when_main_advances_to_branch_ancestor(self):
+        self.push_branch_change("feat/issue-1001-issue-1001", "main", "docs/intermediate.md", "step B\n")
+        (self.directory / "advance-main-to-branch-ancestor").touch()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        ancestor = (self.directory / "advanced-ancestor-main").read_text().strip()
+        git_calls = list(map(json.loads, (self.directory / "git-calls.jsonl").read_text().splitlines()))
+        main_pushes = [call for call in git_calls if call[0] == "push"
+                       and any(a.endswith(":refs/heads/main") for a in call)]
+        # First push was pinned to A and rejected when main advanced to B (ancestor of HEAD);
+        # second push pinned B for implementation, third pushed metadata.
+        self.assertEqual(len(main_pushes), 3)
+        self.assertNotIn(f"--force-with-lease=refs/heads/main:{ancestor}", main_pushes[0])
+        self.assertIn(f"--force-with-lease=refs/heads/main:{ancestor}", main_pushes[1])
+        remote = ["git", "--git-dir", str(self.remote)]
+        landed_impl = next(a for a in main_pushes[1] if a.endswith(":refs/heads/main")).split(":")[0]
+        first_parent = subprocess.check_output(remote + ["rev-parse", f"{landed_impl}^1"],
+                                               text=True, timeout=30).strip()
+        self.assertEqual(first_parent, ancestor)
+
+    def rejects_delivery_when_commit_signatures_are_required(self):
+        remote = ["git", "--git-dir", str(self.remote)]
+        initial_main = subprocess.check_output(remote + ["rev-parse", "main"], text=True, timeout=30).strip()
+        for marker in ("require-signatures", "require-classic-signatures"):
+            with self.subTest(marker=marker):
+                flag = self.directory / marker
+                flag.touch()
+                result = self.controller()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("signature", result.stderr.lower())
+                current_main = subprocess.check_output(remote + ["rev-parse", "main"],
+                                                       text=True, timeout=30).strip()
+                self.assertEqual(current_main, initial_main)
+                flag.unlink()
+
     def propagates_total_budget_exhaustion_during_merged_readback(self):
         policy = self.tree / "factory/runtime-policy.json"
         settings = json.loads(policy.read_text())
-        settings["total_seconds"] = 3
-        settings["worker_seconds"] = 3
-        settings["external_wait_seconds"] = 3
+        settings["total_seconds"] = 12
+        settings["worker_seconds"] = 12
+        settings["external_wait_seconds"] = 12
         policy.write_text(json.dumps(settings))
-        subprocess.run(["git", "-C", str(self.tree), "add", "factory/runtime-policy.json"], check=True)
-        tree = subprocess.check_output(["git", "-C", str(self.tree), "write-tree"], text=True).strip()
+        subprocess.run(["git", "-C", str(self.tree), "add", "factory/runtime-policy.json"],
+                       check=True, timeout=30)
+        tree = subprocess.check_output(["git", "-C", str(self.tree), "write-tree"],
+                                       text=True, timeout=30).strip()
         body = (f"tree {tree}\nparent {self.head}\nauthor Fixture <fixture@example.test> 0 +0000\n"
                 "committer Fixture <fixture@example.test> 0 +0000\n\ntight budget\n")
         self.head = subprocess.check_output(
             ["git", "-C", str(self.tree), "hash-object", "-t", "commit", "-w", "--stdin"],
-            input=body, text=True).strip()
-        subprocess.run(["git", "-C", str(self.tree), "update-ref", "refs/heads/main", self.head], check=True)
-        subprocess.run(["git", "-C", str(self.tree), "push", "-q", str(self.remote), "main"], check=True)
+            input=body, text=True, timeout=30).strip()
+        subprocess.run(["git", "-C", str(self.tree), "update-ref", "refs/heads/main", self.head],
+                       check=True, timeout=30)
+        subprocess.run(["git", "-C", str(self.tree), "push", "-q", str(self.remote), "main"],
+                       check=True, timeout=30)
+        initial_main = self.head
         (self.directory / "hold-merged-readback").touch()
-        result = self.controller(timeout=15)
+        result = self.controller(timeout=30)
         self.assertNotEqual(result.returncode, 0)
+        current_main = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", "main"],
+            text=True, timeout=30).strip()
+        self.assertNotEqual(current_main, initial_main)
+        self.assertTrue((self.directory / "merged-readback-polled").exists())
         self.assertIn("total execution deadline exhausted", result.stderr.lower())
         self.assertNotIn("reconcile", result.stderr.lower())
 
@@ -1104,6 +1171,8 @@ def load_tests(loader, tests, pattern):
                               "rejects_review_evidence_for_non_main_base_after_retarget",
                               "refreshes_when_main_moves_before_atomic_merge_fetch",
                               "refreshes_on_server_side_stale_ref_push_rejection",
+                              "rejects_fast_forward_push_when_main_advances_to_branch_ancestor",
+                              "rejects_delivery_when_commit_signatures_are_required",
                               "propagates_cancellation_during_merged_readback",
                               "propagates_total_budget_exhaustion_during_merged_readback",
                               "requires_feature_pipeline_tests_for_factory_script_changes",

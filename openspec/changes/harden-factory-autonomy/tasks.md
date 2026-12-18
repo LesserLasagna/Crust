@@ -36,7 +36,7 @@
 
 - [x] 6.1 Create or reuse a non-draft implementation PR with archived specs, handoff work-item metadata, and a non-closing issue reference; verify repeated handoff reuses the PR and cannot close the issue early.
 - [x] 6.2 Validate current-head required CI, scorer records, resolved findings/threads, and trusted Droid run/summary identity with both code and security results; verify skipped jobs, forged summaries, pending/stale runs, and missing security results block merging.
-- [x] 6.3 Merge only the exact verified head by protected immediate squash and confirm merge readback; verify changed heads, failed protection, and unavailable downstream CI stop delivery without direct main push, force-push, or admin bypass.
+- [x] 6.3 Merge only the exact verified head by a locally built two-parent merge commit pushed with expected-base compare-and-swap to `refs/heads/main` only and confirm merge readback; verify changed heads, missing approvals, required commit signatures, failed protection, and unavailable downstream CI stop delivery without force-push.
 - [x] 6.4 Integrate a moved main through a normal feature-branch update and bounded revalidation; verify every new head invalidates old gate/scorer/review evidence and exhausted refresh retries retain a recoverable PR.
 
 ## 7. Post-merge finalization
