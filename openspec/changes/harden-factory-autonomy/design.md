@@ -155,20 +155,26 @@ the current-head published code/security result.
 
 Deliver each verified PR head through a locally built two-parent merge commit
 (exact verified head tree on top of the verified `origin/main` base SHA) pushed
-without force to `refs/heads/main` only. Because GitHub's PR merge API pins only
-the head SHA and cannot prevent a concurrent retarget race, the non-force
-`refs/heads/main` update is the compare-and-swap destination guarantee: it can
-modify only `refs/heads/main` and is rejected whenever `main` moved.
+to `refs/heads/main` only with `--force-with-lease=refs/heads/main:<verified_base>`
+over a strict fast-forward descendant of `verified_base`. Because GitHub's PR
+merge API pins only the head SHA and cannot prevent a concurrent retarget race,
+and a bare fast-forward push accepts an advanced `main` already in `HEAD`,
+pinning `verified_base` as the expected old OID enforces exact compare-and-swap
+against `refs/heads/main` without ever rewriting history.
 
-The controller's ruleset `ALWAYS` bypass is verified explicitly by online
-readiness across all paginated branch rules, every active ruleset restricting a
-two-parent ref update (including `pull_request`, `required_linear_history`, and
-`required_status_checks`), and classic `branchProtectionRules`. Before pushing,
-the controller enforces every PR requirement itself, including current-head CI,
+Online readiness verifies protection and atomic-destination permission from one
+shared paginated snapshot of `rules/branches/main`, without requiring unused
+squash merge settings. It inspects every active ruleset restricting a two-parent
+ref update (including `pull_request`, `required_linear_history`, and
+`required_status_checks`) under the user-token actor contract and classic
+`branchProtectionRules` (including `lockBranch` and `pushAllowances`), and
+fails closed when `required_signatures` or classic `requiresCommitSignatures`
+cannot be satisfied by unsigned local merge commits. Before pushing, the
+controller enforces every PR requirement itself, including current-head CI,
 resolved threads, `main`-bound Droid code/security review for the exact base SHA,
 and every required PR approval (human count, Code Owners, last-push approval,
-and required reviewers); it never bypasses required checks, reviews, or
-approvals and never force-pushes.
+and required reviewers); it never bypasses required checks, reviews, approvals,
+or commit-signature requirements and never rewrites history.
 
 If `main` moves during waits, preparation, or push (including server-side stale
 ref rejections), the controller integrates `origin/main` in the isolated feature

@@ -12,19 +12,19 @@ import uuid
 from .forge import completed_review
 from .quality import SECRETS, remove_owned_containers
 from .forge import Forge
-from .protection import approval_requirements, matching_classic_rules, required_checks
+from .protection import (approval_requirements, classic_protection_selection,
+                         matching_classic_rules, required_checks)
 from .process import BudgetExhausted, Cancelled, run
+from .worker import exact_work_item, ROOT
 
 
 PR_CHECKS_QUERY = (
     "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){"
     "pullRequest(number:$number){reviewDecision mergeStateStatus "
     "reviewThreads(first:100){pageInfo{hasNextPage}nodes{isResolved}}"
-    "latestOpinionatedReviews(first:100){pageInfo{hasNextPage}nodes{state viewerDidAuthor commit{oid}}}}"
-    "branchProtectionRules(first:50){pageInfo{hasNextPage}nodes{pattern requiresApprovingReviews "
-    "requiredApprovingReviewCount requiresCodeOwnerReviews requireLastPushApproval "
-    "matchingRefs(first:100){pageInfo{hasNextPage}nodes{name}}}}}}")
-from .worker import exact_work_item, ROOT
+    "latestOpinionatedReviews(first:100){pageInfo{hasNextPage}nodes{state commit{oid}}}}"
+    + classic_protection_selection()
+    + "}}")
 
 
 CLOSING = re.compile(
@@ -255,7 +255,9 @@ class Delivery:
         base_oid = pr.get("baseRefOid") or ""
         if pr.get("baseRefName") != "main" or pr.get("isDraft") or not re.fullmatch(r"[a-f0-9]{40}", base_oid):
             raise ValueError("PR target or draft state changed; invalidate all delivery evidence")
-        rules = c.forge.api_paginated("rules/branches/main")
+        rules = c.forge.main_rules()
+        if any(rule.get("type") == "required_signatures" for rule in rules):
+            raise ValueError("required commit signatures cannot be bypassed by unsigned atomic delivery")
         required = required_checks(rules)
         runs = c.forge.api(f"commits/{head}/check-runs?per_page=100")["check_runs"]
         if len(runs) >= 100:
@@ -285,20 +287,27 @@ class Delivery:
         if threads["pageInfo"]["hasNextPage"] or any(
                 thread.get("isResolved") is not True for thread in threads["nodes"]):
             raise ValueError("review threads are unresolved or exceed bounded readback")
-        classic = matching_classic_rules(repository["branchProtectionRules"], "main")
-        needs_approval, needs_last_push = approval_requirements(rules, classic)
+        classic = matching_classic_rules(repository["branchProtectionRules"])
+        if any(rule.get("requiresCommitSignatures") is True for rule in classic):
+            raise ValueError("classic required commit signatures cannot be bypassed by unsigned atomic delivery")
+        needs_approval, needs_last_push, min_approvals = approval_requirements(rules, classic)
         decision = pr_data.get("reviewDecision")
         if decision == "CHANGES_REQUESTED":
             raise ValueError("PR has requested changes; resolve before merging")
         if decision == "REVIEW_REQUIRED" or (needs_approval and decision != "APPROVED"):
             raise ValueError("required PR approval is missing; cannot bypass approval rules")
-        if needs_last_push:
-            reviews = pr_data.get("latestOpinionatedReviews") or {}
-            if reviews.get("pageInfo", {}).get("hasNextPage") is not False:
-                raise ValueError("PR review readback exceeds its bound")
-            if not any(item.get("state") == "APPROVED" and item.get("viewerDidAuthor") is False
-                       and (item.get("commit") or {}).get("oid") == head
-                       for item in reviews.get("nodes", [])):
+        if needs_approval:
+            reviews = pr_data.get("latestOpinionatedReviews")
+            if (not isinstance(reviews, dict)
+                    or not isinstance(reviews.get("pageInfo"), dict)
+                    or reviews["pageInfo"].get("hasNextPage") is not False
+                    or not isinstance(reviews.get("nodes"), list)):
+                raise ValueError("PR review readback exceeds its bound or is malformed")
+            approved = [item for item in reviews["nodes"]
+                        if isinstance(item, dict) and item.get("state") == "APPROVED"]
+            if len(approved) < min_approvals:
+                raise ValueError("required PR approval count is not met; cannot bypass approval rules")
+            if needs_last_push and not any((item.get("commit") or {}).get("oid") == head for item in approved):
                 raise ValueError("required last-push PR approval is missing; cannot bypass approval rules")
         merge_state = pr_data.get("mergeStateStatus")
         if merge_state == "UNKNOWN":
@@ -319,11 +328,14 @@ class Delivery:
         c.save()
         return base_oid, needs_approval
 
-    def main_moved(self):
+    def remote_main(self):
         remote = self.c.git("ls-remote", "origin", "refs/heads/main").split()
         if len(remote) != 2 or not re.fullmatch(r"[a-f0-9]{40}", remote[0]):
-            raise ValueError("cannot read current main during the delivery wait")
-        return remote[0] != self.c.git("rev-parse", "origin/main")
+            raise ValueError("cannot read current main from origin")
+        return remote[0]
+
+    def main_moved(self):
+        return self.remote_main() != self.c.git("rev-parse", "origin/main")
 
     def wait(self, number):
         """Return (verified_base_oid, needs_approval) once evidence passes, or None when main moved."""
@@ -385,7 +397,7 @@ class Delivery:
         c.save()
         if pr.get("state") == "MERGED":
             return self.merged(pr["number"], pr["headRefOid"])
-        # A squash can delete the head branch, so the PR identity must be recoverable first.
+        # Preserve PR identity before any ref update so interrupted runs can always recover it.
         c.publish()
         while True:
             self.refresh(branch)
@@ -431,8 +443,9 @@ class Delivery:
         """Land exactly the verified head on refs/heads/main; None when the ref update lost a race.
 
         The merge commit is built locally from the verified head tree and verified main, so a
-        concurrent retarget or head change cannot alter what lands. The non-force push is the
-        compare-and-swap: it is rejected whenever main moved, and it can only update main.
+        concurrent retarget or head change cannot alter what lands. Pinning the expected old OID
+        with --force-with-lease on a strict fast-forward descendant of verified_base enforces exact
+        compare-and-swap against refs/heads/main even if main advances to an ancestor of HEAD.
         """
         c = self.c
         head = c.state["head"]
@@ -467,15 +480,17 @@ class Delivery:
         merge_commit = built.strip()
         if code or not re.fullmatch(r"[a-f0-9]{40}", merge_commit):
             raise ValueError("cannot build the local merge commit from the verified head")
-        if c.git("rev-parse", f"{merge_commit}^{{tree}}") != tree:
+        if (c.git("rev-parse", f"{merge_commit}^{{tree}}") != tree
+                or c.git("rev-parse", f"{merge_commit}^1") != main):
             raise ValueError("local merge commit postcondition failed")
-        code, output = c.execute([c.git_binary, "push", "origin", f"{merge_commit}:refs/heads/main"],
-                                 cwd=c.checkout, env=c.clean_env(),
-                                 timeout=c.budget.remaining(600))
+        code, output = c.execute(
+            [c.git_binary, "push", f"--force-with-lease=refs/heads/main:{main}",
+             "origin", f"{merge_commit}:refs/heads/main"],
+            cwd=c.checkout, env=c.clean_env(),
+            timeout=c.budget.remaining(600))
         if code:
             # Re-read remote main to distinguish server-side stale-ref races from bypass failures.
-            remote = c.git("ls-remote", "origin", "refs/heads/main").split()
-            if len(remote) == 2 and re.fullmatch(r"[a-f0-9]{40}", remote[0]) and remote[0] != main:
+            if self.remote_main() != main:
                 return None
             if re.search(r"non-fast-forward|fetch first|stale info", output):
                 return None

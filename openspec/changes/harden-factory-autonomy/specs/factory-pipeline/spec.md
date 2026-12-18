@@ -262,7 +262,7 @@ Review SHALL reject open or malformed findings, accept historical entries only w
 - THEN the unrelated local action path is rejected
 
 ### Requirement: Race-Safe Delivery and Exact Metadata Recovery
-Delivery SHALL handle main movement across waits, preparation, and stale-ref push rejections via bounded refresh. It SHALL bind review evidence to `main` and `baseRefOid`, enforce required PR approvals, and push a non-force local merge commit to `refs/heads/main` only, failing closed on rejection and propagating cancellation or budget exhaustion during readback. Recovery and terminal checks SHALL share ownership checks and verify exact metadata bytes and mode.
+Delivery SHALL handle main movement across waits, preparation, and stale-ref rejections via bounded refresh. It SHALL bind review evidence to `main` and `baseRefOid`, enforce required PR approvals, reject unsigned-incompatible signature rules, push a fast-forward merge commit to `refs/heads/main` pinning `verified_base`, and propagate cancellation or budget exhaustion during readback. Recovery and terminal checks SHALL share ownership checks and verify exact metadata bytes and mode.
 
 #### Scenario: Main advances while review evidence is pending
 - GIVEN required review or CI evidence is pending and main advances
@@ -292,8 +292,8 @@ Delivery SHALL handle main movement across waits, preparation, and stale-ref pus
 - THEN delivery rejects the non-`main` evidence and does not update `refs/heads/main`
 
 #### Scenario: Merge readiness requires a verified atomic destination guarantee
-- GIVEN the online readiness assessment inspects all paginated branch rules, active rulesets, and classic branch protection rules protecting main
-- WHEN any active rule restricting a two-parent `refs/heads/main` ref update (such as `pull_request`, `required_linear_history`, or `required_status_checks`) or classic protection denies the controller identity
+- GIVEN the online readiness assessment inspects one shared paginated snapshot of branch rules, active rulesets, and classic branch protection rules protecting main without requiring unused squash merge methods
+- WHEN any active rule restricting a two-parent `refs/heads/main` ref update (such as `pull_request`, `required_linear_history`, `required_status_checks`, or `required_signatures`), a classic branch lock (`lockBranch`), classic commit-signature policy, or classic protection without matching `pushAllowances`/admin bypass denies or is incompatible with the controller identity
 - THEN readiness reports the atomic-merge-destination check as blocked with remediation
 - AND it reports passed only when real schema-valid remote evidence shows the identity may update `refs/heads/main`
 
