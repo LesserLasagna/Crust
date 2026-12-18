@@ -3,23 +3,15 @@
 
 import argparse
 import os
-import signal
 import subprocess
 import sys
 
+from factorylib.process import install_termination_handlers
 from factorylib.quality import SECRETS, orphaned_factory_volumes, remove_orphaned_volumes
 
 
-def terminate(number, _frame):
-    # Unwinding stops and reaps any active Docker child in process.run before exiting.
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    raise SystemExit(128 + number)
-
-
 def main():
-    signal.signal(signal.SIGTERM, terminate)
-    signal.signal(signal.SIGHUP, terminate)
+    install_termination_handlers()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("list", "cleanup"),
                         help="list reports unused local per-run volumes; cleanup removes matching unused local volumes")

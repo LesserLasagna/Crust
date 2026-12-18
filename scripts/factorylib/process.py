@@ -35,6 +35,18 @@ OWNED = "FACTORY_OWNED_PROCESS_GROUP"
 LIMIT = 1048576
 
 
+def _terminate_process(number, _frame):
+    # Unwinding runs owned-resource cleanup; a repeated signal must not interrupt it.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    raise SystemExit(128 + number)
+
+
+def install_termination_handlers():
+    signal.signal(signal.SIGTERM, _terminate_process)
+    signal.signal(signal.SIGHUP, _terminate_process)
+
+
 def run(argv, cwd=None, env=None, timeout=60, budget=None, pass_fds=()):
     if budget:
         timeout = budget.remaining(timeout)

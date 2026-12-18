@@ -16,7 +16,7 @@ from .forge import completed_review, Forge
 from .protection import (NON_BLOCKING_PUSH_RULES, classic_blocks_beyond_push_allowlist,
                          classic_blocks_direct_push, classic_protection_selection,
                          main_classic_rules, required_checks, validated_connection)
-from .quality import (FACTORY_VOLUME_PATTERN, SECRETS, orphaned_factory_volumes,
+from .quality import (SECRETS, orphaned_factory_volumes,
                       remove_owned_build, remove_owned_containers, volume_names)
 from .worker import ROOT
 
@@ -162,12 +162,10 @@ def orphaned_volumes(report, contract, budget=None, env=None):
                    "Inspect Docker volume state; do not remove volumes outside the factory naming scope.")
         return
     if orphans:
-        owners = sorted({FACTORY_VOLUME_PATTERN.fullmatch(name).group(1) for name in orphans})
-        remediation = "Remove exactly these with: " + "; ".join(
-            f"scripts/factory-volumes cleanup --owner {owner}" for owner in owners
-        )
+        ordered = sorted(orphans)
+        remediation = "Remove exactly these with: scripts/factory-volumes cleanup " + " ".join(ordered)
         report.add("orphaned-volumes", "blocked",
-                   "Unused per-run factory cache volumes remain: " + ", ".join(sorted(orphans)) + ".",
+                   "Unused per-run factory cache volumes remain: " + ", ".join(ordered) + ".",
                    remediation)
     else:
         report.add("orphaned-volumes", "passed", "No unused per-run factory cache volumes remain.")

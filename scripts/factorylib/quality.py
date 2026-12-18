@@ -57,15 +57,13 @@ def _validate_volume_selection(owners=None, volumes=None):
 def orphaned_factory_volumes(docker, budget=None, env=None, owners=None, volumes=None):
     """Local per-run factory cache volumes that no existing container references."""
     owner_set, volume_set = _validate_volume_selection(owners=owners, volumes=volumes)
-    filtered = bool(owner_set or volume_set)
     code, output = run(
         [docker, "volume", "ls", "--format", "{{json .}}"],
         timeout=30, budget=budget, env=env,
     )
     if code:
         raise ValueError("factory cache volume listing failed")
-    candidates = []
-    seen = set()
+    candidates = set()
     for line in output.splitlines():
         line = line.strip()
         if not line:
@@ -83,13 +81,12 @@ def orphaned_factory_volumes(docker, budget=None, env=None, owners=None, volumes
             continue
         name = record["Name"]
         match = FACTORY_VOLUME_PATTERN.fullmatch(name)
-        if not match or name in seen:
+        if not match or name in candidates:
             continue
         owner = match.group(1)
-        if filtered and owner not in owner_set and name not in volume_set:
+        if (owner_set and owner not in owner_set) or (volume_set and name not in volume_set):
             continue
-        seen.add(name)
-        candidates.append(name)
+        candidates.add(name)
     orphans = []
     for name in sorted(candidates):
         code, users = run([docker, "ps", "--all", "--quiet", "--filter", f"volume={name}"],

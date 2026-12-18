@@ -76,12 +76,28 @@ if ! "$docker" image inspect "$image" >/dev/null 2>&1; then
   "${compose[@]}" pull dev >&2
 fi
 fetch_lease=""
+active_child=""
 cleanup_fetch_lease() {
   if [ -n "$fetch_lease" ]; then
     "$docker" rm --force "$fetch_lease" >/dev/null 2>&1 || true
+    fetch_lease=""
   fi
 }
+forward_signal() {
+  local sig=$1 code=$2
+  trap - INT TERM HUP
+  if [ -n "$active_child" ]; then
+    kill -s "$sig" "$active_child" 2>/dev/null || true
+    wait "$active_child" 2>/dev/null || true
+    active_child=""
+  fi
+  cleanup_fetch_lease
+  exit "$code"
+}
 trap cleanup_fetch_lease EXIT
+trap 'forward_signal INT 130' INT
+trap 'forward_signal TERM 143' TERM
+trap 'forward_signal HUP 129' HUP
 
 if [ "$fetch" = 1 ]; then
   if [ -n "${RDC_OWNER:-}" ]; then
@@ -89,7 +105,12 @@ if [ "$fetch" = 1 ]; then
     # the follow-up container finishes, so concurrent orphan cleanup cannot erase
     # freshly fetched dependencies during the interval between compose runs.
     fetch_lease="crust-fetch-lease-${RDC_OWNER}-$$"
-    if ! "${compose[@]}" run -T --name "$fetch_lease" --label "crust.factory.run=$RDC_OWNER" fetch >&2; then
+    "${compose[@]}" run -T --name "$fetch_lease" --label "crust.factory.run=$RDC_OWNER" fetch >&2 &
+    active_child=$!
+    fetch_rc=0
+    wait "$active_child" || fetch_rc=$?
+    active_child=""
+    if [ "$fetch_rc" -ne 0 ]; then
       printf 'in-container: cargo fetch --locked failed; going on with the cache as it is.\n' >&2
     fi
   elif ! "${compose[@]}" run "${run_args[@]}" fetch >&2; then
@@ -97,8 +118,11 @@ if [ "$fetch" = 1 ]; then
   fi
 fi
 if [ -n "$fetch_lease" ]; then
+  "${compose[@]}" run "${run_args[@]}" "$service" "$@" &
+  active_child=$!
   rc=0
-  "${compose[@]}" run "${run_args[@]}" "$service" "$@" || rc=$?
+  wait "$active_child" || rc=$?
+  active_child=""
   exit "$rc"
 fi
 exec "${compose[@]}" run "${run_args[@]}" "$service" "$@"
