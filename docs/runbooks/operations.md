@@ -197,14 +197,15 @@ Every green push to `main` automatically runs [Release](../../.github/workflows/
 1. `scripts/release-meta` derives a deterministic monotonic SemVer tag
    `v<workspace_version>-main.<run_number>.g<short_sha>` from `Cargo.toml`.
 2. The job verifies the full gate suite (`kit-drift`, `just gate`,
-   `test-posthog`, `test-dev-watch`, `test-release-health`), builds the Linux
-   release binary and browser WebAssembly bundle (`scripts/build-wasm`), and
-   packages `crust-linux-x86_64.tar.gz`, `crust-web-wasm.tar.gz`, plus
-   combined `SHA256SUMS`.
+   `test-posthog`, `test-dev-watch`, `test-release-health`, `test-deploy-web`),
+   builds the Linux release binary and browser WebAssembly bundle
+   (`scripts/build-wasm`), and packages `crust-linux-x86_64.tar.gz`,
+   `crust-web-wasm.tar.gz`, plus combined `SHA256SUMS`.
 3. `git-cliff` generates changelog notes for unreleased commits, idempotently
-   publishes the GitHub Release targeting the pushed commit, and runs
+   publishes the GitHub Release targeting the pushed commit, runs
    `scripts/release-notify` for Sentry release/deploy markers (mapped to the
-   compiled `crust@<version>`) and webhook notifications when configured.
+   compiled `crust@<version>`) and webhook notifications when configured, and
+   runs `scripts/deploy-web --release "$RELEASE_TAG" --allow-unconfigured`.
 
 ### Release cadence
 
@@ -264,8 +265,8 @@ and `web/cloudflare.config.ts` (`crust-web` Workers Static Assets with
   `scripts/deploy-web --release vX.Y.Z` (or `scripts/deploy-web --dir
   .reports/wasm-dist --local-auth` after `cf auth login`).
 - **Rollback:** dispatch `.github/workflows/deploy-web.yml` with an earlier
-  known-good release `tag`, or run `cf workers deployments list` / revert via
-  `cf` inside `web/`.
+  known-good release `tag`, or inspect/roll back versions inside `web/` via
+  `cf workers deployments list` (`cf cli search "rollback worker"`).
 
 Analytics rollout steps are in
 [Rollout owner and review](#rollout-owner-and-review).

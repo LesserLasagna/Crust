@@ -163,7 +163,35 @@ if CLOUDFLARE_API_TOKEN=secret-token-value SMOKE_RETRIES=1 SMOKE_RETRY_DELAY=0 P
 fi
 printf 'ok: smoke check rejects wrong .wasm Content-Type\n'
 
-# 7. --dry-run forwards flag to cf deploy and skips live smoke curl checks.
+# 7. Missing release asset entry in SHA256SUMS, cf failure, and / fetch failure fail loudly.
+reset_stubs
+printf '0000000000000000000000000000000000000000000000000000000000000000  other.tar.gz\n' >"$bin/release_assets/SHA256SUMS"
+if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --release v0.1.0 2>/dev/null; then
+  printf 'expected failure when SHA256SUMS omits crust-web-wasm.tar.gz\n' >&2
+  exit 1
+fi
+[ ! -f "$bin/cf.count" ]
+
+reset_stubs
+touch "$bin/cf.fail"
+if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --dir "$sample_bundle" 2>/dev/null; then
+  printf 'expected failure when cf deploy exits non-zero\n' >&2
+  exit 1
+fi
+[ ! -f "$bin/curl.urls" ]
+
+reset_stubs
+touch "$bin/index.bad"
+if CLOUDFLARE_API_TOKEN=secret-token-value SMOKE_RETRIES=1 SMOKE_RETRY_DELAY=0 PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --dir "$sample_bundle" --smoke-url https://crust.lesserlasagna.com 2>/dev/null; then
+  printf 'expected smoke failure when / returns HTTP failure\n' >&2
+  exit 1
+fi
+printf 'ok: cf failure, missing manifest entry, and HTTP / failure rejected\n'
+
+# 8. --dry-run forwards flag to cf deploy and skips live smoke curl checks.
 reset_stubs
 env -u CLOUDFLARE_API_TOKEN -u CLOUDFLARE_ACCOUNT_ID PATH="$bin:$PATH" \
   "$top/scripts/deploy-web" --dir "$sample_bundle" --dry-run

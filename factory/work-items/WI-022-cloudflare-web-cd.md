@@ -1,7 +1,7 @@
 # Work Item WI-022: Continuous WebAssembly Deployment to crust.lesserlasagna.com (#77)
 
 - **Issue:** #77 (`feat(ci): continuously deploy Crust WebAssembly build to crust.lesserlasagna.com via Cloudflare`)
-- **Stage:** `implement`
+- **Stage:** `done`
 - **Owner:** LesserLasagna
 - **Spec:** `openspec/changes/archive/2026-12-17-cloudflare-web-cd/` -> `openspec/specs/release-observability/spec.md`
 

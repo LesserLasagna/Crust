@@ -2,11 +2,11 @@
 
 ## Purpose
 
-Defines Crust's release observability: the release health dashboard kept as code (crash-free sessions, error count, and operation success rate per release), the operation transaction status it relies on, continuous deployment of `main` builds, and the notification and Sentry markers sent when a release is published.
+Defines Crust's release observability: the release health dashboard kept as code (crash-free sessions, error count, and operation success rate per release), the operation transaction status it relies on, continuous deployment of `main` builds and the WebAssembly bundle to `https://crust.lesserlasagna.com`, and release notifications/Sentry markers.
 
 ## Surface Parity
 
-- internal-only: configures GitHub Actions CI/CD release publishing (`.github/workflows/release.yml`), release metadata helpers (`scripts/release-meta`), and release-health observability automation (`scripts/release-notify`, `scripts/sentry-dashboard`) rather than an end-user canvas operation in `crust-app`, `crust-cli`, `openapi/crust-api.yaml`, or `crust-mcp`.
+- internal-only: configures GitHub Actions CI/CD release publishing (`.github/workflows/release.yml`, `.github/workflows/deploy-web.yml`), release metadata/deploy scripts (`scripts/release-meta`, `scripts/build-wasm`, `scripts/deploy-web`, `scripts/release-notify`, `scripts/sentry-dashboard`), and Cloudflare config (`web/cloudflare.config.ts`, `web/_headers`) rather than end-user commands in `crust-app`, `crust-cli`, `openapi/crust-api.yaml`, or `crust-mcp`.
 
 ## Requirements
 
