@@ -14,7 +14,7 @@ from .process import run
 from .forge import completed_review, Forge
 from .protection import (NON_BLOCKING_PUSH_RULES, classic_blocks_beyond_push_allowlist,
                          classic_blocks_direct_push, classic_protection_selection,
-                         matching_classic_rules, required_checks)
+                         main_classic_rules, required_checks, validated_connection)
 from .quality import SECRETS, remove_owned_build, remove_owned_containers, volume_names
 from .worker import ROOT
 
@@ -31,18 +31,6 @@ ATOMIC_DESTINATION_QUERY = (
         "pushAllowances(first:50){pageInfo{hasNextPage}nodes{actor{__typename "
         "... on User{login} ... on Team{slug organization{login}}}}}")
     + "}}")
-
-
-def _validated_connection(connection, label):
-    if not isinstance(connection, dict):
-        raise ValueError(f"{label} readback is malformed")
-    page = connection.get("pageInfo")
-    nodes = connection.get("nodes")
-    if not isinstance(page, dict) or page.get("hasNextPage") is not False or not isinstance(nodes, list):
-        raise ValueError(f"{label} readback exceeds its bound or is malformed")
-    if any(not isinstance(node, dict) for node in nodes):
-        raise ValueError(f"{label} node is malformed")
-    return nodes
 
 
 class Report:
@@ -267,7 +255,7 @@ def online(report, contract):
         repository = value["data"].get("repository")
         if not isinstance(repository, dict):
             raise ValueError("repository protection readback is unavailable")
-        ruleset_nodes = _validated_connection(repository.get("rulesets"), "ruleset bypass")
+        ruleset_nodes = validated_connection(repository.get("rulesets"), "ruleset bypass")
         by_id = {node.get("databaseId"): node for node in ruleset_nodes}
         resolved = {}
 
@@ -293,7 +281,7 @@ def online(report, contract):
                            for team in resolved["teams"])
             return False
 
-        for rule in matching_classic_rules(repository.get("branchProtectionRules")):
+        for rule in main_classic_rules(repository.get("ref")):
             if not classic_blocks_direct_push(rule):
                 continue
             if rule.get("lockBranch") is True:
@@ -301,7 +289,7 @@ def online(report, contract):
             if rule.get("requiresCommitSignatures") is True:
                 raise ValueError("classic required commit signatures are incompatible with unsigned atomic merge commits")
             if not classic_blocks_beyond_push_allowlist(rule):
-                allowances = _validated_connection(rule.get("pushAllowances"), "classic push allowances")
+                allowances = validated_connection(rule.get("pushAllowances"), "classic push allowances")
                 if any(actor_matches(entry.get("actor")) for entry in allowances):
                     continue
             if rule.get("isAdminEnforced") is not False:
@@ -329,10 +317,10 @@ def online(report, contract):
             if node is None:
                 raise ValueError("ruleset bypass readback unavailable")
             if node.get("enforcement") != "ACTIVE":
-                continue
+                raise ValueError("ruleset enforcement snapshot disagrees with active branch rules; re-run readiness")
             if "required_signatures" in types_by_id[ruleset_id]:
                 raise ValueError("required commit signatures ruleset is incompatible with unsigned atomic merge commits")
-            bypass_nodes = _validated_connection(node.get("bypassActors"), "ruleset bypass actors")
+            bypass_nodes = validated_connection(node.get("bypassActors"), "ruleset bypass actors")
             if not any(entry.get("bypassMode") == "ALWAYS" and identity_matches(entry)
                        for entry in bypass_nodes):
                 raise ValueError("controller identity cannot bypass an active main-protecting ruleset")

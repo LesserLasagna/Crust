@@ -99,11 +99,13 @@ elif args[:2] == ['pr','view']:
                                      pr['headRefOid'],'--subject',
                                      'Separately authorized fixture merge'])+'\\n')
     value = dict(pr)
-    state['review_base_ref'] = value['baseRefName']
-    state['review_base_sha'] = value['baseRefOid']
+    runs = state.setdefault('review_runs', {})
+    run_key = f"{pr['number']}:{pr['headRefOid']}"
+    if run_key not in runs:
+        runs[run_key] = {'ref': value['baseRefName'], 'sha': value['baseRefOid']}
     if not final_read and (root/'release-during-wait').exists():
         value['baseRefName'] = 'release'
-        state['review_base_ref'] = 'release'
+        runs[run_key]['ref'] = 'release'
     if (root/'changed-head').exists(): value['headRefOid'] = 'b'*40
     value['closingIssuesReferences'] = [{'number':1001}] if (root/'manual-link').exists() else []
     if (root/'approved-pr').exists():
@@ -186,17 +188,15 @@ elif args[:2] == ['api','graphql']:
             reviews = [{'state':'APPROVED','commit':{'oid':pr['headRefOid']}}]
         elif (root/'approved-pr').exists():
             reviews = [{'state':'APPROVED','commit':{'oid':'0'*40}}]
-        classic_nodes = []
+        classic_rule = None
         if (root/'require-classic-approval').exists():
-            classic_nodes.append({'pattern':'main','requiresApprovingReviews':True,
-                                  'requiredApprovingReviewCount':1,'requiresCodeOwnerReviews':False,
-                                  'requireLastPushApproval':False,'requiresCommitSignatures':False,
-                                  'matchingRefs':{'pageInfo':{'hasNextPage':False},'nodes':[{'name':'main'}]}})
+            classic_rule = {'pattern':'main','requiresApprovingReviews':True,
+                            'requiredApprovingReviewCount':1,'requiresCodeOwnerReviews':False,
+                            'requireLastPushApproval':False,'requiresCommitSignatures':False}
         if (root/'require-classic-signatures').exists():
-            classic_nodes.append({'pattern':'main','requiresApprovingReviews':False,
-                                  'requiredApprovingReviewCount':0,'requiresCodeOwnerReviews':False,
-                                  'requireLastPushApproval':False,'requiresCommitSignatures':True,
-                                  'matchingRefs':{'pageInfo':{'hasNextPage':False},'nodes':[{'name':'main'}]}})
+            classic_rule = {'pattern':'main','requiresApprovingReviews':False,
+                            'requiredApprovingReviewCount':0,'requiresCodeOwnerReviews':False,
+                            'requireLastPushApproval':False,'requiresCommitSignatures':True}
         value = {'data':{'repository':{
             'pullRequest':{
                 'reviewDecision':decision,
@@ -204,7 +204,7 @@ elif args[:2] == ['api','graphql']:
                 'reviewThreads':{'pageInfo':{'hasNextPage':False},'nodes':
                     [{'isResolved':False}] if (root/'unresolved-thread').exists() else []},
                 'latestOpinionatedReviews':{'pageInfo':{'hasNextPage':False},'nodes':reviews}},
-            'branchProtectionRules':{'pageInfo':{'hasNextPage':False},'nodes':classic_nodes}}}}
+            'ref':{'name':'main','branchProtectionRule':classic_rule}}}}
 elif args[0] == 'api' and '/jobs?' in args[1]:
     value = {'jobs':[{'status':'completed','conclusion':'success','steps':[
         {'name':name,'status':'completed','conclusion':
@@ -215,7 +215,7 @@ elif args[0] == 'api' and '/actions/runs/' in args[1]:
              'head_sha':'b'*40 if (root/'stale-review').exists() else state['review_head'],
              'path':'.github/workflows/droid-review.yml',
              'run_attempt':1,'pull_requests':[{'number':state['review_pr'],
-                 'base':{'ref':state['review_base_ref'],'sha':state['review_base_sha']}}]}
+                 'base':state['review_runs'][f"{state['review_pr']}:{state['review_head']}"]}]}
 elif args[0] == 'api' and '/compare/' in args[1]:
     value = {'status':'ahead'}
 elif args[0] == 'api' and '/branches/main' in args[1]:
@@ -269,7 +269,7 @@ for pr in state['prs']:
                 'Code review: no findings.\\nSecurity review: no findings.\\n'
                 '<!-- droid-review-completed:v1 head='+head+' run=7 attempt=1 -->')
         if (root/'missing-security').exists(): body = body.replace('Security review: no findings.','')
-        if (root/'retargeted-review').exists(): state['review_base_ref'] = 'release'
+        if (root/'retargeted-review').exists(): state['review_runs'][f"{pr['number']}:{head}"]['ref'] = 'release'
         value = [{'user':{'login':'untrusted' if (root/'forged-review').exists() else 'github-actions[bot]'},'body':body}]"""
         )
         self.forge.write_text(source)
@@ -917,7 +917,14 @@ os.execv(real,[real,*args])
         landed_impl = next(a for a in main_pushes[1] if a.endswith(":refs/heads/main")).split(":")[0]
         first_parent = subprocess.check_output(remote + ["rev-parse", f"{landed_impl}^1"],
                                                text=True, timeout=30).strip()
+        second_parent = subprocess.check_output(remote + ["rev-parse", f"{landed_impl}^2"],
+                                                text=True, timeout=30).strip()
         self.assertEqual(first_parent, ancestor)
+        forge_state = json.loads((self.directory / "forge-state.json").read_text())
+        impl_runs = {k: v for k, v in forge_state["review_runs"].items() if k.startswith("80:")}
+        # Main advanced to ancestor B, so delivery pushed a fresh head H2 to trigger a B-bound review.
+        self.assertEqual(len(impl_runs), 2)
+        self.assertEqual(impl_runs[f"80:{second_parent}"]["sha"], ancestor)
 
     def rejects_delivery_when_commit_signatures_are_required(self):
         remote = ["git", "--git-dir", str(self.remote)]
