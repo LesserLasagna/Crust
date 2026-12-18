@@ -30,10 +30,22 @@ The job finishes green with a notice, and posts nothing, when:
 
 ### When Droid is unavailable or skipped
 
+The pinned action defaults to 100 turns for candidate generation but only 40
+for validation. Large pull requests can exhaust validation with
+`Droid Exec exceeded the maximum of 40 turns`. Our automatic review workflow
+sets `review_validator_max_turns: '100'` using the pinned action's supported
+input. This keeps deep code review and security review enabled and retains the
+60-minute job deadline; it does not hide an exhausted budget or approve a
+partial review. See the [action inputs](https://github.com/Factory-AI/droid-action/blob/035954f0d86a72304d87a75a8625aa34699e1274/action.yml)
+and [Factory review configuration](https://docs.factory.com/automations/code-review-ci#configuration).
+
+If the larger budget still runs out, follow the independent-review procedure
+below. A failed or partial review is not an approval.
+
 Ordinary workflow failures (such as a failed checkout, API error, usage quota
-exhaustion, or timeout) fail the `Droid Auto Review` job instead of finishing
+or turn-budget exhaustion, or timeout) fail the `Droid Auto Review` job instead of finishing
 green, and a clean skip is not an approval. When Droid skips or fails solely on
-usage quota/availability:
+usage quota, turn-budget exhaustion, the validation deadline, or availability:
 
 1. Inspect the failed run log to confirm it is not a repository or security
    issue, while still fixing any unrelated workflow errors normally.
