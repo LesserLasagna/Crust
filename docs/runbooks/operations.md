@@ -197,9 +197,9 @@ Every green push to `main` automatically runs [Release](../../.github/workflows/
 1. `scripts/release-meta` derives a deterministic monotonic SemVer tag
    `v<workspace_version>-main.<run_number>.g<short_sha>` from `Cargo.toml`.
 2. The job verifies the full gate suite (`kit-drift`, `just gate`,
-   `test-posthog`, `test-dev-watch`, `test-release-health`, `test-deploy-web`),
-   builds the Linux release binary and browser WebAssembly bundle
-   (`scripts/build-wasm`), and packages `crust-linux-x86_64.tar.gz`,
+   `test-posthog`, `test-dev-watch`, `test-release-health`, `test-deploy-web`,
+   `test-build-wiki`), builds the Linux release binary and browser WebAssembly
+   bundle (`scripts/build-wasm`), and packages `crust-linux-x86_64.tar.gz`,
    `crust-web-wasm.tar.gz`, plus combined `SHA256SUMS`.
 3. `git-cliff` generates changelog notes for unreleased commits, idempotently
    publishes the GitHub Release targeting the pushed commit, runs
@@ -292,6 +292,23 @@ and `web/cloudflare.config.ts` (`crust-web` Workers Static Assets with
 
 Analytics rollout steps are in
 [Rollout owner and review](#rollout-owner-and-review).
+
+### Automated GitHub Wiki (`wiki.yml`)
+
+Pushing documentation or OpenSpec changes to `main` (or dispatching
+[Wiki](../../.github/workflows/wiki.yml)) runs [build-wiki](../../scripts/build-wiki)
+and publishes generated Markdown pages (`_Sidebar.md`, `Home.md`,
+`User-Guide.md`, `Installation-and-Releases.md`,
+`FAQ-and-Troubleshooting.md`, and `Contributing-and-Architecture.md`) to
+`Crust.wiki.git`:
+
+- **One-time GitHub Wiki bootstrap:** GitHub does not provision `Crust.wiki.git`
+  until the Wiki feature is enabled and an initial page (e.g. `Home`) is saved
+  once in **Repository -> Wiki -> Create the first page**. Before that first
+  page exists, push runs emit a `::notice::` and succeed (`exit 0`), whereas
+  manual `workflow_dispatch` runs fail with remediation instructions.
+- **Local preview & offline tests:** run `just build-wiki` (writes `.reports/wiki/`)
+  and `just test-build-wiki` (`scripts/test-build-wiki`).
 
 ## Project board
 
