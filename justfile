@@ -115,3 +115,7 @@ audit-project *args:
 # Build the browser WebAssembly bundle into $GATE_REPORTS_DIR/wasm-dist, .reports/wasm-dist, or OUT_DIR.
 build-wasm out_dir="":
     @if [ -n {{ quote(out_dir) }} ]; then scripts/build-wasm {{ quote(out_dir) }}; else scripts/build-wasm; fi
+
+# Run offline tests for Cloudflare WebAssembly deployment and _headers rules.
+test-deploy-web:
+    scripts/test-deploy-web
