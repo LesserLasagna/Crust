@@ -27,12 +27,6 @@ def filter_label(argv):
     return flt[6:] if flt.startswith("label=") else ""
 
 
-def filter_volume(argv):
-    for i, arg in enumerate(argv):
-        if arg == "--filter" and i + 1 < len(argv) and argv[i + 1].startswith("volume="):
-            return argv[i + 1][len("volume="):]
-    return ""
-
 
 def handle_pki_mint(args):
     """Simulate pinned-image PKI minting into the bound /pki directory."""

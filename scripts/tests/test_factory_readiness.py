@@ -602,6 +602,13 @@ sys.exit(99)
         self.assertIn(dead_cid, json.loads((self.bin / "containers.json").read_text()))
         self.assertIn(dead_cargo, json.loads((self.bin / "volumes.json").read_text()))
 
+        # Disjoint --owner and VOLUME selectors must intersect to empty without releasing any lease.
+        disjoint = self.factory_volumes("cleanup", "--owner", owner_dead, "--release-abandoned-lease", live_cargo)
+        self.assertEqual(disjoint.returncode, 0, disjoint.stdout + disjoint.stderr)
+        self.assertIn("no unused", disjoint.stdout)
+        self.assertIn(dead_cid, json.loads((self.bin / "containers.json").read_text()))
+        self.assertIn(dead_cargo, json.loads((self.bin / "volumes.json").read_text()))
+
         # Explicit owner-scoped recovery releases only owner_dead's exited lease (by full 64-char ID)
         # and cleans dead_cargo, preserving decoy_cid, owner_live's lease/cache, and any running container.
         recovered = self.factory_volumes("cleanup", "--owner", owner_dead, "--release-abandoned-lease")

@@ -8,6 +8,7 @@ import sys
 
 from factorylib.process import install_termination_handlers
 from factorylib.quality import (
+    FACTORY_VOLUME_PATTERN,
     SECRETS,
     orphaned_factory_volumes,
     release_abandoned_fetch_leases,
@@ -39,13 +40,18 @@ def main():
             for name in orphaned_factory_volumes(docker, env=env, owners=args.owner, volumes=args.volumes):
                 print(name)
         else:
-            validate_volume_selection(owners=args.owner, volumes=args.volumes)
+            owner_set, volume_set = validate_volume_selection(owners=args.owner, volumes=args.volumes)
             released = []
             lease_failed = []
             if args.release_abandoned_lease:
-                released, lease_failed = release_abandoned_fetch_leases(docker, args.owner, env=env)
-                for name in released:
-                    print(f"released {name}")
+                lease_owners = owner_set
+                if volume_set:
+                    volume_owners = {FACTORY_VOLUME_PATTERN.fullmatch(v).group(1) for v in volume_set}
+                    lease_owners = owner_set & volume_owners
+                if lease_owners:
+                    released, lease_failed = release_abandoned_fetch_leases(docker, sorted(lease_owners), env=env)
+                    for name in released:
+                        print(f"released {name}")
             removed, failed = remove_orphaned_volumes(docker, env=env, owners=args.owner, volumes=args.volumes)
             for name in removed:
                 print(f"removed {name}")
