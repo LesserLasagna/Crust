@@ -909,4 +909,53 @@ fn cancel_save_as_and_direct_modal_openers_clear_pending_after_save() {
     state.pending_after_save = Some(PendingAction::Quit);
     state.open_save_as_modal();
     assert_eq!(state.pending_after_save, None);
+    state.close_modal();
+    state.pending_after_save = Some(PendingAction::Quit);
+    state.open_about_modal();
+    assert_eq!(state.modal, ActiveModal::About);
+    assert_eq!(state.pending_after_save, None);
+    state.handle_shortcut(ShortcutCommand::CancelOrCloseModal);
+    assert_eq!(state.modal, ActiveModal::None);
+    state.pending_after_save = Some(PendingAction::Quit);
+    state.open_check_updates_modal();
+    assert_eq!(state.modal, ActiveModal::CheckUpdates);
+    assert_eq!(state.pending_after_save, None);
+    state.handle_shortcut(ShortcutCommand::CancelOrCloseModal);
+    assert_eq!(state.modal, ActiveModal::None);
+}
+
+#[test]
+fn help_modals_preserve_text_draft_and_document_dialogs() {
+    let mut state = small_state(16, 16);
+
+    // Help modals must not clobber open document dialogs or pending continuations.
+    mark_canvas_dirty(&mut state);
+    state.request_quit();
+    state.confirm_unsaved_save();
+    assert!(matches!(state.modal, ActiveModal::SaveAsPath { .. }));
+    assert_eq!(state.pending_after_save, Some(PendingAction::Quit));
+    state.open_about_modal();
+    state.open_check_updates_modal();
+    assert!(matches!(state.modal, ActiveModal::SaveAsPath { .. }));
+    assert_eq!(state.pending_after_save, Some(PendingAction::Quit));
+    state.close_modal();
+
+    // Help modals preserve an unplaced Place Text draft cleanly.
+    state.set_tool(Tool::Text);
+    state.begin_stroke(Point::new(2, 2), PointerButton::Primary);
+    state.set_text_entry_text("draft");
+    assert!(state.text_entry.is_some());
+    state.open_about_modal();
+    assert_eq!(state.modal, ActiveModal::About);
+    assert_eq!(
+        state.text_entry.as_ref().map(|entry| entry.text.as_str()),
+        Some("draft")
+    );
+    state.open_check_updates_modal();
+    assert_eq!(state.modal, ActiveModal::CheckUpdates);
+    state.close_modal();
+    assert_eq!(
+        state.text_entry.as_ref().map(|entry| entry.text.as_str()),
+        Some("draft")
+    );
 }

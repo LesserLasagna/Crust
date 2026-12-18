@@ -744,3 +744,194 @@ fn headless_dropped_png_bytes_loads_into_app() {
     assert_eq!(app.state.document_name(), "dropped_art.png");
     assert!(!app.state.canvas.is_dirty());
 }
+
+#[test]
+fn headless_help_menu_and_about_modal_render_cleanly() {
+    use crate::updates::UpdateCheckState;
+
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    assert_eq!(app.state.update_check, UpdateCheckState::Idle);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(app.update_rx.is_none());
+
+    // Render resting frame and click "Help" menu header to verify menu items.
+    let shapes = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
+    let (_, texts) = extract_highlights_and_texts(&shapes);
+    let help_pos = texts
+        .iter()
+        .find(|(text, _)| text == "Help")
+        .expect("missing Help top-level menu header")
+        .1
+        .center();
+    run_frame_shapes(
+        &ctx,
+        &mut app,
+        viewport_input(vec![egui::Event::PointerMoved(help_pos)]),
+    );
+    run_frame_shapes(
+        &ctx,
+        &mut app,
+        viewport_input(vec![egui::Event::PointerButton {
+            pos: help_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]),
+    );
+    run_frame_shapes(
+        &ctx,
+        &mut app,
+        viewport_input(vec![egui::Event::PointerButton {
+            pos: help_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]),
+    );
+    let help_click = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
+    let (_, help_texts) = extract_highlights_and_texts(&help_click);
+    for expected in [
+        "About Crust",
+        "Check for Updates...",
+        "Wiki / Documentation",
+    ] {
+        assert!(
+            help_texts.iter().any(|(text, _)| text == expected),
+            "missing `{expected}` in Help menu dropdown"
+        );
+    }
+
+    // Open About dialog, allow egui Window one sizing frame, then verify rendered labels.
+    app.state.open_about_modal();
+    let _ = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
+    let about_shapes = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
+    let (_, about_texts) = extract_highlights_and_texts(&about_shapes);
+    assert!(
+        about_texts
+            .iter()
+            .any(|(text, _)| text.contains(crate::updates::running_version()))
+    );
+    assert!(about_texts.iter().any(|(text, _)| text == "MIT"));
+    assert!(about_texts.iter().any(|(text, _)| text == "Wiki"));
+}
+
+#[test]
+fn headless_check_updates_modal_renders_and_closes_cleanly() {
+    use crate::updates::UpdateCheckState;
+
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    app.state.open_check_updates_modal();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.update_rx = Some(rx);
+        let _ = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
+        app.update_rx = None;
+    }
+
+    for state in [
+        UpdateCheckState::Idle,
+        UpdateCheckState::UpToDate {
+            current: "0.1.0".to_owned(),
+            latest: "0.1.0".to_owned(),
+            release_url: crate::updates::RELEASES_URL.to_owned(),
+        },
+        UpdateCheckState::UpdateAvailable {
+            current: "0.1.0".to_owned(),
+            latest: "0.2.0".to_owned(),
+            release_name: "Crust 0.2.0".to_owned(),
+            release_url: crate::updates::RELEASES_URL.to_owned(),
+            notes_excerpt: Some("- Added Help menu".to_owned()),
+        },
+        UpdateCheckState::Error("Offline".to_owned()),
+        UpdateCheckState::WebManaged,
+    ] {
+        app.state.update_check = state;
+        let _ = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
+    }
+
+    // Close modal via Close button text location.
+    let close_shapes = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
+    let (_, close_texts) = extract_highlights_and_texts(&close_shapes);
+    let close_pos = close_texts
+        .iter()
+        .find(|(text, _)| text == "Close")
+        .expect("missing Close button on CheckUpdates modal")
+        .1
+        .center();
+    run_frame_shapes(
+        &ctx,
+        &mut app,
+        viewport_input(vec![
+            egui::Event::PointerMoved(close_pos),
+            egui::Event::PointerButton {
+                pos: close_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: close_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]),
+    );
+    assert_eq!(app.state.modal, ActiveModal::None);
+}
+
+#[test]
+fn headless_retry_activation_with_enter_keeps_check_updates_open() {
+    use crate::updates::UpdateCheckState;
+
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    app.state.open_check_updates_modal();
+    app.state.update_check = UpdateCheckState::Error("Offline".to_owned());
+
+    let _ = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
+    let shapes = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
+    let (_, texts) = extract_highlights_and_texts(&shapes);
+    let retry_pos = texts
+        .iter()
+        .find(|(text, _)| text == "Retry")
+        .expect("missing Retry button on Error state")
+        .1
+        .center();
+
+    run_frame_shapes(
+        &ctx,
+        &mut app,
+        viewport_input(vec![
+            egui::Event::PointerMoved(retry_pos),
+            egui::Event::PointerButton {
+                pos: retry_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: retry_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]),
+    );
+    assert_eq!(app.state.modal, ActiveModal::CheckUpdates);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.update_rx = None;
+    }
+}

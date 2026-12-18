@@ -1,5 +1,8 @@
 //! Thin `eframe::App` declarative view rendering [`PaintAppState`].
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
+
 use crust_core::{Color, ImageTransform, Tool};
 use eframe::egui;
 
@@ -8,10 +11,13 @@ use crate::clipboard::ArboardClipboard;
 use crate::clipboard::ImageClipboard;
 use crate::state::{ActiveModal, PaintAppState, PendingAction, PointerButton, ShortcutCommand};
 use crate::theme;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::updates::UpdateCheckState;
 #[cfg(target_arch = "wasm32")]
 use crate::web_io::{WebIoBridge, WebIoEvent};
 
 mod chrome;
+mod help;
 mod pixel_grid;
 mod pixel_icons;
 mod text_overlay;
@@ -47,6 +53,8 @@ enum OpenModalKind {
     ResizeCanvas,
     OpenPath,
     SaveAsPath,
+    About,
+    CheckUpdates,
 }
 
 const fn modal_kind(modal: &ActiveModal) -> OpenModalKind {
@@ -57,6 +65,8 @@ const fn modal_kind(modal: &ActiveModal) -> OpenModalKind {
         ActiveModal::ResizeCanvas { .. } => OpenModalKind::ResizeCanvas,
         ActiveModal::OpenPath { .. } => OpenModalKind::OpenPath,
         ActiveModal::SaveAsPath { .. } => OpenModalKind::SaveAsPath,
+        ActiveModal::About => OpenModalKind::About,
+        ActiveModal::CheckUpdates => OpenModalKind::CheckUpdates,
     }
 }
 
@@ -100,6 +110,9 @@ pub struct PaintApp {
     text_overlay_entry_id: Option<u64>,
     /// Measured screen rectangle of the `Place Text` overlay window from the latest frame.
     text_overlay_rect: Option<egui::Rect>,
+    /// Receiver for explicit desktop `Help -> Check for Updates...` worker results.
+    #[cfg(not(target_arch = "wasm32"))]
+    update_rx: Option<mpsc::Receiver<UpdateCheckState>>,
     /// Non-blocking browser file I/O bridge for `wasm32`.
     #[cfg(target_arch = "wasm32")]
     web_io: WebIoBridge,
@@ -119,6 +132,8 @@ impl Default for PaintApp {
             canvas_rect: None,
             text_overlay_entry_id: None,
             text_overlay_rect: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            update_rx: None,
             #[cfg(target_arch = "wasm32")]
             web_io: WebIoBridge::default(),
         }
@@ -820,7 +835,7 @@ impl PaintApp {
             });
     }
 
-    fn ui_modal_body(&mut self, ui: &mut egui::Ui, just_opened: bool) {
+    fn ui_modal_body(&mut self, ui: &mut egui::Ui, just_opened: bool) -> bool {
         match &mut self.state.modal {
             ActiveModal::ConfirmUnsaved { action } => {
                 let prompt = match action {
@@ -874,14 +889,32 @@ impl PaintApp {
                     ui.colored_label(theme::STATUS_ERROR, msg.as_str());
                 }
             }
+            ActiveModal::About => {
+                return Self::ui_about_modal_body(ui);
+            }
+            ActiveModal::CheckUpdates => {
+                return self.ui_check_updates_modal_body(ui);
+            }
             ActiveModal::None => {}
         }
+        false
     }
 
     fn ui_modal_buttons(&self, ui: &mut egui::Ui, enter_pressed: bool) -> ModalOutcome {
         let is_confirm_unsaved = matches!(self.state.modal, ActiveModal::ConfirmUnsaved { .. });
+        let is_info_modal = matches!(
+            self.state.modal,
+            ActiveModal::About | ActiveModal::CheckUpdates
+        );
         ui.horizontal(|ui| {
-            if is_confirm_unsaved {
+            if is_info_modal {
+                let close_clicked = forge_primary_button(ui, "Close").clicked();
+                if close_clicked || enter_pressed {
+                    ModalOutcome::Cancel
+                } else {
+                    ModalOutcome::None
+                }
+            } else if is_confirm_unsaved {
                 let save_clicked = forge_primary_button(ui, "Save").clicked();
                 let discard_clicked = forge_secondary_button(ui, "Discard").clicked();
                 let cancel_clicked = forge_secondary_button(ui, "Cancel").clicked();
@@ -936,6 +969,7 @@ impl PaintApp {
                     #[cfg(target_arch = "wasm32")]
                     self.state.confirm_web_download_filename();
                 }
+                ActiveModal::About | ActiveModal::CheckUpdates => self.state.close_modal(),
                 ActiveModal::None => {}
             },
         }
@@ -963,6 +997,8 @@ impl PaintApp {
             ActiveModal::SaveAsPath { .. } => "Download PNG",
             #[cfg(not(target_arch = "wasm32"))]
             ActiveModal::SaveAsPath { .. } => "Save PNG As",
+            ActiveModal::About => "About Crust",
+            ActiveModal::CheckUpdates => "Check for Updates",
         };
 
         egui::Window::new(title)
@@ -971,8 +1007,8 @@ impl PaintApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                self.ui_modal_body(ui, just_opened);
-                outcome = self.ui_modal_buttons(ui, enter_pressed);
+                let body_acted = self.ui_modal_body(ui, just_opened);
+                outcome = self.ui_modal_buttons(ui, enter_pressed && !body_acted);
             });
 
         self.apply_modal_outcome(outcome);
@@ -996,6 +1032,8 @@ impl PaintApp {
         }
         #[cfg(target_arch = "wasm32")]
         self.pump_web_io(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pump_update_check();
         self.state
             .set_max_texture_side(ctx.input(|i| u32::try_from(i.max_texture_side).ok()));
         self.handle_shortcuts(&ctx);
@@ -1009,6 +1047,8 @@ impl PaintApp {
         self.ui_modals(&ctx);
         #[cfg(target_arch = "wasm32")]
         self.pump_web_io(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pump_update_check();
 
         let title = self.state.window_title();
         if title != self.last_title {
