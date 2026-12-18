@@ -75,7 +75,30 @@ if ! "$docker" image inspect "$image" >/dev/null 2>&1; then
   printf 'in-container: pulling %s (first run; a private image needs docker login ghcr.io)...\n' "$image" >&2
   "${compose[@]}" pull dev >&2
 fi
-if [ "$fetch" = 1 ] && ! "${compose[@]}" run "${run_args[@]}" fetch >&2; then
-  printf 'in-container: cargo fetch --locked failed; going on with the cache as it is.\n' >&2
+fetch_lease=""
+cleanup_fetch_lease() {
+  if [ -n "$fetch_lease" ]; then
+    "$docker" rm --force "$fetch_lease" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_fetch_lease EXIT
+
+if [ "$fetch" = 1 ]; then
+  if [ -n "${RDC_OWNER:-}" ]; then
+    # Retain the fetch container as an owner-labeled reference on cargo-home until
+    # the follow-up container finishes, so concurrent orphan cleanup cannot erase
+    # freshly fetched dependencies during the interval between compose runs.
+    fetch_lease="crust-fetch-lease-${RDC_OWNER}-$$"
+    if ! "${compose[@]}" run -T --name "$fetch_lease" --label "crust.factory.run=$RDC_OWNER" fetch >&2; then
+      printf 'in-container: cargo fetch --locked failed; going on with the cache as it is.\n' >&2
+    fi
+  elif ! "${compose[@]}" run "${run_args[@]}" fetch >&2; then
+    printf 'in-container: cargo fetch --locked failed; going on with the cache as it is.\n' >&2
+  fi
+fi
+if [ -n "$fetch_lease" ]; then
+  rc=0
+  "${compose[@]}" run "${run_args[@]}" "$service" "$@" || rc=$?
+  exit "$rc"
 fi
 exec "${compose[@]}" run "${run_args[@]}" "$service" "$@"

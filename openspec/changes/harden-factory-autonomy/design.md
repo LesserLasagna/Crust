@@ -251,9 +251,14 @@ launch. Readiness therefore reports `orphaned-volumes`: a volume matches the
 per-run factory naming pattern and no container references it. The check is
 not-run without a validated manifest so an untrusted tree never triggers
 Docker calls. Removal is never automatic or broad: the explicit
-`scripts/factory-volumes cleanup` command re-verifies usage at removal time
-and removes only unused volumes matching the strict per-run pattern, leaving
-in-use and unrecognized volumes untouched.
+`scripts/factory-volumes cleanup [--owner <run>] [VOLUME ...]` command
+re-verifies local-only usage at removal time, excludes Swarm cluster volumes,
+removes matching volumes one by one without `--force` so Docker retains its
+in-use protection and partial failures report both confirmed deletions and
+failed volumes, and stops its active Docker child on `SIGTERM`. To protect live
+runs across the fetch-to-gate interval in `scripts/in-container`, owner-scoped
+`fetch` runs retain an owner-labeled container reference on `cargo-home` until
+the follow-up container finishes.
 
 ## Risks / Trade-offs
 

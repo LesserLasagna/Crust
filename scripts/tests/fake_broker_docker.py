@@ -1,6 +1,7 @@
 """Shared fake-Docker broker lifecycle state machine for readiness and worker tests."""
 
 import json
+import os
 import pathlib
 import sys
 import uuid
@@ -149,27 +150,92 @@ def list_containers(root, args):
             and (not vol or vol in info.get("volumes", []))]
 
 
+def _volume_entries(name, meta):
+    """Expand a volumes.json entry into one or more Docker volume records."""
+    if isinstance(meta, dict) and "scopes" in meta:
+        return [
+            {
+                "Name": name,
+                "Scope": scope,
+                "Availability": "active" if scope != "local" else "N/A",
+                "Driver": "local" if scope == "local" else "csi",
+            }
+            for scope in meta["scopes"]
+        ]
+    scope = meta.get("scope", "local") if isinstance(meta, dict) else "local"
+    availability = meta.get("availability", "active" if scope != "local" else "N/A") if isinstance(meta, dict) else "N/A"
+    return [{
+        "Name": name,
+        "Scope": scope,
+        "Availability": availability,
+        "Driver": "local" if scope == "local" else "csi",
+    }]
+
+
 def handle_volume_ls(root, args):
-    for name in sorted(load_map(root / "volumes.json")):
-        print(name)
+    json_mode = "--format" in args and args[args.index("--format") + 1] == "{{json .}}"
+    vols = load_map(root / "volumes.json")
+    for name in sorted(vols):
+        for record in _volume_entries(name, vols[name]):
+            if json_mode:
+                print(json.dumps(record))
+            else:
+                print(record["Name"])
     return 0
 
 
 def handle_volume_rm(root, args, fail=False):
+    import time
     if fail:
         return 1
+    forced = "--force" in args or "-f" in args
     targets = [a for a in args[2:] if not a.startswith("-")]
+    with (root / "volume-rm-calls.jsonl").open("a") as stream:
+        stream.write(json.dumps({"args": args, "forced": forced, "targets": targets}) + "\n")
+    pause_cfg = root / "volume-rm-pause.json"
+    if pause_cfg.exists():
+        cfg = json.loads(pause_cfg.read_text())
+        if cfg.get("target") in targets:
+            (root / cfg["ready"]).write_text(str(os.getpid()))
+            deadline = time.monotonic() + float(cfg.get("timeout", 10.0))
+            while time.monotonic() < deadline:
+                if cfg.get("release") and (root / cfg["release"]).exists():
+                    break
+                time.sleep(0.02)
     vfile = root / "volumes.json"
     vols = load_map(vfile)
-    missing = [target for target in targets if target not in vols]
-    if missing:
-        sys.stderr.write(f"Error response from daemon: get {missing[0]}: no such volume\n")
-        return 1
+    fail_targets = set(load_map(root / "volume-rm-fail.json").get("fail", []))
+    in_use = {vol for info in load_map(root / "containers.json").values() for vol in info.get("volumes", [])}
+    exit_code = 0
     for target in targets:
-        del vols[target]
+        if target in fail_targets:
+            sys.stderr.write(f"Error response from daemon: remove {target}: volume is in use\n")
+            exit_code = 1
+            continue
+        if target not in vols:
+            if not forced:
+                sys.stderr.write(f"Error response from daemon: get {target}: no such volume\n")
+                exit_code = 1
+            continue
+        if target in in_use and not forced:
+            sys.stderr.write(f"Error response from daemon: remove {target}: volume is in use\n")
+            exit_code = 1
+            continue
+        meta = vols[target]
+        if isinstance(meta, dict) and "scopes" in meta:
+            if forced:
+                del vols[target]
+            else:
+                remaining = [s for s in meta["scopes"] if s != "local"]
+                if remaining:
+                    vols[target] = {**meta, "scopes": remaining}
+                else:
+                    del vols[target]
+        else:
+            del vols[target]
         print(target)
     save_map(vfile, vols)
-    return 0
+    return exit_code
 
 
 def remove_containers(root, args, fail=False):
