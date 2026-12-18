@@ -55,6 +55,10 @@ for required in _headers index.html crust_app.js crust_app_bg.wasm; do
 done
 
 mkdir -p "$out_dir"
+rm -rf "$out_dir/snippets"
 cp "$stage_dir/_headers" "$stage_dir/index.html" "$stage_dir/crust_app.js" "$stage_dir/crust_app_bg.wasm" "$out_dir/"
+if [ -d "$stage_dir/snippets" ]; then
+  cp -R "$stage_dir/snippets" "$out_dir/snippets"
+fi
 
 printf 'build-wasm: packaged WebAssembly bundle in %s\n' "$out_dir"

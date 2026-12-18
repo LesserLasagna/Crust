@@ -307,7 +307,6 @@ fn render_history_actions_ui(
         .find_map(|(clicked, cmd)| clicked.then_some(cmd))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn compact_save_status_button(
     ui: &mut egui::Ui,
     dirty: bool,
@@ -389,12 +388,9 @@ impl PaintApp {
             })
             .response;
         if !modal_open {
-            #[cfg(not(target_arch = "wasm32"))]
             if save_clicked {
-                self.state.save();
+                self.trigger_save();
             }
-            #[cfg(target_arch = "wasm32")]
-            let _ = save_clicked;
             match quick {
                 QuickAction::None => {}
                 QuickAction::ZoomIn => self.state.zoom_in(),
@@ -433,17 +429,9 @@ impl PaintApp {
                             .truncate(),
                         );
                     });
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        let dirty = self.state.canvas.is_dirty();
-                        let has_active_path = self.state.active_path.is_some();
-                        compact_save_status_button(ui, dirty, has_active_path, controls_enabled)
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let _ = controls_enabled;
-                        false
-                    }
+                    let dirty = self.state.canvas.is_dirty();
+                    let has_active_path = self.state.active_path.is_some();
+                    compact_save_status_button(ui, dirty, has_active_path, controls_enabled)
                 })
                 .inner
             })
