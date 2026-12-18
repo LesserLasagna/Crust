@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# Verify and deploy Crust's WebAssembly bundle to Cloudflare Workers Static Assets
+# (`https://crust.lesserlasagna.com`) using the official `cf` CLI.
+#
+# Usage:
+#   scripts/deploy-web (--dir BUNDLE_DIR | --release TAG) [OPTIONS]
+#
+# Options:
+#   --dir DIR               Deploy prebuilt WebAssembly assets from DIR
+#   --release TAG           Download crust-web-wasm.tar.gz + SHA256SUMS for TAG
+#   --tag LABEL             Version tag metadata forwarded to `cf deploy`
+#   --message TEXT          Version message metadata forwarded to `cf deploy`
+#   --smoke-url URL         Base URL for post-deploy checks (default https://crust.lesserlasagna.com)
+#   --skip-smoke            Skip HTTP smoke verification after deploy
+#   --allow-unconfigured    Exit 0 with a notice when CLOUDFLARE_API_TOKEN is unset
+#   --local-auth            Allow local `cf auth` credentials without CLOUDFLARE_API_TOKEN
+#   --dry-run               Pass --dry-run to `cf deploy` and skip smoke checks
+#   --help                  Show usage
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(cd "$here/.." && pwd)
+
+die() {
+  printf 'deploy-web: %s\n' "$*" >&2
+  exit 1
+}
+
+note() {
+  printf '%s\n' "$*"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    printf -- '- %s\n' "$*" >>"$GITHUB_STEP_SUMMARY"
+  fi
+}
+
+bundle_dir=
+release_tag=
+version_tag=
+version_message=
+smoke_url=${SMOKE_URL:-https://crust.lesserlasagna.com}
+skip_smoke=0
+allow_unconfigured=0
+local_auth=0
+dry_run=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dir)
+      [ "$#" -ge 2 ] || die "--dir requires a directory argument"
+      bundle_dir=$2
+      shift 2
+      ;;
+    --release)
+      [ "$#" -ge 2 ] || die "--release requires a tag argument"
+      release_tag=$2
+      shift 2
+      ;;
+    --tag)
+      [ "$#" -ge 2 ] || die "--tag requires a value"
+      version_tag=$2
+      shift 2
+      ;;
+    --message)
+      [ "$#" -ge 2 ] || die "--message requires a value"
+      version_message=$2
+      shift 2
+      ;;
+    --smoke-url)
+      [ "$#" -ge 2 ] || die "--smoke-url requires a URL"
+      smoke_url=$2
+      shift 2
+      ;;
+    --skip-smoke)
+      skip_smoke=1
+      shift
+      ;;
+    --allow-unconfigured)
+      allow_unconfigured=1
+      shift
+      ;;
+    --local-auth)
+      local_auth=1
+      shift
+      ;;
+    --dry-run)
+      dry_run=1
+      shift
+      ;;
+    --help|-h)
+      sed -n '2,20p' "$0"
+      exit 0
+      ;;
+    *)
+      die "unknown argument: $1"
+      ;;
+  esac
+done
+
+if [ -n "$bundle_dir" ] && [ -n "$release_tag" ]; then
+  die "pass either --dir or --release, not both"
+fi
+if [ -z "$bundle_dir" ] && [ -z "$release_tag" ]; then
+  die "either --dir DIR or --release TAG is required"
+fi
+
+cf_bin=${CF_BIN:-cf}
+gh_bin=${GH_BIN:-gh}
+curl_bin=${CURL_BIN:-curl}
+repo=${GITHUB_REPOSITORY:-LesserLasagna/Crust}
+smoke_url=${smoke_url%/}
+
+case "$smoke_url" in
+  https://*) ;;
+  *) die "--smoke-url must use https:// (got: $smoke_url)" ;;
+esac
+
+token=${CLOUDFLARE_API_TOKEN:-}
+account_id=${CLOUDFLARE_ACCOUNT_ID:-}
+
+if [ "$dry_run" -eq 0 ] && [ "$local_auth" -eq 0 ]; then
+  if [ -z "$token" ]; then
+    if [ -n "$account_id" ]; then
+      die "CLOUDFLARE_ACCOUNT_ID is set without CLOUDFLARE_API_TOKEN"
+    fi
+    if [ "$allow_unconfigured" -eq 1 ]; then
+      printf '::notice::deploy-web: CLOUDFLARE_API_TOKEN is not configured; skipping Cloudflare deploy\n'
+      note "Skipped Cloudflare deploy for ${release_tag:-$bundle_dir}: CLOUDFLARE_API_TOKEN is not configured."
+      exit 0
+    fi
+    die "CLOUDFLARE_API_TOKEN is required (or pass --allow-unconfigured / --local-auth)"
+  fi
+fi
+
+workdir=$(mktemp -d)
+cleanup() {
+  rm -rf "$workdir"
+}
+trap cleanup EXIT
+
+stage_bundle="$workdir/bundle"
+mkdir -p "$stage_bundle"
+
+if [ -n "$release_tag" ]; then
+  dl_dir="$workdir/download"
+  mkdir -p "$dl_dir"
+  "$gh_bin" release download "$release_tag" --repo "$repo" \
+    --pattern crust-web-wasm.tar.gz --pattern SHA256SUMS --dir "$dl_dir"
+  [ -f "$dl_dir/crust-web-wasm.tar.gz" ] || die "release $release_tag missing crust-web-wasm.tar.gz"
+  [ -f "$dl_dir/SHA256SUMS" ] || die "release $release_tag missing SHA256SUMS"
+
+  awk '$2 == "crust-web-wasm.tar.gz" || $2 == "./crust-web-wasm.tar.gz"' "$dl_dir/SHA256SUMS" >"$dl_dir/web.sha256"
+  [ -s "$dl_dir/web.sha256" ] || die "SHA256SUMS does not contain crust-web-wasm.tar.gz"
+  (cd "$dl_dir" && sha256sum -c web.sha256) || die "SHA-256 verification failed for crust-web-wasm.tar.gz"
+
+  tar -xzf "$dl_dir/crust-web-wasm.tar.gz" -C "$stage_bundle"
+else
+  [ -d "$bundle_dir" ] || die "bundle directory not found: $bundle_dir"
+  cp -R "$bundle_dir"/. "$stage_bundle/"
+fi
+
+if [ ! -f "$stage_bundle/_headers" ] && [ -f "$top/web/_headers" ]; then
+  cp "$top/web/_headers" "$stage_bundle/_headers"
+fi
+
+for required in _headers index.html boot.js crust_app.js crust_app_bg.wasm; do
+  if [ ! -s "$stage_bundle/$required" ]; then
+    die "bundle missing or empty file: $required"
+  fi
+done
+
+inline_scripts=$(grep -ci '<script' "$stage_bundle/index.html" || true)
+external_boot=$(grep -c '<script type="module" src="./boot.js"></script>' "$stage_bundle/index.html" || true)
+if [ "$external_boot" -lt 1 ] || [ "$inline_scripts" -ne "$external_boot" ]; then
+  die "index.html must load ./boot.js with zero inline scripts"
+fi
+if grep -qiE 'https?://' "$stage_bundle/index.html" "$stage_bundle/boot.js"; then
+  die "zero-knowledge web assets must not embed external URLs"
+fi
+if grep -qE '\b(entrypoint|kv_namespaces|r2_buckets|d1_databases)\b' "$top/web/cloudflare.config.ts"; then
+  die "cloudflare.config.ts must not configure server-side storage or Worker code"
+fi
+for required_hdr in 'Strict-Transport-Security:' 'Content-Security-Policy:' 'Referrer-Policy:[[:space:]]*no-referrer' 'X-Content-Type-Options:[[:space:]]*nosniff' 'Permissions-Policy:'; do
+  if ! grep -qiE "$required_hdr" "$stage_bundle/_headers"; then
+    die "_headers missing required security policy ($required_hdr)"
+  fi
+done
+
+cf_args=(deploy "$stage_bundle")
+if [ "$dry_run" -eq 1 ]; then
+  cf_args+=(--dry-run)
+fi
+if [ -n "$version_tag" ]; then
+  cf_args+=(--tag "$version_tag")
+elif [ -n "$release_tag" ]; then
+  cf_args+=(--tag "$release_tag")
+fi
+if [ -n "$version_message" ]; then
+  cf_args+=(--message "$version_message")
+fi
+
+(cd "$top/web" && "$cf_bin" "${cf_args[@]}")
+
+if [ "$dry_run" -eq 1 ] || [ "$skip_smoke" -eq 1 ]; then
+  note "Cloudflare deploy step completed (${dry_run:+dry-run, }smoke checks skipped)."
+  exit 0
+fi
+
+verify_security_headers() {
+  local headers_file=$1
+  grep -qiE '^strict-transport-security:.*max-age=' "$headers_file" || return 1
+  grep -qiE "^content-security-policy:.*default-src 'self'" "$headers_file" || return 1
+  grep -qiE "^content-security-policy:.*script-src 'self' 'wasm-unsafe-eval'" "$headers_file" || return 1
+  grep -qiE "^content-security-policy:.*connect-src 'self'" "$headers_file" || return 1
+  grep -qiE "^content-security-policy:.*frame-ancestors 'none'" "$headers_file" || return 1
+  grep -qiE "^content-security-policy:.*upgrade-insecure-requests" "$headers_file" || return 1
+  grep -qiE '^referrer-policy:[[:space:]]*no-referrer\b' "$headers_file" || return 1
+  grep -qiE '^x-content-type-options:[[:space:]]*nosniff\b' "$headers_file" || return 1
+  grep -qiE '^permissions-policy:' "$headers_file" || return 1
+}
+
+http_url="http://${smoke_url#https://}"
+smoke_retries=${SMOKE_RETRIES:-5}
+smoke_delay=${SMOKE_RETRY_DELAY:-2}
+attempt=1
+while :; do
+  html_body="$workdir/index.html"
+  index_headers="$workdir/index.headers"
+  redirect_headers="$workdir/redirect.headers"
+  wasm_headers="$workdir/wasm.headers"
+  if "$curl_bin" -sS --max-time 15 -D "$redirect_headers" -o /dev/null "$http_url/" \
+    && grep -qiE '^HTTP/[0-9.]+[[:space:]]+30[18]\b' "$redirect_headers" \
+    && grep -qiE '^location:[[:space:]]*https://' "$redirect_headers" \
+    && "$curl_bin" -fsS --max-time 15 -D "$index_headers" -o "$html_body" "$smoke_url/" \
+    && grep -q 'id="crust-canvas"' "$html_body" \
+    && verify_security_headers "$index_headers" \
+    && "$curl_bin" -fsS --max-time 15 -o "$workdir/boot.js" "$smoke_url/boot.js" \
+    && [ -s "$workdir/boot.js" ] \
+    && "$curl_bin" -fsS --max-time 15 -o "$workdir/crust_app.js" "$smoke_url/crust_app.js" \
+    && [ -s "$workdir/crust_app.js" ] \
+    && "$curl_bin" -fsS --max-time 15 -D "$wasm_headers" -o /dev/null "$smoke_url/crust_app_bg.wasm" \
+    && grep -qiE '^content-type:[[:space:]]*application/wasm\b' "$wasm_headers"; then
+    note "Verified live WebAssembly deployment at $smoke_url (${release_tag:-local bundle})."
+    exit 0
+  fi
+
+  if [ "$attempt" -ge "$smoke_retries" ]; then
+    die "post-deploy smoke check failed for $smoke_url after $attempt attempts"
+  fi
+  attempt=$((attempt + 1))
+  sleep "$smoke_delay"
+done

@@ -6,8 +6,8 @@ Defines Crust's full-featured CLI (`crust-cli`) providing complete scriptable pa
 
 ## Surface Parity
 
-- Desktop GUI: mirrors every canvas, drawing, selection, transform, history, and view capability of `crust-app` via either the live `crust-api` loopback server or offline `crust-core` headless execution.
-- CLI/OpenAPI/MCP: exposes the `canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`, and `openapi` command tree directly and backs all `crust-mcp` tool execution.
+- Desktop GUI: mirrors every canvas, drawing, selection, transform, history, view, version/metadata (`About Crust`), and explicit on-demand update check (`Check for Updates...`) capability of `crust-app` via either the live `crust-api` loopback server or offline `crust-core` headless execution.
+- CLI/OpenAPI/MCP: exposes the `canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`, `version`, `update`, and `openapi` command tree directly and backs all `crust-mcp` tool execution.
 
 ## Requirements
 
@@ -26,3 +26,11 @@ Defines Crust's full-featured CLI (`crust-cli`) providing complete scriptable pa
 - GIVEN either a live `session.json` pointing to `crust-app` or `--file /tmp/work.png` with no display server
 - WHEN `crust-cli draw rect` runs with coordinates and `--json`
 - THEN live mode calls `POST /v1/draw/shape` with the Bearer token, and headless `--file` mode loads, mutates, saves the PNG via `crust-core`, and exits `0`
+
+### Requirement: Version Metadata and Explicit Update Check Commands
+`crust-cli` SHALL expose `crust-cli version` (equivalent to `Help -> About Crust` / `GET /v1/meta`) and `crust-cli update check` (equivalent to explicit `Help -> Check for Updates...` / `GET /v1/updates/check`), supporting `--json` structured output and performing zero background network calls when running any other command.
+
+#### Scenario: CLI version and explicit update check return structured JSON metadata
+- GIVEN `crust-cli` invoked with `version --json` or explicit `update check --json`
+- WHEN executed offline (`version`) or explicitly querying latest release metadata (`update check`)
+- THEN `version --json` outputs `version`, `license`, `target`, `repository_url`, `releases_url`, and `wiki_url` with exit code `0`, and `update check --json` runs strictly on invocation and reports `current_version`, `latest_version`, `update_available`, `release_url`, and status cleanly

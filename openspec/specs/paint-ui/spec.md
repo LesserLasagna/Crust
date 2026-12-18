@@ -6,9 +6,9 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 
 ## Surface Parity
 
-- Desktop/Web GUI: `crust-app` implements Crust's interactive layout, tools, selection, canvas transforms, undo/redo history, zoom, modals, shortcuts, Forge-over-Nocturne theme, menu hover/open highlights, and pixel grid overlay across native desktop (`x11`/`wayland`) and browser WebAssembly (`wasm32-unknown-unknown` via `eframe::WebRunner`). Desktop-only exceptions on `wasm32` in this release: OS image clipboard falls back to `NoopClipboard`, native local PNG `Open`/`Save`/`Save As` controls and save confirmations are disabled (browser file I/O is tracked separately in `#86`), and desktop `File -> Quit` exit closing is omitted.
-- CLI/OpenAPI/MCP: document operations (canvas, draw, selection, transform, history, zoom, and state) are mirrored natively by `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` under their own capabilities (`wasm32` web builds run in the browser without a local TCP server).
-- `gui-only:` theme styling, menu hover/open highlights, chrome layout, the text overlay window, browser `<canvas>` WebAssembly mounting (`start_crust` / `web/index.html`), and the pixel grid overlay only affect interactive viewport rendering and have no CLI/OpenAPI/MCP counterpart.
+- Desktop/Web GUI: `crust-app` implements Crust's interactive layout, tools, selection, canvas transforms, undo/redo history, zoom, modals, shortcuts, Forge-over-Nocturne theme, menu hover/open highlights, pixel grid overlay, PNG Open/Save/Save As flows, and the `Help` menu (`About Crust`, `Check for Updates...`, and `Wiki / Documentation`) across native desktop (`x11`/`wayland`) and browser WebAssembly (`wasm32-unknown-unknown` via `eframe::WebRunner`). Desktop uses local filesystem paths (`OpenPath` / `SaveAsPath`) and performs on-demand GitHub Release checks only on explicit `Check for Updates...` click; WebAssembly transposes Open (`showOpenFilePicker` / `<input type="file" accept="image/png">` fallback + canvas PNG drag-and-drop), Save (`showSaveFilePicker` retained `FileSystemFileHandle` in-place write or `<a download>` Blob fallback), Save As, top-bar clickable Save status indicator, `ConfirmUnsaved`, filename-only title/status display, and `beforeunload` dirty guard without OS path assumptions, executing 100% client-side over HTTPS with zero server storage, zero `wasm32` telemetry/analytics beacons, and zero background or `wasm32` update-check network calls (`connect-src 'self'` preserved; `Check for Updates...` informs the user that web builds update automatically on reload with a Releases link) to uphold the same zero-knowledge document privacy as local desktop editing. Remaining desktop-only exceptions on `wasm32`: OS image clipboard falls back to `NoopClipboard` and `File -> Quit` window closing is omitted.
+- CLI/OpenAPI/MCP: document operations (canvas, draw, selection, transform, history, zoom, PNG file Open/Save, and state) alongside version/metadata inspection (`crust-cli version`, `GET /v1/meta`, `crust_get_meta`) and explicit on-demand update checking (`crust-cli update check --json`, `GET /v1/updates/check`, `crust_check_updates`) are mirrored cleanly by `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` (`wasm32` web builds run in the browser without a local TCP server).
+- `gui-only:` theme styling, menu hover/open highlights, chrome layout, the text overlay window, browser `<canvas>` WebAssembly mounting (`start_crust` / `web/index.html`), browser picker / download / `beforeunload` UX, and the pixel grid overlay only affect interactive viewport rendering and browser sandbox lifecycle and have no CLI/OpenAPI/MCP counterpart.
 
 ## Requirements
 
@@ -21,7 +21,7 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 - THEN it holds a clean `800x600` white canvas, `Tool::Pencil`, brush size `1`, black foreground, white background, `1.0` zoom, and no active modal
 
 ### Requirement: Classic Paint Layout and Crisp Pixel Viewport
-`crust-app` SHALL present a top menu bar (`File`, `Edit`, `View`), left tool and color panel (`PALETTE_16`, FG/BG swatches, swap, RGB picker), bottom status bar, and central scrollable viewport with checkerboard backdrop and nearest-neighbor `0.25x` to `16x` zoom.
+`crust-app` SHALL present a top menu bar (`File`, `Edit`, `Image`, `View`, `Help`), left tool and color panel (`PALETTE_16`, FG/BG swatches, swap, RGB picker), bottom status bar, and central scrollable viewport with checkerboard backdrop and nearest-neighbor `0.25x` to `16x` zoom.
 
 #### Scenario: Nearest-neighbor zoom clamping and coordinate mapping
 - GIVEN a `PaintAppState` viewport
@@ -305,3 +305,39 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - GIVEN `web/index.html` containing `<canvas id="crust-canvas">`
 - WHEN `start_crust("crust-canvas")` runs inside a WebAssembly-capable browser
 - THEN `eframe::WebRunner` locates the canvas element and mounts `PaintApp` without requiring OS filesystem or native OS clipboard APIs
+
+### Requirement: WebAssembly Browser File Open, Save, and Drag-and-Drop
+`crust-app` on `wasm32` SHALL support PNG Open (`Ctrl+O` / `File -> Open`), PNG canvas drag-and-drop, Save (`Ctrl+S` / `File -> Save` / Save icon), and Save As (`Ctrl+Shift+S`) via browser pickers/downloads (`showOpenFilePicker`/`<input type="file">`, retained-handle `showSaveFilePicker`/`<a download>` Blob fallback), preserving `ConfirmUnsaved`, filename-only display, `Canvas::from_png_bytes`, and `beforeunload` dirty guarding.
+
+#### Scenario: Browser Open and drag-and-drop decode PNG bytes identically to desktop
+- GIVEN an encoded PNG selected via browser file picker or dropped onto the canvas viewport
+- WHEN valid or invalid PNG bytes arrive in `PaintAppState`
+- THEN valid bytes decode via `Canvas::from_png_bytes`, clear history and dirty state, and display the basename filename, while invalid PNG bytes preserve the existing canvas and surface the decode error message without leaking OS paths
+
+#### Scenario: Browser Save retains handle on File System Access and falls back to filename-normalized download
+- GIVEN a canvas edited on `wasm32`
+- WHEN `Save` or `Save As` runs with File System Access support vs download fallback
+- THEN File System Access retains the chosen handle so subsequent `Save` writes in place and `Save As` opens a new picker, while download fallback normalizes `.png` filenames (prompting only when untitled on Save or on Save As), clears dirty state via `finish_external_save`, preserves `ConfirmUnsaved` (`Save` / `Discard` / `Cancel`) deferred continuation, and arms `beforeunload` only while `canvas.is_dirty()` is true
+
+### Requirement: Help Menu, About Dialog, On-Demand Update Check, and Wiki Link
+`crust-app` SHALL expose a `Help` menu (`About Crust`, `Check for Updates...`, `Wiki / Documentation`) showing build metadata and clickable links (`Repository`, `Releases`, `Wiki`), opening the Wiki in a new tab, and checking updates **only on explicit click** (desktop: non-blocking SemVer check on `releases/latest`; `wasm32`: zero network calls matching `connect-src 'self'`, reload notice + Releases link).
+
+#### Scenario: Help About dialog displays metadata and opens external documentation links
+- GIVEN `crust-app` on desktop or `wasm32`
+- WHEN the user opens `Help -> About Crust`
+- THEN `ActiveModal::About` displays running version (`CRUST_RELEASE_TAG` or `CARGO_PKG_VERSION`), target OS/arch metadata, `MIT` license, and clickable `Wiki`, `Releases`, and `Repository` links (`https://github.com/LesserLasagna/Crust/wiki`) launching via the desktop OS opener or browser tab, preserving unplaced text drafts and closing cleanly via `Close` or `Escape` without clobbering open document modals
+
+#### Scenario: Help Wiki action opens the repository Wiki without leaving the canvas
+- GIVEN `crust-app` with no blocking modal open
+- WHEN the user selects `Help -> Wiki / Documentation`
+- THEN `crust-app` opens `https://github.com/LesserLasagna/Crust/wiki` in a new browser tab without mutating canvas pixels or history
+
+#### Scenario: Desktop update check runs only on explicit click and preserves zero startup calls
+- GIVEN `PaintApp` constructed cleanly on desktop and then `Help -> Check for Updates...` explicitly invoked
+- WHEN startup completes vs explicit update check receives a `releases/latest` JSON payload or transport error
+- THEN zero network connections occur on startup, `Checking` transitions non-blockingly into `UpToDate`, `UpdateAvailable` (matching SemVer `major.minor.patch[-prerelease]`), or `Error` (never blocking canvas editing on cancel/close), and untrusted `html_url` values fall back to the canonical repository releases URL
+
+#### Scenario: WebAssembly update check honors strict zero-network privacy
+- GIVEN `crust-app` compiled for `wasm32-unknown-unknown`
+- WHEN the user selects `Help -> Check for Updates...`
+- THEN zero HTTP requests are initiated (`UpdateCheckState::WebManaged`), preserving `connect-src 'self'`, and the modal informs the user that `https://crust.lesserlasagna.com` updates automatically on reload with a link to GitHub Releases
