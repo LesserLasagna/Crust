@@ -47,6 +47,7 @@ jobs:
           scripts/in-container --no-fetch just test-dev-watch
           scripts/test-release-health
           scripts/test-deploy-web
+          scripts/test-build-wiki
           scripts/in-container --no-fetch sh -c '
             cargo build --release -p crust-app --locked --offline &&
             mkdir -p /reports/release &&
