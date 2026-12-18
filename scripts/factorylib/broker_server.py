@@ -111,7 +111,7 @@ class BufferedReader:
         del self.buf[:count]
         return out
 
-    def read_some(self, limit=CHUNK_SLICE_BYTES):
+    def read_some(self, limit):
         if self.buf:
             out = bytes(self.buf[:limit])
             del self.buf[:limit]
@@ -404,6 +404,58 @@ class BrokerHandler(socketserver.BaseRequestHandler):
             raise ProtocolError(502, "Malformed upstream status")
         return resp_start, resp_headers, resp_parts[0], int(resp_parts[1])
 
+    def _forward_upstream_head(self, upstream_reader, tls_client):
+        resp_start, resp_headers, resp_version, status = self._read_upstream_head(upstream_reader)
+        if status == 101:
+            raise ProtocolError(502, "Unexpected upstream upgrade")
+        tls_client.sendall(
+            format_response_head(resp_start, resp_headers, self.server.upstream_key)
+        )
+        return resp_start, resp_headers, resp_version, status
+
+    @staticmethod
+    def _try_fill_nonblocking(reader):
+        """Drain TLS control records (e.g. TLS 1.3 NewSessionTicket) and buffer ready app data."""
+        if reader.buf:
+            return "data"
+        sock = reader.sock
+        saved_timeout = sock.gettimeout()
+        sock.settimeout(0.0)
+        try:
+            chunk = sock.recv(CHUNK_SLICE_BYTES)
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+            return "empty"
+        finally:
+            sock.settimeout(saved_timeout)
+        if not chunk:
+            return "eof"
+        reader.buf.extend(chunk)
+        return "data"
+
+    def _await_continue_or_body(self, tls_client, client_reader, upstream, upstream_reader):
+        """Wait for 100 Continue / early final from upstream or eager body upload from client."""
+        deadline = time.monotonic() + IO_TIMEOUT
+        while True:
+            up_state = self._try_fill_nonblocking(upstream_reader)
+            if up_state == "empty":
+                if self._try_fill_nonblocking(client_reader) != "empty":
+                    return True, None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise socket.timeout("expect 100-continue wait timed out")
+                readable, _, _ = select.select([upstream, tls_client], [], [], remaining)
+                if not readable:
+                    raise socket.timeout("expect 100-continue wait timed out")
+                continue
+            resp_start, resp_headers, resp_version, status = self._forward_upstream_head(
+                upstream_reader, tls_client
+            )
+            if status == 100:
+                return True, None
+            if 100 < status < 200:
+                continue
+            return False, (resp_start, resp_headers, resp_version, status)
+
     @staticmethod
     def _close_quietly(sock):
         try:
@@ -531,23 +583,9 @@ class BrokerHandler(socketserver.BaseRequestHandler):
                     has_body = (req_mode == "length" and req_length > 0) or req_mode == "chunked"
                     send_body = True
                     if has_body and expects_continue(headers):
-                        send_body = False
-                        while True:
-                            resp_start, resp_headers, resp_version, status = self._read_upstream_head(
-                                upstream_reader
-                            )
-                            if status == 101:
-                                raise ProtocolError(502, "Unexpected upstream upgrade")
-                            tls_client.sendall(
-                                format_response_head(resp_start, resp_headers, self.server.upstream_key)
-                            )
-                            if status == 100:
-                                send_body = True
-                                break
-                            if 100 < status < 200:
-                                continue
-                            early_final = (resp_start, resp_headers, resp_version, status)
-                            break
+                        send_body, early_final = self._await_continue_or_body(
+                            tls_client, client_reader, upstream, upstream_reader
+                        )
                     if send_body:
                         self._relay_request_body(client_reader, upstream, req_mode, req_length)
                 except ProtocolError as err:
@@ -563,13 +601,8 @@ class BrokerHandler(socketserver.BaseRequestHandler):
                         resp_start, resp_headers, resp_version, status = early_final
                     else:
                         while True:
-                            resp_start, resp_headers, resp_version, status = self._read_upstream_head(
-                                upstream_reader
-                            )
-                            if status == 101:
-                                raise ProtocolError(502, "Unexpected upstream upgrade")
-                            tls_client.sendall(
-                                format_response_head(resp_start, resp_headers, self.server.upstream_key)
+                            resp_start, resp_headers, resp_version, status = self._forward_upstream_head(
+                                upstream_reader, tls_client
                             )
                             if 100 <= status < 200:
                                 continue

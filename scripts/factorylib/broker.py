@@ -9,7 +9,6 @@ import shutil
 import socket
 import subprocess
 import tempfile
-import threading
 import time
 import uuid
 
@@ -27,6 +26,8 @@ ALLOWLIST = (
 BROKER_ALIAS = "factory-broker"
 BROKER_PORT = 3128
 CA_MOUNT_TARGET = "/run/factory-broker/ca.pem"
+STATE_MOUNT_TARGET = "/run/factory-broker-state"
+READY_MARKER = "ready"
 READY_TIMEOUT_SECONDS = 15.0
 
 PROBE_SCRIPT = """import os, socket, ssl, sys, urllib.parse
@@ -87,6 +88,16 @@ def base_docker_env(env=None):
     }
 
 
+def container_sandbox_args(pids_limit, memory, cpus, tmpfs):
+    """Invariant unprivileged container sandbox flags shared across broker, readiness, and worker."""
+    return [
+        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+        "--pids-limit", str(pids_limit), "--memory", memory, "--cpus", str(cpus),
+        "--user", f"{os.getuid()}:{os.getgid()}",
+        "--tmpfs", tmpfs,
+    ]
+
+
 def _host_probe_ips(docker, clean_env, budget=None):
     """Collect host-side IPv4 addresses to verify a worker cannot reach runner services."""
     ips = []
@@ -122,7 +133,6 @@ def _host_probe_ips(docker, clean_env, budget=None):
 
 def mint_pki(pki_dir, image, docker, owner, budget=None, env=None):
     """Mint an ephemeral per-run CA and ALLOWLIST SAN leaf cert inside the pinned image, then discard ca.key."""
-    from .quality import remove_owned_containers
     if not docker or not owner:
         raise ValueError("mint_pki requires resolved docker executable and run owner")
     pki = Path(pki_dir)
@@ -133,8 +143,6 @@ def mint_pki(pki_dir, image, docker, owner, budget=None, env=None):
     server_key = pki / "server.key"
     server_pem = pki / "server.pem"
     clean_env = base_docker_env(env)
-    docker_bin = docker
-    pki_owner = owner
     san = ",".join(f"DNS:{host}" for host in ALLOWLIST)
     mint_cmd = (
         'set -eu; '
@@ -153,13 +161,10 @@ def mint_pki(pki_dir, image, docker, owner, budget=None, env=None):
         f'-addext "subjectAltName={san}"'
     )
     argv = [
-        docker_bin, "run", "--rm", "--pull", "never",
+        docker, "run", "--rm", "--pull", "never",
         "--network", "none",
-        "--label", f"crust.factory.run={pki_owner}",
-        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-        "--pids-limit", "64", "--memory", "128m", "--cpus", "1",
-        "--user", f"{os.getuid()}:{os.getgid()}",
-        "--tmpfs", "/tmp:rw,nosuid,nodev,size=32m,mode=1777",
+        "--label", f"crust.factory.run={owner}",
+        *container_sandbox_args(64, "128m", 1, "/tmp:rw,nosuid,nodev,size=32m,mode=1777"),
         "--mount", f"type=bind,source={pki.resolve()},target=/pki",
         "--entrypoint", "/bin/sh", image, "-c", mint_cmd,
     ]
@@ -170,12 +175,6 @@ def mint_pki(pki_dir, image, docker, owner, budget=None, env=None):
         os.chmod(server_key, 0o600)
         os.chmod(ca_pem, 0o644)
         os.chmod(server_pem, 0o644)
-    except BaseException:
-        try:
-            remove_owned_containers(docker_bin, pki_owner, env=clean_env)
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            pass
-        raise
     finally:
         for artifact in (ca_key, pki / "ca.srl"):
             try:
@@ -250,6 +249,11 @@ class InferenceBroker:
             "--env", f"HTTP_PROXY={self.proxy_url}",
             "--env", f"http_proxy={self.proxy_url}",
             "--env", "NO_PROXY=localhost,127.0.0.1",
+            "--env", "no_proxy=localhost,127.0.0.1",
+            "--env", "ALL_PROXY=",
+            "--env", "all_proxy=",
+            "--env", "FTP_PROXY=",
+            "--env", "ftp_proxy=",
             "--env", f"NODE_EXTRA_CA_CERTS={CA_MOUNT_TARGET}",
             "--env", f"FACTORY_EXTRA_CA_CERTS={CA_MOUNT_TARGET}",
             "--env", f"SSL_CERT_FILE={CA_MOUNT_TARGET}",
@@ -295,10 +299,7 @@ class InferenceBroker:
             self.docker, "create", "--pull", "never",
             "--name", self.container,
             "--label", f"crust.factory.run={self.owner}",
-            "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-            "--pids-limit", "128", "--memory", "256m", "--cpus", "1",
-            "--user", f"{os.getuid()}:{os.getgid()}",
-            "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777",
+            *container_sandbox_args(128, "256m", 1, "/tmp:rw,nosuid,nodev,size=64m,mode=1777"),
             "--env", "FACTORY_API_KEY",
             "--env", "BROKER_SESSION_TOKEN",
             "--env", f"BROKER_ALLOWLIST={','.join(ALLOWLIST)}",
@@ -306,11 +307,11 @@ class InferenceBroker:
             "--env", f"BROKER_PORT={BROKER_PORT}",
             "--env", "BROKER_CERT=/run/factory-broker/server.pem",
             "--env", "BROKER_KEY=/run/factory-broker/server.key",
-            "--env", "BROKER_READY_FILE=/run/factory-broker-state/ready",
+            "--env", f"BROKER_READY_FILE={STATE_MOUNT_TARGET}/{READY_MARKER}",
             "--mount", f"type=bind,source={BROKER_SCRIPT.resolve()},target=/opt/broker/broker_server.py,readonly",
             "--mount", f"type=bind,source={self.server_cert},target=/run/factory-broker/server.pem,readonly",
             "--mount", f"type=bind,source={self.server_key},target=/run/factory-broker/server.key,readonly",
-            "--mount", f"type=bind,source={self.state_dir},target=/run/factory-broker-state",
+            "--mount", f"type=bind,source={self.state_dir},target={STATE_MOUNT_TARGET}",
             "--entrypoint", "python3", self.image, "-B", "/opt/broker/broker_server.py",
         ]
         code, _ = run(create_argv, env=broker_env, timeout=30, budget=self.budget)
@@ -332,7 +333,7 @@ class InferenceBroker:
         if code:
             raise ValueError("failed to start per-run inference broker container")
 
-        ready = self.state_dir / "ready"
+        ready = self.state_dir / READY_MARKER
         deadline = time.monotonic() + READY_TIMEOUT_SECONDS
         while not ready.exists():
             if time.monotonic() >= deadline:
@@ -340,7 +341,6 @@ class InferenceBroker:
             if self.budget is not None:
                 self.budget.remaining(1.0)
             time.sleep(0.05)
-        return self
 
     def close(self):
         from .quality import remove_owned_containers
@@ -391,29 +391,20 @@ class InferenceBroker:
             raise ValueError("; ".join(errors))
 
 
-def _start_host_listener():
-    """Benign TCP listener bound to 0.0.0.0 to prove worker containers cannot reach host services."""
+def _bind_host_listener():
+    """Bound listening TCP socket on 0.0.0.0 to prove worker containers cannot reach host services."""
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("0.0.0.0", 0))
     srv.listen(5)
-    srv.settimeout(0.2)
-    stop = threading.Event()
+    return srv
 
-    def serve():
-        while not stop.is_set():
-            try:
-                conn, _ = srv.accept()
-                try:
-                    conn.sendall(b"HOST_SERVICE_REACHABLE")
-                finally:
-                    conn.close()
-            except OSError:
-                continue
 
-    thread = threading.Thread(target=serve, daemon=True)
-    thread.start()
-    return srv, stop, thread
+def _sanitize_error_text(text, *secrets_to_scrub):
+    for secret in secrets_to_scrub:
+        if secret and secret in text:
+            return "error text contained redacted probe credentials"
+    return text
 
 
 def verify_topology(image, docker, budget=None, env=None):
@@ -422,28 +413,25 @@ def verify_topology(image, docker, budget=None, env=None):
         raise ValueError("verify_topology requires resolved docker executable")
     upstream_sentinel = f"fk-probe-upstream-{secrets.token_hex(12)}"
     clean_env = base_docker_env(env)
-    docker_bin = docker
     owner = uuid.uuid4().hex
     probe_name = f"crust-factory-broker-probe-{owner}"
     broker = InferenceBroker(
-        image, upstream_sentinel, docker=docker_bin, owner=owner, env=clean_env, budget=budget
+        image, upstream_sentinel, docker=docker, owner=owner, env=clean_env, budget=budget
     )
-    listener, stop_listener, listener_thread = _start_host_listener()
+    listener = _bind_host_listener()
     host_port = listener.getsockname()[1]
     passed = False
+    probe_error = None
     try:
         host_targets = ",".join(
-            f"{ip}:{host_port}" for ip in _host_probe_ips(docker_bin, clean_env, budget=budget)
+            f"{ip}:{host_port}" for ip in _host_probe_ips(docker, clean_env, budget=budget)
         )
         broker.start()
         probe_env = {**clean_env, **broker.worker_env_overlay()}
         argv = [
-            docker_bin, "run", "--rm", "--pull", "never",
+            docker, "run", "--rm", "--pull", "never",
             "--name", probe_name,
-            "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-            "--pids-limit", "128", "--memory", "256m", "--cpus", "1",
-            "--user", f"{os.getuid()}:{os.getgid()}",
-            "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777",
+            *container_sandbox_args(128, "256m", 1, "/tmp:rw,nosuid,nodev,size=64m,mode=1777"),
             "--env", f"PROBE_ALLOW_HOST={ALLOWLIST[0]}",
             "--env", f"PROBE_HOST_TARGETS={host_targets}",
             *broker.worker_args(),
@@ -455,23 +443,22 @@ def verify_topology(image, docker, budget=None, env=None):
         if code != 0 or "broker-isolation: ok" not in output.splitlines():
             raise ValueError("worker inference isolation topology probe failed")
         passed = True
+    except (ValueError, OSError, subprocess.TimeoutExpired) as err:
+        probe_error = err
     finally:
-        stop_listener.set()
-        try:
-            with socket.create_connection(("127.0.0.1", host_port), timeout=0.5):
-                pass
-        except OSError:
-            pass
         try:
             listener.close()
         except OSError:
             pass
-        listener_thread.join(timeout=2.0)
         cleanup_error = None
-        if broker._network_attempted or broker._container_attempted or broker.scratch:
-            try:
-                broker.close()
-            except ValueError as err:
-                cleanup_error = str(err)
-        if cleanup_error and passed:
+        try:
+            broker.close()
+        except ValueError as err:
+            cleanup_error = _sanitize_error_text(str(err), upstream_sentinel, broker.session_token)
+        if probe_error is not None:
+            if cleanup_error:
+                probe_text = _sanitize_error_text(str(probe_error), upstream_sentinel, broker.session_token)
+                raise ValueError(f"{probe_text}; cleanup failed: {cleanup_error}") from None
+            raise probe_error
+        if passed and cleanup_error:
             raise ValueError(cleanup_error)

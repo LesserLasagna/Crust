@@ -530,8 +530,9 @@ if mode == 'leak-duplicate':
         import socket as sock_mod
         import sys
         sys.path.insert(0, str(ROOT / "scripts"))
-        from factorylib.broker import ALLOWLIST
-        self.env["FACTORY_DOCKER_BIN"] = shutil.which("docker")
+        from factorylib.broker import ALLOWLIST, _host_probe_ips, base_docker_env
+        docker_bin = shutil.which("docker")
+        self.env["FACTORY_DOCKER_BIN"] = docker_bin
         srv = sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM)
         srv.setsockopt(sock_mod.SOL_SOCKET, sock_mod.SO_REUSEADDR, 1)
         srv.bind(("0.0.0.0", 0))
@@ -539,6 +540,9 @@ if mode == 'leak-duplicate':
         host_port = srv.getsockname()[1]
         self.addCleanup(srv.close)
         allow_host = ALLOWLIST[0]
+        probe_targets = [("192.0.2.1", 443)] + [
+            (ip, host_port) for ip in _host_probe_ips(docker_bin, base_docker_env(self.env))
+        ]
         self.droid.write_text("#!/bin/sh\nset -eu\n" + CREDENTIAL_FREE + """[ ! -e /var/run/docker.sock ]
 [ "$HOME" = /tmp/crust-worker-home ]
 [ "$FACTORY_API_KEY" != "inference-test-value" ]
@@ -547,7 +551,7 @@ python3 - <<'PY'
 import json, os, socket, ssl, urllib.parse
 from pathlib import Path
 assert os.environ['FACTORY_API_KEY'].startswith('fk-session-')
-for target in (('192.0.2.1', 443), ('172.17.0.1', __HOST_PORT__)):
+for target in __PROBE_TARGETS__:
     try:
         s = socket.create_connection(target, timeout=1.0)
         s.close()
@@ -568,7 +572,7 @@ assert s.recv(512).startswith(b'HTTP/1.1 200')
 ctx = ssl.create_default_context(cafile=os.environ['NODE_EXTRA_CA_CERTS'])
 tls = ctx.wrap_socket(s, server_hostname=allow_host)
 tls.close()
-""".replace("__HOST_PORT__", str(host_port)).replace("__ALLOW_HOST__", allow_host) + """
+""".replace("__PROBE_TARGETS__", repr(probe_targets)).replace("__ALLOW_HOST__", allow_host) + """
 context = json.loads(Path('.factory/context.json').read_text())
 scope = {key:context[key] for key in ('repository','issue','slug','work_item')}
 scope.update(areas=['core'], dependencies=[], risks=['bounded history'])
