@@ -118,6 +118,19 @@ class BufferedReader:
             return out
         return self.sock.recv(limit)
 
+    def try_fill_nonblocking(self):
+        """Drain TLS control records (e.g. TLS 1.3 NewSessionTicket) and buffer ready app data."""
+        if self.buf:
+            return "data"
+        saved_timeout = self.sock.gettimeout()
+        self.sock.settimeout(0.0)
+        try:
+            return "data" if self._fill() else "eof"
+        except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+            return "empty"
+        finally:
+            self.sock.settimeout(saved_timeout)
+
 
 def read_http_head(reader):
     """Read start-line and headers; return None on clean EOF before start-line."""
@@ -243,26 +256,53 @@ def parse_framing(headers, is_request):
     return ("none" if is_request else "eof"), None
 
 
-def relay_length(reader, writer, length, redactor=None):
+def _send_checked(writer, data, check_early):
+    if check_early is not None:
+        early = check_early()
+        if early is not None:
+            return early
+    try:
+        writer.sendall(data)
+    except OSError:
+        if check_early is not None:
+            early = check_early()
+            if early is not None:
+                return early
+        raise
+    return None
+
+
+def relay_length(reader, writer, length, redactor=None, check_early=None):
     remaining = length
     while remaining > 0:
+        if check_early is not None:
+            early = check_early()
+            if early is not None:
+                return early
         chunk = reader.read_some(min(CHUNK_SLICE_BYTES, remaining))
         if not chunk:
             raise ProtocolError(502, "Premature EOF in body")
         remaining -= len(chunk)
         out = redactor.feed(chunk) if redactor else chunk
         if out:
-            writer.sendall(out)
+            early = _send_checked(writer, out, check_early)
+            if early is not None:
+                return early
     if redactor:
         tail = redactor.flush()
         if tail:
             writer.sendall(tail)
+    return None
 
 
-def relay_chunked(reader, writer, redactor=None, max_bytes=None):
+def relay_chunked(reader, writer, redactor=None, max_bytes=None, check_early=None):
     """Stream chunked bodies in bounded slices while enforcing aggregate max_bytes when set."""
     total = 0
     while True:
+        if check_early is not None:
+            early = check_early()
+            if early is not None:
+                return early
         size_line = reader.read_line()
         if size_line is None:
             raise ProtocolError(502, "Premature EOF in chunked stream")
@@ -280,26 +320,37 @@ def relay_chunked(reader, writer, redactor=None, max_bytes=None):
                 tail = redactor.flush()
                 if tail:
                     writer.sendall(f"{len(tail):x}\r\n".encode("ascii") + tail + b"\r\n")
-            writer.sendall(b"0\r\n")
+            early = _send_checked(writer, b"0\r\n", check_early)
+            if early is not None:
+                return early
             # Forward optional trailers until terminating blank line.
             while True:
                 trailer = reader.read_line()
                 if trailer is None:
                     raise ProtocolError(502, "Premature EOF in chunked trailers")
                 if not trailer:
-                    writer.sendall(b"\r\n")
-                    return
-                writer.sendall(trailer + b"\r\n")
+                    return _send_checked(writer, b"\r\n", check_early)
+                early = _send_checked(writer, trailer + b"\r\n", check_early)
+                if early is not None:
+                    return early
         total += size
         remaining = size
         while remaining > 0:
+            if check_early is not None:
+                early = check_early()
+                if early is not None:
+                    return early
             part = reader.read_some(min(CHUNK_SLICE_BYTES, remaining))
             if not part:
                 raise ProtocolError(502, "Premature EOF in chunked stream")
             remaining -= len(part)
             out = redactor.feed(part) if redactor else part
             if out:
-                writer.sendall(f"{len(out):x}\r\n".encode("ascii") + out + b"\r\n")
+                early = _send_checked(
+                    writer, f"{len(out):x}\r\n".encode("ascii") + out + b"\r\n", check_early
+                )
+                if early is not None:
+                    return early
         crlf = reader.read_exact(2)
         if crlf != b"\r\n":
             raise ProtocolError(400, "Malformed chunk terminator")
@@ -411,34 +462,28 @@ class BrokerHandler(socketserver.BaseRequestHandler):
         tls_client.sendall(
             format_response_head(resp_start, resp_headers, self.server.upstream_key)
         )
-        return resp_start, resp_headers, resp_version, status
+        return resp_headers, resp_version, status
 
-    @staticmethod
-    def _try_fill_nonblocking(reader):
-        """Drain TLS control records (e.g. TLS 1.3 NewSessionTicket) and buffer ready app data."""
-        if reader.buf:
-            return "data"
-        sock = reader.sock
-        saved_timeout = sock.gettimeout()
-        sock.settimeout(0.0)
-        try:
-            chunk = sock.recv(CHUNK_SLICE_BYTES)
-        except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
-            return "empty"
-        finally:
-            sock.settimeout(saved_timeout)
-        if not chunk:
-            return "eof"
-        reader.buf.extend(chunk)
-        return "data"
+    def _poll_early_upstream_response(self, upstream_reader, tls_client):
+        """Forward any ready upstream interim responses; return early final tuple if status >= 200."""
+        while upstream_reader.try_fill_nonblocking() == "data":
+            resp_headers, resp_version, status = self._forward_upstream_head(
+                upstream_reader, tls_client
+            )
+            if 100 <= status < 200:
+                continue
+            return resp_headers, resp_version, status
+        return None
 
-    def _await_continue_or_body(self, tls_client, client_reader, upstream, upstream_reader):
+    def _await_continue_or_body(self, client_reader, upstream_reader):
         """Wait for 100 Continue / early final from upstream or eager body upload from client."""
+        tls_client = client_reader.sock
+        upstream = upstream_reader.sock
         deadline = time.monotonic() + IO_TIMEOUT
         while True:
-            up_state = self._try_fill_nonblocking(upstream_reader)
+            up_state = upstream_reader.try_fill_nonblocking()
             if up_state == "empty":
-                if self._try_fill_nonblocking(client_reader) != "empty":
+                if client_reader.try_fill_nonblocking() != "empty":
                     return True, None
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -447,14 +492,14 @@ class BrokerHandler(socketserver.BaseRequestHandler):
                 if not readable:
                     raise socket.timeout("expect 100-continue wait timed out")
                 continue
-            resp_start, resp_headers, resp_version, status = self._forward_upstream_head(
+            resp_headers, resp_version, status = self._forward_upstream_head(
                 upstream_reader, tls_client
             )
             if status == 100:
                 return True, None
             if 100 < status < 200:
                 continue
-            return False, (resp_start, resp_headers, resp_version, status)
+            return False, (resp_headers, resp_version, status)
 
     @staticmethod
     def _close_quietly(sock):
@@ -475,11 +520,14 @@ class BrokerHandler(socketserver.BaseRequestHandler):
             return True
 
     @staticmethod
-    def _relay_request_body(client_reader, upstream, req_mode, req_length):
+    def _relay_request_body(client_reader, upstream, req_mode, req_length, check_early=None):
         if req_mode == "length":
-            relay_length(client_reader, upstream, req_length)
-        elif req_mode == "chunked":
-            relay_chunked(client_reader, upstream, max_bytes=MAX_BODY_BYTES)
+            return relay_length(client_reader, upstream, req_length, check_early=check_early)
+        if req_mode == "chunked":
+            return relay_chunked(
+                client_reader, upstream, max_bytes=MAX_BODY_BYTES, check_early=check_early
+            )
+        return None
 
     def _wait_for_next_request(self, tls_client, client_reader, upstream, upstream_reader):
         """Observe idle upstream closure before accepting the next keep-alive request."""
@@ -582,12 +630,19 @@ class BrokerHandler(socketserver.BaseRequestHandler):
                     upstream.sendall(req_wire)
                     has_body = (req_mode == "length" and req_length > 0) or req_mode == "chunked"
                     send_body = True
-                    if has_body and expects_continue(headers):
+                    expect_cont = has_body and expects_continue(headers)
+                    if expect_cont:
                         send_body, early_final = self._await_continue_or_body(
-                            tls_client, client_reader, upstream, upstream_reader
+                            client_reader, upstream_reader
                         )
                     if send_body:
-                        self._relay_request_body(client_reader, upstream, req_mode, req_length)
+                        check_early = (
+                            (lambda: self._poll_early_upstream_response(upstream_reader, tls_client))
+                            if expect_cont else None
+                        )
+                        early_final = self._relay_request_body(
+                            client_reader, upstream, req_mode, req_length, check_early=check_early
+                        )
                 except ProtocolError as err:
                     send_error(tls_client, err.status, err.reason)
                     return
@@ -598,10 +653,10 @@ class BrokerHandler(socketserver.BaseRequestHandler):
                 # Read upstream response (forwarding any 1xx interim responses).
                 try:
                     if early_final is not None:
-                        resp_start, resp_headers, resp_version, status = early_final
+                        resp_headers, resp_version, status = early_final
                     else:
                         while True:
-                            resp_start, resp_headers, resp_version, status = self._forward_upstream_head(
+                            resp_headers, resp_version, status = self._forward_upstream_head(
                                 upstream_reader, tls_client
                             )
                             if 100 <= status < 200:

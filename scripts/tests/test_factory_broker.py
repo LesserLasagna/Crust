@@ -93,6 +93,20 @@ class _UpstreamHandler(socketserver.BaseRequestHandler):
                         "body": "",
                     })
                     return
+                if path == "/expect-reject-after-slice":
+                    first_slice = reader.read_exact(256)
+                    body_out = b"early-after-slice"
+                    tls.sendall(
+                        f"HTTP/1.1 413 Payload Too Large\r\n"
+                        f"Content-Length: {len(body_out)}\r\n"
+                        f"Connection: close\r\n\r\n".encode("ascii") + body_out
+                    )
+                    self.server.received.append({
+                        "start": start,
+                        "headers": hdr_map,
+                        "body": first_slice.decode("utf-8", errors="replace"),
+                    })
+                    return
                 if path == "/expect-continue" and "100-continue" in hdr_map.get("expect", "").lower():
                     tls.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
                 mode, length = broker_server.parse_framing(headers, is_request=True)
@@ -470,11 +484,37 @@ class FactoryBrokerTests(unittest.TestCase):
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
                 self.assertEqual(json.loads(reader.read_exact(cl))["len"], len(delayed))
 
-        self.assertEqual(len(self.upstream.received), 4)
+            # Eager multi-slice upload where upstream sends 413 after slice 1 and closes:
+            # broker forwards 413 (not 502) and never replays request bytes.
+            with patch.object(broker_server, "CHUNK_SLICE_BYTES", 256):
+                with self._open_tunnel("api.factory.ai") as tls:
+                    reader = broker_server.BufferedReader(tls)
+                    slice1 = b"A" * 256
+                    rest = b"B" * 1792
+                    tls.sendall(
+                        f"POST /expect-reject-after-slice HTTP/1.1\r\n"
+                        f"Host: api.factory.ai\r\n"
+                        f"X-Api-Key: {self.session_token}\r\n"
+                        f"Expect: 100-continue\r\n"
+                        f"Content-Length: {len(slice1) + len(rest)}\r\n\r\n".encode("ascii")
+                        + slice1
+                    )
+                    time.sleep(0.05)
+                    try:
+                        tls.sendall(rest)
+                    except OSError:
+                        pass
+                    final_start, headers = broker_server.read_http_head(reader)
+                    self.assertTrue(final_start.startswith("HTTP/1.1 413"), final_start)
+                    cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
+                    self.assertEqual(reader.read_exact(cl), b"early-after-slice")
+
+        self.assertEqual(len(self.upstream.received), 5)
         self.assertEqual(self.upstream.received[0]["body"], "hello-delayed")
         self.assertEqual(self.upstream.received[1]["body"], "")
         self.assertEqual(self.upstream.received[2]["body"], "eager-upload")
         self.assertEqual(self.upstream.received[3]["body"], "after-timer-body")
+        self.assertEqual(self.upstream.received[4]["body"], "A" * 256)
 
     def enforces_aggregate_chunked_request_cap_and_streams_large_chunks(self):
         with (
