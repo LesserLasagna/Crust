@@ -170,7 +170,7 @@ Fast, minimal Rust pixel paint application (`crust-core` + `crust-app`), running
 - **[[User Guide|User-Guide]]** — Drawing tools, selection, text overlay, pixel grid, keyboard shortcuts, and desktop/browser file workflows.
 - **[[Installation & Releases|Installation-and-Releases]]** — Web app usage, Linux tarball installation, `SHA256SUMS` verification, and continuous release cadence.
 - **[[FAQ & Troubleshooting|FAQ-and-Troubleshooting]]** — Browser File System Access vs Blob downloads, HTTPS & zero-knowledge privacy guarantees, opt-in telemetry, and QA checks.
-- **[[Contributing & Architecture|Contributing-and-Architecture]]** — Workspace crate layout (`crust-core`, `crust-app`, `xtask`), Spec-First dual-surface parity, devcontainer gate, and software factory labels.
+- **[[Contributing & Architecture|Contributing-and-Architecture]]** — Workspace crate layout (`crust-core`, `crust-app`, `crust-cli`, `crust-mcp`, `xtask`), Spec-First Tri-Surface Parity, devcontainer gate, and software factory labels.
 
 ## Repository Overview
 
@@ -306,7 +306,7 @@ EOF
 ## Engineering Contract & Spec-First Parity
 
 - **Pinned container gate:** Run `scripts/in-container just preflight` and verify `scripts/in-container just gate` prints `gate: PASSED, every step ran` before merging.
-- **Spec-First & Dual-Surface Parity:** Author or update living specs under `openspec/specs/` (and change artifacts under `openspec/changes/`) with `## Cross-Spec Impact` and `## Surface Parity` covering Desktop GUI, WebAssembly, CLI (`crust-cli`), OpenAPI (`openapi/crust-api.yaml`), and MCP (`crust-mcp`), validated via `scripts/check-spec-first cross-specs` and `scripts/openspec validate --all --strict --no-interactive`.
+- **Spec-First, Tri-Surface Parity & 7-Step Core+CLI-First Order:** Author or update living specs under `openspec/specs/` (and change artifacts under `openspec/changes/`) with `## Cross-Spec Impact` and `## Surface Parity` covering Desktop GUI, WebAssembly (`wasm32`), and CLI/OpenAPI/MCP (`crust-cli`, `openapi/crust-api.yaml`, `crust-mcp`) — or an explicit `gui-only:`/`web-only:`/`desktop-only:`/`cli-only:`/`api-only:`/`mcp-only:`/`internal-only:` exception. Default order: Spec-first -> Core+CLI TDD -> Desktop TDD -> WebAssembly TDD/build -> E2E & `just gate` -> Docs -> Auto-Wiki (update `User-Guide.md` in `scripts/build-wiki` when tools, shortcuts, or desktop/browser workflows change).
 - **Commit discipline:** Conventional Commits (`type(scope): subject`) with zero AI attribution trailers (`scripts/install-hooks`).
 - **Software factory labels:** Every issue requires one Priority (`P0`-`P3` or `needs-triage`), one Type (`type: ...`), and at least one Area (`area: ...`), audited by `scripts/feature-pipeline audit-labels`.
 
