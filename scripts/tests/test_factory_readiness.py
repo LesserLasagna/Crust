@@ -642,7 +642,10 @@ if args[:1] == ['compose']:
     if 'run' in args:
         sys.exit(0)
 if args[:2] == ['rm', '--force']:
-    (root / 'rm-stalled.pid').write_text(str(os.getpid()))
+    pid_file = root / 'rm-stalled.pid'
+    pending = root / 'rm-stalled.pid.tmp'
+    pending.write_text(str(os.getpid()))
+    pending.replace(pid_file)
     time.sleep(30)
     sys.exit(0)
 sys.exit(99)
@@ -676,11 +679,11 @@ sys.exit(99)
             proc.send_signal(signal.SIGTERM)
             proc.communicate(timeout=5)
         finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             if proc.poll() is None:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
                 proc.wait(timeout=5)
             if proc.stdout:
                 proc.stdout.close()
@@ -713,25 +716,48 @@ if args[:1] == ['compose']:
         print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
         sys.exit(0)
     if 'run' in args and 'fetch' in args:
+        (root / 'fetch-done').write_text('1')
         sys.exit(0)
     if 'run' in args:
-        # Immediately signal the launcher at child startup to exercise the startup-to-wait window.
-        (root / 'child.pid').write_text(str(os.getpid()))
         def on_term(_signum, _frame):
-            (root / 'child-terminated').write_text('yes')
+            with (root / 'events.log').open('a') as f:
+                f.write('child-terminated\\n')
             sys.exit(143)
         signal.signal(signal.SIGTERM, on_term)
-        os.kill(os.getppid(), signal.SIGTERM)
+        pid_file = root / 'child.pid'
+        pending = root / 'child.pid.tmp'
+        pending.write_text(str(os.getpid()))
+        pending.replace(pid_file)
         time.sleep(30)
         sys.exit(0)
 if args[:2] == ['rm', '--force']:
-    (root / 'lease-removed').write_text(' '.join(args[2:]))
+    with (root / 'events.log').open('a') as f:
+        f.write('lease-removed\\n')
     sys.exit(0)
 sys.exit(99)
 """)
         docker.chmod(0o755)
+        # Inject SIGTERM from the parent shell's DEBUG trap immediately before `active_child=$!`
+        # so the test deterministically hits the startup-to-registration interval without adding
+        # any test-only hook to scripts/in-container.
+        bash_env = self.bin / "inject-startup-sigterm.sh"
+        bash_env.write_text(f"""set -T
+_test_inject_startup_sigterm() {{
+  if [ "${{BASH_COMMAND:-}}" = 'active_child=$!' ] && [ -f "{self.bin}/fetch-done" ] && [ ! -f "{self.bin}/injected" ]; then
+    : > "{self.bin}/injected"
+    local i=0
+    while [ ! -f "{self.bin}/child.pid" ] && [ "$i" -lt 250 ]; do
+      sleep 0.02
+      i=$((i + 1))
+    done
+    kill -s TERM "$$"
+  fi
+}}
+trap _test_inject_startup_sigterm DEBUG
+""")
         run_env = {
             **self.env,
+            "BASH_ENV": str(bash_env),
             "RDC_OWNER": owner,
             "RDC_CARGO_HOME_VOLUME": cargo_vol,
             "RDC_GATE_TARGET_VOLUME": target_vol,
@@ -739,13 +765,29 @@ sys.exit(99)
             "COMPOSE_DISABLE_ENV_FILE": "1",
         }
         run_env.pop("RUST_DEVCONTAINER", None)
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "true"],
-            env=run_env, capture_output=True, text=True, timeout=15, check=False,
+            env=run_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
         )
-        self.assertEqual(proc.returncode, 143, proc.stdout + proc.stderr)
-        self.assertTrue((self.bin / "child-terminated").exists(), "startup-window child was not signalled and reaped")
-        self.assertTrue((self.bin / "lease-removed").exists(), "fetch lease was not released on startup-window SIGTERM")
+        out = err = ""
+        try:
+            out, err = proc.communicate(timeout=15)
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if proc.poll() is None:
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+        self.assertTrue((self.bin / "injected").exists(), "DEBUG trap did not fire before active_child=$!")
+        self.assertEqual(proc.returncode, 143, out + err)
+        events = (self.bin / "events.log").read_text().splitlines()
+        self.assertEqual(events, ["child-terminated", "lease-removed"])
         child_pid = int((self.bin / "child.pid").read_text().strip())
         with self.assertRaises(ProcessLookupError):
             os.kill(child_pid, 0)
