@@ -11,7 +11,7 @@ import uuid
 import subprocess
 import tomllib
 
-from .broker import InferenceBroker, base_docker_env as build_docker_env
+from .broker import InferenceBroker, base_docker_env as build_docker_env, container_sandbox_args
 from .contract import fields, read_contract
 from .evidence import load_result, relative_path, strings, validate_result
 from .process import run
@@ -245,10 +245,7 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
             worker_docker_env = {**base_docker_env, **broker.worker_env_overlay()}
             argv = [docker, "run", "--rm", "--pull", "never", "--name", name,
                     "--label", f"crust.factory.issue={expected['issue']}",
-                    "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-                    "--pids-limit", "256", "--memory", "4g", "--cpus", "2",
-                    "--user", f"{os.getuid()}:{os.getgid()}",
-                    "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777",
+                    *container_sandbox_args(256, "4g", 2, "/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777"),
                     "--env", "HOME=/tmp/crust-worker-home",
                     "--env", "FACTORY_DROID_AUTO_UPDATE_ENABLED=false",
                     "--env", "GIT_CONFIG_GLOBAL=/dev/null", "--env", "GIT_CONFIG_NOSYSTEM=1",

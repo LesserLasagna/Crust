@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import uuid
 
-from .broker import verify_topology
+from .broker import container_sandbox_args, verify_topology
 from .contract import read_contract
 from .process import BudgetExhausted, Cancelled, run
 from .forge import completed_review, Forge
@@ -132,11 +132,11 @@ def offline(tree, report, budget=None, env=None):
                    "Pinned environment preflight passed." if passed
                    else "Preflight or owned-resource cleanup did not complete successfully.",
                    "" if passed else "Check runner availability and the bounded preflight command.")
-    inference_isolation(report, contract, budget, env, trusted_image=trusted_image)
+    inference_isolation(report, contract, budget, env, trusted_image)
     return contract
 
 
-def inference_isolation(report, contract=None, budget=None, env=None, trusted_image=True):
+def inference_isolation(report, contract, budget, env, trusted_image):
     """Verify per-run host-isolated internal network and credential-injecting broker without a model request."""
     docker = shutil.which(os.environ.get("FACTORY_DOCKER_BIN", "docker"))
     if not contract or not trusted_image:
@@ -168,10 +168,7 @@ def sandbox(droid, *extra, name=None):
     if name:
         argv += ["--name", name]
     return argv + [
-        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-        "--pids-limit", "256", "--memory", "1g", "--cpus", "1",
-        "--user", f"{os.getuid()}:{os.getgid()}",
-        "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=256m,mode=1777",
+        *container_sandbox_args(256, "1g", 1, "/tmp:rw,exec,nosuid,nodev,size=256m,mode=1777"),
         *extra,
         "--mount", f"type=bind,source={os.path.realpath(droid)},target=/opt/droid,readonly"]
 

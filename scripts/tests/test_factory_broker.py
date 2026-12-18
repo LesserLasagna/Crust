@@ -3,8 +3,8 @@
 import json
 import os
 from pathlib import Path
-import shutil
 import socket
+import time
 import socketserver
 import ssl
 import subprocess
@@ -22,13 +22,13 @@ from factorylib.broker import ALLOWLIST, InferenceBroker, _verify_isolated_netwo
 
 
 def _write_pki_docker_fake(directory, fail_on_call=None):
-    """Fake docker that validates mint_pki sandbox flags and runs host openssl against /pki."""
-    openssl = shutil.which("openssl")
-    if not openssl:
-        raise RuntimeError("host openssl required for offline TLS protocol fixture")
+    """Fake docker that validates mint_pki sandbox flags and mints pure-Python P-256 certs into /pki."""
+    tests_dir = str(Path(__file__).resolve().parent)
     script = Path(directory) / "docker-pki-fake"
     script.write_text(f"""#!/usr/bin/env python3
-import json, pathlib, subprocess, sys
+import json, pathlib, re, sys
+sys.path.insert(0, {tests_dir!r})
+from fake_broker_pki import mint_test_pki
 root = pathlib.Path({str(directory)!r})
 args = sys.argv[1:]
 with (root / 'pki-calls.jsonl').open('a') as stream:
@@ -45,15 +45,20 @@ if {fail_on_call!r} is not None and count == {fail_on_call!r}:
     sys.exit(1)
 mounts = [args[i + 1] for i, a in enumerate(args) if a == '--mount']
 pki_mount = next(m for m in mounts if 'target=/pki' in m)
-pki_dir = pki_mount.split('source=', 1)[1].split(',', 1)[0]
+pki_dir = pathlib.Path(pki_mount.split('source=', 1)[1].split(',', 1)[0])
 ep_idx = args.index('--entrypoint')
 assert args[ep_idx + 1] == '/bin/sh'
-cmd = args[ep_idx + 4].replace('/tmp/ca.', str(root) + '/tmp-pki-ca.').replace('/pki/', pki_dir + '/')
-cmd = cmd.replace('openssl ', {openssl!r} + ' ')
-res = subprocess.run(['/bin/sh', '-c', cmd])
-for leftover in root.glob('tmp-pki-*'):
-    leftover.unlink(missing_ok=True)
-sys.exit(res.returncode)
+cmd = args[ep_idx + 4]
+assert 'openssl req -x509' in cmd and '-CA /pki/ca.pem -CAkey /tmp/ca.key' in cmd
+san_match = re.search(r'subjectAltName=([^"\\s]+)', cmd)
+assert san_match, 'mint command missing subjectAltName'
+dns_names = [entry[4:] for entry in san_match.group(1).split(',') if entry.startswith('DNS:')]
+assert dns_names, 'mint command missing DNS SAN entries'
+ca_pem, srv_pem, srv_key = mint_test_pki(dns_names)
+(pki_dir / 'ca.pem').write_text(ca_pem)
+(pki_dir / 'server.pem').write_text(srv_pem)
+(pki_dir / 'server.key').write_text(srv_key)
+sys.exit(0)
 """)
     script.chmod(0o755)
     return script
@@ -258,15 +263,13 @@ class FactoryBrokerTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--entrypoint") + 1], "/bin/sh")
         self.assertIn("openssl req", argv[-1])
         self.assertIn("pinned-image@sha256:abc", argv)
-        # Failure during mint cleans up owned containers and leaves no ca.key.
+        # Failure during mint leaves no ca.key on disk; InferenceBroker.close() owns container reconciliation.
         fail_dir = self.root / "pki-fail-bin"
         fail_dir.mkdir()
         failing_fake = _write_pki_docker_fake(fail_dir, fail_on_call=1)
         with self.assertRaises(ValueError):
             mint_pki(self.root / "fail-pki", "pinned-image@sha256:abc", docker=str(failing_fake), owner="d" * 32)
         self.assertFalse((self.root / "fail-pki" / "ca.key").exists())
-        fail_calls = [json.loads(line) for line in (fail_dir / "pki-calls.jsonl").read_text().splitlines()]
-        self.assertTrue(any(c[:1] == ["ps"] for c in fail_calls))
 
     def rejects_non_connect_non_allowlisted_hosts_and_non_443_ports(self):
         cases = [
@@ -433,8 +436,45 @@ class FactoryBrokerTests(unittest.TestCase):
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
                 self.assertEqual(reader.read_exact(cl), b"early-rejection")
 
+            # Eager client sends headers+body immediately while upstream ignores Expect and waits for body.
+            with self._open_tunnel("api.factory.ai") as tls:
+                reader = broker_server.BufferedReader(tls)
+                eager = b"eager-upload"
+                tls.sendall(
+                    f"POST /expect-ignore HTTP/1.1\r\n"
+                    f"Host: api.factory.ai\r\n"
+                    f"X-Api-Key: {self.session_token}\r\n"
+                    f"Expect: 100-continue\r\n"
+                    f"Content-Length: {len(eager)}\r\n\r\n".encode("ascii") + eager
+                )
+                final_start, headers = broker_server.read_http_head(reader)
+                self.assertTrue(final_start.startswith("HTTP/1.1 200"), final_start)
+                cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
+                self.assertEqual(json.loads(reader.read_exact(cl))["len"], len(eager))
+
+            # Client sends body after a brief continue wait while upstream waits for body (no deadlock/replay).
+            with self._open_tunnel("api.factory.ai") as tls:
+                reader = broker_server.BufferedReader(tls)
+                delayed = b"after-timer-body"
+                tls.sendall(
+                    f"POST /expect-ignore-delayed HTTP/1.1\r\n"
+                    f"Host: api.factory.ai\r\n"
+                    f"X-Api-Key: {self.session_token}\r\n"
+                    f"Expect: 100-continue\r\n"
+                    f"Content-Length: {len(delayed)}\r\n\r\n".encode("ascii")
+                )
+                time.sleep(0.05)
+                tls.sendall(delayed)
+                final_start, headers = broker_server.read_http_head(reader)
+                self.assertTrue(final_start.startswith("HTTP/1.1 200"), final_start)
+                cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
+                self.assertEqual(json.loads(reader.read_exact(cl))["len"], len(delayed))
+
+        self.assertEqual(len(self.upstream.received), 4)
         self.assertEqual(self.upstream.received[0]["body"], "hello-delayed")
         self.assertEqual(self.upstream.received[1]["body"], "")
+        self.assertEqual(self.upstream.received[2]["body"], "eager-upload")
+        self.assertEqual(self.upstream.received[3]["body"], "after-timer-body")
 
     def enforces_aggregate_chunked_request_cap_and_streams_large_chunks(self):
         with (
@@ -619,12 +659,26 @@ class FactoryBrokerTests(unittest.TestCase):
             small.shutdown()
             small.server_close()
 
-        # Moving BROKER_ALIAS / BROKER_PORT updates worker args, broker create, and readiness together.
+        # Moving BROKER_ALIAS / BROKER_PORT updates worker args, broker create, and readiness together,
+        # and worker_args() neutralizes lowercase no_proxy and alternate Docker proxy variables.
         with patch.object(broker, "BROKER_ALIAS", "custom-broker"), patch.object(broker, "BROKER_PORT", 4128):
             inst = InferenceBroker("img", self.upstream_key, docker="docker", owner="a" * 32)
             inst.ca_cert = self.broker_ca
+            args = inst.worker_args()
             self.assertEqual(inst.proxy_url, "http://custom-broker:4128")
-            self.assertIn("HTTPS_PROXY=http://custom-broker:4128", inst.worker_args())
+            for expected_env in (
+                "HTTPS_PROXY=http://custom-broker:4128",
+                "https_proxy=http://custom-broker:4128",
+                "HTTP_PROXY=http://custom-broker:4128",
+                "http_proxy=http://custom-broker:4128",
+                "NO_PROXY=localhost,127.0.0.1",
+                "no_proxy=localhost,127.0.0.1",
+                "ALL_PROXY=",
+                "all_proxy=",
+                "FTP_PROXY=",
+                "ftp_proxy=",
+            ):
+                self.assertIn(expected_env, args)
             self.assertIn("urllib.parse.urlparse(os.environ['HTTPS_PROXY'])", broker.PROBE_SCRIPT)
 
     def cleans_up_interrupted_network_and_container_creates_by_ownership_label(self):
@@ -723,6 +777,51 @@ class FactoryBrokerTests(unittest.TestCase):
             self.assertEqual(created_nets, {"netother0000": unrelated_net})
             self.assertTrue(list_filters)
             self.assertEqual(set(list_filters), {f"label=crust.factory.run={'c' * 32}"})
+
+        # Case 3: interrupted mint_pki inside InferenceBroker.start() is reconciled by close().
+        created_ctrs = {"ctrother00000": dict(unrelated_ctr)}
+        list_filters.clear()
+
+        def fake_run_pki_timeout(argv, **_kwargs):
+            if argv[1:3] == ["run", "--rm"]:
+                created_ctrs["abcdef000001"] = {"name": "pki", "label": owner_label(argv)}
+                raise subprocess.TimeoutExpired(argv, 30)
+            if argv[1:3] == ["ps", "--all"]:
+                return 0, "\n".join(scoped(argv, created_ctrs))
+            if argv[1:3] == ["rm", "--force"]:
+                for cid in argv[3:]:
+                    created_ctrs.pop(cid, None)
+                return 0, ""
+            return 0, ""
+
+        inst3 = InferenceBroker("img", self.upstream_key, docker="docker", owner="d" * 32)
+        with (
+            patch.object(broker, "run", side_effect=fake_run_pki_timeout),
+            patch("factorylib.quality.run", side_effect=fake_run_pki_timeout),
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                inst3.start()
+            self.assertIn("abcdef000001", created_ctrs)
+            inst3.close()
+            self.assertEqual(created_ctrs, {"ctrother00000": unrelated_ctr})
+            self.assertEqual(set(list_filters), {f"label=crust.factory.run={'d' * 32}"})
+
+        # Case 4: verify_topology() surfaces sanitized cleanup failure alongside a failed probe.
+        with (
+            patch.object(broker, "_host_probe_ips", return_value=["172.17.0.1"]),
+            patch.object(InferenceBroker, "start", return_value=None),
+            patch.object(InferenceBroker, "worker_env_overlay", return_value={"FACTORY_API_KEY": "fk-session-test"}),
+            patch.object(InferenceBroker, "worker_args", return_value=[]),
+            patch.object(broker, "run", return_value=(1, "probe failed")),
+            patch.object(InferenceBroker, "close", side_effect=ValueError("per-run internal broker network remains after cleanup")),
+        ):
+            with self.assertRaises(ValueError) as ctx:
+                broker.verify_topology("img", docker="docker")
+            msg = str(ctx.exception)
+            self.assertIn("worker inference isolation topology probe failed", msg)
+            self.assertIn("per-run internal broker network remains after cleanup", msg)
+            self.assertNotIn("fk-probe-upstream-", msg)
+            self.assertNotIn("fk-session-", msg)
 
 
 def load_tests(loader, tests, pattern):
