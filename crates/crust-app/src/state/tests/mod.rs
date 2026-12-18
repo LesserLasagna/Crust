@@ -8,6 +8,7 @@ mod constrain;
 mod pixel_grid;
 mod text;
 mod transforms;
+mod web_io;
 
 use super::{
     ActiveModal, DEFAULT_CANVAS_HEIGHT, DEFAULT_CANVAS_WIDTH, DEFAULT_ZOOM, MAX_BRUSH_SIZE,
@@ -665,6 +666,13 @@ fn trigger_pending_request(state: &mut PaintAppState, action: PendingAction) {
     match action {
         PendingAction::NewCanvas => state.request_new_canvas(),
         PendingAction::OpenPath => state.request_open_path(),
+        PendingAction::OpenDropped => {
+            let png = Canvas::new(2, 2, Color::WHITE)
+                .unwrap()
+                .to_png_bytes()
+                .unwrap();
+            state.request_open_dropped_png("dropped.png".to_owned(), png);
+        }
         PendingAction::Quit => state.request_quit(),
     }
 }
@@ -678,6 +686,11 @@ fn assert_pending_action_executed(state: &PaintAppState, action: PendingAction) 
         PendingAction::OpenPath => {
             assert!(matches!(state.modal, ActiveModal::OpenPath { .. }));
             assert!(!state.should_quit);
+        }
+        PendingAction::OpenDropped => {
+            assert_eq!(state.modal, ActiveModal::None);
+            assert!(!state.should_quit);
+            assert!(!state.canvas.is_dirty());
         }
         PendingAction::Quit => {
             assert_eq!(state.modal, ActiveModal::None);

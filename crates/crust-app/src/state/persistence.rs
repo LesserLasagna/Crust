@@ -7,6 +7,67 @@ use crust_core::Canvas;
 use super::{ActiveModal, PaintAppState, PendingAction};
 use crate::telemetry::{self, Event};
 
+/// Asynchronous browser file I/O request queued by [`PaintAppState`] for `wasm32`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    all(not(target_arch = "wasm32"), not(test)),
+    expect(
+        dead_code,
+        reason = "web file intents are consumed by wasm32 WebIoBridge and unit tests"
+    )
+)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) enum WebFileIntent {
+    /// Open a browser file picker for selecting a PNG image.
+    OpenPicker,
+    /// Write encoded PNG bytes back to the retained `FileSystemFileHandle`.
+    SaveInPlace {
+        /// Encoded RGBA PNG payload.
+        bytes: Vec<u8>,
+    },
+    /// Open `showSaveFilePicker`, write PNG bytes, and retain the chosen handle.
+    SaveAsPicker {
+        /// Suggested default filename (`.png`).
+        suggested_name: String,
+        /// Encoded RGBA PNG payload.
+        bytes: Vec<u8>,
+    },
+    /// Trigger a browser Blob `<a download>` with encoded PNG bytes.
+    Download {
+        /// Normalized `.png` download filename.
+        filename: String,
+        /// Encoded RGBA PNG payload.
+        bytes: Vec<u8>,
+    },
+    /// Clear any retained `FileSystemFileHandle` after starting a new or dropped document.
+    ClearRetainedHandle,
+}
+
+/// Normalizes a user-supplied or dropped filename into a safe `.png` basename.
+#[must_use]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn normalize_web_filename(raw: &str) -> String {
+    let base = raw.trim().rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if base.is_empty() {
+        return "untitled.png".to_owned();
+    }
+    if let Some((stem, ext)) = base.rsplit_once('.')
+        && ext.eq_ignore_ascii_case("png")
+    {
+        if stem.is_empty() {
+            return "untitled.png".to_owned();
+        }
+        return base.to_owned();
+    }
+    format!("{base}.png")
+}
+
 struct OpTimer {
     #[cfg(not(target_arch = "wasm32"))]
     started: std::time::Instant,
@@ -42,6 +103,10 @@ impl OpTimer {
 
 impl PaintAppState {
     /// Opens the Open PNG modal prefilled with `active_path` (or empty string).
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(test)),
+        expect(dead_code, reason = "local path open prompt is desktop-only")
+    )]
     pub(crate) fn open_load_modal(&mut self) {
         self.pending_after_save = None;
         self.cancel_stroke();
@@ -57,15 +122,18 @@ impl PaintAppState {
     }
 
     /// Requests opening a PNG file, prompting first if unsaved changes exist.
-    #[cfg_attr(
-        all(target_arch = "wasm32", not(test)),
-        expect(
-            dead_code,
-            reason = "native open entry point is desktop-only until browser file I/O (#86)"
-        )
-    )]
     pub(crate) fn request_open_path(&mut self) {
         self.request_guarded_action(PendingAction::OpenPath);
+    }
+
+    /// Requests opening a drag-and-dropped PNG buffer, prompting if unsaved changes exist.
+    pub(crate) fn request_open_dropped_png(&mut self, name: String, bytes: Vec<u8>) {
+        if self.canvas.is_dirty() {
+            self.request_guarded_action(PendingAction::OpenDropped);
+            self.pending_dropped_file = Some((name, bytes));
+        } else {
+            let _ = self.open_png_bytes(&name, &bytes);
+        }
     }
 
     /// Requests quitting the application, prompting first if unsaved changes exist.
@@ -90,6 +158,7 @@ impl PaintAppState {
     pub(super) fn request_guarded_action(&mut self, action: PendingAction) {
         self.cancel_stroke();
         self.pending_after_save = None;
+        self.pending_dropped_file = None;
         if self.canvas.is_dirty() {
             self.modal = ActiveModal::ConfirmUnsaved { action };
         } else {
@@ -100,13 +169,30 @@ impl PaintAppState {
     fn execute_pending_action(&mut self, action: PendingAction) {
         match action {
             PendingAction::NewCanvas => self.open_new_modal(),
-            PendingAction::OpenPath => self.open_load_modal(),
+            PendingAction::OpenPath => {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.open_load_modal();
+                #[cfg(target_arch = "wasm32")]
+                self.queue_web_open();
+            }
+            PendingAction::OpenDropped => {
+                if let Some((name, bytes)) = self.pending_dropped_file.take() {
+                    let _ = self.open_png_bytes(&name, &bytes);
+                }
+            }
             PendingAction::Quit => self.should_quit = true,
         }
     }
 
     /// Saves the document from the unsaved-changes confirmation modal and continues the
     /// pending action, routing untitled canvases through Save As first.
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(test)),
+        expect(
+            dead_code,
+            reason = "desktop save path flow uses confirm_unsaved_save_web on wasm32"
+        )
+    )]
     pub(crate) fn confirm_unsaved_save(&mut self) {
         let ActiveModal::ConfirmUnsaved { action } = self.modal else {
             return;
@@ -120,6 +206,35 @@ impl PaintAppState {
             }
         } else {
             self.open_save_as_with_pending(Some(action));
+        }
+    }
+
+    /// Saves the document from `ConfirmUnsaved` via browser file flows (`wasm32`) and keeps
+    /// any deferred action pending until `finish_external_save` completes.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "browser unsaved-save confirmation is used on wasm32 and unit tests"
+        )
+    )]
+    pub(crate) fn confirm_unsaved_save_web(
+        &mut self,
+        has_fs_access: bool,
+        has_retained_handle: bool,
+    ) {
+        let ActiveModal::ConfirmUnsaved { action } = self.modal else {
+            return;
+        };
+        if !has_fs_access && self.active_path.is_none() {
+            self.open_save_as_with_pending(Some(action));
+            return;
+        }
+        self.pending_after_save = Some(action);
+        self.modal = ActiveModal::None;
+        self.queue_web_save(has_fs_access, has_retained_handle);
+        if self.pending_web_intent.is_none() {
+            self.pending_after_save = None;
         }
     }
 
@@ -137,6 +252,38 @@ impl PaintAppState {
     pub(crate) fn confirm_unsaved_cancel(&mut self) {
         if matches!(self.modal, ActiveModal::ConfirmUnsaved { .. }) {
             self.close_modal();
+        }
+    }
+
+    /// Decodes raw PNG bytes into the canvas, resetting history and marking a clean state.
+    pub(crate) fn open_png_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let display_name = normalize_web_filename(name);
+        let started = OpTimer::start();
+        let result = Canvas::from_png_bytes(bytes);
+        telemetry::record(Event::Open, result.is_ok(), started.elapsed());
+        match result {
+            Ok(loaded) => {
+                let w = loaded.width();
+                let h = loaded.height();
+                self.canvas = loaded;
+                self.history.clear();
+                self.active_path = Some(PathBuf::from(&display_name));
+                self.drag = None;
+                self.selection = None;
+                self.text_entry = None;
+                self.pending_dropped_file = None;
+                self.texture_dirty = true;
+                self.modal = ActiveModal::None;
+                self.pending_web_intent = Some(WebFileIntent::ClearRetainedHandle);
+                self.status_message = format!("Opened {display_name} ({w}x{h})");
+                Ok(())
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.pending_dropped_file = None;
+                self.status_message.clone_from(&msg);
+                Err(msg)
+            }
         }
     }
 
@@ -221,6 +368,10 @@ impl PaintAppState {
     }
 
     /// Validates and confirms saving a PNG to the path in the Save As modal.
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(test)),
+        expect(dead_code, reason = "local path save-as prompt is desktop-only")
+    )]
     pub(crate) fn confirm_save_as_path(&mut self) {
         let trimmed = {
             let ActiveModal::SaveAsPath { path_text, error } = &mut self.modal else {
@@ -254,5 +405,196 @@ impl PaintAppState {
                 }
             }
         }
+    }
+
+    /// Commits text/selection overlays and encodes the canvas as PNG bytes for browser save.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "browser PNG encoding helper is used on wasm32 and unit tests"
+        )
+    )]
+    pub(crate) fn encode_png_for_save(&mut self) -> Result<Vec<u8>, String> {
+        self.confirm_text_entry();
+        self.commit_floating_selection();
+        let started = OpTimer::start();
+        match self.canvas.to_png_bytes() {
+            Ok(bytes) => Ok(bytes),
+            Err(err) => {
+                telemetry::record(Event::Save, false, started.elapsed());
+                let msg = err.to_string();
+                self.status_message.clone_from(&msg);
+                Err(msg)
+            }
+        }
+    }
+
+    /// Queues a browser file picker open request.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "browser open queuing is used on wasm32 and unit tests"
+        )
+    )]
+    pub(crate) fn queue_web_open(&mut self) {
+        self.cancel_stroke();
+        self.pending_after_save = None;
+        self.pending_dropped_file = None;
+        self.pending_web_intent = Some(WebFileIntent::OpenPicker);
+    }
+
+    /// Queues a browser Save request using File System Access when supported or Blob download.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "browser save queuing is used on wasm32 and unit tests"
+        )
+    )]
+    pub(crate) fn queue_web_save(&mut self, has_fs_access: bool, has_retained_handle: bool) {
+        if has_fs_access {
+            if let Ok(bytes) = self.encode_png_for_save() {
+                if has_retained_handle {
+                    self.pending_web_intent = Some(WebFileIntent::SaveInPlace { bytes });
+                } else {
+                    let suggested_name = self.suggested_web_filename();
+                    self.pending_web_intent = Some(WebFileIntent::SaveAsPicker {
+                        suggested_name,
+                        bytes,
+                    });
+                }
+            }
+            return;
+        }
+
+        if let Some(active) = self.active_path.as_ref() {
+            let raw = active.display().to_string();
+            let filename = normalize_web_filename(&raw);
+            if let Ok(bytes) = self.encode_png_for_save() {
+                self.pending_web_intent = Some(WebFileIntent::Download { filename, bytes });
+            }
+        } else {
+            let pending = self.pending_after_save;
+            self.open_save_as_with_pending(pending);
+        }
+    }
+
+    /// Queues a browser Save As request (`showSaveFilePicker` or filename download prompt).
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "browser save-as queuing is used on wasm32 and unit tests"
+        )
+    )]
+    pub(crate) fn queue_web_save_as(&mut self, has_fs_access: bool) {
+        if has_fs_access {
+            if let Ok(bytes) = self.encode_png_for_save() {
+                let suggested_name = self.suggested_web_filename();
+                self.pending_web_intent = Some(WebFileIntent::SaveAsPicker {
+                    suggested_name,
+                    bytes,
+                });
+            }
+        } else {
+            self.pending_dropped_file = None;
+            self.open_save_as_modal();
+        }
+    }
+
+    /// Validates the filename entered in `SaveAsPath` on `wasm32` and queues a download.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "download filename prompt confirmation is used on wasm32 and unit tests"
+        )
+    )]
+    pub(crate) fn confirm_web_download_filename(&mut self) {
+        let trimmed = {
+            let ActiveModal::SaveAsPath { path_text, error } = &mut self.modal else {
+                return;
+            };
+            let trimmed = path_text.trim().to_owned();
+            if trimmed.is_empty() {
+                *error = Some("Enter a filename".to_owned());
+                return;
+            }
+            trimmed
+        };
+
+        let filename = normalize_web_filename(&trimmed);
+        if let Ok(bytes) = self.encode_png_for_save() {
+            self.modal = ActiveModal::None;
+            self.pending_web_intent = Some(WebFileIntent::Download { filename, bytes });
+        }
+    }
+
+    /// Applies completion of an async browser save, marking the canvas clean and continuing any
+    /// deferred action on success.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "external save completion is used by wasm32 WebIoBridge and unit tests"
+        )
+    )]
+    pub(crate) fn finish_external_save(&mut self, display_name: &str, result: Result<(), String>) {
+        telemetry::record(Event::Save, result.is_ok(), std::time::Duration::ZERO);
+        match result {
+            Ok(()) => {
+                let clean_name = normalize_web_filename(display_name);
+                self.canvas.mark_clean();
+                self.active_path = Some(PathBuf::from(&clean_name));
+                self.modal = ActiveModal::None;
+                self.status_message = format!("Saved {clean_name}");
+                if let Some(action) = self.pending_after_save.take() {
+                    self.execute_pending_action(action);
+                }
+            }
+            Err(msg) => {
+                self.pending_after_save = None;
+                self.pending_dropped_file = None;
+                if let ActiveModal::SaveAsPath { error, .. } = &mut self.modal {
+                    *error = Some(msg.clone());
+                }
+                self.status_message = msg;
+            }
+        }
+    }
+
+    /// Clears deferred save/drop continuation state when a browser file picker is cancelled.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "browser picker cancellation cleanup is used on wasm32 and unit tests"
+        )
+    )]
+    pub(crate) fn cancel_external_file_op(&mut self) {
+        self.pending_after_save = None;
+        self.pending_dropped_file = None;
+        "Cancelled".clone_into(&mut self.status_message);
+    }
+
+    /// Takes the next queued [`WebFileIntent`], if any.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "web intent consumer is used on wasm32 and unit tests"
+        )
+    )]
+    pub(crate) const fn take_web_intent(&mut self) -> Option<WebFileIntent> {
+        self.pending_web_intent.take()
+    }
+
+    fn suggested_web_filename(&self) -> String {
+        self.active_path.as_ref().map_or_else(
+            || "untitled.png".to_owned(),
+            |p| normalize_web_filename(&p.display().to_string()),
+        )
     }
 }
