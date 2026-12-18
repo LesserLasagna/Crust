@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/crust-core", "crates/crust-app", "crates/xtask"]
+members = ["crates/crust-core", "crates/crust-app", "crates/crust-cli", "crates/xtask"]
 
 [workspace.package]
 version = "0.1.0"
