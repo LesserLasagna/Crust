@@ -28,12 +28,12 @@ Defines Crust's embedded loopback OpenAPI 3.1 HTTP/JSON server (`crust-api`) ena
 - THEN both mutations succeed with JSON status responses, `GET /v1/state` reports `dirty: true`, and `GET /v1/canvas/png` returns a valid updated PNG
 
 ### Requirement: Live GUI Bridge and OpenAPI Contract Parity
-`crust-api` SHALL dispatch authenticated API commands onto `PaintAppState` over a bounded channel triggering `ctx.request_repaint()`, reject invalid or oversized payloads safely, and pass contract parity tests matching every route and schema in `openapi/crust-api.yaml`.
+`crust-api` SHALL dispatch authenticated API commands onto `PaintAppState` over a bounded channel triggering `ctx.request_repaint()`, reject invalid or oversized payloads (`400`/`404`/`405`/`413`/`422`) without mutating state, return `503` when the UI bridge closes, and pass contract parity tests matching every route and schema in `openapi/crust-api.yaml`.
 
 #### Scenario: API mutation updates live UI and contract check covers all paths
 - GIVEN an active `crust-app` UI loop and `openapi/crust-api.yaml`
 - WHEN a command arrives on the server or the automated OpenAPI contract suite runs
-- THEN `PaintAppState` applies the edit, schedules a UI repaint immediately, rejects invalid inputs (`400`/`413`/`422`) without mutating canvas, and verifies all paths against `openapi/crust-api.yaml`
+- THEN `PaintAppState` applies the edit, schedules a UI repaint immediately, rejects invalid inputs (`400`/`404`/`405`/`413`/`422`) without mutating canvas, and verifies all paths against `openapi/crust-api.yaml`
 
 ### Requirement: Metadata and On-Demand Update Check Endpoints
 `crust-api` SHALL expose `GET /v1/meta` returning build metadata (`version`, `license`, `target`, `repository_url`, `releases_url`, `wiki_url`) and `GET /v1/updates/check` performing an explicit on-demand check against GitHub `releases/latest` (never background polling) as defined in `openapi/crust-api.yaml`.
