@@ -6,8 +6,8 @@ use crate::clipboard::{ImageClipboard, NoopClipboard};
 use crate::telemetry::{self, Event};
 use crate::updates::UpdateCheckState;
 use crust_core::{
-    Canvas, Color, DEFAULT_FONT_SIZE, History, Point, SelectionBuffer, SelectionRect, StrokeStyle,
-    Tool,
+    Canvas, Color, DEFAULT_FONT_SIZE, History, Point, ResizeMode, SelectionBuffer, SelectionRect,
+    StrokeStyle, Tool,
 };
 
 /// Default canvas width in pixels on startup.
@@ -173,9 +173,14 @@ pub(crate) enum PendingAction {
     reason = "binary crate enforces rustc unreachable_pub"
 )]
 pub(crate) use persistence::WebFileIntent;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) use resize::{CanvasResizeDrag, ResizeHandle};
 
 /// Currently open modal dialog.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
@@ -203,6 +208,12 @@ pub(crate) enum ActiveModal {
         width_text: String,
         /// New height input text.
         height_text: String,
+        /// Resize algorithm (`Crop / Extend` or nearest-neighbor `Stretch`).
+        mode: ResizeMode,
+        /// Whether editing one dimension keeps the paired dimension proportional.
+        lock_aspect: bool,
+        /// Locked width-to-height ratio captured when opening the modal or toggling lock on.
+        aspect_ratio: f64,
         /// Validation error shown inside the dialog, if any.
         error: Option<String>,
     },
@@ -383,6 +394,8 @@ pub(crate) struct PaintAppState {
     pub(crate) pending_web_intent: Option<WebFileIntent>,
     /// Active drag interaction, if any.
     pub(crate) drag: Option<DragState>,
+    /// Active interactive canvas edge/corner resize drag preview, if any.
+    pub(crate) resize_drag: Option<CanvasResizeDrag>,
     /// Active rectangular selection (and optional floating payload), if any.
     pub(crate) selection: Option<ActiveSelection>,
     /// In-app RGBA8 clipboard buffer populated by `Copy` / `Cut`.
@@ -450,6 +463,7 @@ impl PaintAppState {
             pending_dropped_file: None,
             pending_web_intent: None,
             drag: None,
+            resize_drag: None,
             selection: None,
             clipboard: None,
             clipboard_sync: ClipboardSync::Synced,
@@ -885,9 +899,13 @@ impl PaintAppState {
         }
     }
 
-    /// Cancels an open text entry or any active drag, or cancels/restores an active
-    /// selection on `Escape`.
+    /// Cancels an active resize drag, an open text entry, any active drag, or
+    /// cancels/restores an active selection on `Escape`.
     pub(crate) fn cancel_selection_or_drag(&mut self) {
+        if self.resize_drag.is_some() {
+            self.cancel_canvas_resize();
+            return;
+        }
         if self.text_entry.is_some() {
             self.cancel_text_entry();
             return;
@@ -1170,58 +1188,6 @@ impl PaintAppState {
         }
     }
 
-    /// Opens the Resize Canvas modal initialized with current canvas dimensions.
-    pub(crate) fn open_resize_modal(&mut self) {
-        self.pending_after_save = None;
-        self.cancel_stroke();
-        self.modal = ActiveModal::ResizeCanvas {
-            width_text: self.canvas.width().to_string(),
-            height_text: self.canvas.height().to_string(),
-            error: None,
-        };
-    }
-
-    /// Validates and confirms the Resize Canvas modal, pushing history only on actual resize.
-    pub(crate) fn confirm_resize_canvas(&mut self) {
-        let ActiveModal::ResizeCanvas {
-            width_text,
-            height_text,
-            error,
-        } = &mut self.modal
-        else {
-            return;
-        };
-
-        let (new_w, new_h) = match parse_dimensions(width_text, height_text) {
-            Ok(dims) => dims,
-            Err(msg) => {
-                *error = Some(msg);
-                return;
-            }
-        };
-
-        if new_w == self.canvas.width() && new_h == self.canvas.height() {
-            self.modal = ActiveModal::None;
-            return;
-        }
-
-        let before = self.canvas.clone();
-        match self.canvas.resize(new_w, new_h, self.secondary_color) {
-            Ok(()) => {
-                self.history.push(&before);
-                self.drag = None;
-                self.selection = None;
-                self.text_entry = None;
-                self.texture_dirty = true;
-                self.modal = ActiveModal::None;
-                self.status_message = format!("Resized canvas to {new_w}x{new_h}");
-            }
-            Err(err) => {
-                *error = Some(err.to_string());
-            }
-        }
-    }
-
     /// Closes any active modal without applying changes.
     pub(crate) fn close_modal(&mut self) {
         self.pending_after_save = None;
@@ -1311,6 +1277,7 @@ mod constrain;
 mod formatting;
 mod persistence;
 mod pixel_grid;
+mod resize;
 #[cfg(test)]
 mod tests;
 mod text;
