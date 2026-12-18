@@ -43,6 +43,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Checkout trusted base retarget helper
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .reports/review-base
+          persist-credentials: false
       - name: Checkout pinned review action
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,12 +66,23 @@ jobs:
             echo "::error::verify-droid-retarget checked out $actual, but droid-review.yml pins $expected"
             exit 1
           fi
-      - name: Apply shared retarget compatibility patch
-        run: scripts/patch-droid-retarget .reports/droid-action
       - name: Setup Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
+      - name: Verify trusted base retarget helper against candidate pin
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          if [ -x .reports/review-base/scripts/patch-droid-retarget ]; then
+            rm -rf .reports/droid-action-base
+            cp -a .reports/droid-action .reports/droid-action-base
+            .reports/review-base/scripts/patch-droid-retarget .reports/droid-action-base
+            node scripts/tests/check_droid_retarget.mjs .reports/droid-action-base
+            rm -rf .reports/droid-action-base
+          fi
+      - name: Apply shared retarget compatibility patch
+        run: scripts/patch-droid-retarget .reports/droid-action
       - name: Verify retarget patch behavior
         run: node scripts/tests/check_droid_retarget.mjs .reports/droid-action
       - name: Setup Bun

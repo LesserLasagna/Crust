@@ -114,9 +114,11 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertNotIn("secrets.", verify)
         self.assertIn("repository: Factory-AI/droid-action", verify)
         self.assertIn("ref: 035954f0d86a72304d87a75a8625aa34699e1274", verify)
-        self.assertNotIn("ref: ${{", verify)
+        self.assertNotRegex(verify, r"repository:\s+Factory-AI/droid-action\n\s+ref:\s+\$\{\{")
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", verify)
+        self.assertIn(".reports/review-base/scripts/patch-droid-retarget .reports/droid-action-base", verify)
         self.assertIn("scripts/patch-droid-retarget --print-pin", verify)
-        self.assertEqual(verify.count("persist-credentials: false"), 2)
+        self.assertEqual(verify.count("persist-credentials: false"), 3)
         self.assertIn("scripts/patch-droid-retarget .reports/droid-action", verify)
         self.assertIn("node scripts/tests/check_droid_retarget.mjs .reports/droid-action", verify)
         self.assertIn("oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76", verify)
@@ -144,6 +146,39 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 f"        with: {{repository: Factory-AI/droid-action, ref: {flow_sha}, path: .reports/droid-action}}\n"
             )
             self.assertEqual(patch_mod.extract_pinned_ref(flow_wf), flow_sha)
+
+            # Checkout-shaped text inside a run block scalar or outside jobs.droid-review.steps is ignored.
+            heredoc_wf = root / "heredoc.yml"
+            heredoc_sha = "b" * 40
+            decoy_sha = "c" * 40
+            heredoc_wf.write_text(
+                "jobs:\n"
+                "  droid-review:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        example:\n"
+                "          - uses: actions/checkout@abc\n"
+                "            with:\n"
+                "              repository: Factory-AI/droid-action\n"
+                f"              ref: {decoy_sha}\n"
+                "              path: .reports/droid-action\n"
+                "    steps:\n"
+                "      - name: Print example yaml\n"
+                "        run: |\n"
+                "          cat <<'YAML'\n"
+                "          - uses: actions/checkout@abc\n"
+                "            with:\n"
+                "              repository: Factory-AI/droid-action\n"
+                f"              ref: {decoy_sha}\n"
+                "              path: .reports/droid-action\n"
+                "          YAML\n"
+                "      - uses: actions/checkout@abc\n"
+                "        with:\n"
+                "          repository: Factory-AI/droid-action\n"
+                f"          ref: {heredoc_sha}\n"
+                "          path: .reports/droid-action\n"
+            )
+            self.assertEqual(patch_mod.extract_pinned_ref(heredoc_wf), heredoc_sha)
 
             # Invalid or missing pin fails closed.
             bad_wf = root / "bad.yml"

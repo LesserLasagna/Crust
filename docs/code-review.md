@@ -29,8 +29,13 @@ the same pinned commit SHA (verified against `droid-review.yml` via
 `scripts/patch-droid-retarget --print-pin`), applies
 `scripts/patch-droid-retarget`, runs `node scripts/tests/check_droid_retarget.mjs`,
 and runs the upstream Bun test suite with a pinned Bun runtime so any pin or
-patch drift fails CI without secrets. You can also run the same two commands
-locally against a checkout of the pinned action.
+patch drift fails CI without secrets. On pull requests whose base branch already
+carries `scripts/patch-droid-retarget`, `verify-droid-retarget` also verifies
+the trusted base helper against the candidate action pin so a combined pin and
+helper update cannot break the live reviewer; if a new `Factory-AI/droid-action`
+release changes source anchors, land a backward-compatible helper update first
+and bump the pinned SHA in a follow-up pull request. You can also run the same
+patch and check commands locally against a checkout of the pinned action.
 
 For an additional manual pass,
 comment `@droid review` on the pull request (contributors without repository
