@@ -91,9 +91,51 @@ Execution steps (follow strictly, stopping at a PR without merging):
 9. Commit with Conventional Commits (type(scope): subject with single-word alphanumeric scope, NO Co-Authored-By or AI attribution trailers anywhere) and push feat/issue-$issue-<slug> to origin. Open a PR ready for review (gh pr create --repo "$repo" --base main) whose body includes "Closes #$issue" when just gate passed, both scores are >= 0.8, and you are confident the implementation completely and accurately satisfies the issue and specs with no unresolved ambiguity. Pass --draft ONLY when you are not confident the result is complete or correct (e.g., ambiguous requirements, unverified visual/platform behavior, or partial handoff), and clearly explain the uncertainty at the top of the PR body. Do NOT merge the PR; leave final review and merge to the maintainer.
 EOF
 
+is_quota_or_rate_limit_error() {
+  local log_file=$1
+  grep -qiE \
+    '"status"[[:space:]]*:[[:space:]]*(402|429)|\b(402|429)\b[[:space:]]+(Payment Required|Too Many Requests|\{"detail"|error)|Payment Required|5-hour standard usage limit|usage limit|extra usage balance is empty|insufficient_quota|Too Many Requests|rate[- ]?limit([[:space:]]+(exceeded|reached))?' \
+    "$log_file"
+}
+
+extract_reset_hint() {
+  local log_file=$1
+  grep -oE 'resets in [0-9]+[[:alnum:] ]*' "$log_file" | head -n 1 | sed 's/[[:space:]]*$//' || true
+}
+
 prompt=$(<"$prompt_file")
+droid_log="$tmpdir/droid.log"
 cd "$top"
-if ! "$droid_bin" exec --auto high "$prompt"; then
+set +e
+"$droid_bin" exec --auto high "$prompt" 2>&1 | tee "$droid_log"
+droid_rc=${PIPESTATUS[0]}
+set -e
+
+if [ "$droid_rc" -ne 0 ]; then
+  if is_quota_or_rate_limit_error "$droid_log"; then
+    reset_hint=$(extract_reset_hint "$droid_log")
+    if [ -n "$reset_hint" ]; then
+      reason="Paused: Factory Droid quota or rate limit reached ($reset_hint); re-dispatch once quota resets."
+    else
+      reason="Paused: Factory Droid quota or rate limit reached; re-dispatch once quota resets."
+    fi
+    "$pipeline_bin" advance "$issue" --to blocked \
+      --reason "$reason" \
+      --repo "$repo" >/dev/null 2>&1 || true
+    printf '::warning::%s (issue #%s)\n' "$reason" "$issue"
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+      {
+        printf '## Droid pipeline paused (quota / rate limit)\n\n'
+        printf -- '- Issue: #%s\n' "$issue"
+        printf -- '- Status: %s\n' "$reason"
+      } >>"$GITHUB_STEP_SUMMARY"
+    fi
+    if [ "${FACTORY_NONFATAL_QUOTA:-0}" = "1" ]; then
+      exit 0
+    fi
+    exit 75
+  fi
+
   "$pipeline_bin" advance "$issue" --to blocked \
     --reason "Autonomous Droid CI run failed (see GitHub Actions logs)" \
     --repo "$repo" >/dev/null 2>&1 || true
