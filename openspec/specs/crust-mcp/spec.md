@@ -6,8 +6,8 @@ Defines Crust's full-fledged Model Context Protocol server (`crust-mcp`) exposin
 
 ## Surface Parity
 
-- Desktop GUI: interoperates with live `crust-app` sessions through `crust-cli` and `crust-api` so MCP tool calls update the desktop canvas live or target headless PNG files via `--file`.
-- CLI/OpenAPI/MCP: maps the full `crust-cli` operation set (`canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`) to typed MCP tools backed strictly by `crust-cli --json`.
+- Desktop GUI: interoperates with live `crust-app` sessions through `crust-cli` and `crust-api` so MCP tool calls update the desktop canvas live, target headless PNG files via `--file`, or inspect version metadata and explicit update checks (`About Crust` / `Check for Updates...`).
+- CLI/OpenAPI/MCP: maps the full `crust-cli` operation set (`canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`, `version`, `update`) to typed MCP tools (`crust_get_meta`, `crust_check_updates`, and document tools) backed strictly by `crust-cli --json`.
 
 ## Requirements
 
@@ -26,3 +26,11 @@ Defines Crust's full-fledged Model Context Protocol server (`crust-mcp`) exposin
 - GIVEN an initialized MCP stdio session
 - WHEN `resources/read` requests `crust://state`, `crust://canvas.png`, and `crust://openapi.yaml`, or `prompts/get` requests a drawing workflow
 - THEN `crust-mcp` returns live state JSON, base64 PNG image content, the embedded OpenAPI 3.1 YAML specification, and the formatted workflow prompt
+
+### Requirement: Metadata and On-Demand Update Check Tools
+`crust-mcp` SHALL expose `crust_get_meta` (delegating to `crust-cli version --json`) and `crust_check_updates` (delegating to `crust-cli update check --json`) via direct argv invocation so clients receive the same build/Wiki/update metadata as `crust-app` `Help` actions without background network traffic.
+
+#### Scenario: MCP metadata and explicit update tools delegate cleanly through crust-cli
+- GIVEN an initialized MCP stdio session
+- WHEN `tools/call` invokes `crust_get_meta` or `crust_check_updates`
+- THEN `crust-mcp` spawns `crust-cli version --json` or `crust-cli update check --json` directly with bounded timeouts and returns structured JSON containing version, license, repository, releases, wiki URL, and update availability
