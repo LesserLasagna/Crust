@@ -780,7 +780,7 @@ impl PaintAppState {
 
     /// Lifts pixels on first movement (clearing origin with `secondary_color`) and shifts
     /// the floating selection by `(dx, dy)`.
-    fn move_active_selection_by(&mut self, dx: i32, dy: i32) {
+    pub(crate) fn move_active_selection_by(&mut self, dx: i32, dy: i32) {
         self.lift_selection_if_stationary();
         if let Some(floating) = self.selection.as_mut().and_then(|s| s.floating.as_mut()) {
             floating.offset = Point::new(
