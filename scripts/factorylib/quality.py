@@ -55,7 +55,7 @@ def _validate_volume_selection(owners=None, volumes=None):
 
 
 def orphaned_factory_volumes(docker, budget=None, env=None, owners=None, volumes=None):
-    """Local per-run factory cache volumes that no existing container references."""
+    """Sorted list of local per-run factory cache volumes no existing container references."""
     owner_set, volume_set = _validate_volume_selection(owners=owners, volumes=volumes)
     code, output = run(
         [docker, "volume", "ls", "--format", "{{json .}}"],
@@ -113,8 +113,50 @@ def remove_orphaned_volumes(docker, env=None, owners=None, volumes=None):
     return removed, failed
 
 
+def release_abandoned_fetch_leases(docker, owners, env=None):
+    """Remove exited fetch-lease containers for explicitly selected owners; return (released, failed)."""
+    owner_set, _ = _validate_volume_selection(owners=owners)
+    if not owner_set:
+        raise ValueError("abandoned fetch-lease recovery requires at least one --owner")
+    released = []
+    failed = []
+    for owner in sorted(owner_set):
+        lease_pattern = re.compile(rf"crust-fetch-lease-{owner}-[0-9]+")
+        seen_ids = set()
+        for status in ("exited", "dead"):
+            code, output = run(
+                [docker, "ps", "--all",
+                 "--filter", f"label=crust.factory.run={owner}",
+                 "--filter", f"status={status}",
+                 "--format", "{{.ID}}\t{{.Names}}"],
+                timeout=30, env=env,
+            )
+            if code:
+                raise ValueError(f"cannot inspect abandoned fetch leases for owner {owner}")
+            for line in output.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                parts = line.split("\t", 1)
+                if len(parts) != 2:
+                    raise ValueError("abandoned fetch-lease listing is malformed")
+                cid, cname = parts[0].strip(), parts[1].strip()
+                if not re.fullmatch(r"[0-9a-f]{12,64}", cid) or not lease_pattern.fullmatch(cname):
+                    continue
+                if cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+                # Omit --force so Docker never kills a running container.
+                rm_code, _ = run([docker, "rm", cid], timeout=30, env=env)
+                if rm_code == 0:
+                    released.append(cname)
+                else:
+                    failed.append(cname)
+    return released, failed
+
+
 def remove_owned_containers(docker, owner, env=None):
-    if not re.fullmatch(r"[a-f0-9]{32}", owner):
+    if not re.fullmatch(OWNER_HEX_PATTERN, owner):
         raise ValueError("invalid owned-container cleanup identity")
     label = f"label=crust.factory.run={owner}"
     code, output = run([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)

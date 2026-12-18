@@ -122,6 +122,11 @@ Offline readiness SHALL block `orphaned-volumes` on unused local per-run caches 
 - WHEN `scripts/factory-volumes cleanup` runs during that interval
 - THEN the owner-labeled fetch container reference keeps the per-run Cargo cache intact until the gate finishes
 
+#### Scenario: Abandoned fetch lease is recovered explicitly by owner
+- GIVEN a hard-killed owner-scoped run left an exited `crust-fetch-lease-<owner>-<pid>` container referencing its Cargo cache
+- WHEN `scripts/factory-volumes cleanup --owner <owner> --release-abandoned-lease` runs
+- THEN only that owner's exited fetch lease and now-unreferenced local cache are removed while other owners and running containers remain untouched
+
 #### Scenario: Partial failure reports confirmed deletions and fails nonzero
 - GIVEN a cleanup selection where one volume succeeds and another fails removal
 - WHEN `scripts/factory-volumes cleanup` runs

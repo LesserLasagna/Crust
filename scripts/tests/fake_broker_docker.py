@@ -142,12 +142,32 @@ def handle_broker_start(root, args, fail=False):
     return 0
 
 
+def filter_values(argv, prefix):
+    values = []
+    for i, arg in enumerate(argv):
+        if arg == "--filter" and i + 1 < len(argv) and argv[i + 1].startswith(prefix):
+            values.append(argv[i + 1][len(prefix):])
+    return values
+
+
 def list_containers(root, args):
-    lbl = filter_label(args)
-    vol = filter_volume(args)
-    return [cid for cid, info in load_map(root / "containers.json").items()
-            if (not lbl or info.get("label") == lbl)
-            and (not vol or vol in info.get("volumes", []))]
+    labels = filter_values(args, "label=")
+    volumes = filter_values(args, "volume=")
+    statuses = filter_values(args, "status=")
+    fmt = args[args.index("--format") + 1] if "--format" in args else ""
+    out = []
+    for cid, info in load_map(root / "containers.json").items():
+        if labels and info.get("label") not in labels:
+            continue
+        if volumes and not all(v in info.get("volumes", []) for v in volumes):
+            continue
+        if statuses and info.get("status", "running") not in statuses:
+            continue
+        if fmt == "{{.ID}}\t{{.Names}}":
+            out.append(f"{cid}\t{info.get('name', '')}")
+        else:
+            out.append(cid)
+    return out
 
 
 def _volume_entries(name, meta):
@@ -199,6 +219,8 @@ def handle_volume_rm(root, args, fail=False):
             (root / cfg["ready"]).write_text(str(os.getpid()))
             deadline = time.monotonic() + float(cfg.get("timeout", 10.0))
             while time.monotonic() < deadline:
+                if cfg.get("abort") and (root / cfg["abort"]).exists():
+                    return 0
                 if cfg.get("release") and (root / cfg["release"]).exists():
                     break
                 time.sleep(0.02)
@@ -241,11 +263,17 @@ def handle_volume_rm(root, args, fail=False):
 def remove_containers(root, args, fail=False):
     if fail:
         return 1
+    forced = "--force" in args or "-f" in args
     targets = [a for a in args[1:] if not a.startswith("-")]
     cfile = root / "containers.json"
     ctrs = load_map(cfile)
+    exit_code = 0
     for cid in list(ctrs):
         if cid in targets or ctrs[cid].get("name") in targets:
+            if not forced and ctrs[cid].get("status", "running") == "running":
+                sys.stderr.write(f"cannot remove running container {cid}\n")
+                exit_code = 1
+                continue
             del ctrs[cid]
     save_map(cfile, ctrs)
-    return 0
+    return exit_code
