@@ -4,6 +4,12 @@
 
 Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools, non-mutating shape preview helpers, and bounded undo/redo history in `crust-core`.
 
+## Surface Parity
+
+- Desktop GUI: `crust-app` renders and mutates `Canvas` directly on native desktop, including `ResizeMode` (`Crop`, `Stretch`) and `Canvas::resize_stretch`.
+- WebAssembly: `crust-app` compiled for `wasm32-unknown-unknown` runs the exact same `crust-core` `Canvas`, `ResizeMode`, `History`, and raster logic 100% client-side.
+- CLI/OpenAPI/MCP: `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` expose the same `Canvas` operations and `crop`/`stretch` resize semantics (`crust-cli canvas resize`, `POST /v1/canvas/resize`, `crust-mcp canvas_resize`).
+
 ## Requirements
 
 ### Requirement: Color Representation and Classic 16-Color Palette
