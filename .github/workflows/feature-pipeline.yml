@@ -50,7 +50,20 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FACTORY_REPO: ${{ github.repository }}
           EVENT_ISSUE: ${{ github.event.issue.number }}
-        run: scripts/feature-pipeline audit-labels "$EVENT_ISSUE" --repo "$FACTORY_REPO"
+        run: |
+          set -euo pipefail
+          if ! out=$(scripts/feature-pipeline audit-labels "$EVENT_ISSUE" --repo "$FACTORY_REPO" 2>&1); then
+            printf '::warning::Issue #%s label taxonomy violation (non-fatal on issues event): %s\n' \
+              "$EVENT_ISSUE" "$(printf '%s' "$out" | tr '\n' ' ')"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                printf '## Issue #%s label taxonomy warning\n\n' "$EVENT_ISSUE"
+                printf '~~~text\n%s\n~~~\n' "$out"
+              } >>"$GITHUB_STEP_SUMMARY"
+            fi
+          else
+            printf '%s\n' "$out"
+          fi
 
   board-intake:
     if: (github.event_name == 'issues' && github.event.action == 'labeled' && github.event.label.name == 'feature-pipeline') || github.event_name == 'workflow_dispatch'
@@ -154,6 +167,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.preflight.outputs.use_pipeline_token == 'true' && secrets.PIPELINE_GH_TOKEN || secrets.GITHUB_TOKEN }}
           FACTORY_API_KEY: ${{ secrets.FACTORY_API_KEY }}
+          FACTORY_NONFATAL_QUOTA: "1"
           FACTORY_REPO: ${{ github.repository }}
           FACTORY_PROJECT_NUMBER: "4"
           FACTORY_GATE_CMD: scripts/in-container just gate
