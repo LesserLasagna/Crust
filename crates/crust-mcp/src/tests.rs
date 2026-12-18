@@ -524,7 +524,15 @@ fn subprocess_runner_forwards_config_flags_and_handles_missing_binary() {
         runner.config().default_session.as_deref(),
         Some("sess.json")
     );
-    let res = runner
+    let live_res = runner.run(&["health".into(), "--json".into()]).unwrap();
+    assert!(!live_res.stdout.contains("def.png"));
+    assert!(
+        live_res.stdout.contains(
+            "--session sess.json --url http://127.0.0.1:9000 --token tok123 health --json"
+        )
+    );
+
+    let file_res = runner
         .run(&[
             "state".into(),
             "--file".into(),
@@ -532,8 +540,7 @@ fn subprocess_runner_forwards_config_flags_and_handles_missing_binary() {
             "--json".into(),
         ])
         .unwrap();
-    assert!(!res.stdout.contains("def.png"));
-    assert!(res.stdout.contains("--session sess.json --url http://127.0.0.1:9000 --token tok123 state --file override.png --json"));
+    assert_eq!(file_res.stdout.trim(), "state --file override.png --json");
 
     let missing = SubprocessRunner::new(CliConfig {
         cli_bin: dir.join("definitely-missing-crust-cli-bin"),
