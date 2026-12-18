@@ -678,6 +678,16 @@ sys.exit(99)
             time.sleep(0.05)
             proc.send_signal(signal.SIGTERM)
             proc.communicate(timeout=5)
+            self.assertIsNotNone(rm_pid)
+            kill_deadline = time.monotonic() + 2.0
+            while time.monotonic() < kill_deadline:
+                try:
+                    os.kill(rm_pid, 0)
+                    time.sleep(0.02)
+                except ProcessLookupError:
+                    break
+            with self.assertRaises(ProcessLookupError):
+                os.kill(rm_pid, 0)
         finally:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -689,16 +699,6 @@ sys.exit(99)
                 proc.stdout.close()
             if proc.stderr:
                 proc.stderr.close()
-        self.assertIsNotNone(rm_pid)
-        kill_deadline = time.monotonic() + 2.0
-        while time.monotonic() < kill_deadline:
-            try:
-                os.kill(rm_pid, 0)
-                time.sleep(0.02)
-            except ProcessLookupError:
-                break
-        with self.assertRaises(ProcessLookupError):
-            os.kill(rm_pid, 0)
 
     def uses_deferred_signal_delivery_when_sigterm_arrives_at_startup(self):
         owner = "8" * 32
@@ -773,6 +773,13 @@ trap _test_inject_startup_sigterm DEBUG
         out = err = ""
         try:
             out, err = proc.communicate(timeout=15)
+            self.assertTrue((self.bin / "injected").exists(), "DEBUG trap did not fire before active_child=$!")
+            self.assertEqual(proc.returncode, 143, out + err)
+            events = (self.bin / "events.log").read_text().splitlines()
+            self.assertEqual(events, ["child-terminated", "lease-removed"])
+            child_pid = int((self.bin / "child.pid").read_text().strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
         finally:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -784,13 +791,6 @@ trap _test_inject_startup_sigterm DEBUG
                 proc.stdout.close()
             if proc.stderr:
                 proc.stderr.close()
-        self.assertTrue((self.bin / "injected").exists(), "DEBUG trap did not fire before active_child=$!")
-        self.assertEqual(proc.returncode, 143, out + err)
-        events = (self.bin / "events.log").read_text().splitlines()
-        self.assertEqual(events, ["child-terminated", "lease-removed"])
-        child_pid = int((self.bin / "child.pid").read_text().strip())
-        with self.assertRaises(ProcessLookupError):
-            os.kill(child_pid, 0)
 
     def blocks_an_explicit_openspec_override_that_does_not_resolve(self):
         self.write_fake_docker(allow_image_inspect=True)
