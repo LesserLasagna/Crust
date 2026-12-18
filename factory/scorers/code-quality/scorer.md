@@ -25,4 +25,7 @@ Evaluate the feature branch as a strict Rust maintainer:
    zero unexplained `#[allow]` attributes.
 3. Conventional Commit messages with `lesserlasagna` author and no AI trailers.
 4. `scripts/in-container just gate` ran on the committed tip and passed all
-   steps including `clippy`, `doc`, `deny`, `machete`, and >= 90% coverage.
+   steps including `clippy`, `doc`, `deny`, `machete`, and >= 90% coverage; domain
+   and UI state logic are not duplicated across `cfg(target_arch = "wasm32")`
+   vs `cfg(not(target_arch = "wasm32"))`, and `scripts/build-wasm` /
+   `scripts/test-build-wiki` pass when applicable.

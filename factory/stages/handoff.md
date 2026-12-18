@@ -15,8 +15,11 @@ Never start the next item until the active item is merged into `main`, synced,
    strictly validated, and include any PR-supplied workflow files before final
    checks.
 3. **Run the gate locally**: verify `scripts/in-container --no-fetch just gate`
-   prints `gate: PASSED, every step ran` along with any feature-specific offline
-   test suite.
+   prints `gate: PASSED, every step ran`, confirm `scripts/build-wasm` passed
+   when `crust-core`/`crust-app`/`web/` changed, confirm docs and auto-wiki
+   (`scripts/build-wiki` + `scripts/test-build-wiki`) are synchronized when
+   behavior/tools/workflows changed, and run any feature-specific offline test
+   suite.
 4. **Open Ready by default (`board.prDefaultState: ready`)**: create or mark the
    pull request ready for review (`--draft` only when genuine unresolved
    uncertainty remains).
