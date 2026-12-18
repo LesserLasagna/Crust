@@ -162,6 +162,6 @@ jobs:
         run: |
           set -euo pipefail
           git config user.name "LesserLasagna"
-          git config user.email "lesserlasagna@pm.me"
+          git config user.email "crust@lesserlasagna.com"
           issue="${EVENT_ISSUE:-$DISPATCH_ISSUE}"
           scripts/run-droid-pipeline "$issue" --repo "$FACTORY_REPO"
