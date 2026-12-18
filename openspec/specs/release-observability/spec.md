@@ -6,7 +6,7 @@ Defines Crust's release observability: the release health dashboard kept as code
 
 ## Surface Parity
 
-- internal-only: configures GitHub Actions CI/CD release publishing (`.github/workflows/release.yml`, `.github/workflows/deploy-web.yml`, `.github/workflows/wiki.yml`), release metadata/deploy/wiki scripts (`scripts/release-meta`, `scripts/build-wasm`, `scripts/deploy-web`, `scripts/build-wiki`, `scripts/release-notify`, `scripts/sentry-dashboard`), and Cloudflare static assets (`web/cloudflare.config.ts`, `web/_headers`, `web/index.html`, `web/boot.js`) preserving Desktop local document privacy alongside Web HTTPS + zero-knowledge client-side execution rather than adding commands to `crust-cli`, `openapi/crust-api.yaml`, or `crust-mcp`.
+- internal-only: configures GitHub Actions CI/CD release publishing (`.github/workflows/release.yml`, `.github/workflows/deploy-web.yml`, `.github/workflows/wiki.yml`), release metadata/deploy/wiki scripts (`scripts/release-meta`, `scripts/build-wasm`, `scripts/deploy-web`, `scripts/build-wiki`, `scripts/publish-wiki`, `scripts/release-notify`, `scripts/sentry-dashboard`), and Cloudflare static assets (`web/cloudflare.config.ts`, `web/_headers`, `web/index.html`, `web/boot.js`) preserving Desktop local document privacy alongside Web HTTPS + zero-knowledge client-side execution rather than adding commands to `crust-cli`, `openapi/crust-api.yaml`, or `crust-mcp`.
 
 ## Requirements
 
