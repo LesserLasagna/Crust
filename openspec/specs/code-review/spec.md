@@ -6,6 +6,26 @@ Defines Crust's automated pull request code review, the trust boundary every rev
 
 ## Requirements
 
+### Requirement: Bounded large-review validation
+The automatic review workflow SHALL explicitly give the review validator a
+100-turn budget through the pinned action's `review_validator_max_turns` input.
+It MUST retain automatic code and security review, the deep review preset,
+the 60-minute job deadline, and the existing reviewer trust boundary.
+An exhausted budget MUST remain a visible failure, never an approval.
+
+#### Scenario: A large review needs more than the default validator budget
+- GIVEN a large pull request whose validation requires between 41 and 100 turns
+- AND its review can complete within the 60-minute job deadline
+- WHEN automatic review validates its candidate findings
+- THEN the validator can continue up to 100 turns
+- AND the review publishes its completed code and security results
+
+#### Scenario: Validation still cannot complete
+- GIVEN validation exhausts the explicit budget or the job deadline
+- WHEN the review job fails
+- THEN the contributor follows the documented independent Standards and Spec review fallback
+- AND failure or a clean skip is not treated as approval
+
 ### Requirement: Automated Pull Request Code Review
 The repository SHALL run an automated code review on every non-draft pull request when it is opened, reopened, or marked ready for review, through a `pull_request` workflow that sets `automatic_review: true` and comments on the diff, and `cargo xtask check` MUST report a `workflows` finding when no such workflow exists.
 
@@ -39,3 +59,14 @@ No workflow SHALL trigger on `pull_request_target`, and every `actions/checkout`
 - GIVEN a contributor reading `AGENTS.md` or `README.md`
 - WHEN they follow the code review link
 - THEN `docs/code-review.md` explains how to fix or answer every review comment and how to request a follow-up review with `@droid`
+
+## Cross-Spec Impact
+
+The quality-gate capability continues to validate workflow trust rules.
+Factory handoff still requires completed independent review before merge.
+This changes review capacity, not approval or merge requirements.
+
+## Surface Parity
+
+internal-only: CI review configuration changes no Desktop GUI, CLI, OpenAPI,
+or MCP application behavior.

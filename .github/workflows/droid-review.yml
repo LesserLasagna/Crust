@@ -49,4 +49,5 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           automatic_review: true
           automatic_security_review: true
+          review_validator_max_turns: '100'
           allowed_bots: factory-droid
