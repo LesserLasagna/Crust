@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+# Deterministically generate GitHub Wiki pages from repository docs and OpenSpec specs.
+#
+# Usage: scripts/build-wiki [OUT_DIR]
+set -euo pipefail
+
+top=$(cd "$(dirname "$0")/.." && pwd)
+cd "$top"
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/build-wiki [OUT_DIR]
+
+Generates deterministic GitHub Wiki Markdown pages (_Sidebar.md, Home.md,
+User-Guide.md, Installation-and-Releases.md, FAQ-and-Troubleshooting.md,
+Contributing-and-Architecture.md) from README.md, CONTRIBUTING.md, docs/, and
+openspec/specs/, removing stale top-level .md files while preserving .git/.
+
+Default OUT_DIR: .reports/wiki
+EOF
+}
+
+out_dir=.reports/wiki
+case "${1:-}" in
+  --help|-h)
+    usage
+    exit 0
+    ;;
+  -*)
+    printf 'build-wiki: unknown option: %s\n' "$1" >&2
+    usage >&2
+    exit 2
+    ;;
+  '')
+    ;;
+  *)
+    if [ "$#" -gt 1 ]; then
+      printf 'build-wiki: expected at most one positional argument (OUT_DIR)\n' >&2
+      usage >&2
+      exit 2
+    fi
+    out_dir=$1
+    ;;
+esac
+
+for required in \
+  README.md \
+  CONTRIBUTING.md \
+  docs/architecture.md \
+  docs/qa.md \
+  docs/observability.md \
+  docs/runbooks/operations.md; do
+  if [ ! -f "$required" ]; then
+    printf 'build-wiki: missing required source file: %s\n' "$required" >&2
+    exit 1
+  fi
+done
+
+if [ ! -d openspec/specs ]; then
+  printf 'build-wiki: missing required directory: openspec/specs\n' >&2
+  exit 1
+fi
+
+mkdir -p "$out_dir"
+find "$out_dir" -maxdepth 1 -type f -name '*.md' -delete
+
+extract_purpose() {
+  local spec_file=$1
+  awk '
+    /^## Purpose$/ { in_purpose = 1; next }
+    in_purpose && /^## / { exit }
+    in_purpose && NF > 0 {
+      if (buf != "") buf = buf " "
+      buf = buf $0
+    }
+    END { print buf }
+  ' "$spec_file"
+}
+
+cat >"$out_dir/_Sidebar.md" <<'EOF'
+### Crust Wiki
+
+- [[Home]]
+- [[User Guide|User-Guide]]
+- [[Installation & Releases|Installation-and-Releases]]
+- [[FAQ & Troubleshooting|FAQ-and-Troubleshooting]]
+- [[Contributing & Architecture|Contributing-and-Architecture]]
+
+### Links
+
+- [Crust Web App](https://crust.lesserlasagna.com)
+- [GitHub Repository](https://github.com/LesserLasagna/Crust)
+- [GitHub Releases](https://github.com/LesserLasagna/Crust/releases)
+EOF
+
+{
+  cat <<'EOF'
+# Crust Documentation Wiki
+
+Fast, minimal Rust pixel paint application (`crust-core` + `crust-app`), running both natively on Linux desktop (`x11`/`wayland`) and strictly client-side in the browser via WebAssembly at **[crust.lesserlasagna.com](https://crust.lesserlasagna.com)**.
+
+## Quick Navigation
+
+- **[[User Guide|User-Guide]]** — Drawing tools, selection, text overlay, pixel grid, keyboard shortcuts, and desktop/browser file workflows.
+- **[[Installation & Releases|Installation-and-Releases]]** — Web app usage, Linux tarball installation, `SHA256SUMS` verification, and continuous release cadence.
+- **[[FAQ & Troubleshooting|FAQ-and-Troubleshooting]]** — Browser File System Access vs Blob downloads, HTTPS & zero-knowledge privacy guarantees, opt-in telemetry, and QA checks.
+- **[[Contributing & Architecture|Contributing-and-Architecture]]** — Workspace crate layout (`crust-core`, `crust-app`, `xtask`), Spec-First dual-surface parity, devcontainer gate, and software factory labels.
+
+## Repository Overview
+
+EOF
+  awk '/^## Overview$/,/^## Development$/ { if ($0 != "## Development") print }' README.md
+  cat <<'EOF'
+
+## OpenSpec Capabilities
+
+| Capability | Purpose | Source |
+| --- | --- | --- |
+EOF
+  while IFS= read -r spec_file; do
+    cap=$(basename "$(dirname "$spec_file")")
+    purpose=$(extract_purpose "$spec_file" | sed 's/|/\\|/g')
+    printf "| \`%s\` | %s | [\`%s\`](https://github.com/LesserLasagna/Crust/blob/main/%s) |\n" \
+      "$cap" "$purpose" "$spec_file" "$spec_file"
+  done < <(find openspec/specs -mindepth 2 -maxdepth 2 -name 'spec.md' | LC_ALL=C sort)
+} >"$out_dir/Home.md"
+
+cat >"$out_dir/User-Guide.md" <<'EOF'
+# User Guide: Tools & Shortcuts
+
+Crust provides a focused classic Paint workspace with nearest-neighbor `0.25x` to `16x` pixel zoom, an optional `>= 400%` pixel grid overlay, and lossless RGBA8 PNG load/save.
+
+## Drawing Tools & Hotkeys
+
+| Tool | Shortcut | Behavior |
+| --- | --- | --- |
+| Select | `S` | Rectangular selection and floating pixel move (`Delete`/`Backspace` clears, `Enter` commits, `Escape` cancels) |
+| Pencil | `B` | Crisp pixel stroke using primary/secondary pointer color (`[` / `]` resizes brush) |
+| Eraser | `E` | Paints using `secondary_color` |
+| Fill | `G` | Contiguous flood fill within identical RGBA pixels |
+| Line | `L` | Live preview until release (`Shift` snaps to 45-degree increments) |
+| Rectangle | `R` | Live preview until release (`Shift` constrains to square) |
+| Ellipse | `O` | Live preview until release (`Shift` constrains to circle) |
+| Eyedropper | `I` | Samples canvas color into primary/secondary swatch |
+| Text | `T` | Interactive `Place Text` overlay rendered via built-in 5x8 bitmap font |
+
+## File, Edit, & View Shortcuts
+
+- **New Canvas:** `Ctrl+N` (`File -> New...`) — prompts before discarding unsaved edits.
+- **Open PNG:** `Ctrl+O` (`File -> Open...`) or drag-and-drop a PNG directly onto the canvas.
+- **Save / Save As:** `Ctrl+S` / `Ctrl+Shift+S` or click the top-bar Save indicator icon right of the document chip.
+- **Undo / Redo:** `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` (also quick buttons below the canvas).
+- **Clipboard & Crop:** `Ctrl+X` (Cut), `Ctrl+C` (Copy selection or full canvas), `Ctrl+V` (Paste floating selection with auto-expand), `Image -> Crop to Selection`.
+- **Zoom & Pixel Grid:** `Ctrl+=` (Zoom In), `Ctrl+-` (Zoom Out), `Ctrl+0` (Reset `100%`), `Ctrl+G` (Toggle Pixel Grid at `>= 400%` zoom).
+
+## Desktop vs Browser WebAssembly Workflows
+
+- **Desktop (`x11` / `wayland`):** Opens and saves PNG files directly via local filesystem paths (`OpenPath` / `SaveAsPath`) and syncs clipboard PNG data with the OS clipboard.
+- **Browser (`https://crust.lesserlasagna.com`):** Uses `showOpenFilePicker` (with `<input type="file" accept="image/png">` fallback) and canvas drag-and-drop for Open, `showSaveFilePicker` with a retained file handle (falling back to `<a download>` Blob download) for Save/Save As, normalized basename display, and a `beforeunload` unsaved-changes guard.
+EOF
+
+cat >"$out_dir/Installation-and-Releases.md" <<'EOF'
+# Installation & Releases
+
+## Browser Web App (Zero Install)
+
+Open **[https://crust.lesserlasagna.com](https://crust.lesserlasagna.com)** in any WebAssembly + WebGL capable browser. Static assets deploy continuously from `main` releases via Cloudflare Workers Static Assets (`web/cloudflare.config.ts`).
+
+## Linux Desktop Binary
+
+1. Download `crust-linux-x86_64.tar.gz` and `SHA256SUMS` from [GitHub Releases](https://github.com/LesserLasagna/Crust/releases).
+2. Verify the archive checksum before extracting:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf crust-linux-x86_64.tar.gz
+./crust
+```
+
+## Build from Source
+
+Run inside the pinned devcontainer or directly with Rust matching `rust-toolchain.toml`:
+
+```sh
+cargo run --release -p crust-app --bin crust --locked
+```
+
+Build the browser WebAssembly bundle locally:
+
+```sh
+scripts/in-container just build-wasm
+```
+
+## Release Automation Overview
+
+- Every green push to `main` runs `.github/workflows/release.yml`, verifying the full gate and publishing deterministic SemVer prereleases (`v<version>-main.<run>.g<sha>`) containing `crust-linux-x86_64.tar.gz`, `crust-web-wasm.tar.gz`, and combined `SHA256SUMS`.
+- See [Operations Runbook](https://github.com/LesserLasagna/Crust/blob/main/docs/runbooks/operations.md) for manual `vX.Y.Z` draft tagging and rollback procedures.
+EOF
+
+cat >"$out_dir/FAQ-and-Troubleshooting.md" <<'EOF'
+# FAQ & Troubleshooting
+
+## Browser Privacy & File Access
+
+- **Are my drawings uploaded to a server?** No. On `https://crust.lesserlasagna.com`, Crust executes 100% client-side inside WebAssembly. Response headers enforce HTTPS (`301`/`308`), HSTS, strict Content-Security-Policy (`connect-src 'self'`, zero inline `<script>`), `Referrer-Policy: no-referrer`, and `X-Content-Type-Options: nosniff`. There are zero server databases, KV/R2/D1 bindings, cookies, or `wasm32` analytics beacons.
+- **Why does Save prompt for a filename in Firefox or Safari?** Browsers without `window.showSaveFilePicker` cannot write back to an existing file handle silently, so Crust prompts for a normalized `.png` filename once (or triggers a Blob `<a download>` directly on subsequent saves).
+- **Clipboard image paste on WebAssembly:** OS image clipboard sync is desktop-only (`NoopClipboard` on `wasm32`); use in-app selection Copy/Cut/Paste, File Open, or PNG drag-and-drop in the browser.
+
+## Telemetry & Privacy (Desktop)
+
+- Remote crash reporting (Sentry) and product analytics (PostHog) on desktop are **opt-in and off by default**, and are never compiled into `wasm32` builds.
+- Local paths are scrubbed before logging, and file paths/contents never enter telemetry payloads.
+- Full references: [Observability Docs](https://github.com/LesserLasagna/Crust/blob/main/docs/observability.md) and [Privacy Policy](https://github.com/LesserLasagna/Crust/blob/main/PRIVACY.md).
+
+## Interactive QA & Devcontainer Troubleshooting
+
+- Run headless UI and core tests inside the pinned devcontainer:
+
+```sh
+scripts/in-container just preflight
+scripts/in-container just gate
+```
+
+- Run live hot-reload development mode:
+
+```sh
+just dev
+```
+
+- Reference: [Interactive QA Guide](https://github.com/LesserLasagna/Crust/blob/main/docs/qa.md) and [Operations Runbook](https://github.com/LesserLasagna/Crust/blob/main/docs/runbooks/operations.md).
+EOF
+
+{
+  cat <<'EOF'
+# Contributing & Architecture
+
+This page mirrors key engineering guidelines from [CONTRIBUTING.md](https://github.com/LesserLasagna/Crust/blob/main/CONTRIBUTING.md), [AGENTS.md](https://github.com/LesserLasagna/Crust/blob/main/AGENTS.md), and [docs/architecture.md](https://github.com/LesserLasagna/Crust/blob/main/docs/architecture.md).
+
+EOF
+  cat docs/architecture.md
+  cat <<'EOF'
+
+## Engineering Contract & Spec-First Parity
+
+- **Pinned container gate:** Run `scripts/in-container just preflight` and verify `scripts/in-container just gate` prints `gate: PASSED, every step ran` before merging.
+- **Spec-First & Dual-Surface Parity:** Author or update living specs under `openspec/specs/` (and change artifacts under `openspec/changes/`) with `## Cross-Spec Impact` and `## Surface Parity` covering Desktop GUI, WebAssembly, CLI (`crust-cli`), OpenAPI (`openapi/crust-api.yaml`), and MCP (`crust-mcp`), validated via `scripts/check-spec-first cross-specs` and `scripts/openspec validate --all --strict --no-interactive`.
+- **Commit discipline:** Conventional Commits (`type(scope): subject`) with zero AI attribution trailers (`scripts/install-hooks`).
+- **Software factory labels:** Every issue requires one Priority (`P0`-`P3` or `needs-triage`), one Type (`type: ...`), and at least one Area (`area: ...`), audited by `scripts/feature-pipeline audit-labels`.
+
+EOF
+  awk '/^## 1\. Quick Start/,/^## 2\. Queueing Work/' CONTRIBUTING.md | sed '/^## 2\. Queueing Work/d'
+} >"$out_dir/Contributing-and-Architecture.md"
+
+printf 'build-wiki: generated 6 wiki pages in %s\n' "$out_dir"
