@@ -13,7 +13,7 @@ from .forge import completed_review
 from .quality import SECRETS, remove_owned_containers
 from .forge import Forge
 from .protection import (approval_requirements, classic_protection_selection,
-                         matching_classic_rules, required_checks)
+                         main_classic_rules, required_checks, validated_connection)
 from .process import BudgetExhausted, Cancelled, run
 from .worker import exact_work_item, ROOT
 
@@ -283,11 +283,10 @@ class Delivery:
                              "-f", f"repo={repo}", "-F", f"number={pr['number']}")
         repository = value["data"]["repository"]
         pr_data = repository["pullRequest"]
-        threads = pr_data["reviewThreads"]
-        if threads["pageInfo"]["hasNextPage"] or any(
-                thread.get("isResolved") is not True for thread in threads["nodes"]):
+        thread_nodes = validated_connection(pr_data.get("reviewThreads"), "review threads")
+        if any(thread.get("isResolved") is not True for thread in thread_nodes):
             raise ValueError("review threads are unresolved or exceed bounded readback")
-        classic = matching_classic_rules(repository["branchProtectionRules"])
+        classic = main_classic_rules(repository.get("ref"))
         if any(rule.get("requiresCommitSignatures") is True for rule in classic):
             raise ValueError("classic required commit signatures cannot be bypassed by unsigned atomic delivery")
         needs_approval, needs_last_push, min_approvals = approval_requirements(rules, classic)
@@ -297,14 +296,8 @@ class Delivery:
         if decision == "REVIEW_REQUIRED" or (needs_approval and decision != "APPROVED"):
             raise ValueError("required PR approval is missing; cannot bypass approval rules")
         if needs_approval:
-            reviews = pr_data.get("latestOpinionatedReviews")
-            if (not isinstance(reviews, dict)
-                    or not isinstance(reviews.get("pageInfo"), dict)
-                    or reviews["pageInfo"].get("hasNextPage") is not False
-                    or not isinstance(reviews.get("nodes"), list)):
-                raise ValueError("PR review readback exceeds its bound or is malformed")
-            approved = [item for item in reviews["nodes"]
-                        if isinstance(item, dict) and item.get("state") == "APPROVED"]
+            review_nodes = validated_connection(pr_data.get("latestOpinionatedReviews"), "PR review")
+            approved = [item for item in review_nodes if item.get("state") == "APPROVED"]
             if len(approved) < min_approvals:
                 raise ValueError("required PR approval count is not met; cannot bypass approval rules")
             if needs_last_push and not any((item.get("commit") or {}).get("oid") == head for item in approved):
@@ -356,21 +349,42 @@ class Delivery:
                     raise ValueError(f"external wait budget exhausted: {error}; resume this PR") from None
                 time.sleep(min(0.2, remaining))
 
-    def refresh(self, branch):
+    def refresh(self, branch, stale_base=None):
         c = self.c
         c.git("fetch", "origin", "main")
+        main = c.git("rev-parse", "origin/main")
         code, _ = c.execute([c.git_binary, "merge-base", "--is-ancestor", "origin/main", "HEAD"],
                             cwd=c.checkout, env=c.clean_env())
         if code == 0:
-            return False
-        if code != 1:
+            # If main advanced to an ancestor of HEAD, push a fresh commit so CI/review rebind to new main.
+            if stale_base is None or main == stale_base:
+                return False
+            if c.state["attempts"]["main_refresh"] >= c.policy["main_refresh_attempts"]:
+                raise ValueError("main-refresh budget exhausted; resume the existing PR after integration")
+            c.state["attempts"]["main_refresh"] += 1
+            c.save()
+            c.publish()
+            c.verify_identity()
+            env = {**c.clean_env(), **self.identity_env("AUTHOR"), **self.identity_env("COMMITTER")}
+            tree = c.git("rev-parse", "HEAD^{tree}")
+            parent = c.git("rev-parse", "HEAD")
+            code_ct, built = c.execute(
+                [c.git_binary, "commit-tree", tree, "-p", parent,
+                 "-m", f"chore(factory): refresh PR against updated main ({main[:12]})"],
+                cwd=c.checkout, env=env)
+            new_head = built.strip()
+            if code_ct or not re.fullmatch(r"[a-f0-9]{40}", new_head):
+                raise ValueError("cannot build refresh commit for updated main")
+            c.git("reset", "--hard", new_head)
+        elif code != 1:
             raise ValueError("cannot verify current main ancestry")
-        if c.state["attempts"]["main_refresh"] >= c.policy["main_refresh_attempts"]:
-            raise ValueError("main-refresh budget exhausted; resume the existing PR after integration")
-        c.state["attempts"]["main_refresh"] += 1
-        c.save()
-        c.publish()
-        c.git("merge", "--no-edit", "origin/main")
+        else:
+            if c.state["attempts"]["main_refresh"] >= c.policy["main_refresh_attempts"]:
+                raise ValueError("main-refresh budget exhausted; resume the existing PR after integration")
+            c.state["attempts"]["main_refresh"] += 1
+            c.save()
+            c.publish()
+            c.git("merge", "--no-edit", "origin/main")
         c.state["head"] = c.git("rev-parse", "HEAD")
         c.state["evidence"] = []
         c.save()
@@ -399,11 +413,17 @@ class Delivery:
             return self.merged(pr["number"], pr["headRefOid"])
         # Preserve PR identity before any ref update so interrupted runs can always recover it.
         c.publish()
+        stale_base = None
         while True:
-            self.refresh(branch)
+            self.refresh(branch, stale_base=stale_base)
+            stale_base = None
             c.quality().handoff()
+            before_wait_main = c.git("rev-parse", "origin/main")
             verified = self.wait(pr["number"])
-            if verified is None or self.refresh(branch):
+            if verified is None:
+                stale_base = before_wait_main
+                continue
+            if self.refresh(branch):
                 continue
             verified_base, needs_approval = verified
             current = c.forge.read(
@@ -425,9 +445,11 @@ class Delivery:
             if current.get("mergeStateStatus") not in ("CLEAN", "HAS_HOOKS"):
                 raise ValueError("PR mergeability changed before merge; revalidate before resuming")
             if current.get("baseRefOid") != verified_base:
+                stale_base = verified_base
                 continue
             merged = self.atomic_merge(branch, pr, verified_base)
             if merged is None:
+                stale_base = verified_base
                 continue
             return merged
 

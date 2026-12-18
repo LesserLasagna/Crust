@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from factorylib.protection import (approval_requirements, classic_blocks_beyond_push_allowlist,  # noqa: E402
                                    classic_blocks_direct_push, classic_protection_selection,
-                                   matching_classic_rules, required_checks)
+                                   main_classic_rules, required_checks, validated_connection)
 
 PULL = {"type": "pull_request", "parameters": {"required_review_thread_resolution": True,
                                                "allowed_merge_methods": ["merge"]}}
@@ -33,16 +33,15 @@ class FactoryProtectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "merge queue"):
             required_checks([PULL, FRESH, GATE, queue])
 
-    def accepts_classic_rule_matching_and_detects_approval_and_lock_requirements(self):
-        conn = {"pageInfo": {"hasNextPage": False}, "nodes": [
-            {"pattern": "release/*", "requiresApprovingReviews": True, "requiredApprovingReviewCount": 1,
-             "requiresCodeOwnerReviews": False, "requireLastPushApproval": False,
-             "matchingRefs": {"pageInfo": {"hasNextPage": False}, "nodes": [{"name": "release/v1"}]}},
-            {"pattern": "main", "requiresApprovingReviews": False, "requiredApprovingReviewCount": 0,
-             "requiresCodeOwnerReviews": True, "requireLastPushApproval": True,
-             "matchingRefs": {"pageInfo": {"hasNextPage": False}, "nodes": [{"name": "main"}]}},
-        ]}
-        matched = matching_classic_rules(conn)
+    def accepts_main_classic_rule_lookup_and_detects_approval_and_lock_requirements(self):
+        self.assertEqual(main_classic_rules({"name": "main", "branchProtectionRule": None}), [])
+        matched = main_classic_rules({
+            "name": "main",
+            "branchProtectionRule": {
+                "pattern": "main", "requiresApprovingReviews": False, "requiredApprovingReviewCount": 0,
+                "requiresCodeOwnerReviews": True, "requireLastPushApproval": True,
+            },
+        })
         self.assertEqual(len(matched), 1)
         self.assertTrue(classic_blocks_direct_push(matched[0]))
         self.assertTrue(classic_blocks_direct_push({"lockBranch": True}))
@@ -55,15 +54,34 @@ class FactoryProtectionTests(unittest.TestCase):
         self.assertEqual(approval_requirements([codeowner_pull], []), (True, False, 1))
         two_approvals = {"type": "pull_request", "parameters": {"required_approving_review_count": 2}}
         self.assertEqual(approval_requirements([two_approvals], []), (True, False, 2))
+        self.assertIn('ref(qualifiedName:"refs/heads/main")', classic_protection_selection())
         self.assertIn("requiresCommitSignatures", classic_protection_selection())
         self.assertIn("lockBranch", classic_protection_selection("lockBranch"))
 
-    def rejects_truncated_classic_protection_readback(self):
-        with self.assertRaises(ValueError):
-            matching_classic_rules({"pageInfo": {"hasNextPage": True}, "nodes": []})
-        with self.assertRaises(ValueError):
-            matching_classic_rules({"pageInfo": {"hasNextPage": False}, "nodes": [
-                {"pattern": "main", "matchingRefs": {"pageInfo": {"hasNextPage": True}, "nodes": []}}]})
+    def rejects_malformed_main_classic_rule_or_graphql_connections(self):
+        for bad_ref in (
+            None,
+            {},
+            {"name": "release", "branchProtectionRule": None},
+            {"name": "main"},
+            {"name": "main", "branchProtectionRule": "bad"},
+        ):
+            with self.subTest(bad_ref=bad_ref), self.assertRaises(ValueError):
+                main_classic_rules(bad_ref)
+        for bad_conn in (
+            None,
+            {},
+            {"pageInfo": {"hasNextPage": True}, "nodes": []},
+            {"pageInfo": {"hasNextPage": None}, "nodes": []},
+            {"pageInfo": {"hasNextPage": False}, "nodes": None},
+            {"pageInfo": {"hasNextPage": False}, "nodes": [None]},
+        ):
+            with self.subTest(bad_conn=bad_conn), self.assertRaises(ValueError):
+                validated_connection(bad_conn, "test")
+        self.assertEqual(
+            validated_connection({"pageInfo": {"hasNextPage": False}, "nodes": [{"id": 1}]}, "test"),
+            [{"id": 1}],
+        )
 
 
 def load_tests(loader, tests, pattern):

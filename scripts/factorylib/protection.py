@@ -4,41 +4,41 @@
 NON_BLOCKING_PUSH_RULES = frozenset({"deletion", "non_fast_forward", "creation"})
 
 
-def classic_protection_selection(extra_fields=""):
-    """Shared GraphQL selection for classic branchProtectionRules matching main."""
-    extra = f" {extra_fields.strip()}" if extra_fields.strip() else ""
-    return (
-        "branchProtectionRules(first:50){pageInfo{hasNextPage}nodes{pattern "
-        "requiresApprovingReviews requiredApprovingReviewCount "
-        "requiresCodeOwnerReviews requireLastPushApproval requiresCommitSignatures"
-        f"{extra} "
-        "matchingRefs(first:100){pageInfo{hasNextPage}nodes{name}}}}")
-
-
-def matching_classic_rules(connection):
-    """Return classic branch protection rules matching main; fail closed if truncated or malformed."""
+def validated_connection(connection, label):
+    """Validate a bounded GraphQL connection and return its dict nodes; fail closed otherwise."""
     if not isinstance(connection, dict):
-        raise ValueError("classic branch protection readback is malformed")
+        raise ValueError(f"{label} readback is malformed")
     page = connection.get("pageInfo")
     nodes = connection.get("nodes")
     if not isinstance(page, dict) or page.get("hasNextPage") is not False or not isinstance(nodes, list):
-        raise ValueError("classic branch protection readback exceeds its bound or is malformed")
-    matched = []
-    for node in nodes:
-        if not isinstance(node, dict):
-            raise ValueError("classic branch protection rule is malformed")
-        refs = node.get("matchingRefs")
-        if not isinstance(refs, dict):
-            raise ValueError("classic branch protection matchingRefs readback is malformed")
-        ref_page = refs.get("pageInfo")
-        ref_nodes = refs.get("nodes")
-        if (not isinstance(ref_page, dict) or ref_page.get("hasNextPage") is not False
-                or not isinstance(ref_nodes, list)):
-            raise ValueError("classic branch protection matchingRefs readback exceeds its bound")
-        names = {entry.get("name") for entry in ref_nodes if isinstance(entry, dict)}
-        if "main" in names or node.get("pattern") == "main":
-            matched.append(node)
-    return matched
+        raise ValueError(f"{label} readback exceeds its bound or is malformed")
+    if any(not isinstance(node, dict) for node in nodes):
+        raise ValueError(f"{label} node is malformed")
+    return nodes
+
+
+def classic_protection_selection(extra_fields=""):
+    """Shared GraphQL selection for the effective classic branchProtectionRule on refs/heads/main."""
+    extra = f" {extra_fields.strip()}" if extra_fields.strip() else ""
+    return (
+        'ref(qualifiedName:"refs/heads/main"){name branchProtectionRule{pattern '
+        "requiresApprovingReviews requiredApprovingReviewCount "
+        "requiresCodeOwnerReviews requireLastPushApproval requiresCommitSignatures"
+        f"{extra}}}}}")
+
+
+def main_classic_rules(ref):
+    """Return the effective classic protection rule for main as a 0- or 1-element list; fail closed."""
+    if not isinstance(ref, dict) or ref.get("name") != "main":
+        raise ValueError("classic branch protection main ref readback is missing or malformed")
+    if "branchProtectionRule" not in ref:
+        raise ValueError("classic branch protection readback is malformed")
+    rule = ref["branchProtectionRule"]
+    if rule is None:
+        return []
+    if not isinstance(rule, dict):
+        raise ValueError("classic branch protection rule is malformed")
+    return [rule]
 
 
 def classic_approval_policy(rule):
@@ -118,13 +118,11 @@ def required_checks(rules):
     pulls = [rule.get("parameters") or {} for rule in rules if rule.get("type") == "pull_request"]
     checks = [rule.get("parameters") or {} for rule in rules
               if rule.get("type") == "required_status_checks"]
-    if not pulls or not checks:
-        raise ValueError("required protected delivery rules missing")
-    if not any(value.get("required_review_thread_resolution") is True for value in pulls):
-        raise ValueError("resolved review threads are not required")
-    if not any(value.get("strict_required_status_checks_policy") is True for value in checks):
-        raise ValueError("up-to-date required checks are not enforced")
-    required = [check for value in checks for check in value.get("required_status_checks", [])]
-    if not any(check.get("context") == "gate" for check in required):
-        raise ValueError("protected delivery is missing the required gate")
-    return required
+    if not any(params.get("required_review_thread_resolution") for params in pulls):
+        raise ValueError("protected review-thread resolution is missing")
+    if not any(params.get("strict_required_status_checks_policy") for params in checks):
+        raise ValueError("protected branch-freshness policy is missing")
+    contexts = [item for params in checks for item in params.get("required_status_checks", [])]
+    if not any(item.get("context") == "gate" for item in contexts):
+        raise ValueError("protected gate check is missing")
+    return contexts

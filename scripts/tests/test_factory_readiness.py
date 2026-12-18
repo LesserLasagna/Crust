@@ -262,7 +262,7 @@ class FactoryReadinessTests(unittest.TestCase):
                         "pageInfo": {"hasNextPage": False}, "nodes": [
                             {"bypassMode": "ALWAYS", "organizationAdmin": False,
                              "repositoryRoleName": "Admin", "actor": None}]}}]},
-                "branchProtectionRules": {"pageInfo": {"hasNextPage": False}, "nodes": []}}}},
+                "ref": {"name": "main", "branchProtectionRule": None}}}},
             "repos/LesserLasagna/Crust/actions/workflows": {"workflows": [
                 {"path": f".github/workflows/{name}.yml", "state": "active"}
                 for name in ("gate", "droid-review", "feature-pipeline")]},
@@ -368,7 +368,7 @@ class FactoryReadinessTests(unittest.TestCase):
              {"permission": "read", "role_name": "read"}, "atomic-merge-destination"),
             ("graphql:rulesets", {"data": {"repository": {
                 "rulesets": {"pageInfo": {"hasNextPage": False}, "nodes": []},
-                "branchProtectionRules": {"pageInfo": {"hasNextPage": False}, "nodes": []}}}},
+                "ref": {"name": "main", "branchProtectionRule": None}}}},
              "atomic-merge-destination"),
             ("repos/LesserLasagna/Crust/rules/branches/main?per_page=100&page=1", [
                 {"type": "pull_request",
@@ -389,15 +389,13 @@ class FactoryReadinessTests(unittest.TestCase):
             # Finding 5: classic branchProtectionRule enforcing protection on main must block.
             ("graphql:rulesets", {"data": {"repository": {
                 "rulesets": baseline["graphql:rulesets"]["data"]["repository"]["rulesets"],
-                "branchProtectionRules": {"pageInfo": {"hasNextPage": False}, "nodes": [
-                    {"pattern": "main", "isAdminEnforced": True, "requiresLinearHistory": False,
-                     "requiresApprovingReviews": True, "requiredApprovingReviewCount": 1,
-                     "requiresCodeOwnerReviews": False, "requireLastPushApproval": False,
-                     "restrictsPushes": False, "requiresStatusChecks": False,
-                     "requiresCommitSignatures": False, "requiresConversationResolution": False,
-                     "requiresDeployments": False,
-                     "matchingRefs": {"pageInfo": {"hasNextPage": False},
-                                      "nodes": [{"name": "main"}]}}]}}}},
+                "ref": {"name": "main", "branchProtectionRule": {
+                    "pattern": "main", "isAdminEnforced": True, "requiresLinearHistory": False,
+                    "requiresApprovingReviews": True, "requiredApprovingReviewCount": 1,
+                    "requiresCodeOwnerReviews": False, "requireLastPushApproval": False,
+                    "restrictsPushes": False, "requiresStatusChecks": False,
+                    "requiresCommitSignatures": False, "requiresConversationResolution": False,
+                    "requiresDeployments": False}}}}},
              "atomic-merge-destination"),
         ]
         for endpoint, value, rejected in cases:
@@ -407,13 +405,14 @@ class FactoryReadinessTests(unittest.TestCase):
                 checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(checks[rejected]["state"], "blocked")
+        # Snapshot disagreement: REST active rules reference ruleset 123, while GraphQL reports EVALUATE.
         evaluate = json.loads(json.dumps(baseline))
         evaluate["graphql:rulesets"]["data"]["repository"]["rulesets"]["nodes"][0][
             "enforcement"] = "EVALUATE"
         response_path.write_text(json.dumps(evaluate))
         result = self.readiness("--online")
         checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
-        self.assertEqual(checks["atomic-merge-destination"]["state"], "passed")
+        self.assertEqual(checks["atomic-merge-destination"]["state"], "blocked")
         # Finding 6: page-2 unbypassable PR ruleset after 30 page-1 rules must block readiness.
         paginated = json.loads(json.dumps(baseline))
         page1 = baseline["repos/LesserLasagna/Crust/rules/branches/main?per_page=100&page=1"] + [
@@ -478,15 +477,14 @@ class FactoryReadinessTests(unittest.TestCase):
         self.assertEqual(checks["atomic-merge-destination"]["state"], "blocked")
         # Classic lock-only rule blocks direct pushes even when admin bypass is otherwise available.
         locked = json.loads(json.dumps(baseline))
-        locked["graphql:rulesets"]["data"]["repository"]["branchProtectionRules"]["nodes"] = [{
+        locked["graphql:rulesets"]["data"]["repository"]["ref"]["branchProtectionRule"] = {
             "pattern": "main", "isAdminEnforced": False, "lockBranch": True,
             "requiresLinearHistory": False, "requiresApprovingReviews": False,
             "requiredApprovingReviewCount": 0, "requiresCodeOwnerReviews": False,
             "requireLastPushApproval": False, "restrictsPushes": False,
             "requiresStatusChecks": False, "requiresCommitSignatures": False,
             "requiresConversationResolution": False, "requiresDeployments": False,
-            "pushAllowances": {"pageInfo": {"hasNextPage": False}, "nodes": []},
-            "matchingRefs": {"pageInfo": {"hasNextPage": False}, "nodes": [{"name": "main"}]}}]
+            "pushAllowances": {"pageInfo": {"hasNextPage": False}, "nodes": []}}
         response_path.write_text(json.dumps(locked))
         result = self.readiness("--online")
         checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
@@ -500,7 +498,7 @@ class FactoryReadinessTests(unittest.TestCase):
         checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
         self.assertEqual(checks["atomic-merge-destination"]["state"], "blocked")
         sig_classic = json.loads(json.dumps(locked))
-        sig_classic["graphql:rulesets"]["data"]["repository"]["branchProtectionRules"]["nodes"][0].update(
+        sig_classic["graphql:rulesets"]["data"]["repository"]["ref"]["branchProtectionRule"].update(
             lockBranch=False, requiresCommitSignatures=True)
         response_path.write_text(json.dumps(sig_classic))
         result = self.readiness("--online")
@@ -514,7 +512,7 @@ class FactoryReadinessTests(unittest.TestCase):
             "bypassActors"]["nodes"] = [{
                 "bypassMode": "ALWAYS", "organizationAdmin": False,
                 "repositoryRoleName": None, "actor": {"__typename": "User", "login": "maintainer"}}]
-        allowlisted["graphql:rulesets"]["data"]["repository"]["branchProtectionRules"]["nodes"] = [{
+        allowlisted["graphql:rulesets"]["data"]["repository"]["ref"]["branchProtectionRule"] = {
             "pattern": "main", "isAdminEnforced": True, "lockBranch": False,
             "requiresLinearHistory": False, "requiresApprovingReviews": False,
             "requiredApprovingReviewCount": 0, "requiresCodeOwnerReviews": False,
@@ -522,14 +520,13 @@ class FactoryReadinessTests(unittest.TestCase):
             "requiresStatusChecks": False, "requiresCommitSignatures": False,
             "requiresConversationResolution": False, "requiresDeployments": False,
             "pushAllowances": {"pageInfo": {"hasNextPage": False}, "nodes": [
-                {"actor": {"__typename": "User", "login": "maintainer"}}]},
-            "matchingRefs": {"pageInfo": {"hasNextPage": False}, "nodes": [{"name": "main"}]}}]
+                {"actor": {"__typename": "User", "login": "maintainer"}}]}}
         response_path.write_text(json.dumps(allowlisted))
         result = self.readiness("--online")
         checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
         self.assertEqual(checks["atomic-merge-destination"]["state"], "passed")
         # Push allowlist alone cannot satisfy other classic restrictions without admin bypass.
-        allowlisted["graphql:rulesets"]["data"]["repository"]["branchProtectionRules"]["nodes"][0][
+        allowlisted["graphql:rulesets"]["data"]["repository"]["ref"]["branchProtectionRule"][
             "requiresStatusChecks"] = True
         response_path.write_text(json.dumps(allowlisted))
         result = self.readiness("--online")
@@ -541,6 +538,7 @@ class FactoryReadinessTests(unittest.TestCase):
             ("null-ruleset-node", lambda d: d["data"]["repository"]["rulesets"].__setitem__("nodes", [None])),
             ("null-bypass-node", lambda d: d["data"]["repository"]["rulesets"]["nodes"][0][
                 "bypassActors"].__setitem__("nodes", [None])),
+            ("null-main-ref", lambda d: d["data"]["repository"].__setitem__("ref", None)),
         ):
             with self.subTest(nullable=label):
                 nullable = json.loads(json.dumps(baseline))
