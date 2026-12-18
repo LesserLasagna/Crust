@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines Crust's release observability: the release health dashboard kept as code (crash-free sessions, error count, and operation success rate per release), the operation transaction status it relies on, continuous deployment of `main` builds and the WebAssembly bundle to `https://crust.lesserlasagna.com`, and release notifications/Sentry markers.
+Defines Crust's release observability: the release health dashboard kept as code (crash-free sessions, error count, and operation success rate per release), the operation transaction status it relies on, continuous deployment of `main` builds and the WebAssembly bundle to `https://crust.lesserlasagna.com`, automated GitHub Wiki publishing, and release notifications/Sentry markers.
 
 ## Surface Parity
 
