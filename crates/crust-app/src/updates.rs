@@ -1,41 +1,44 @@
-//! Application metadata, `SemVer` release parsing, and explicit on-demand update checking.
+//! Application metadata, `SemVer` release parsing, desktop link dispatch, and on-demand update checking.
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
 use std::cmp::Ordering;
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+use std::process::{Command, Stdio};
 #[cfg(not(target_arch = "wasm32"))]
 use std::{sync::mpsc, thread, time::Duration};
 
+use eframe::egui;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 use serde_json::Value;
 
-/// Canonical GitHub repository URL.
+/// Canonical GitHub repository URL sourced from `Cargo.toml`.
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) const REPOSITORY_URL: &str = "https://github.com/LesserLasagna/Crust";
+pub(crate) const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
 
 /// Canonical GitHub Releases URL.
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) const RELEASES_URL: &str = "https://github.com/LesserLasagna/Crust/releases";
+pub(crate) const RELEASES_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
 
 /// Canonical GitHub Wiki URL.
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) const WIKI_URL: &str = "https://github.com/LesserLasagna/Crust/wiki";
+pub(crate) const WIKI_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/wiki");
+
+const REPOSITORY_PATH_PREFIX: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/");
+#[cfg(any(not(target_arch = "wasm32"), test))]
+const RELEASES_PATH_PREFIX: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/");
 
 /// GitHub Releases API endpoint queried strictly on explicit user request on desktop.
 #[cfg(not(target_arch = "wasm32"))]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) const LATEST_RELEASE_API_URL: &str =
+const LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/LesserLasagna/Crust/releases/latest";
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -45,6 +48,23 @@ const MAX_NOTES_LINES: usize = 6;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 const MAX_NOTES_CHARS: usize = 360;
 
+/// Returns the running release `SemVer` string, preferring build-time `CRUST_RELEASE_TAG`
+/// when packaged in CI and falling back to `CARGO_PKG_VERSION`.
+#[must_use]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn running_version() -> &'static str {
+    let raw = option_env!("CRUST_RELEASE_TAG")
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    raw.strip_prefix('v')
+        .or_else(|| raw.strip_prefix('V'))
+        .unwrap_or(raw)
+}
+
 /// Static build metadata and documentation URLs shown in `Help -> About Crust`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
@@ -52,7 +72,7 @@ const MAX_NOTES_CHARS: usize = 360;
     reason = "binary crate enforces rustc unreachable_pub"
 )]
 pub(crate) struct AppMetadata {
-    /// Crate version from `CARGO_PKG_VERSION`.
+    /// Running version (`CRUST_RELEASE_TAG` without leading `v`, or `CARGO_PKG_VERSION`).
     pub(crate) version: &'static str,
     /// SPDX license identifier from `CARGO_PKG_LICENSE`.
     pub(crate) license: &'static str,
@@ -76,7 +96,7 @@ impl AppMetadata {
         let target = format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH);
 
         Self {
-            version: env!("CARGO_PKG_VERSION"),
+            version: running_version(),
             license: env!("CARGO_PKG_LICENSE"),
             target,
             repository_url: REPOSITORY_URL,
@@ -86,22 +106,75 @@ impl AppMetadata {
     }
 }
 
-/// Non-blocking status of an explicit on-demand update check.
+/// Validates that `url` targets the canonical repository host without control characters.
+fn is_allowed_external_url(url: &str) -> bool {
+    let is_repo_target = url == REPOSITORY_URL || url.starts_with(REPOSITORY_PATH_PREFIX);
+    is_repo_target && !url.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+}
+
+/// Computes the desktop URL-opener executable and argv without shell interpolation.
+#[cfg(not(target_arch = "wasm32"))]
+fn desktop_browser_command(url: &str) -> (&'static str, Vec<&str>) {
+    #[cfg(target_os = "macos")]
+    {
+        ("open", vec![url])
+    }
+    #[cfg(target_os = "windows")]
+    {
+        ("cmd", vec!["/C", "start", "", url])
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        ("xdg-open", vec![url])
+    }
+}
+
+/// Opens a validated repository/releases/wiki URL in the browser.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn open_external_url(ctx: &egui::Context, url: &str) -> bool {
+    if !is_allowed_external_url(url) {
+        return false;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        ctx.open_url(egui::OpenUrl::new_tab(url));
+        true
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = ctx;
+        let (program, args) = desktop_browser_command(url);
+        #[cfg(not(test))]
+        {
+            Command::new(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok()
+        }
+        #[cfg(test)]
+        {
+            let _ = (program, args);
+            true
+        }
+    }
+}
+
+/// Settled result of an explicit on-demand update check.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
 pub(crate) enum UpdateCheckState {
-    /// No check requested yet in this session.
+    /// No completed check in this session yet.
     #[default]
     Idle,
-    /// Desktop background worker query is currently in flight.
-    #[cfg_attr(
-        all(target_arch = "wasm32", not(test)),
-        expect(dead_code, reason = "desktop update worker state; shared UI enum")
-    )]
-    Checking,
     /// Running version is up to date with (or newer than) the latest GitHub release.
     #[cfg_attr(
         all(target_arch = "wasm32", not(test)),
@@ -138,10 +211,7 @@ pub(crate) enum UpdateCheckState {
             reason = "wasm32 zero-network state rendered in browser builds and desktop tests"
         )
     )]
-    WebManaged {
-        current: String,
-        releases_url: String,
-    },
+    WebManaged,
 }
 
 /// `SemVer` 2.0.0 version representation ignoring `+build` metadata during comparison.
@@ -215,6 +285,14 @@ impl PartialOrd for SemVer {
 }
 
 #[cfg(any(not(target_arch = "wasm32"), test))]
+fn is_valid_semver_ident(ident: &str) -> bool {
+    !ident.is_empty()
+        && ident
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
 impl SemVer {
     fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
@@ -222,9 +300,20 @@ impl SemVer {
             .strip_prefix('v')
             .or_else(|| trimmed.strip_prefix('V'))
             .unwrap_or(trimmed);
-        let without_build = without_v
-            .split_once('+')
-            .map_or(without_v, |(before, _)| before);
+        let (without_build, build_opt) = match without_v.split_once('+') {
+            Some((_, "")) => return Err(format!("empty build metadata in version `{trimmed}`")),
+            Some((before, build)) => (before, Some(build)),
+            None => (without_v, None),
+        };
+        if let Some(build) = build_opt {
+            for ident in build.split('.') {
+                if !is_valid_semver_ident(ident) {
+                    return Err(format!(
+                        "invalid build metadata identifier `{ident}` in `{trimmed}`"
+                    ));
+                }
+            }
+        }
         let (core, pre_opt) = match without_build.split_once('-') {
             Some((core, pre)) if !pre.is_empty() => (core, Some(pre)),
             Some(_) => return Err(format!("empty prerelease suffix in version `{trimmed}`")),
@@ -252,11 +341,7 @@ impl SemVer {
         let mut prerelease = Vec::new();
         if let Some(pre) = pre_opt {
             for ident in pre.split('.') {
-                if ident.is_empty()
-                    || !ident
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
-                {
+                if !is_valid_semver_ident(ident) {
                     return Err(format!(
                         "invalid prerelease identifier `{ident}` in `{trimmed}`"
                     ));
@@ -326,8 +411,8 @@ fn parse_numeric_component(part: &str, full: &str) -> Result<u64, String> {
 fn sanitize_release_url(raw: Option<&str>) -> String {
     match raw.map(str::trim) {
         Some(url)
-            if url.starts_with("https://github.com/LesserLasagna/Crust/releases/")
-                && !url.chars().any(char::is_control) =>
+            if url.starts_with(RELEASES_PATH_PREFIX)
+                && !url.chars().any(|ch| ch.is_control() || ch.is_whitespace()) =>
         {
             url.to_owned()
         }
@@ -411,18 +496,13 @@ pub(crate) fn parse_latest_release_json(
     }
 }
 
-/// Fetches release metadata synchronously from `url` with a bounded timeout and response size.
+/// Fetches release metadata synchronously using `agent` with a bounded response size.
 #[cfg(not(target_arch = "wasm32"))]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) fn fetch_latest_release_from(url: &str, current_version: &str) -> UpdateCheckState {
-    let agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(5)))
-        .max_redirects(3)
-        .build()
-        .new_agent();
+fn fetch_latest_release_with_agent(
+    agent: &ureq::Agent,
+    url: &str,
+    current_version: &str,
+) -> UpdateCheckState {
     let user_agent = format!("crust/{current_version}");
     let response = match agent
         .get(url)
@@ -464,8 +544,13 @@ pub(crate) fn spawn_update_check(ctx: egui::Context) -> mpsc::Receiver<UpdateChe
     let spawn_result = thread::Builder::new()
         .name("crust-update-check".to_owned())
         .spawn(move || {
+            let agent = ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(5)))
+                .max_redirects(3)
+                .build()
+                .new_agent();
             let outcome =
-                fetch_latest_release_from(LATEST_RELEASE_API_URL, env!("CARGO_PKG_VERSION"));
+                fetch_latest_release_with_agent(&agent, LATEST_RELEASE_API_URL, running_version());
             let _ = sender.send(outcome);
             ctx.request_repaint();
         });
@@ -500,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn semver_rejects_invalid_inputs() {
+    fn semver_rejects_invalid_inputs_and_malformed_build_metadata() {
         assert!(SemVer::parse("").is_err());
         assert!(SemVer::parse("01.0.0").is_err());
         assert!(SemVer::parse("1.2").is_err());
@@ -508,6 +593,33 @@ mod tests {
         assert!(SemVer::parse("1.2.3-").is_err());
         assert!(SemVer::parse("1.2.3-01").is_err());
         assert!(SemVer::parse("1.2.3-bad!").is_err());
+        assert!(SemVer::parse("v0.2.0+").is_err());
+        assert!(SemVer::parse("v0.2.0+ci..42").is_err());
+        assert!(SemVer::parse("v0.2.0+bad!").is_err());
+        assert!(SemVer::parse("v0.2.0+build.42-rc.1").is_ok());
+    }
+
+    #[test]
+    fn parse_release_json_detects_continuous_prerelease_updates() {
+        let newer_prerelease = serde_json::json!({
+            "tag_name": "v0.1.0-main.43.g1234567",
+            "html_url": "https://github.com/LesserLasagna/Crust/releases/tag/v0.1.0-main.43.g1234567"
+        })
+        .to_string();
+        assert!(matches!(
+            parse_latest_release_json("0.1.0-main.42.gabcdef1", &newer_prerelease).unwrap(),
+            UpdateCheckState::UpdateAvailable { latest, .. } if latest == "0.1.0-main.43.g1234567"
+        ));
+
+        let stable_release = serde_json::json!({
+            "tag_name": "v0.1.0",
+            "html_url": "https://github.com/LesserLasagna/Crust/releases/tag/v0.1.0"
+        })
+        .to_string();
+        assert!(matches!(
+            parse_latest_release_json("0.1.0-main.42.gabcdef1", &stable_release).unwrap(),
+            UpdateCheckState::UpdateAvailable { latest, .. } if latest == "0.1.0"
+        ));
     }
 
     #[test]
@@ -576,14 +688,32 @@ mod tests {
     }
 
     #[test]
-    fn app_metadata_contains_expected_urls() {
+    fn app_metadata_and_external_url_validation_match_contract() {
         let meta = AppMetadata::current();
-        assert_eq!(meta.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(meta.version, running_version());
         assert_eq!(meta.license, env!("CARGO_PKG_LICENSE"));
         assert!(!meta.target.is_empty());
         assert_eq!(meta.wiki_url, WIKI_URL);
         assert_eq!(meta.releases_url, RELEASES_URL);
         assert_eq!(meta.repository_url, REPOSITORY_URL);
+
+        let ctx = egui::Context::default();
+        assert!(open_external_url(&ctx, WIKI_URL));
+        assert!(open_external_url(&ctx, RELEASES_URL));
+        assert!(open_external_url(&ctx, REPOSITORY_URL));
+        assert!(!open_external_url(
+            &ctx,
+            "https://github.com/LesserLasagna/Crust.evil"
+        ));
+        assert!(!open_external_url(&ctx, "https://evil.example.test/"));
+        assert!(!open_external_url(
+            &ctx,
+            "https://github.com/LesserLasagna/Crust/wiki\n"
+        ));
+        assert!(!open_external_url(
+            &ctx,
+            " https://github.com/LesserLasagna/Crust/wiki"
+        ));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -610,18 +740,24 @@ mod tests {
             format!("http://{addr}/releases/latest")
         }
 
+        let agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .proxy(None)
+            .build()
+            .new_agent();
+
         let update_url = serve_once(
             "200 OK",
             r#"{"tag_name":"v0.9.0","name":"v0.9.0","html_url":"https://github.com/LesserLasagna/Crust/releases/tag/v0.9.0"}"#.to_owned(),
         );
         assert!(matches!(
-            fetch_latest_release_from(&update_url, "0.1.0"),
+            fetch_latest_release_with_agent(&agent, &update_url, "0.1.0"),
             UpdateCheckState::UpdateAvailable { latest, .. } if latest == "0.9.0"
         ));
 
         let err_url = serve_once("500 Internal Server Error", "{}".to_owned());
         assert!(matches!(
-            fetch_latest_release_from(&err_url, "0.1.0"),
+            fetch_latest_release_with_agent(&agent, &err_url, "0.1.0"),
             UpdateCheckState::Error(_)
         ));
     }

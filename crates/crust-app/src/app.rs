@@ -835,7 +835,7 @@ impl PaintApp {
             });
     }
 
-    fn ui_modal_body(&mut self, ui: &mut egui::Ui, just_opened: bool) {
+    fn ui_modal_body(&mut self, ui: &mut egui::Ui, just_opened: bool) -> bool {
         match &mut self.state.modal {
             ActiveModal::ConfirmUnsaved { action } => {
                 let prompt = match action {
@@ -890,13 +890,14 @@ impl PaintApp {
                 }
             }
             ActiveModal::About => {
-                Self::ui_about_modal_body(ui);
+                return Self::ui_about_modal_body(ui);
             }
             ActiveModal::CheckUpdates => {
-                self.ui_check_updates_modal_body(ui);
+                return self.ui_check_updates_modal_body(ui);
             }
             ActiveModal::None => {}
         }
+        false
     }
 
     fn ui_modal_buttons(&self, ui: &mut egui::Ui, enter_pressed: bool) -> ModalOutcome {
@@ -1006,8 +1007,8 @@ impl PaintApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                self.ui_modal_body(ui, just_opened);
-                outcome = self.ui_modal_buttons(ui, enter_pressed);
+                let body_acted = self.ui_modal_body(ui, just_opened);
+                outcome = self.ui_modal_buttons(ui, enter_pressed && !body_acted);
             });
 
         self.apply_modal_outcome(outcome);

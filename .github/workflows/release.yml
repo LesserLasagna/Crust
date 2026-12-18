@@ -40,6 +40,7 @@ jobs:
         env:
           GATE_SNAPSHOT: "1"
           KIT_DRIFT: strict
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           scripts/in-container --no-fetch scripts/kit-drift
           scripts/in-container just gate
@@ -48,7 +49,7 @@ jobs:
           scripts/test-release-health
           scripts/test-deploy-web
           scripts/test-build-wiki
-          scripts/in-container --no-fetch sh -c '
+          scripts/in-container --no-fetch env "CRUST_RELEASE_TAG=$RELEASE_TAG" sh -c '
             cargo build --release -p crust-app --locked --offline &&
             mkdir -p /reports/release &&
             tar -C /cache/target/release -czf /reports/release/crust-linux-x86_64.tar.gz crust &&
