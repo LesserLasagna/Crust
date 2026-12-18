@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: Typed CLI-Backed MCP Tool Catalog
-`crust-mcp` SHALL register typed MCP tools for `health`, `state_get`, `crust_get_meta`, `crust_check_updates`, `canvas_new`, `canvas_open`, `canvas_save`, `canvas_resize`, `canvas_clear`, `canvas_png`, `draw_stroke`, `draw_shape`, `draw_fill`, `draw_text`, `draw_eyedropper`, `selection_set`, `selection_move`, `selection_commit`, `selection_cancel`, `selection_cut`, `selection_copy`, `selection_paste`, `selection_delete`, `selection_crop`, `transform_apply`, `history_undo`, `history_redo`, and `view_zoom`, translating every invocation to direct bounded argv execution of `crust-cli --json` and accepting an optional per-call `file` path for headless execution.
+`crust-mcp` SHALL register typed MCP tools across meta/state (`health`, `state_get`, `crust_get_meta`, `crust_check_updates`), `canvas_*` (`new`, `open`, `save`, `resize`, `clear`, `png`), `draw_*` (`stroke`, `shape`, `fill`, `text`, `eyedropper`), `selection_*` (`set`, `move`, `commit`, `cancel`, `cut`, `copy`, `paste`, `delete`, `crop`), `transform_apply`, `history_*` (`undo`, `redo`), and `view_zoom`, delegating via `crust-cli --json` with optional `file` target.
 
 #### Scenario: MCP tool call validates parameters and spawns bounded crust-cli argv
 - GIVEN an initialized `crust-mcp` stdio session

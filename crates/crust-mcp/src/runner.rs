@@ -82,21 +82,29 @@ impl SubprocessRunner {
     fn build_full_argv(&self, argv: &[String]) -> Vec<String> {
         let mut full = Vec::with_capacity(argv.len().saturating_add(8));
         let has_file_override = argv.iter().any(|arg| arg == "--file");
-        if !has_file_override && let Some(ref file) = self.config.default_file {
+        let skip_default_file = matches!(
+            argv.first().map(String::as_str),
+            Some("health" | "version" | "update" | "openapi")
+        );
+        let using_default_file =
+            !has_file_override && !skip_default_file && self.config.default_file.is_some();
+        if using_default_file && let Some(ref file) = self.config.default_file {
             full.push("--file".to_owned());
             full.push(file.clone());
         }
-        if let Some(ref session) = self.config.default_session {
-            full.push("--session".to_owned());
-            full.push(session.clone());
-        }
-        if let Some(ref url) = self.config.default_url {
-            full.push("--url".to_owned());
-            full.push(url.clone());
-        }
-        if let Some(ref token) = self.config.default_token {
-            full.push("--token".to_owned());
-            full.push(token.clone());
+        if !(has_file_override || using_default_file) {
+            if let Some(ref session) = self.config.default_session {
+                full.push("--session".to_owned());
+                full.push(session.clone());
+            }
+            if let Some(ref url) = self.config.default_url {
+                full.push("--url".to_owned());
+                full.push(url.clone());
+            }
+            if let Some(ref token) = self.config.default_token {
+                full.push("--token".to_owned());
+                full.push(token.clone());
+            }
         }
         full.extend(argv.iter().cloned());
         full
