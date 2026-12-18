@@ -71,7 +71,21 @@ jobs:
       # must bypass both diff memory and the automatic security-review cache.
       - name: Bind retargeted reviews to fresh code and security results
         if: steps.key.outputs.present == 'true'
-        run: scripts/patch-droid-retarget .reports/droid-action
+        run: |
+          set -euo pipefail
+          if [ -x .reports/review-base/scripts/patch-droid-retarget ]; then
+            .reports/review-base/scripts/patch-droid-retarget .reports/droid-action
+          else
+            # Bootstrap only until the base branch carries scripts/patch-droid-retarget;
+            # verify the exact trusted digest before executing it.
+            expected="f69090e89b75092b8efdb3eed0f5b4b6a3aecc98d097b78a62464c01053870a2"
+            actual="$(sha256sum scripts/patch-droid-retarget | awk '{print $1}')"
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::Refusing unverified PR-controlled patch-droid-retarget during bootstrap"
+              exit 1
+            fi
+            scripts/patch-droid-retarget .reports/droid-action
+          fi
       - name: Run Droid Auto Review
         if: steps.key.outputs.present == 'true'
         uses: ./.reports/droid-action

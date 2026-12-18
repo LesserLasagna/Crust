@@ -20,13 +20,17 @@ code and security review, including same-head base retargets. The workflow check
 out the pinned upstream action and applies a bounded compatibility patch because
 that release otherwise remembers only the head and can reuse an identical diff.
 The shared patch script (`scripts/patch-droid-retarget`) checks its source
-anchors and fails closed if they change. CI (`verify-droid-retarget` in
-[feature-pipeline.yml](../.github/workflows/feature-pipeline.yml)) resolves the
-pinned commit SHA from `droid-review.yml`, applies `scripts/patch-droid-retarget`,
-runs `node scripts/tests/check_droid_retarget.mjs`, and runs the upstream Bun
-test suite with a pinned Bun runtime so any pin or patch drift fails CI without
-secrets. You can also run the same two commands locally against a checkout of
-the pinned action.
+anchors and fails closed if they change. In `droid-review.yml`, the credentialed
+review job runs the helper from the trusted base checkout
+(`.reports/review-base/scripts/patch-droid-retarget`, with a SHA-256 pinned
+bootstrap only while the base branch lacks it). CI (`verify-droid-retarget` in
+[feature-pipeline.yml](../.github/workflows/feature-pipeline.yml)) checks out
+the same pinned commit SHA (verified against `droid-review.yml` via
+`scripts/patch-droid-retarget --print-pin`), applies
+`scripts/patch-droid-retarget`, runs `node scripts/tests/check_droid_retarget.mjs`,
+and runs the upstream Bun test suite with a pinned Bun runtime so any pin or
+patch drift fails CI without secrets. You can also run the same two commands
+locally against a checkout of the pinned action.
 
 For an additional manual pass,
 comment `@droid review` on the pull request (contributors without repository

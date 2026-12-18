@@ -43,19 +43,22 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Resolve pinned review action commit
-        id: pin
-        run: |
-          set -euo pipefail
-          sha="$(scripts/patch-droid-retarget --print-pin .github/workflows/droid-review.yml)"
-          printf 'sha=%s\n' "$sha" >>"$GITHUB_OUTPUT"
       - name: Checkout pinned review action
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Factory-AI/droid-action
-          ref: ${{ steps.pin.outputs.sha }}
+          ref: 035954f0d86a72304d87a75a8625aa34699e1274 # v14
           path: .reports/droid-action
           persist-credentials: false
+      - name: Verify action checkout matches droid-review.yml pin
+        run: |
+          set -euo pipefail
+          expected="$(scripts/patch-droid-retarget --print-pin)"
+          actual="$(git -C .reports/droid-action rev-parse HEAD)"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::verify-droid-retarget checked out $actual, but droid-review.yml pins $expected"
+            exit 1
+          fi
       - name: Apply shared retarget compatibility patch
         run: scripts/patch-droid-retarget .reports/droid-action
       - name: Setup Node.js
