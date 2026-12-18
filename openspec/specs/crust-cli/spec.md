@@ -12,7 +12,7 @@ Defines Crust's full-featured CLI (`crust-cli`) providing complete scriptable pa
 ## Requirements
 
 ### Requirement: Full-Coverage CLI Command Tree and JSON Output
-`crust-cli` SHALL expose `canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`, and `openapi` subcommands providing full feature parity with `crust-app`, supporting `--json` structured output and deterministic exit codes (`0` ok, `1` runtime/API error, `2` usage/validation error).
+`crust-cli` SHALL expose `health`, `state`, `canvas`, `draw`, `select`, `transform`, `history`, `view`, and `openapi` subcommands providing full feature parity with `crust-app`, supporting `--json` structured output and deterministic exit codes (`0` ok, `1` runtime/API error, `2` usage/validation error).
 
 #### Scenario: Subcommands emit machine-readable JSON and deterministic exit codes
 - GIVEN `crust-cli` invoked with valid arguments vs malformed flags or invalid coordinates
