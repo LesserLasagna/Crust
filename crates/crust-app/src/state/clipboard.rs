@@ -47,15 +47,22 @@ impl PaintAppState {
     /// Pastes an image from the OS clipboard (falling back to the in-app clipboard)
     /// as a floating selection at `(0, 0)`, auto-expanding the canvas within limits.
     pub(crate) fn paste_selection(&mut self) {
+        let _ = self.paste_selection_checked(None);
+    }
+
+    /// Pastes an image from the OS or in-app clipboard at `at` (default `(0, 0)`),
+    /// returning an error message if no image is available or limits are exceeded.
+    pub(crate) fn paste_selection_checked(&mut self, at: Option<Point>) -> Result<(), String> {
+        let origin = at.unwrap_or_else(|| Point::new(0, 0));
         let Some(patch) = self.resolve_paste_patch() else {
-            return;
+            return Err(self.status_message.clone());
         };
 
         let projected_w = self.canvas.width().max(patch.width());
         let projected_h = self.canvas.height().max(patch.height());
         if let Err(msg) = validate_canvas_budget(projected_w, projected_h, self.max_texture_side) {
             msg.clone_into(&mut self.status_message);
-            return;
+            return Err(msg.to_owned());
         }
 
         self.confirm_text_entry();
@@ -69,8 +76,9 @@ impl PaintAppState {
             let new_w = self.canvas.width().max(patch.width());
             let new_h = self.canvas.height().max(patch.height());
             if let Err(err) = self.canvas.resize(new_w, new_h, self.secondary_color) {
-                self.status_message = format!("Paste failed: {err}");
-                return;
+                let msg = format!("Paste failed: {err}");
+                self.status_message.clone_from(&msg);
+                return Err(msg);
             }
             Some(before)
         } else {
@@ -78,19 +86,29 @@ impl PaintAppState {
         };
 
         let Ok(pw) = i32::try_from(patch.width()) else {
-            return;
+            return Err("Pasted image width overflows coordinate bounds".to_owned());
         };
         let Ok(ph) = i32::try_from(patch.height()) else {
-            return;
+            return Err("Pasted image height overflows coordinate bounds".to_owned());
         };
-        let Some(bounds) = SelectionRect::from_points_clamped(
-            Point::new(0, 0),
-            Point::new(pw - 1, ph - 1),
+        let bounds = SelectionRect::from_points_clamped(
+            origin,
+            Point::new(
+                origin.x.saturating_add(pw.saturating_sub(1)),
+                origin.y.saturating_add(ph.saturating_sub(1)),
+            ),
             self.canvas.width(),
             self.canvas.height(),
-        ) else {
-            return;
-        };
+        )
+        .or_else(|| {
+            SelectionRect::new(
+                0,
+                0,
+                self.canvas.width().min(patch.width()),
+                self.canvas.height().min(patch.height()),
+            )
+        })
+        .ok_or_else(|| "Unable to compute selection bounds for pasted image".to_owned())?;
 
         self.tool = Tool::Select;
         self.selection = Some(ActiveSelection {
@@ -98,11 +116,12 @@ impl PaintAppState {
             floating: Some(FloatingSelection {
                 origin_snapshot,
                 patch,
-                offset: Point::new(0, 0),
+                offset: origin,
             }),
         });
         self.texture_dirty = true;
         "Pasted selection".clone_into(&mut self.status_message);
+        Ok(())
     }
 
     fn copy_to_clipboards(&mut self) -> bool {
