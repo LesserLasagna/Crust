@@ -30,9 +30,11 @@ This directory defines Crust's software factory according to the
   blocks on `orphaned-volumes` when an interrupted run left unused per-run
   `crust-factory-cargo-*`/`crust-factory-target-*` cache volumes behind;
   `python3 scripts/factory-volumes list [--owner <run>] [VOLUME ...]` reports
-  them and `python3 scripts/factory-volumes cleanup [--owner <run>] [VOLUME ...]`
-  removes only matching unused local factory-named volumes without `--force`,
-  never touching in-use, unselected, cluster, or unrecognized ones.
+  them and `python3 scripts/factory-volumes cleanup [--owner <run>] [--release-abandoned-lease] [VOLUME ...]`
+  removes only matching unused local factory-named volumes without `--force`
+  (with `--release-abandoned-lease` explicitly releasing exited fetch-lease
+  containers for the named `--owner` after a hard kill), never touching in-use,
+  unselected, cluster, or unrecognized ones.
 - `runners/rust-devcontainer.yaml` — Pinned container execution environment
   matching `.devcontainer/compose.yaml`.
 - `workers/` — Role definitions (`foreman`, `architect`, `implementer`,

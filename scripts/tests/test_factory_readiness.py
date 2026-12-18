@@ -80,7 +80,7 @@ if args[:1] == ['ps']:
     for cid in fb.list_containers(root, args):
         print(cid)
     sys.exit(0)
-if args[:2] == ['rm', '--force']:
+if args[:1] == ['rm']:
     sys.exit(fb.remove_containers(root, args))
 if '--name' in args and args[args.index('--name')+1].startswith('crust-factory-broker-probe-'):
     if mode == 'probe-fail':
@@ -282,13 +282,15 @@ sys.exit(99)
         vol2 = "crust-factory-target-" + "4" * 32
         (self.bin / "volumes.json").write_text(json.dumps({vol1: {}, vol2: {}}))
         (self.bin / "volume-rm-pause.json").write_text(json.dumps({
-            "target": vol1, "ready": "rm-ready.pid", "timeout": 10.0,
+            "target": vol1, "ready": "rm-ready.pid", "abort": "rm-abort", "timeout": 10.0,
         }))
         proc = subprocess.Popen(
             ["python3", "-B", str(ROOT / "scripts/factory-volumes"), "cleanup"],
             env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True,
         )
+        child_pid = None
+        verified_reaped = False
         try:
             ready = self.bin / "rm-ready.pid"
             deadline = time.monotonic() + 5.0
@@ -299,7 +301,20 @@ sys.exit(99)
             proc.send_signal(signal.SIGTERM)
             proc.communicate(timeout=5)
             self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
+            # Child Docker process was stopped and reaped by CLI cancellation (before any abort marker).
+            kill_deadline = time.monotonic() + 2.0
+            while time.monotonic() < kill_deadline:
+                try:
+                    os.kill(child_pid, 0)
+                    time.sleep(0.02)
+                except ProcessLookupError:
+                    verified_reaped = True
+                    break
+            self.assertTrue(verified_reaped, "docker volume rm child remained alive after CLI SIGTERM")
         finally:
+            if not verified_reaped:
+                # Ownership-safe abort marker stops any detached fake Docker without signaling a raw PID.
+                (self.bin / "rm-abort").write_text("1")
             if proc.poll() is None:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -310,16 +325,6 @@ sys.exit(99)
                 proc.stdout.close()
             if proc.stderr:
                 proc.stderr.close()
-        # Child Docker process was reaped and no second removal ever began.
-        kill_deadline = time.monotonic() + 2.0
-        while time.monotonic() < kill_deadline:
-            try:
-                os.kill(child_pid, 0)
-                time.sleep(0.02)
-            except ProcessLookupError:
-                break
-        with self.assertRaises(ProcessLookupError):
-            os.kill(child_pid, 0)
         calls = [json.loads(line) for line in (self.bin / "volume-rm-calls.jsonl").read_text().splitlines()]
         self.assertEqual([c["targets"] for c in calls], [[vol1]])
         self.assertIn(vol2, json.loads((self.bin / "volumes.json").read_text()))
@@ -370,7 +375,8 @@ if args[:1] == ['compose']:
             sys.exit(42)
         vols[target] = {{}}
         fb.save_map(root / 'volumes.json', vols)
-        print('gate-attached-with-populated-cache')
+        payload = sys.stdin.read()
+        print(f'gate-attached-with-populated-cache:{{payload}}')
         sys.exit(0)
 if args[:2] == ['volume', 'ls']:
     sys.exit(fb.handle_volume_ls(root, args))
@@ -397,7 +403,7 @@ sys.exit(99)
         run_env.pop("RUST_DEVCONTAINER", None)
         proc = subprocess.Popen(
             [str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "true"],
-            env=run_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=run_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True,
         )
         try:
@@ -415,9 +421,9 @@ sys.exit(99)
             vols = json.loads((self.bin / "volumes.json").read_text())
             self.assertTrue(vols.get(cargo_vol, {}).get("populated"))
             (self.bin / "gate-go").write_text("1")
-            out, err = proc.communicate(timeout=10)
+            out, err = proc.communicate(input="caller-stdin-payload", timeout=10)
             self.assertEqual(proc.returncode, 0, out + err)
-            self.assertIn("gate-attached-with-populated-cache", out)
+            self.assertIn("gate-attached-with-populated-cache:caller-stdin-payload", out)
             # EXIT trap removed the fetch lease container after gate completed.
             self.assertEqual(json.loads((self.bin / "containers.json").read_text()), {})
         finally:
@@ -460,12 +466,17 @@ if args[:1] == ['compose']:
             ctrs['b' * 12] = {{'name': name, 'label': label, 'networks': [], 'volumes': [os.environ['RDC_CARGO_HOME_VOLUME']]}}
             fb.save_map(root / 'containers.json', ctrs)
             sys.exit(0)
-        # Gate child records its PID and waits until terminated by the launcher's forwarded SIGTERM.
-        signal.signal(signal.SIGTERM, lambda _n, _f: sys.exit(143))
+        # Gate child acknowledges 1st SIGTERM and stays alive so a 2nd PID-directed SIGTERM
+        # proves repeated-signal handling escalates and reaps the child before releasing the lease.
+        def on_term(_n, _f):
+            (root / 'term-seen').write_text('1')
+        signal.signal(signal.SIGTERM, on_term)
         (root / 'gate-child.pid').write_text(str(os.getpid()))
-        time.sleep(15)
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            time.sleep(0.05)
         sys.exit(0)
-if args[:2] == ['rm', '--force']:
+if args[:1] == ['rm']:
     sys.exit(fb.remove_containers(root, args))
 sys.exit(99)
 """)
@@ -492,7 +503,14 @@ sys.exit(99)
                 time.sleep(0.02)
             self.assertTrue(pid_file.exists(), "owner-scoped gate child did not start")
             gate_pid = int(pid_file.read_text().strip())
-            # Send SIGTERM only to the launcher PID, not the whole process group.
+            # 1st SIGTERM to launcher PID is forwarded; child traps it and stays alive.
+            proc.send_signal(signal.SIGTERM)
+            term_seen = self.bin / "term-seen"
+            t_deadline = time.monotonic() + 5.0
+            while not term_seen.exists() and time.monotonic() < t_deadline:
+                time.sleep(0.02)
+            self.assertTrue(term_seen.exists(), "gate child did not receive forwarded 1st SIGTERM")
+            # 2nd SIGTERM to launcher PID escalates and reaps the child without abandoning it.
             proc.send_signal(signal.SIGTERM)
             proc.communicate(timeout=5)
             self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
@@ -519,6 +537,67 @@ sys.exit(99)
             os.kill(gate_pid, 0)
         # Fetch lease container was removed during signal teardown.
         self.assertEqual(json.loads((self.bin / "containers.json").read_text()), {})
+
+    def uses_explicit_owner_scoped_recovery_for_abandoned_fetch_leases(self):
+        from factorylib.quality import remove_owned_containers
+        owner_dead = "5" * 32
+        owner_live = "6" * 32
+        dead_cargo = f"crust-factory-cargo-{owner_dead}"
+        live_cargo = f"crust-factory-cargo-{owner_live}"
+        # remove_owned_containers reuses OWNER_HEX_PATTERN strictly.
+        for bad in ("", "short", "5" * 31, "5" * 33, "A" * 32, "g" * 32):
+            with self.assertRaisesRegex(ValueError, "invalid owned-container cleanup identity"):
+                remove_owned_containers(str(self.bin / "docker"), bad, env=self.env)
+
+        (self.bin / "volumes.json").write_text(json.dumps({dead_cargo: {}, live_cargo: {}}))
+        (self.bin / "containers.json").write_text(json.dumps({
+            "1" * 12: {
+                "name": f"crust-fetch-lease-{owner_dead}-99999",
+                "label": f"crust.factory.run={owner_dead}",
+                "status": "exited",
+                "networks": [],
+                "volumes": [dead_cargo],
+            },
+            "2" * 12: {
+                "name": f"crust-fetch-lease-{owner_live}-88888",
+                "label": f"crust.factory.run={owner_live}",
+                "status": "exited",
+                "networks": [],
+                "volumes": [live_cargo],
+            },
+            "3" * 12: {
+                "name": f"crust-fetch-lease-{owner_dead}-77777",
+                "label": f"crust.factory.run={owner_dead}",
+                "status": "running",
+                "networks": [],
+                "volumes": [],
+            },
+        }))
+        # Without --release-abandoned-lease, exited fetch leases protect live fetch-to-gate caches.
+        plain = self.factory_volumes("cleanup", "--owner", owner_dead)
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        self.assertIn("no unused", plain.stdout)
+        self.assertIn(dead_cargo, json.loads((self.bin / "volumes.json").read_text()))
+
+        # --release-abandoned-lease requires cleanup + --owner.
+        missing_owner = self.factory_volumes("cleanup", "--release-abandoned-lease")
+        self.assertEqual(missing_owner.returncode, 1)
+        wrong_action = self.factory_volumes("list", "--owner", owner_dead, "--release-abandoned-lease")
+        self.assertEqual(wrong_action.returncode, 1)
+
+        # Explicit owner-scoped recovery releases only owner_dead's exited lease and cleans dead_cargo,
+        # preserving owner_live's lease/cache and any running container.
+        recovered = self.factory_volumes("cleanup", "--owner", owner_dead, "--release-abandoned-lease")
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertIn(f"released crust-fetch-lease-{owner_dead}-99999", recovered.stdout)
+        self.assertIn(f"removed {dead_cargo}", recovered.stdout)
+        vols = json.loads((self.bin / "volumes.json").read_text())
+        self.assertNotIn(dead_cargo, vols)
+        self.assertIn(live_cargo, vols)
+        ctrs = json.loads((self.bin / "containers.json").read_text())
+        self.assertNotIn("1" * 12, ctrs)
+        self.assertIn("2" * 12, ctrs)
+        self.assertIn("3" * 12, ctrs)
 
     def blocks_an_explicit_openspec_override_that_does_not_resolve(self):
         self.write_fake_docker(allow_image_inspect=True)

@@ -162,10 +162,9 @@ def orphaned_volumes(report, contract, budget=None, env=None):
                    "Inspect Docker volume state; do not remove volumes outside the factory naming scope.")
         return
     if orphans:
-        ordered = sorted(orphans)
-        remediation = "Remove exactly these with: scripts/factory-volumes cleanup " + " ".join(ordered)
+        remediation = "Remove exactly these with: scripts/factory-volumes cleanup " + " ".join(orphans)
         report.add("orphaned-volumes", "blocked",
-                   "Unused per-run factory cache volumes remain: " + ", ".join(ordered) + ".",
+                   "Unused per-run factory cache volumes remain: " + ", ".join(orphans) + ".",
                    remediation)
     else:
         report.add("orphaned-volumes", "passed", "No unused per-run factory cache volumes remain.")
