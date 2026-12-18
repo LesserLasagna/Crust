@@ -115,6 +115,7 @@ cleanup_fetch_lease() {
   if [ "$escalated" = 1 ]; then
     kill -s KILL "$active_child" 2>/dev/null || true
   fi
+  local lease_pid=$active_child
   # Bound lease removal without polling zombies: kill -0 stays true on an unreaped child.
   (
     spid=""
@@ -122,19 +123,16 @@ cleanup_fetch_lease() {
     sleep 15 &
     spid=$!
     wait "$spid" 2>/dev/null || exit 0
-    kill -s KILL "$active_child" 2>/dev/null || true
+    kill -s KILL "$lease_pid" 2>/dev/null || true
   ) </dev/null >/dev/null 2>&1 &
   local watchdog=$!
-  while kill -0 "$active_child" 2>/dev/null; do
-    wait "$active_child" 2>/dev/null || true
-    if [ "$escalated" = 1 ]; then
-      kill -s KILL "$active_child" 2>/dev/null || true
-    fi
+  while kill -0 "$lease_pid" 2>/dev/null; do
+    wait "$lease_pid" 2>/dev/null || true
   done
+  wait "$lease_pid" 2>/dev/null || true
+  active_child=""
   kill "$watchdog" 2>/dev/null || true
   wait "$watchdog" 2>/dev/null || true
-  wait "$active_child" 2>/dev/null || true
-  active_child=""
 }
 forward_signal() {
   local sig=$1 code=$2
