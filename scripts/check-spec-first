@@ -69,11 +69,14 @@ CROSS_IMPACT_RE = re.compile(r"^##\s+Cross-Spec Impact(?:\s+#+)?\s*$")
 SURFACE_PARITY_RE = re.compile(r"^##\s+Surface Parity(?:\s+#+)?\s*$")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 GUI_SURFACE_RE = re.compile(r"\b(?:crust-app|gui|desktop)\b", re.IGNORECASE)
+WASM_SURFACE_RE = re.compile(
+    r"\b(?:wasm|wasm32|webassembly|browser|web)\b", re.IGNORECASE
+)
 CLI_MCP_SURFACE_RE = re.compile(
     r"\b(?:crust-cli|crust-api|crust-mcp|cli|openapi|mcp)\b", re.IGNORECASE
 )
 PARITY_EXCEPTION_RE = re.compile(
-    r"^(?:[-*]\s+)?(?:gui-only|cli-only|api-only|mcp-only|internal-only)\s*:\s*\S+",
+    r"^(?:[-*]\s+)?(?:gui-only|web-only|desktop-only|cli-only|api-only|mcp-only|internal-only)\s*:\s*\S+",
     re.IGNORECASE | re.MULTILINE,
 )
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
@@ -229,12 +232,15 @@ def extract_section_body(path: pathlib.Path, heading_re: re.Pattern[str]) -> str
     return "\n".join(s.strip() for s in cleaned.splitlines() if s.strip())
 
 
-def has_valid_surface_parity(body: str) -> bool:
+def has_valid_surface_parity(body: str, require_wasm: bool = False) -> bool:
     if not body:
         return False
     if PARITY_EXCEPTION_RE.search(body):
         return True
-    return bool(GUI_SURFACE_RE.search(body) and CLI_MCP_SURFACE_RE.search(body))
+    has_gui_cli = bool(GUI_SURFACE_RE.search(body) and CLI_MCP_SURFACE_RE.search(body))
+    if not require_wasm:
+        return has_gui_cli
+    return bool(has_gui_cli and WASM_SURFACE_RE.search(body))
 
 
 def _resolve_json_pointer(doc: object, pointer: str) -> bool:
@@ -471,9 +477,9 @@ def validate_active_changes(
             extract_section_body(cdir / artifact, SURFACE_PARITY_RE)
             for artifact in ("proposal.md", "design.md")
         ]
-        if not any(has_valid_surface_parity(b) for b in parity_bodies):
+        if not any(has_valid_surface_parity(b, require_wasm=True) for b in parity_bodies):
             errors.append(
-                f"{crel}: missing valid two-surface or justified exception '## Surface Parity' section in proposal.md or design.md"
+                f"{crel}: missing valid tri-surface (Desktop GUI, WebAssembly, CLI/OpenAPI/MCP) or justified exception '## Surface Parity' section in proposal.md or design.md"
             )
         delta_files = sorted((cdir / "specs").glob("*/spec.md"))
         effective_owners = dict(base_owners)
@@ -758,7 +764,7 @@ def run_pr_diff(root: pathlib.Path, base_ref: str, head_ref: str) -> int:
                     print(
                         f"check-spec-first: FAIL — {sp}: direct living-spec update requires a valid "
                         "'## Surface Parity' section mapping Desktop GUI and CLI/OpenAPI/MCP "
-                        "(or an explicit gui-only:/cli-only:/api-only:/mcp-only:/internal-only: exception)",
+                        "(plus WebAssembly on active changes, or an explicit gui-only:/web-only:/desktop-only:/cli-only:/api-only:/mcp-only:/internal-only: exception)",
                         file=sys.stderr,
                     )
                     return 1
