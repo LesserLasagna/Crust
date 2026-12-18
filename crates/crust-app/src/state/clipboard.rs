@@ -100,15 +100,7 @@ impl PaintAppState {
             self.canvas.width(),
             self.canvas.height(),
         )
-        .or_else(|| {
-            SelectionRect::new(
-                0,
-                0,
-                self.canvas.width().min(patch.width()),
-                self.canvas.height().min(patch.height()),
-            )
-        })
-        .ok_or_else(|| "Unable to compute selection bounds for pasted image".to_owned())?;
+        .ok_or_else(|| "Pasted selection does not intersect the canvas".to_owned())?;
 
         self.tool = Tool::Select;
         self.selection = Some(ActiveSelection {
