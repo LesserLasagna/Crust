@@ -51,20 +51,48 @@ class FactoryWorkerTests(unittest.TestCase):
         self.droid.chmod(0o755)
         self.docker = self.directory / "docker"
         self.docker.write_text("""#!/usr/bin/env python3
-import json, os, pathlib, subprocess, sys
+import json, os, pathlib, subprocess, sys, uuid
 root = pathlib.Path(__file__).parent
 args = sys.argv[1:]
+mode = (root/'mode').read_text() if (root/'mode').exists() else 'valid'
+cfile = root/'containers.json'
+nfile = root/'networks.json'
+def load_map(path):
+    return json.loads(path.read_text()) if path.exists() else {}
+def save_map(path, data):
+    path.write_text(json.dumps(data))
+def label_of(argv):
+    for i, a in enumerate(argv):
+        if a == '--label' and i + 1 < len(argv) and argv[i + 1].startswith('crust.factory.run='):
+            return argv[i + 1]
+    return ''
 if '--entrypoint' in args and args[args.index('--entrypoint')+1] == '/opt/droid':
     with (root/'probe-labels').open('a') as stream:
         stream.write(args[args.index('--label')+1]+'\\n')
     print('droid 0.0.0-fixture')
     sys.exit(0)
+if '--mount' in args and any('target=/pki' in a for a in args):
+    mounts = [args[i+1] for i, a in enumerate(args) if a == '--mount']
+    pki_mount = next(m for m in mounts if 'target=/pki' in m)
+    pki = pathlib.Path(pki_mount.split('source=', 1)[1].split(',', 1)[0])
+    (pki/'ca.pem').write_text('fake-ca-cert\\n')
+    (pki/'server.key').write_text('fake-server-key\\n')
+    (pki/'server.pem').write_text('fake-server-cert\\n')
+    sys.exit(0)
 if args and args[0] == 'ps':
+    flt = args[args.index('--filter')+1] if '--filter' in args else ''
+    lbl = flt[6:] if flt.startswith('label=') else ''
+    ctrs = load_map(cfile)
+    matched = [cid for cid, info in ctrs.items() if not lbl or info.get('label') == lbl]
+    for cid in matched:
+        print(cid)
     labels = root/'probe-labels'
-    if labels.exists() and args[args.index('--filter')+1][6:] in labels.read_text().splitlines():
-        sys.exit(0)
-    if (root/'cleanup-read-fail').exists(): sys.exit(1)
-    if (root/'owned-build').exists(): print((root/'owned-build').read_text())
+    known_probe = labels.exists() and lbl in labels.read_text().splitlines()
+    if not known_probe:
+        if (root/'cleanup-read-fail').exists():
+            sys.exit(1)
+        if (root/'owned-build').exists():
+            print((root/'owned-build').read_text())
     sys.exit(0)
 if args[:2] == ['volume', 'rm']:
     with (root/'cleanup-order').open('a') as stream:
@@ -72,30 +100,76 @@ if args[:2] == ['volume', 'rm']:
     with (root/'volume-calls.jsonl').open('a') as stream:
         stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
     sys.exit(1 if (root/'volume-cleanup-fail').exists() else 0)
-mode = (root/'mode').read_text() if (root/'mode').exists() else 'valid'
 if args[:2] == ['network', 'create']:
     with (root/'broker-calls.jsonl').open('a') as stream:
         stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
-    if '--label' in args:
+    lbl = label_of(args)
+    if lbl:
         with (root/'probe-labels').open('a') as stream:
-            stream.write(args[args.index('--label')+1]+'\\n')
-    sys.exit(1 if mode == 'broker-net-fail' else 0)
+            stream.write(lbl+'\\n')
+    if mode == 'broker-net-fail':
+        sys.exit(1)
+    nets = load_map(nfile)
+    nid = uuid.uuid4().hex[:12]
+    nets[nid] = {'name': args[-1], 'label': lbl}
+    save_map(nfile, nets)
+    print(nid)
+    sys.exit(0)
 if args[:2] == ['network', 'inspect']:
-    print('false' if mode == 'broker-not-internal' else 'true')
+    target = args[-1]
+    if target == 'bridge':
+        print(json.dumps([{'IPAM': {'Config': [{'Gateway': '172.17.0.1'}]}}]))
+    elif mode == 'broker-not-internal':
+        print(json.dumps([{'Internal': False, 'EnableIPv6': False, 'Options': {'com.docker.network.bridge.inhibit_ipv4': 'true'}, 'IPAM': {'Config': []}}]))
+    elif mode == 'broker-host-exposed':
+        print(json.dumps([{'Internal': True, 'EnableIPv6': False, 'Options': {}, 'IPAM': {'Config': []}}]))
+    elif mode == 'broker-has-gateway':
+        print(json.dumps([{'Internal': True, 'EnableIPv6': False, 'Options': {'com.docker.network.bridge.inhibit_ipv4': 'true'}, 'IPAM': {'Config': [{'Gateway': '172.25.0.1'}]}}]))
+    else:
+        print(json.dumps([{'Internal': True, 'EnableIPv6': False, 'Options': {'com.docker.network.bridge.inhibit_ipv4': 'true'}, 'IPAM': {'Config': [{'Subnet': '172.30.0.0/16'}]}}]))
+    sys.exit(0)
+if args[:2] == ['network', 'ls']:
+    flt = args[args.index('--filter')+1] if '--filter' in args else ''
+    lbl = flt[6:] if flt.startswith('label=') else ''
+    nets = load_map(nfile)
+    for nid, info in nets.items():
+        if not lbl or info.get('label') == lbl:
+            print(nid)
     sys.exit(0)
 if args[:2] == ['network', 'connect']:
     with (root/'broker-calls.jsonl').open('a') as stream:
         stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
+    net_name, cname = args[-2], args[-1]
+    ctrs = load_map(cfile)
+    for info in ctrs.values():
+        if info.get('name') == cname and net_name not in info['networks']:
+            info['networks'].append(net_name)
+    save_map(cfile, ctrs)
     sys.exit(0)
 if args[:2] == ['network', 'rm']:
     with (root/'broker-calls.jsonl').open('a') as stream:
         stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
-    sys.exit(1 if mode == 'broker-net-rm-fail' else 0)
+    if mode == 'broker-net-rm-fail':
+        sys.exit(1)
+    target = args[2]
+    nets = load_map(nfile)
+    nid = target if target in nets else next((k for k, v in nets.items() if v['name'] == target), None)
+    if nid is None:
+        sys.exit(1)
+    net_name = nets[nid]['name']
+    ctrs = load_map(cfile)
+    if any(net_name in info.get('networks', []) for info in ctrs.values()):
+        sys.stderr.write('network has active endpoints\\n')
+        sys.exit(1)
+    del nets[nid]
+    save_map(nfile, nets)
+    sys.exit(0)
 if args and args[0] == 'create':
     mounts = [args[i+1] for i,a in enumerate(args) if a == '--mount']
     state_mount = next((m for m in mounts if 'target=/run/factory-broker-state' in m), '')
     state_dir = state_mount.split('source=',1)[1].split(',',1)[0] if state_mount else ''
     cname = args[args.index('--name')+1]
+    lbl = label_of(args)
     (root/f'broker-state-{cname}').write_text(state_dir)
     with (root/'broker-calls.jsonl').open('a') as stream:
         stream.write(json.dumps({
@@ -104,7 +178,14 @@ if args and args[0] == 'create':
             'upstream_key':os.environ.get('FACTORY_API_KEY'),
             'session_token':os.environ.get('BROKER_SESSION_TOKEN'),
         })+'\\n')
-    sys.exit(1 if mode == 'broker-create-fail' else 0)
+    if mode == 'broker-create-fail':
+        sys.exit(1)
+    ctrs = load_map(cfile)
+    cid = uuid.uuid4().hex[:12]
+    ctrs[cid] = {'name': cname, 'label': lbl, 'networks': []}
+    save_map(cfile, ctrs)
+    print(cid)
+    sys.exit(0)
 if args and args[0] == 'start':
     with (root/'broker-calls.jsonl').open('a') as stream:
         stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
@@ -124,8 +205,14 @@ if args and args[0] == 'rm':
         stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
     if mode == 'cleanup-fail':
         sys.exit(1)
+    targets = [a for a in args[1:] if not a.startswith('-')]
+    ctrs = load_map(cfile)
+    for k in list(ctrs):
+        if k in targets or ctrs[k].get('name') in targets:
+            del ctrs[k]
+    save_map(cfile, ctrs)
     owned = root/'owned-build'
-    if owned.exists() and owned.read_text().strip() in args:
+    if owned.exists() and owned.read_text().strip() in targets:
         owned.unlink()
     sys.exit(0)
 mounts = [args[i+1] for i,a in enumerate(args) if a == '--mount']
@@ -360,7 +447,12 @@ if mode == 'leak-duplicate':
             path = Path(f"/proc/{pid}/stat")
             self.assertTrue(not path.exists() or path.read_text().split(") ", 1)[1][0] == "Z",
                             f"owned process {pid} is still running")
-        self.assertEqual(len((self.directory / "cleanup-calls.jsonl").read_text().splitlines()), 1)
+        cleanup_calls = list(map(json.loads, (self.directory / "cleanup-calls.jsonl").read_text().splitlines()))
+        self.assertEqual(len(cleanup_calls), 2)
+        self.assertTrue(any(c["argv"][2].startswith("crust-worker-") for c in cleanup_calls))
+        self.assertTrue(any(len(c["argv"][2]) == 12 for c in cleanup_calls))
+        self.assertEqual(json.loads((self.directory / "containers.json").read_text()), {})
+        self.assertEqual(json.loads((self.directory / "networks.json").read_text()), {})
 
     def isolates_untrusted_issue_content_and_returns_verified_artifacts(self):
         result = self.worker()
@@ -394,9 +486,15 @@ if mode == 'leak-duplicate':
         create_call = next(c for c in broker_calls if c["argv"][0] == "create")
         self.assertEqual(create_call["upstream_key"], "inference-test-value")
         self.assertEqual(create_call["session_token"], record["worker_api_key"])
-        self.assertTrue(any(c["argv"][:3] == ["network", "create", "--internal"] and worker_net in c["argv"]
+        self.assertTrue(any(c["argv"][:3] == ["network", "create", "--internal"]
+                            and "com.docker.network.bridge.inhibit_ipv4=true" in c["argv"]
+                            and worker_net in c["argv"]
                             for c in broker_calls))
-        self.assertTrue(any(c["argv"] == ["network", "rm", worker_net] for c in broker_calls))
+        self.assertTrue(any(c["argv"][:2] == ["network", "rm"] for c in broker_calls))
+        cleanup_calls = list(map(json.loads, (self.directory / "cleanup-calls.jsonl").read_text().splitlines()))
+        self.assertTrue(any(len(c["argv"][2]) == 12 for c in cleanup_calls))
+        self.assertEqual(json.loads((self.directory / "containers.json").read_text()), {})
+        self.assertEqual(json.loads((self.directory / "networks.json").read_text()), {})
 
     def rejects_privileged_worker_edits_and_unrelated_spec_artifacts(self):
         for mode, stage in (("privileged", "implement"), ("unscoped", "spec")):
@@ -423,7 +521,8 @@ if mode == 'leak-duplicate':
                 self.assertNotEqual(result.returncode, 0)
 
     def rejects_worker_launch_when_broker_setup_or_network_cleanup_fails(self):
-        for mode in ("broker-net-fail", "broker-not-internal", "broker-create-fail", "broker-start-fail"):
+        for mode in ("broker-net-fail", "broker-not-internal", "broker-host-exposed",
+                     "broker-has-gateway", "broker-create-fail", "broker-start-fail"):
             with self.subTest(mode=mode):
                 (self.directory / "mode").write_text(mode)
                 calls_file = self.directory / "calls.jsonl"
@@ -433,6 +532,10 @@ if mode == 'leak-duplicate':
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(calls_file.exists())
                 self.assertNotIn("inference-test-value", result.stdout + result.stderr)
+                if (self.directory / "containers.json").exists():
+                    self.assertEqual(json.loads((self.directory / "containers.json").read_text()), {})
+                if (self.directory / "networks.json").exists():
+                    self.assertEqual(json.loads((self.directory / "networks.json").read_text()), {})
         (self.directory / "mode").write_text("broker-net-rm-fail")
         result = self.worker()
         self.assertNotEqual(result.returncode, 0)
@@ -444,9 +547,33 @@ if mode == 'leak-duplicate':
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cleanup", result.stderr)
         calls = list(map(json.loads, (self.directory / "cleanup-calls.jsonl").read_text().splitlines()))
-        self.assertEqual(len(calls), 1)
+        self.assertGreaterEqual(len(calls), 2)
         self.assertNotIn("GH_TOKEN", calls[0]["environment_names"])
         self.assertEqual(calls[0]["argv"][:2], ["rm", "--force"])
+
+    def tears_down_broker_when_worker_removal_raises_timeout(self):
+        import sys
+        from unittest.mock import patch
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from factorylib import worker as worker_mod
+        real_run = worker_mod.run
+        expected = {
+            "version": 1, "repository": "LesserLasagna/Crust", "issue": 1001,
+            "slug": "issue-1001", "head": self.head, "stage": "triage",
+        }
+        issue_payload = json.loads(self.issue.read_text())
+
+        def run_with_rm_timeout(argv, *args, **kwargs):
+            if len(argv) >= 4 and argv[1:3] == ["rm", "--force"] and argv[3].startswith("crust-worker-"):
+                raise subprocess.TimeoutExpired(argv, 15)
+            return real_run(argv, *args, **kwargs)
+
+        with patch.dict(os.environ, self.env, clear=True):
+            with patch.object(worker_mod, "run", side_effect=run_with_rm_timeout):
+                with self.assertRaisesRegex(ValueError, "owned container cleanup failed"):
+                    worker_mod.execute_worker(self.tree, expected, issue_payload, "WI-1001")
+        self.assertEqual(json.loads((self.directory / "containers.json").read_text()), {})
+        self.assertEqual(json.loads((self.directory / "networks.json").read_text()), {})
 
     def rejects_incomplete_or_wrong_identity_specs_and_dependency_edits(self):
         (self.directory / "mode").write_text("spec-valid")
@@ -486,7 +613,14 @@ if mode == 'leak-duplicate':
     @unittest.skipUnless(os.environ.get("FACTORY_REAL_WORKER_SMOKE") == "1",
                          "opt-in real-container smoke, no model request")
     def runs_in_the_pinned_container_without_forge_credentials_or_socket(self):
+        import socket as sock_mod
         self.env["FACTORY_DOCKER_BIN"] = shutil.which("docker")
+        srv = sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM)
+        srv.setsockopt(sock_mod.SOL_SOCKET, sock_mod.SO_REUSEADDR, 1)
+        srv.bind(("0.0.0.0", 0))
+        srv.listen(5)
+        host_port = srv.getsockname()[1]
+        self.addCleanup(srv.close)
         self.droid.write_text("#!/bin/sh\nset -eu\n" + CREDENTIAL_FREE + """[ ! -e /var/run/docker.sock ]
 [ "$HOME" = /tmp/crust-worker-home ]
 [ "$FACTORY_API_KEY" != "inference-test-value" ]
@@ -495,12 +629,13 @@ python3 - <<'PY'
 import json, os, socket, ssl
 from pathlib import Path
 assert os.environ['FACTORY_API_KEY'].startswith('fk-session-')
-try:
-    s = socket.create_connection(('192.0.2.1', 443), timeout=1.0)
-    s.close()
-    raise SystemExit('direct egress unexpectedly succeeded')
-except OSError:
-    pass
+for target in (('192.0.2.1', 443), ('172.17.0.1', __HOST_PORT__)):
+    try:
+        s = socket.create_connection(target, timeout=1.0)
+        s.close()
+        raise SystemExit(f'direct egress to {target!r} unexpectedly succeeded')
+    except OSError:
+        pass""".replace("__HOST_PORT__", str(host_port)) + """
 crlf = bytes([13, 10])
 s = socket.create_connection(('factory-broker', 3128), timeout=5.0)
 s.sendall(b'CONNECT example.com:443 HTTP/1.1' + crlf + b'Host: example.com:443' + crlf + crlf)
@@ -529,4 +664,4 @@ PY
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryWorkerTests(name) for name in dir(FactoryWorkerTests)
-                             if name.startswith(("isolates_", "rejects_", "runs_", "cancels_", "accounts_")))
+                             if name.startswith(("isolates_", "rejects_", "runs_", "cancels_", "accounts_", "tears_")))
