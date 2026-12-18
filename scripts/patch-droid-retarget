@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Apply Crust's retarget compatibility patch to a pinned Factory-AI/droid-action checkout."""
+
+import argparse
+from pathlib import Path
+import re
+import sys
+
+
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+LIFECYCLE_REL = Path("src/github/operations/review-lifecycle.ts")
+TAG_REL = Path("src/tag/index.ts")
+LIFECYCLE_ANCHOR = "  const plan = planIncrementalReview({"
+LIFECYCLE_REPLACEMENT = (
+    '  const full = options.full || options.context.eventAction === "edited";\n'
+    + LIFECYCLE_ANCHOR
+)
+TAG_ANCHOR = "): Promise<boolean> {\n  const { owner, repo } = context.repository;"
+TAG_REPLACEMENT = (
+    '): Promise<boolean> {\n  if (context.eventAction === "edited") return false;\n'
+    "  const { owner, repo } = context.repository;"
+)
+
+
+def _strip_comment(line):
+    after_space = True
+    for i, ch in enumerate(line):
+        if ch == "#" and after_space:
+            return line[:i].rstrip()
+        after_space = ch.isspace()
+    return line.rstrip()
+
+
+def _indent(line):
+    return len(line) - len(line.lstrip(" "))
+
+
+def extract_pinned_ref(workflow_path):
+    """Extract the single 40-char Factory-AI/droid-action ref from jobs.droid-review."""
+    text = Path(workflow_path).read_text(encoding="utf-8")
+    lines = [_strip_comment(raw) for raw in text.splitlines()]
+    in_jobs = False
+    in_job = False
+    job_indent = None
+    in_step = False
+    step_indent = None
+    in_with = False
+    with_indent = None
+    step_uses_checkout = False
+    step_with = {}
+    matches = []
+
+    def flush():
+        if (
+            step_uses_checkout
+            and step_with.get("repository") == "Factory-AI/droid-action"
+            and step_with.get("path") == ".reports/droid-action"
+        ):
+            matches.append(step_with.get("ref", ""))
+
+    for line in lines:
+        if not line.strip():
+            continue
+        ind = _indent(line)
+        stripped = line.strip()
+        if not in_jobs:
+            if ind == 0 and stripped == "jobs:":
+                in_jobs = True
+            continue
+        if ind == 0:
+            if in_job:
+                flush()
+            break
+        if not in_job:
+            if stripped == "droid-review:":
+                in_job = True
+                job_indent = ind
+            continue
+        if ind <= job_indent:
+            flush()
+            break
+        if stripped.startswith("- "):
+            flush()
+            in_step = True
+            step_indent = ind
+            in_with = False
+            with_indent = None
+            step_uses_checkout = False
+            step_with = {}
+            stripped = stripped[2:].strip()
+            key_ind = step_indent + 2
+        elif in_step and ind <= step_indent:
+            flush()
+            in_step = False
+            in_with = False
+            continue
+        else:
+            key_ind = ind
+        if not in_step or ":" not in stripped:
+            continue
+        key, value = stripped.split(":", 1)
+        key = key.strip().strip("\"'")
+        value = value.strip().strip("\"'")
+        if in_with and key_ind <= with_indent:
+            in_with = False
+        if not in_with and key_ind == step_indent + 2:
+            if key == "uses" and value.startswith("actions/checkout@"):
+                step_uses_checkout = True
+            elif key == "with" and not value:
+                in_with = True
+                with_indent = key_ind
+        elif in_with and key_ind > with_indent:
+            step_with[key] = value
+    else:
+        if in_job:
+            flush()
+
+    if len(matches) != 1:
+        raise ValueError(
+            f"expected exactly 1 Factory-AI/droid-action checkout in {workflow_path}, found {len(matches)}"
+        )
+    sha = matches[0]
+    if not SHA_RE.fullmatch(sha):
+        raise ValueError(
+            f"Factory-AI/droid-action ref in {workflow_path} must be a 40-char lowercase hex SHA, got {sha!r}"
+        )
+    return sha
+
+
+def apply_patch(checkout_dir):
+    """Patch review-lifecycle.ts and tag/index.ts in-place; fail closed on any anchor drift."""
+    root = Path(checkout_dir)
+    lifecycle = root / LIFECYCLE_REL
+    tag = root / TAG_REL
+    if not lifecycle.is_file():
+        raise ValueError(f"missing upstream file: {lifecycle}")
+    if not tag.is_file():
+        raise ValueError(f"missing upstream file: {tag}")
+
+    lifecycle_text = lifecycle.read_text(encoding="utf-8")
+    anchor_count = lifecycle_text.count(LIFECYCLE_ANCHOR)
+    if anchor_count != 1:
+        raise ValueError(
+            f"expected 1 lifecycle anchor in {lifecycle}, found {anchor_count}"
+        )
+    full_count = lifecycle_text.count("full: options.full,")
+    if full_count != 2:
+        raise ValueError(
+            f"expected 2 'full: options.full,' sites in {lifecycle}, found {full_count}"
+        )
+    patched_lifecycle = lifecycle_text.replace(LIFECYCLE_ANCHOR, LIFECYCLE_REPLACEMENT, 1)
+    patched_lifecycle = patched_lifecycle.replace("full: options.full,", "full,")
+
+    tag_text = tag.read_text(encoding="utf-8")
+    tag_count = tag_text.count(TAG_ANCHOR)
+    if tag_count != 1:
+        raise ValueError(f"expected 1 security-review anchor in {tag}, found {tag_count}")
+    patched_tag = tag_text.replace(TAG_ANCHOR, TAG_REPLACEMENT, 1)
+
+    # Validate both files completely before writing either so anchor drift leaves no partial patch.
+    lifecycle.write_text(patched_lifecycle, encoding="utf-8")
+    tag.write_text(patched_tag, encoding="utf-8")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "checkout",
+        nargs="?",
+        help="path to the pinned Factory-AI/droid-action checkout to patch",
+    )
+    mode.add_argument(
+        "--print-pin",
+        metavar="WORKFLOW",
+        help="extract and print the pinned Factory-AI/droid-action commit SHA from droid-review.yml",
+    )
+    args = parser.parse_args(argv)
+    try:
+        if args.print_pin:
+            print(extract_pinned_ref(args.print_pin))
+        else:
+            apply_patch(args.checkout)
+    except (OSError, ValueError) as error:
+        print(f"patch-droid-retarget: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
