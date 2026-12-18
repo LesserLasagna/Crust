@@ -105,12 +105,12 @@ Readiness SHALL report `worker-inference-isolation` as passed only from verifiab
 - THEN it reports `worker-inference-isolation` as passed from container and network topology evidence without contacting the inference endpoint
 
 ### Requirement: Orphaned Factory Volume Hygiene
-Offline readiness SHALL block `orphaned-volumes` on unreferenced local per-run factory caches and remediate with `--owner`-scoped cleanup. Owner-scoped launches SHALL keep a labeled reference on their Cargo cache across the fetch-to-gate interval. `scripts/factory-volumes` SHALL exclude Swarm cluster volumes, remove only selected unused local volumes without `--force`, report partial failures nonzero, stop its Docker child on `SIGTERM`, and leave other volumes untouched.
+Offline readiness SHALL block `orphaned-volumes` on unused local per-run caches and remediate with exact displayed names. Owner-scoped launches SHALL keep a fetch-to-gate lease and forward termination signals to the active child before releasing it. `scripts/factory-volumes` SHALL exclude Swarm volumes, intersect `--owner` and volume selectors, remove selected unused local volumes without `--force`, report partial failures nonzero, stop its child on `SIGTERM`, and leave other volumes untouched.
 
 #### Scenario: Interrupted run leftovers are reported
 - GIVEN a run killed before its owned-resource cleanup left a local per-run factory cache volume no container references
 - WHEN offline readiness runs with a validated manifest
-- THEN it reports `orphaned-volumes` as blocked, names the leftover volumes, and remediates with the explicit `--owner`-scoped cleanup command
+- THEN it reports `orphaned-volumes` as blocked, names the leftover volumes, and remediates with the exact displayed volume names so later daemon changes cannot widen deletion
 
 #### Scenario: Cleanup removes only selected unused local factory volumes
 - GIVEN unused local per-run factory volumes from multiple owners, an in-use per-run factory volume, a Swarm cluster volume, and volumes outside the per-run naming pattern
