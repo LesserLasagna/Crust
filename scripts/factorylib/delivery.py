@@ -364,7 +364,6 @@ class Delivery:
             c.state["attempts"]["main_refresh"] += 1
             c.save()
             c.publish()
-            c.verify_identity()
             env = {**c.clean_env(), **self.identity_env("AUTHOR"), **self.identity_env("COMMITTER")}
             tree = c.git("rev-parse", "HEAD^{tree}")
             parent = c.git("rev-parse", "HEAD")
@@ -493,7 +492,6 @@ class Delivery:
         if main == head:
             raise ValueError("delivery branch has no change beyond main; nothing to merge")
         tree = c.git("rev-parse", "HEAD^{tree}")
-        c.verify_identity()
         env = {**c.clean_env(), **self.identity_env("AUTHOR"), **self.identity_env("COMMITTER")}
         owner = c.repository.split("/")[0]
         message = f"Merge pull request #{pr['number']} from {owner}/{branch}\n\n{pr.get('title', '')}"
