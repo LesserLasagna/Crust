@@ -110,24 +110,29 @@ cleanup_fetch_lease() {
   fetch_lease=""
   escalated=0
   trap escalate_signal INT TERM HUP
-  local deadline=$((SECONDS + 15))
   "$docker" rm --force "$lease" </dev/null >/dev/null 2>&1 &
   active_child=$!
   if [ "$escalated" = 1 ]; then
     kill -s KILL "$active_child" 2>/dev/null || true
   fi
+  # Bound lease removal without polling zombies: kill -0 stays true on an unreaped child.
+  (
+    spid=""
+    trap 'if [ -n "$spid" ]; then kill "$spid" 2>/dev/null || true; wait "$spid" 2>/dev/null || true; fi; exit 0' TERM INT HUP
+    sleep 15 &
+    spid=$!
+    wait "$spid" 2>/dev/null || exit 0
+    kill -s KILL "$active_child" 2>/dev/null || true
+  ) </dev/null >/dev/null 2>&1 &
+  local watchdog=$!
   while kill -0 "$active_child" 2>/dev/null; do
-    if [ "$SECONDS" -ge "$deadline" ]; then
+    wait "$active_child" 2>/dev/null || true
+    if [ "$escalated" = 1 ]; then
       kill -s KILL "$active_child" 2>/dev/null || true
-      break
     fi
-    sleep 0.05 &
-    local sleep_pid=$!
-    wait "$sleep_pid" 2>/dev/null || {
-      kill "$sleep_pid" 2>/dev/null || true
-      wait "$sleep_pid" 2>/dev/null || true
-    }
   done
+  kill "$watchdog" 2>/dev/null || true
+  wait "$watchdog" 2>/dev/null || true
   wait "$active_child" 2>/dev/null || true
   active_child=""
 }
