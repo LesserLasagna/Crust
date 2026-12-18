@@ -445,21 +445,41 @@ fn exec_selection_command(
             state.delete_selection();
             Ok(mutation_ok(state, state.status_message.clone()))
         }
-        ApiCommand::SelectionCrop => {
-            if state.selection.is_none() {
-                return Err(ApiError::unprocessable(
-                    "no_selection",
-                    "No active selection",
-                ));
-            }
-            state.crop_to_selection();
-            Ok(mutation_ok(state, state.status_message.clone()))
-        }
+        ApiCommand::SelectionCrop => exec_selection_crop(state),
         _ => Err(ApiError::bad_request(
             "invalid_command",
             "Unsupported selection command",
         )),
     }
+}
+
+fn exec_selection_crop(state: &mut PaintAppState) -> Result<HttpResponse, ApiError> {
+    let Some((sx, sy, sw, sh)) = state.selection_outline_rect() else {
+        return Err(ApiError::unprocessable(
+            "no_selection",
+            "No active selection",
+        ));
+    };
+    let ex = i32::try_from(sx.saturating_add(i64::from(sw)).saturating_sub(1)).unwrap_or(i32::MAX);
+    let ey = i32::try_from(sy.saturating_add(i64::from(sh)).saturating_sub(1)).unwrap_or(i32::MAX);
+    let intersects = SelectionRect::from_points_clamped(
+        Point::new(
+            i32::try_from(sx).unwrap_or(i32::MIN),
+            i32::try_from(sy).unwrap_or(i32::MIN),
+        ),
+        Point::new(ex, ey),
+        state.canvas.width(),
+        state.canvas.height(),
+    )
+    .is_some();
+    if !intersects {
+        return Err(ApiError::unprocessable(
+            "out_of_bounds",
+            "Active selection does not intersect the canvas",
+        ));
+    }
+    state.crop_to_selection();
+    Ok(mutation_ok(state, state.status_message.clone()))
 }
 
 fn exec_canvas_new(
@@ -574,7 +594,9 @@ fn exec_canvas_resize(
     if width == state.canvas.width() && height == state.canvas.height() {
         return Ok(mutation_ok(state, "Canvas already at requested size"));
     }
+    state.confirm_text_entry();
     state.cancel_stroke();
+    state.commit_floating_selection();
     state.selection = None;
     let before = state.canvas.clone();
     match mode {

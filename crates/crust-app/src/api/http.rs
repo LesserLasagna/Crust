@@ -195,10 +195,17 @@ fn read_bounded_line(
     reader: &mut BufReader<&TcpStream>,
     total_header_bytes: &mut usize,
 ) -> Result<String, ApiError> {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).map_err(|err| {
-        ApiError::bad_request("io_read_error", format!("Failed reading request: {err}"))
-    })?;
+    let remaining = MAX_HEADER_BYTES
+        .saturating_sub(*total_header_bytes)
+        .saturating_add(1);
+    let limit = u64::try_from(remaining).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    let n = reader
+        .take(limit)
+        .read_until(b'\n', &mut buf)
+        .map_err(|err| {
+            ApiError::bad_request("io_read_error", format!("Failed reading request: {err}"))
+        })?;
     if n == 0 {
         return Err(ApiError::bad_request(
             "unexpected_eof",
@@ -211,7 +218,8 @@ fn read_bounded_line(
             "HTTP headers exceed 16 KiB limit",
         ));
     }
-    Ok(line)
+    String::from_utf8(buf)
+        .map_err(|_| ApiError::bad_request("invalid_utf8_header", "HTTP headers must be UTF-8"))
 }
 
 fn strip_query(target: &str) -> &str {

@@ -283,6 +283,21 @@ fn oversized_body_malformed_json_and_validation_rejections() {
     );
     assert_eq!(bad_hex.status, 422);
 
+    let plus_hex = http_call(
+        &url,
+        "POST",
+        "/v1/canvas/new",
+        Some(&token),
+        Some(&json!({"width": 10, "height": 10, "fill": "#+1+2+3"})),
+    );
+    assert_eq!(plus_hex.status, 422);
+
+    let huge_header = format!(
+        "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {}\r\n\r\n",
+        "A".repeat(20_000)
+    );
+    assert_eq!(send_raw_http(&url, huge_header.as_bytes()).status, 413);
+
     let bad_zoom = http_call(
         &url,
         "POST",
@@ -470,6 +485,44 @@ fn live_loopback_selection_and_transform_roundtrip() {
     assert_eq!(rot.status, 200);
     assert_eq!(parse_json_body(&rot)["state"]["width"], 8);
     assert_eq!(parse_json_body(&rot)["state"]["height"], 10);
+
+    assert_eq!(
+        http_call(
+            url,
+            "POST",
+            "/v1/selection/paste",
+            Some(token),
+            Some(&json!({"at": {"x": 500, "y": 500}})),
+        )
+        .status,
+        422
+    );
+    assert_eq!(
+        http_call(
+            url,
+            "POST",
+            "/v1/selection/set",
+            Some(token),
+            Some(&json!({"x": 0, "y": 0, "width": 2, "height": 2})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(
+            url,
+            "POST",
+            "/v1/selection/move",
+            Some(token),
+            Some(&json!({"dx": 500, "dy": 500})),
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        http_call(url, "POST", "/v1/selection/crop", Some(token), None).status,
+        422
+    );
 }
 
 #[test]

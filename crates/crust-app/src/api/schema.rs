@@ -233,7 +233,7 @@ pub(super) fn parse_rgba_hex(raw: &str, name: &str) -> Result<Color, ApiError> {
             "'{name}' must match #RRGGBB or #RRGGBBAA"
         )));
     };
-    if !(hex.len() == 6 || hex.len() == 8) {
+    if !(hex.len() == 6 || hex.len() == 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(invalid_param(format!(
             "'{name}' must match #RRGGBB or #RRGGBBAA"
         )));
