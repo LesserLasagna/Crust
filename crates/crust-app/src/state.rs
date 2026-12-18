@@ -4,8 +4,6 @@ use std::path::PathBuf;
 
 use crate::clipboard::{ImageClipboard, NoopClipboard};
 use crate::telemetry::{self, Event};
-#[cfg(target_arch = "wasm32")]
-use crate::updates;
 use crate::updates::UpdateCheckState;
 use crust_core::{
     Canvas, Color, DEFAULT_FONT_SIZE, History, Point, SelectionBuffer, SelectionRect, StrokeStyle,
@@ -1231,25 +1229,32 @@ impl PaintAppState {
         self.modal = ActiveModal::None;
     }
 
-    /// Opens the `Help -> About Crust` modal dialog.
+    /// Opens the `Help -> About Crust` modal dialog when no document modal is active.
     pub(crate) fn open_about_modal(&mut self) {
+        if self.modal != ActiveModal::None
+            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
+        {
+            return;
+        }
         self.pending_after_save = None;
         self.pending_dropped_file = None;
-        self.cancel_stroke();
+        self.drag = None;
         self.modal = ActiveModal::About;
     }
 
-    /// Opens the `Help -> Check for Updates...` modal dialog.
+    /// Opens the `Help -> Check for Updates...` modal dialog when no document modal is active.
     pub(crate) fn open_check_updates_modal(&mut self) {
+        if self.modal != ActiveModal::None
+            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
+        {
+            return;
+        }
         self.pending_after_save = None;
         self.pending_dropped_file = None;
-        self.cancel_stroke();
+        self.drag = None;
         #[cfg(target_arch = "wasm32")]
         {
-            self.update_check = UpdateCheckState::WebManaged {
-                current: env!("CARGO_PKG_VERSION").to_owned(),
-                releases_url: updates::RELEASES_URL.to_owned(),
-            };
+            self.update_check = UpdateCheckState::WebManaged;
         }
         self.modal = ActiveModal::CheckUpdates;
     }

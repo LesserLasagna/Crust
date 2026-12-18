@@ -325,7 +325,7 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: Help About dialog displays metadata and opens external documentation links
 - GIVEN `crust-app` on desktop or `wasm32`
 - WHEN the user opens `Help -> About Crust`
-- THEN `ActiveModal::About` displays `CARGO_PKG_VERSION`, target OS/arch metadata, `MIT` license, and clickable `Repository`, `Releases`, and `Wiki` links (`https://github.com/LesserLasagna/Crust/wiki`), closing cleanly via `Close` or `Escape`
+- THEN `ActiveModal::About` displays running version (`CRUST_RELEASE_TAG` or `CARGO_PKG_VERSION`), target OS/arch metadata, `MIT` license, and clickable `Wiki`, `Releases`, and `Repository` links (`https://github.com/LesserLasagna/Crust/wiki`) launching via the desktop OS opener or browser tab, preserving unplaced text drafts and closing cleanly via `Close` or `Escape` without clobbering open document modals
 
 #### Scenario: Help Wiki action opens the repository Wiki without leaving the canvas
 - GIVEN `crust-app` with no blocking modal open
