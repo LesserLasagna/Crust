@@ -549,23 +549,36 @@ sys.exit(99)
             with self.assertRaisesRegex(ValueError, "invalid owned-container cleanup identity"):
                 remove_owned_containers(str(self.bin / "docker"), bad, env=self.env)
 
+        dead_cid = "1" * 64
+        live_cid = "2" * 64
+        running_cid = "3" * 64
+        decoy_cid = "4" * 64
         (self.bin / "volumes.json").write_text(json.dumps({dead_cargo: {}, live_cargo: {}}))
         (self.bin / "containers.json").write_text(json.dumps({
-            "1" * 12: {
+            dead_cid: {
                 "name": f"crust-fetch-lease-{owner_dead}-99999",
                 "label": f"crust.factory.run={owner_dead}",
                 "status": "exited",
                 "networks": [],
                 "volumes": [dead_cargo],
             },
-            "2" * 12: {
+            # Unrelated stopped container whose name equals the lease's 12-char short ID:
+            # --no-trunc full-ID removal must target dead_cid, never decoy_cid.
+            decoy_cid: {
+                "name": dead_cid[:12],
+                "label": "",
+                "status": "exited",
+                "networks": [],
+                "volumes": [],
+            },
+            live_cid: {
                 "name": f"crust-fetch-lease-{owner_live}-88888",
                 "label": f"crust.factory.run={owner_live}",
                 "status": "exited",
                 "networks": [],
                 "volumes": [live_cargo],
             },
-            "3" * 12: {
+            running_cid: {
                 "name": f"crust-fetch-lease-{owner_dead}-77777",
                 "label": f"crust.factory.run={owner_dead}",
                 "status": "running",
@@ -579,14 +592,18 @@ sys.exit(99)
         self.assertIn("no unused", plain.stdout)
         self.assertIn(dead_cargo, json.loads((self.bin / "volumes.json").read_text()))
 
-        # --release-abandoned-lease requires cleanup + --owner.
+        # --release-abandoned-lease requires cleanup + --owner, and validates volume selectors BEFORE any mutation.
         missing_owner = self.factory_volumes("cleanup", "--release-abandoned-lease")
         self.assertEqual(missing_owner.returncode, 1)
         wrong_action = self.factory_volumes("list", "--owner", owner_dead, "--release-abandoned-lease")
         self.assertEqual(wrong_action.returncode, 1)
+        bad_vol = self.factory_volumes("cleanup", "--owner", owner_dead, "--release-abandoned-lease", "crust-factory-scratch")
+        self.assertEqual(bad_vol.returncode, 1)
+        self.assertIn(dead_cid, json.loads((self.bin / "containers.json").read_text()))
+        self.assertIn(dead_cargo, json.loads((self.bin / "volumes.json").read_text()))
 
-        # Explicit owner-scoped recovery releases only owner_dead's exited lease and cleans dead_cargo,
-        # preserving owner_live's lease/cache and any running container.
+        # Explicit owner-scoped recovery releases only owner_dead's exited lease (by full 64-char ID)
+        # and cleans dead_cargo, preserving decoy_cid, owner_live's lease/cache, and any running container.
         recovered = self.factory_volumes("cleanup", "--owner", owner_dead, "--release-abandoned-lease")
         self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
         self.assertIn(f"released crust-fetch-lease-{owner_dead}-99999", recovered.stdout)
@@ -595,9 +612,136 @@ sys.exit(99)
         self.assertNotIn(dead_cargo, vols)
         self.assertIn(live_cargo, vols)
         ctrs = json.loads((self.bin / "containers.json").read_text())
-        self.assertNotIn("1" * 12, ctrs)
-        self.assertIn("2" * 12, ctrs)
-        self.assertIn("3" * 12, ctrs)
+        self.assertNotIn(dead_cid, ctrs)
+        self.assertIn(decoy_cid, ctrs)
+        self.assertIn(live_cid, ctrs)
+        self.assertIn(running_cid, ctrs)
+
+    def uses_cancellation_aware_lease_removal_when_docker_rm_stalls(self):
+        owner = "7" * 32
+        cargo_vol = f"crust-factory-cargo-{owner}"
+        target_vol = f"crust-factory-target-{owner}"
+        docker = self.bin / "docker"
+        docker.write_text(f"""#!/usr/bin/env python3
+import os, pathlib, sys, time
+root = pathlib.Path({str(self.bin)!r})
+args = sys.argv[1:]
+if args[:2] == ['image', 'inspect']:
+    sys.exit(0)
+if args[:1] == ['compose']:
+    if 'config' in args and '--images' in args:
+        print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
+        sys.exit(0)
+    if 'run' in args:
+        sys.exit(0)
+if args[:2] == ['rm', '--force']:
+    (root / 'rm-stalled.pid').write_text(str(os.getpid()))
+    time.sleep(30)
+    sys.exit(0)
+sys.exit(99)
+""")
+        docker.chmod(0o755)
+        run_env = {
+            **self.env,
+            "RDC_OWNER": owner,
+            "RDC_CARGO_HOME_VOLUME": cargo_vol,
+            "RDC_GATE_TARGET_VOLUME": target_vol,
+            "RDC_REPORTS": str(self.tree / "reports"),
+            "COMPOSE_DISABLE_ENV_FILE": "1",
+        }
+        run_env.pop("RUST_DEVCONTAINER", None)
+        proc = subprocess.Popen(
+            [str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "true"],
+            env=run_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
+        )
+        rm_pid = None
+        try:
+            pid_file = self.bin / "rm-stalled.pid"
+            deadline = time.monotonic() + 5.0
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(pid_file.exists(), "lease removal subprocess did not stall as expected")
+            rm_pid = int(pid_file.read_text().strip())
+            # Repeated PID-directed SIGTERM terminates both the stalled docker rm and the launcher promptly.
+            proc.send_signal(signal.SIGTERM)
+            time.sleep(0.05)
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=5)
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+        self.assertIsNotNone(rm_pid)
+        kill_deadline = time.monotonic() + 2.0
+        while time.monotonic() < kill_deadline:
+            try:
+                os.kill(rm_pid, 0)
+                time.sleep(0.02)
+            except ProcessLookupError:
+                break
+        with self.assertRaises(ProcessLookupError):
+            os.kill(rm_pid, 0)
+
+    def uses_deferred_signal_delivery_when_sigterm_arrives_at_startup(self):
+        owner = "8" * 32
+        cargo_vol = f"crust-factory-cargo-{owner}"
+        target_vol = f"crust-factory-target-{owner}"
+        docker = self.bin / "docker"
+        docker.write_text(f"""#!/usr/bin/env python3
+import os, pathlib, signal, sys, time
+root = pathlib.Path({str(self.bin)!r})
+args = sys.argv[1:]
+if args[:2] == ['image', 'inspect']:
+    sys.exit(0)
+if args[:1] == ['compose']:
+    if 'config' in args and '--images' in args:
+        print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
+        sys.exit(0)
+    if 'run' in args and 'fetch' in args:
+        sys.exit(0)
+    if 'run' in args:
+        # Immediately signal the launcher at child startup to exercise the startup-to-wait window.
+        (root / 'child.pid').write_text(str(os.getpid()))
+        def on_term(_signum, _frame):
+            (root / 'child-terminated').write_text('yes')
+            sys.exit(143)
+        signal.signal(signal.SIGTERM, on_term)
+        os.kill(os.getppid(), signal.SIGTERM)
+        time.sleep(30)
+        sys.exit(0)
+if args[:2] == ['rm', '--force']:
+    (root / 'lease-removed').write_text(' '.join(args[2:]))
+    sys.exit(0)
+sys.exit(99)
+""")
+        docker.chmod(0o755)
+        run_env = {
+            **self.env,
+            "RDC_OWNER": owner,
+            "RDC_CARGO_HOME_VOLUME": cargo_vol,
+            "RDC_GATE_TARGET_VOLUME": target_vol,
+            "RDC_REPORTS": str(self.tree / "reports"),
+            "COMPOSE_DISABLE_ENV_FILE": "1",
+        }
+        run_env.pop("RUST_DEVCONTAINER", None)
+        proc = subprocess.run(
+            [str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "true"],
+            env=run_env, capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(proc.returncode, 143, proc.stdout + proc.stderr)
+        self.assertTrue((self.bin / "child-terminated").exists(), "startup-window child was not signalled and reaped")
+        self.assertTrue((self.bin / "lease-removed").exists(), "fetch lease was not released on startup-window SIGTERM")
+        child_pid = int((self.bin / "child.pid").read_text().strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
 
     def blocks_an_explicit_openspec_override_that_does_not_resolve(self):
         self.write_fake_docker(allow_image_inspect=True)

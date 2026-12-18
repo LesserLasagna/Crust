@@ -12,6 +12,7 @@ from factorylib.quality import (
     orphaned_factory_volumes,
     release_abandoned_fetch_leases,
     remove_orphaned_volumes,
+    validate_volume_selection,
 )
 
 
@@ -38,6 +39,7 @@ def main():
             for name in orphaned_factory_volumes(docker, env=env, owners=args.owner, volumes=args.volumes):
                 print(name)
         else:
+            validate_volume_selection(owners=args.owner, volumes=args.volumes)
             released = []
             lease_failed = []
             if args.release_abandoned_lease:

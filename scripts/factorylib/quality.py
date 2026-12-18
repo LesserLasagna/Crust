@@ -40,7 +40,7 @@ def volume_names(owner):
     return [f"{FACTORY_VOLUME_PREFIX}-{kind}-{owner}" for kind in FACTORY_VOLUME_KINDS]
 
 
-def _validate_volume_selection(owners=None, volumes=None):
+def validate_volume_selection(owners=None, volumes=None):
     owner_set = set()
     for owner in owners or ():
         if not isinstance(owner, str) or not re.fullmatch(OWNER_HEX_PATTERN, owner):
@@ -56,7 +56,7 @@ def _validate_volume_selection(owners=None, volumes=None):
 
 def orphaned_factory_volumes(docker, budget=None, env=None, owners=None, volumes=None):
     """Sorted list of local per-run factory cache volumes no existing container references."""
-    owner_set, volume_set = _validate_volume_selection(owners=owners, volumes=volumes)
+    owner_set, volume_set = validate_volume_selection(owners=owners, volumes=volumes)
     code, output = run(
         [docker, "volume", "ls", "--format", "{{json .}}"],
         timeout=30, budget=budget, env=env,
@@ -115,7 +115,7 @@ def remove_orphaned_volumes(docker, env=None, owners=None, volumes=None):
 
 def release_abandoned_fetch_leases(docker, owners, env=None):
     """Remove exited fetch-lease containers for explicitly selected owners; return (released, failed)."""
-    owner_set, _ = _validate_volume_selection(owners=owners)
+    owner_set, _ = validate_volume_selection(owners=owners)
     if not owner_set:
         raise ValueError("abandoned fetch-lease recovery requires at least one --owner")
     released = []
@@ -125,7 +125,7 @@ def release_abandoned_fetch_leases(docker, owners, env=None):
         seen_ids = set()
         for status in ("exited", "dead"):
             code, output = run(
-                [docker, "ps", "--all",
+                [docker, "ps", "--all", "--no-trunc",
                  "--filter", f"label=crust.factory.run={owner}",
                  "--filter", f"status={status}",
                  "--format", "{{.ID}}\t{{.Names}}"],
@@ -141,8 +141,11 @@ def release_abandoned_fetch_leases(docker, owners, env=None):
                 if len(parts) != 2:
                     raise ValueError("abandoned fetch-lease listing is malformed")
                 cid, cname = parts[0].strip(), parts[1].strip()
-                if not re.fullmatch(r"[0-9a-f]{12,64}", cid) or not lease_pattern.fullmatch(cname):
+                if not lease_pattern.fullmatch(cname):
                     continue
+                # Require untruncated 64-char IDs so Docker cannot match a short ID against an unrelated name.
+                if not re.fullmatch(r"[0-9a-f]{64}", cid):
+                    raise ValueError(f"abandoned fetch-lease listing returned truncated container ID for {cname}")
                 if cid in seen_ids:
                     continue
                 seen_ids.add(cid)
