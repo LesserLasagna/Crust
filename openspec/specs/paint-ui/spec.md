@@ -6,9 +6,9 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 
 ## Surface Parity
 
-- Desktop/Web GUI: `crust-app` implements Crust's interactive layout, tools, selection, canvas transforms, undo/redo history, zoom, modals, shortcuts, Forge-over-Nocturne theme, menu hover/open highlights, and pixel grid overlay across native desktop (`x11`/`wayland`) and browser WebAssembly (`wasm32-unknown-unknown` via `eframe::WebRunner`). Desktop-only exceptions on `wasm32` in this release: OS image clipboard falls back to `NoopClipboard`, native local PNG `Open`/`Save`/`Save As` controls and save confirmations are disabled (browser file I/O is tracked separately in `#86`), and desktop `File -> Quit` exit closing is omitted.
-- CLI/OpenAPI/MCP: document operations (canvas, draw, selection, transform, history, zoom, and state) are mirrored natively by `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` under their own capabilities (`wasm32` web builds run in the browser without a local TCP server).
-- `gui-only:` theme styling, menu hover/open highlights, chrome layout, the text overlay window, browser `<canvas>` WebAssembly mounting (`start_crust` / `web/index.html`), and the pixel grid overlay only affect interactive viewport rendering and have no CLI/OpenAPI/MCP counterpart.
+- Desktop/Web GUI: `crust-app` implements Crust's interactive layout, tools, selection, canvas transforms, undo/redo history, zoom, modals, shortcuts, Forge-over-Nocturne theme, menu hover/open highlights, pixel grid overlay, and PNG Open/Save/Save As flows across native desktop (`x11`/`wayland`) and browser WebAssembly (`wasm32-unknown-unknown` via `eframe::WebRunner`). Desktop uses local filesystem paths (`OpenPath` / `SaveAsPath`); WebAssembly transposes Open (`showOpenFilePicker` / `<input type="file" accept="image/png">` fallback + canvas PNG drag-and-drop), Save (`showSaveFilePicker` retained `FileSystemFileHandle` in-place write or `<a download>` Blob fallback), Save As, top-bar clickable Save status indicator, `ConfirmUnsaved`, filename-only title/status display, and `beforeunload` dirty guard without OS path assumptions. Remaining desktop-only exceptions on `wasm32`: OS image clipboard falls back to `NoopClipboard` and `File -> Quit` window closing is omitted.
+- CLI/OpenAPI/MCP: document operations (canvas, draw, selection, transform, history, zoom, PNG file Open/Save, and state) are mirrored natively on local filesystem paths by `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` without browser picker dependencies (`wasm32` web builds run in the browser without a local TCP server).
+- `gui-only:` theme styling, menu hover/open highlights, chrome layout, the text overlay window, browser `<canvas>` WebAssembly mounting (`start_crust` / `web/index.html`), browser picker / download / `beforeunload` UX, and the pixel grid overlay only affect interactive viewport rendering and browser sandbox lifecycle and have no CLI/OpenAPI/MCP counterpart.
 
 ## Requirements
 
@@ -305,3 +305,16 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - GIVEN `web/index.html` containing `<canvas id="crust-canvas">`
 - WHEN `start_crust("crust-canvas")` runs inside a WebAssembly-capable browser
 - THEN `eframe::WebRunner` locates the canvas element and mounts `PaintApp` without requiring OS filesystem or native OS clipboard APIs
+
+### Requirement: WebAssembly Browser File Open, Save, and Drag-and-Drop
+`crust-app` on `wasm32` SHALL support PNG Open (`Ctrl+O` / `File -> Open`), PNG canvas drag-and-drop, Save (`Ctrl+S` / `File -> Save` / Save icon), and Save As (`Ctrl+Shift+S`) via browser pickers/downloads (`showOpenFilePicker`/`<input type="file">`, retained-handle `showSaveFilePicker`/`<a download>` Blob fallback), preserving `ConfirmUnsaved`, filename-only display, `Canvas::from_png_bytes`, and `beforeunload` dirty guarding.
+
+#### Scenario: Browser Open and drag-and-drop decode PNG bytes identically to desktop
+- GIVEN an encoded PNG selected via browser file picker or dropped onto the canvas viewport
+- WHEN valid or invalid PNG bytes arrive in `PaintAppState`
+- THEN valid bytes decode via `Canvas::from_png_bytes`, clear history and dirty state, and display the basename filename, while invalid PNG bytes preserve the existing canvas and surface the decode error message without leaking OS paths
+
+#### Scenario: Browser Save retains handle on File System Access and falls back to filename-normalized download
+- GIVEN a canvas edited on `wasm32`
+- WHEN `Save` or `Save As` runs with File System Access support vs download fallback
+- THEN File System Access retains the chosen handle so subsequent `Save` writes in place and `Save As` opens a new picker, while download fallback normalizes `.png` filenames (prompting only when untitled on Save or on Save As), clears dirty state via `finish_external_save`, preserves `ConfirmUnsaved` (`Save` / `Discard` / `Cancel`) deferred continuation, and arms `beforeunload` only while `canvas.is_dirty()` is true

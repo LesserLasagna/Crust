@@ -1,0 +1,253 @@
+use std::path::PathBuf;
+
+use crust_core::{Canvas, Color, Point, Tool};
+
+use super::small_state;
+use crate::state::persistence::normalize_web_filename;
+use crate::state::{ActiveModal, PendingAction, PointerButton, WebFileIntent};
+
+fn sample_png(w: u32, h: u32, fill: Color) -> Vec<u8> {
+    let mut canvas = Canvas::new(w, h, fill).unwrap();
+    canvas.set_pixel(0, 0, Color::RED);
+    canvas.to_png_bytes().unwrap()
+}
+
+fn dirty_state() -> crate::state::PaintAppState {
+    let mut state = small_state(4, 4);
+    state.set_tool(Tool::Pencil);
+    state.begin_stroke(Point::new(1, 1), PointerButton::Primary);
+    state.end_stroke();
+    assert!(state.canvas.is_dirty());
+    state
+}
+
+#[test]
+fn web_filename_normalization_strips_dirs_and_enforces_png_extension() {
+    assert_eq!(normalize_web_filename(""), "untitled.png");
+    assert_eq!(normalize_web_filename("   "), "untitled.png");
+    assert_eq!(normalize_web_filename(".png"), "untitled.png");
+    assert_eq!(normalize_web_filename("/tmp/my sketch"), "my sketch.png");
+    assert_eq!(normalize_web_filename("C:\\art\\sprite.PNG"), "sprite.PNG");
+    assert_eq!(normalize_web_filename("icon.png"), "icon.png");
+}
+
+#[test]
+fn open_png_bytes_loads_valid_image_clears_history_and_rejects_corrupt_bytes() {
+    let mut state = dirty_state();
+    assert!(state.history.can_undo());
+
+    let png = sample_png(5, 3, Color::BLUE);
+    state
+        .open_png_bytes("/home/user/pixel_art.png", &png)
+        .unwrap();
+
+    assert_eq!(state.canvas.width(), 5);
+    assert_eq!(state.canvas.height(), 3);
+    assert!(!state.canvas.is_dirty());
+    assert!(!state.history.can_undo());
+    assert_eq!(state.active_path, Some(PathBuf::from("pixel_art.png")));
+    assert_eq!(state.document_name(), "pixel_art.png");
+    assert_eq!(state.modal, ActiveModal::None);
+    assert_eq!(state.status_message, "Opened pixel_art.png (5x3)");
+    assert_eq!(
+        state.take_web_intent(),
+        Some(WebFileIntent::ClearRetainedHandle)
+    );
+
+    let err = state
+        .open_png_bytes("broken.png", b"not-a-png")
+        .unwrap_err();
+    assert!(!err.is_empty());
+    assert_eq!(state.status_message, err);
+    assert_eq!(state.canvas.width(), 5);
+    assert_eq!(state.canvas.height(), 3);
+}
+
+#[test]
+fn dropped_png_respects_clean_and_dirty_confirm_unsaved_flows() {
+    let mut clean = small_state(4, 4);
+    let dropped_png = sample_png(3, 2, Color::GREEN);
+    clean.request_open_dropped_png("dropped_item".to_owned(), dropped_png.clone());
+    assert_eq!(clean.canvas.width(), 3);
+    assert_eq!(clean.canvas.height(), 2);
+    assert_eq!(clean.active_path, Some(PathBuf::from("dropped_item.png")));
+
+    // Dirty state prompts ConfirmUnsaved { action: OpenDropped }
+    let mut dirty = dirty_state();
+    dirty.active_path = Some(PathBuf::from("existing.png"));
+    dirty.request_open_dropped_png("next.png".to_owned(), dropped_png.clone());
+    assert_eq!(
+        dirty.modal,
+        ActiveModal::ConfirmUnsaved {
+            action: PendingAction::OpenDropped
+        }
+    );
+
+    // Cancelling preserves canvas and drops pending payload
+    dirty.confirm_unsaved_cancel();
+    assert_eq!(dirty.modal, ActiveModal::None);
+    assert!(dirty.canvas.is_dirty());
+    assert!(dirty.pending_dropped_file.is_none());
+
+    // Discarding replaces canvas immediately
+    dirty.request_open_dropped_png("next.png".to_owned(), dropped_png.clone());
+    dirty.confirm_unsaved_discard();
+    assert_eq!(dirty.canvas.width(), 3);
+    assert_eq!(dirty.canvas.height(), 2);
+    assert_eq!(dirty.active_path, Some(PathBuf::from("next.png")));
+    assert!(!dirty.canvas.is_dirty());
+
+    // Saving first executes OpenDropped after finish_external_save completes
+    let mut save_first = dirty_state();
+    save_first.active_path = Some(PathBuf::from("draft.png"));
+    save_first.request_open_dropped_png("after_save.png".to_owned(), dropped_png);
+    save_first.confirm_unsaved_save_web(true, true);
+    assert!(matches!(
+        save_first.take_web_intent(),
+        Some(WebFileIntent::SaveInPlace { .. })
+    ));
+    assert_eq!(
+        save_first.pending_after_save,
+        Some(PendingAction::OpenDropped)
+    );
+
+    save_first.finish_external_save("draft.png", Ok(()));
+    assert_eq!(save_first.pending_after_save, None);
+    assert_eq!(save_first.canvas.width(), 3);
+    assert_eq!(
+        save_first.active_path,
+        Some(PathBuf::from("after_save.png"))
+    );
+    assert_eq!(
+        save_first.take_web_intent(),
+        Some(WebFileIntent::ClearRetainedHandle)
+    );
+}
+
+#[test]
+fn web_save_and_save_as_cover_fs_access_and_download_fallback() {
+    let mut state = dirty_state();
+
+    // File System Access without retained handle -> SaveAsPicker
+    state.queue_web_save(true, false);
+    assert_eq!(
+        state.take_web_intent(),
+        Some(WebFileIntent::SaveAsPicker {
+            suggested_name: "untitled.png".to_owned(),
+            bytes: state.canvas.to_png_bytes().unwrap(),
+        })
+    );
+
+    // Completing Save updates active_path to basename and clears dirty
+    state.finish_external_save("sprite", Ok(()));
+    assert!(!state.canvas.is_dirty());
+    assert_eq!(state.active_path, Some(PathBuf::from("sprite.png")));
+    assert_eq!(state.status_message, "Saved sprite.png");
+
+    // Subsequent FS Access Save with retained handle -> SaveInPlace
+    state.begin_stroke(Point::new(0, 0), PointerButton::Primary);
+    state.end_stroke();
+    state.queue_web_save(true, true);
+    assert!(matches!(
+        state.take_web_intent(),
+        Some(WebFileIntent::SaveInPlace { .. })
+    ));
+
+    // FS Access Save As always prompts SaveAsPicker even when handle retained
+    state.queue_web_save_as(true);
+    assert_eq!(
+        state.take_web_intent(),
+        Some(WebFileIntent::SaveAsPicker {
+            suggested_name: "sprite.png".to_owned(),
+            bytes: state.canvas.to_png_bytes().unwrap(),
+        })
+    );
+
+    // Download fallback with active filename -> immediate Download intent
+    state.queue_web_save(false, false);
+    assert_eq!(
+        state.take_web_intent(),
+        Some(WebFileIntent::Download {
+            filename: "sprite.png".to_owned(),
+            bytes: state.canvas.to_png_bytes().unwrap(),
+        })
+    );
+
+    // Download fallback without active filename -> SaveAsPath filename prompt
+    let mut untitled = dirty_state();
+    untitled.queue_web_save(false, false);
+    assert_eq!(
+        untitled.modal,
+        ActiveModal::SaveAsPath {
+            path_text: "untitled.png".to_owned(),
+            error: None,
+        }
+    );
+
+    // Empty filename stays open with validation error
+    if let ActiveModal::SaveAsPath { path_text, .. } = &mut untitled.modal {
+        "   ".clone_into(path_text);
+    }
+    untitled.confirm_web_download_filename();
+    assert!(matches!(
+        untitled.modal,
+        ActiveModal::SaveAsPath { error: Some(_), .. }
+    ));
+
+    // Valid filename closes modal and queues Download intent
+    if let ActiveModal::SaveAsPath { path_text, .. } = &mut untitled.modal {
+        "my_pixel_art".clone_into(path_text);
+    }
+    untitled.confirm_web_download_filename();
+    assert_eq!(untitled.modal, ActiveModal::None);
+    assert!(matches!(
+        untitled.take_web_intent(),
+        Some(WebFileIntent::Download { filename, .. }) if filename == "my_pixel_art.png"
+    ));
+
+    // Error and cancellation reset deferred state
+    untitled.pending_after_save = Some(PendingAction::NewCanvas);
+    untitled.open_save_as_modal();
+    untitled.finish_external_save("", Err("Write permission denied".to_owned()));
+    assert_eq!(untitled.status_message, "Write permission denied");
+    assert_eq!(
+        untitled.modal,
+        ActiveModal::SaveAsPath {
+            path_text: "untitled.png".to_owned(),
+            error: Some("Write permission denied".to_owned()),
+        }
+    );
+
+    untitled.pending_after_save = Some(PendingAction::OpenPath);
+    untitled.cancel_external_file_op();
+    assert_eq!(untitled.pending_after_save, None);
+    assert_eq!(untitled.status_message, "Cancelled");
+}
+
+#[test]
+fn confirm_unsaved_web_untitled_routes_through_download_modal_then_continues() {
+    let mut state = dirty_state();
+    state.queue_web_open();
+    assert_eq!(state.take_web_intent(), Some(WebFileIntent::OpenPicker));
+
+    // Save As fallback without FS access opens SaveAsPath
+    state.queue_web_save_as(false);
+    assert!(matches!(state.modal, ActiveModal::SaveAsPath { .. }));
+    state.close_modal();
+
+    // ConfirmUnsaved on untitled canvas without FS access opens SaveAsPath with pending OpenPath
+    state.request_open_path();
+    state.confirm_unsaved_save_web(false, false);
+    assert_eq!(state.pending_after_save, Some(PendingAction::OpenPath));
+    assert!(matches!(state.modal, ActiveModal::SaveAsPath { .. }));
+
+    // Completing download opens modal cleanup, then finish_external_save runs pending action
+    state.confirm_web_download_filename();
+    assert!(matches!(
+        state.take_web_intent(),
+        Some(WebFileIntent::Download { .. })
+    ));
+    state.finish_external_save("untitled.png", Ok(()));
+    assert_eq!(state.pending_after_save, None);
+    assert!(!state.canvas.is_dirty());
+}
