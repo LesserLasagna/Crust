@@ -763,8 +763,8 @@ def run_pr_diff(root: pathlib.Path, base_ref: str, head_ref: str) -> int:
                 if not has_valid_surface_parity(body):
                     print(
                         f"check-spec-first: FAIL — {sp}: direct living-spec update requires a valid "
-                        "'## Surface Parity' section mapping Desktop GUI, WebAssembly, and CLI/OpenAPI/MCP "
-                        "(or an explicit gui-only:/web-only:/desktop-only:/cli-only:/api-only:/mcp-only:/internal-only: exception)",
+                        "'## Surface Parity' section mapping Desktop GUI and CLI/OpenAPI/MCP "
+                        "(plus WebAssembly on active changes, or an explicit gui-only:/web-only:/desktop-only:/cli-only:/api-only:/mcp-only:/internal-only: exception)",
                         file=sys.stderr,
                     )
                     return 1

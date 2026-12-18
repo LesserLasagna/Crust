@@ -349,7 +349,7 @@ git -C "$git_root" commit -q -m "docs: guide"
 "$git_root/scripts/check-spec-first" pr-diff --base main --head HEAD >/dev/null \
   || fail "docs-only PR failed pr-diff"
 
-# 10. Active change without valid two-surface or justified Surface Parity section is rejected; justified exception passes.
+# 10. Active change without valid tri-surface or justified Surface Parity section is rejected; justified exception passes.
 parity_root="$tmp/parity"
 install_checker_fixture "$parity_root"
 mkdir -p "$parity_root/openspec/changes/noparity/specs/cap-a"

@@ -2,7 +2,7 @@
 
 Welcome! Whether you are a human contributor or pairing with a coding agent, **everyone follows the same engineering contract** defined in [AGENTS.md](AGENTS.md), [openspec/config.yaml](openspec/config.yaml), and [factory/factory.yaml](factory/factory.yaml).
 
-Why? Every pull request—human-written or factory-generated—is held to the exact same Spec-First, Dual-Surface Parity, linting, coverage, and independent-review bars enforced by CI and git hooks.
+Why? Every pull request—human-written or factory-generated—is held to the exact same Spec-First, Tri-Surface Parity, linting, coverage, and independent-review bars enforced by CI and git hooks.
 
 ---
 
