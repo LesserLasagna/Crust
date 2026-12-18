@@ -138,6 +138,7 @@ if grep -qiE 'https?://' "$top/web/index.html" "$top/web/boot.js"; then
   printf 'unexpected external URL in web/index.html or web/boot.js\n' >&2
   exit 1
 fi
+grep -q 'crust.run' "$top/web/cloudflare.config.ts"
 grep -q 'crust.lesserlasagna.com' "$top/web/cloudflare.config.ts"
 if grep -qE '\b(entrypoint|kv_namespaces|r2_buckets|d1_databases)\b' "$top/web/cloudflare.config.ts"; then
   printf 'unexpected server persistence binding in web/cloudflare.config.ts\n' >&2
