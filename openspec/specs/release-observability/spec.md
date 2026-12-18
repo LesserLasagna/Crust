@@ -2,11 +2,11 @@
 
 ## Purpose
 
-Defines Crust's release observability: the release health dashboard kept as code (crash-free sessions, error count, and operation success rate per release), the operation transaction status it relies on, continuous deployment of `main` builds, and the notification and Sentry markers sent when a release is published.
+Defines Crust's release observability: the release health dashboard kept as code (crash-free sessions, error count, and operation success rate per release), the operation transaction status it relies on, continuous deployment of `main` builds and the WebAssembly bundle to `https://crust.lesserlasagna.com`, automated GitHub Wiki publishing, and release notifications/Sentry markers.
 
 ## Surface Parity
 
-- internal-only: configures GitHub Actions CI/CD release publishing (`.github/workflows/release.yml`), release metadata helpers (`scripts/release-meta`), and release-health observability automation (`scripts/release-notify`, `scripts/sentry-dashboard`) rather than an end-user canvas operation in `crust-app`, `crust-cli`, `openapi/crust-api.yaml`, or `crust-mcp`.
+- internal-only: configures GitHub Actions CI/CD release publishing (`.github/workflows/release.yml`, `.github/workflows/deploy-web.yml`, `.github/workflows/wiki.yml`), release metadata/deploy/wiki scripts (`scripts/release-meta`, `scripts/build-wasm`, `scripts/deploy-web`, `scripts/build-wiki`, `scripts/publish-wiki`, `scripts/release-notify`, `scripts/sentry-dashboard`), and Cloudflare static assets (`web/cloudflare.config.ts`, `web/_headers`, `web/index.html`, `web/boot.js`) preserving Desktop local document privacy alongside Web HTTPS + zero-knowledge client-side execution rather than adding commands to `crust-cli`, `openapi/crust-api.yaml`, or `crust-mcp`.
 
 ## Requirements
 
@@ -74,3 +74,47 @@ Pushing to `main` SHALL run `.github/workflows/release.yml` with the full gate s
 - GIVEN an unknown branch, a `-main.` or off-`main` tag push, a tag whose version mismatches `Cargo.toml`, or a non-numeric `GITHUB_RUN_NUMBER`
 - WHEN `scripts/release-meta` runs
 - THEN it exits non-zero with a clear diagnostic and emits no release outputs
+
+### Requirement: Continuous Deployment of WebAssembly Build to Cloudflare
+Publishing a release SHALL verify `SHA256SUMS`, deploy `crust-web-wasm.tar.gz` (with `web/_headers`) to `https://crust.lesserlasagna.com` via `cf deploy` and `web/cloudflare.config.ts`, and verify `/`, `/crust_app.js`, and `application/wasm` `/crust_app_bg.wasm`. Automatic runs without `CLOUDFLARE_API_TOKEN` SHALL skip cleanly with a notice when allowed; manual dispatch or partial config MUST fail loudly.
+
+#### Scenario: Published release verifies checksums, deploys via cf, and passes smoke checks
+- GIVEN a published release containing `crust-web-wasm.tar.gz` and `SHA256SUMS` plus valid Cloudflare credentials
+- WHEN `scripts/deploy-web --release <tag>` runs
+- THEN it verifies `SHA256SUMS` before extraction, ensures `_headers` is present, invokes `cf deploy` against `web/cloudflare.config.ts`, and verifies HTTP `200` with `<canvas id="crust-canvas">`, `/crust_app.js`, and `application/wasm` on `/crust_app_bg.wasm`
+
+#### Scenario: Unconfigured Cloudflare credentials skip cleanly only when allowed
+- GIVEN no `CLOUDFLARE_API_TOKEN` is set
+- WHEN `scripts/deploy-web` runs with `--allow-unconfigured` vs without it
+- THEN with `--allow-unconfigured` it emits a notice and exits `0` without calling `cf`, while without `--allow-unconfigured` (or when account/target settings are partial) it exits non-zero
+
+#### Scenario: WebAssembly build bundles Cloudflare cache and MIME headers
+- GIVEN `web/_headers` defining `index.html`, `.js`, and `application/wasm` `.wasm` headers
+- WHEN `scripts/build-wasm` packages the bundle
+- THEN `_headers` is included and verified alongside `index.html`, `crust_app.js`, and `crust_app_bg.wasm`
+
+### Requirement: Strict HTTPS and Zero-Knowledge Web Privacy
+`crust.lesserlasagna.com` SHALL enforce HTTPS-only serving (`http://` -> `https://` `301`/`308` redirect, HSTS, `upgrade-insecure-requests`), hardened security headers in `web/_headers` (`Content-Security-Policy` with `connect-src 'self'` and external `web/boot.js`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Permissions-Policy`), and strict zero-knowledge client-side isolation with zero server storage bindings, third-party URLs, cookies, or `wasm32` telemetry beacons.
+
+#### Scenario: Deploy smoke verification enforces HTTPS redirect and security headers
+- GIVEN a deployed bundle at `https://crust.lesserlasagna.com` or an insecure `http://` `--smoke-url`
+- WHEN `scripts/deploy-web` validates the target URL and runs post-deploy smoke checks
+- THEN non-HTTPS `--smoke-url` values are rejected before deployment, HTTP requests verify a permanent `301`/`308` `Location: https://` redirect, and HTTPS `/` responses verify `Strict-Transport-Security`, hardened `Content-Security-Policy`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, and `Permissions-Policy` alongside `/boot.js`, `/crust_app.js`, and `application/wasm`
+
+#### Scenario: Zero-knowledge bundle contains no server persistence or third-party origins
+- GIVEN `web/cloudflare.config.ts`, `web/index.html`, `web/boot.js`, and `crates/crust-app/Cargo.toml`
+- WHEN pre-deploy bundle verification and `scripts/test-deploy-web` inspect them
+- THEN `cloudflare.config.ts` declares zero server persistence bindings (`entrypoint`, `kv_namespaces`, `r2_buckets`, `d1_databases`), `index.html` and `boot.js` contain no external URLs or inline script bodies, and `sentry`/`ureq` network clients stay gated off `wasm32`
+
+### Requirement: Automated GitHub Wiki Publishing
+`scripts/build-wiki` SHALL deterministically generate `_Sidebar.md`, `Home.md`, `User-Guide.md`, `Installation-and-Releases.md`, `FAQ-and-Troubleshooting.md`, and `Contributing-and-Architecture.md` from repo docs and `openspec/specs/`, cleaning stale `.md` files while keeping `.git/`, and `.github/workflows/wiki.yml` SHALL publish diffs on `main` pushes and `workflow_dispatch` (notice+exit 0 if uninitialized on push; fail on dispatch).
+
+#### Scenario: Offline generator deterministically compiles repository docs and preserves git metadata
+- GIVEN `README.md`, `CONTRIBUTING.md`, `docs/`, `openspec/specs/`, and an output directory containing `.git/HEAD` plus a stale `Obsolete.md`
+- WHEN `scripts/build-wiki <OUT_DIR>` runs twice across two directories
+- THEN identical deterministic content is generated across runs, `.git/HEAD` is preserved, `Obsolete.md` is removed, and all six wiki pages link cleanly via `_Sidebar.md`
+
+#### Scenario: Wiki workflow publishes diffs safely and handles uninitialized wikis
+- GIVEN `.github/workflows/wiki.yml` triggered on `main` push or `workflow_dispatch` with SHA-pinned checkouts and `persist-credentials: false`
+- WHEN `Crust.wiki.git` already exists vs when the one-time GitHub Wiki UI bootstrap has not yet run
+- THEN existing wikis receive a clean commit and push only when content changed, whereas an uninitialized wiki emits a notice and exits `0` on push while failing loudly on `workflow_dispatch`

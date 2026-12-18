@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use crate::clipboard::{ImageClipboard, NoopClipboard};
 use crate::telemetry::{self, Event};
+use crate::updates::UpdateCheckState;
 use crust_core::{
     Canvas, Color, DEFAULT_FONT_SIZE, History, Point, SelectionBuffer, SelectionRect, StrokeStyle,
     Tool,
@@ -155,15 +156,10 @@ pub(crate) struct ActiveSelection {
 pub(crate) enum PendingAction {
     /// Open the New Canvas modal.
     NewCanvas,
-    /// Open the Open PNG modal.
-    #[cfg_attr(
-        all(target_arch = "wasm32", not(test)),
-        expect(
-            dead_code,
-            reason = "local path open modal is desktop-only until browser file I/O (#86)"
-        )
-    )]
+    /// Open a PNG file via the path prompt (desktop) or browser file picker (`wasm32`).
     OpenPath,
+    /// Open a drag-and-dropped PNG image buffer.
+    OpenDropped,
     /// Close the application window.
     #[cfg_attr(
         all(target_arch = "wasm32", not(test)),
@@ -171,6 +167,12 @@ pub(crate) enum PendingAction {
     )]
     Quit,
 }
+
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) use persistence::WebFileIntent;
 
 /// Currently open modal dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,6 +207,10 @@ pub(crate) enum ActiveModal {
         error: Option<String>,
     },
     /// Open PNG file path prompt.
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(test)),
+        expect(dead_code, reason = "local path open prompt is desktop-only")
+    )]
     OpenPath {
         /// File path input text.
         path_text: String,
@@ -218,6 +224,10 @@ pub(crate) enum ActiveModal {
         /// Validation or I/O error shown inside the dialog, if any.
         error: Option<String>,
     },
+    /// Application version, license, and documentation links dialog.
+    About,
+    /// Explicit on-demand GitHub release update check dialog.
+    CheckUpdates,
 }
 
 /// Semantic commands triggered by keyboard shortcuts.
@@ -232,31 +242,10 @@ pub(crate) enum ShortcutCommand {
     /// Redo the last undone canvas edit.
     Redo,
     /// Save to the active path, or open Save As if untitled.
-    #[cfg_attr(
-        all(target_arch = "wasm32", not(test)),
-        expect(
-            dead_code,
-            reason = "native save shortcut is desktop-only until browser file I/O (#86)"
-        )
-    )]
     Save,
     /// Open the Save As modal.
-    #[cfg_attr(
-        all(target_arch = "wasm32", not(test)),
-        expect(
-            dead_code,
-            reason = "native save-as shortcut is desktop-only until browser file I/O (#86)"
-        )
-    )]
     SaveAs,
     /// Open the Open file modal.
-    #[cfg_attr(
-        all(target_arch = "wasm32", not(test)),
-        expect(
-            dead_code,
-            reason = "native open shortcut is desktop-only until browser file I/O (#86)"
-        )
-    )]
     Open,
     /// Open the New Canvas modal.
     New,
@@ -384,8 +373,14 @@ pub(crate) struct PaintAppState {
     pub(crate) cursor_pos: Option<Point>,
     /// Currently visible modal dialog.
     pub(crate) modal: ActiveModal,
+    /// Latest status of any explicit `Help -> Check for Updates...` request.
+    pub(crate) update_check: UpdateCheckState,
     /// Deferred action waiting for an untitled `Save As` completion.
     pub(crate) pending_after_save: Option<PendingAction>,
+    /// Deferred drag-and-dropped PNG `(name, bytes)` awaiting confirmation.
+    pub(crate) pending_dropped_file: Option<(String, Vec<u8>)>,
+    /// Next browser file I/O intent awaiting execution by the `wasm32` bridge.
+    pub(crate) pending_web_intent: Option<WebFileIntent>,
     /// Active drag interaction, if any.
     pub(crate) drag: Option<DragState>,
     /// Active rectangular selection (and optional floating payload), if any.
@@ -450,7 +445,10 @@ impl PaintAppState {
             status_message: "Ready".to_owned(),
             cursor_pos: None,
             modal: ActiveModal::None,
+            update_check: UpdateCheckState::Idle,
             pending_after_save: None,
+            pending_dropped_file: None,
+            pending_web_intent: None,
             drag: None,
             selection: None,
             clipboard: None,
@@ -1120,6 +1118,7 @@ impl PaintAppState {
     /// Opens the New Canvas modal initialized with current canvas dimensions.
     pub(crate) fn open_new_modal(&mut self) {
         self.pending_after_save = None;
+        self.pending_dropped_file = None;
         self.cancel_stroke();
         self.modal = ActiveModal::NewCanvas {
             width_text: self.canvas.width().to_string(),
@@ -1162,6 +1161,7 @@ impl PaintAppState {
                 self.text_entry = None;
                 self.texture_dirty = true;
                 self.modal = ActiveModal::None;
+                self.pending_web_intent = Some(WebFileIntent::ClearRetainedHandle);
                 self.status_message = format!("Created {w}x{h} canvas");
             }
             Err(err) => {
@@ -1225,7 +1225,38 @@ impl PaintAppState {
     /// Closes any active modal without applying changes.
     pub(crate) fn close_modal(&mut self) {
         self.pending_after_save = None;
+        self.pending_dropped_file = None;
         self.modal = ActiveModal::None;
+    }
+
+    /// Opens the `Help -> About Crust` modal dialog when no document modal is active.
+    pub(crate) fn open_about_modal(&mut self) {
+        if self.modal != ActiveModal::None
+            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
+        {
+            return;
+        }
+        self.pending_after_save = None;
+        self.pending_dropped_file = None;
+        self.drag = None;
+        self.modal = ActiveModal::About;
+    }
+
+    /// Opens the `Help -> Check for Updates...` modal dialog when no document modal is active.
+    pub(crate) fn open_check_updates_modal(&mut self) {
+        if self.modal != ActiveModal::None
+            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
+        {
+            return;
+        }
+        self.pending_after_save = None;
+        self.pending_dropped_file = None;
+        self.drag = None;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.update_check = UpdateCheckState::WebManaged;
+        }
+        self.modal = ActiveModal::CheckUpdates;
     }
 
     /// Dispatches a keyboard shortcut command.
@@ -1249,10 +1280,11 @@ impl PaintAppState {
             ShortcutCommand::Save => self.save(),
             #[cfg(not(target_arch = "wasm32"))]
             ShortcutCommand::SaveAs => self.open_save_as_modal(),
-            #[cfg(not(target_arch = "wasm32"))]
-            ShortcutCommand::Open => self.request_open_path(),
             #[cfg(target_arch = "wasm32")]
-            ShortcutCommand::Save | ShortcutCommand::SaveAs | ShortcutCommand::Open => {}
+            ShortcutCommand::Save => self.queue_web_save(false, false),
+            #[cfg(target_arch = "wasm32")]
+            ShortcutCommand::SaveAs => self.queue_web_save_as(false),
+            ShortcutCommand::Open => self.request_open_path(),
             ShortcutCommand::New => self.request_new_canvas(),
             ShortcutCommand::SelectTool(tool) => self.set_tool(tool),
             ShortcutCommand::DecreaseBrushSize => self.decrement_brush_size(),

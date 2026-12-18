@@ -15,7 +15,7 @@ use crate::theme;
 const TOOL_TILE_SIZE: egui::Vec2 = egui::vec2(49.0, 42.0);
 const TOOL_ICON_AREA: egui::Vec2 = egui::vec2(24.0, 22.0);
 
-fn mono(text: impl Into<String>, size: f32, color: egui::Color32) -> egui::RichText {
+pub(super) fn mono(text: impl Into<String>, size: f32, color: egui::Color32) -> egui::RichText {
     egui::RichText::new(text)
         .font(egui::FontId::monospace(size))
         .color(color)
@@ -307,7 +307,6 @@ fn render_history_actions_ui(
         .find_map(|(clicked, cmd)| clicked.then_some(cmd))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn compact_save_status_button(
     ui: &mut egui::Ui,
     dirty: bool,
@@ -374,10 +373,13 @@ impl PaintApp {
                         ui.label(mono("CRUST", 12.0, theme::SPARK).strong());
                         ui.separator();
 
-                        self.ui_file_menu(ui);
-                        self.ui_edit_menu(ui);
-                        self.ui_image_menu(ui);
-                        self.ui_view_menu(ui);
+                        ui.add_enabled_ui(!modal_open, |ui| {
+                            self.ui_file_menu(ui);
+                            self.ui_edit_menu(ui);
+                            self.ui_image_menu(ui);
+                            self.ui_view_menu(ui);
+                            self.ui_help_menu(ui);
+                        });
 
                         ui.separator();
                         save_clicked = self.render_doc_chip(ui, !modal_open);
@@ -389,12 +391,9 @@ impl PaintApp {
             })
             .response;
         if !modal_open {
-            #[cfg(not(target_arch = "wasm32"))]
             if save_clicked {
-                self.state.save();
+                self.trigger_save();
             }
-            #[cfg(target_arch = "wasm32")]
-            let _ = save_clicked;
             match quick {
                 QuickAction::None => {}
                 QuickAction::ZoomIn => self.state.zoom_in(),
@@ -433,17 +432,9 @@ impl PaintApp {
                             .truncate(),
                         );
                     });
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        let dirty = self.state.canvas.is_dirty();
-                        let has_active_path = self.state.active_path.is_some();
-                        compact_save_status_button(ui, dirty, has_active_path, controls_enabled)
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        let _ = controls_enabled;
-                        false
-                    }
+                    let dirty = self.state.canvas.is_dirty();
+                    let has_active_path = self.state.active_path.is_some();
+                    compact_save_status_button(ui, dirty, has_active_path, controls_enabled)
                 })
                 .inner
             })
