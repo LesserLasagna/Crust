@@ -105,19 +105,34 @@ Readiness SHALL report `worker-inference-isolation` as passed only from verifiab
 - THEN it reports `worker-inference-isolation` as passed from container and network topology evidence without contacting the inference endpoint
 
 ### Requirement: Orphaned Factory Volume Hygiene
-Offline readiness SHALL report `orphaned-volumes` as blocked when per-run factory cache volumes exist that no container references, naming each leftover and remediating with the explicit cleanup command. The separate `scripts/factory-volumes cleanup` command SHALL remove only unused volumes matching the per-run factory naming pattern, SHALL leave in-use and unrecognized volumes untouched, and SHALL perform no automatic or broad deletion.
+Offline readiness SHALL block `orphaned-volumes` on unreferenced local per-run factory caches and remediate with `--owner`-scoped cleanup. Owner-scoped launches SHALL keep a labeled reference on their Cargo cache across the fetch-to-gate interval. `scripts/factory-volumes` SHALL exclude Swarm cluster volumes, remove only selected unused local volumes without `--force`, report partial failures nonzero, stop its Docker child on `SIGTERM`, and leave other volumes untouched.
 
 #### Scenario: Interrupted run leftovers are reported
-- GIVEN a run killed before its owned-resource cleanup left a per-run factory cache volume no container references
+- GIVEN a run killed before its owned-resource cleanup left a local per-run factory cache volume no container references
 - WHEN offline readiness runs with a validated manifest
-- THEN it reports `orphaned-volumes` as blocked, names the leftover volumes, and remediates with the explicit cleanup command
+- THEN it reports `orphaned-volumes` as blocked, names the leftover volumes, and remediates with the explicit `--owner`-scoped cleanup command
 
-#### Scenario: Cleanup removes only unused factory volumes
-- GIVEN unused per-run factory volumes, an in-use per-run factory volume, and volumes outside the per-run naming pattern
-- WHEN the explicit cleanup command runs
-- THEN it removes exactly the unused per-run volumes and leaves every other volume untouched
+#### Scenario: Cleanup removes only selected unused local factory volumes
+- GIVEN unused local per-run factory volumes from multiple owners, an in-use per-run factory volume, a Swarm cluster volume, and volumes outside the per-run naming pattern
+- WHEN the explicit cleanup command runs with an owner or exact-volume selection
+- THEN it removes only the selected unused local per-run volumes without `--force` and leaves every other owner, in-use, cluster, and unrecognized volume untouched
+
+#### Scenario: Live run cache survives cleanup during the fetch-to-gate interval
+- GIVEN an owner-scoped `scripts/in-container` invocation whose `fetch` container has exited before the offline `gate` container attaches
+- WHEN `scripts/factory-volumes cleanup` runs during that interval
+- THEN the owner-labeled fetch container reference keeps the per-run Cargo cache intact until the gate finishes
+
+#### Scenario: Partial failure reports confirmed deletions and fails nonzero
+- GIVEN a cleanup selection where one volume succeeds and another fails removal
+- WHEN `scripts/factory-volumes cleanup` runs
+- THEN it prints confirmed deletions, identifies the failed volume on stderr, and exits nonzero
+
+#### Scenario: SIGTERM stops active cleanup without starting further removals
+- GIVEN `scripts/factory-volumes cleanup` is running a removal against Docker
+- WHEN it receives `SIGTERM`
+- THEN it stops and reaps the active Docker child and exits without starting subsequent removals
 
 #### Scenario: No leftovers remain
-- GIVEN no unused per-run factory cache volumes
+- GIVEN no unused local per-run factory cache volumes
 - WHEN offline readiness runs
 - THEN it reports `orphaned-volumes` as passed
