@@ -234,7 +234,7 @@ EOF
 
 Open **[https://crust.run](https://crust.run)** (or alias [crust.lesserlasagna.com](https://crust.lesserlasagna.com)) in any WebAssembly + WebGL capable browser. Static assets deploy continuously from `main` releases via Cloudflare Workers Static Assets (`web/cloudflare.config.ts`).
 
-## Linux Desktop Binary
+## Linux Native Binaries (`crust`, `crust-cli`, `crust-mcp`)
 
 1. Download `crust-linux-x86_64.tar.gz` and `SHA256SUMS` from [GitHub Releases](https://github.com/LesserLasagna/Crust/releases).
 2. Verify the archive checksum before extracting and launching:
@@ -242,7 +242,9 @@ Open **[https://crust.run](https://crust.run)** (or alias [crust.lesserlasagna.c
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing &&
   tar -xzf crust-linux-x86_64.tar.gz &&
-  ./crust
+  ./crust --version &&
+  ./crust-cli --version &&
+  ./crust-mcp --version
 ```
 
 ## Build from Source
@@ -253,11 +255,13 @@ Run inside the pinned devcontainer or directly with Rust matching `rust-toolchai
 cargo run --release -p crust-app --bin crust --locked
 ```
 
-Build the browser WebAssembly bundle locally:
+Build the browser WebAssembly bundle (including `version.json`) locally:
 
 ```sh
 scripts/in-container just build-wasm
 ```
+
+An optional `profiles: [e2e]` Playwright sidecar in `.devcontainer/compose.yaml` runs `scripts/e2e-wasm-smoke.mjs` against `/reports/wasm-dist` read-only while keeping `rust-devcontainer` single-image.
 
 ## Release Automation & Operations
 

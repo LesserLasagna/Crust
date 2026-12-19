@@ -81,6 +81,12 @@ case "$url" in
       printf 'HTTP/2 200\r\ncontent-type: application/wasm\r\n\r\n' >"$hdr_file"
     fi
     ;;
+  */version.json)
+    if [ -f "$dir/version.missing" ]; then
+      exit 22
+    fi
+    cat "$dir/mock_version.json" >"$out_file"
+    ;;
   *)
     if [ -f "$dir/index.bad" ]; then
       exit 22
@@ -113,6 +119,8 @@ cp "$top/web/index.html" "$sample_bundle/index.html"
 cp "$top/web/boot.js" "$sample_bundle/boot.js"
 printf 'export default async function init() {}\n' >"$sample_bundle/crust_app.js"
 printf '\000asm\001\000\000\000' >"$sample_bundle/crust_app_bg.wasm"
+printf '{"tag":"v0.1.0-main.4.g6066433","version":"0.1.0-main.4.g6066433","sha":"6066433"}\n' >"$sample_bundle/version.json"
+cp "$sample_bundle/version.json" "$bin/mock_version.json"
 
 mkdir -p "$bin/release_assets"
 tar -C "$sample_bundle" -czf "$bin/release_assets/crust-web-wasm.tar.gz" .
@@ -121,7 +129,8 @@ tar -C "$sample_bundle" -czf "$bin/release_assets/crust-web-wasm.tar.gz" .
 reset_stubs() {
   rm -f "$bin"/cf.count "$bin"/cf.*.cwd "$bin"/cf.*.args "$bin"/cf.*.bundle "$bin"/cf.fail \
     "$bin"/gh.args "$bin"/curl.urls "$bin"/wasm.badtype "$bin"/index.bad \
-    "$bin"/redirect.bad "$bin"/headers.missing
+    "$bin"/redirect.bad "$bin"/headers.missing "$bin"/version.missing
+  cp "$sample_bundle/version.json" "$bin/mock_version.json"
 }
 
 # 1. Verify _headers security/cache rules, external boot.js, and zero-knowledge config.
@@ -132,6 +141,8 @@ grep -q 'Referrer-Policy: no-referrer' "$top/web/_headers"
 grep -q 'X-Content-Type-Options: nosniff' "$top/web/_headers"
 grep -q 'Permissions-Policy:' "$top/web/_headers"
 grep -q '^/index\.html' "$top/web/_headers"
+grep -q '^/version\.json' "$top/web/_headers"
+grep -q 'Content-Type: application/json; charset=utf-8' "$top/web/_headers"
 grep -q 'Content-Type: application/wasm' "$top/web/_headers"
 grep -q '<script type="module" src="./boot.js"></script>' "$top/web/index.html"
 if grep -qiE 'https?://' "$top/web/index.html" "$top/web/boot.js"; then
@@ -183,9 +194,11 @@ grep -qx 'v0.1.0-main.4.g6066433' "$bin/cf.1.args"
 grep -qx '_headers' "$bin/cf.1.bundle"
 grep -qx 'boot.js' "$bin/cf.1.bundle"
 grep -qx 'crust_app_bg.wasm' "$bin/cf.1.bundle"
+grep -qx 'version.json' "$bin/cf.1.bundle"
 grep -qx 'http://crust.run/' "$bin/curl.urls"
 grep -qx 'https://crust.run/boot.js' "$bin/curl.urls"
 grep -qx 'https://crust.run/crust_app_bg.wasm' "$bin/curl.urls"
+grep -qx 'https://crust.run/version.json' "$bin/curl.urls"
 printf 'ok: release checksum, cf deploy, _headers, and smoke checks\n'
 
 # 5. Tampered SHA256SUMS rejects deployment before calling cf.
@@ -272,5 +285,57 @@ if CLOUDFLARE_API_TOKEN=secret-token-value SMOKE_RETRIES=1 SMOKE_RETRY_DELAY=0 P
   exit 1
 fi
 printf 'ok: insecure URL, missing HTTPS redirect, and missing security headers rejected\n'
+
+# 12. Missing or malformed version.json in bundle is rejected before calling cf.
+reset_stubs
+missing_ver_bundle="$tmpdir/missing_ver_bundle"
+cp -R "$sample_bundle" "$missing_ver_bundle"
+rm -f "$missing_ver_bundle/version.json"
+if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --dir "$missing_ver_bundle" 2>/dev/null; then
+  printf 'expected rejection when bundle is missing version.json\n' >&2
+  exit 1
+fi
+[ ! -f "$bin/cf.count" ]
+
+bad_ver_bundle="$tmpdir/bad_ver_bundle"
+cp -R "$sample_bundle" "$bad_ver_bundle"
+printf '{"tag":"v0.1.0","version":""}\n' >"$bad_ver_bundle/version.json"
+if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --dir "$bad_ver_bundle" 2>/dev/null; then
+  printf 'expected rejection when bundle version.json is missing required fields\n' >&2
+  exit 1
+fi
+[ ! -f "$bin/cf.count" ]
+printf 'ok: missing or malformed bundle version.json rejected\n'
+
+# 13. Mismatched bundle version.json tag with --release is rejected before calling cf.
+reset_stubs
+tar -C "$sample_bundle" -czf "$bin/release_assets/crust-web-wasm.tar.gz" .
+(cd "$bin/release_assets" && sha256sum crust-web-wasm.tar.gz >SHA256SUMS)
+if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --release v9.9.9 2>/dev/null; then
+  printf 'expected rejection when bundle version.json tag mismatches --release\n' >&2
+  exit 1
+fi
+[ ! -f "$bin/cf.count" ]
+printf 'ok: mismatched pre-deploy version.json tag rejected\n'
+
+# 14. Mismatched or missing live /version.json fails smoke check.
+reset_stubs
+printf '{"tag":"v9.9.9","version":"9.9.9","sha":"deadbee"}\n' >"$bin/mock_version.json"
+if CLOUDFLARE_API_TOKEN=secret-token-value SMOKE_RETRIES=1 SMOKE_RETRY_DELAY=0 PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --release v0.1.0-main.4.g6066433 2>/dev/null; then
+  printf 'expected smoke failure when live version.json tag mismatches --release\n' >&2
+  exit 1
+fi
+reset_stubs
+touch "$bin/version.missing"
+if CLOUDFLARE_API_TOKEN=secret-token-value SMOKE_RETRIES=1 SMOKE_RETRY_DELAY=0 PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --dir "$sample_bundle" 2>/dev/null; then
+  printf 'expected smoke failure when live version.json returns HTTP failure\n' >&2
+  exit 1
+fi
+printf 'ok: mismatched or missing live version.json rejected\n'
 
 printf 'test-deploy-web: all passed\n'

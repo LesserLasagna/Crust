@@ -57,13 +57,7 @@ struct SessionCreds {
 }
 
 fn running_version() -> &'static str {
-    let raw = option_env!("CRUST_RELEASE_TAG")
-        .map(str::trim)
-        .filter(|tag| !tag.is_empty())
-        .unwrap_or(env!("CARGO_PKG_VERSION"));
-    raw.strip_prefix('v')
-        .or_else(|| raw.strip_prefix('V'))
-        .unwrap_or(raw)
+    crust_core::version::release_version()
 }
 
 #[expect(

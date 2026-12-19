@@ -17,6 +17,7 @@ name = "crust-mcp"
 path = "src/main.rs"
 
 [dependencies]
+crust-core = { workspace = true }
 serde_json = { workspace = true }
 
 [lints]

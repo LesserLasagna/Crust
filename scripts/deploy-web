@@ -162,11 +162,31 @@ if [ ! -f "$stage_bundle/_headers" ] && [ -f "$top/web/_headers" ]; then
   cp "$top/web/_headers" "$stage_bundle/_headers"
 fi
 
-for required in _headers index.html boot.js crust_app.js crust_app_bg.wasm; do
+for required in _headers index.html boot.js crust_app.js crust_app_bg.wasm version.json; do
   if [ ! -s "$stage_bundle/$required" ]; then
     die "bundle missing or empty file: $required"
   fi
 done
+
+validate_version_json() {
+  local manifest=$1
+  local expected_tag=${2:-}
+  [ -s "$manifest" ] || return 1
+  jq -e --arg expected "$expected_tag" '
+    type == "object"
+    and (.tag | type == "string" and length > 0)
+    and (.version | type == "string" and length > 0)
+    and (.sha | type == "string" and length > 0)
+    and ($expected == "" or .tag == $expected)
+  ' "$manifest" >/dev/null 2>&1
+}
+
+if ! validate_version_json "$stage_bundle/version.json" "$release_tag"; then
+  if [ -n "$release_tag" ]; then
+    die "bundle version.json is missing required fields or tag does not match $release_tag"
+  fi
+  die "bundle version.json must be valid JSON with non-empty tag, version, and sha fields"
+fi
 
 inline_scripts=$(grep -ci '<script' "$stage_bundle/index.html" || true)
 external_boot=$(grep -c '<script type="module" src="./boot.js"></script>' "$stage_bundle/index.html" || true)
@@ -238,7 +258,9 @@ while :; do
     && "$curl_bin" -fsS --max-time 15 -o "$workdir/crust_app.js" "$smoke_url/crust_app.js" \
     && [ -s "$workdir/crust_app.js" ] \
     && "$curl_bin" -fsS --max-time 15 -D "$wasm_headers" -o /dev/null "$smoke_url/crust_app_bg.wasm" \
-    && grep -qiE '^content-type:[[:space:]]*application/wasm\b' "$wasm_headers"; then
+    && grep -qiE '^content-type:[[:space:]]*application/wasm\b' "$wasm_headers" \
+    && "$curl_bin" -fsS --max-time 15 -o "$workdir/version.json" "$smoke_url/version.json" \
+    && validate_version_json "$workdir/version.json" "$release_tag"; then
     note "Verified live WebAssembly deployment at $smoke_url (${release_tag:-local bundle})."
     exit 0
   fi

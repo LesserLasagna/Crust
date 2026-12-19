@@ -147,7 +147,7 @@ fn handle_initialize(params: &Value) -> Value {
         },
         "serverInfo": {
             "name": "crust-mcp",
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": crust_core::version::release_version(),
         }
     })
 }
