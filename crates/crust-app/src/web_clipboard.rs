@@ -14,6 +14,7 @@ let maxDim = 0;
 let maxRgbaBytes = 0;
 let maxPngBytes = 0;
 let imagePasteEnabled = true;
+let preferLocalPaste = false;
 let currentDocGen = 0;
 let pasteEventSeq = 0;
 let shortcutPastePending = false;
@@ -351,9 +352,10 @@ function findImageFromEventItems(items) {
   return supported || unsupported;
 }
 
-export function set_paste_context(enabled, docGen) {
+export function set_paste_context(enabled, docGen, preferLocal) {
   imagePasteEnabled = Boolean(enabled);
   currentDocGen = docGen;
+  preferLocalPaste = Boolean(preferLocal);
 }
 
 export function take_shortcut_paste_handled() {
@@ -392,6 +394,11 @@ export function install_paste_listener(callback, limitDim, limitRgba, limitPng) 
   };
   activePasteListener = (event) => {
     if (!imagePasteEnabled) return;
+    if (shortcutPastePending && preferLocalPaste) {
+      shortcutPastePending = false;
+      shortcutPasteHandledByEvent = false;
+      return;
+    }
     const found = findImageFromEventItems(event.clipboardData && event.clipboardData.items);
     if (!found) {
       shortcutPastePending = false;
@@ -548,7 +555,7 @@ export function clipboard_result_doc_gen(res) {
 "#)]
 extern "C" {
     #[wasm_bindgen(js_name = "set_paste_context")]
-    fn js_set_paste_context(enabled: bool, doc_gen: f64);
+    fn js_set_paste_context(enabled: bool, doc_gen: f64, prefer_local: bool);
     #[wasm_bindgen(js_name = "take_shortcut_paste_handled")]
     fn js_take_shortcut_paste_handled() -> bool;
     #[wasm_bindgen(js_name = "install_paste_listener")]
@@ -636,7 +643,7 @@ pub(crate) struct WebClipboardBridge {
     tx: Sender<WebClipboardEvent>,
     rx: Receiver<WebClipboardEvent>,
     listener_callback: Option<Closure<dyn FnMut(JsValue)>>,
-    last_context: Option<(bool, u64)>,
+    last_context: Option<(bool, u64, bool)>,
 }
 
 impl Default for WebClipboardBridge {
@@ -660,9 +667,15 @@ impl Drop for WebClipboardBridge {
 }
 
 impl WebClipboardBridge {
-    /// Ensures the `window` `paste` listener is installed and synchronizes paste enablement and
-    /// active document generation.
-    pub(crate) fn sync(&mut self, ctx: &egui::Context, image_paste_enabled: bool, doc_gen: u64) {
+    /// Ensures the `window` `paste` listener is installed and synchronizes paste enablement,
+    /// active document generation, and local-only cut precedence.
+    pub(crate) fn sync(
+        &mut self,
+        ctx: &egui::Context,
+        image_paste_enabled: bool,
+        doc_gen: u64,
+        prefer_local: bool,
+    ) {
         if self.listener_callback.is_none() {
             let tx = self.tx.clone();
             let wake_ctx = ctx.clone();
@@ -681,10 +694,10 @@ impl WebClipboardBridge {
             );
             self.listener_callback = Some(callback);
         }
-        let next = (image_paste_enabled, doc_gen);
+        let next = (image_paste_enabled, doc_gen, prefer_local);
         if self.last_context != Some(next) {
             self.last_context = Some(next);
-            js_set_paste_context(image_paste_enabled, u64_to_f64(doc_gen));
+            js_set_paste_context(image_paste_enabled, u64_to_f64(doc_gen), prefer_local);
         }
     }
 
