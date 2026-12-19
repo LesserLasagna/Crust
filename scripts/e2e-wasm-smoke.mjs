@@ -42,7 +42,14 @@ const SECURITY_HEADERS = {
 function createStaticServer(rootDir) {
   return http.createServer((req, res) => {
     const rawUrl = new URL(req.url ?? "/", "http://127.0.0.1");
-    let pathname = decodeURIComponent(rawUrl.pathname);
+    let pathname;
+    try {
+      pathname = decodeURIComponent(rawUrl.pathname);
+    } catch {
+      res.writeHead(400, SECURITY_HEADERS);
+      res.end("Bad request");
+      return;
+    }
     if (pathname === "/") {
       pathname = "/index.html";
     }

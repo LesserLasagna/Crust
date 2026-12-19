@@ -132,10 +132,12 @@ services:
     image: ${E2E_IMAGE:-mcr.microsoft.com/playwright:v1.52.0-noble}
     pull_policy: missing
     profiles: [e2e]
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     init: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     read_only: true
+    network_mode: none
     pids_limit: ${E2E_PIDS_LIMIT:-1024}
     mem_limit: ${E2E_MEM_LIMIT:-4g}
     cpus: ${E2E_CPUS:-2}
