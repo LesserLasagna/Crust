@@ -315,17 +315,56 @@ fn skips_pull_request(condition: &str) -> bool {
     !branches.is_empty() && branches.into_iter().all(branch_excludes_pull_request)
 }
 
+fn normalize_condition(condition: &str) -> String {
+    let mut expr = condition
+        .trim()
+        .trim_start_matches(['|', '>', '-', '+'])
+        .trim();
+    if let Some(inner) = expr.strip_prefix("${{").and_then(|s| s.strip_suffix("}}")) {
+        expr = inner.trim();
+    }
+    expr.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn is_disabled_condition(condition: &str) -> bool {
+    let normalized = normalize_condition(condition);
+    if normalized.is_empty() {
+        return false;
+    }
+    normalized.split("||").all(|branch| {
+        branch.split("&&").any(|conjunct| {
+            let token = conjunct
+                .trim()
+                .trim_matches(|c| c == '(' || c == ')')
+                .trim();
+            matches!(token, "false" | "!true" | "0" | "''" | "\"\"" | "null")
+        })
+    })
+}
+
 fn pinned_local_reviewer(
     lines: &[&str],
     step: &Range<usize>,
     job: &Range<usize>,
     steps: &[Range<usize>],
 ) -> bool {
+    let step_cond = normalize_condition(&if_condition(lines, step));
     step_uses_exact(lines, step, "./.reports/droid-action")
         && steps.iter().any(|checkout| {
+            let checkout_cond = if_condition(lines, checkout);
+            let norm_checkout = normalize_condition(&checkout_cond);
+            let condition_matches = norm_checkout.is_empty()
+                || matches!(norm_checkout.as_str(), "true" | "success()" | "always()")
+                || norm_checkout == step_cond;
             job.contains(&checkout.start)
                 && checkout.end <= step.start
-                && !skips_pull_request(&if_condition(lines, checkout))
+                && !is_disabled_condition(&checkout_cond)
+                && !skips_pull_request(&checkout_cond)
+                && !skips_review_action(&checkout_cond)
+                && condition_matches
                 && step_uses_line(lines, checkout, "actions/checkout@").is_some()
                 && step_with_input(lines, checkout, "repository") == Some("Factory-AI/droid-action")
                 && step_with_input(lines, checkout, "path") == Some(".reports/droid-action")
@@ -569,7 +608,9 @@ fn inspect(rel: &Path, text: &str) -> Workflow {
             .iter()
             .filter(|job| {
                 let cond = if_condition(&lines, job);
-                !skips_pull_request(&cond) && !skips_review_action(&cond)
+                !is_disabled_condition(&cond)
+                    && !skips_pull_request(&cond)
+                    && !skips_review_action(&cond)
             })
             .any(|job| {
                 all_steps
@@ -577,7 +618,8 @@ fn inspect(rel: &Path, text: &str) -> Workflow {
                     .filter(|step| job.contains(&step.start))
                     .any(|step| {
                         let cond = if_condition(&lines, step);
-                        !skips_pull_request(&cond)
+                        !is_disabled_condition(&cond)
+                            && !skips_pull_request(&cond)
                             && !skips_review_action(&cond)
                             && (step_uses_line(&lines, step, "Factory-AI/droid-action@").is_some()
                                 || pinned_local_reviewer(&lines, step, job, &all_steps))
@@ -892,6 +934,56 @@ mod tests {
             PathBuf::from(".github/workflows/notes.md"),
         ];
         assert!(check(dir.path(), &files).expect("check").is_empty());
+    }
+
+    #[test]
+    fn reports_pinned_local_reviewer_with_disabled_or_mismatched_checkout_condition() {
+        let base_local = "\
+on:
+  pull_request:
+    types: [opened, ready_for_review, reopened, synchronize]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  review:
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: CHECKOUT_IF
+        with:
+          repository: Factory-AI/droid-action
+          ref: 035954f0d86a72304d87a75a8625aa34699e1274
+          path: .reports/droid-action
+          persist-credentials: false
+      - uses: ./.reports/droid-action
+        if: steps.key.outputs.present == 'true'
+        with:
+          automatic_review: true
+";
+        let valid = base_local.replace("CHECKOUT_IF", "steps.key.outputs.present == 'true'");
+        assert!(run(&[("review.yml", &valid)]).is_empty());
+
+        for bad in [
+            "false",
+            "${{ false }}",
+            "${{ !true }}",
+            "0",
+            "github.event.action != 'synchronize'",
+            "steps.other.outputs.enabled == 'true'",
+        ] {
+            let yaml = base_local.replace("CHECKOUT_IF", bad);
+            assert_eq!(
+                run(&[("review.yml", &yaml)]).len(),
+                1,
+                "expected rejection for checkout if: {bad}"
+            );
+        }
+
+        let disabled_step = REVIEW.replace(
+            "      - uses: Factory-AI/droid-action@def",
+            "      - uses: Factory-AI/droid-action@def\n        if: ${{ false }}",
+        );
+        assert_eq!(run(&[("review.yml", &disabled_step)]).len(), 1);
     }
 
     #[test]

@@ -49,7 +49,12 @@ elif args[:2] == ['api','repos/LesserLasagna/Crust']:
     value = {'permissions':{'push':True}, 'allow_squash_merge':True}
     if '--include' in args: print('HTTP/2.0 200 OK\\nX-OAuth-Scopes: repo, workflow, project\\n')
 elif args[:2] == ['issue','list']:
-    value = [{'number':1001, 'labels':state['labels'],\n              'state':'CLOSED' if state.get('closed') else 'OPEN'}]
+    labels = state['labels']
+    if (root/'fail-audit-labels').exists():
+        labels = [label for label in labels if label['name'] not in ('type: feature','area: core','P2')]
+    value = [{'number':1001, 'labels':labels,\n              'state':'CLOSED' if state.get('closed') else 'OPEN'}]
+    if (root/'noncompliant-second-issue').exists():
+        value.append({'number':1002, 'labels':[{'name':'type: bug'}], 'state':'OPEN'})
 elif args[:2] == ['issue','view']:
     labels = state['labels']
     if (root/'fail-audit-labels').exists():
@@ -525,10 +530,78 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
         self.assertEqual(sum("/collaborators/maintainer/permission" in call[1]
                              for call in calls if call[0] == "api"), 2)
 
+    def adopts_file_to_directory_and_directory_to_file_refactors(self):
+        from factorylib.process import Budget
+        from factorylib.worker import execute_worker
+
+        for direction in ("file-to-dir", "dir-to-file"):
+            with self.subTest(direction=direction):
+                work = self.directory / f"refactor-{direction}"
+                subprocess.run(["git", "clone", "-q", str(self.tree), str(work)], check=True, timeout=30)
+                if direction == "file-to-dir":
+                    (work / "pkg").mkdir(parents=True, exist_ok=True)
+                    (work / "pkg/mod.rs").write_text("pub fn old() {}\n")
+                else:
+                    (work / "pkg/mod").mkdir(parents=True, exist_ok=True)
+                    (work / "pkg/mod/sub.rs").write_text("pub fn nested() {}\n")
+                subprocess.run(["git", "-C", str(work), "add", "-A"], check=True, timeout=30)
+                tree = subprocess.check_output(["git", "-C", str(work), "write-tree"], text=True, timeout=30).strip()
+                parent = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True, timeout=30).strip()
+                commit_body = (f"tree {tree}\nparent {parent}\nauthor Fixture <fixture@example.test> 0 +0000\n"
+                               "committer Fixture <fixture@example.test> 0 +0000\n\nrefactor base\n")
+                head = subprocess.check_output(
+                    ["git", "-C", str(work), "hash-object", "-t", "commit", "-w", "--stdin"],
+                    input=commit_body, text=True, timeout=30).strip()
+                subprocess.run(["git", "-C", str(work), "reset", "--hard", "-q", head], check=True, timeout=30)
+
+                fake_docker = self.directory / f"docker-{direction}"
+                fake_docker.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, pathlib, shutil, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "if args and args[0] in ('ps', 'rm'): sys.exit(0)\n"
+                    "mount = next(a for a in args if ',target=/work' in a)\n"
+                    "checkout = pathlib.Path(mount.split('source=', 1)[1].split(',', 1)[0])\n"
+                    "ctx = json.loads((checkout / '.factory/context.json').read_text())\n"
+                    f"direction = {direction!r}\n"
+                    "if direction == 'file-to-dir':\n"
+                    "    (checkout / 'pkg/mod.rs').unlink()\n"
+                    "    (checkout / 'pkg/mod.rs').mkdir()\n"
+                    "    (checkout / 'pkg/mod.rs/sub.rs').write_text('pub fn sub() {}\\n')\n"
+                    "    files = ['pkg/mod.rs', 'pkg/mod.rs/sub.rs']\n"
+                    "else:\n"
+                    "    shutil.rmtree(checkout / 'pkg/mod')\n"
+                    "    (checkout / 'pkg/mod').write_text('pub fn flat() {}\\n')\n"
+                    "    files = ['pkg/mod/sub.rs', 'pkg/mod']\n"
+                    "(checkout / '.factory/result.json').write_text(json.dumps({\n"
+                    "    'version': 1, 'repository': ctx['repository'], 'issue': ctx['issue'],\n"
+                    "    'slug': ctx['slug'], 'head': ctx['head'], 'stage': ctx['stage'],\n"
+                    "    'verdict': 'approve', 'evidence': ['refactored'], 'findings': [],\n"
+                    "    'files': files}))\n"
+                )
+                fake_docker.chmod(0o755)
+                env = {**self.env, "FACTORY_DOCKER_BIN": str(fake_docker)}
+                expected = {"repository": "LesserLasagna/Crust", "issue": 1001,
+                            "slug": "issue-1001", "head": head, "stage": "implement"}
+                issue = {"number": 1001, "title": "Refactor", "body": "Refactor file/dir layout"}
+                with patch.dict(os.environ, env, clear=True):
+                    output = execute_worker(work, expected, issue, "WI-1001",
+                                            budget=Budget(30), contract_root=self.tree)
+                    controller = Controller(self.tree, "LesserLasagna/Crust", 1001)
+                    controller.checkout = work.resolve()
+                    controller.adopt(output)
+                if direction == "file-to-dir":
+                    self.assertTrue((work / "pkg/mod.rs").is_dir())
+                    self.assertEqual((work / "pkg/mod.rs/sub.rs").read_text(), "pub fn sub() {}\n")
+                else:
+                    self.assertTrue((work / "pkg/mod").is_file())
+                    self.assertEqual((work / "pkg/mod").read_text(), "pub fn flat() {}\n")
+
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryControllerTests(name) for name in (
         "pauses_cleanly_on_worker_quota_and_preserves_crash_exit",
+        "adopts_file_to_directory_and_directory_to_file_refactors",
         "rejects_checkpoint_authority_revoked_between_readbacks",
         "controller_children_reuse_both_inherited_factory_locks",
         "installs_stored_gh_login_in_a_private_git_credential_helper",

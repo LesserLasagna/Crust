@@ -2,7 +2,7 @@
 
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
@@ -238,11 +238,12 @@ class Controller:
                       "delivery_pr": None, "metadata_pr": None,
                       "attempts": {"revision": 0, "main_refresh": 0},
                       "evidence": [], "blocker": None, "revision": 0,
-                      "reason": None, "transition": None}
+                      "reason": None, "transition": None, "verified": {}}
         if self.partial_stage == "done":
             self.state["stage"] = "handoff"
         if stage == "done" and work_item == "-":
             raise ValueError("terminal recovery requires a recorded work-item identity")
+        merged_recovery = False
         if self.recovered:
             recorded = self.recovered.get("head")
             expected = {**self.state, "stage": self.recovered["stage"], "head": recorded}
@@ -253,6 +254,12 @@ class Controller:
                     self.git("merge-base", "--is-ancestor", recorded, head)
                 elif self.merged_delivery_head(self.recovered["delivery_pr"], branch) != recorded:
                     raise ValueError("recovered checkpoint head does not match the merged delivery")
+                else:
+                    merged_recovery = True
+                    self.state["head"] = recorded
+            elif (not remote and self.recovered.get("delivery_pr") is not None
+                    and self.merged_delivery_head(self.recovered["delivery_pr"], branch) == recorded):
+                merged_recovery = True
             self.git("merge-base", "--is-ancestor", self.recovered["base"], head)
             self.state["attempts"] = self.recovered["attempts"]
             self.state["revision"] = self.recovered["revision"]
@@ -260,6 +267,7 @@ class Controller:
             self.state["metadata_pr"] = self.recovered["metadata_pr"]
             self.state["reason"] = self.recovered.get("reason")
             self.state["transition"] = self.recovered.get("transition")
+            self.state["verified"] = dict(self.recovered.get("verified") or {})
         if self.partial_stage and self.partial_stage != "done":
             if stage in ("score", "handoff"):
                 self.quality().gate()
@@ -280,7 +288,8 @@ class Controller:
                 self.state["work_item"] = work_item
         self.save()
         if self.state["stage"] != "done":
-            self.push_checkpoint()
+            if not merged_recovery:
+                self.push_checkpoint()
             self.publish()
         return issue
 
@@ -370,20 +379,45 @@ class Controller:
         finally:
             self.durations[stage] = round(time.monotonic() - started, 3)
 
+    def _safe_checkout_path(self, relative):
+        current = self.checkout
+        for part in PurePosixPath(relative).parts:
+            current = current / part
+            if current.is_symlink():
+                raise ValueError("artifact adoption escapes the owned checkout")
+            if not current.exists() or current.is_file():
+                break
+        path = self.checkout / relative
+        if not path.resolve().is_relative_to(self.checkout):
+            raise ValueError("artifact adoption escapes the owned checkout")
+        return path
+
     def adopt(self, output):
         if output.result["verdict"] != "approve" or output.result["findings"]:
             raise ValueError("worker did not approve the stage postconditions")
         self.budget.remaining(1)
-        for file, data in output.artifacts.items():
-            path = self.checkout / file
-            if path.is_symlink() or not path.resolve().is_relative_to(self.checkout):
-                raise ValueError("artifact adoption escapes the owned checkout")
-            if data is None:
-                path.unlink()
-            else:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(data)
-                path.chmod(output.modes[file])
+        deletions = sorted((file for file, data in output.artifacts.items() if data is None),
+                           key=lambda item: (-len(PurePosixPath(item).parts), item))
+        creations = sorted((file for file, data in output.artifacts.items() if data is not None))
+        for file in deletions:
+            path = self._safe_checkout_path(file)
+            if path.is_dir():
+                raise ValueError("artifact deletion targets a directory")
+            path.unlink()
+            parent = path.parent
+            while parent != self.checkout:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+        for file in creations:
+            path = self._safe_checkout_path(file)
+            if path.is_dir():
+                raise ValueError("artifact creation collides with a directory")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(output.artifacts[file])
+            path.chmod(output.modes[file])
 
     def commit(self, message):
         if not self.git("status", "--porcelain"):
@@ -584,8 +618,8 @@ def main(argv=None):
                     controller.state["transition"] = None
                     controller.save(blocker=reason)
                     controller.publish()
-                except (ValueError, OSError, subprocess.TimeoutExpired):
-                    pass
+                except (ValueError, OSError, subprocess.TimeoutExpired) as block_error:
+                    print(f"::warning::Failed to label issue #{args.issue} as stage:blocked: {block_error}")
         if quota_pause:
             print(f"::warning::{reason} (issue #{args.issue})")
             summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
