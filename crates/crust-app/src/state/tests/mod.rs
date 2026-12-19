@@ -9,6 +9,7 @@ mod pixel_grid;
 mod resize;
 mod text;
 mod transforms;
+mod web_clipboard;
 mod web_io;
 
 use super::{
