@@ -116,6 +116,14 @@ if args and args[0] == 'start':
     with (root/'broker-calls.jsonl').open('a') as stream:
         stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
     sys.exit(fb.handle_broker_start(root, args, fail=(mode == 'broker-start-fail')))
+if args and args[0] == 'inspect':
+    sys.exit(fb.handle_broker_inspect(root, args))
+if args and args[0] == 'run' and '--name' in args and args[args.index('--name')+1].startswith('crust-factory-egress-target-'):
+    print(fb.register_run_container(root, args))
+    sys.exit(0)
+if args and args[0] == 'run' and '--name' in args and args[args.index('--name')+1].startswith('crust-factory-egress-control-'):
+    print('egress-control: ok')
+    sys.exit(0)
 if args and args[0] == 'run' and '--name' in args and args[args.index('--name')+1].startswith('crust-factory-broker-probe-'):
     print('broker-isolation: ok')
     sys.exit(0)
@@ -129,6 +137,8 @@ if args and args[0] == 'rm':
     if owned.exists() and owned.read_text().strip() in targets:
         owned.unlink()
     sys.exit(fb.remove_containers(root, args, fail=(mode == 'cleanup-fail')))
+worker_cid = fb.register_run_container(root, args)
+(root/'worker-container-id').write_text(worker_cid)
 mounts = [args[i+1] for i,a in enumerate(args) if a == '--mount']
 job = next(m for m in mounts if 'target=/work' in m)
 tree = pathlib.Path(job.split('source=',1)[1].split(',',1)[0])
@@ -146,6 +156,7 @@ if mode == 'wait':
     child = subprocess.Popen([sys.executable,'-c','import time; time.sleep(2)'])
     (root/'worker-pids.json').write_text(json.dumps([os.getpid(),child.pid]))
     child.wait(timeout=3)
+    fb.remove_containers(root, ['rm', '--force', worker_cid])
     sys.exit(0)
 if mode == 'missing':
     sys.exit(0)
@@ -361,9 +372,13 @@ if mode == 'leak-duplicate':
             path = Path(f"/proc/{pid}/stat")
             self.assertTrue(not path.exists() or path.read_text().split(") ", 1)[1][0] == "Z",
                             f"owned process {pid} is still running")
+        worker_cid = (self.directory / "worker-container-id").read_text().strip()
         cleanup_calls = list(map(json.loads, (self.directory / "cleanup-calls.jsonl").read_text().splitlines()))
         self.assertEqual(len(cleanup_calls), 1)
-        self.assertTrue(all(len(target) == 12 for target in cleanup_calls[0]["argv"][2:]))
+        removed_ids = cleanup_calls[0]["argv"][2:]
+        self.assertEqual(len(removed_ids), 2)
+        self.assertIn(worker_cid, removed_ids)
+        self.assertTrue(all(len(target) == 12 for target in removed_ids))
         self.assertEqual(json.loads((self.directory / "containers.json").read_text()), {})
         self.assertEqual(json.loads((self.directory / "networks.json").read_text()), {})
 
@@ -567,17 +582,34 @@ for target in __PROBE_TARGETS__:
         raise SystemExit(f'direct egress to {target!r} unexpectedly succeeded')
     except OSError:
         pass
+def read_head(sock, allow_trailing=False):
+    limit = 8192
+    buf = bytearray()
+    while b'\\r\\n\\r\\n' not in buf:
+        if len(buf) >= limit:
+            return b''
+        chunk = sock.recv(min(512, limit - len(buf)))
+        if not chunk:
+            return b''
+        buf.extend(chunk)
+    end = buf.index(b'\\r\\n\\r\\n') + 4
+    if not allow_trailing and len(buf) > end:
+        return b''
+    return bytes(buf[:end])
+
 proxy = urllib.parse.urlparse(os.environ['HTTPS_PROXY'])
 assert proxy.hostname and proxy.port
 allow_host = '__ALLOW_HOST__'
 crlf = bytes([13, 10])
 s = socket.create_connection((proxy.hostname, proxy.port), timeout=5.0)
+s.settimeout(5.0)
 s.sendall(b'CONNECT example.com:443 HTTP/1.1' + crlf + b'Host: example.com:443' + crlf + crlf)
-assert s.recv(512).startswith(b'HTTP/1.1 403')
+assert read_head(s, allow_trailing=True).startswith((b'HTTP/1.1 403', b'HTTP/1.0 403'))
 s.close()
 s = socket.create_connection((proxy.hostname, proxy.port), timeout=5.0)
+s.settimeout(5.0)
 s.sendall(b'CONNECT ' + allow_host.encode() + b':443 HTTP/1.1' + crlf + b'Host: ' + allow_host.encode() + b':443' + crlf + crlf)
-assert s.recv(512).startswith(b'HTTP/1.1 200')
+assert read_head(s).startswith((b'HTTP/1.1 200', b'HTTP/1.0 200'))
 ctx = ssl.create_default_context(cafile=os.environ['NODE_EXTRA_CA_CERTS'])
 tls = ctx.wrap_socket(s, server_hostname=allow_host)
 tls.close()

@@ -857,12 +857,21 @@ class FactoryBrokerTests(unittest.TestCase):
             self.assertEqual(set(list_filters), {f"label=crust.factory.run={'d' * 32}"})
 
         # Case 4: verify_topology() surfaces sanitized cleanup failure alongside a failed probe.
+        def fake_verify_run(argv, *args, **kwargs):
+            if "--name" in argv and argv[argv.index("--name") + 1].startswith("crust-factory-egress-target-"):
+                return (0, "abcdef123456\n")
+            if len(argv) >= 2 and argv[1] == "inspect":
+                return (0, "172.17.0.99\n")
+            if "--name" in argv and argv[argv.index("--name") + 1].startswith("crust-factory-egress-control-"):
+                return (0, "egress-control: ok\n")
+            return (1, "probe failed")
+
         with (
             patch.object(broker, "_host_probe_ips", return_value=["172.17.0.1"]),
             patch.object(InferenceBroker, "start", return_value=None),
             patch.object(InferenceBroker, "worker_env_overlay", return_value={"FACTORY_API_KEY": "fk-session-test"}),
             patch.object(InferenceBroker, "worker_args", return_value=[]),
-            patch.object(broker, "run", return_value=(1, "probe failed")),
+            patch.object(broker, "run", side_effect=fake_verify_run),
             patch.object(InferenceBroker, "close", side_effect=ValueError("per-run internal broker network remains after cleanup")),
         ):
             with self.assertRaises(ValueError) as ctx:
@@ -872,7 +881,6 @@ class FactoryBrokerTests(unittest.TestCase):
             self.assertIn("per-run internal broker network remains after cleanup", msg)
             self.assertNotIn("fk-probe-upstream-", msg)
             self.assertNotIn("fk-session-", msg)
-
 
     def rejects_malformed_decimal_fields_and_non_ascii_auth_cleanly(self):
         # Non-ASCII superscript digit and 5,000-digit CONNECT ports return HTTP 400 (never ValueError).
@@ -910,68 +918,125 @@ class FactoryBrokerTests(unittest.TestCase):
         self.assertEqual(self.upstream.received, [])
 
     def completes_readiness_probe_when_connect_response_is_split_across_reads(self):
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(4)
-        port = srv.getsockname()[1]
+        # Allocate a closed loopback port so PROBE_EGRESS_TARGET fails immediately without network I/O.
+        closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        closed_sock.bind(("127.0.0.1", 0))
+        closed_port = closed_sock.getsockname()[1]
+        closed_sock.close()
+
         server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         server_ctx.load_cert_chain(certfile=str(self.broker_cert), keyfile=str(self.broker_key))
-        errors = []
 
-        def serve():
+        def run_probe_against_split_server(first_frags, second_frags, egress_target):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            srv.settimeout(0.1)
+            port = srv.getsockname()[1]
+            stop = threading.Event()
+            errors = []
+
+            def serve():
+                handled = 0
+                deadline = time.monotonic() + 10.0
+                try:
+                    while handled < 2 and not stop.is_set() and time.monotonic() < deadline:
+                        try:
+                            conn, _ = srv.accept()
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+                        handled += 1
+                        with conn:
+                            conn.settimeout(5.0)
+                            req = b""
+                            while b"\r\n\r\n" not in req:
+                                chunk = conn.recv(256)
+                                if not chunk:
+                                    break
+                                req += chunk
+                            if b"CONNECT example.com:443" in req:
+                                for frag in first_frags:
+                                    conn.sendall(frag)
+                                    time.sleep(0.01)
+                            else:
+                                for frag in second_frags:
+                                    conn.sendall(frag)
+                                    time.sleep(0.01)
+                                with server_ctx.wrap_socket(conn, server_side=True) as tls:
+                                    tls.settimeout(2.0)
+                                    try:
+                                        tls.recv(16)
+                                    except OSError:
+                                        pass
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    try:
+                        srv.close()
+                    except OSError:
+                        pass
+
+            worker = threading.Thread(target=serve, daemon=True)
+            worker.start()
+            env = {
+                **os.environ,
+                "FACTORY_API_KEY": f"{broker.SESSION_TOKEN_PREFIX}probe1234",
+                "NODE_EXTRA_CA_CERTS": str(self.broker_ca),
+                "HTTPS_PROXY": f"http://127.0.0.1:{port}",
+                "PROBE_ALLOW_HOST": "api.factory.ai",
+                "PROBE_EGRESS_TARGET": egress_target,
+                "PROBE_HOST_TARGETS": "",
+                "PROBE_TOKEN_PREFIX": broker.SESSION_TOKEN_PREFIX,
+                "PROBE_BROKER_KEY_PATH": str(self.root / "nonexistent-broker-key"),
+            }
             try:
-                for _ in range(2):
-                    conn, _ = srv.accept()
-                    with conn:
-                        conn.settimeout(5.0)
-                        req = b""
-                        while b"\r\n\r\n" not in req:
-                            chunk = conn.recv(256)
-                            if not chunk:
-                                break
-                            req += chunk
-                        if b"CONNECT example.com:443" in req:
-                            for frag in (b"HTTP/1.1 ", b"403 Forbidden\r\n", b"Content-Length: 4\r\n\r\n", b"deny"):
-                                conn.sendall(frag)
-                                time.sleep(0.01)
-                        else:
-                            # Split 200 response across multiple small writes before TLS handshake.
-                            for frag in (b"HTTP/1.1 200", b" Connection", b" Established\r\n", b"X-Proxy: ok\r\n", b"\r\n"):
-                                conn.sendall(frag)
-                                time.sleep(0.01)
-                            with server_ctx.wrap_socket(conn, server_side=True) as tls:
-                                tls.settimeout(2.0)
-                                try:
-                                    tls.recv(16)
-                                except OSError:
-                                    pass
-            except BaseException as exc:
-                errors.append(exc)
+                res = subprocess.run(
+                    [sys.executable, "-B", "-c", broker.PROBE_SCRIPT],
+                    env=env, capture_output=True, text=True, timeout=15,
+                )
             finally:
-                srv.close()
+                stop.set()
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+                worker.join(timeout=5.0)
+            self.assertFalse(worker.is_alive(), "split-response fixture thread remained blocked after probe exit")
+            self.assertEqual(errors, [])
+            return res
 
-        worker = threading.Thread(target=serve, daemon=True)
-        worker.start()
-        env = {
-            **os.environ,
-            "FACTORY_API_KEY": f"{broker.SESSION_TOKEN_PREFIX}probe1234",
-            "NODE_EXTRA_CA_CERTS": str(self.broker_ca),
-            "HTTPS_PROXY": f"http://127.0.0.1:{port}",
-            "PROBE_ALLOW_HOST": "api.factory.ai",
-            "PROBE_HOST_TARGETS": "",
-            "PROBE_TOKEN_PREFIX": broker.SESSION_TOKEN_PREFIX,
-            "PROBE_BROKER_KEY_PATH": str(self.root / "nonexistent-broker-key"),
-        }
-        res = subprocess.run(
-            [sys.executable, "-B", "-c", broker.PROBE_SCRIPT],
-            env=env, capture_output=True, text=True, timeout=15,
+        # 1. Split 403 and split 200 (after status line, before terminating CRLFCRLF) succeed cleanly.
+        res = run_probe_against_split_server(
+            (b"HTTP/1.1 ", b"403 Forbidden\r\n", b"Content-Length: 4\r\n\r\n", b"deny"),
+            (b"HTTP/1.1 200", b" Connection", b" Established\r\n", b"X-Proxy: ok\r\n", b"\r\n"),
+            f"127.0.0.1:{closed_port}",
         )
-        worker.join(timeout=5.0)
-        self.assertEqual(errors, [])
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("broker-isolation: ok", res.stdout)
+
+        # 2. Early probe exit before the second connection still terminates the bounded listener cleanly.
+        early = run_probe_against_split_server(
+            (b"HTTP/1.1 500 Internal Error\r\n\r\n",),
+            (b"HTTP/1.1 200 Connection Established\r\n\r\n",),
+            f"127.0.0.1:{closed_port}",
+        )
+        self.assertEqual(early.returncode, 5)
+
+        # 3. Reachable PROBE_EGRESS_TARGET fails the probe with exit 4 (unrestricted network regression).
+        live_target = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        live_target.bind(("127.0.0.1", 0))
+        live_target.listen(4)
+        self.addCleanup(live_target.close)
+        unrestricted = run_probe_against_split_server(
+            (b"HTTP/1.1 403 Forbidden\r\n\r\n",),
+            (b"HTTP/1.1 200 Connection Established\r\n\r\n",),
+            f"127.0.0.1:{live_target.getsockname()[1]}",
+        )
+        self.assertEqual(unrestricted.returncode, 4)
 
     def fails_bounded_server_teardown_promptly_when_serving_thread_stalls(self):
         release = threading.Event()

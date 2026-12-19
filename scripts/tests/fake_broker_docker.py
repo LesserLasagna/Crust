@@ -134,6 +134,25 @@ def handle_broker_start(root, args, fail=False):
     return 0
 
 
+def handle_broker_inspect(root, args, fail=False):
+    if fail:
+        return 1
+    print("172.17.0.99")
+    return 0
+
+
+def register_run_container(root, args):
+    """Persist a daemon-owned container started via `docker run` with its name, run label, and network."""
+    cname = args[args.index("--name") + 1] if "--name" in args else ""
+    nets = [args[i + 1] for i, a in enumerate(args) if a == "--network" and i + 1 < len(args)]
+    cfile = root / "containers.json"
+    ctrs = load_map(cfile)
+    cid = uuid.uuid4().hex[:12]
+    ctrs[cid] = {"name": cname, "label": label_of(args), "networks": nets}
+    save_map(cfile, ctrs)
+    return cid
+
+
 def list_containers(root, args):
     lbl = filter_label(args)
     return [cid for cid, info in load_map(root / "containers.json").items()

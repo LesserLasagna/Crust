@@ -72,12 +72,24 @@ if args and args[0] == 'create':
     sys.exit(fb.handle_broker_create(root, args, fail=(mode == 'create-fail')))
 if args and args[0] == 'start':
     sys.exit(fb.handle_broker_start(root, args, fail=(mode == 'start-fail')))
+if args and args[0] == 'inspect':
+    sys.exit(fb.handle_broker_inspect(root, args, fail=(mode == 'inspect-fail')))
 if args[:1] == ['ps']:
     for cid in fb.list_containers(root, args):
         print(cid)
     sys.exit(0)
 if args[:2] == ['rm', '--force']:
     sys.exit(fb.remove_containers(root, args))
+if '--name' in args and args[args.index('--name')+1].startswith('crust-factory-egress-target-'):
+    if mode == 'target-fail':
+        sys.exit(7)
+    print(fb.register_run_container(root, args))
+    sys.exit(0)
+if '--name' in args and args[args.index('--name')+1].startswith('crust-factory-egress-control-'):
+    if mode == 'control-fail':
+        sys.exit(6)
+    print('egress-control: ok')
+    sys.exit(0)
 if '--name' in args and args[args.index('--name')+1].startswith('crust-factory-broker-probe-'):
     if mode == 'probe-fail':
         sys.exit(5)
@@ -128,7 +140,8 @@ sys.exit(99)
             self.assertEqual(json.loads((self.bin / "containers.json").read_text()), {})
             self.assertEqual(json.loads((self.bin / "networks.json").read_text()), {})
             for mode in ("net-fail", "not-internal", "host-exposed", "has-gateway",
-                         "create-fail", "start-fail", "probe-fail", "net-rm-fail"):
+                         "create-fail", "start-fail", "target-fail", "inspect-fail",
+                         "control-fail", "probe-fail", "net-rm-fail"):
                 with self.subTest(mode=mode):
                     (self.bin / "broker-mode").write_text(mode)
                     failed = self.readiness("--offline")
