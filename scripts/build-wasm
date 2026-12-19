@@ -65,8 +65,11 @@ fi
 raw_tag=${CRUST_RELEASE_TAG:-}
 raw_tag=${raw_tag#"${raw_tag%%[![:space:]]*}"}
 raw_tag=${raw_tag%"${raw_tag##*[![:space:]]}"}
-release_version=${raw_tag#v}
-release_version=${release_version#V}
+case "$raw_tag" in
+  v*) release_version=${raw_tag#v} ;;
+  V*) release_version=${raw_tag#V} ;;
+  *) release_version=$raw_tag ;;
+esac
 if [ -z "$release_version" ]; then
   release_version=$pkg_version
   release_tag="v${pkg_version}"

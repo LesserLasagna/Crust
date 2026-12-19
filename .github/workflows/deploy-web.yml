@@ -8,6 +8,18 @@ name: deploy web
 on:
   release:
     types: [published]
+  pull_request:
+    paths:
+      - web/cloudflare.config.ts
+      - web/_headers
+      - web/index.html
+      - web/boot.js
+      - scripts/build-wasm
+      - scripts/deploy-web
+      - scripts/test-deploy-web
+      - scripts/e2e-wasm-smoke.mjs
+      - .github/workflows/deploy-web.yml
+      - .github/workflows/release.yml
   workflow_call:
     inputs:
       tag:
@@ -66,7 +78,8 @@ jobs:
         run: scripts/test-deploy-web
 
   deploy:
-    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call'
+    # Under workflow_call, github.event_name reflects the caller's trigger (e.g. push).
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -97,6 +110,7 @@ jobs:
           if [ -n "$SMOKE_URL" ]; then
             args+=(--smoke-url "$SMOKE_URL")
           fi
+          # Under workflow_call, callers control allow_unconfigured via input.
           if [ "$EVENT_NAME" = "release" ] || [ "$ALLOW_UNCONFIGURED" = "true" ]; then
             args+=(--allow-unconfigured)
           fi
