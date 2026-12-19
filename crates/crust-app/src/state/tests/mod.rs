@@ -5,8 +5,11 @@ use crust_core::{Canvas, Color, Point, Tool};
 
 mod clipboard;
 mod constrain;
+mod pixel_grid;
+mod resize;
 mod text;
 mod transforms;
+mod web_io;
 
 use super::{
     ActiveModal, DEFAULT_CANVAS_HEIGHT, DEFAULT_CANVAS_WIDTH, DEFAULT_ZOOM, MAX_BRUSH_SIZE,
@@ -664,6 +667,13 @@ fn trigger_pending_request(state: &mut PaintAppState, action: PendingAction) {
     match action {
         PendingAction::NewCanvas => state.request_new_canvas(),
         PendingAction::OpenPath => state.request_open_path(),
+        PendingAction::OpenDropped => {
+            let png = Canvas::new(2, 2, Color::WHITE)
+                .unwrap()
+                .to_png_bytes()
+                .unwrap();
+            state.request_open_dropped_png("dropped.png".to_owned(), png);
+        }
         PendingAction::Quit => state.request_quit(),
     }
 }
@@ -677,6 +687,11 @@ fn assert_pending_action_executed(state: &PaintAppState, action: PendingAction) 
         PendingAction::OpenPath => {
             assert!(matches!(state.modal, ActiveModal::OpenPath { .. }));
             assert!(!state.should_quit);
+        }
+        PendingAction::OpenDropped => {
+            assert_eq!(state.modal, ActiveModal::None);
+            assert!(!state.should_quit);
+            assert!(!state.canvas.is_dirty());
         }
         PendingAction::Quit => {
             assert_eq!(state.modal, ActiveModal::None);
@@ -895,4 +910,53 @@ fn cancel_save_as_and_direct_modal_openers_clear_pending_after_save() {
     state.pending_after_save = Some(PendingAction::Quit);
     state.open_save_as_modal();
     assert_eq!(state.pending_after_save, None);
+    state.close_modal();
+    state.pending_after_save = Some(PendingAction::Quit);
+    state.open_about_modal();
+    assert_eq!(state.modal, ActiveModal::About);
+    assert_eq!(state.pending_after_save, None);
+    state.handle_shortcut(ShortcutCommand::CancelOrCloseModal);
+    assert_eq!(state.modal, ActiveModal::None);
+    state.pending_after_save = Some(PendingAction::Quit);
+    state.open_check_updates_modal();
+    assert_eq!(state.modal, ActiveModal::CheckUpdates);
+    assert_eq!(state.pending_after_save, None);
+    state.handle_shortcut(ShortcutCommand::CancelOrCloseModal);
+    assert_eq!(state.modal, ActiveModal::None);
+}
+
+#[test]
+fn help_modals_preserve_text_draft_and_document_dialogs() {
+    let mut state = small_state(16, 16);
+
+    // Help modals must not clobber open document dialogs or pending continuations.
+    mark_canvas_dirty(&mut state);
+    state.request_quit();
+    state.confirm_unsaved_save();
+    assert!(matches!(state.modal, ActiveModal::SaveAsPath { .. }));
+    assert_eq!(state.pending_after_save, Some(PendingAction::Quit));
+    state.open_about_modal();
+    state.open_check_updates_modal();
+    assert!(matches!(state.modal, ActiveModal::SaveAsPath { .. }));
+    assert_eq!(state.pending_after_save, Some(PendingAction::Quit));
+    state.close_modal();
+
+    // Help modals preserve an unplaced Place Text draft cleanly.
+    state.set_tool(Tool::Text);
+    state.begin_stroke(Point::new(2, 2), PointerButton::Primary);
+    state.set_text_entry_text("draft");
+    assert!(state.text_entry.is_some());
+    state.open_about_modal();
+    assert_eq!(state.modal, ActiveModal::About);
+    assert_eq!(
+        state.text_entry.as_ref().map(|entry| entry.text.as_str()),
+        Some("draft")
+    );
+    state.open_check_updates_modal();
+    assert_eq!(state.modal, ActiveModal::CheckUpdates);
+    state.close_modal();
+    assert_eq!(
+        state.text_entry.as_ref().map(|entry| entry.text.as_str()),
+        Some("draft")
+    );
 }

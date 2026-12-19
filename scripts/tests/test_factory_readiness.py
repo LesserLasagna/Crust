@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 import os
 from pathlib import Path
 import shutil
@@ -199,11 +200,10 @@ sys.exit(99)
         self.assertEqual(backend.read_text().strip(), "local")
 
     def rejects_preflight_with_a_different_valid_target_image(self):
-        old = "d4b21af89652e5c9159d38c82bede1ab7640d4fb7d475b76ffb0a99cf0478d8b"
         for path in (self.tree / ".kit-image-digest",
                      self.tree / ".devcontainer/compose.yaml",
                      self.tree / "factory/runners/rust-devcontainer.yaml"):
-            path.write_text(path.read_text().replace(old, "a" * 64))
+            path.write_text(re.sub(r"sha256:[0-9a-f]{64}", "sha256:" + "a" * 64, path.read_text()))
         calls = self.bin / "docker-diff-image-calls"
         self.write_fake_docker(calls_path=calls)
         self.env.pop("FACTORY_PREFLIGHT_CMD")
@@ -262,7 +262,7 @@ sys.exit(99)
         self.assertEqual(checks["preflight"]["state"], "not-run")
         self.env["FACTORY_PREFLIGHT_CMD"] = str(preflight)
         runner = self.tree / "factory/runners/rust-devcontainer.yaml"
-        runner.write_text(runner.read_text().replace("d4b21af8", "aaaaaaaa"))
+        runner.write_text(re.sub(r"sha256:[0-9a-f]{64}", "sha256:" + "a" * 64, runner.read_text()))
         result = self.readiness(human=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn("blocked manifest", result.stdout)

@@ -2,6 +2,8 @@
 
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 import unittest
 
 
@@ -96,11 +98,58 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertIn("path: .reports/factory/*.json", body)
         self.assertNotIn("path: .reports/\n", body)
 
+    def isolates_retarget_patch_python_from_pr_working_directory(self):
+        review = (WORKFLOWS / "droid-review.yml").read_text()
+        match = re.search(
+            r"- name: Bind retargeted reviews to fresh code and security results\n"
+            r"\s+if: [^\n]+\n"
+            r"\s+run: \|\n((?:          .*\n)+)",
+            review,
+        )
+        self.assertIsNotNone(match)
+        script = "\n".join(line[10:] for line in match[1].splitlines()) + "\n"
+        self.assertIn("python3 -I ", script)
+        with tempfile.TemporaryDirectory(prefix="crust-workflow-python-") as tmp:
+            root = Path(tmp)
+            marker = root / "poisoned"
+            (root / "pathlib.py").write_text(
+                f"open({str(marker)!r}, 'w').write('ran')\nraise RuntimeError('poison pathlib')\n"
+            )
+            lifecycle = root / ".reports/droid-action/src/github/operations/review-lifecycle.ts"
+            lifecycle.parent.mkdir(parents=True)
+            lifecycle.write_text(
+                "function review() {\n"
+                "  const plan = planIncrementalReview({\n"
+                "    full: options.full,\n"
+                "  });\n"
+                "  run({ full: options.full, });\n"
+                "}\n"
+            )
+            tag = root / ".reports/droid-action/src/tag/index.ts"
+            tag.parent.mkdir(parents=True)
+            tag.write_text(
+                "async function shouldSkip(context: any): Promise<boolean> {\n"
+                "  const { owner, repo } = context.repository;\n"
+                "  return Boolean(owner && repo);\n"
+                "}\n"
+            )
+            result = subprocess.run(
+                ["/bin/sh", "-eu", "-c", script],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(marker.exists(), "PR-controlled pathlib.py executed during workflow patch")
+            self.assertIn('options.context.eventAction === "edited"', lifecycle.read_text())
+            self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
+
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(
         FeaturePipelineWorkflowTests(name) for name in dir(FeaturePipelineWorkflowTests)
-        if name.startswith(("authorizes_", "serializes_", "rejects_", "requires_"))
+        if name.startswith(("authorizes_", "serializes_", "rejects_", "requires_", "isolates_"))
     )
 
 

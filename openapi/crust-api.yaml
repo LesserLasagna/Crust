@@ -17,7 +17,7 @@ security:
   - bearerAuth: []
 tags:
   - name: meta
-    description: OpenAPI schema discovery and server health
+    description: OpenAPI schema discovery, server health, build metadata, and on-demand update checks
   - name: state
     description: Read-only document and viewport telemetry
   - name: canvas
@@ -58,6 +58,38 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/HealthResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/meta:
+    get:
+      tags: [meta]
+      operationId: getMeta
+      summary: Return application version, target, license, and documentation/wiki URLs
+      responses:
+        "200":
+          description: Application metadata matching Help -> About Crust
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppMetadataResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /v1/updates/check:
+    get:
+      tags: [meta]
+      operationId: checkUpdates
+      summary: Explicitly check GitHub Releases for a newer version (never background polled)
+      responses:
+        "200":
+          description: SemVer comparison result against GitHub latest release
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UpdateCheckResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "503":
@@ -1059,3 +1091,41 @@ components:
             step:
               type: string
               enum: [in, out, reset]
+    AppMetadataResponse:
+      type: object
+      additionalProperties: false
+      required: [version, license, target, repository_url, releases_url, wiki_url]
+      properties:
+        version:
+          type: string
+        license:
+          type: string
+        target:
+          type: string
+        repository_url:
+          type: string
+          format: uri
+        releases_url:
+          type: string
+          format: uri
+        wiki_url:
+          type: string
+          format: uri
+    UpdateCheckResponse:
+      type: object
+      additionalProperties: false
+      required: [current_version, latest_version, update_available, release_url]
+      properties:
+        current_version:
+          type: string
+        latest_version:
+          type: string
+        update_available:
+          type: boolean
+        release_name:
+          type: string
+        release_url:
+          type: string
+          format: uri
+        notes_excerpt:
+          type: string

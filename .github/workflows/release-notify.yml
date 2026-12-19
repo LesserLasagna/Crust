@@ -12,10 +12,12 @@ on:
       - docs/observability.md
       - crates/crust-app/src/telemetry.rs
       - scripts/lib/http.sh
+      - scripts/release-meta
       - scripts/release-notify
       - scripts/sentry-dashboard
       - scripts/test-release-health
       - .github/workflows/release-notify.yml
+      - .github/workflows/release.yml
 
 permissions:
   contents: read
