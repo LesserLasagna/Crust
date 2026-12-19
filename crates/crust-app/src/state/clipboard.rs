@@ -56,7 +56,7 @@ impl PaintAppState {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.queue_web_clipboard_read();
+            self.paste_web_selection();
         }
     }
 

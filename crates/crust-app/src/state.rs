@@ -400,6 +400,12 @@ pub(crate) struct PaintAppState {
     pub(crate) pending_web_intent: Option<WebFileIntent>,
     /// FIFO queue of browser clipboard intents awaiting execution by the `wasm32` bridge.
     pub(crate) pending_web_clipboard_intents: VecDeque<WebClipboardIntent>,
+    /// Monotonic document generation incremented whenever the active canvas is replaced.
+    pub(crate) document_generation: u64,
+    /// Monotonic sequence number for browser clipboard paste requests/events.
+    pub(crate) clipboard_paste_seq: u64,
+    /// Monotonic sequence number for browser clipboard copy/cut writes.
+    pub(crate) clipboard_copy_seq: u64,
     /// Active drag interaction, if any.
     pub(crate) drag: Option<DragState>,
     /// Active interactive canvas edge/corner resize drag preview, if any.
@@ -471,6 +477,9 @@ impl PaintAppState {
             pending_dropped_file: None,
             pending_web_intent: None,
             pending_web_clipboard_intents: VecDeque::new(),
+            document_generation: 0,
+            clipboard_paste_seq: 0,
+            clipboard_copy_seq: 0,
             drag: None,
             resize_drag: None,
             selection: None,
@@ -1181,6 +1190,7 @@ impl PaintAppState {
         match Canvas::new(w, h, Color::WHITE) {
             Ok(new_canvas) => {
                 self.canvas = new_canvas;
+                self.document_generation = self.document_generation.wrapping_add(1);
                 self.history.clear();
                 self.active_path = None;
                 self.drag = None;
