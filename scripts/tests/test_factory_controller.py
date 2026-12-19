@@ -91,14 +91,18 @@ elif args[:2] == ['project','item-add']:
     state['items'].append({'content':{'url':args[args.index('--url')+1]}})
 elif args[:2] == ['auth','token']:
     if (root/'fail-auth-token').exists(): sys.exit(1)
-    path.write_text(json.dumps(state))
+    tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+    tmp.write_text(json.dumps(state))
+    tmp.replace(path)
     print('gh-stored-token')
     sys.exit(0)
 elif args[:3] == ['auth','setup-git']:
     pass
 else:
     sys.exit(1)
-path.write_text(json.dumps(state))
+tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+tmp.write_text(json.dumps(state))
+tmp.replace(path)
 if '--jq' in args:
     result = subprocess.run(['jq','-r',args[args.index('--jq')+1]],
                             input=json.dumps(value), text=True, capture_output=True)
