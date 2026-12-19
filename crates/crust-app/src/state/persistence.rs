@@ -255,6 +255,21 @@ impl PaintAppState {
         }
     }
 
+    fn install_loaded_canvas(&mut self, loaded: Canvas, path: PathBuf, label: &str) {
+        let w = loaded.width();
+        let h = loaded.height();
+        self.canvas = loaded;
+        self.document_generation = self.document_generation.wrapping_add(1);
+        self.history.clear();
+        self.active_path = Some(path);
+        self.drag = None;
+        self.selection = None;
+        self.text_entry = None;
+        self.texture_dirty = true;
+        self.modal = ActiveModal::None;
+        self.status_message = format!("Opened {label} ({w}x{h})");
+    }
+
     /// Decodes raw PNG bytes into the canvas, resetting history and marking a clean state.
     pub(crate) fn open_png_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
         let display_name = normalize_web_filename(name);
@@ -263,19 +278,9 @@ impl PaintAppState {
         telemetry::record(Event::Open, result.is_ok(), started.elapsed());
         match result {
             Ok(loaded) => {
-                let w = loaded.width();
-                let h = loaded.height();
-                self.canvas = loaded;
-                self.history.clear();
-                self.active_path = Some(PathBuf::from(&display_name));
-                self.drag = None;
-                self.selection = None;
-                self.text_entry = None;
+                self.install_loaded_canvas(loaded, PathBuf::from(&display_name), &display_name);
                 self.pending_dropped_file = None;
-                self.texture_dirty = true;
-                self.modal = ActiveModal::None;
                 self.pending_web_intent = Some(WebFileIntent::ClearRetainedHandle);
-                self.status_message = format!("Opened {display_name} ({w}x{h})");
                 Ok(())
             }
             Err(err) => {
@@ -304,17 +309,7 @@ impl PaintAppState {
         telemetry::record(Event::Open, result.is_ok(), started.elapsed());
         match result {
             Ok(loaded) => {
-                let w = loaded.width();
-                let h = loaded.height();
-                self.canvas = loaded;
-                self.history.clear();
-                self.active_path = Some(PathBuf::from(&trimmed));
-                self.drag = None;
-                self.selection = None;
-                self.text_entry = None;
-                self.texture_dirty = true;
-                self.modal = ActiveModal::None;
-                self.status_message = format!("Opened {trimmed} ({w}x{h})");
+                self.install_loaded_canvas(loaded, PathBuf::from(&trimmed), &trimmed);
             }
             Err(err) => {
                 let msg = err.to_string();

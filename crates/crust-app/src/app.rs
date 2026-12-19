@@ -482,30 +482,44 @@ impl PaintApp {
     #[cfg(target_arch = "wasm32")]
     fn pump_web_clipboard(&mut self, ctx: &egui::Context) {
         let image_paste_enabled =
-            self.state.modal == ActiveModal::None && !ctx.egui_wants_keyboard_input();
-        self.web_clipboard.sync(ctx, image_paste_enabled);
+            self.state.modal == ActiveModal::None && self.state.text_entry.is_none();
+        self.web_clipboard
+            .sync(ctx, image_paste_enabled, self.state.document_generation);
         for event in self.web_clipboard.drain_events() {
             match event {
-                WebClipboardEvent::PasteBytes(bytes) => {
+                WebClipboardEvent::PasteBytes {
+                    seq,
+                    doc_gen,
+                    bytes,
+                } => {
                     if image_paste_enabled {
-                        let _ = self.state.finish_web_clipboard_paste_bytes(&bytes);
+                        let _ = self
+                            .state
+                            .finish_web_clipboard_paste_bytes(seq, doc_gen, &bytes);
                     }
                 }
-                WebClipboardEvent::PasteEmpty => {
+                WebClipboardEvent::PasteEmpty { seq, doc_gen } => {
                     if image_paste_enabled {
-                        self.state.finish_web_clipboard_paste_empty();
+                        self.state.finish_web_clipboard_paste_empty(seq, doc_gen);
                     }
                 }
-                WebClipboardEvent::PasteError(msg) => {
+                WebClipboardEvent::PasteRejected { seq, doc_gen, msg } => {
                     if image_paste_enabled {
-                        self.state.finish_web_clipboard_paste_error(&msg);
+                        self.state
+                            .finish_web_clipboard_paste_rejected(seq, doc_gen, &msg);
                     }
                 }
-                WebClipboardEvent::CopyOk => {
-                    self.state.finish_web_clipboard_copy_ok();
+                WebClipboardEvent::PasteUnavailable { seq, doc_gen, msg } => {
+                    if image_paste_enabled {
+                        self.state
+                            .finish_web_clipboard_paste_error(seq, doc_gen, &msg);
+                    }
                 }
-                WebClipboardEvent::CopyError(msg) => {
-                    self.state.finish_web_clipboard_copy_error(&msg);
+                WebClipboardEvent::CopyOk { seq } => {
+                    self.state.finish_web_clipboard_copy_ok(seq);
+                }
+                WebClipboardEvent::CopyError { seq, msg } => {
+                    self.state.finish_web_clipboard_copy_error(seq, &msg);
                 }
             }
         }
