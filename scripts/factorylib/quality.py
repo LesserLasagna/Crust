@@ -158,9 +158,9 @@ class Quality:
         if code:
             raise ValueError("quality cannot materialize the committed gate snapshot")
 
-    def verify_gate_control(self, tree=None):
+    def verify_gate_control(self, tree):
         for relative in ("justfile", "scripts/gate"):
-            candidate = (tree or self.tree) / relative
+            candidate = tree / relative
             trusted = ROOT / relative
             if (candidate.is_symlink() or not candidate.is_file() or not trusted.is_file()
                     or candidate.read_bytes() != trusted.read_bytes()):
