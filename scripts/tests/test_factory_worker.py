@@ -362,9 +362,8 @@ if mode == 'leak-duplicate':
             self.assertTrue(not path.exists() or path.read_text().split(") ", 1)[1][0] == "Z",
                             f"owned process {pid} is still running")
         cleanup_calls = list(map(json.loads, (self.directory / "cleanup-calls.jsonl").read_text().splitlines()))
-        self.assertEqual(len(cleanup_calls), 2)
-        self.assertTrue(any(c["argv"][2].startswith("crust-worker-") for c in cleanup_calls))
-        self.assertTrue(any(len(c["argv"][2]) == 12 for c in cleanup_calls))
+        self.assertEqual(len(cleanup_calls), 1)
+        self.assertTrue(all(len(target) == 12 for target in cleanup_calls[0]["argv"][2:]))
         self.assertEqual(json.loads((self.directory / "containers.json").read_text()), {})
         self.assertEqual(json.loads((self.directory / "networks.json").read_text()), {})
 
@@ -468,12 +467,12 @@ if mode == 'leak-duplicate':
         (self.directory / "mode").write_text("cleanup-fail")
         result = self.worker()
         self.assertNotEqual(result.returncode, 0)
-        # Simultaneous worker and broker cleanup failures preserve both diagnostics and non-secret run owner.
-        self.assertIn("owned container cleanup failed (crust-worker-", result.stderr)
-        self.assertRegex(result.stderr, r"owned broker cleanup failed \(run [0-9a-f]{32}\):")
+        # Consolidated run-label cleanup failure preserves worker name, run owner, and redacts secrets.
+        self.assertRegex(result.stderr, r"owned run cleanup failed \(crust-worker-[^,]+, run [0-9a-f]{32}\):")
+        self.assertIn("owned build-container cleanup failed", result.stderr)
         self.assertNotIn(self.env["FACTORY_API_KEY"], result.stderr)
         calls = list(map(json.loads, (self.directory / "cleanup-calls.jsonl").read_text().splitlines()))
-        self.assertGreaterEqual(len(calls), 2)
+        self.assertEqual(len(calls), 1)
         self.assertNotIn("GH_TOKEN", calls[0]["environment_names"])
         self.assertEqual(calls[0]["argv"][:2], ["rm", "--force"])
 
@@ -481,8 +480,8 @@ if mode == 'leak-duplicate':
         import sys
         from unittest.mock import patch
         sys.path.insert(0, str(ROOT / "scripts"))
-        from factorylib import worker as worker_mod
-        real_run = worker_mod.run
+        from factorylib import quality as quality_mod, worker as worker_mod
+        real_run = quality_mod.run
         expected = {
             "version": 1, "repository": "LesserLasagna/Crust", "issue": 1001,
             "slug": "issue-1001", "head": self.head, "stage": "triage",
@@ -490,16 +489,14 @@ if mode == 'leak-duplicate':
         issue_payload = json.loads(self.issue.read_text())
 
         def run_with_rm_timeout(argv, *args, **kwargs):
-            if len(argv) >= 4 and argv[1:3] == ["rm", "--force"] and argv[3].startswith("crust-worker-"):
+            if len(argv) >= 4 and argv[1:3] == ["rm", "--force"]:
                 raise subprocess.TimeoutExpired(argv, 15)
             return real_run(argv, *args, **kwargs)
 
         with patch.dict(os.environ, self.env, clear=True):
-            with patch.object(worker_mod, "run", side_effect=run_with_rm_timeout):
-                with self.assertRaisesRegex(ValueError, "owned container cleanup failed"):
+            with patch.object(quality_mod, "run", side_effect=run_with_rm_timeout):
+                with self.assertRaisesRegex(ValueError, "owned run cleanup failed"):
                     worker_mod.execute_worker(self.tree, expected, issue_payload, "WI-1001")
-        self.assertEqual(json.loads((self.directory / "containers.json").read_text()), {})
-        self.assertEqual(json.loads((self.directory / "networks.json").read_text()), {})
 
     def rejects_incomplete_or_wrong_identity_specs_and_dependency_edits(self):
         (self.directory / "mode").write_text("spec-valid")

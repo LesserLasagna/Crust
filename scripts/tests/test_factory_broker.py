@@ -226,13 +226,24 @@ class FactoryBrokerTests(unittest.TestCase):
         self.broker_port = self.broker.server_address[1]
         self.upstream_port = self.upstream.server_address[1]
 
+    def _stop_server(self, server, thread, label, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        stopper = threading.Thread(target=server.shutdown, daemon=True)
+        stopper.start()
+        stopper.join(max(0.0, deadline - time.monotonic()))
+        thread.join(max(0.0, deadline - time.monotonic()))
+        try:
+            server.server_close()
+        except OSError:
+            pass
+        if stopper.is_alive() or thread.is_alive():
+            self.fail(f"{label} server did not shut down within {timeout}s")
+
     def _stop_upstream(self):
-        self.upstream.shutdown()
-        self.upstream.server_close()
+        self._stop_server(self.upstream, self.up_thread, "upstream")
 
     def _stop_broker(self):
-        self.broker.shutdown()
-        self.broker.server_close()
+        self._stop_server(self.broker, self.broker_thread, "broker")
 
     def _patch_upstream(self):
         real_create = socket.create_connection
@@ -683,7 +694,7 @@ class FactoryBrokerTests(unittest.TestCase):
             ALLOWLIST, self.session_token, self.upstream_key,
         )
         small.conn_slots = threading.BoundedSemaphore(1)
-        t = threading.Thread(target=small.serve_forever, daemon=True)
+        t = threading.Thread(target=small.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         t.start()
         try:
             port = small.server_address[1]
@@ -696,8 +707,7 @@ class FactoryBrokerTests(unittest.TestCase):
                     resp = second.recv(512)
                     self.assertTrue(resp.startswith(b"HTTP/1.1 503"), resp)
         finally:
-            small.shutdown()
-            small.server_close()
+            self._stop_server(small, t, "one-slot broker")
 
         # Moving BROKER_ALIAS / BROKER_PORT updates worker args, broker create, and readiness together,
         # and worker_args() neutralizes lowercase no_proxy and alternate Docker proxy variables.
@@ -864,10 +874,132 @@ class FactoryBrokerTests(unittest.TestCase):
             self.assertNotIn("fk-session-", msg)
 
 
+    def rejects_malformed_decimal_fields_and_non_ascii_auth_cleanly(self):
+        # Non-ASCII superscript digit and 5,000-digit CONNECT ports return HTTP 400 (never ValueError).
+        for bad_port in (b"\xb2", b"4" * 5000):
+            with socket.create_connection(("127.0.0.1", self.broker_port), timeout=5.0) as sock:
+                sock.settimeout(5.0)
+                sock.sendall(b"CONNECT api.factory.ai:" + bad_port + b" HTTP/1.1\r\nHost: api.factory.ai\r\n\r\n")
+                resp = sock.recv(512)
+                self.assertTrue(resp.startswith(b"HTTP/1.1 400"), resp)
+
+        # Non-ASCII digit and 5,000-digit Content-Length inside tunnel return HTTP 400 cleanly.
+        # Non-ASCII Authorization header returns HTTP 403 before any upstream connection.
+        with self._patch_upstream():
+            for bad_cl in (b"\xb2", b"9" * 5000):
+                with self._open_tunnel("api.factory.ai") as tls:
+                    reader = broker_server.BufferedReader(tls)
+                    tls.sendall(
+                        b"POST /v1/bad-cl HTTP/1.1\r\n"
+                        b"Host: api.factory.ai\r\n"
+                        + f"X-Api-Key: {self.session_token}\r\n".encode("ascii")
+                        + b"Content-Length: " + bad_cl + b"\r\n\r\n"
+                    )
+                    start, _ = broker_server.read_http_head(reader)
+                    self.assertTrue(start.startswith("HTTP/1.1 400"), start)
+
+            with self._open_tunnel("api.factory.ai") as tls:
+                reader = broker_server.BufferedReader(tls)
+                tls.sendall(
+                    b"GET /v1/non-ascii-auth HTTP/1.1\r\n"
+                    b"Host: api.factory.ai\r\n"
+                    b"Authorization: Bearer \xe9\xe9\r\n\r\n"
+                )
+                start, _ = broker_server.read_http_head(reader)
+                self.assertTrue(start.startswith("HTTP/1.1 403"), start)
+        self.assertEqual(self.upstream.received, [])
+
+    def completes_readiness_probe_when_connect_response_is_split_across_reads(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        server_ctx.load_cert_chain(certfile=str(self.broker_cert), keyfile=str(self.broker_key))
+        errors = []
+
+        def serve():
+            try:
+                for _ in range(2):
+                    conn, _ = srv.accept()
+                    with conn:
+                        conn.settimeout(5.0)
+                        req = b""
+                        while b"\r\n\r\n" not in req:
+                            chunk = conn.recv(256)
+                            if not chunk:
+                                break
+                            req += chunk
+                        if b"CONNECT example.com:443" in req:
+                            for frag in (b"HTTP/1.1 ", b"403 Forbidden\r\n", b"Content-Length: 4\r\n\r\n", b"deny"):
+                                conn.sendall(frag)
+                                time.sleep(0.01)
+                        else:
+                            # Split 200 response across multiple small writes before TLS handshake.
+                            for frag in (b"HTTP/1.1 200", b" Connection", b" Established\r\n", b"X-Proxy: ok\r\n", b"\r\n"):
+                                conn.sendall(frag)
+                                time.sleep(0.01)
+                            with server_ctx.wrap_socket(conn, server_side=True) as tls:
+                                tls.settimeout(2.0)
+                                try:
+                                    tls.recv(16)
+                                except OSError:
+                                    pass
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                srv.close()
+
+        worker = threading.Thread(target=serve, daemon=True)
+        worker.start()
+        env = {
+            **os.environ,
+            "FACTORY_API_KEY": f"{broker.SESSION_TOKEN_PREFIX}probe1234",
+            "NODE_EXTRA_CA_CERTS": str(self.broker_ca),
+            "HTTPS_PROXY": f"http://127.0.0.1:{port}",
+            "PROBE_ALLOW_HOST": "api.factory.ai",
+            "PROBE_HOST_TARGETS": "",
+            "PROBE_TOKEN_PREFIX": broker.SESSION_TOKEN_PREFIX,
+            "PROBE_BROKER_KEY_PATH": str(self.root / "nonexistent-broker-key"),
+        }
+        res = subprocess.run(
+            [sys.executable, "-B", "-c", broker.PROBE_SCRIPT],
+            env=env, capture_output=True, text=True, timeout=15,
+        )
+        worker.join(timeout=5.0)
+        self.assertEqual(errors, [])
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("broker-isolation: ok", res.stdout)
+
+    def fails_bounded_server_teardown_promptly_when_serving_thread_stalls(self):
+        release = threading.Event()
+
+        class StalledServer:
+            def shutdown(self):
+                release.wait(timeout=5.0)
+
+            def server_close(self):
+                pass
+
+        stalled = threading.Thread(target=release.wait, kwargs={"timeout": 5.0}, daemon=True)
+        stalled.start()
+        started = time.monotonic()
+        try:
+            with self.assertRaisesRegex(AssertionError, "stalled-fixture server did not shut down"):
+                self._stop_server(StalledServer(), stalled, "stalled-fixture", timeout=0.15)
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 1.0)
+        finally:
+            release.set()
+            stalled.join(timeout=2.0)
+
+
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(
         FactoryBrokerTests(name) for name in dir(FactoryBrokerTests)
-        if name.startswith(("mints_", "rejects_", "completes_", "swaps_", "relays_", "enforces_", "cleans_", "reconnects_"))
+        if name.startswith(("mints_", "rejects_", "completes_", "swaps_", "relays_", "enforces_", "cleans_", "reconnects_", "fails_"))
     )
 
 

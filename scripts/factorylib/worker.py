@@ -270,7 +270,6 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
             contract["image"], os.environ["FACTORY_API_KEY"],
             docker=docker, owner=owner, env=base_docker_env, budget=budget,
         )
-        worker_started = False
         try:
             broker.start()
             # Worker receives only the disposable per-run session token, never FACTORY_API_KEY.
@@ -287,27 +286,17 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
                     "--workdir", "/work", "--entrypoint", "/bin/sh", contract["image"], "-c",
                     'mkdir -m 700 "$HOME" && exec /opt/droid exec --auto high -o json '
                     '"Read .factory/prompt.md and perform only its current-stage contract."']
-            worker_started = True
             code, worker_output = run(argv, env=worker_docker_env, timeout=contract["policy"]["worker_seconds"],
                                       budget=budget)
         finally:
-            cleanup_errors = []
-            if worker_started:
-                # Killing a Docker client does not stop its daemon-owned container.
-                try:
-                    cleanup_code, _ = run([docker, "rm", "--force", name], env=base_docker_env, timeout=15)
-                except (ValueError, OSError, subprocess.TimeoutExpired):
-                    cleanup_code = 1
-                if cleanup_code:
-                    cleanup_errors.append(
-                        f"owned container cleanup failed ({name}); verify and remove only this run's container"
-                    )
+            # Both worker and broker containers carry crust.factory.run=<owner>, so one
+            # run-label reconciliation removes all owned containers before the network.
             try:
                 broker.close()
             except ValueError as err:
-                cleanup_errors.append(f"owned broker cleanup failed (run {broker.owner}): {err}")
-            if cleanup_errors:
-                raise ValueError("; ".join(cleanup_errors))
+                raise ValueError(
+                    f"owned run cleanup failed ({name}, run {broker.owner}): {err}"
+                ) from None
         if code:
             quota_reason = extract_quota_pause_reason(worker_output)
             if quota_reason:

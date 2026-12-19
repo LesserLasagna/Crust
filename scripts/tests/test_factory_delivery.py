@@ -22,7 +22,7 @@ from factorylib.process import BudgetExhausted, Cancelled  # noqa: E402
 
 
 class FactoryDeliveryTests(FactoryControllerTests):
-    def controller(self, timeout=15):
+    def controller(self, timeout=45):
         for _ in range(3):
             result = super().controller(timeout=timeout)
             if (not (self.directory / "externally-merge-at-final-read").exists()

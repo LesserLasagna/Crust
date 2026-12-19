@@ -25,17 +25,37 @@ ALLOWLIST = (
 )
 BROKER_ALIAS = "factory-broker"
 BROKER_PORT = 3128
+SESSION_TOKEN_PREFIX = "fk-session-"
 CA_MOUNT_TARGET = "/run/factory-broker/ca.pem"
+BROKER_SCRIPT_TARGET = "/opt/broker/broker_server.py"
+BROKER_CERT_TARGET = "/run/factory-broker/server.pem"
+BROKER_KEY_TARGET = "/run/factory-broker/server.key"
 STATE_MOUNT_TARGET = "/run/factory-broker-state"
 READY_MARKER = "ready"
 READY_TIMEOUT_SECONDS = 15.0
 
 PROBE_SCRIPT = """import os, socket, ssl, sys, urllib.parse
+def read_head(sock, limit=8192, allow_trailing=False):
+    buf = bytearray()
+    while b'\\r\\n\\r\\n' not in buf:
+        if len(buf) >= limit:
+            return b''
+        chunk = sock.recv(min(512, limit - len(buf)))
+        if not chunk:
+            return b''
+        buf.extend(chunk)
+    end = buf.index(b'\\r\\n\\r\\n') + 4
+    if not allow_trailing and len(buf) > end:
+        return b''
+    return bytes(buf[:end])
+
 token = os.environ.get('FACTORY_API_KEY', '')
-if not token.startswith('fk-session-'):
+prefix = os.environ.get('PROBE_TOKEN_PREFIX', '')
+if not prefix or not token.startswith(prefix):
     sys.exit(2)
 ca = os.environ.get('NODE_EXTRA_CA_CERTS', '')
-if not ca or not os.path.isfile(ca) or os.path.exists('/run/factory-broker/server.key'):
+key_path = os.environ.get('PROBE_BROKER_KEY_PATH', '')
+if not ca or not os.path.isfile(ca) or not key_path or os.path.exists(key_path):
     sys.exit(3)
 proxy = urllib.parse.urlparse(os.environ['HTTPS_PROXY'])
 broker_host = proxy.hostname
@@ -60,14 +80,14 @@ for item in os.environ.get('PROBE_HOST_TARGETS', '').split(','):
 sock = socket.create_connection((broker_host, broker_port), timeout=5.0)
 sock.settimeout(5.0)
 sock.sendall(b'CONNECT example.com:443 HTTP/1.1\\r\\nHost: example.com:443\\r\\n\\r\\n')
-resp = sock.recv(512)
+resp = read_head(sock, allow_trailing=True)
 sock.close()
 if not resp.startswith((b'HTTP/1.1 403', b'HTTP/1.0 403')):
     sys.exit(5)
 sock = socket.create_connection((broker_host, broker_port), timeout=5.0)
 sock.settimeout(5.0)
 sock.sendall(f'CONNECT {allow_host}:443 HTTP/1.1\\r\\nHost: {allow_host}:443\\r\\n\\r\\n'.encode('ascii'))
-resp = sock.recv(512)
+resp = read_head(sock)
 if not resp.startswith((b'HTTP/1.1 200', b'HTTP/1.0 200')):
     sock.close()
     sys.exit(6)
@@ -227,7 +247,7 @@ class InferenceBroker:
         self.budget = budget
         self.network = f"crust-factory-net-{self.owner}"
         self.container = f"crust-factory-broker-{self.owner}"
-        self.session_token = f"fk-session-{secrets.token_hex(24)}"
+        self.session_token = f"{SESSION_TOKEN_PREFIX}{secrets.token_hex(24)}"
         self.proxy_url = f"http://{BROKER_ALIAS}:{BROKER_PORT}"
         self.scratch = None
         self.ca_cert = None
@@ -305,14 +325,14 @@ class InferenceBroker:
             "--env", f"BROKER_ALLOWLIST={','.join(ALLOWLIST)}",
             "--env", f"BROKER_BIND_HOST={BROKER_ALIAS}",
             "--env", f"BROKER_PORT={BROKER_PORT}",
-            "--env", "BROKER_CERT=/run/factory-broker/server.pem",
-            "--env", "BROKER_KEY=/run/factory-broker/server.key",
+            "--env", f"BROKER_CERT={BROKER_CERT_TARGET}",
+            "--env", f"BROKER_KEY={BROKER_KEY_TARGET}",
             "--env", f"BROKER_READY_FILE={STATE_MOUNT_TARGET}/{READY_MARKER}",
-            "--mount", f"type=bind,source={BROKER_SCRIPT.resolve()},target=/opt/broker/broker_server.py,readonly",
-            "--mount", f"type=bind,source={self.server_cert},target=/run/factory-broker/server.pem,readonly",
-            "--mount", f"type=bind,source={self.server_key},target=/run/factory-broker/server.key,readonly",
+            "--mount", f"type=bind,source={BROKER_SCRIPT.resolve()},target={BROKER_SCRIPT_TARGET},readonly",
+            "--mount", f"type=bind,source={self.server_cert},target={BROKER_CERT_TARGET},readonly",
+            "--mount", f"type=bind,source={self.server_key},target={BROKER_KEY_TARGET},readonly",
             "--mount", f"type=bind,source={self.state_dir},target={STATE_MOUNT_TARGET}",
-            "--entrypoint", "python3", self.image, "-B", "/opt/broker/broker_server.py",
+            "--entrypoint", "python3", self.image, "-B", BROKER_SCRIPT_TARGET,
         ]
         code, _ = run(create_argv, env=broker_env, timeout=30, budget=self.budget)
         if code:
@@ -343,7 +363,7 @@ class InferenceBroker:
             time.sleep(0.05)
 
     def close(self):
-        from .quality import remove_owned_containers
+        from .quality import reconcile_owned_resources, remove_owned_containers
         errors = []
         if self._container_attempted:
             try:
@@ -352,37 +372,25 @@ class InferenceBroker:
             except (ValueError, OSError, subprocess.TimeoutExpired) as err:
                 errors.append(str(err))
         if self._network_attempted:
+            def remove_networks(net_ids):
+                failed = False
+                for net_id in net_ids:
+                    rm_code, _ = run([self.docker, "network", "rm", net_id], env=self.env, timeout=30)
+                    if rm_code:
+                        failed = True
+                return failed
             try:
-                net_label = f"label=crust.factory.run={self.owner}"
-                code, listed = run(
-                    [self.docker, "network", "ls", "-q", "--filter", net_label],
-                    env=self.env, timeout=15,
+                reconcile_owned_resources(
+                    self.owner,
+                    lambda label: run([self.docker, "network", "ls", "-q", "--filter", label],
+                                      env=self.env, timeout=15),
+                    remove_networks,
+                    invalid_owner_error="invalid owned-network cleanup identity",
+                    readback_error="per-run internal broker network inspection failed",
+                    remove_error="per-run internal broker network cleanup failed",
+                    remaining_error="per-run internal broker network remains after cleanup",
                 )
-                net_ids = listed.split()
-                if code or len(net_ids) > 100 or any(not re.fullmatch(r"[a-f0-9]{12,64}", nid) for nid in net_ids):
-                    errors.append("per-run internal broker network inspection failed")
-                else:
-                    net_failed = False
-                    for net_id in net_ids:
-                        rm_code, _ = run(
-                            [self.docker, "network", "rm", net_id],
-                            env=self.env, timeout=30,
-                        )
-                        if rm_code:
-                            net_failed = True
-                    if net_failed:
-                        errors.append("per-run internal broker network cleanup failed")
-                    elif net_ids:
-                        rb_code, remaining = run(
-                            [self.docker, "network", "ls", "-q", "--filter", net_label],
-                            env=self.env, timeout=15,
-                        )
-                        if rb_code or remaining.strip():
-                            errors.append("per-run internal broker network remains after cleanup")
-                        else:
-                            self._network_attempted = False
-                    else:
-                        self._network_attempted = False
+                self._network_attempted = False
             except (OSError, ValueError, subprocess.TimeoutExpired) as err:
                 errors.append(str(err))
         if self.scratch and self.scratch.exists():
@@ -438,6 +446,8 @@ def verify_topology(image, docker, budget=None, env=None):
             *container_sandbox_args(128, "256m", 1, "/tmp:rw,nosuid,nodev,size=64m,mode=1777"),
             "--env", f"PROBE_ALLOW_HOST={ALLOWLIST[0]}",
             "--env", f"PROBE_HOST_TARGETS={host_targets}",
+            "--env", f"PROBE_TOKEN_PREFIX={SESSION_TOKEN_PREFIX}",
+            "--env", f"PROBE_BROKER_KEY_PATH={BROKER_KEY_TARGET}",
             *broker.worker_args(),
             "--entrypoint", "python3", image, "-B", "-c", PROBE_SCRIPT,
         ]

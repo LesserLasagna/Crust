@@ -160,6 +160,13 @@ def read_http_head(reader):
     return start.decode("latin-1"), headers
 
 
+def parse_ascii_decimal(raw, max_digits, reason):
+    """Parse a bounded ASCII base-10 integer before calling int()."""
+    if not raw or len(raw) > max_digits or not raw.isascii() or not raw.isdigit():
+        raise ProtocolError(400, reason)
+    return int(raw)
+
+
 def parse_connect_target(target):
     """Parse strict host:port authority for CONNECT, allowing only port 443 hostnames."""
     if not target or any(ch in target for ch in ("/", "@", "[", "]", " ", "\t")):
@@ -167,10 +174,8 @@ def parse_connect_target(target):
     if target.count(":") != 1:
         raise ProtocolError(400, "Invalid CONNECT authority")
     host_raw, port_raw = target.split(":", 1)
-    if not port_raw.isdigit():
-        raise ProtocolError(400, "Invalid CONNECT port")
     host = host_raw.lower().rstrip(".")
-    port = int(port_raw)
+    port = parse_ascii_decimal(port_raw, 5, "Invalid CONNECT port")
     if not host or port < 1 or port > 65535:
         raise ProtocolError(400, "Invalid CONNECT authority")
     return host, port
@@ -193,7 +198,7 @@ def swap_auth_header(name_lower, value, session_token, upstream_key):
 
     Returns (rewritten_value, matched).
     """
-    if not session_token or name_lower not in AUTH_HEADERS:
+    if not value.isascii() or not session_token or name_lower not in AUTH_HEADERS:
         return value, False
     if hmac.compare_digest(value, session_token):
         return upstream_key, True
@@ -246,10 +251,7 @@ def parse_framing(headers, is_request):
             raise ProtocolError(400, "Unsupported Transfer-Encoding")
         return "chunked", None
     if cl_values:
-        raw = cl_values[0]
-        if not raw.isdigit():
-            raise ProtocolError(400, "Invalid Content-Length")
-        length = int(raw)
+        length = parse_ascii_decimal(cl_values[0], 18, "Invalid Content-Length")
         if is_request and length > MAX_BODY_BYTES:
             raise ProtocolError(413, "Request body too large")
         return "length", length
@@ -356,18 +358,17 @@ def relay_chunked(reader, writer, redactor=None, max_bytes=None, check_early=Non
             raise ProtocolError(400, "Malformed chunk terminator")
 
 
-def relay_eof(reader, writer, redactor=None):
+def relay_eof(reader, writer, redactor):
     while True:
         chunk = reader.read_some(CHUNK_SLICE_BYTES)
         if not chunk:
             break
-        out = redactor.feed(chunk) if redactor else chunk
+        out = redactor.feed(chunk)
         if out:
             writer.sendall(out)
-    if redactor:
-        tail = redactor.flush()
-        if tail:
-            writer.sendall(tail)
+    tail = redactor.flush()
+    if tail:
+        writer.sendall(tail)
 
 
 def connection_closes(version, headers):
