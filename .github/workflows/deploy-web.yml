@@ -1,27 +1,50 @@
-# Deploys the WebAssembly release archive to https://crust.lesserlasagna.com via
-# the official Cloudflare CLI (`cf`) when a release is published by a human or
-# triggered manually. Pull requests touching deployment files run offline tests.
+# Deploys the WebAssembly release archive to https://crust.run (with
+# crust.lesserlasagna.com alias) via the official Cloudflare CLI (`cf`).
+# Callable from release.yml via workflow_call, when a release is published by a
+# human, or manually via workflow_dispatch. Pull requests touching deployment
+# files run offline tests.
 name: deploy web
 
 on:
   release:
     types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to deploy
+        required: true
+        type: string
+      allow_unconfigured:
+        description: Skip cleanly when CLOUDFLARE_API_TOKEN is unset
+        required: false
+        default: true
+        type: boolean
+      smoke_url:
+        description: Base HTTPS URL for post-deploy smoke checks
+        required: false
+        default: https://crust.run
+        type: string
+    secrets:
+      CLOUDFLARE_API_TOKEN:
+        required: false
+      CLOUDFLARE_ACCOUNT_ID:
+        required: false
   workflow_dispatch:
     inputs:
       tag:
         description: Release tag to deploy (defaults to latest release)
         required: false
         type: string
-  pull_request:
-    paths:
-      - web/cloudflare.config.ts
-      - web/_headers
-      - web/index.html
-      - scripts/build-wasm
-      - scripts/deploy-web
-      - scripts/test-deploy-web
-      - .github/workflows/deploy-web.yml
-      - .github/workflows/release.yml
+      allow_unconfigured:
+        description: Skip cleanly when CLOUDFLARE_API_TOKEN is unset
+        required: false
+        default: false
+        type: boolean
+      smoke_url:
+        description: Base HTTPS URL for post-deploy smoke checks
+        required: false
+        default: https://crust.run
+        type: string
 
 permissions:
   contents: read
@@ -43,7 +66,7 @@ jobs:
         run: scripts/test-deploy-web
 
   deploy:
-    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -59,6 +82,8 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          ALLOW_UNCONFIGURED: ${{ inputs.allow_unconfigured }}
+          SMOKE_URL: ${{ inputs.smoke_url }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -68,8 +93,11 @@ jobs:
           if [ -z "$tag" ]; then
             tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
           fi
-          if [ "$EVENT_NAME" = "release" ]; then
-            scripts/deploy-web --release "$tag" --allow-unconfigured
-          else
-            scripts/deploy-web --release "$tag"
+          args=(--release "$tag")
+          if [ -n "$SMOKE_URL" ]; then
+            args+=(--smoke-url "$SMOKE_URL")
           fi
+          if [ "$EVENT_NAME" = "release" ] || [ "$ALLOW_UNCONFIGURED" = "true" ]; then
+            args+=(--allow-unconfigured)
+          fi
+          scripts/deploy-web "${args[@]}"

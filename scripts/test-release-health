@@ -76,7 +76,7 @@ op=$(jq -r '.widgets[] | select(.widgetType == "transaction-like") | .queries[0]
 [ "$op" = 'transaction.op:desktop.operation' ] || fail "success widget filters '$op'"
 grep -q '"desktop.operation"' "$top/crates/crust-app/src/telemetry.rs" ||
   fail 'telemetry no longer uses transaction op desktop.operation'
-grep -q 'concat!("crust@"' "$top/crates/crust-app/src/telemetry.rs" ||
+grep -q 'crust_core::version::sentry_release()' "$top/crates/crust-app/src/telemetry.rs" ||
   fail 'telemetry no longer reports release crust@<version>'
 grep -q '](dashboards/release-health.json)' "$top/docs/observability.md" ||
   fail 'docs/observability.md does not link the dashboard'

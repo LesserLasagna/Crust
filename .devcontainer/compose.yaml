@@ -126,6 +126,37 @@ services:
     entrypoint: ["mcp-language-server"]
     command: ["--workspace", "${RDC_LSP_ROOT:-/workspace}", "--lsp", "rust-analyzer"]
 
+  # Optional Playwright sidecar for WebAssembly runtime smoke checks.
+  # Keeps rust-devcontainer single-image; only starts with `--profile e2e`.
+  e2e:
+    image: ${E2E_IMAGE:-mcr.microsoft.com/playwright:v1.52.0-noble}
+    pull_policy: missing
+    profiles: [e2e]
+    init: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    pids_limit: ${E2E_PIDS_LIMIT:-1024}
+    mem_limit: ${E2E_MEM_LIMIT:-4g}
+    cpus: ${E2E_CPUS:-2}
+    shm_size: "1g"
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=1g,mode=1777
+    working_dir: /workspace
+    environment:
+      HOME: /tmp
+      EXPECTED_RELEASE_TAG: ${EXPECTED_RELEASE_TAG:-}
+    volumes:
+      - type: bind
+        source: ${RDC_TREE:-..}
+        target: /workspace
+        read_only: true
+      - type: bind
+        source: ${RDC_REPORTS:-../.reports}/wasm-dist
+        target: /reports/wasm-dist
+        read_only: true
+    command: ["node", "/workspace/scripts/e2e-wasm-smoke.mjs", "/reports/wasm-dist"]
+
 volumes:
   # The factory gate names fresh per-run volumes so one candidate's build
   # cannot change the cache or artifacts a later gate trusts.

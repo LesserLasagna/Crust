@@ -501,3 +501,25 @@ fn update_check_and_base64_encoding_match_contract() {
     assert_eq!(fetched["latest_version"], "9.9.9");
     handle.join().unwrap();
 }
+
+#[test]
+fn version_flags_match_shared_release_version_and_json_command() {
+    let expected = crust_core::version::release_version();
+    let expected_line = format!("crust-cli {expected}\n");
+
+    let (short_code, short_out, short_err) = invoke(&["-V"]);
+    assert_eq!(short_code, 0);
+    assert_eq!(short_out, expected_line);
+    assert!(short_err.is_empty());
+
+    let (long_code, long_out, long_err) = invoke(&["--version"]);
+    assert_eq!(long_code, 0);
+    assert_eq!(long_out, expected_line);
+    assert!(long_err.is_empty());
+
+    let (json_code, json_out, json_err) = invoke(&["version", "--json"]);
+    assert_eq!(json_code, 0);
+    assert!(json_err.is_empty());
+    let parsed: Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(parsed["version"], expected);
+}

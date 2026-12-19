@@ -65,7 +65,7 @@ impl Config {
         Some(
             sentry::ClientOptions::new()
                 .dsn(&self.dsn.as_ref()?.to_string())
-                .release(concat!("crust@", env!("CARGO_PKG_VERSION")))
+                .release(crust_core::version::sentry_release())
                 .environment("desktop")
                 .server_name("crust-desktop")
                 .default_integrations(false)
@@ -86,7 +86,7 @@ impl Config {
                         timestamp: event.timestamp,
                         level: event.level,
                         message: Some("application failure".to_owned()),
-                        release: Some(concat!("crust@", env!("CARGO_PKG_VERSION")).into()),
+                        release: Some(crust_core::version::sentry_release().into()),
                         environment: Some("desktop".into()),
                         ..Default::default()
                     };
@@ -211,7 +211,7 @@ impl Telemetry {
                         "$geoip_disable": true,
                         "success": success,
                         "duration_ms": elapsed.as_secs_f64() * 1000.0,
-                        "release": env!("CARGO_PKG_VERSION")
+                        "release": crust_core::version::release_version()
                     }
                 })
                 .to_string(),

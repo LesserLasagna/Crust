@@ -20,6 +20,7 @@ Global Options:
   --url <base-url>       Override loopback server URL (e.g. http://127.0.0.1:49152)
   --token <bearer>       Override Bearer token (or CRUST_API_TOKEN)
   -h, --help             Show this help message
+  -V, --version          Print version
 
 Commands:
   health                 Check live crust-api readiness
@@ -54,6 +55,8 @@ pub(crate) struct GlobalOpts {
     pub(crate) token: Option<String>,
     /// Whether help was requested.
     pub(crate) help: bool,
+    /// Whether version output was requested.
+    pub(crate) version: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,6 +258,7 @@ pub(crate) struct TextSpec {
 )]
 pub(crate) enum Command {
     Help,
+    VersionFlag,
     Health,
     State,
     Version,
@@ -408,6 +412,7 @@ fn strip_global_flags(args: &[String]) -> Result<(GlobalOpts, Vec<String>), CliU
         idx += 1;
         match arg.as_str() {
             "-h" | "--help" => opts.help = true,
+            "-V" | "--version" => opts.version = true,
             "--json" => opts.json = true,
             "--file" => {
                 let p = take_value(args, &mut idx, "--file")?;
@@ -449,6 +454,12 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ParsedCli, CliUsageError> {
         return Ok(ParsedCli {
             opts,
             command: Command::Help,
+        });
+    }
+    if opts.version {
+        return Ok(ParsedCli {
+            opts,
+            command: Command::VersionFlag,
         });
     }
     let Some(first) = rest.first().map(String::as_str) else {

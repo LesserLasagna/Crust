@@ -16,13 +16,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  prepare:
     if: github.ref == 'refs/heads/main' || (github.ref_type == 'tag' && !contains(github.ref_name, '-main.') && !contains(github.ref_name, '.main.'))
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     permissions:
-      contents: write
+      contents: read
       packages: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      mode: ${{ steps.meta.outputs.mode }}
+      cliff_args: ${{ steps.meta.outputs.cliff_args }}
+      sha: ${{ github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,17 +36,20 @@ jobs:
           persist-credentials: false
       - name: Compute release metadata
         id: meta
-        run: scripts/release-meta >>"$GITHUB_OUTPUT"
+        run: |
+          meta=$(scripts/release-meta)
+          printf '%s\n' "$meta" >>"$GITHUB_OUTPUT"
+          tag=$(printf '%s\n' "$meta" | sed -n 's/^tag=//p' | head -n 1)
+          printf 'version=%s\n' "${tag#v}" >>"$GITHUB_OUTPUT"
       - name: Log in to ghcr.io
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
         run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
-      - name: Verify and package
+      - name: Verify gate, specs, and offline scripts
         env:
           GATE_SNAPSHOT: "1"
           KIT_DRIFT: strict
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           scripts/in-container --no-fetch scripts/kit-drift
           scripts/in-container just gate
@@ -49,24 +58,160 @@ jobs:
           scripts/test-release-health
           scripts/test-deploy-web
           scripts/test-build-wiki
-          scripts/in-container --no-fetch env "CRUST_RELEASE_TAG=$RELEASE_TAG" sh -c '
-            cargo build --release -p crust-app --locked --offline &&
-            mkdir -p /reports/release &&
-            tar -C /cache/target/release -czf /reports/release/crust-linux-x86_64.tar.gz crust &&
-            scripts/build-wasm /reports/wasm-dist &&
-            tar -C /reports/wasm-dist -czf /reports/release/crust-web-wasm.tar.gz . &&
-            cd /reports/release &&
-            sha256sum crust-linux-x86_64.tar.gz crust-web-wasm.tar.gz > SHA256SUMS
-          '
+          scripts/check-spec-first cross-specs
+          scripts/openspec validate --all --strict --no-interactive
+      - name: Preserve prepare reports
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-prepare-reports
+          path: .reports/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 30
+
+  build-native:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - name: Log in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+      - name: Build and verify native release binaries
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          # shellcheck disable=SC2016
+          scripts/in-container env \
+            "CRUST_RELEASE_TAG=$RELEASE_TAG" \
+            "EXPECTED_VERSION=$EXPECTED_VERSION" \
+            sh -c '
+              cargo build --release -p crust-app -p crust-cli -p crust-mcp --locked --offline &&
+              for bin in crust crust-cli crust-mcp; do
+                ver_out=$("/cache/target/release/$bin" --version)
+                printf "%s --version -> %s\n" "$bin" "$ver_out"
+                case "$ver_out" in
+                  "$bin $EXPECTED_VERSION") ;;
+                  *)
+                    printf "version mismatch for %s: got \"%s\", expected \"%s %s\"\n" "$bin" "$ver_out" "$bin" "$EXPECTED_VERSION" >&2
+                    exit 1
+                    ;;
+                esac
+              done &&
+              mkdir -p /reports/release &&
+              tar -C /cache/target/release -czf /reports/release/crust-linux-x86_64.tar.gz crust crust-cli crust-mcp
+            '
+      - name: Upload native release artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-native
+          path: .reports/release/crust-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  build-wasm:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - name: Log in to ghcr.io
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+      - name: Build WebAssembly bundle and stamp version.json
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          # shellcheck disable=SC2016
+          scripts/in-container env \
+            "CRUST_RELEASE_TAG=$RELEASE_TAG" \
+            "CRUST_RELEASE_SHA=$RELEASE_SHA" \
+            sh -c '
+              scripts/build-wasm /reports/wasm-dist &&
+              jq -e --arg tag "$CRUST_RELEASE_TAG" --arg version "${CRUST_RELEASE_TAG#v}" --arg sha "$CRUST_RELEASE_SHA" \
+                ".tag == \$tag and .version == \$version and .sha == \$sha" \
+                /reports/wasm-dist/version.json >/dev/null
+            '
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Run Playwright WebAssembly E2E smoke test
+        env:
+          EXPECTED_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          npm install --no-save playwright@1.52.0
+          npx playwright install --with-deps chromium
+          node scripts/e2e-wasm-smoke.mjs .reports/wasm-dist
+      - name: Package WebAssembly release archive
+        run: |
+          mkdir -p .reports/release
+          tar -C .reports/wasm-dist -czf .reports/release/crust-web-wasm.tar.gz .
+      - name: Upload WebAssembly release artifact
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-wasm
+          path: .reports/release/crust-web-wasm.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    needs: [prepare, build-native, build-wasm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      url: ${{ steps.publish.outputs.url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download native release artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-native
+          path: .reports/release
+      - name: Download WebAssembly release artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-wasm
+          path: .reports/release
+      - name: Generate combined SHA256SUMS
+        run: |
+          cd .reports/release
+          sha256sum crust-linux-x86_64.tar.gz crust-web-wasm.tar.gz >SHA256SUMS
       - name: Generate release notes
         uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4
         with:
           version: v2.12.0
-          args: ${{ steps.meta.outputs.cliff_args }}
+          args: ${{ needs.prepare.outputs.cliff_args }}
       - name: Ensure non-empty release notes
         env:
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
         run: |
           if [ ! -s .reports/RELEASE_NOTES.md ]; then
             printf '## %s\n\nAutomated build for %s.\n' "${RELEASE_TAG#v}" "${RELEASE_SHA:0:7}" >.reports/RELEASE_NOTES.md
@@ -75,9 +220,9 @@ jobs:
         id: publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          RELEASE_MODE: ${{ steps.meta.outputs.mode }}
-          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_MODE: ${{ needs.prepare.outputs.mode }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
         run: |
           if [ "$RELEASE_MODE" = "draft" ]; then
             url=$(
@@ -113,32 +258,6 @@ jobs:
             )
           fi
           printf 'url=%s\n' "$url" >>"$GITHUB_OUTPUT"
-      - name: Announce published release
-        if: steps.meta.outputs.mode == 'publish'
-        env:
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          RELEASE_URL: ${{ steps.publish.outputs.url }}
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          SENTRY_ORG: ${{ vars.SENTRY_ORG }}
-          SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
-          SENTRY_URL: ${{ vars.SENTRY_URL }}
-          RELEASE_WEBHOOK_URL: ${{ secrets.RELEASE_WEBHOOK_URL }}
-        run: scripts/release-notify
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: steps.meta.outputs.mode == 'publish'
-        with:
-          node-version: "22"
-      - name: Install Cloudflare CLI
-        if: steps.meta.outputs.mode == 'publish'
-        run: npm install --global cf@1.1.0
-      - name: Deploy WebAssembly bundle to Cloudflare
-        if: steps.meta.outputs.mode == 'publish'
-        env:
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: scripts/deploy-web --release "$RELEASE_TAG" --allow-unconfigured
       - name: Preserve reports
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -148,3 +267,39 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 30
+
+  deploy-web:
+    needs: [prepare, publish-release]
+    if: needs.prepare.outputs.mode == 'publish'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/deploy-web.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+      allow_unconfigured: true
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+  announce:
+    needs: [prepare, publish-release]
+    if: needs.prepare.outputs.mode == 'publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+      - name: Announce published release
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_URL: ${{ needs.publish-release.outputs.url }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: ${{ vars.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
+          SENTRY_URL: ${{ vars.SENTRY_URL }}
+          RELEASE_WEBHOOK_URL: ${{ secrets.RELEASE_WEBHOOK_URL }}
+        run: scripts/release-notify

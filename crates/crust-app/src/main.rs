@@ -20,7 +20,19 @@ fn native_options() -> eframe::NativeOptions {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn parse_version_flag(args: &[String]) -> bool {
+    matches!(args, [flag] if flag == "-V" || flag == "--version")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn run() -> eframe::Result {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if parse_version_flag(&args) {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "crust {}", crust_core::version::release_version());
+        return Ok(());
+    }
     crust_app::telemetry::initialize();
     let result = crust_app::telemetry::run(|| {
         eframe::run_native(
@@ -49,5 +61,18 @@ mod tests {
         let opts = super::native_options();
         assert_eq!(opts.viewport.title.as_deref(), Some("Untitled - Crust"));
         assert!(!opts.clipboard_shortcuts);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parse_version_flag_matches_short_and_long_flags_only() {
+        assert!(super::parse_version_flag(&["-V".to_owned()]));
+        assert!(super::parse_version_flag(&["--version".to_owned()]));
+        assert!(!super::parse_version_flag(&[]));
+        assert!(!super::parse_version_flag(&["drawing.png".to_owned()]));
+        assert!(!super::parse_version_flag(&[
+            "--version".to_owned(),
+            "extra".to_owned()
+        ]));
     }
 }
