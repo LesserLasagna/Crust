@@ -8,16 +8,17 @@ answer it. `AGENTS.md` holds the short rule: answer every review comment.
 
 | Reviewer | Workflow | When it runs | What it posts |
 | --- | --- | --- | --- |
-| Droid review | [droid-review.yml](../.github/workflows/droid-review.yml) | A non-draft pull request is opened, reopened, or marked ready for review | Inline comments on the diff and a summary review, plus security findings |
+| Droid review | [droid-review.yml](../.github/workflows/droid-review.yml) | A non-draft pull request is opened, reopened, marked ready for review, or updated (`synchronize`) | Inline comments on the diff and a summary review, plus security findings |
 | Risk checklist | [pr-review.yml](../.github/workflows/pr-review.yml) | A pull request is opened, updated, reopened, or marked ready for review | A checklist in the Actions job summary, plus a pull request comment when the token can write |
 | `@droid` | [droid.yml](../.github/workflows/droid.yml) | A comment, review, or pull request body mentions `@droid` | A reply, or commits when asked to change code |
 | CodeQL | [codeql.yml](../.github/workflows/codeql.yml) | Pushes to `main` and pull requests | Code scanning alerts on the pull request |
 | The gate | [gate.yml](../.github/workflows/gate.yml) | Pushes to `main` and pull requests | A status check running the same `just gate` you run locally |
 
-Droid review runs once per ready pull request, not on every push. To ask for
-another pass after you push fixes, comment `@droid review` on the pull
-request (contributors without repository write access must ask a maintainer to
-post the command).
+Droid review runs on every push to a ready pull request (`synchronize`), with
+`cancel-in-progress: true` so newer pushes cancel stale runs and review the
+final head. You can also comment `@droid review` on the pull request to ask for
+another pass manually (contributors without repository write access must ask a
+maintainer to post the command).
 
 ### When Droid review skips
 
@@ -39,22 +40,27 @@ input. This keeps deep code review and security review enabled and retains the
 partial review. See the [action inputs](https://github.com/Factory-AI/droid-action/blob/035954f0d86a72304d87a75a8625aa34699e1274/action.yml)
 and [Factory review configuration](https://docs.factory.com/automations/code-review-ci#configuration).
 
-If the larger budget still runs out, follow the independent-review procedure
-below. A failed or partial review is not an approval.
+If the larger budget still runs out, follow the mandatory **Claude Code**
+review fallback below. A failed, skipped, or partial review is not an approval.
 
-Ordinary workflow failures (such as a failed checkout, API error, usage quota
-or turn-budget exhaustion, or timeout) fail the `Droid Auto Review` job instead of finishing
-green, and a clean skip is not an approval. When Droid skips or fails solely on
-usage quota, turn-budget exhaustion, the validation deadline, or availability:
+Every pull request MUST have a completed review from either **Droid**
+(`Droid Auto Review` / `@droid review`) or **Claude Code** (`claude` CLI or
+Claude Code review) on its final head commit before merge. Ordinary workflow
+failures (such as a failed checkout, API error, usage quota or turn-budget
+exhaustion, or timeout) fail the `Droid Auto Review` job instead of finishing
+green, and a clean skip or generic subagent review alone is not an approval.
+When Droid skips or fails solely on usage quota, turn-budget exhaustion, the
+validation deadline, or availability:
 
 1. Inspect the failed run log to confirm it is not a repository or security
    issue, while still fixing any unrelated workflow errors normally.
-2. Run an independent reviewer agent or harness along both the repo standards
-   (`AGENTS.md`, this file) and the originating spec (issue, OpenSpec, work
-   item).
+2. Run a read-only **Claude Code** review (`claude` CLI or Claude Code review)
+   along both the repo standards (`AGENTS.md`, this file) and the originating
+   spec (issue, OpenSpec, work item) against the final PR diff.
 3. Fix every valid finding with `just gate` green, confirm all other CI checks
-   pass, and post a concise review summary comment on the pull request before
-   merging (never self-approve without an independent review).
+   pass, and post a concise Claude Code review summary comment on the pull
+   request before merging (never merge without a completed Droid or Claude Code
+   review on the final head).
 
 ## Reading Droid comments
 
