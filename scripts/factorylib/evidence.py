@@ -91,8 +91,8 @@ def validate_result(kind, value, expected, require_approve=False):
 
 
 def validate_checkpoint(value, expected):
-    # Checkpoints published before transition records existed omit the optional fields.
-    optional = set(value) & {"reason", "transition"} if isinstance(value, dict) else set()
+    # Checkpoints published before transition/verified records existed omit the optional fields.
+    optional = set(value) & {"reason", "transition", "verified"} if isinstance(value, dict) else set()
     fields(value, IDENTITY | optional | {"actor", "work_item", "base", "branch", "delivery_pr",
                                          "metadata_pr", "attempts", "evidence", "blocker", "revision"})
     if value.get("reason") is not None:
@@ -104,6 +104,16 @@ def validate_checkpoint(value, expected):
             reject("invalid checkpoint transition")
         sha(transition["head"])
         text(transition["reason"], "transition reason", 2048)
+    verified = value.get("verified")
+    if verified is not None:
+        if not isinstance(verified, dict) or not set(verified).issubset({"implementation", "metadata"}):
+            reject("invalid checkpoint verified evidence")
+        for record in verified.values():
+            fields(record, {"pr", "head", "base"})
+            if type(record["pr"]) is not int or record["pr"] < 1:
+                reject("invalid verified PR number")
+            sha(record["head"])
+            sha(record["base"])
     identity(value, expected)
     sha(value["base"])
     text(value["actor"], "actor")

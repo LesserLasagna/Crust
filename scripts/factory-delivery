@@ -3,13 +3,23 @@
 
 import argparse
 from pathlib import Path
+import signal
 import subprocess
 import sys
 
 from factorylib.delivery import verify_done
 
 
+def terminate(number, _frame):
+    # Unwinding runs the owned-resource cleanup; a repeated signal must not interrupt it.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    raise SystemExit(128 + number)
+
+
 def main():
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGHUP, terminate)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["done"])
     parser.add_argument("--tree", type=Path, required=True)

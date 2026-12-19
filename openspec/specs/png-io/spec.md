@@ -4,6 +4,11 @@
 
 Defines pure-Rust PNG encoding, decoding, dimension safety guards, pixel format normalization, and structured error reporting in `crust-core`.
 
+## Surface Parity
+
+- Desktop/Web GUI: `crust-app` uses `Canvas::from_png_bytes` and `Canvas::to_png_bytes` across both native desktop and browser WebAssembly (`wasm32`) so dimension bounds (`MAX_PNG_DIMENSION`), RGBA8 normalization, and error semantics are identical regardless of whether bytes come from local disk, browser file pickers, Blob downloads, or canvas drag-and-drop.
+- CLI/OpenAPI/MCP: `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` operate on local filesystem paths using the same `crust-core` `load_png` / `save_png` guarantees without browser picker dependencies.
+
 ## Requirements
 
 ### Requirement: Memory-First PNG Encoding

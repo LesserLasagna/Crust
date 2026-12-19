@@ -41,8 +41,9 @@ the committed definition (`"filters": {}`), so re-apply any UI filter afterward.
 
 ## Release notifications
 
-Publishing a GitHub release runs the `release-notify.yml` workflow,
-which calls `scripts/release-notify` with:
+Publishing a manual GitHub release runs the `release-notify.yml` workflow (and
+automated `main` builds run the announcement step inline inside
+`.github/workflows/release.yml`), calling `scripts/release-notify` with:
 
 | Setting | Kind | Effect |
 | --- | --- | --- |

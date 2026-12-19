@@ -1,5 +1,7 @@
 //! Consent and privacy checks through the telemetry API.
 
+#![cfg(not(target_arch = "wasm32"))]
+
 use crust_app::telemetry::{Config, Event, Telemetry};
 use std::collections::HashMap;
 use std::io::{Read, Write};
