@@ -1,5 +1,6 @@
 //! Pure-Rust application state, tool dispatch, modals, and shortcuts for Crust.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use crate::clipboard::{ImageClipboard, NoopClipboard};
@@ -178,6 +179,11 @@ pub(crate) use persistence::WebFileIntent;
     reason = "binary crate enforces rustc unreachable_pub"
 )]
 pub(crate) use resize::{CanvasResizeDrag, ResizeHandle};
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) use web_clipboard::WebClipboardIntent;
 
 /// Currently open modal dialog.
 #[derive(Debug, Clone, PartialEq)]
@@ -392,6 +398,8 @@ pub(crate) struct PaintAppState {
     pub(crate) pending_dropped_file: Option<(String, Vec<u8>)>,
     /// Next browser file I/O intent awaiting execution by the `wasm32` bridge.
     pub(crate) pending_web_intent: Option<WebFileIntent>,
+    /// FIFO queue of browser clipboard intents awaiting execution by the `wasm32` bridge.
+    pub(crate) pending_web_clipboard_intents: VecDeque<WebClipboardIntent>,
     /// Active drag interaction, if any.
     pub(crate) drag: Option<DragState>,
     /// Active interactive canvas edge/corner resize drag preview, if any.
@@ -462,6 +470,7 @@ impl PaintAppState {
             pending_after_save: None,
             pending_dropped_file: None,
             pending_web_intent: None,
+            pending_web_clipboard_intents: VecDeque::new(),
             drag: None,
             resize_drag: None,
             selection: None,
@@ -1282,3 +1291,4 @@ mod resize;
 mod tests;
 mod text;
 mod transforms;
+mod web_clipboard;
