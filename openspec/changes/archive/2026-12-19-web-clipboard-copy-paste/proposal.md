@@ -17,7 +17,7 @@ Out of scope: changing `crust-core` APIs, adding Rust dependencies or `deny.toml
 ## Cross-Spec Impact
 
 - `paint-ui`: updates `## Surface Parity` to remove the `OS image clipboard falls back to NoopClipboard` exception on `wasm32`, and adds `Requirement: WebAssembly Browser Clipboard Image Copy and Paste` (preserving `Requirement: System Clipboard Image Copy and Paste` and all of its scenarios verbatim).
-- `png-io`: unchanged; reuses existing `Canvas::from_png_bytes_budgeted` and `Canvas::to_png_bytes` guarantees without modifying PNG decoding semantics.
+- `png-io`: updates `## Surface Parity` to document the shared bounded desktop/browser clipboard PNG path (`decode_bounded_clipboard_png` over `Canvas::from_png_bytes_budgeted`, `encode_clipboard_png`, and clipboard limits `16_384` / `32 MiB` PNG / `64 MiB` RGBA8) without modifying ordinary file-decoding semantics.
 - All other specs (`canvas-core`, `crust-api`, `crust-cli`, `crust-mcp`, `release-observability`, `alerting`, `error-insight`, `product-analytics`, `telemetry`, `code-review`, `factory-pipeline`, `quality-gate`): unchanged.
 
 ## Surface Parity
