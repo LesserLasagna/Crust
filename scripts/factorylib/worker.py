@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import tempfile
 import re
@@ -114,11 +114,10 @@ def identity_fields(body):
             [line for line in lines if line.startswith("- **Target Branch**:")])
 
 
-def exact_work_item(body, issue, branch=None):
-    """A work item names exactly one issue (and branch, when required), equal to the assigned ones."""
+def exact_work_item(body, issue, branch):
+    """A work item names exactly one issue and branch, equal to the assigned ones."""
     issues, branches = identity_fields(body)
-    if issues != [f"- **GitHub Issue**: `#{issue}`"] or (
-            branch is not None and branches != [f"- **Target Branch**: `{branch}`"]):
+    if issues != [f"- **GitHub Issue**: `#{issue}`"] or branches != [f"- **Target Branch**: `{branch}`"]:
         raise ValueError("work-item metadata does not match assigned issue and branch identity")
 
 
@@ -301,9 +300,22 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
                         {**expected, "scorer": scorer}, require_approve=False)
         if inspect(["git", "rev-parse", "HEAD"]).strip() != expected["head"]:
             raise ValueError("worker changed the controller-owned commit")
-        changed = set(inspect(["git", "diff", "--no-renames", "--name-only", "-z", "HEAD"]).split("\0"))
+        diff_raw = inspect(["git", "diff", "--no-renames", "--name-status", "-z", "HEAD"])
+        diff_tokens = diff_raw.split("\0")
+        if diff_tokens and diff_tokens[-1] == "":
+            diff_tokens.pop()
+        if len(diff_tokens) % 2 != 0:
+            raise ValueError("unexpected git diff status format")
+        deleted = set()
+        changed = set()
+        for index in range(0, len(diff_tokens), 2):
+            status, item = diff_tokens[index], diff_tokens[index + 1]
+            changed.add(item)
+            if status == "D":
+                deleted.add(item)
         changed.update(inspect(["git", "ls-files", "--others", "--exclude-standard", "-z"]).split("\0"))
         changed -= INTERNAL | {""}
+        deleted -= INTERNAL | {""}
         files = set(result.get("files", []))
         if scorer and changed:
             raise ValueError("independent scorer changed repository files")
@@ -324,10 +336,19 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
         modes = {}
         for file in files:
             relative_path(file)
+            current = checkout
+            for part in PurePosixPath(file).parts:
+                current = current / part
+                if current.is_symlink():
+                    raise ValueError("worker artifact escapes its checkout")
+                if not current.exists() or current.is_file():
+                    break
             path = checkout / file
-            if path.is_symlink() or not path.resolve().is_relative_to(checkout):
+            if not path.resolve().is_relative_to(checkout):
                 raise ValueError("worker artifact escapes its checkout")
-            if path.exists():
+            if file in deleted:
+                artifacts[file] = None
+            elif path.exists():
                 if not path.is_file() or path.stat().st_size > ARTIFACT_BYTES:
                     raise ValueError("worker artifact is not a bounded regular file")
                 with path.open("rb") as stream:

@@ -103,9 +103,13 @@ are removed. Main movement requires normal branch integration and fresh evidence
 Automatic merge requests are currently blocked: GitHub's head-only merge guard
 does not atomically pin the destination against concurrent retargeting. Online
 readiness reports `atomic-merge-destination` separately from branch protection.
-The controller retains the open PR and checkpoint. A separately authorized merge
-can be recovered only after exact-head, main-target and merge-ancestry readback;
-this is not evidence that automatic delivery has been exercised.
+The controller retains the open PR and checkpoint. The recovery code accepts a
+separately authorized merge only after exact-head, exact-base, main-target and
+merge-ancestry readback matching its previously verified checkpoint record;
+this logic is covered by offline tests, not evidence that automatic delivery has
+been exercised. While `worker-inference-isolation` remains blocked, neither
+hosted dispatch nor `scripts/run-droid-pipeline` reaches that recovery path,
+even if both PRs are already merged and no worker invocation is needed.
 
 After confirmed implementation merge, a metadata-only PR from current main
 changes only this work-item's status. The same quality/review/protection checks
