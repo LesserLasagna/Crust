@@ -49,7 +49,11 @@ blueprint:
     implement:
       worker: implementer
       inputs: Approved OpenSpec change/specs and work-item acceptance criteria.
-      outputs: Verified worker artifacts, controller-owned commits, and exact-head full-gate evidence.
+      outputs: >-
+        Verified worker artifacts, controller-owned commits implementing the
+        7-step Core+CLI-first order (Core+CLI TDD -> Desktop TDD -> WebAssembly
+        TDD/build -> E2E & just gate -> Docs -> Auto-Wiki, skipping only
+        justified surface exceptions), and exact-head full-gate evidence.
       prompt: file: stages/implement.md
       to: score
 
@@ -77,13 +81,15 @@ blueprint:
         independent_review:
           when: Always before merging any feature PR into main and advancing to done.
           prompt: >-
-            Verify Droid Auto Review (or run an independent reviewer agent or
-            harness along Standards and Spec axes when Droid skips or hits quota),
-            resolve every valid finding, and wait for all CI checks and just gate
-            to pass.
+            Verify a completed Droid Auto Review on the final PR head (or run a
+            read-only Claude Code review along Standards and Spec axes when Droid
+            skips or hits quota, turn-budget, or availability limits), resolve
+            every valid finding, and wait for all CI checks and just gate to pass.
+            A skipped, superseded, failed run or generic subagent alone does not
+            satisfy this gate.
           outputs: >-
-            'approved' only after independent review threads are resolved and CI
-            and just gate pass cleanly.
+            'approved' only after a completed Droid or Claude Code review on the
+            final PR head, resolved review threads, and passing CI and just gate.
 
 board:
   projectNumber: 4

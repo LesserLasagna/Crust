@@ -72,7 +72,7 @@ jobs:
       - name: Bind retargeted reviews to fresh code and security results
         if: steps.key.outputs.present == 'true'
         run: |
-          python3 - <<'PY'
+          python3 -I - <<'PY'
           from pathlib import Path
           root = Path(".reports/droid-action/src")
           lifecycle = root / "github/operations/review-lifecycle.ts"
@@ -97,4 +97,5 @@ jobs:
           automatic_review: true
           review_auto_triggers: opened,edited,reopened,synchronize,ready_for_review
           automatic_security_review: true
+          review_validator_max_turns: '100'
           allowed_bots: factory-droid

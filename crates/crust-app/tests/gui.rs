@@ -1,5 +1,7 @@
 //! User-facing GUI checks through the rendered accessibility tree.
 
+#![cfg(not(target_arch = "wasm32"))]
+
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -601,4 +603,106 @@ fn clipboard_events_and_shortcuts_reach_canvas_without_disrupting_text_edit() {
     harness.key_press(Key::Escape);
     harness.run();
     assert!(harness.query_by_label("Save PNG As").is_none());
+}
+
+#[test]
+fn view_menu_and_ctrl_g_toggle_the_pixel_grid() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.get_by_label("View").click();
+    harness.run();
+    harness.get_by_label("Pixel Grid (Ctrl+G)").click();
+    harness.run();
+    harness.get_by_label("Pixel grid on");
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::G);
+    harness.run();
+    harness.get_by_label("Pixel grid off");
+    harness.get_by_label_contains(" · Pencil (1 px) · ");
+
+    harness.key_press(Key::T);
+    harness.run();
+    click_canvas(&mut harness);
+    harness.get_by_label("Place Text");
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::G);
+    harness.run();
+    assert!(harness.query_by_label("Pixel grid on").is_none());
+}
+
+#[test]
+fn ctrl_g_toggles_pixel_grid_while_non_text_button_has_focus() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    for _ in 0..20 {
+        harness.key_press(Key::Tab);
+        harness.run();
+        if harness.get_by_label("Saved").is_focused() {
+            break;
+        }
+    }
+    assert!(
+        harness.get_by_label("Saved").is_focused(),
+        "Tab should reach top-bar Saved button"
+    );
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::G);
+    harness.run();
+    harness.get_by_label("Pixel grid on");
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::G);
+    harness.run();
+    harness.get_by_label("Pixel grid off");
+}
+
+#[test]
+fn image_menu_resize_canvas_modal_supports_aspect_lock_stretch_and_undo() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    harness.get_by_label("Image").click();
+    harness.run();
+    harness.get_by_label("Resize Canvas...").click();
+    harness.run();
+    harness.get_by_label("Resize Canvas");
+    harness.get_by_label("Crop / Extend");
+    harness.get_by_label("Stretch (nearest-neighbor)").click();
+    harness.run();
+    harness.get_by_label("Lock aspect ratio").click();
+    harness.run();
+    harness
+        .get_by_label("Width:")
+        .set_text_value_accesskit("400");
+    harness.run();
+    assert_eq!(
+        harness.get_by_label("Height:").value().as_deref(),
+        Some("300")
+    );
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert!(harness.query_by_label("Resize Canvas").is_none());
+    harness.get_by_label_contains("400x300 · Pencil (1 px) · 100%");
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run();
+    harness.get_by_label_contains("800x600 · Pencil (1 px) · 100%");
+    harness.get_by_label("Undid last edit");
+}
+
+#[test]
+fn resize_canvas_modal_validates_upper_bound() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    harness.get_by_label("Edit").click();
+    harness.run();
+    harness.get_by_label("Resize...").click();
+    harness.run();
+    harness
+        .get_by_label("Width:")
+        .set_text_value_accesskit("20000");
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    harness.get_by_label("Width and height must be at most 16384 pixels");
+    harness.get_by_label("Resize Canvas");
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert!(harness.query_by_label("Resize Canvas").is_none());
 }

@@ -42,10 +42,20 @@ impl PaintAppState {
         } else {
             u32::from(self.style.effective_size())
         };
+        let dims = self.resize_drag.map_or_else(
+            || format!("{}x{}", self.canvas.width(), self.canvas.height()),
+            |drag| {
+                format!(
+                    "{}x{} → {}x{}",
+                    self.canvas.width(),
+                    self.canvas.height(),
+                    drag.preview_width,
+                    drag.preview_height
+                )
+            },
+        );
         format!(
-            "{coords} · {}x{} · {} ({size_px} px) · {} · {path_label} · {state_label}",
-            self.canvas.width(),
-            self.canvas.height(),
+            "{coords} · {dims} · {} ({size_px} px) · {} · {path_label} · {state_label}",
             tool_label(self.tool),
             self.zoom_percent_label(),
         )

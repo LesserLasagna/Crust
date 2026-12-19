@@ -74,6 +74,16 @@ impl fmt::Display for CanvasError {
 
 impl std::error::Error for CanvasError {}
 
+/// Algorithm used when resizing a [`Canvas`] to different dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ResizeMode {
+    /// Preserve overlapping top-left pixels and fill exposed area with `fill`.
+    #[default]
+    Crop,
+    /// Resample the full image to target dimensions with nearest-neighbor sampling.
+    Stretch,
+}
+
 /// Tightly-packed RGBA8 pixel buffer with dirty tracking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Canvas {
@@ -255,6 +265,14 @@ impl Canvas {
         self.dirty = true;
     }
 
+    /// Computes the RGBA row stride in bytes for `width`, returning an overflow error with `(width, height)`.
+    fn checked_stride(width: u32, height: u32) -> Result<usize, CanvasError> {
+        usize::try_from(width)
+            .ok()
+            .and_then(|w| w.checked_mul(4))
+            .ok_or(CanvasError::DimensionsOverflow { width, height })
+    }
+
     /// Resizes the canvas, preserving overlapping top-left pixels and filling
     /// newly exposed regions with `fill`. No-op (leaves `dirty` unchanged) if
     /// dimensions are identical.
@@ -293,20 +311,8 @@ impl Canvas {
                 width: new_width,
                 height: new_height,
             })?;
-        let old_stride = usize::try_from(self.width)
-            .ok()
-            .and_then(|w| w.checked_mul(4))
-            .ok_or(CanvasError::DimensionsOverflow {
-                width: self.width,
-                height: self.height,
-            })?;
-        let new_stride = usize::try_from(new_width)
-            .ok()
-            .and_then(|w| w.checked_mul(4))
-            .ok_or(CanvasError::DimensionsOverflow {
-                width: new_width,
-                height: new_height,
-            })?;
+        let old_stride = Self::checked_stride(self.width, self.height)?;
+        let new_stride = Self::checked_stride(new_width, new_height)?;
 
         for row in 0..copy_h {
             let src_start = row * old_stride;
@@ -319,6 +325,66 @@ impl Canvas {
                 new_pixels.get_mut(dst_start..dst_end),
             ) {
                 dst.copy_from_slice(src);
+            }
+        }
+
+        self.width = new_width;
+        self.height = new_height;
+        self.pixels = new_pixels;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Resizes the canvas using nearest-neighbor sampling with exact integer
+    /// floor mapping (`src = dst * old / new`). No-op (leaves `dirty` unchanged)
+    /// if dimensions are identical.
+    ///
+    /// # Errors
+    /// Returns [`CanvasError::ZeroDimension`] or [`CanvasError::DimensionsOverflow`]
+    /// if the new dimensions are invalid.
+    pub fn resize_stretch(&mut self, new_width: u32, new_height: u32) -> Result<(), CanvasError> {
+        if new_width == self.width && new_height == self.height {
+            return Ok(());
+        }
+
+        let new_byte_len = Self::checked_byte_len(new_width, new_height)?;
+        let src_cols = u64::from(self.width);
+        let src_rows = u64::from(self.height);
+        let dst_cols = u64::from(new_width);
+        let dst_rows = u64::from(new_height);
+
+        let overflow = || CanvasError::DimensionsOverflow {
+            width: new_width,
+            height: new_height,
+        };
+        let old_stride = Self::checked_stride(self.width, self.height)?;
+        let new_stride = Self::checked_stride(new_width, new_height)?;
+
+        let mut new_pixels = vec![0_u8; new_byte_len];
+        for row in 0..new_height {
+            let src_y =
+                usize::try_from((u64::from(row) * src_rows) / dst_rows).map_err(|_| overflow())?;
+            let dst_y = usize::try_from(row).map_err(|_| overflow())?;
+            let src_row_start = src_y.checked_mul(old_stride).ok_or_else(overflow)?;
+            let dst_row_start = dst_y.checked_mul(new_stride).ok_or_else(overflow)?;
+            for col in 0..new_width {
+                let src_x = usize::try_from((u64::from(col) * src_cols) / dst_cols)
+                    .map_err(|_| overflow())?;
+                let dst_x = usize::try_from(col).map_err(|_| overflow())?;
+                let src_offset = src_x
+                    .checked_mul(4)
+                    .and_then(|bx| src_row_start.checked_add(bx))
+                    .ok_or_else(overflow)?;
+                let dst_offset = dst_x
+                    .checked_mul(4)
+                    .and_then(|bx| dst_row_start.checked_add(bx))
+                    .ok_or_else(overflow)?;
+                if let (Some(src), Some(dst)) = (
+                    self.pixels.get(src_offset..src_offset.saturating_add(4)),
+                    new_pixels.get_mut(dst_offset..dst_offset.saturating_add(4)),
+                ) {
+                    dst.copy_from_slice(src);
+                }
             }
         }
 
@@ -407,7 +473,7 @@ impl Canvas {
 
 #[cfg(test)]
 mod tests {
-    use super::{Canvas, CanvasError, Point};
+    use super::{Canvas, CanvasError, Point, ResizeMode};
     use crate::color::Color;
 
     #[test]
@@ -581,5 +647,84 @@ mod tests {
         assert_eq!(canvas.height(), 2);
         assert_eq!(canvas.get_pixel(0, 0), Some(Color::RED));
         assert_eq!(canvas.get_pixel(0, 1), Some(Color::WHITE));
+    }
+
+    fn patterned_2x2() -> Canvas {
+        let mut canvas = Canvas::new(2, 2, Color::WHITE).unwrap();
+        assert!(canvas.set_pixel(0, 0, Color::RED));
+        assert!(canvas.set_pixel(1, 0, Color::GREEN));
+        assert!(canvas.set_pixel(0, 1, Color::BLUE));
+        assert!(canvas.set_pixel(1, 1, Color::BLACK));
+        canvas.mark_clean();
+        canvas
+    }
+
+    #[test]
+    fn resize_stretch_noop_and_invalid_dimensions() {
+        assert_eq!(ResizeMode::default(), ResizeMode::Crop);
+
+        let mut canvas = patterned_2x2();
+
+        // Same-size: clean no-op
+        canvas.resize_stretch(2, 2).unwrap();
+        assert!(!canvas.is_dirty());
+        assert_eq!(canvas.get_pixel(1, 1), Some(Color::BLACK));
+
+        // Invalid dimensions: error without mutating canvas or dirty flag
+        assert_eq!(
+            canvas.resize_stretch(0, 4),
+            Err(CanvasError::ZeroDimension {
+                width: 0,
+                height: 4
+            })
+        );
+        assert_eq!(
+            canvas.resize_stretch(u32::MAX, 2),
+            Err(CanvasError::DimensionsOverflow {
+                width: u32::MAX,
+                height: 2
+            })
+        );
+        assert!(!canvas.is_dirty());
+        assert_eq!(canvas.width(), 2);
+        assert_eq!(canvas.height(), 2);
+    }
+
+    #[test]
+    fn resize_stretch_upscale_downscale_and_one_by_one() {
+        let mut canvas = patterned_2x2();
+
+        // Upscale 2x2 -> 4x4 (exact nearest-neighbor floor mapping)
+        canvas.resize_stretch(4, 4).unwrap();
+        assert!(canvas.is_dirty());
+        assert_eq!((canvas.width(), canvas.height()), (4, 4));
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::RED));
+        assert_eq!(canvas.get_pixel(1, 1), Some(Color::RED));
+        assert_eq!(canvas.get_pixel(2, 0), Some(Color::GREEN));
+        assert_eq!(canvas.get_pixel(3, 1), Some(Color::GREEN));
+        assert_eq!(canvas.get_pixel(0, 2), Some(Color::BLUE));
+        assert_eq!(canvas.get_pixel(1, 3), Some(Color::BLUE));
+        assert_eq!(canvas.get_pixel(2, 2), Some(Color::BLACK));
+        assert_eq!(canvas.get_pixel(3, 3), Some(Color::BLACK));
+
+        // Non-integer ratio downscale 4x4 -> 3x3:
+        // src = dst * 4 / 3 => indices [0, 1, 2]
+        canvas.mark_clean();
+        canvas.resize_stretch(3, 3).unwrap();
+        assert!(canvas.is_dirty());
+        assert_eq!((canvas.width(), canvas.height()), (3, 3));
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::RED));
+        assert_eq!(canvas.get_pixel(1, 0), Some(Color::RED));
+        assert_eq!(canvas.get_pixel(2, 0), Some(Color::GREEN));
+        assert_eq!(canvas.get_pixel(0, 2), Some(Color::BLUE));
+        assert_eq!(canvas.get_pixel(2, 2), Some(Color::BLACK));
+
+        // 1x1 downscale picks source (0, 0); 1x1 upscale replicates single pixel
+        canvas.mark_clean();
+        canvas.resize_stretch(1, 1).unwrap();
+        assert!(canvas.is_dirty());
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::RED));
+        canvas.resize_stretch(3, 2).unwrap();
+        assert_eq!(canvas.get_pixel(2, 1), Some(Color::RED));
     }
 }

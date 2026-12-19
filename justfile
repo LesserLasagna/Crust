@@ -58,6 +58,10 @@ hooks:
 openspec-validate:
     scripts/openspec validate --all --strict --no-interactive
 
+# Exercise full-gate isolation from stale workspace binaries using real Cargo.
+test-gate-cache:
+    bash scripts/test-gate-cache
+
 # Verify an OpenSpec change is complete and strictly valid before factory dispatch.
 factory-intake change:
     scripts/factory-intake {{ change }}
@@ -108,3 +112,19 @@ audit-labels *args:
 # Check that the Crust project's built-in auto-add and status workflows are on.
 audit-project *args:
     scripts/feature-pipeline audit-project {{ args }}
+
+# Build the browser WebAssembly bundle into $GATE_REPORTS_DIR/wasm-dist, .reports/wasm-dist, or OUT_DIR.
+build-wasm out_dir="":
+    @if [ -n {{ quote(out_dir) }} ]; then scripts/build-wasm {{ quote(out_dir) }}; else scripts/build-wasm; fi
+
+# Run offline tests for Cloudflare WebAssembly deployment and _headers rules.
+test-deploy-web:
+    scripts/test-deploy-web
+
+# Generate deterministic GitHub Wiki pages into .reports/wiki or OUT_DIR.
+build-wiki out_dir="":
+    @if [ -n {{ quote(out_dir) }} ]; then scripts/build-wiki {{ quote(out_dir) }}; else scripts/build-wiki; fi
+
+# Run offline tests for GitHub Wiki page generation.
+test-build-wiki:
+    scripts/test-build-wiki

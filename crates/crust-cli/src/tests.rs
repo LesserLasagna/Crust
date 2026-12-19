@@ -1,0 +1,503 @@
+//! Unit and integration tests for `crust-cli` parser, live HTTP client, and headless mode.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crust_core::Canvas;
+use serde_json::{Value, json};
+
+use crate::live::{check_updates_at_url, encode_base64, parse_release_update_json};
+use crate::run;
+
+fn temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "crust-cli-test-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn invoke(args: &[&str]) -> (u8, String, String) {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run(&owned, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8_lossy(&out).into_owned(),
+        String::from_utf8_lossy(&err).into_owned(),
+    )
+}
+
+#[derive(Debug, Clone)]
+struct RecordedCall {
+    method: String,
+    path: String,
+    auth: Option<String>,
+    body: String,
+}
+
+fn spawn_mock_api(
+    max_requests: usize,
+    status: &str,
+    content_type: &str,
+    response_body: Vec<u8>,
+) -> (
+    String,
+    Arc<Mutex<Vec<RecordedCall>>>,
+    thread::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let log_ref = Arc::clone(&log);
+    let status_owned = status.to_owned();
+    let ct_owned = content_type.to_owned();
+
+    let handle = thread::spawn(move || {
+        for _ in 0..max_requests {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let mut header_end = None;
+            let mut content_len = 0_usize;
+
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let hdr = std::str::from_utf8(&buf[..pos]).unwrap();
+                    for line in hdr.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_len
+                {
+                    break;
+                }
+            }
+
+            let sep = header_end.unwrap_or(buf.len());
+            let hdr_str = String::from_utf8_lossy(&buf[..sep]);
+            let mut lines = hdr_str.lines();
+            let first = lines.next().unwrap_or_default();
+            let mut parts = first.split_whitespace();
+            let method = parts.next().unwrap_or_default().to_owned();
+            let path = parts.next().unwrap_or_default().to_owned();
+            let mut auth = None;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("authorization")
+                {
+                    auth = Some(v.trim().to_owned());
+                }
+            }
+            let body = String::from_utf8_lossy(&buf[sep..]).into_owned();
+            log_ref.lock().unwrap().push(RecordedCall {
+                method,
+                path,
+                auth,
+                body,
+            });
+
+            let resp_head = format!(
+                "HTTP/1.1 {status_owned}\r\nContent-Type: {ct_owned}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response_body.len()
+            );
+            stream.write_all(resp_head.as_bytes()).unwrap();
+            stream.write_all(&response_body).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+
+    (url, log, handle)
+}
+
+#[test]
+fn help_flag_and_usage_errors_return_deterministic_exit_codes() {
+    let (code, out, err) = invoke(&["--help"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("Usage: crust-cli"));
+    assert!(err.is_empty());
+
+    let bad_invocations: &[&[&str]] = &[
+        &[],
+        &["bogus"],
+        &["canvas"],
+        &["canvas", "new", "--width", "0", "--height", "10"],
+        &[
+            "canvas", "new", "--width", "10", "--height", "10", "--fill", "#XYZ123",
+        ],
+        &[
+            "canvas", "new", "--width", "10", "--height", "10", "--fill", "#+1+2+3",
+        ],
+        &[
+            "canvas", "resize", "--width", "10", "--height", "10", "--mode", "bad",
+        ],
+        &["draw", "stroke", "--tool", "pencil"],
+        &[
+            "draw", "shape", "--kind", "hex", "--from", "0,0", "--to", "2,2",
+        ],
+        &["draw", "text", "--x", "1", "--y", "1", "--text", ""],
+        &["select", "move", "--dx", "1"],
+        &["transform", "warp"],
+        &["history", "undo", "--steps", "0"],
+        &["view", "zoom", "--factor", "99"],
+        &["view", "zoom", "--factor", "2.0", "--step", "in"],
+        &["--file", "a.png", "--url", "http://127.0.0.1:9999", "state"],
+    ];
+
+    for args in bad_invocations {
+        let (bad_code, bad_out, bad_err) = invoke(args);
+        assert_eq!(bad_code, 2, "expected exit 2 for {args:?}");
+        assert!(bad_out.is_empty(), "expected empty stdout for {args:?}");
+        assert!(
+            bad_err.contains("crust-cli:"),
+            "expected diagnostic for {args:?}"
+        );
+    }
+}
+
+#[test]
+fn offline_version_and_openapi_emit_expected_outputs() {
+    let (code, out, err) = invoke(&["version", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let meta: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(meta["license"], "MIT");
+    assert!(meta["wiki_url"].as_str().unwrap().ends_with("/wiki"));
+    assert!(
+        meta["releases_url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/releases")
+    );
+
+    let (yml_code, yml_out, _) = invoke(&["openapi"]);
+    assert_eq!(yml_code, 0);
+    assert!(yml_out.contains("openapi: 3.1.0"));
+
+    let (yml_json_code, yml_json_out, _) = invoke(&["openapi", "--json"]);
+    assert_eq!(yml_json_code, 0);
+    let parsed: Value = serde_json::from_str(&yml_json_out).unwrap();
+    assert_eq!(parsed["openapi"], "3.1.0");
+    assert!(parsed["yaml"].as_str().unwrap().contains("/v1/health"));
+}
+
+#[test]
+fn headless_file_mode_draw_and_eyedropper_roundtrip() {
+    let dir = temp_dir("headless-draw");
+    let png = dir.join("work.png");
+    let png_s = png.display().to_string();
+
+    let (c1, out1, err1) = invoke(&[
+        "--file", &png_s, "--json", "canvas", "new", "--width", "24", "--height", "16", "--fill",
+        "#102030",
+    ]);
+    assert_eq!(c1, 0, "{err1}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out1).unwrap()["state"]["width"],
+        24
+    );
+
+    for cmd in [
+        vec![
+            "--file", &png_s, "--json", "draw", "stroke", "--tool", "pencil", "--color", "#FF0000",
+            "--size", "2", "--points", "1,1;4,4",
+        ],
+        vec![
+            "--file",
+            &png_s,
+            "--json",
+            "draw",
+            "shape",
+            "--kind",
+            "rect",
+            "--from",
+            "6,2",
+            "--to",
+            "12,8",
+            "--color",
+            "#00FF00",
+            "--fill-mode",
+            "both",
+            "--fill-color",
+            "#004400",
+        ],
+        vec![
+            "--file",
+            &png_s,
+            "--json",
+            "draw",
+            "shape",
+            "--kind",
+            "ellipse",
+            "--from",
+            "1,9",
+            "--to",
+            "5,14",
+            "--color",
+            "#FFFF00",
+            "--fill-mode",
+            "filled",
+        ],
+        vec![
+            "--file", &png_s, "--json", "draw", "shape", "--kind", "line", "--from", "0,0", "--to",
+            "2,2", "--color", "#FFFFFF",
+        ],
+        vec![
+            "--file", &png_s, "--json", "draw", "fill", "--x", "15", "--y", "10", "--color",
+            "#0000FF",
+        ],
+        vec![
+            "--file", &png_s, "--json", "draw", "text", "--x", "2", "--y", "2", "--text", "HI",
+            "--scale", "1", "--color", "#FFFFFF",
+        ],
+    ] {
+        let (code, _, err) = invoke(&cmd);
+        assert_eq!(code, 0, "failed {cmd:?}: {err}");
+    }
+
+    let (ep_code, ep_out, ep_err) = invoke(&[
+        "--file",
+        &png_s,
+        "--json",
+        "draw",
+        "eyedropper",
+        "--x",
+        "15",
+        "--y",
+        "10",
+        "--slot",
+        "primary",
+    ]);
+    assert_eq!(ep_code, 0, "{ep_err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&ep_out).unwrap()["color"],
+        "#0000FF"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn headless_file_mode_resize_transform_export_and_guards() {
+    let dir = temp_dir("headless-ops");
+    let png = dir.join("work.png");
+    let exported = dir.join("export.png");
+    let copied = dir.join("copy.png");
+    let png_s = png.display().to_string();
+    assert_eq!(
+        invoke(&[
+            "--file", &png_s, "canvas", "new", "--width", "24", "--height", "16"
+        ])
+        .0,
+        0
+    );
+
+    let (tr_code, tr_out, tr_err) =
+        invoke(&["--file", &png_s, "--json", "transform", "rotate_90_cw"]);
+    assert_eq!(tr_code, 0, "{tr_err}");
+    let tr_json: Value = serde_json::from_str(&tr_out).unwrap();
+    assert_eq!(tr_json["state"]["width"], 16);
+    assert_eq!(tr_json["state"]["height"], 24);
+
+    assert_eq!(
+        invoke(&[
+            "--file", &png_s, "--json", "canvas", "resize", "--width", "12", "--height", "12",
+            "--mode", "stretch",
+        ])
+        .0,
+        0
+    );
+    let (st_code, st_out, _) = invoke(&["--file", &png_s, "--json", "state"]);
+    assert_eq!(st_code, 0);
+    assert_eq!(serde_json::from_str::<Value>(&st_out).unwrap()["width"], 12);
+
+    let (b64_code, b64_out, _) = invoke(&["--file", &png_s, "--json", "canvas", "png"]);
+    assert_eq!(b64_code, 0);
+    assert!(
+        !serde_json::from_str::<Value>(&b64_out).unwrap()["png_base64"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+
+    let exp_s = exported.display().to_string();
+    let copy_s = copied.display().to_string();
+    assert_eq!(
+        invoke(&["--file", &png_s, "canvas", "png", "--out", &exp_s]).0,
+        0
+    );
+    assert_eq!(
+        invoke(&["--file", &png_s, "canvas", "save", "--path", &copy_s]).0,
+        0
+    );
+    let loaded = Canvas::load_png(&exported).unwrap();
+    assert_eq!((loaded.width(), loaded.height()), (12, 12));
+    assert_eq!(
+        invoke(&["--file", &png_s, "canvas", "clear", "--fill", "#112233"]).0,
+        0
+    );
+    assert_eq!(
+        invoke(&["--file", &png_s, "canvas", "open", "--path", &copy_s]).0,
+        0
+    );
+
+    for live_only in [
+        vec!["--file", &png_s, "health"],
+        vec!["--file", &png_s, "history", "undo"],
+        vec![
+            "--file", &png_s, "select", "set", "--x", "0", "--y", "0", "--width", "2", "--height",
+            "2",
+        ],
+        vec!["--file", &png_s, "view", "zoom", "--step", "in"],
+        vec![
+            "--file",
+            &png_s,
+            "transform",
+            "invert_colors",
+            "--target",
+            "selection",
+        ],
+    ] {
+        assert_eq!(invoke(&live_only).0, 1, "expected exit 1 for {live_only:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_mode_executes_routes_with_session_discovery() {
+    let dir = temp_dir("live");
+    let session_path = dir.join("session.json");
+    let ok_payload = serde_json::to_vec(&json!({
+        "ok": true,
+        "message": "done",
+        "state": {"width": 16, "height": 16, "dirty": true}
+    }))
+    .unwrap();
+
+    let (url, calls, handle) = spawn_mock_api(14, "200 OK", "application/json", ok_payload);
+    fs::write(
+        &session_path,
+        serde_json::to_vec(&json!({"url": url, "token": "secret-tok", "pid": 123})).unwrap(),
+    )
+    .unwrap();
+    let sess_s = session_path.display().to_string();
+
+    let commands: &[&[&str]] = &[
+        &["health"],
+        &["state"],
+        &["update", "check"],
+        &["canvas", "new", "--width", "16", "--height", "16"],
+        &["canvas", "clear"],
+        &[
+            "draw",
+            "stroke",
+            "--tool",
+            "pencil",
+            "--points",
+            "[{\"x\":1,\"y\":2},[-1,3]]",
+        ],
+        &[
+            "draw", "shape", "--kind", "line", "--from", "0,0", "--to", "4,4",
+        ],
+        &["draw", "fill", "--x", "1", "--y", "1"],
+        &["draw", "text", "--x", "2", "--y", "2", "--text", "ok"],
+        &["draw", "eyedropper", "--x", "1", "--y", "1"],
+        &[
+            "select", "set", "--x", "0", "--y", "0", "--width", "4", "--height", "4",
+        ],
+        &["transform", "flip_horizontal"],
+        &["history", "undo", "--steps", "1"],
+        &["view", "zoom", "--factor", "2.0"],
+    ];
+
+    for cmd in commands {
+        let mut full = vec!["--session", sess_s.as_str(), "--json"];
+        full.extend_from_slice(cmd);
+        let (code, out, err) = invoke(&full);
+        assert_eq!(code, 0, "failed {cmd:?}: {err}");
+        assert!(serde_json::from_str::<Value>(&out).is_ok());
+    }
+
+    handle.join().unwrap();
+    let recorded = calls.lock().unwrap();
+    assert_eq!(recorded.len(), 14);
+    assert_eq!(recorded[0].method, "GET");
+    assert_eq!(recorded[0].path, "/v1/health");
+    assert_eq!(recorded[0].auth.as_deref(), Some("Bearer secret-tok"));
+    assert_eq!(recorded[2].path, "/v1/updates/check");
+    assert_eq!(recorded[5].method, "POST");
+    assert!(recorded[5].body.contains("\"pencil\""));
+    assert_eq!(recorded[10].path, "/v1/selection/set");
+    assert_eq!(recorded[13].path, "/v1/view/zoom");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_mode_reports_auth_and_config_errors() {
+    let err_payload = serde_json::to_vec(&json!({
+        "error": "unauthorized",
+        "code": "unauthorized",
+        "message": "Invalid token"
+    }))
+    .unwrap();
+    let (err_url, _, err_handle) =
+        spawn_mock_api(1, "401 Unauthorized", "application/json", err_payload);
+    let (fail_code, _, fail_err) = invoke(&["--url", &err_url, "--token", "wrong", "state"]);
+    assert_eq!(fail_code, 1);
+    assert!(fail_err.contains("HTTP 401"));
+    err_handle.join().unwrap();
+
+    let (no_tok_code, _, no_tok_err) = invoke(&["--url", "http://127.0.0.1:9999", "state"]);
+    assert_eq!(no_tok_code, 1);
+    assert!(no_tok_err.contains("--token"));
+}
+
+#[test]
+fn update_check_and_base64_encoding_match_contract() {
+    assert_eq!(encode_base64(b""), "");
+    assert_eq!(encode_base64(b"f"), "Zg==");
+    assert_eq!(encode_base64(&[0x66, 0x6f]), "Zm8=");
+    assert_eq!(encode_base64(b"foo"), "Zm9v");
+
+    let parsed = parse_release_update_json(
+        "0.1.0",
+        r#"{"tag_name":"v0.2.0","name":"Crust 0.2.0","html_url":"https://evil.example/x","body":"Notes"}"#,
+    )
+    .unwrap();
+    assert_eq!(parsed["update_available"], true);
+    assert_eq!(parsed["latest_version"], "0.2.0");
+    assert_eq!(
+        parsed["release_url"],
+        "https://github.com/LesserLasagna/Crust/releases"
+    );
+
+    let mock_body =
+        br#"{"tag_name":"v9.9.9","name":"Crust 9.9.9","html_url":"https://github.com/LesserLasagna/Crust/releases/tag/v9.9.9"}"#
+            .to_vec();
+    let (url, _, handle) = spawn_mock_api(1, "200 OK", "application/json", mock_body);
+    let fetched = check_updates_at_url(&url).unwrap();
+    assert_eq!(fetched["update_available"], true);
+    assert_eq!(fetched["latest_version"], "9.9.9");
+    handle.join().unwrap();
+}
