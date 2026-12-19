@@ -49,7 +49,11 @@ blueprint:
     implement:
       worker: implementer
       inputs: Approved OpenSpec change/specs and work-item acceptance criteria.
-      outputs: Verified worker artifacts, controller-owned commits, and exact-head full-gate evidence.
+      outputs: >-
+        Verified worker artifacts, controller-owned commits implementing the
+        7-step Core+CLI-first order (Core+CLI TDD -> Desktop TDD -> WebAssembly
+        TDD/build -> E2E & just gate -> Docs -> Auto-Wiki, skipping only
+        justified surface exceptions), and exact-head full-gate evidence.
       prompt: file: stages/implement.md
       to: score
 

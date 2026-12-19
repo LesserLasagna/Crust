@@ -190,22 +190,41 @@ the review cannot be skipped silently. At each review the owner:
 
 ## Releases and rollback
 
+### Continuous deployment on `main`
+
+Every green push to `main` automatically runs [Release](../../.github/workflows/release.yml):
+
+1. `scripts/release-meta` derives a deterministic monotonic SemVer tag
+   `v<workspace_version>-main.<run_number>.g<short_sha>` from `Cargo.toml`.
+2. The job verifies the full gate suite (`kit-drift`, `just gate`,
+   `test-posthog`, `test-dev-watch`, `test-release-health`, `test-deploy-web`,
+   `test-build-wiki`), builds the Linux release binary and browser WebAssembly
+   bundle (`scripts/build-wasm`), and packages `crust-linux-x86_64.tar.gz`,
+   `crust-web-wasm.tar.gz`, plus combined `SHA256SUMS`.
+3. `git-cliff` generates changelog notes for unreleased commits, idempotently
+   publishes the GitHub Release targeting the pushed commit, runs
+   `scripts/release-notify` for Sentry release/deploy markers (mapped to the
+   compiled `crust@<version>`) and webhook notifications when configured, and
+   runs `scripts/deploy-web --release "$RELEASE_TAG" --allow-unconfigured`.
+
 ### Release cadence
 
 Crust follows a regular **biweekly** release cadence for planned minor and patch
 releases (or whenever a planned milestone completes), plus ad-hoc patch releases
 for critical regressions or security fixes.
 
-### Cutting the next release
+### Cutting a manual release
 
 1. Verify `[workspace.package].version` in `Cargo.toml` matches the target
-   `vX.Y.Z` tag (`.github/workflows/release.yml` enforces an exact match).
+   `vX.Y.Z` tag (`scripts/release-meta` and `.github/workflows/release.yml`
+   enforce an exact match and ignore automated `-main.` tags).
 2. Confirm `main` is up to date and passes `scripts/in-container --no-fetch just gate`.
 3. Create and push an annotated tag on `main`:
    `git tag -a vX.Y.Z -m "Release vX.Y.Z" && git push origin vX.Y.Z`.
-4. Wait for the `Draft release` workflow to verify the gate, build the Linux
-   artifact (`crust-linux-x86_64.tar.gz` and `SHA256SUMS`), generate changelog
-   notes with `git-cliff`, and create the draft release.
+4. Wait for the `Release` workflow to verify the gate, build both artifacts
+   (`crust-linux-x86_64.tar.gz`, `crust-web-wasm.tar.gz`, and combined
+   `SHA256SUMS`), generate changelog notes with `git-cliff`, and create the
+   draft release.
 5. Inspect the draft release notes and assets, run the automated and native
    desktop QA checks in [QA](../qa.md), then publish with
    `gh release edit vX.Y.Z --draft=false`.
@@ -216,7 +235,7 @@ for critical regressions or security fixes.
    [release health dashboard](../dashboards/release-health.json) for the new
    release's crash-free sessions and errors.
 
-The release workflow verifies the gate before creating a draft release.
+The manual tag flow verifies the gate before creating a draft release.
 Review its generated changelog and artifact, run desktop QA, then explicitly
 publish it. Draft releases are not automatically promoted to stable.
 
@@ -226,8 +245,70 @@ Revert the faulty source change through a reviewed PR and gate it before a
 replacement tag. This desktop app has no automatic updater or remote binary
 rollback; installed users must choose which version to run.
 
+### Cloudflare WebAssembly hosting (`crust.lesserlasagna.com`)
+
+Each published release containing `crust-web-wasm.tar.gz` deploys automatically
+to **`https://crust.lesserlasagna.com`** via [deploy-web](../../scripts/deploy-web)
+and `web/cloudflare.config.ts` (`crust-web` Workers Static Assets with
+`web/_headers`):
+
+- **Required GitHub Actions secret:** `CLOUDFLARE_API_TOKEN` with `Workers
+  Scripts: Edit`, `Workers Routes: Edit`, `Zone: Read`, and `DNS: Edit` on the
+  `lesserlasagna.com` zone.
+- **Optional GitHub Actions secret:** `CLOUDFLARE_ACCOUNT_ID` (must never be
+  set without `CLOUDFLARE_API_TOKEN`).
+- Automatic `release` triggers pass `--allow-unconfigured` so releases before the
+  Cloudflare token is provisioned succeed with a workflow notice; manual
+  `workflow_dispatch` triggers require `CLOUDFLARE_API_TOKEN` and fail loudly
+  when missing or when post-deploy HTTP/`application/wasm` smoke checks fail.
+- **Manual deploy from release or local bundle:**
+  `scripts/deploy-web --release vX.Y.Z` (or `scripts/deploy-web --dir
+  .reports/wasm-dist --local-auth` after `cf auth login`).
+- **Rollback:** dispatch `.github/workflows/deploy-web.yml` with an earlier
+  known-good release `tag`, or inspect/roll back versions inside `web/` via
+  `cf workers deployments list` (`cf cli search "rollback worker"`).
+
+#### Transport security and zero-knowledge privacy
+
+- **Cloudflare TLS settings (`lesserlasagna.com` zone):** keep SSL/TLS mode on
+  **Full (strict)** with **Always Use HTTPS**, **Minimum TLS Version: 1.2**
+  (TLS 1.3 enabled), and **Automatic HTTPS Rewrites** enabled on the zone.
+- **Hardened response headers (`web/_headers`):** sets
+  `Strict-Transport-Security: max-age=31536000; includeSubDomains; preload`,
+  `Content-Security-Policy` (`default-src 'self'`, `script-src 'self'
+  'wasm-unsafe-eval'` loading external `web/boot.js`, `connect-src 'self'`
+  strictly for same-origin WebAssembly asset loading, `frame-ancestors 'none'`,
+  `upgrade-insecure-requests`), `Referrer-Policy: no-referrer`,
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy:
+  same-origin`, and restrictive `Permissions-Policy`.
+- **Zero-knowledge guarantee:** `crust-app` on `wasm32` executes 100% locally in
+  the browser sandbox (images, edits, undo history, PNG encode/decode, and
+  File System Access / download flows never leave the device; `sentry`/`ureq`
+  network clients stay gated off `wasm32`, `web/cloudflare.config.ts` declares
+  no KV/R2/D1 persistence bindings, and zero cookies or tracking scripts exist).
+  `scripts/deploy-web` validates both these static invariants and post-deploy
+  HTTP `301`/`308` redirects + security headers on every deploy.
+
 Analytics rollout steps are in
 [Rollout owner and review](#rollout-owner-and-review).
+
+### Automated GitHub Wiki (`wiki.yml`)
+
+Pushing documentation or OpenSpec changes to `main` (or dispatching
+[Wiki](../../.github/workflows/wiki.yml)) runs [build-wiki](../../scripts/build-wiki)
+and publishes generated Markdown pages (`_Sidebar.md`, `Home.md`,
+`User-Guide.md`, `Installation-and-Releases.md`,
+`FAQ-and-Troubleshooting.md`, and `Contributing-and-Architecture.md`) to
+`Crust.wiki.git`:
+
+- **One-time GitHub Wiki bootstrap:** GitHub does not provision `Crust.wiki.git`
+  until the Wiki feature is enabled and an initial page (e.g. `Home`) is saved
+  once in **Repository -> Wiki -> Create the first page**. Before that first
+  page exists, push runs emit a `::notice::` and succeed (`exit 0`), whereas
+  manual `workflow_dispatch` runs fail with remediation instructions.
+- **Local preview & offline tests:** run `just build-wiki` (writes `.reports/wiki/`)
+  and `just test-build-wiki` (`scripts/test-build-wiki`).
 
 ## Project board
 

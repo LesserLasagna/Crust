@@ -94,13 +94,22 @@ Every behavioral or feature change (whether dispatched through
 - Author or update the OpenSpec capability (`openspec/specs/<capability>/spec.md`)
   or active change (`openspec/changes/<slug>/`, including `## Cross-Spec Impact`
   and `## Surface Parity`) *before* writing implementation code.
-- **Dual-surface parity rule**: every feature or behavioral spec MUST define
-  parity across both **Desktop GUI** (`crust-app`) and **CLI / OpenAPI / MCP**
-  (`crust-cli`, `openapi/crust-api.yaml`, `crust-mcp`, with `crust-mcp`
-  delegating through `crust-cli`), both in active changes and in new or
-  modified living specs under `## Surface Parity` (or an explicit
-  `gui-only:` / `cli-only:` / `api-only:` / `mcp-only:` / `internal-only:`
-  justification).
+- **Tri-surface parity & 7-step Core+CLI-first rule**: every feature or
+  behavioral spec MUST define parity across **Desktop GUI** (`crust-app`),
+  **WebAssembly** (`wasm32`), and **CLI / OpenAPI / MCP** (`crust-cli`,
+  `openapi/crust-api.yaml`, `crust-mcp`, with `crust-mcp` delegating through
+  `crust-cli`) under `## Surface Parity` — or an explicit `gui-only:` /
+  `web-only:` / `desktop-only:` / `cli-only:` / `api-only:` / `mcp-only:` /
+  `internal-only:` justification. Default delivery order:
+  1. Spec-first (`openspec/` + `scripts/factory-intake`)
+  2. Core + CLI-first TDD (`crust-core`, `crust-cli`, `openapi/crust-api.yaml`, `crust-mcp`)
+  3. Desktop TDD (`PaintAppState` + native adapters + `egui_kittest`)
+  4. WebAssembly TDD/build (`PaintAppState` + `wasm32` + `scripts/build-wasm` + `scripts/test-deploy-web`)
+  5. E2E & `scripts/in-container just gate`
+  6. Docs (`README.md`, `CONTRIBUTING.md`, `docs/architecture.md`, runbooks)
+  7. Auto-Wiki (`scripts/build-wiki` + `scripts/test-build-wiki`)
+  (`scripts/check-spec-first` enforces tri-surface parity on active changes and
+  accepts the documented single-surface escape hatches.)
 - Cross-check against all existing specs and strictly validate before pushing:
   `scripts/check-spec-first cross-specs` and
   `scripts/openspec validate --all --strict --no-interactive`.

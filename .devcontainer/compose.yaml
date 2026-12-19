@@ -20,7 +20,7 @@
 name: crust
 
 x-image: &image
-  image: ${RDC_IMAGE:-ghcr.io/lesserlasagna/rust-devcontainer@sha256:d4b21af89652e5c9159d38c82bede1ab7640d4fb7d475b76ffb0a99cf0478d8b}
+  image: ${RDC_IMAGE:-ghcr.io/lesserlasagna/rust-devcontainer@sha256:d56c473f846547fe697b25c3f5e59bc23476f2bc7ad40e73b5b99e1177eb9bd4}
   pull_policy: missing
 
 x-hardening: &hardening
@@ -82,8 +82,8 @@ services:
       <<: *env
       HOME: /tmp
       CARGO_NET_OFFLINE: "true"
-      # 1 when the tree is an export (hooks, CI): the gate then rebuilds the
-      # workspace's own crates, never trusting a build of another tree.
+      # Exports (hooks, CI) also rebuild workspace crates in fast check mode.
+      # All gates lock; full gates always rebuild, including ordinary checkouts.
       GATE_SNAPSHOT: ${GATE_SNAPSHOT:-0}
       GATE_KEEP_GOING: ${GATE_KEEP_GOING:-0}
       GATE_REPORTS_DIR: /reports

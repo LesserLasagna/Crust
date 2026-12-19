@@ -1,6 +1,7 @@
 """Offline checks through the factory contract command."""
 
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -84,15 +85,15 @@ class FactoryContractTests(unittest.TestCase):
                 self.assertNotEqual(self.contract().returncode, 0)
             target.write_text(contents)
         runner = self.tree / "factory/runners/rust-devcontainer.yaml"
-        runner.write_text(runner.read_text().replace("d4b21af8", "aaaaaaaa"))
+        runner.write_text(re.sub(r"sha256:[0-9a-f]{64}", "sha256:" + "a" * 64, runner.read_text()))
         self.assertNotEqual(self.contract().returncode, 0)
 
     def rejects_an_active_compose_image_pinned_only_in_a_comment(self):
         compose = self.tree / ".devcontainer/compose.yaml"
         original = compose.read_text()
         active = next(line for line in original.splitlines() if line.lstrip().startswith("image:"))
-        compose.write_text(original.replace(active, "  # " + active.strip() + "\n"
-                                            + active.replace("d4b21af8", "aaaaaaaa")))
+        mutated = re.sub(r"sha256:[0-9a-f]{64}", "sha256:" + "a" * 64, active)
+        compose.write_text(original.replace(active, "  # " + active.strip() + "\n" + mutated))
         result = self.contract()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("compose image", result.stderr)

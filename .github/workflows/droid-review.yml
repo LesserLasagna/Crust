@@ -97,4 +97,5 @@ jobs:
           automatic_review: true
           review_auto_triggers: opened,edited,reopened,synchronize,ready_for_review
           automatic_security_review: true
+          review_validator_max_turns: '100'
           allowed_bots: factory-droid
