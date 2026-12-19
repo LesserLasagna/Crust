@@ -72,10 +72,11 @@ Online readiness SHALL inspect actual branch protection, relevant workflow enabl
 - WHEN review evidence is assessed
 - THEN the report does not count it as an exercised automatic review
 
-#### Scenario: Destination cannot be atomically pinned
-- GIVEN the GitHub merge adapter can pin only the PR head
+#### Scenario: Atomic destination bypass is missing or restricted
+- GIVEN an active ruleset restricting a two-parent `refs/heads/main` ref update (such as `pull_request`, `required_linear_history`, or `required_status_checks`), an unpaginated/truncated rule set, or an effective classic `branchProtectionRule` denies the controller's direct ref update
 - WHEN online delivery readiness runs
-- THEN it reports a required atomic-destination blocker independently of branch protection and queued auto-merge settings
+- THEN it reports the `atomic-merge-destination` check as blocked independently of queued auto-merge settings
+- AND it reports passed only when real schema-valid remote evidence confirms the controller identity can update `refs/heads/main` under every active restriction
 
 ### Requirement: Explicit Authenticated Smoke Check
 A Factory-key smoke request SHALL run only when explicitly requested, perform no tool or repository mutation, and report its result separately from delivery readiness. The report SHALL contain no key values, prompts containing secrets, issue body dumps, or raw credential-bearing logs.

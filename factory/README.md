@@ -100,16 +100,21 @@ is ignored. A PR linked to close the issue is not merged.
 Draft handoff PRs can be adopted and marked ready; early closing references
 are removed. Main movement requires normal branch integration and fresh evidence.
 
-Automatic merge requests are currently blocked: GitHub's head-only merge guard
-does not atomically pin the destination against concurrent retargeting. Online
-readiness reports `atomic-merge-destination` separately from branch protection.
-The controller retains the open PR and checkpoint. The recovery code accepts a
-separately authorized merge only after exact-head, exact-base, main-target and
-merge-ancestry readback matching its previously verified checkpoint record;
-this logic is covered by offline tests, not evidence that automatic delivery has
-been exercised. While `worker-inference-isolation` remains blocked, neither
-hosted dispatch nor `scripts/run-droid-pipeline` reaches that recovery path,
-even if both PRs are already merged and no worker invocation is needed.
+Automatic delivery merges through an atomic destination guarantee: after
+exact-head, main-target and review-thread readback, the controller builds the
+merge commit locally from the verified head tree and pushes it without force to
+`refs/heads/main` only. A concurrent retarget or head change cannot redirect or
+alter what lands, and a rejected (non-fast-forward) update revalidates against
+the new main. Online readiness reports `atomic-merge-destination` separately
+from branch protection, passing only when real remote evidence shows the
+controller identity may update `refs/heads/main` under every active
+pull-request ruleset. A separately authorized merge can still be recovered only
+after exact-head, exact-base, main-target and merge-ancestry readback matching
+its previously verified checkpoint record; this logic is covered by offline
+tests, not evidence that automatic delivery has been exercised. While
+`worker-inference-isolation` remains blocked, neither hosted dispatch nor
+`scripts/run-droid-pipeline` reaches that recovery path, even if both PRs are
+already merged and no worker invocation is needed.
 
 After confirmed implementation merge, a metadata-only PR from current main
 changes only this work-item's status. The same quality/review/protection checks
@@ -146,6 +151,6 @@ user authority. No automatic ticket creation, dependency approval, forge-setting
 change, or backlog selection is part of this controller.
 
 Rollback is a normal reviewed revert. Stop automatic dispatch explicitly and
-preserve open PRs/checkpoints; never rewrite published history or bypass protection.
+preserve open PRs/checkpoints; never rewrite published history or bypass required checks, reviews, or approvals.
 Live end-to-end acceptance still requires a separately authorized disposable
 work-item. Offline fixtures and readiness alone are not proof of live delivery.

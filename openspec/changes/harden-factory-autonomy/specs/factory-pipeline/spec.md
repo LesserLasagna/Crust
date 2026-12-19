@@ -134,7 +134,7 @@ Before merging a delivery or metadata PR, the controller SHALL require a complet
 - THEN the old review is rejected and a new automatic review must complete
 
 ### Requirement: Protected Automatic Delivery
-For explicitly authorized work, the controller SHALL merge a ready PR only after current-head gate, scorer, and Droid evidence pass and GitHub's protection permits the exact head to merge. It SHALL not push directly to main, force-update published branches, bypass protection, or treat unavailable downstream CI as successful delivery.
+For explicitly authorized work, the controller SHALL deliver a ready PR only after current-head gate, scorer, Droid review, resolved-thread, and required PR approval evidence pass for the exact head and `main` base, pushing a locally built merge commit without force to `refs/heads/main` via a verified controller bypass. It SHALL not force-push, bypass required checks, reviews, or approvals, touch other branches, or treat unavailable CI as success.
 
 #### Scenario: Merge the verified current head
 - GIVEN a non-draft PR with passing evidence, resolved findings, and satisfied branch protection
@@ -262,7 +262,7 @@ Review SHALL reject open or malformed findings, accept historical entries only w
 - THEN the unrelated local action path is rejected
 
 ### Requirement: Race-Safe Delivery and Exact Metadata Recovery
-Delivery SHALL detect main movement during external waits and use bounded refresh. Before merge, it SHALL verify the destination still matches or fail closed if the forge cannot pin it atomically. Recovery and terminal checks SHALL share complete same-repository ownership and ambiguity validation. Metadata recovery SHALL verify exact blob bytes and unchanged tree-entry mode.
+Delivery SHALL handle main movement across waits, preparation, and stale-ref rejections via bounded refresh. It SHALL bind review evidence to `main` and `baseRefOid`, enforce required PR approvals, reject unsigned-incompatible signature rules, push a fast-forward merge commit to `refs/heads/main` pinning `verified_base`, and propagate cancellation or budget exhaustion during readback. Recovery and terminal checks SHALL share ownership checks and verify exact metadata bytes and mode.
 
 #### Scenario: Main advances while review evidence is pending
 - GIVEN required review or CI evidence is pending and main advances
@@ -270,15 +270,37 @@ Delivery SHALL detect main movement during external waits and use bounded refres
 - THEN it returns to bounded main refresh and requires fresh exact-head evidence instead of exhausting the stale wait
 
 #### Scenario: PR target changes during merge preparation
-- GIVEN a PR is retargeted after target verification but before merge
-- WHEN the controller cannot pin the merge destination atomically
-- THEN it fails closed without requesting a merge
+- GIVEN a PR is retargeted after target verification but before the merge ref update
+- WHEN the final readback shows the new target
+- THEN it fails closed without requesting any ref update
 
-#### Scenario: GitHub adapter cannot atomically pin the destination
-- GIVEN current-head quality and review evidence pass but the GitHub merge command pins only the head
-- WHEN automatic delivery reaches an open PR
-- THEN it records an atomic-destination blocker without requesting any merge or closing the issue
-- AND a later run may recover a separately merged PR only after verifying its exact head, main destination, and merge ancestry
+#### Scenario: A retarget race cannot redirect the merge destination
+- GIVEN current-head quality and review evidence pass and the final readback verified the main destination
+- WHEN a concurrent retarget or head change happens before the merge commit reaches the remote
+- THEN the locally built merge commit still contains exactly the verified head tree
+- AND the non-force update touches only `refs/heads/main`, so no other branch is modified
+- AND delivery stops with a reconciliation error when the PR merged readback stays unverified
+
+#### Scenario: Required PR approvals block direct delivery even with controller bypass
+- GIVEN a ruleset or classic branch protection rule requires human, Code Owner, or last-push PR approval and the controller holds an `ALWAYS` bypass
+- WHEN automated checks and Droid review pass without the required approval
+- THEN delivery refuses to update `refs/heads/main` and leaves `main` unchanged
+
+#### Scenario: Review evidence for a non-main base cannot be reused after retargeting
+- GIVEN a PR temporarily targets a non-`main` branch with valid review evidence for that base
+- WHEN the PR returns to `main` before final readback without fresh `main`-based review evidence
+- THEN delivery rejects the non-`main` evidence and does not update `refs/heads/main`
+
+#### Scenario: Merge readiness requires a verified atomic destination guarantee
+- GIVEN the online readiness assessment inspects one shared paginated snapshot of branch rules, active rulesets, and classic branch protection rules protecting main without requiring unused squash merge methods
+- WHEN any active rule restricting a two-parent `refs/heads/main` ref update (such as `pull_request`, `required_linear_history`, `required_status_checks`, or `required_signatures`), a classic branch lock (`lockBranch`), classic commit-signature policy, or classic protection without matching `pushAllowances`/admin bypass denies or is incompatible with the controller identity
+- THEN readiness reports the atomic-merge-destination check as blocked with remediation
+- AND it reports passed only when real schema-valid remote evidence shows the identity may update `refs/heads/main`
+
+#### Scenario: Separately merged PRs are recovered without automatic merging
+- GIVEN automatic delivery is unavailable or a merge was separately authorized
+- WHEN a later run finds the delivery PR already merged
+- THEN it recovers only after verifying the exact head, main destination, and merge ancestry
 
 #### Scenario: Terminal verification rejects ambiguous ownership
 - GIVEN multiple or truncated PR results share the owned branch, including an unmarked open PR

@@ -31,14 +31,15 @@ Finish one work item end-to-end before starting another (`board.maxInFlight: 1`)
 5. **Resolve findings and merge implementation**: fix valid findings, rerun
    affected validation, and reply to every review thread under the policy in
    [Code review](../../docs/code-review.md#responding). Wait for current-head
-   CI and resolved threads. Merge only the verified head by protected immediate
-   squash. A moved main requires a normal feature-branch merge and fresh
-   validation within policy.
+   CI, resolved threads, `main`-bound review evidence, and all required PR
+   approvals. Deliver only the verified head onto verified `origin/main` via a
+   non-force locally built merge commit to `refs/heads/main`. A moved main
+   requires a normal feature-branch merge and fresh validation within policy.
 6. **Deliver completion metadata**: create a second protected PR from current
    main containing only the work item's `done` metadata. Apply the same review,
-   validation, and protected squash requirements. Verify both merges, strict
-   specs, and done metadata on current main through `factory-delivery done`
-   before applying `stage:done` or closing the issue.
+   validation, approval, and protected atomic delivery requirements. Verify both
+   merges, strict specs, and done metadata on current main through
+   `factory-delivery done` before applying `stage:done` or closing the issue.
 7. **Close out the board**: sync the delivery checkout to main without changing
    another worktree, confirm the issue is `CLOSED`, and run
    `scripts/feature-pipeline audit-labels --all --state all` and
@@ -46,5 +47,7 @@ Finish one work item end-to-end before starting another (`board.maxInFlight: 1`)
    Record external SaaS or UI follow-up in the closing comment and clean only
    owned scratch resources after verified finalization.
 
-The controller preserves open PRs and checkpoints on failure. Neither workers
-nor the controller push directly to main or bypass repository protection.
+The controller preserves open PRs and checkpoints on failure. Workers never push
+directly to main or bypass protection. The controller uses its verified ruleset
+bypass solely for the non-force atomic `refs/heads/main` merge commit after all
+required checks, reviews, threads, and PR approvals pass.
