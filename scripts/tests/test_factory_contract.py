@@ -111,7 +111,7 @@ class FactoryContractTests(unittest.TestCase):
         handoff = manifest["blueprint"]["stages"]["handoff"]
         self.assertEqual(
             handoff["outputs"],
-            "Ready implementation and metadata PRs merged by protected squash, "
+            "Ready implementation and metadata PRs merged by protected atomic delivery, "
             "resolved independent review, current-head CI and full-gate evidence, "
             "archived specs, verified done metadata on main, issue closure, and "
             "passing audit-labels and audit-project.")
@@ -130,6 +130,7 @@ class FactoryContractTests(unittest.TestCase):
         original = policy.read_text()
         cases = [
             original.replace('"version": 1', '"version": 2'),
+            original.replace('"protected-two-pr-atomic"', '"protected-two-pr-squash"'),
             original.replace('"revision_attempts": 3', '"revision_attempts": true'),
             original.replace('"revision_attempts": 3', '"revision_attempts": 4'),
             original.replace('"total_seconds": 3480', '"total_seconds": 3601'),

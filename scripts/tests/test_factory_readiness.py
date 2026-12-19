@@ -10,10 +10,13 @@ import signal
 import subprocess
 import tempfile
 import time
+import sys
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from factorylib.readiness import ATOMIC_DESTINATION_QUERY  # noqa: E402
 
 
 class FactoryReadinessTests(unittest.TestCase):
@@ -241,15 +244,25 @@ class FactoryReadinessTests(unittest.TestCase):
         responses = {
             "user": {"login": "maintainer"},
             "repos/LesserLasagna/Crust": {"permissions": {"push": True},
-                                         "allow_auto_merge": False, "allow_squash_merge": True},
+                                         "allow_auto_merge": False, "allow_squash_merge": False},
             "project": {"id": "PVT_test"},
             "graphql": {"data": {"node": {"id": "PVT_test", "viewerCanUpdate": True}}},
-            "repos/LesserLasagna/Crust/rules/branches/main": [
-                {"type": "pull_request", "parameters": {"required_review_thread_resolution": True,
-                                                       "allowed_merge_methods": ["squash"]}},
-                {"type": "required_status_checks", "parameters": {
+            "repos/LesserLasagna/Crust/rules/branches/main?per_page=100&page=1": [
+                {"type": "pull_request", "ruleset_id": 123,
+                 "parameters": {"required_review_thread_resolution": True,
+                                "allowed_merge_methods": ["merge"]}},
+                {"type": "required_status_checks", "ruleset_id": 123, "parameters": {
                     "strict_required_status_checks_policy": True,
                     "required_status_checks": [{"context": "gate"}]}}],
+            "repos/LesserLasagna/Crust/collaborators/maintainer/permission": {
+                "permission": "admin", "role_name": "admin"},
+            "graphql:rulesets": {"data": {"repository": {
+                "rulesets": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                    {"databaseId": 123, "enforcement": "ACTIVE", "bypassActors": {
+                        "pageInfo": {"hasNextPage": False}, "nodes": [
+                            {"bypassMode": "ALWAYS", "organizationAdmin": False,
+                             "repositoryRoleName": "Admin", "actor": None}]}}]},
+                "ref": {"name": "main", "branchProtectionRule": None}}}},
             "repos/LesserLasagna/Crust/actions/workflows": {"workflows": [
                 {"path": f".github/workflows/{name}.yml", "state": "active"}
                 for name in ("gate", "droid-review", "feature-pipeline")]},
@@ -275,6 +288,13 @@ class FactoryReadinessTests(unittest.TestCase):
         response_path = self.bin / "responses.json"
         response_path.write_text(json.dumps(responses))
         script = self.bin / "forge.py"
+        expected_query = ATOMIC_DESTINATION_QUERY
+        self.assertEqual(expected_query.count("{"), expected_query.count("}"))
+        for forbidden in ("... on RepositoryRole", "... on Integration", "... on App",
+                          "repositoryRoleDatabaseId", "deployKey", "enterpriseOwner", "enterpriseRole"):
+            self.assertNotIn(forbidden, expected_query)
+        self.assertIn("lockBranch", expected_query)
+        self.assertIn("pushAllowances", expected_query)
         script.write_text(
             "import json, pathlib, sys\n"
             "root=pathlib.Path(__file__).parent\n"
@@ -282,21 +302,34 @@ class FactoryReadinessTests(unittest.TestCase):
             "with (root/'calls').open('a') as out: out.write(json.dumps(args)+'\\n')\n"
             "data=json.loads((root/'responses.json').read_text())\n"
             "key=args[1] if args[0]=='api' else 'project' if args[:2]==['project','view'] else 'pulls'\n"
+            "if key=='graphql':\n"
+            "    query=next((a for a in args if a.startswith('query=')),'')[6:]\n"
+            f"    if query == {expected_query!r}: key='graphql:rulesets'\n"
+            "    elif 'ProjectV2' in query: key='graphql'\n"
+            "    else: sys.exit(1)\n"
             "if key not in data: sys.exit(1)\n"
-            "if '--include' in args: print('HTTP/2.0 200 OK\\nX-OAuth-Scopes: repo, workflow, project\\n')\n"
-            "print(json.dumps(data[key]))\n")
+            "entry=data[key]\n"
+            "headers='HTTP/2.0 200 OK\\nX-OAuth-Scopes: repo, workflow, project\\n'\n"
+            "if isinstance(entry, dict) and '_body' in entry:\n"
+            "    if entry.get('_link'): headers += 'Link: ' + entry['_link'] + '\\n'\n"
+            "    entry = entry['_body']\n"
+            "if '--include' in args: print(headers)\n"
+            "print(json.dumps(entry))\n")
         (self.bin / "gh").write_text(f'#!/bin/sh\nexec python3 "{script}" "$@"\n')
         result = self.readiness("--online")
-        self.assertEqual(self.blockers(result), {"worker-inference-isolation", "atomic-merge-destination"},
-                         result.stderr)
+        self.assertEqual(self.blockers(result), {"worker-inference-isolation"}, result.stderr)
         checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["atomic-merge-destination"]["state"], "passed")
         self.assertEqual(checks["branch-protection"]["state"], "passed")
         self.assertEqual(checks["review-evidence"]["state"], "passed")
         self.assertEqual(checks["key-presence"]["state"], "passed")
         self.assertEqual(checks["key-validity"]["state"], "not-run")
-        for args in map(json.loads, (self.bin / "calls").read_text().splitlines()):
+        all_calls = list(map(json.loads, (self.bin / "calls").read_text().splitlines()))
+        for args in all_calls:
             self.assertNotIn(args[1], ("edit", "item-add", "create", "merge", "close"))
             self.assertNotIn("mutation", " ".join(args))
+        rules_calls = [args for args in all_calls if args[0] == "api" and "rules/branches/main" in args[1]]
+        self.assertEqual(len(rules_calls), 1)
         responses["graphql"]["data"]["node"]["viewerCanUpdate"] = False
         responses["repos/LesserLasagna/Crust/actions/runs/7"]["conclusion"] = "skipped"
         response_path.write_text(json.dumps(responses))
@@ -330,7 +363,40 @@ class FactoryReadinessTests(unittest.TestCase):
             ("repos/LesserLasagna/Crust/issues/40/comments?per_page=100",
              [{"user": {"login": "github-actions[bot]"},
                "body": body.replace("Security review: no findings.", "")}], "review-evidence"),
-            ("repos/LesserLasagna/Crust/rules/branches/main", [], "branch-protection"),
+            ("repos/LesserLasagna/Crust/rules/branches/main?per_page=100&page=1", [], "branch-protection"),
+            ("repos/LesserLasagna/Crust/collaborators/maintainer/permission",
+             {"permission": "read", "role_name": "read"}, "atomic-merge-destination"),
+            ("graphql:rulesets", {"data": {"repository": {
+                "rulesets": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                "ref": {"name": "main", "branchProtectionRule": None}}}},
+             "atomic-merge-destination"),
+            ("repos/LesserLasagna/Crust/rules/branches/main?per_page=100&page=1", [
+                {"type": "pull_request",
+                 "parameters": {"required_review_thread_resolution": True,
+                                "allowed_merge_methods": ["squash"]}},
+                {"type": "required_status_checks", "ruleset_id": 123, "parameters": {
+                    "strict_required_status_checks_policy": True,
+                    "required_status_checks": [{"context": "gate"}]}}], "atomic-merge-destination"),
+            # Finding 4: separate required_linear_history ruleset without matching bypass must block.
+            ("repos/LesserLasagna/Crust/rules/branches/main?per_page=100&page=1", [
+                {"type": "pull_request", "ruleset_id": 123,
+                 "parameters": {"required_review_thread_resolution": True,
+                                "allowed_merge_methods": ["squash"]}},
+                {"type": "required_status_checks", "ruleset_id": 123, "parameters": {
+                    "strict_required_status_checks_policy": True,
+                    "required_status_checks": [{"context": "gate"}]}},
+                {"type": "required_linear_history", "ruleset_id": 456}], "atomic-merge-destination"),
+            # Finding 5: classic branchProtectionRule enforcing protection on main must block.
+            ("graphql:rulesets", {"data": {"repository": {
+                "rulesets": baseline["graphql:rulesets"]["data"]["repository"]["rulesets"],
+                "ref": {"name": "main", "branchProtectionRule": {
+                    "pattern": "main", "isAdminEnforced": True, "requiresLinearHistory": False,
+                    "requiresApprovingReviews": True, "requiredApprovingReviewCount": 1,
+                    "requiresCodeOwnerReviews": False, "requireLastPushApproval": False,
+                    "restrictsPushes": False, "requiresStatusChecks": False,
+                    "requiresCommitSignatures": False, "requiresConversationResolution": False,
+                    "requiresDeployments": False}}}}},
+             "atomic-merge-destination"),
         ]
         for endpoint, value, rejected in cases:
             with self.subTest(check=rejected, endpoint=endpoint):
@@ -339,6 +405,149 @@ class FactoryReadinessTests(unittest.TestCase):
                 checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(checks[rejected]["state"], "blocked")
+        # Snapshot disagreement: REST active rules reference ruleset 123, while GraphQL reports EVALUATE.
+        evaluate = json.loads(json.dumps(baseline))
+        evaluate["graphql:rulesets"]["data"]["repository"]["rulesets"]["nodes"][0][
+            "enforcement"] = "EVALUATE"
+        response_path.write_text(json.dumps(evaluate))
+        result = self.readiness("--online")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["atomic-merge-destination"]["state"], "blocked")
+        # Finding 6: page-2 unbypassable PR ruleset after 30 page-1 rules must block readiness.
+        paginated = json.loads(json.dumps(baseline))
+        page1 = baseline["repos/LesserLasagna/Crust/rules/branches/main?per_page=100&page=1"] + [
+            {"type": "deletion", "ruleset_id": 123} for _ in range(28)]
+        paginated["repos/LesserLasagna/Crust/rules/branches/main?per_page=100&page=1"] = {
+            "_link": '<https://api.github.com/repos/LesserLasagna/Crust/rules/branches/main?per_page=100&page=2>; rel="next"',
+            "_body": page1}
+        paginated["repos/LesserLasagna/Crust/rules/branches/main?per_page=100&page=2"] = [
+            {"type": "pull_request", "ruleset_id": 999,
+             "parameters": {"required_review_thread_resolution": True,
+                            "allowed_merge_methods": ["squash"]}}]
+        paginated["graphql:rulesets"]["data"]["repository"]["rulesets"]["nodes"].append(
+            {"databaseId": 999, "enforcement": "ACTIVE",
+             "bypassActors": {"pageInfo": {"hasNextPage": False}, "nodes": []}})
+        response_path.write_text(json.dumps(paginated))
+        result = self.readiness("--online")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["atomic-merge-destination"]["state"], "blocked")
+        # Team bypass recognized on page 2 of user/teams with strict org matching.
+        team_case = json.loads(json.dumps(baseline))
+        team_case["graphql:rulesets"]["data"]["repository"]["rulesets"]["nodes"][0][
+            "bypassActors"]["nodes"] = [{
+                "bypassMode": "ALWAYS", "organizationAdmin": False,
+                "repositoryRoleName": None,
+                "actor": {"__typename": "Team", "slug": "release-bots",
+                          "organization": {"login": "LesserLasagna"}}}]
+        team_case["user/teams?per_page=100&page=1"] = {
+            "_link": '<https://api.github.com/user/teams?per_page=100&page=2>; rel="next"',
+            "_body": [{"slug": "release-bots", "organization": {"login": "OtherOrg"}}]}
+        team_case["user/teams?per_page=100&page=2"] = [
+            {"slug": "release-bots", "organization": {"login": "LesserLasagna"}}]
+        response_path.write_text(json.dumps(team_case))
+        result = self.readiness("--online")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["atomic-merge-destination"]["state"], "passed")
+        # Same team slug in an unrelated org only must remain blocked.
+        team_case["user/teams?per_page=100&page=2"] = []
+        response_path.write_text(json.dumps(team_case))
+        result = self.readiness("--online")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["atomic-merge-destination"]["state"], "blocked")
+        # Schema-shaped organizationAdmin bypass hits orgs/<owner>/memberships/<login>.
+        org_admin = json.loads(json.dumps(baseline))
+        org_admin["graphql:rulesets"]["data"]["repository"]["rulesets"]["nodes"][0][
+            "bypassActors"]["nodes"] = [{
+                "bypassMode": "ALWAYS", "organizationAdmin": True,
+                "repositoryRoleName": None, "actor": None}]
+        org_admin["orgs/LesserLasagna/memberships/maintainer"] = {"role": "admin", "state": "active"}
+        response_path.write_text(json.dumps(org_admin))
+        result = self.readiness("--online")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["atomic-merge-destination"]["state"], "passed")
+        # App-only bypass actor cannot match the user-token credential contract.
+        app_only = json.loads(json.dumps(baseline))
+        app_only["graphql:rulesets"]["data"]["repository"]["rulesets"]["nodes"][0][
+            "bypassActors"]["nodes"] = [{
+                "bypassMode": "ALWAYS", "organizationAdmin": False,
+                "repositoryRoleName": None, "actor": {"__typename": "App"}}]
+        response_path.write_text(json.dumps(app_only))
+        result = self.readiness("--online")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["atomic-merge-destination"]["state"], "blocked")
+        # Classic lock-only rule blocks direct pushes even when admin bypass is otherwise available.
+        locked = json.loads(json.dumps(baseline))
+        locked["graphql:rulesets"]["data"]["repository"]["ref"]["branchProtectionRule"] = {
+            "pattern": "main", "isAdminEnforced": False, "lockBranch": True,
+            "requiresLinearHistory": False, "requiresApprovingReviews": False,
+            "requiredApprovingReviewCount": 0, "requiresCodeOwnerReviews": False,
+            "requireLastPushApproval": False, "restrictsPushes": False,
+            "requiresStatusChecks": False, "requiresCommitSignatures": False,
+            "requiresConversationResolution": False, "requiresDeployments": False,
+            "pushAllowances": {"pageInfo": {"hasNextPage": False}, "nodes": []}}
+        response_path.write_text(json.dumps(locked))
+        result = self.readiness("--online")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["atomic-merge-destination"]["state"], "blocked")
+        # Active required_signatures ruleset and classic requiresCommitSignatures both block unsigned merges.
+        sig_ruleset = json.loads(json.dumps(baseline))
+        sig_ruleset["repos/LesserLasagna/Crust/rules/branches/main?per_page=100&page=1"].append(
+            {"type": "required_signatures", "ruleset_id": 123})
+        response_path.write_text(json.dumps(sig_ruleset))
+        result = self.readiness("--online")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["atomic-merge-destination"]["state"], "blocked")
+        sig_classic = json.loads(json.dumps(locked))
+        sig_classic["graphql:rulesets"]["data"]["repository"]["ref"]["branchProtectionRule"].update(
+            lockBranch=False, requiresCommitSignatures=True)
+        response_path.write_text(json.dumps(sig_classic))
+        result = self.readiness("--online")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["atomic-merge-destination"]["state"], "blocked")
+        # Classic push-restriction-only rule allows an explicitly allowlisted non-admin writer.
+        allowlisted = json.loads(json.dumps(baseline))
+        allowlisted["repos/LesserLasagna/Crust/collaborators/maintainer/permission"] = {
+            "permission": "write", "role_name": "write"}
+        allowlisted["graphql:rulesets"]["data"]["repository"]["rulesets"]["nodes"][0][
+            "bypassActors"]["nodes"] = [{
+                "bypassMode": "ALWAYS", "organizationAdmin": False,
+                "repositoryRoleName": None, "actor": {"__typename": "User", "login": "maintainer"}}]
+        allowlisted["graphql:rulesets"]["data"]["repository"]["ref"]["branchProtectionRule"] = {
+            "pattern": "main", "isAdminEnforced": True, "lockBranch": False,
+            "requiresLinearHistory": False, "requiresApprovingReviews": False,
+            "requiredApprovingReviewCount": 0, "requiresCodeOwnerReviews": False,
+            "requireLastPushApproval": False, "restrictsPushes": True,
+            "requiresStatusChecks": False, "requiresCommitSignatures": False,
+            "requiresConversationResolution": False, "requiresDeployments": False,
+            "pushAllowances": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                {"actor": {"__typename": "User", "login": "maintainer"}}]}}
+        response_path.write_text(json.dumps(allowlisted))
+        result = self.readiness("--online")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["atomic-merge-destination"]["state"], "passed")
+        # Push allowlist alone cannot satisfy other classic restrictions without admin bypass.
+        allowlisted["graphql:rulesets"]["data"]["repository"]["ref"]["branchProtectionRule"][
+            "requiresStatusChecks"] = True
+        response_path.write_text(json.dumps(allowlisted))
+        result = self.readiness("--online")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["atomic-merge-destination"]["state"], "blocked")
+        # Nullable GraphQL ruleset connections and nodes report blocked instead of crashing.
+        for label, mutation in (
+            ("null-rulesets", lambda d: d["data"]["repository"].__setitem__("rulesets", None)),
+            ("null-ruleset-node", lambda d: d["data"]["repository"]["rulesets"].__setitem__("nodes", [None])),
+            ("null-bypass-node", lambda d: d["data"]["repository"]["rulesets"]["nodes"][0][
+                "bypassActors"].__setitem__("nodes", [None])),
+            ("null-main-ref", lambda d: d["data"]["repository"].__setitem__("ref", None)),
+        ):
+            with self.subTest(nullable=label):
+                nullable = json.loads(json.dumps(baseline))
+                mutation(nullable["graphql:rulesets"])
+                response_path.write_text(json.dumps(nullable))
+                result = self.readiness("--online")
+                checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(checks["atomic-merge-destination"]["state"], "blocked")
 
 
     def blocks_candidate_preflight_launcher_and_scrubs_credentials_after_manifest_failure(self):
