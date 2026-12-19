@@ -108,15 +108,14 @@ def handle_network_rm(root, args, fail=False):
     return 0
 
 
-def register_container(root, args, networks=None):
+def register_container(root, args):
     """Allocate a 12-char container ID and persist name, ownership label, and network attachments."""
     cname = args[args.index("--name") + 1] if "--name" in args else ""
-    if networks is None:
-        networks = [args[i + 1] for i, a in enumerate(args) if a == "--network" and i + 1 < len(args)]
+    networks = [args[i + 1] for i, a in enumerate(args) if a == "--network" and i + 1 < len(args)]
     cfile = root / "containers.json"
     ctrs = load_map(cfile)
     cid = uuid.uuid4().hex[:12]
-    ctrs[cid] = {"name": cname, "label": label_of(args), "networks": list(networks)}
+    ctrs[cid] = {"name": cname, "label": label_of(args), "networks": networks}
     save_map(cfile, ctrs)
     return cid
 
@@ -129,7 +128,7 @@ def handle_broker_create(root, args, fail=False):
     (root / f"broker-state-{cname}").write_text(state_dir)
     if fail:
         return 1
-    print(register_container(root, args, networks=[]))
+    print(register_container(root, args))
     return 0
 
 

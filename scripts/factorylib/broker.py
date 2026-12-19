@@ -79,7 +79,8 @@ CONNECT_PROBE_HELPERS = """def read_head(sock, allow_trailing=False):
         return b''
     return bytes(buf[:end])
 
-def verify_broker_connect(broker_host, broker_port, allow_host, ca_path):
+def verify_broker_connect(broker_host, broker_port, ca_path):
+    allow_host = """ + repr(ALLOWLIST[0]) + """
     sock = socket.create_connection((broker_host, broker_port), timeout=5.0)
     sock.settimeout(5.0)
     sock.sendall(b'CONNECT example.com:443 HTTP/1.1\\r\\nHost: example.com:443\\r\\n\\r\\n')
@@ -109,7 +110,6 @@ key_path = os.environ.get('PROBE_BROKER_KEY_PATH', '')
 if not ca or not os.path.isfile(ca) or not key_path or os.path.exists(key_path):
     sys.exit(3)
 proxy = urllib.parse.urlparse(os.environ['HTTPS_PROXY'])
-allow_host = os.environ['PROBE_ALLOW_HOST']
 egress = os.environ.get({EGRESS_TARGET_ENV!r}, '')
 if not egress or ':' not in egress:
     sys.exit(4)
@@ -131,7 +131,7 @@ for item in os.environ.get('PROBE_HOST_TARGETS', '').split(','):
         sys.exit(7)
     except OSError:
         pass
-verify_broker_connect(proxy.hostname, proxy.port, allow_host, ca)
+verify_broker_connect(proxy.hostname, proxy.port, ca)
 print('broker-isolation: ok')
 """
 
@@ -532,7 +532,6 @@ def verify_topology(image, docker, budget=None, env=None):
             docker, "run", "--rm", "--pull", "never",
             "--name", probe_name,
             *container_sandbox_args(128, "256m", 1, "/tmp:rw,nosuid,nodev,size=64m,mode=1777"),
-            "--env", f"PROBE_ALLOW_HOST={ALLOWLIST[0]}",
             *egress_env_args,
             "--env", f"PROBE_HOST_TARGETS={host_targets}",
             "--env", f"PROBE_TOKEN_PREFIX={SESSION_TOKEN_PREFIX}",

@@ -152,9 +152,9 @@ with (root/'calls.jsonl').open('a') as stream:
 if context['stage'] == 'triage' and mode == 'spec-valid': mode = 'valid'
 if context['stage'] == 'implement' and mode == 'scorer-revise': mode = 'missing'
 if mode == 'wait':
-    child = subprocess.Popen([sys.executable,'-c','import time; time.sleep(2)'])
+    child = subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)'])
     (root/'worker-pids.json').write_text(json.dumps([os.getpid(),child.pid]))
-    child.wait(timeout=3)
+    child.wait(timeout=35)
     fb.remove_containers(root, ['rm', '--force', worker_cid])
     sys.exit(0)
 if mode == 'missing':
@@ -558,7 +558,7 @@ if mode == 'leak-duplicate':
         import socket as sock_mod
         import sys
         sys.path.insert(0, str(ROOT / "scripts"))
-        from factorylib.broker import ALLOWLIST, CONNECT_PROBE_HELPERS, _host_probe_ips, base_docker_env
+        from factorylib.broker import CONNECT_PROBE_HELPERS, _host_probe_ips, base_docker_env
         docker_bin = shutil.which("docker")
         self.env["FACTORY_DOCKER_BIN"] = docker_bin
         srv = sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM)
@@ -567,7 +567,6 @@ if mode == 'leak-duplicate':
         srv.listen(5)
         host_port = srv.getsockname()[1]
         self.addCleanup(srv.close)
-        allow_host = ALLOWLIST[0]
         probe_targets = [("192.0.2.1", 443)] + [
             (ip, host_port) for ip in _host_probe_ips(docker_bin, base_docker_env(self.env))
         ]
@@ -589,8 +588,8 @@ for target in __PROBE_TARGETS__:
         pass
 proxy = urllib.parse.urlparse(os.environ['HTTPS_PROXY'])
 assert proxy.hostname and proxy.port
-verify_broker_connect(proxy.hostname, proxy.port, '__ALLOW_HOST__', os.environ['NODE_EXTRA_CA_CERTS'])
-""".replace("__CONNECT_HELPERS__", CONNECT_PROBE_HELPERS).replace("__PROBE_TARGETS__", repr(probe_targets)).replace("__ALLOW_HOST__", allow_host) + """
+verify_broker_connect(proxy.hostname, proxy.port, os.environ['NODE_EXTRA_CA_CERTS'])
+""".replace("__CONNECT_HELPERS__", CONNECT_PROBE_HELPERS).replace("__PROBE_TARGETS__", repr(probe_targets)) + """
 context = json.loads(Path('.factory/context.json').read_text())
 scope = {key:context[key] for key in ('repository','issue','slug','work_item')}
 scope.update(areas=['core'], dependencies=[], risks=['bounded history'])

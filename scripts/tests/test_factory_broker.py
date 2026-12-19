@@ -920,23 +920,24 @@ class FactoryBrokerTests(unittest.TestCase):
         self.assertEqual(self.upstream.received, [])
 
     def completes_readiness_probe_when_connect_response_is_split_across_reads(self):
-        # Allocate a closed loopback port so PROBE_EGRESS_TARGET fails immediately without network I/O.
-        closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        closed_sock.bind(("127.0.0.1", 0))
-        closed_port = closed_sock.getsockname()[1]
-        closed_sock.close()
-
         server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         server_ctx.load_cert_chain(certfile=str(self.broker_cert), keyfile=str(self.broker_key))
 
-        def run_probe_against_split_server(first_frags, second_frags, egress_target):
+        def run_probe_against_split_server(first_frags, second_frags, egress_target=None):
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             srv.bind(("127.0.0.1", 0))
             srv.listen(4)
             srv.settimeout(0.1)
             port = srv.getsockname()[1]
+            if egress_target is None:
+                # Bind after srv so the closed egress port is guaranteed distinct from the listener port.
+                closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                closed_sock.bind(("127.0.0.1", 0))
+                closed_port = closed_sock.getsockname()[1]
+                closed_sock.close()
+                egress_target = f"127.0.0.1:{closed_port}"
             stop = threading.Event()
             errors = []
 
@@ -989,7 +990,6 @@ class FactoryBrokerTests(unittest.TestCase):
                 "FACTORY_API_KEY": f"{broker.SESSION_TOKEN_PREFIX}probe1234",
                 "NODE_EXTRA_CA_CERTS": str(self.broker_ca),
                 "HTTPS_PROXY": f"http://127.0.0.1:{port}",
-                "PROBE_ALLOW_HOST": "api.factory.ai",
                 "PROBE_EGRESS_TARGET": egress_target,
                 "PROBE_HOST_TARGETS": "",
                 "PROBE_TOKEN_PREFIX": broker.SESSION_TOKEN_PREFIX,
@@ -1015,7 +1015,6 @@ class FactoryBrokerTests(unittest.TestCase):
         res = run_probe_against_split_server(
             (b"HTTP/1.1 ", b"403 Forbidden\r\n", b"Content-Length: 4\r\n\r\n", b"deny"),
             (b"HTTP/1.1 200", b" Connection", b" Established\r\n", b"X-Proxy: ok\r\n", b"\r\n"),
-            f"127.0.0.1:{closed_port}",
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertIn("broker-isolation: ok", res.stdout)
@@ -1024,7 +1023,6 @@ class FactoryBrokerTests(unittest.TestCase):
         early = run_probe_against_split_server(
             (b"HTTP/1.1 500 Internal Error\r\n\r\n",),
             (b"HTTP/1.1 200 Connection Established\r\n\r\n",),
-            f"127.0.0.1:{closed_port}",
         )
         self.assertEqual(early.returncode, 5)
 
