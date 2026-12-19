@@ -2,10 +2,22 @@
 
 use crust_core::SelectionBuffer;
 
-use super::{ClipboardSync, PaintAppState};
+use super::{ActiveModal, ClipboardSync, PaintAppState};
 use crate::clipboard::{
     MAX_CLIPBOARD_PNG_BYTES, decode_bounded_clipboard_png, encode_clipboard_png,
+    validate_canvas_budget,
 };
+
+#[cfg_attr(
+    all(not(target_arch = "wasm32"), not(test)),
+    expect(
+        dead_code,
+        reason = "web clipboard PNG limit helper is used on wasm32 and unit tests"
+    )
+)]
+pub(super) const fn exceeds_clipboard_png_limit(byte_len: usize) -> bool {
+    byte_len > MAX_CLIPBOARD_PNG_BYTES
+}
 
 /// Asynchronous browser clipboard operation queued by [`PaintAppState`] for `wasm32`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,21 +73,17 @@ impl PaintAppState {
         )
     )]
     pub(crate) fn copy_to_web_clipboard(&mut self, copied: &SelectionBuffer, status: &str) -> bool {
-        self.copy_to_web_clipboard_with_limit(copied, status, MAX_CLIPBOARD_PNG_BYTES)
-    }
-
-    pub(super) fn copy_to_web_clipboard_with_limit(
-        &mut self,
-        copied: &SelectionBuffer,
-        status: &str,
-        max_png_bytes: usize,
-    ) -> bool {
         self.clipboard = Some(copied.clone());
         self.clipboard_copy_seq = self.clipboard_copy_seq.wrapping_add(1);
         let seq = self.clipboard_copy_seq;
+        // Keep LocalOnly until finish_web_clipboard_copy_ok confirms the browser write succeeded.
+        self.clipboard_sync = ClipboardSync::LocalOnly;
+        if let Err(reason) = validate_canvas_budget(copied.width(), copied.height(), None) {
+            self.status_message = format!("{status} (in-app only: {reason})");
+            return false;
+        }
         match encode_clipboard_png(copied) {
-            Ok(png) if png.len() > max_png_bytes => {
-                self.clipboard_sync = ClipboardSync::LocalOnly;
+            Ok(png) if exceeds_clipboard_png_limit(png.len()) => {
                 self.status_message =
                     format!("{status} (in-app only: exceeds clipboard PNG limit)");
                 false
@@ -83,12 +91,10 @@ impl PaintAppState {
             Ok(png) => {
                 self.pending_web_clipboard_intents
                     .push_back(WebClipboardIntent::WritePng { seq, bytes: png });
-                self.clipboard_sync = ClipboardSync::Synced;
                 status.clone_into(&mut self.status_message);
                 true
             }
             Err(err) => {
-                self.clipboard_sync = ClipboardSync::LocalOnly;
                 tracing::warn!(error = %err, "web clipboard PNG encode failed");
                 self.status_message = format!("{status} (in-app only)");
                 false
@@ -97,8 +103,9 @@ impl PaintAppState {
     }
 
     /// Handles app-initiated `Paste` (`Ctrl+V` / `Edit -> Paste`) on `wasm32`, preferring the
-    /// locally retained clipboard buffer when the previous copy/cut failed to sync to the browser
-    /// clipboard (`ClipboardSync::LocalOnly`).
+    /// locally retained clipboard buffer when the previous copy/cut has not yet synced (or failed
+    /// to sync) to the browser clipboard (`ClipboardSync::LocalOnly`). Suppressed while a modal or
+    /// text-entry draft is active.
     #[cfg_attr(
         all(not(target_arch = "wasm32"), not(test)),
         expect(
@@ -107,6 +114,9 @@ impl PaintAppState {
         )
     )]
     pub(crate) fn paste_web_selection(&mut self) {
+        if self.modal != ActiveModal::None || self.text_entry.is_some() {
+            return;
+        }
         if self.clipboard_sync == ClipboardSync::LocalOnly
             && let Some(local) = self.clipboard.clone()
         {
@@ -150,7 +160,8 @@ impl PaintAppState {
 
     /// Decodes bounded PNG bytes received from the browser clipboard and places them as a
     /// floating selection at `(0, 0)`. Stale completions (wrong `doc_gen` or superseded `seq`)
-    /// are ignored without mutating state.
+    /// are ignored without mutating state. Failed placement preserves the previous in-app
+    /// clipboard and synchronization state.
     ///
     /// # Errors
     /// Returns a human-readable error if the payload fails bounded PNG decoding or exceeds
@@ -179,9 +190,10 @@ impl PaintAppState {
                 return Err(status);
             }
         };
-        self.clipboard = Some(patch.clone());
+        self.place_pasted_patch(patch.clone(), None)?;
+        self.clipboard = Some(patch);
         self.clipboard_sync = ClipboardSync::Synced;
-        self.place_pasted_patch(patch, None)
+        Ok(())
     }
 
     /// Reports a rejected browser clipboard image payload (oversized, unsupported, or corrupt)
@@ -206,6 +218,14 @@ impl PaintAppState {
         self.status_message = format!("Paste failed: {msg}");
     }
 
+    fn fallback_to_local_clipboard(&mut self, empty_status: &str) {
+        if let Some(local) = self.clipboard.clone() {
+            let _ = self.place_pasted_patch(local, None);
+        } else {
+            empty_status.clone_into(&mut self.status_message);
+        }
+    }
+
     /// Handles an empty browser clipboard read by falling back to the in-app clipboard if present.
     #[cfg_attr(
         all(not(target_arch = "wasm32"), not(test)),
@@ -218,11 +238,7 @@ impl PaintAppState {
         if !self.accept_paste_completion(seq, doc_gen) {
             return;
         }
-        if let Some(local) = self.clipboard.clone() {
-            let _ = self.place_pasted_patch(local, None);
-        } else {
-            "Clipboard has no image".clone_into(&mut self.status_message);
-        }
+        self.fallback_to_local_clipboard("Clipboard has no image");
     }
 
     /// Handles a denied or unavailable browser clipboard read by falling back to the in-app
@@ -244,11 +260,7 @@ impl PaintAppState {
             return;
         }
         tracing::warn!(error = %msg, "web clipboard read failed");
-        if let Some(local) = self.clipboard.clone() {
-            let _ = self.place_pasted_patch(local, None);
-        } else {
-            "Clipboard unavailable".clone_into(&mut self.status_message);
-        }
+        self.fallback_to_local_clipboard("Clipboard unavailable");
     }
 
     /// Marks the in-app and browser clipboards synchronized after the latest async write succeeds.

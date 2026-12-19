@@ -20,8 +20,22 @@ let shortcutPastePending = false;
 let shortcutPasteHandledByEvent = false;
 let activePasteListener = null;
 let activeKeydownListener = null;
+let activeKeyupListener = null;
 let activePointerdownListener = null;
 let activePasteCallback = null;
+
+const SUPPORTED_NON_PNG_MIMES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/gif",
+  "image/bmp",
+  "image/x-ms-bmp",
+]);
+
+function normalizeMime(mimeType) {
+  return typeof mimeType === "string" ? mimeType.trim().toLowerCase() : "";
+}
 
 function errorMessage(err) {
   if (err && typeof err === "object") {
@@ -79,11 +93,68 @@ function asciiAt(bytes, offset, len) {
   return out;
 }
 
+function skipGifSubBlocks(bytes, start) {
+  let pos = start;
+  while (pos < bytes.length) {
+    const size = bytes[pos];
+    pos += 1;
+    if (size === 0) return pos;
+    if (pos + size > bytes.length) return -1;
+    pos += size;
+  }
+  return -1;
+}
+
 function preflightGif(bytes) {
-  if (bytes.length < 10) return null;
+  if (bytes.length < 13) return null;
   const sig = asciiAt(bytes, 0, 6);
   if (sig !== "GIF87a" && sig !== "GIF89a") return null;
-  return { w: readU16Le(bytes, 6), h: readU16Le(bytes, 8) };
+  let maxW = readU16Le(bytes, 6);
+  let maxH = readU16Le(bytes, 8);
+  const packed = bytes[10];
+  let pos = 13;
+  if (packed & 0x80) {
+    const gctBytes = 3 * (1 << ((packed & 0x07) + 1));
+    if (pos + gctBytes > bytes.length) return null;
+    pos += gctBytes;
+  }
+  while (pos < bytes.length) {
+    const intro = bytes[pos];
+    pos += 1;
+    if (intro === 0x3b) {
+      return { w: maxW, h: maxH };
+    }
+    if (intro === 0x21) {
+      if (pos >= bytes.length) return null;
+      pos += 1;
+      pos = skipGifSubBlocks(bytes, pos);
+      if (pos < 0) return null;
+    } else if (intro === 0x2c) {
+      if (pos + 9 > bytes.length) return null;
+      const left = readU16Le(bytes, pos);
+      const top = readU16Le(bytes, pos + 2);
+      const frameW = readU16Le(bytes, pos + 4);
+      const frameH = readU16Le(bytes, pos + 6);
+      const localPacked = bytes[pos + 8];
+      pos += 9;
+      if (frameW > maxW) maxW = frameW;
+      if (frameH > maxH) maxH = frameH;
+      if (left + frameW > maxW) maxW = left + frameW;
+      if (top + frameH > maxH) maxH = top + frameH;
+      if (localPacked & 0x80) {
+        const lctBytes = 3 * (1 << ((localPacked & 0x07) + 1));
+        if (pos + lctBytes > bytes.length) return null;
+        pos += lctBytes;
+      }
+      if (pos >= bytes.length) return null;
+      pos += 1;
+      pos = skipGifSubBlocks(bytes, pos);
+      if (pos < 0) return null;
+    } else {
+      return null;
+    }
+  }
+  return null;
 }
 
 function preflightBmp(bytes) {
@@ -260,24 +331,35 @@ async function blobToPngResult(blob, mimeType) {
 
 function findImageFromEventItems(items) {
   if (!items) return null;
-  let fallback = null;
+  let supported = null;
+  let unsupported = null;
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i];
     if (!item || item.kind !== "file" || typeof item.type !== "string") continue;
-    if (item.type === "image/png") {
+    const mime = normalizeMime(item.type);
+    if (mime === "image/png") {
       const file = item.getAsFile();
       if (file) return { blob: file, mimeType: "image/png" };
-    } else if (!fallback && item.type.startsWith("image/")) {
+    } else if (!supported && SUPPORTED_NON_PNG_MIMES.has(mime)) {
       const file = item.getAsFile();
-      if (file) fallback = { blob: file, mimeType: item.type };
+      if (file) supported = { blob: file, mimeType: mime };
+    } else if (!unsupported && mime.startsWith("image/")) {
+      const file = item.getAsFile();
+      if (file) unsupported = { blob: file, mimeType: mime };
     }
   }
-  return fallback;
+  return supported || unsupported;
 }
 
 export function set_paste_context(enabled, docGen) {
   imagePasteEnabled = Boolean(enabled);
   currentDocGen = docGen;
+}
+
+export function take_shortcut_paste_handled() {
+  if (!shortcutPasteHandledByEvent) return false;
+  shortcutPasteHandledByEvent = false;
+  return true;
 }
 
 export function install_paste_listener(callback, limitDim, limitRgba, limitPng) {
@@ -289,13 +371,19 @@ export function install_paste_listener(callback, limitDim, limitRgba, limitPng) 
   activePasteCallback = callback;
 
   activeKeydownListener = (event) => {
-    if (
-      (event.ctrlKey || event.metaKey) &&
-      typeof event.key === "string" &&
-      event.key.toLowerCase() === "v"
-    ) {
+    const key = typeof event.key === "string" ? event.key.toLowerCase() : "";
+    if ((event.ctrlKey || event.metaKey) && key === "v") {
       shortcutPastePending = true;
       shortcutPasteHandledByEvent = false;
+    } else if (key !== "control" && key !== "meta" && key !== "shift") {
+      shortcutPastePending = false;
+      shortcutPasteHandledByEvent = false;
+    }
+  };
+  activeKeyupListener = (event) => {
+    const key = typeof event.key === "string" ? event.key.toLowerCase() : "";
+    if (key === "v" || key === "control" || key === "meta") {
+      shortcutPastePending = false;
     }
   };
   activePointerdownListener = () => {
@@ -319,18 +407,17 @@ export function install_paste_listener(callback, limitDim, limitRgba, limitPng) 
     }
     const eventDocGen = currentDocGen;
     blobToPngResult(found.blob, found.mimeType)
-      .then((res) => emitPasteResult({ ...res, has_seq: false, seq: 0, doc_gen: eventDocGen }))
+      .then((res) => emitPasteResult({ ...res, doc_gen: eventDocGen }))
       .catch((err) => {
         emitPasteResult({
           kind: "rejected",
           error: errorMessage(err),
-          has_seq: false,
-          seq: 0,
           doc_gen: eventDocGen,
         });
       });
   };
   window.addEventListener("keydown", activeKeydownListener, true);
+  window.addEventListener("keyup", activeKeyupListener, true);
   window.addEventListener("pointerdown", activePointerdownListener, true);
   window.addEventListener("paste", activePasteListener, true);
 }
@@ -340,6 +427,9 @@ export function uninstall_paste_listener() {
     if (activeKeydownListener) {
       window.removeEventListener("keydown", activeKeydownListener, true);
     }
+    if (activeKeyupListener) {
+      window.removeEventListener("keyup", activeKeyupListener, true);
+    }
     if (activePointerdownListener) {
       window.removeEventListener("pointerdown", activePointerdownListener, true);
     }
@@ -348,15 +438,16 @@ export function uninstall_paste_listener() {
     }
   }
   activeKeydownListener = null;
+  activeKeyupListener = null;
   activePointerdownListener = null;
   activePasteListener = null;
   activePasteCallback = null;
 }
 
-export async function read_clipboard_image(seq, docGen) {
+export async function read_clipboard_image() {
   if (shortcutPasteHandledByEvent) {
     shortcutPasteHandledByEvent = false;
-    return { kind: "skipped", has_seq: true, seq, doc_gen: docGen };
+    return { kind: "skipped" };
   }
   shortcutPastePending = false;
   const seqBefore = pasteEventSeq;
@@ -365,67 +456,79 @@ export async function read_clipboard_image(seq, docGen) {
     !navigator.clipboard ||
     typeof navigator.clipboard.read !== "function"
   ) {
-    return { kind: "empty", has_seq: true, seq, doc_gen: docGen };
+    return { kind: "empty" };
   }
   try {
     const items = await navigator.clipboard.read();
     if (pasteEventSeq !== seqBefore) {
-      return { kind: "skipped", has_seq: true, seq, doc_gen: docGen };
+      return { kind: "skipped" };
     }
     let chosenItem = null;
     let chosenType = "";
+    let unsupportedItem = null;
+    let unsupportedType = "";
     for (let i = 0; i < items.length; i += 1) {
       const item = items[i];
       const types = item && Array.isArray(item.types) ? item.types : [];
-      if (types.includes("image/png")) {
+      if (types.some((t) => normalizeMime(t) === "image/png")) {
         chosenItem = item;
-        chosenType = "image/png";
+        chosenType = types.find((t) => normalizeMime(t) === "image/png") || "image/png";
         break;
       }
       if (!chosenItem) {
-        const imgType = types.find((t) => typeof t === "string" && t.startsWith("image/"));
-        if (imgType) {
+        const supportedMime = types.find((t) => SUPPORTED_NON_PNG_MIMES.has(normalizeMime(t)));
+        if (supportedMime) {
           chosenItem = item;
-          chosenType = imgType;
+          chosenType = supportedMime;
+        } else if (!unsupportedItem) {
+          const anyImg = types.find((t) => normalizeMime(t).startsWith("image/"));
+          if (anyImg) {
+            unsupportedItem = item;
+            unsupportedType = anyImg;
+          }
         }
       }
     }
+    if (!chosenItem) {
+      chosenItem = unsupportedItem;
+      chosenType = unsupportedType;
+    }
     if (!chosenItem || !chosenType) {
-      return { kind: "empty", has_seq: true, seq, doc_gen: docGen };
+      return { kind: "empty" };
     }
     const blob = await chosenItem.getType(chosenType);
     if (pasteEventSeq !== seqBefore) {
-      return { kind: "skipped", has_seq: true, seq, doc_gen: docGen };
+      return { kind: "skipped" };
     }
-    const result = await blobToPngResult(blob, chosenType);
+    const result = await blobToPngResult(blob, normalizeMime(chosenType));
     if (pasteEventSeq !== seqBefore) {
-      return { kind: "skipped", has_seq: true, seq, doc_gen: docGen };
+      return { kind: "skipped" };
     }
-    return { ...result, has_seq: true, seq, doc_gen: docGen };
+    return result;
   } catch (err) {
     if (pasteEventSeq !== seqBefore) {
-      return { kind: "skipped", has_seq: true, seq, doc_gen: docGen };
+      return { kind: "skipped" };
     }
-    return { kind: "unavailable", error: errorMessage(err), has_seq: true, seq, doc_gen: docGen };
+    return { kind: "unavailable", error: errorMessage(err) };
   }
 }
 
-export async function write_clipboard_png(seq, bytes) {
+export async function write_clipboard_png(bytes) {
   if (
     typeof navigator === "undefined" ||
     !navigator.clipboard ||
     typeof navigator.clipboard.write !== "function" ||
     typeof ClipboardItem === "undefined"
   ) {
-    return { kind: "unavailable", error: "Clipboard image write API is unavailable", seq };
+    return { kind: "unavailable", error: "Clipboard image write API is unavailable" };
   }
   try {
     const payload = new Uint8Array(bytes);
     const blob = new Blob([payload], { type: "image/png" });
     await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
-    return { kind: "ok", seq };
+    return { kind: "ok" };
   } catch (err) {
-    return { kind: "unavailable", error: errorMessage(err), seq };
+    return { kind: "unavailable", error: errorMessage(err) };
   }
 }
 
@@ -439,18 +542,6 @@ export function clipboard_result_error(res) {
     : "Browser clipboard operation failed";
 }
 
-export function clipboard_result_bytes(res) {
-  return res && res.bytes instanceof Uint8Array ? res.bytes : new Uint8Array(0);
-}
-
-export function clipboard_result_has_seq(res) {
-  return Boolean(res && res.has_seq);
-}
-
-export function clipboard_result_seq(res) {
-  return res && typeof res.seq === "number" ? res.seq : 0;
-}
-
 export function clipboard_result_doc_gen(res) {
   return res && typeof res.doc_gen === "number" ? res.doc_gen : 0;
 }
@@ -458,6 +549,8 @@ export function clipboard_result_doc_gen(res) {
 extern "C" {
     #[wasm_bindgen(js_name = "set_paste_context")]
     fn js_set_paste_context(enabled: bool, doc_gen: f64);
+    #[wasm_bindgen(js_name = "take_shortcut_paste_handled")]
+    fn js_take_shortcut_paste_handled() -> bool;
     #[wasm_bindgen(js_name = "install_paste_listener")]
     fn js_install_paste_listener(
         callback: &JsValue,
@@ -468,19 +561,13 @@ extern "C" {
     #[wasm_bindgen(js_name = "uninstall_paste_listener")]
     fn js_uninstall_paste_listener();
     #[wasm_bindgen(catch, js_name = "read_clipboard_image")]
-    async fn js_read_clipboard_image(seq: f64, doc_gen: f64) -> Result<JsValue, JsValue>;
+    async fn js_read_clipboard_image() -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = "write_clipboard_png")]
-    async fn js_write_clipboard_png(seq: f64, bytes: &[u8]) -> Result<JsValue, JsValue>;
+    async fn js_write_clipboard_png(bytes: &[u8]) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(js_name = "clipboard_result_kind")]
     fn js_clipboard_result_kind(res: &JsValue) -> String;
     #[wasm_bindgen(js_name = "clipboard_result_error")]
     fn js_clipboard_result_error(res: &JsValue) -> String;
-    #[wasm_bindgen(js_name = "clipboard_result_bytes")]
-    fn js_clipboard_result_bytes(res: &JsValue) -> Vec<u8>;
-    #[wasm_bindgen(js_name = "clipboard_result_has_seq")]
-    fn js_clipboard_result_has_seq(res: &JsValue) -> bool;
-    #[wasm_bindgen(js_name = "clipboard_result_seq")]
-    fn js_clipboard_result_seq(res: &JsValue) -> f64;
     #[wasm_bindgen(js_name = "clipboard_result_doc_gen")]
     fn js_clipboard_result_doc_gen(res: &JsValue) -> f64;
 }
@@ -580,7 +667,8 @@ impl WebClipboardBridge {
             let tx = self.tx.clone();
             let wake_ctx = ctx.clone();
             let callback = Closure::<dyn FnMut(JsValue)>::new(move |val: JsValue| {
-                if let Some(event) = paste_result_to_event(&val) {
+                let doc_gen = f64_to_u64(js_clipboard_result_doc_gen(&val));
+                if let Some(event) = paste_result_to_event(&val, None, doc_gen) {
                     let _ = tx.send(event);
                     wake_ctx.request_repaint();
                 }
@@ -600,6 +688,16 @@ impl WebClipboardBridge {
         }
     }
 
+    /// Consumes whether the browser `paste` listener already handled the active `Ctrl+V` / `Cmd+V`
+    /// gesture so the keyboard shortcut handler does not duplicate the paste action.
+    #[expect(
+        clippy::unused_self,
+        reason = "keeps bridge interaction scoped to the mounted WebClipboardBridge instance"
+    )]
+    pub(crate) fn take_shortcut_paste_handled(&self) -> bool {
+        js_take_shortcut_paste_handled()
+    }
+
     /// Drains all completed browser clipboard events queued since the previous frame.
     pub(crate) fn drain_events(&self) -> Vec<WebClipboardEvent> {
         let mut events = Vec::new();
@@ -616,15 +714,14 @@ impl WebClipboardBridge {
                 let tx = self.tx.clone();
                 let ctx = ctx.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    let event =
-                        match js_read_clipboard_image(u64_to_f64(seq), u64_to_f64(doc_gen)).await {
-                            Ok(val) => paste_result_to_event(&val),
-                            Err(err) => Some(WebClipboardEvent::PasteUnavailable {
-                                seq: Some(seq),
-                                doc_gen,
-                                msg: format_js_error(&err),
-                            }),
-                        };
+                    let event = match js_read_clipboard_image().await {
+                        Ok(val) => paste_result_to_event(&val, Some(seq), doc_gen),
+                        Err(err) => Some(WebClipboardEvent::PasteUnavailable {
+                            seq: Some(seq),
+                            doc_gen,
+                            msg: format_js_error(&err),
+                        }),
+                    };
                     if let Some(ev) = event {
                         let _ = tx.send(ev);
                         ctx.request_repaint();
@@ -635,7 +732,7 @@ impl WebClipboardBridge {
                 let tx = self.tx.clone();
                 let ctx = ctx.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    let event = match js_write_clipboard_png(u64_to_f64(seq), &bytes).await {
+                    let event = match js_write_clipboard_png(&bytes).await {
                         Ok(val) => match js_clipboard_result_kind(&val).as_str() {
                             "ok" => WebClipboardEvent::CopyOk { seq },
                             _ => WebClipboardEvent::CopyError {
@@ -656,14 +753,16 @@ impl WebClipboardBridge {
     }
 }
 
-fn paste_result_to_event(val: &JsValue) -> Option<WebClipboardEvent> {
-    let seq = js_clipboard_result_has_seq(val).then(|| f64_to_u64(js_clipboard_result_seq(val)));
-    let doc_gen = f64_to_u64(js_clipboard_result_doc_gen(val));
+fn paste_result_to_event(
+    val: &JsValue,
+    seq: Option<u64>,
+    doc_gen: u64,
+) -> Option<WebClipboardEvent> {
     match js_clipboard_result_kind(val).as_str() {
         "ok" => Some(WebClipboardEvent::PasteBytes {
             seq,
             doc_gen,
-            bytes: js_clipboard_result_bytes(val),
+            bytes: crate::web_io::result_bytes(val),
         }),
         "empty" => Some(WebClipboardEvent::PasteEmpty { seq, doc_gen }),
         "rejected" => Some(WebClipboardEvent::PasteRejected {

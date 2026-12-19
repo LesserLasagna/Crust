@@ -255,9 +255,10 @@ impl PaintAppState {
         }
     }
 
-    fn install_loaded_canvas(&mut self, loaded: Canvas, path: PathBuf, label: &str) {
+    fn install_loaded_canvas(&mut self, loaded: Canvas, path: PathBuf) {
         let w = loaded.width();
         let h = loaded.height();
+        let label = path.display().to_string();
         self.canvas = loaded;
         self.document_generation = self.document_generation.wrapping_add(1);
         self.history.clear();
@@ -278,7 +279,7 @@ impl PaintAppState {
         telemetry::record(Event::Open, result.is_ok(), started.elapsed());
         match result {
             Ok(loaded) => {
-                self.install_loaded_canvas(loaded, PathBuf::from(&display_name), &display_name);
+                self.install_loaded_canvas(loaded, PathBuf::from(&display_name));
                 self.pending_dropped_file = None;
                 self.pending_web_intent = Some(WebFileIntent::ClearRetainedHandle);
                 Ok(())
@@ -309,7 +310,7 @@ impl PaintAppState {
         telemetry::record(Event::Open, result.is_ok(), started.elapsed());
         match result {
             Ok(loaded) => {
-                self.install_loaded_canvas(loaded, PathBuf::from(&trimmed), &trimmed);
+                self.install_loaded_canvas(loaded, PathBuf::from(&trimmed));
             }
             Err(err) => {
                 let msg = err.to_string();

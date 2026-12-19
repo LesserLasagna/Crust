@@ -72,6 +72,11 @@ impl PaintAppState {
 
     /// Validates, expands the canvas if needed, and places `patch` as a floating selection
     /// at `at` (default `(0, 0)`), preserving single-step undo and `Escape` restore semantics.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the projected canvas exceeds pixel/memory or renderer
+    /// texture limits, if `patch` dimensions overflow coordinate bounds or do not intersect the
+    /// canvas at `at`, or if auto-expanding the canvas fails.
     pub(crate) fn place_pasted_patch(
         &mut self,
         patch: SelectionBuffer,
