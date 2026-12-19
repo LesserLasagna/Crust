@@ -8,6 +8,10 @@
 set -euo pipefail
 
 top=$(cd "$(dirname "$0")/.." && pwd)
+if [ "${1:-}" = --tree ]; then
+  top=$(cd "${2:?--tree needs a directory}" && pwd)
+  shift 2
+fi
 
 usage() {
   cat <<'EOF'

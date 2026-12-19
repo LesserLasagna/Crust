@@ -6,7 +6,7 @@ compute:
   sizing: standard
 
 environment:
-  containerImage: ghcr.io/lesserlasagna/rust-devcontainer@sha256:d4b21af89652e5c9159d38c82bede1ab7640d4fb7d475b76ffb0a99cf0478d8b
+  containerImage: ghcr.io/lesserlasagna/rust-devcontainer@sha256:d56c473f846547fe697b25c3f5e59bc23476f2bc7ad40e73b5b99e1177eb9bd4
 
 setup:
   - scripts/in-container just preflight

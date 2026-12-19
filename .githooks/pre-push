@@ -6,7 +6,7 @@
 # Skip once:               git push --no-verify  (CI still runs the gate)
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=lib.sh
-. "$(git rev-parse --show-toplevel)/.githooks/lib.sh"
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 # Read every ref line before anything can touch stdin.
 # Each line: <local ref> <local sha> <remote ref> <remote sha>

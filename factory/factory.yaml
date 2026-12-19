@@ -50,9 +50,10 @@ blueprint:
       worker: implementer
       inputs: Approved OpenSpec change/specs and work-item acceptance criteria.
       outputs: >-
-        Feature branch commits implementing the 7-step Core+CLI-first order
-        (Core+CLI TDD -> Desktop TDD -> WebAssembly TDD/build -> E2E & just gate
-        -> Docs -> Auto-Wiki), skipping only justified surface exceptions.
+        Verified worker artifacts, controller-owned commits implementing the
+        7-step Core+CLI-first order (Core+CLI TDD -> Desktop TDD -> WebAssembly
+        TDD/build -> E2E & just gate -> Docs -> Auto-Wiki, skipping only
+        justified surface exceptions), and exact-head full-gate evidence.
       prompt: file: stages/implement.md
       to: score
 
@@ -71,10 +72,10 @@ blueprint:
       worker: foreman
       inputs: Approved feature branch and passing scorer evaluations.
       outputs: >-
-        Ready PR by default (Draft only on unresolved uncertainty), resolved
-        independent review, green CI and just gate, merged main commit, archived
-        OpenSpec change in openspec/specs/, updated work-item, stage:done on the
-        board, closed GitHub issue, and passing audit-labels.
+        Ready implementation and metadata PRs merged by protected squash,
+        resolved independent review, current-head CI and full-gate evidence,
+        archived specs, verified done metadata on main, issue closure, and
+        passing audit-labels and audit-project.
       prompt: file: stages/handoff.md
       gates:
         independent_review:

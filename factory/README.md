@@ -8,6 +8,25 @@ This directory defines Crust's software factory according to the
 
 - `factory.yaml` — Root manifest, repository scope, runner defaults, and
   the 5-stage blueprint (`triage -> spec -> implement -> score -> handoff`).
+- `runtime-policy.json` — Versioned protected-delivery mode and finite execution
+  budgets. `python3 scripts/factory-contract <repository-path>` checks the
+  supported literal manifest, references, board mapping, policy, and kit pins.
+  It is not a generic YAML parser or upstream schema validation.
+- `python3 scripts/factory-evidence --help` describes strict worker, scorer, and
+  checkpoint JSON validation. Structural validity does not prove a gate,
+  review, or merge; the controller must independently check live postconditions.
+- `scripts/factory-readiness --offline [--json]` checks local prerequisites
+  without using model credits or changing remote state. A required blocked or
+  not-run check exits nonzero; optional untested key/delivery evidence remains
+  visibly not-run. `--tree <repository-path>` targets another checkout.
+  Preflight requires the host sandbox, a valid manifest, disposable build caches,
+  and disposable reports. Like the normal container launcher, it fetches locked
+  dependencies into that private cache before offline validation, then removes
+  owned containers and volumes. It never writes shared build caches.
+  `--online` additionally reads effective user/token capabilities, project
+  permissions, main protection and workflow triggers, secret metadata, and
+  recent trusted review evidence. Unverifiable token permissions block delivery
+  readiness rather than falling back to `GITHUB_TOKEN`.
 - `runners/rust-devcontainer.yaml` — Pinned container execution environment
   matching `.devcontainer/compose.yaml`.
 - `workers/` — Role definitions (`foreman`, `architect`, `implementer`,
@@ -27,19 +46,106 @@ validation), posts terse board status comments, and optionally syncs Project #4
 (`FACTORY_PROJECT_NUMBER=4`). Run its offline test suite with
 `scripts/test-feature-pipeline` (or `just test-pipeline`).
 
-## Local Execution via Swarm
+## Controller execution and recovery
 
-Antigravity Swarm acts as the local runtime for this factory:
+`scripts/run-droid-pipeline <issue> --repo LesserLasagna/Crust` owns one
+issue lock and a repository admission lock shared with the label CLI. Both
+locks propagate to controller children. Admission enforces WIP=1: another
+issue with any `stage:*` label, with or without `feature-pipeline`, occupies
+the slot until it is closed at `stage:done` with passing
+label and configured project closeout audits. It verifies the triggering actor
+and effective user token before admission. It never chooses backlog work.
+The runner must supply Droid, the pinned build environment, OpenSpec, and a
+configured Git identity. A missing prerequisite blocks execution; the controller
+does not install repairs or replace the configured author.
 
-1. The Swarm coordinator acts as the `foreman`.
-2. Specialist Swarm workers (`architect`, `implementer`, `reviewer`) read their
-   respective `worker.md`, `stages/*.md`, and `scorers/*.md` files.
-3. Work items progress through `triage -> spec -> implement -> score -> handoff`
-   with isolated feature branches merged into `main` only after both scorers
-   approve (`>= 0.8`) and `scripts/in-container just gate` passes.
-4. No work item may enter `implement` without passing
-   `scripts/factory-intake <change-name>` (enforcing complete `proposal.md`,
-   `design.md`, `tasks.md`, delta `specs/*/spec.md`, and
-   `openspec validate --strict`).
-5. Living capability specs live in `../openspec/specs/` and new feature deltas
-   use `../openspec/changes/` validated by `scripts/openspec validate --all --strict`.
+Workers run in disposable capability-free containers with a fresh HOME, no
+forge credentials, and no Docker socket. They return strict artifacts/results.
+The controller verifies scope, OpenSpec admission, commits, full-gate evidence
+and independent scorer records for the exact head. Numeric CLI scores cannot
+replace those records.
+
+Autonomy is currently blocked. Workers still receive `FACTORY_API_KEY`
+directly, so candidate-controlled code could read it. Readiness always reports
+the required `worker-inference-isolation` check as blocked, with no bypass,
+and the hosted `droid-pipeline` job fails in its first step before any
+credential check or board write. Lifting the block requires brokering model
+access outside the worker container.
+
+Programs that read a candidate tree as data (`factory-intake`, OpenSpec, the
+gate launcher, Git hooks) come from the controller's own checkout, never from
+the candidate branch. The shared OpenSpec launcher runs `FACTORY_OPENSPEC_BIN`
+with the selected tree as its working directory and exposes its fallback image
+with `--print-image`.
+The default gate rejects candidate changes to its trusted recipe and gate script.
+Hooks run from `FACTORY_HOOKS_DIR`, or this checkout's
+`.githooks`, with `GH_TOKEN`, `GITHUB_TOKEN`, `PIPELINE_GH_TOKEN` and
+`FACTORY_API_KEY` removed from their environment. Pushes read the token
+through a credential helper from a private `0600` file outside the checkout.
+Gate and scorer evidence lives outside the candidate tree, in
+`FACTORY_EVIDENCE_DIR` or `$XDG_STATE_HOME/crust-factory/evidence`
+(default `~/.local/state/crust-factory/evidence`). Each run uses its own Cargo
+and gate-target volumes. Cleanup removes and verifies run-owned containers
+before removing their volumes, including after cancellation or timeout.
+
+At handoff, the implementation PR contains archived specs and a work-item still
+at `handoff`. It references, but does not close, the issue. A current-head gate,
+both scorers, executed Droid preflight/review steps, a trusted code/security
+summary, and resolved threads precede protected exact-head squash merging.
+Review evidence binds the PR number, head, base ref, and base SHA to its run;
+retargeting requires a new review through the workflow's `edited` trigger.
+It counts only when the head's `droid-review.yml` matches main's,
+and only same-repository PRs are recovered; a fork PR with the same branch name
+is ignored. A PR linked to close the issue is not merged.
+Draft handoff PRs can be adopted and marked ready; early closing references
+are removed. Main movement requires normal branch integration and fresh evidence.
+
+Automatic merge requests are currently blocked: GitHub's head-only merge guard
+does not atomically pin the destination against concurrent retargeting. Online
+readiness reports `atomic-merge-destination` separately from branch protection.
+The controller retains the open PR and checkpoint. The recovery code accepts a
+separately authorized merge only after exact-head, exact-base, main-target and
+merge-ancestry readback matching its previously verified checkpoint record;
+this logic is covered by offline tests, not evidence that automatic delivery has
+been exercised. While `worker-inference-isolation` remains blocked, neither
+hosted dispatch nor `scripts/run-droid-pipeline` reaches that recovery path,
+even if both PRs are already merged and no worker invocation is needed.
+
+After confirmed implementation merge, a metadata-only PR from current main
+changes only this work-item's status. The same quality/review/protection checks
+apply. `stage:done` and issue closure require its merge, current-main metadata,
+and strict specs. After confirming issue closure, the controller runs the label
+and project audits. A failed audit leaves delivery incomplete on that closed
+issue and retains the checkout; retry closeout on the same issue.
+`scripts/factory-delivery done --tree <repository-path>
+--repo LesserLasagna/Crust --issue <number> --slug <change-name>` verifies the
+remote terminal contract independently of saved reports. It refuses a checkout
+with uncommitted or untracked files, since strict validation reads them.
+
+Budgets come from `runtime-policy.json`. Timeouts, cancellation, failed writes,
+and exhausted retries retain the issue/PR and an explicit blocker. Remote
+checkpoint comments contain sanitized identity and verified published heads;
+restored reports never substitute for gate/scorer/review execution. A hosted
+restart resumes the published branch or metadata PR, not unpublished edits.
+Local failed worker/checkouts remain available for diagnosis. Success removes
+only owned scratch directories; build containers carry a unique run label and
+are cleaned by that label. Unrelated resources remain untouched.
+
+Private local reports live under `.reports/factory/`. CI retains only sanitized
+top-level JSON checkpoints/readiness reports, not raw issue payloads, worker
+prompts, transcripts, or credentials. The existing hosted CLI bootstrap is
+separate from worker execution; it is not an environment-repair permission.
+Hosted execution also requires Git identity configured by its environment.
+The workflow uses the maintainer-provided `FACTORY_GIT_NAME` and
+`FACTORY_GIT_EMAIL` repository variables only when its fresh runner has no
+identity. See [the operator runbook](../docs/automation.md) for setup and recovery.
+
+New ticket creation and same-issue resume/redispatch use the installed local
+`factory-ticket` / `factory-new` intake launchers with explicit repository and
+user authority. No automatic ticket creation, dependency approval, forge-setting
+change, or backlog selection is part of this controller.
+
+Rollback is a normal reviewed revert. Stop automatic dispatch explicitly and
+preserve open PRs/checkpoints; never rewrite published history or bypass protection.
+Live end-to-end acceptance still requires a separately authorized disposable
+work-item. Offline fixtures and readiness alone are not proof of live delivery.

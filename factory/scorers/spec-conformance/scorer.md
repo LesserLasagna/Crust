@@ -26,3 +26,7 @@ Evaluate the feature branch against `openspec/specs/`, `openspec/changes/`,
 3. Edge cases (bounds, empty/zero-area shapes, flood-fill termination, undo/redo
    truncation, corrupt PNG errors) have explicit passing unit tests.
 4. No features outside the minimal Paint feature set were bolted on unrequested.
+
+Read the assigned `base..head` diff and exact-head gate record from
+`<checkout>/.factory/context.json`. Return only this scorer's structured result and leave
+repository files unchanged.

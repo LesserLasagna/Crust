@@ -7,7 +7,7 @@
 # Skip once:               git commit --no-verify  (CI still runs the gate)
 set -euo pipefail
 # shellcheck source-path=SCRIPTDIR source=lib.sh
-. "$(git rev-parse --show-toplevel)/.githooks/lib.sh"
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 if ! check=$(git diff --cached --check --no-ext-diff); then
   hooks_say 'the staged lines below are shown as staged, unredacted:'
