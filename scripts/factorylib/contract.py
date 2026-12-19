@@ -241,7 +241,7 @@ def read_policy(path):
                     "external_wait_seconds", "worker_seconds", "total_seconds"})
     if type(policy["version"]) is not int or policy["version"] != 1:
         raise ValueError("unsupported runtime policy version")
-    if policy["delivery"] != "protected-two-pr-squash":
+    if policy["delivery"] != "protected-two-pr-atomic":
         raise ValueError("unsupported delivery policy")
     for field in ("revision_attempts", "main_refresh_attempts"):
         if type(policy[field]) is not int or not 1 <= policy[field] <= 3:

@@ -36,7 +36,7 @@
 
 - [x] 6.1 Create or reuse a non-draft implementation PR with archived specs, handoff work-item metadata, and a non-closing issue reference; verify repeated handoff reuses the PR and cannot close the issue early.
 - [x] 6.2 Validate current-head required CI, scorer records, resolved findings/threads, and trusted Droid run/summary identity with both code and security results; verify skipped jobs, forged summaries, pending/stale runs, and missing security results block merging.
-- [x] 6.3 Merge only the exact verified head by protected immediate squash and confirm merge readback; verify changed heads, failed protection, and unavailable downstream CI stop delivery without direct main push, force-push, or admin bypass.
+- [x] 6.3 Merge only the exact verified head by a locally built two-parent merge commit pushed with expected-base compare-and-swap to `refs/heads/main` only and confirm merge readback; verify changed heads, missing approvals, required commit signatures, failed protection, and unavailable downstream CI stop delivery without force-push.
 - [x] 6.4 Integrate a moved main through a normal feature-branch update and bounded revalidation; verify every new head invalidates old gate/scorer/review evidence and exhausted refresh retries retain a recoverable PR.
 
 ## 7. Post-merge finalization
@@ -139,3 +139,20 @@
   `gate: PASSED, every step ran` with 252 Rust tests and 95.29% line coverage.
 - The missing atomic destination guarantee is tracked in #85. Task 9.4 remains
   unauthorized and not run.
+
+## 12. Atomic merge destination (#85)
+
+- [x] 12.1 Delivery merges through a locally built merge commit (verified head
+  tree, parents current main and verified head) pushed without force to
+  `refs/heads/main` only; a non-fast-forward rejection revalidates, any other
+  rejection fails closed, and a crash between accepted update and readback
+  resumes through the ancestry check.
+- [x] 12.2 Online readiness reports `atomic-merge-destination` as passed only
+  from real remote evidence that the controller identity may update
+  `refs/heads/main` under every active pull-request ruleset.
+- [x] 12.3 Offline tests prove a retarget race cannot merge into another branch,
+  a rejected ref update retries through bounded refresh, and separately merged
+  PRs are still recovered.
+- [x] 12.4 Specification, README, and tasks evidence updated; full gate
+  (`gate: PASSED, every step ran` on the pushed tip) and five repetitions of
+  the process tests pass.
