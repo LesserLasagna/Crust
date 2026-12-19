@@ -392,6 +392,11 @@ impl PaintApp {
                 match command {
                     ShortcutCommand::Save => self.trigger_save(),
                     ShortcutCommand::SaveAs => self.trigger_save_as(),
+                    ShortcutCommand::Paste => {
+                        if !self.web_clipboard.take_shortcut_paste_handled() {
+                            self.state.handle_shortcut(command);
+                        }
+                    }
                     _ => self.state.handle_shortcut(command),
                 }
             } else {

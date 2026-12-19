@@ -1,8 +1,11 @@
 use crust_core::{Canvas, Color, Point, SelectionBuffer, SelectionRect, Tool};
 
 use super::{select_rect, small_state};
-use crate::clipboard::decode_bounded_clipboard_png;
-use crate::state::{ActiveModal, ClipboardSync, ShortcutCommand, WebClipboardIntent};
+use crate::clipboard::{MAX_CLIPBOARD_PNG_BYTES, decode_bounded_clipboard_png};
+use crate::state::web_clipboard::exceeds_clipboard_png_limit;
+use crate::state::{
+    ActiveModal, ClipboardSync, PointerButton, ShortcutCommand, WebClipboardIntent,
+};
 
 fn solid_png(w: u32, h: u32, color: Color) -> Vec<u8> {
     Canvas::new(w, h, color).unwrap().to_png_bytes().unwrap()
@@ -20,7 +23,8 @@ fn web_clipboard_copy_queues_png_intent_and_fifo_ordering() {
         .unwrap();
     assert!(state.copy_to_web_clipboard(&full, "Copied canvas"));
     assert_eq!(state.clipboard.as_ref(), Some(&full));
-    assert_eq!(state.clipboard_sync, ClipboardSync::Synced);
+    // Remains LocalOnly until the async browser write succeeds.
+    assert_eq!(state.clipboard_sync, ClipboardSync::LocalOnly);
     assert_eq!(state.status_message, "Copied canvas");
 
     state.queue_web_clipboard_read();
@@ -50,23 +54,40 @@ fn web_clipboard_copy_queues_png_intent_and_fifo_ordering() {
     assert_eq!(second_seq, 2);
     assert_eq!(decode_bounded_clipboard_png(&second_png).unwrap(), patch);
     assert_eq!(state.take_web_clipboard_intent(), None);
+
+    // Completing only the latest write transitions to Synced.
+    state.finish_web_clipboard_copy_ok(second_seq);
+    assert_eq!(state.clipboard_sync, ClipboardSync::Synced);
 }
 
 #[test]
-fn web_clipboard_oversized_copy_keeps_local_only_and_recovers_on_paste() {
+fn web_clipboard_png_limit_and_pending_write_precedence() {
+    assert!(!exceeds_clipboard_png_limit(MAX_CLIPBOARD_PNG_BYTES));
+    assert!(exceeds_clipboard_png_limit(MAX_CLIPBOARD_PNG_BYTES + 1));
+
     let mut state = small_state(4, 4);
     let patch = SelectionBuffer::from_rgba(2, 2, [255, 0, 0, 255].repeat(4)).unwrap();
 
-    assert!(!state.copy_to_web_clipboard_with_limit(&patch, "Copied selection", 8));
-    assert_eq!(state.take_web_clipboard_intent(), None);
-    assert_eq!(state.clipboard.as_ref(), Some(&patch));
+    // Even before the browser write resolves, app-initiated Paste prefers local cut pixels.
+    assert!(state.copy_to_web_clipboard(&patch, "Cut selection"));
+    let Some(WebClipboardIntent::WritePng { seq, .. }) = state.take_web_clipboard_intent() else {
+        panic!("expected WritePng");
+    };
     assert_eq!(state.clipboard_sync, ClipboardSync::LocalOnly);
-    assert!(state.status_message.contains("in-app only"));
-
     state.paste_web_selection();
     assert_eq!(state.take_web_clipboard_intent(), None);
     assert_eq!(state.selection_outline_rect(), Some((0, 0, 2, 2)));
     assert_eq!(state.status_message, "Pasted selection");
+
+    // Once the write confirms, Synced is restored and Paste queues ReadImage.
+    state.cancel_selection_or_drag();
+    state.finish_web_clipboard_copy_ok(seq);
+    assert_eq!(state.clipboard_sync, ClipboardSync::Synced);
+    state.paste_web_selection();
+    assert!(matches!(
+        state.take_web_clipboard_intent(),
+        Some(WebClipboardIntent::ReadImage { .. })
+    ));
 }
 
 #[test]
@@ -85,7 +106,9 @@ fn web_clipboard_copy_error_preserves_in_app_buffer_and_ignores_stale_seq() {
         panic!("expected WritePng");
     };
 
-    // Stale failure for seq1 must not downgrade newer seq2.
+    // Stale failure for seq1 must not overwrite newer seq2 status or downgrade it after ok.
+    state.finish_web_clipboard_copy_ok(seq2);
+    assert_eq!(state.clipboard_sync, ClipboardSync::Synced);
     state.finish_web_clipboard_copy_error(seq1, "NotAllowedError: Write permission denied");
     assert_eq!(state.clipboard_sync, ClipboardSync::Synced);
     assert_eq!(state.status_message, "Copied selection");
@@ -296,6 +319,9 @@ fn web_clipboard_paste_rejects_corrupt_empty_and_over_limit_without_mutation() {
     }
 
     let wide_png = solid_png(9000, 1, Color::GREEN);
+    let local_cut = SelectionBuffer::from_rgba(2, 2, [255, 0, 0, 255].repeat(4)).unwrap();
+    state.clipboard = Some(local_cut.clone());
+    state.clipboard_sync = ClipboardSync::LocalOnly;
     let tex_err = state
         .finish_web_clipboard_paste_bytes(None, doc_gen, &wide_png)
         .expect_err("image over renderer texture limit must fail");
@@ -306,6 +332,31 @@ fn web_clipboard_paste_rejects_corrupt_empty_and_over_limit_without_mutation() {
     assert!(state.selection.is_none());
     assert!(!state.canvas.is_dirty());
     assert_eq!((state.canvas.width(), state.canvas.height()), (4, 4));
+    // Failed placement must preserve retained local cut pixels and LocalOnly state.
+    assert_eq!(state.clipboard.as_ref(), Some(&local_cut));
+    assert_eq!(state.clipboard_sync, ClipboardSync::LocalOnly);
+}
+
+#[test]
+fn web_clipboard_local_paste_is_suppressed_while_text_entry_is_active() {
+    let mut state = small_state(6, 6);
+    let local = SelectionBuffer::from_rgba(2, 2, [255, 0, 0, 255].repeat(4)).unwrap();
+    state.clipboard = Some(local.clone());
+    state.clipboard_sync = ClipboardSync::LocalOnly;
+    state.set_tool(Tool::Text);
+    state.begin_stroke(Point::new(1, 1), PointerButton::Primary);
+    state.end_stroke();
+    state.set_text_entry_text("HI");
+    assert!(state.text_entry.is_some());
+    let history_before = state.history.undo_len();
+
+    state.paste_web_selection();
+    assert_eq!(state.take_web_clipboard_intent(), None);
+    assert!(state.selection.is_none());
+    assert!(state.text_entry.is_some());
+    assert_eq!(state.history.undo_len(), history_before);
+    assert_eq!(state.canvas.get_pixel(0, 0), Some(Color::WHITE));
+    assert_eq!(state.clipboard.as_ref(), Some(&local));
 }
 
 #[test]

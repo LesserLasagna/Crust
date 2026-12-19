@@ -7,8 +7,8 @@
 
 #### Scenario: Browser paste event and clipboard read place decoded image as floating selection
 - GIVEN a `wasm32` canvas with no modal or text input focused
-- WHEN a `paste` event delivers an `image/*` item or `Ctrl+V` / `Edit -> Paste` reads an image via `navigator.clipboard.read()` (transcoding non-PNG `image/*` blobs to PNG client-side)
-- THEN `decode_bounded_clipboard_png` enforces `1..=16384`, `32 MiB` PNG, and `64 MiB` RGBA8 limits, places the image as a floating selection at `(0, 0)` (auto-expanding with `secondary_color` if larger), `Escape` restores the pre-paste canvas, and committing supports a single undo step
+- WHEN a `paste` event delivers a supported image item (`image/png`, `image/jpeg`, `image/webp`, `image/gif`, or `image/bmp`) or `Ctrl+V` / `Edit -> Paste` reads one via `navigator.clipboard.read()` (transcoding supported non-PNG blobs to PNG client-side after header dimension preflight, prioritizing `image/png` and then supported formats over unsupported ones)
+- THEN `decode_bounded_clipboard_png` enforces `1..=16384`, `32 MiB` PNG, and `64 MiB` RGBA8 limits, places the image as a floating selection at `(0, 0)` (auto-expanding with `secondary_color` if larger), `Escape` restores the pre-paste canvas, and committing supports a single undo step, while unsupported image formats are rejected without mutating the canvas
 
 #### Scenario: Browser copy and cut write PNG blob with graceful in-app fallback
 - GIVEN an active selection or whole canvas on `wasm32`
