@@ -127,10 +127,14 @@ Run [Crust factory](factory/factory.yaml) work items serially from end to end:
   `audit-labels` passing) before starting the next.
 - **Ready by default**: open PRs ready for review unless unresolved uncertainty
   requires `--draft`.
-- **Independent review before merge**: verify Droid Auto Review; if Droid skips
-  or hits quota, run an independent reviewer agent or harness across Standards
-  and Spec axes, fix valid findings, pass `just gate` and CI, and post a
-  summary comment on the PR before merging.
+- **Droid or Claude Code review before merge**: every PR MUST have a completed
+  **Droid Auto Review** (`@droid review` / `droid-review.yml`) OR **Claude
+  Code** review (`claude` CLI / Claude Code review) on its final head commit
+  before merge. A skipped, superseded, or failed Droid run or generic subagent
+  review alone is not an approval. If Droid skips or hits quota/turn limits,
+  run a read-only Claude Code review across Standards and Spec axes, fix valid
+  findings, pass `just gate` and CI, and post the summary comment on the PR
+  before merging.
 - **Full handoff checklist**: follow [handoff](factory/stages/handoff.md) and
   [Code review](docs/code-review.md) for `WI-NNN` uniqueness, OpenSpec
   validation, merge, and board closeout.

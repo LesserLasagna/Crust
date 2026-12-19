@@ -23,13 +23,17 @@ Never start the next item until the active item is merged into `main`, synced,
 4. **Open Ready by default (`board.prDefaultState: ready`)**: create or mark the
    pull request ready for review (`--draft` only when genuine unresolved
    uncertainty remains).
-5. **Obtain an independent code review (`gates.independent_review`)**:
-   - Check `.github/workflows/droid-review.yml` (`Droid Auto Review`).
-   - If Droid skips or fails on usage quota, run an independent reviewer agent
-     or harness along both **Standards** (`AGENTS.md`, `docs/code-review.md`)
-     and **Spec** (GitHub issue, archived OpenSpec change, work item) axes,
-     then post a concise review summary comment on the PR. Never self-approve
-     without an independent review.
+5. **Obtain a Droid or Claude Code review (`gates.independent_review`)**:
+   - Check `.github/workflows/droid-review.yml` (`Droid Auto Review`) on the
+     final PR head commit (which re-runs on `synchronize`).
+   - Every PR MUST have a completed **Droid** or **Claude Code** review on its
+     final head before merge. A skipped, superseded, or failed run or generic
+     subagent alone is not an approval.
+   - If Droid skips or fails on usage quota, turn budget, or availability, run
+     a read-only **Claude Code** review along both **Standards** (`AGENTS.md`,
+     `docs/code-review.md`) and **Spec** (GitHub issue, archived OpenSpec
+     change, work item) axes, fix valid findings, and post a concise summary
+     comment on the PR. Never merge without either Droid or Claude Code review.
 6. **Resolve findings and CI**: fix every valid finding in a Conventional Commit
    with zero AI attribution, re-run `just gate`, and push. Reply to every
    review thread following `docs/code-review.md` (resolving fixed or
