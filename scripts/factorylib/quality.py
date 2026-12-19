@@ -1,0 +1,283 @@
+"""Exact-commit quality records, kept outside every candidate-writable path."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import re
+import uuid
+
+from .contract import fields, read_contract
+from .evidence import IDENTITY, RESULT_BYTES, identity, load_result, validate_result
+from .process import Budget, run
+from .worker import ROOT, execute_worker
+
+
+MARKER = "gate: PASSED, every step ran"
+SECRETS = ("GH_TOKEN", "GITHUB_TOKEN", "FACTORY_API_KEY", "PIPELINE_GH_TOKEN")
+
+
+class RevisionNeeded(ValueError):
+    """Valid but non-approving scorer output can enter the bounded revision loop."""
+
+    def __init__(self, message, findings=()):
+        super().__init__(message)
+        self.findings = list(findings)
+
+
+def volume_names(owner):
+    return [f"crust-factory-cargo-{owner}", f"crust-factory-target-{owner}"]
+
+
+def remove_owned_containers(docker, owner, env=None):
+    if not re.fullmatch(r"[a-f0-9]{32}", owner):
+        raise ValueError("invalid owned-container cleanup identity")
+    label = f"label=crust.factory.run={owner}"
+    code, output = run([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)
+    ids = output.split()
+    if code or len(ids) > 100 or any(not re.fullmatch(r"[a-f0-9]{12,64}", value) for value in ids):
+        raise ValueError("owned build-container cleanup readback failed")
+    if not ids:
+        return
+    code, _ = run([docker, "rm", "--force", *ids], env=env, timeout=15)
+    if code:
+        raise ValueError("owned build-container cleanup failed")
+    code, output = run([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)
+    if code or output.strip():
+        raise ValueError("owned build containers remain after cleanup")
+
+
+def remove_owned_build(docker, owner, env=None):
+    remove_owned_containers(docker, owner, env=env)
+    code, _ = run([docker, "volume", "rm", "--force", *volume_names(owner)],
+                  env=env, timeout=60)
+    if code:
+        raise ValueError("per-run build volume cleanup failed")
+
+
+def evidence_root():
+    configured = os.environ.get("FACTORY_EVIDENCE_DIR")
+    if configured:
+        return Path(configured)
+    state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
+    return Path(state) / "crust-factory/evidence"
+
+
+def contains_raw(value, body):
+    """Search parsed strings, so JSON escaping cannot hide a copied issue body."""
+    if isinstance(value, str):
+        return body in value
+    if isinstance(value, dict):
+        return any(contains_raw(key, body) or contains_raw(item, body) for key, item in value.items())
+    if isinstance(value, list):
+        return any(contains_raw(item, body) for item in value)
+    return False
+
+
+class Quality:
+    def __init__(self, tree, repository, issue, slug, work_item, budget=None, policy=None, owner=None,
+                 contract_root=None):
+        self.tree = Path(tree).resolve()
+        self.contract_root = Path(contract_root or ROOT).resolve()
+        self.repository = repository
+        self.issue = issue
+        self.slug = slug
+        self.work_item = work_item
+        self.policy = policy or read_contract(self.contract_root)["policy"]
+        self.budget = budget or Budget(self.policy["total_seconds"])
+        self.owner = owner or os.environ.get("RDC_OWNER", "")
+        if (type(issue) is not int or issue < 1
+                or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug)):
+            raise ValueError("invalid quality execution identity")
+        # Gate code can write anywhere under the tree and its reports mount, so
+        # authoritative records live in controller state keyed by tree location.
+        self.root = evidence_root().resolve()
+        tree_key = hashlib.sha256(str(self.tree).encode()).hexdigest()[:16]
+        self.directory = self.root / f"{repository.replace('/', '-')}-{issue}-{tree_key}"
+        if self.directory.is_relative_to(self.tree):
+            raise ValueError("quality evidence must live outside the candidate tree")
+        self.git_binary = os.environ.get("FACTORY_GIT_BIN", "git")
+
+    def git(self, *args):
+        env = {key: value for key, value in os.environ.items() if key not in SECRETS}
+        code, output = run([self.git_binary, *args], cwd=self.tree, env=env, timeout=30, budget=self.budget)
+        if code:
+            raise ValueError("quality cannot verify the current Git commit")
+        return output.strip()
+
+    def expected(self):
+        return {"version": 1, "repository": self.repository, "issue": self.issue,
+                "slug": self.slug, "head": self.git("rev-parse", "HEAD"), "stage": "score"}
+
+    def unchanged(self, expected):
+        if self.git("rev-parse", "HEAD") != expected["head"] or self.git("status", "--porcelain"):
+            raise ValueError("commit changed during quality verification; all quality evidence is stale")
+
+    def path(self, name):
+        if self.directory.is_symlink() or self.directory.parent.is_symlink():
+            raise ValueError("quality report directory must not be a symlink")
+        path = self.directory / f"{name}.json"
+        if path.is_symlink():
+            raise ValueError("quality report must not be a symlink")
+        return path
+
+    def write(self, name, value):
+        path = self.path(name)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        encoded = (json.dumps(value, allow_nan=False) + "\n").encode("utf-8")
+        if len(encoded) > RESULT_BYTES:
+            raise ValueError("persisted quality result exceeds 64 KiB")
+        descriptor, temporary = tempfile.mkstemp(dir=path.parent)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(encoded)
+        os.replace(temporary, path)
+
+    def verify_gate(self, expected=None):
+        expected = expected or self.expected()
+        value = load_result(self.path("gate"))
+        fields(value, IDENTITY | {"marker", "exit_code"})
+        identity(value, expected)
+        if value["marker"] != MARKER or type(value["exit_code"]) is not int or value["exit_code"] != 0:
+            raise ValueError("full-gate completion evidence is missing")
+        self.unchanged(expected)
+        return value
+
+    def snapshot(self, head, destination, index):
+        """Materialize exactly the committed tree, without ignored or untracked build inputs."""
+        destination.mkdir()
+        env = {key: value for key, value in os.environ.items() if key not in SECRETS}
+        env["GIT_INDEX_FILE"] = str(index)
+        # A path checkout ignores export-ignore attributes, which a candidate could use to hide files.
+        code, _ = run([self.git_binary, "-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false",
+                       "--work-tree", str(destination), "checkout", head, "--", "."],
+                      cwd=self.tree, env=env, timeout=120, budget=self.budget)
+        if code:
+            raise ValueError("quality cannot materialize the committed gate snapshot")
+
+    def verify_gate_control(self, tree=None):
+        for relative in ("justfile", "scripts/gate"):
+            candidate = (tree or self.tree) / relative
+            trusted = ROOT / relative
+            if (candidate.is_symlink() or not candidate.is_file() or not trusted.is_file()
+                    or candidate.read_bytes() != trusted.read_bytes()):
+                raise ValueError(f"candidate full-gate control differs from trusted {relative}")
+
+    def gate(self, reuse=False):
+        path = self.path("gate")
+        if reuse and path.exists():
+            return self.verify_gate()
+        if path.exists():
+            path.unlink()
+        if os.environ.get("RUST_DEVCONTAINER") == "1":
+            raise ValueError("factory gate requires its credential-free container; "
+                             "RUST_DEVCONTAINER=1 would run candidate code unsandboxed")
+        expected = self.expected()
+        if self.git("status", "--porcelain"):
+            raise ValueError("full gate requires a clean committed checkout")
+        env = {key: value for key, value in os.environ.items() if key not in SECRETS}
+        # Authoritative gates run the pinned image at no less than the repository floor.
+        env.pop("RDC_IMAGE", None)
+        configured = env.get("GATE_COVERAGE_MIN", "")
+        env["GATE_COVERAGE_MIN"] = (configured if re.fullmatch(r"[0-9]{1,3}(\.[0-9]+)?", configured)
+                                    and 90 <= float(configured) <= 100 else "90")
+        env["GATE_SNAPSHOT"] = "1"
+        run_id = self.owner or uuid.uuid4().hex
+        env["RDC_OWNER"] = run_id
+        # Candidate files must not supply Compose variables such as the image or coverage floor.
+        env["COMPOSE_DISABLE_ENV_FILE"] = "1"
+        # Writable caches are per run: a candidate's build cannot alter later gates.
+        volumes = volume_names(run_id)
+        env["RDC_CARGO_HOME_VOLUME"], env["RDC_GATE_TARGET_VOLUME"] = volumes
+        scratch = Path(tempfile.mkdtemp(prefix="crust-factory-gate-",
+                                        dir=os.environ.get("FACTORY_SCRATCH_DIR")))
+        snapshot = scratch / "tree"
+        reports = scratch / "reports"
+        env["RDC_REPORTS"] = str(reports)
+        gate_failure = None
+        cleanup_failure = None
+        docker = env.get("FACTORY_DOCKER_BIN", "docker")
+        try:
+            try:
+                self.snapshot(expected["head"], snapshot, scratch / "index")
+                command = os.environ.get("FACTORY_GATE_CMD")
+                if command:
+                    argv = ["bash", "-c", command]
+                else:
+                    self.verify_gate_control(snapshot)
+                    argv = [str(ROOT / "scripts/in-container"), "--tree", str(snapshot), "just", "gate"]
+                code, output = run(argv, cwd=snapshot, env=env,
+                                   timeout=self.policy["total_seconds"], budget=self.budget)
+                if code != 0 or MARKER not in output.splitlines():
+                    gate_failure = ValueError("full gate failed, was incomplete, or omitted its completion marker")
+            except BaseException as error:
+                gate_failure = error
+        finally:
+            try:
+                remove_owned_build(docker, run_id, env=env)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                cleanup_failure = error
+            finally:
+                shutil.rmtree(scratch, ignore_errors=True)
+        if gate_failure:
+            if cleanup_failure and not isinstance(gate_failure, Exception):
+                gate_failure.add_note(f"gate cleanup also failed: {cleanup_failure}")
+                raise gate_failure
+            if cleanup_failure:
+                raise ValueError(f"{gate_failure}; gate cleanup also failed: {cleanup_failure}") from gate_failure
+            raise gate_failure
+        if cleanup_failure:
+            raise cleanup_failure
+        self.unchanged(expected)
+        value = {**expected, "marker": MARKER, "exit_code": 0}
+        self.write("gate", value)
+        return value
+
+    def score(self, issue):
+        expected = self.expected()
+        gate = self.verify_gate(expected)
+        scorers = read_contract(self.contract_root)["scorers"]
+        for name in scorers:
+            path = self.path(name)
+            if path.exists():
+                path.unlink()
+        values = []
+        body = issue.get("body", "")
+        for name in scorers:
+            output = execute_worker(self.tree, expected, issue, self.work_item,
+                                    scorer=name, budget=self.budget, gate=gate,
+                                    contract_root=self.contract_root)
+            value = output.result
+            validate_result("scorer", value, {**expected, "scorer": name})
+            if len(body) >= 24 and contains_raw(value, body):
+                raise ValueError("scorer result contains the raw issue payload")
+            self.unchanged(expected)
+            self.write(name, value)
+            values.append(value)
+        findings = []
+        rejected = []
+        for name, value in zip(scorers, values):
+            try:
+                validate_result("scorer", value, {**expected, "scorer": name}, require_approve=True)
+            except ValueError as error:
+                rejected.append(name)
+                findings.extend(f"{name}: {finding}" for finding in value["findings"])
+                if not value["findings"]:
+                    findings.append(f"{name}: {error}")
+        if rejected:
+            raise RevisionNeeded(f"{', '.join(rejected)} requires revision; current-head approval is missing",
+                                 findings)
+        self.unchanged(expected)
+        return {"head": expected["head"], "stage": "score"}
+
+    def handoff(self):
+        expected = self.expected()
+        self.verify_gate(expected)
+        for name in read_contract(self.contract_root)["scorers"]:
+            validate_result("scorer", load_result(self.path(name)),
+                            {**expected, "scorer": name}, require_approve=True)
+        self.unchanged(expected)
+        return {"head": expected["head"], "stage": "handoff"}

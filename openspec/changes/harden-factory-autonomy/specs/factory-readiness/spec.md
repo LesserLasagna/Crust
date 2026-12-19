@@ -1,0 +1,91 @@
+## Purpose
+
+Provide an evidence-based, non-mutating assessment of whether Crust's factory can execute and deliver explicitly authorized work without weakening repository governance.
+
+## ADDED Requirements
+
+### Requirement: Honest Non-Mutating Readiness Report
+The readiness command SHALL report identified checks as passed, blocked, or not-run, with evidence and remediation. It SHALL exit zero only when all checks required for the selected mode pass. It SHALL not create tickets, change settings, launch workers, merge PRs, or invent a complete Factory readiness score.
+
+#### Scenario: Report an unmet execution prerequisite
+- GIVEN a required prerequisite is missing
+- WHEN readiness is assessed
+- THEN the report names the blocker and remediation, exits nonzero, and leaves local and remote configuration unchanged
+
+#### Scenario: Distinguish unavailable evidence
+- GIVEN an online check cannot run or lacks access
+- WHEN readiness is assessed
+- THEN that check is not-run or blocked rather than passed merely because a configuration reference exists
+
+### Requirement: Local Execution Integrity
+Offline readiness SHALL check required commands, the repository's preflight result, pinned container consistency, existing runner/worker/scorer/prompt references, and the supported runtime contract. Unsupported manifest forms SHALL be explicit blockers; the check SHALL not claim generic YAML schema compliance or change the declared Open Factory Spec version.
+
+#### Scenario: Broken reference or mismatched image
+- GIVEN a missing stage prompt or a runner digest inconsistent with the pinned environment
+- WHEN offline readiness runs
+- THEN it identifies the exact reference or pin and refuses execution readiness
+
+#### Scenario: Candidate preflight cannot alter trusted state
+- GIVEN an alternate checkout with unchecked preflight code
+- WHEN readiness runs on the host
+- THEN it uses an enforced container with disposable caches and reports, and removes its owned resources even on interruption
+- AND a failed manifest or devcontainer bypass blocks preflight before execution
+
+#### Scenario: Generic parser is unavailable
+- GIVEN the image lacks a general YAML parser
+- WHEN the supported manifest reference checks run
+- THEN they use the documented bounded contract, reject unsupported syntax, and do not install a parser or claim full upstream schema validation
+
+#### Scenario: SIGTERM cleans up standalone readiness resources
+- GIVEN standalone readiness has started an owned preflight process and resources
+- WHEN it receives SIGTERM
+- THEN it performs bounded cancellation and removes only resources owned by that run before exiting
+
+#### Scenario: Timed-out Droid version probe leaves no container
+- GIVEN the configured Droid binary hangs during `--version`
+- WHEN readiness times out or is cancelled
+- THEN it terminates and removes the specifically named probe container within a bounded cleanup period
+
+### Requirement: Protected Credential and Authority Checks
+Online readiness SHALL verify the effective execution identity, repository write/PR access, required project admission, and downstream CI capability without exposing credential values. Secret-name existence SHALL not prove a valid Factory key. Missing access SHALL block the mode that requires it.
+
+#### Scenario: Secret exists but key has not been tested
+- GIVEN GitHub lists FACTORY_API_KEY but no authenticated model check has been authorized
+- WHEN readiness runs
+- THEN it reports secret presence separately from unverified key validity and does not launch a model request
+
+#### Scenario: Effective token cannot operate the configured board
+- GIVEN Project #4 is required but the effective token lacks its access
+- WHEN online readiness checks admission
+- THEN it reports the board permission blocker without adding an item or changing the board
+
+### Requirement: Delivery Readiness Evidence
+Online readiness SHALL inspect actual branch protection, relevant workflow enablement/triggers, forge token capabilities, and recent verifiable review evidence. It SHALL distinguish ready configuration from a successful end-to-end delivery and SHALL not require enabling GitHub's queued auto-merge setting when an exact-head protected immediate merge is supported.
+
+#### Scenario: Auto-merge repository setting is disabled
+- GIVEN queued auto-merge is disabled but protected immediate PR merging is permitted
+- WHEN delivery prerequisites are checked
+- THEN the report evaluates immediate protected delivery and does not change repository settings
+
+#### Scenario: Review run is green but skipped
+- GIVEN a review job succeeded without a current-head published code/security result
+- WHEN review evidence is assessed
+- THEN the report does not count it as an exercised automatic review
+
+#### Scenario: Destination cannot be atomically pinned
+- GIVEN the GitHub merge adapter can pin only the PR head
+- WHEN online delivery readiness runs
+- THEN it reports a required atomic-destination blocker independently of branch protection and queued auto-merge settings
+
+### Requirement: Explicit Authenticated Smoke Check
+A Factory-key smoke request SHALL run only when explicitly requested, perform no tool or repository mutation, and report its result separately from delivery readiness. The report SHALL contain no key values, prompts containing secrets, issue body dumps, or raw credential-bearing logs.
+
+#### Scenario: Opt-in key validation
+- GIVEN a user explicitly authorizes the authenticated smoke check
+- WHEN the read-only model request completes
+- THEN its success or failure is recorded without exposing the key and without claiming that delivery has been validated
+
+#### Scenario: Smoke fixture fails when either forge token is present
+- GIVEN a real-container worker smoke fixture receives `GH_TOKEN` or `GITHUB_TOKEN`
+- WHEN the credential-isolation assertions run
+- THEN either token independently makes the fixture fail before successful worker output is written

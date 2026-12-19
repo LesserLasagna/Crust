@@ -1,11 +1,11 @@
 # Stage: Implement
 
-Implement the work item on a dedicated feature branch created from `main`.
+Implement the assigned work item in the controller's disposable checkout.
 
 ## Rules
 - Spec-first rule: never write or modify implementation code before the corresponding OpenSpec capability spec or active change delta exists and passes `scripts/check-spec-first cross-specs`.
-- Admission check: verify `scripts/factory-intake <change-name>` passes before
-  writing implementation code; never implement an unvalidated work item.
+- The controller has verified `scripts/factory-intake <change-name>` before
+  launch. Read the admitted artifacts before writing implementation code.
 - Follow the approved OpenSpec change artifacts (`openspec/changes/`), living
   capabilities (`openspec/specs/`), `openapi/crust-api.yaml`, `docs/specs/`, and
   work-item criteria in this default **7-step Core+CLI-first order** (skipping
@@ -30,6 +30,7 @@ Implement the work item on a dedicated feature branch created from `main`.
   indexing/slicing `[i]` in non-test code; document every public item).
 - Write thorough unit/integration tests so `scripts/in-container just gate`
   passes with zero warnings and >=90% line coverage.
-- Commit atomically using Conventional Commits (`type(scope): subject`) with
-  NO AI attribution trailers.
-- Report the branch name, commit SHA, modified files, and full gate output.
+- Complete each implemented task in the assigned change's `tasks.md`.
+- Return the exact assigned head and modified files in `<checkout>/.factory/result.json`.
+  The controller adopts files, commits with its configured Git identity, and
+  runs the full gate. A worker exit or a claimed gate result cannot advance a stage.
