@@ -5,8 +5,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -94,6 +96,9 @@ elif args[:2] == ['pr','view']:
         # A separately authorized merge lands between evidence and the final readback.
         subprocess.run(['git','--git-dir',str(root/'remote.git'),'update-ref',
                         'refs/heads/main',pr['headRefOid']],check=True)
+        if (root/'delete-merged-branch').exists():
+            subprocess.run(['git','--git-dir',str(root/'remote.git'),'update-ref','-d',
+                            'refs/heads/'+pr['headRefName']],check=True)
         pr.update(state='MERGED',mergedAt='2026-12-17T00:00:00Z',mergeCommit={'oid':pr['headRefOid']})
         with (root/'forge-calls.jsonl').open('a') as stream:
             stream.write(json.dumps(['pr','merge',str(pr['number']),'--squash','--match-head-commit',
@@ -125,6 +130,18 @@ elif args[:2] == ['pr','view']:
     if final_read and (root/'retarget-after-final-read').exists():
         # The race: the stored target flips only after the verified readback was served.
         pr['baseRefName'] = 'release'
+elif args[:2] == ['pr','merge']:
+    pr = next(pr for pr in state['prs'] if pr['number'] == int(args[2]))
+    if (root/'deny-merge').exists() or (root/'deny-metadata').exists() and pr['headRefName'].startswith('meta/'): sys.exit(1)
+    expected = args[args.index('--match-head-commit')+1]
+    if expected != pr['headRefOid']: sys.exit(1)
+    base_before = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),'rev-parse','main'],text=True).strip()
+    subprocess.run(['git','--git-dir',str(root/'remote.git'),'update-ref',
+                    'refs/heads/main',expected],check=True)
+    if (root/'delete-merged-branch').exists():
+        subprocess.run(['git','--git-dir',str(root/'remote.git'),'update-ref','-d',
+                        'refs/heads/'+pr['headRefName']],check=True)
+    pr.update(state='MERGED',mergedAt='2026-12-16T00:00:00Z',mergeCommit={'oid':expected},baseRefOid=base_before)
 elif args[:2] == ['issue','close']:
     state['closed'] = True
 elif args[:3] == ['auth','setup-git']:
@@ -247,8 +264,9 @@ for pr in state['prs']:
                       mergeCommit={'oid': subprocess.check_output(
                           ['git','--git-dir',str(root/'remote.git'),'rev-parse','main'],
                           text=True).strip()})
-    pr['baseRefOid'] = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),
-                                               'rev-parse','main'],text=True).strip()
+        else:
+            pr['baseRefOid'] = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),
+                                                       'rev-parse','main'],text=True).strip()
 """)
         source = source.replace(
             "value = state['comments']",
@@ -338,6 +356,8 @@ if args[0] == 'push' and any(a.endswith(':refs/heads/main') for a in args):
         subprocess.run([real,'--git-dir',str(root/'remote.git'),'update-ref','refs/heads/main',moved],
                        check=True, timeout=30)
         (root/'move-main-before-atomic-push').unlink()
+    if (root/'deny-atomic-push').exists():
+        sys.exit(1)
     if (root/'deny-metadata').exists():
         second = subprocess.run([real,'rev-parse',sha+'^2'],capture_output=True,text=True,timeout=30)
         meta = subprocess.run([real,'--git-dir',str(root/'remote.git'),'rev-parse',
@@ -1178,6 +1198,171 @@ os.execv(real,[real,*args])
         self.assertTrue(any(f'"reason": "{reason}"' in body
                             and f'"stage": "{next_stage}"' in body for body in patches))
 
+    def rejects_recovered_merge_whose_head_advanced_after_verification(self):
+        (self.directory / "deny-atomic-push").touch()
+        first = self.controller()
+        self.assertNotEqual(first.returncode, 0)
+        self.assertIn("atomic", first.stderr)
+        branch = "feat/issue-1001-issue-1001"
+        self.push_branch_change(branch, branch, "UNVERIFIED.txt", "unverified change\n")
+        advanced = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", branch], text=True, timeout=30).strip()
+        state_path = self.directory / "forge-state.json"
+        state = json.loads(state_path.read_text())
+        impl_pr = state["prs"][0]
+        base_before = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", "main"], text=True, timeout=30).strip()
+        subprocess.run(["git", "--git-dir", str(self.remote), "update-ref", "refs/heads/main", advanced],
+                       check=True, timeout=30)
+        impl_pr.update(state="MERGED", mergedAt="2026-12-16T00:00:00Z",
+                       headRefOid=advanced, mergeCommit={"oid": advanced}, baseRefOid=base_before)
+        state_path.write_text(json.dumps(state))
+        (self.directory / "deny-atomic-push").unlink()
+        resumed = self.controller()
+        self.assertNotEqual(resumed.returncode, 0)
+        self.assertIn("unverified", resumed.stderr.lower())
+        self.assertFalse(json.loads(state_path.read_text()).get("closed", False))
+
+    def rejects_recovered_metadata_merge_whose_head_advanced_after_verification(self):
+        (self.directory / "deny-atomic-push").touch()
+        first = self.controller()
+        self.assertNotEqual(first.returncode, 0)
+        self.assertIn("atomic", first.stderr)
+        state_path = self.directory / "forge-state.json"
+        state = json.loads(state_path.read_text())
+        impl_pr = state["prs"][0]
+        subprocess.run(
+            [str(self.forge), "pr", "merge", str(impl_pr["number"]), "--squash",
+             "--match-head-commit", impl_pr["headRefOid"], "--subject", "Verified implementation merge"],
+            env=self.env, check=True, capture_output=True, text=True, timeout=10)
+        second = self.controller()
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn("atomic", second.stderr)
+        meta_branch = "meta/issue-1001-issue-1001"
+        self.push_branch_change(meta_branch, meta_branch, "UNVERIFIED-META.txt", "extra\n")
+        advanced = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", meta_branch], text=True, timeout=30).strip()
+        state = json.loads(state_path.read_text())
+        meta_pr = next(pr for pr in state["prs"] if pr["headRefName"] == meta_branch)
+        base_before = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", "main"], text=True, timeout=30).strip()
+        subprocess.run(["git", "--git-dir", str(self.remote), "update-ref", "refs/heads/main", advanced],
+                       check=True, timeout=30)
+        meta_pr.update(state="MERGED", mergedAt="2026-12-16T00:00:00Z",
+                       headRefOid=advanced, mergeCommit={"oid": advanced}, baseRefOid=base_before)
+        state_path.write_text(json.dumps(state))
+        (self.directory / "deny-atomic-push").unlink()
+        resumed = self.controller()
+        self.assertNotEqual(resumed.returncode, 0)
+        self.assertIn("unverified", resumed.stderr.lower())
+        self.assertFalse(json.loads(state_path.read_text()).get("closed", False))
+
+    def recovers_squash_merged_pr_when_implementation_branch_was_deleted(self):
+        (self.directory / "externally-merge-at-final-read").touch()
+        (self.directory / "delete-merged-branch").touch()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
+        branch = "feat/issue-1001-issue-1001"
+        ref_check = subprocess.run(
+            ["git", "--git-dir", str(self.remote), "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"],
+            timeout=30)
+        self.assertNotEqual(ref_check.returncode, 0, "deleted squash-merged branch was recreated on origin")
+        impl_head = state["prs"][0]["headRefOid"]
+        self.assertIn(f'"head": "{impl_head}"', state["comments"][0]["body"])
+
+    def rejects_closeout_when_another_repository_issue_fails_label_audit(self):
+        (self.directory / "noncompliant-second-issue").touch()
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("audit-labels", result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        (self.directory / "noncompliant-second-issue").unlink()
+        retried = self.controller()
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+
+    def requires_feature_pipeline_tests_for_unicode_factory_script_paths(self):
+        self.push_branch_change("feat/issue-1001-issue-1001", "main",
+                                "scripts/tests/café.py", "VALUE = 1\n")
+        (self.directory / "failing-pipeline-tests").touch()
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("feature-specific", result.stderr)
+        self.assertEqual(self.merge_calls(), [])
+        (self.directory / "failing-pipeline-tests").unlink()
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def cleans_owned_validation_containers_on_sigterm_in_factory_delivery(self):
+        result = self.controller()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        verified_main = self.directory / "verified-main"
+        subprocess.run(["git", "clone", "-q", "--branch", "main", str(self.remote), str(verified_main)],
+                       check=True, timeout=30)
+        pidfile = self.directory / "openspec-sigterm.pid"
+        docker_calls = self.directory / "delivery-docker-calls.jsonl"
+        fake_docker = self.directory / "fake-docker-sigterm"
+        removed_flag = self.directory / "delivery-docker-removed"
+        fake_docker.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sys, time\n"
+            "args = sys.argv[1:]\n"
+            f"with pathlib.Path({str(docker_calls)!r}).open('a') as s: s.write(json.dumps(args) + '\\n')\n"
+            f"removed = pathlib.Path({str(removed_flag)!r})\n"
+            "if args[:1] == ['ps']:\n"
+            "    if not removed.exists():\n"
+            "        print('0123456789ab')\n"
+            "elif args[:1] == ['rm']:\n"
+            "    removed.touch()\n"
+            "    sys.exit(0)\n"
+            "else:\n"
+            f"    pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()))\n"
+            "    time.sleep(30)\n"
+        )
+        fake_docker.chmod(0o755)
+        shim_bin = self.directory / "shim-bin"
+        shim_bin.mkdir()
+        for tool in ("git", "sh", "bash", "env", "id", "python3", "mktemp", "dirname", "basename",
+                     "pwd", "cat", "rm", "tr", "head", "cut", "sed", "grep", "awk"):
+            found = shutil.which(tool)
+            if found:
+                (shim_bin / tool).symlink_to(found)
+        (shim_bin / "docker").symlink_to(fake_docker)
+        env = {**self.env, "FACTORY_DOCKER_BIN": str(fake_docker),
+               "FACTORY_GH_BIN": str(self.forge), "PATH": str(shim_bin)}
+        env.pop("RDC_OWNER", None)
+        env.pop("FACTORY_OPENSPEC_BIN", None)
+        process = subprocess.Popen(
+            [sys.executable, "-B", str(ROOT / "scripts/factory-delivery"), "done",
+             "--tree", str(verified_main), "--repo", "LesserLasagna/Crust",
+             "--issue", "1001", "--slug", "issue-1001"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
+        )
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        deadline = time.monotonic() + 10
+        while not pidfile.exists() and time.monotonic() < deadline:
+            if process.poll() is not None:
+                out, err = process.communicate(timeout=5)
+                self.fail(f"factory-delivery exited early ({process.returncode}): {out}{err}")
+            time.sleep(0.02)
+        self.assertTrue(pidfile.exists(), "docker validation backend did not start in time")
+        child_pid = int(pidfile.read_text())
+        process.send_signal(signal.SIGTERM)
+        out, err = process.communicate(timeout=15)
+        self.assertEqual(process.returncode, 128 + signal.SIGTERM, out + err)
+        deadline = time.monotonic() + 5
+        while Path(f"/proc/{child_pid}").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(Path(f"/proc/{child_pid}").exists())
+        recorded = list(map(json.loads, docker_calls.read_text().splitlines()))
+        self.assertTrue(any(call == ["rm", "--force", "0123456789ab"] for call in recorded),
+                        f"expected owned container cleanup in {recorded}")
+
+
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryDeliveryTests(name) for name in
                              ("recovers_two_separately_merged_prs_before_closing_the_issue",
@@ -1221,4 +1406,10 @@ def load_tests(loader, tests, pattern):
                               "rejects_done_when_terminal_pr_ownership_is_ambiguous",
                               "resumes_pushed_implementation_without_relaunching_its_worker",
                               "resumes_pushed_spec_without_relaunching_its_worker",
-                              "recovers_the_persisted_revision_reason"))
+                              "recovers_the_persisted_revision_reason",
+                              "rejects_recovered_merge_whose_head_advanced_after_verification",
+                              "rejects_recovered_metadata_merge_whose_head_advanced_after_verification",
+                              "recovers_squash_merged_pr_when_implementation_branch_was_deleted",
+                              "rejects_closeout_when_another_repository_issue_fails_label_audit",
+                              "requires_feature_pipeline_tests_for_unicode_factory_script_paths",
+                              "cleans_owned_validation_containers_on_sigterm_in_factory_delivery"))

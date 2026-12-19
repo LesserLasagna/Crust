@@ -49,7 +49,12 @@ elif args[:2] == ['api','repos/LesserLasagna/Crust']:
     value = {'permissions':{'push':True}, 'allow_squash_merge':True}
     if '--include' in args: print('HTTP/2.0 200 OK\\nX-OAuth-Scopes: repo, workflow, project\\n')
 elif args[:2] == ['issue','list']:
-    value = [{'number':1001, 'labels':state['labels'],\n              'state':'CLOSED' if state.get('closed') else 'OPEN'}]
+    labels = state['labels']
+    if (root/'fail-audit-labels').exists():
+        labels = [label for label in labels if label['name'] not in ('type: feature','area: core','P2')]
+    value = [{'number':1001, 'labels':labels,\n              'state':'CLOSED' if state.get('closed') else 'OPEN'}]
+    if (root/'noncompliant-second-issue').exists():
+        value.append({'number':1002, 'labels':[{'name':'type: bug'}], 'state':'OPEN'})
 elif args[:2] == ['issue','view']:
     labels = state['labels']
     if (root/'fail-audit-labels').exists():
@@ -91,14 +96,18 @@ elif args[:2] == ['project','item-add']:
     state['items'].append({'content':{'url':args[args.index('--url')+1]}})
 elif args[:2] == ['auth','token']:
     if (root/'fail-auth-token').exists(): sys.exit(1)
-    path.write_text(json.dumps(state))
+    tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+    tmp.write_text(json.dumps(state))
+    tmp.replace(path)
     print('gh-stored-token')
     sys.exit(0)
 elif args[:3] == ['auth','setup-git']:
     pass
 else:
     sys.exit(1)
-path.write_text(json.dumps(state))
+tmp = path.with_name(f'{path.name}.{os.getpid()}.tmp')
+tmp.write_text(json.dumps(state))
+tmp.replace(path)
 if '--jq' in args:
     result = subprocess.run(['jq','-r',args[args.index('--jq')+1]],
                             input=json.dumps(value), text=True, capture_output=True)
@@ -428,6 +437,84 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
 
 
 
+    def pauses_cleanly_on_worker_quota_and_preserves_crash_exit(self):
+        from factorylib.worker import extract_quota_pause_reason
+        self.assertEqual(
+            extract_quota_pause_reason(
+                "sample resets in 99h\n"
+                'Error during droid execution: 402 {"detail":"You\'ve reached your 5-hour standard usage limit '
+                '(resets in 2h 18min) and your Extra Usage balance is empty.","status":402,"title":"Payment Required"}\n'
+            ),
+            "Paused: Factory Droid quota or rate limit reached (resets in 2h 18min); re-dispatch once quota resets.",
+        )
+        self.assertEqual(
+            extract_quota_pause_reason(
+                "Error during droid execution: 429 Too Many Requests: rate limit exceeded\n"
+            ),
+            "Paused: Factory Droid quota or rate limit reached; re-dispatch once quota resets.",
+        )
+        self.assertIsNone(
+            extract_quota_pause_reason(
+                "Implementing usage limit checks (resets in 99h)\n"
+                "Error during droid execution: unexpected internal failure\n"
+            )
+        )
+        self.assertIsNone(
+            extract_quota_pause_reason("unexpected internal error (context issue #402 mention only)\n")
+        )
+
+        # End-to-end controller pause on HTTP 402: exit 75 by default, exit 0 with FACTORY_NONFATAL_QUOTA=1.
+        original_docker = self.docker.read_text()
+        self.docker.write_text(
+            "#!/bin/sh\n"
+            "case \"$1\" in\n"
+            "  rm|ps|volume) exit 0 ;;\n"
+            "esac\n"
+            "case \" $* \" in\n"
+            "  *' --entrypoint /opt/droid '*) echo 'droid 0.0.0-fixture'; exit 0 ;;\n"
+            "  *' image inspect '*) exit 0 ;;\n"
+            "esac\n"
+            "if [ -f \"$(dirname \"$0\")/crash-mode\" ]; then\n"
+            "  printf 'Error during droid execution: unexpected internal failure\\n' >&2\n"
+            "  exit 1\n"
+            "fi\n"
+            "printf 'sample resets in 99h\\n'\n"
+            "printf 'Error during droid execution: 402 {\"detail\":\"5-hour standard usage limit (resets in 2h 18min)\",\"status\":402}\\n' >&2\n"
+            "exit 1\n"
+        )
+        self.docker.chmod(0o755)
+        crash_flag = self.docker.parent / "crash-mode"
+        try:
+            summary = self.directory / "step-summary.md"
+            self.env["FACTORY_NONFATAL_QUOTA"] = "0"
+            default_res = self.controller()
+            self.assertEqual(default_res.returncode, 75, default_res.stdout + default_res.stderr)
+            self.assertIn("::warning::Paused: Factory Droid quota or rate limit reached (resets in 2h 18min)",
+                          default_res.stdout)
+            state = json.loads((self.directory / "forge-state.json").read_text())
+            self.assertIn({"name": "stage:blocked"}, state["labels"])
+            # Reset to open triage and verify non-fatal quota mode exits 0 and writes step summary.
+            (self.directory / "forge-state.json").write_text(
+                json.dumps({"labels": [{"name": "feature-pipeline"}], "comments": [], "items": []}))
+            self.env["FACTORY_NONFATAL_QUOTA"] = "1"
+            self.env["GITHUB_STEP_SUMMARY"] = str(summary)
+            nonfatal = self.controller()
+            self.assertEqual(nonfatal.returncode, 0, nonfatal.stdout + nonfatal.stderr)
+            self.assertIn("Droid pipeline paused (quota / rate limit)", summary.read_text())
+            self.assertIn("resets in 2h 18min", summary.read_text())
+            # Non-quota crash still exits 1 even when FACTORY_NONFATAL_QUOTA=1.
+            (self.directory / "forge-state.json").write_text(
+                json.dumps({"labels": [{"name": "feature-pipeline"}], "comments": [], "items": []}))
+            crash_flag.write_text("1")
+            crash_res = self.controller()
+            self.assertEqual(crash_res.returncode, 1, crash_res.stdout + crash_res.stderr)
+        finally:
+            crash_flag.unlink(missing_ok=True)
+            self.env.pop("FACTORY_NONFATAL_QUOTA", None)
+            self.env.pop("GITHUB_STEP_SUMMARY", None)
+            self.docker.write_text(original_docker)
+            self.docker.chmod(0o755)
+
     def rejects_checkpoint_authority_revoked_between_readbacks(self):
         prefix = "<!-- crust-factory-checkpoint:v1 issue=1001 stage=triage slug=issue-1001 wi=WI-1001 -->"
         (self.directory / "forge-state.json").write_text(json.dumps({
@@ -443,9 +530,78 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
         self.assertEqual(sum("/collaborators/maintainer/permission" in call[1]
                              for call in calls if call[0] == "api"), 2)
 
+    def adopts_file_to_directory_and_directory_to_file_refactors(self):
+        from factorylib.process import Budget
+        from factorylib.worker import execute_worker
+
+        for direction in ("file-to-dir", "dir-to-file"):
+            with self.subTest(direction=direction):
+                work = self.directory / f"refactor-{direction}"
+                subprocess.run(["git", "clone", "-q", str(self.tree), str(work)], check=True, timeout=30)
+                if direction == "file-to-dir":
+                    (work / "pkg").mkdir(parents=True, exist_ok=True)
+                    (work / "pkg/mod.rs").write_text("pub fn old() {}\n")
+                else:
+                    (work / "pkg/mod").mkdir(parents=True, exist_ok=True)
+                    (work / "pkg/mod/sub.rs").write_text("pub fn nested() {}\n")
+                subprocess.run(["git", "-C", str(work), "add", "-A"], check=True, timeout=30)
+                tree = subprocess.check_output(["git", "-C", str(work), "write-tree"], text=True, timeout=30).strip()
+                parent = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True, timeout=30).strip()
+                commit_body = (f"tree {tree}\nparent {parent}\nauthor Fixture <fixture@example.test> 0 +0000\n"
+                               "committer Fixture <fixture@example.test> 0 +0000\n\nrefactor base\n")
+                head = subprocess.check_output(
+                    ["git", "-C", str(work), "hash-object", "-t", "commit", "-w", "--stdin"],
+                    input=commit_body, text=True, timeout=30).strip()
+                subprocess.run(["git", "-C", str(work), "reset", "--hard", "-q", head], check=True, timeout=30)
+
+                fake_docker = self.directory / f"docker-{direction}"
+                fake_docker.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, pathlib, shutil, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "if args and args[0] in ('ps', 'rm'): sys.exit(0)\n"
+                    "mount = next(a for a in args if ',target=/work' in a)\n"
+                    "checkout = pathlib.Path(mount.split('source=', 1)[1].split(',', 1)[0])\n"
+                    "ctx = json.loads((checkout / '.factory/context.json').read_text())\n"
+                    f"direction = {direction!r}\n"
+                    "if direction == 'file-to-dir':\n"
+                    "    (checkout / 'pkg/mod.rs').unlink()\n"
+                    "    (checkout / 'pkg/mod.rs').mkdir()\n"
+                    "    (checkout / 'pkg/mod.rs/sub.rs').write_text('pub fn sub() {}\\n')\n"
+                    "    files = ['pkg/mod.rs', 'pkg/mod.rs/sub.rs']\n"
+                    "else:\n"
+                    "    shutil.rmtree(checkout / 'pkg/mod')\n"
+                    "    (checkout / 'pkg/mod').write_text('pub fn flat() {}\\n')\n"
+                    "    files = ['pkg/mod/sub.rs', 'pkg/mod']\n"
+                    "(checkout / '.factory/result.json').write_text(json.dumps({\n"
+                    "    'version': 1, 'repository': ctx['repository'], 'issue': ctx['issue'],\n"
+                    "    'slug': ctx['slug'], 'head': ctx['head'], 'stage': ctx['stage'],\n"
+                    "    'verdict': 'approve', 'evidence': ['refactored'], 'findings': [],\n"
+                    "    'files': files}))\n"
+                )
+                fake_docker.chmod(0o755)
+                env = {**self.env, "FACTORY_DOCKER_BIN": str(fake_docker)}
+                expected = {"repository": "LesserLasagna/Crust", "issue": 1001,
+                            "slug": "issue-1001", "head": head, "stage": "implement"}
+                issue = {"number": 1001, "title": "Refactor", "body": "Refactor file/dir layout"}
+                with patch.dict(os.environ, env, clear=True):
+                    output = execute_worker(work, expected, issue, "WI-1001",
+                                            budget=Budget(30), contract_root=self.tree)
+                    controller = Controller(self.tree, "LesserLasagna/Crust", 1001)
+                    controller.checkout = work.resolve()
+                    controller.adopt(output)
+                if direction == "file-to-dir":
+                    self.assertTrue((work / "pkg/mod.rs").is_dir())
+                    self.assertEqual((work / "pkg/mod.rs/sub.rs").read_text(), "pub fn sub() {}\n")
+                else:
+                    self.assertTrue((work / "pkg/mod").is_file())
+                    self.assertEqual((work / "pkg/mod").read_text(), "pub fn flat() {}\n")
+
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryControllerTests(name) for name in (
+        "pauses_cleanly_on_worker_quota_and_preserves_crash_exit",
+        "adopts_file_to_directory_and_directory_to_file_refactors",
         "rejects_checkpoint_authority_revoked_between_readbacks",
         "controller_children_reuse_both_inherited_factory_locks",
         "installs_stored_gh_login_in_a_private_git_credential_helper",

@@ -9,19 +9,25 @@ Finish one work item end-to-end before starting another (`board.maxInFlight: 1`)
    `WI-NNN` identity, archive the completed OpenSpec change, and strictly
    validate it. Keep the work item at `handoff` until implementation is merged.
 2. **Verify the committed tip**: merge current `origin/main` into the feature
-   branch when needed, run the feature-specific offline tests and full gate
-   (`gate: PASSED, every step ran`), and obtain exact-head independent scorer
-   evidence. Numeric scores alone do not replace that evidence.
+   branch when needed, run the feature-specific offline tests, full gate
+   (`gate: PASSED, every step ran`), `scripts/build-wasm` when
+   `crust-core`/`crust-app`/`web/` changed, and docs/auto-wiki checks
+   (`scripts/build-wiki` + `scripts/test-build-wiki`) when behavior, tools, or
+   workflows changed, and obtain exact-head independent scorer evidence. Numeric
+   scores alone do not replace that evidence.
 3. **Open Ready by default (`board.prDefaultState: ready`)**: create or reuse a
    non-draft implementation PR referencing the issue without closing it.
    Keep genuinely uncertain work draft and blocked from delivery.
-4. **Obtain independent review (`gates.independent_review`)**: require
-   current-head CI and trusted completed code/security review with executed
-   preflight and review steps. If Droid skips or hits quota, follow the
-   independent Standards and Spec review procedure in
-   [Code review](../../docs/code-review.md#when-droid-is-unavailable-or-skipped).
-   Post its summary on the PR. The controller still requires verifiable trusted
-   review evidence; a fallback comment alone cannot satisfy its delivery guard.
+4. **Obtain independent Droid or Claude Code review (`gates.independent_review`)**:
+   require current-head CI and a completed trusted code/security review on the
+   final PR head with executed preflight and review steps. If Droid skips or
+   fails on usage quota, turn budget, or availability, follow the mandatory
+   read-only **Claude Code** review procedure along Standards and Spec axes in
+   [Code review](../../docs/code-review.md#when-droid-is-unavailable-or-skipped)
+   and post its summary on the PR. A skipped, superseded, or failed run or
+   generic subagent alone is not an approval; the controller still requires
+   verifiable trusted review evidence and a fallback comment alone cannot
+   satisfy its delivery guard.
 5. **Resolve findings and merge implementation**: fix valid findings, rerun
    affected validation, and reply to every review thread under the policy in
    [Code review](../../docs/code-review.md#responding). Wait for current-head

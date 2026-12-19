@@ -1,0 +1,23 @@
+[package]
+name = "crust-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Model Context Protocol (MCP) stdio server delegating through crust-cli."
+publish = false
+
+[lib]
+name = "crust_mcp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "crust-mcp"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
