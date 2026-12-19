@@ -858,6 +858,8 @@ class FactoryBrokerTests(unittest.TestCase):
 
         # Case 4: verify_topology() surfaces sanitized cleanup failure alongside a failed probe.
         def fake_verify_run(argv, *args, **kwargs):
+            if argv[1:3] == ["network", "create"]:
+                return (0, "netid1234567\n")
             if "--name" in argv and argv[argv.index("--name") + 1].startswith("crust-factory-egress-target-"):
                 return (0, "abcdef123456\n")
             if len(argv) >= 2 and argv[1] == "inspect":

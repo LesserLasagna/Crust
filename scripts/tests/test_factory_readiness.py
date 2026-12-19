@@ -83,10 +83,11 @@ if args[:2] == ['rm', '--force']:
 if '--name' in args and args[args.index('--name')+1].startswith('crust-factory-egress-target-'):
     if mode == 'target-fail':
         sys.exit(7)
-    print(fb.register_run_container(root, args))
+    print(fb.register_container(root, args))
     sys.exit(0)
 if '--name' in args and args[args.index('--name')+1].startswith('crust-factory-egress-control-'):
-    if mode == 'control-fail':
+    cname = args[args.index('--name')+1]
+    if mode == 'control-fail' or (mode == 'post-control-fail' and '-post-' in cname):
         sys.exit(6)
     print('egress-control: ok')
     sys.exit(0)
@@ -131,6 +132,8 @@ sys.exit(99)
             python_link.symlink_to(sys.executable)
         saved_path = self.env["PATH"]
         self.env["PATH"] = str(self.bin)
+        calls_path = self.tree / "isolation-docker-calls.log"
+        self.write_fake_docker(calls_path=calls_path)
         try:
             result = self.readiness("--offline")
             checks = self.assert_ready(result)
@@ -139,9 +142,39 @@ sys.exit(99)
             self.assertNotIn("fk-secret-test-value", result.stdout + result.stderr)
             self.assertEqual(json.loads((self.bin / "containers.json").read_text()), {})
             self.assertEqual(json.loads((self.bin / "networks.json").read_text()), {})
+            # Verify positive control (pre + post) and isolated worker probe target the exact same inspected endpoint on distinct networks.
+            invocations = [
+                block.splitlines()
+                for block in calls_path.read_text().split("--\n")
+                if block.strip()
+            ]
+            def flag_values(argv, flag):
+                return [argv[i + 1] for i, item in enumerate(argv) if item == flag and i + 1 < len(argv)]
+            controls = [
+                argv for argv in invocations
+                if any(n.startswith("crust-factory-egress-control-") for n in flag_values(argv, "--name"))
+            ]
+            probes = [
+                argv for argv in invocations
+                if any(n.startswith("crust-factory-broker-probe-") for n in flag_values(argv, "--name"))
+            ]
+            self.assertEqual(len(controls), 2)
+            self.assertEqual(len(probes), 1)
+            expected_endpoint = "PROBE_EGRESS_TARGET=172.17.0.99:18080"
+            for ctrl in controls:
+                self.assertIn(expected_endpoint, flag_values(ctrl, "--env"))
+                ctrl_nets = flag_values(ctrl, "--network")
+                self.assertEqual(len(ctrl_nets), 1)
+                self.assertTrue(ctrl_nets[0].startswith("crust-factory-egress-net-"), ctrl_nets)
+            probe = probes[0]
+            self.assertIn(expected_endpoint, flag_values(probe, "--env"))
+            probe_nets = flag_values(probe, "--network")
+            self.assertEqual(len(probe_nets), 1)
+            self.assertTrue(probe_nets[0].startswith("crust-factory-net-"), probe_nets)
+            self.assertNotEqual(probe_nets[0], flag_values(controls[0], "--network")[0])
             for mode in ("net-fail", "not-internal", "host-exposed", "has-gateway",
                          "create-fail", "start-fail", "target-fail", "inspect-fail",
-                         "control-fail", "probe-fail", "net-rm-fail"):
+                         "control-fail", "post-control-fail", "probe-fail", "net-rm-fail"):
                 with self.subTest(mode=mode):
                     (self.bin / "broker-mode").write_text(mode)
                     failed = self.readiness("--offline")

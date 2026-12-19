@@ -108,6 +108,19 @@ def handle_network_rm(root, args, fail=False):
     return 0
 
 
+def register_container(root, args, networks=None):
+    """Allocate a 12-char container ID and persist name, ownership label, and network attachments."""
+    cname = args[args.index("--name") + 1] if "--name" in args else ""
+    if networks is None:
+        networks = [args[i + 1] for i, a in enumerate(args) if a == "--network" and i + 1 < len(args)]
+    cfile = root / "containers.json"
+    ctrs = load_map(cfile)
+    cid = uuid.uuid4().hex[:12]
+    ctrs[cid] = {"name": cname, "label": label_of(args), "networks": list(networks)}
+    save_map(cfile, ctrs)
+    return cid
+
+
 def handle_broker_create(root, args, fail=False):
     mounts = [args[i + 1] for i, a in enumerate(args) if a == "--mount"]
     state_mount = next((m for m in mounts if "target=/run/factory-broker-state" in m), "")
@@ -116,12 +129,7 @@ def handle_broker_create(root, args, fail=False):
     (root / f"broker-state-{cname}").write_text(state_dir)
     if fail:
         return 1
-    cfile = root / "containers.json"
-    ctrs = load_map(cfile)
-    cid = uuid.uuid4().hex[:12]
-    ctrs[cid] = {"name": cname, "label": label_of(args), "networks": []}
-    save_map(cfile, ctrs)
-    print(cid)
+    print(register_container(root, args, networks=[]))
     return 0
 
 
@@ -139,18 +147,6 @@ def handle_broker_inspect(root, args, fail=False):
         return 1
     print("172.17.0.99")
     return 0
-
-
-def register_run_container(root, args):
-    """Persist a daemon-owned container started via `docker run` with its name, run label, and network."""
-    cname = args[args.index("--name") + 1] if "--name" in args else ""
-    nets = [args[i + 1] for i, a in enumerate(args) if a == "--network" and i + 1 < len(args)]
-    cfile = root / "containers.json"
-    ctrs = load_map(cfile)
-    cid = uuid.uuid4().hex[:12]
-    ctrs[cid] = {"name": cname, "label": label_of(args), "networks": nets}
-    save_map(cfile, ctrs)
-    return cid
 
 
 def list_containers(root, args):

@@ -119,7 +119,7 @@ if args and args[0] == 'start':
 if args and args[0] == 'inspect':
     sys.exit(fb.handle_broker_inspect(root, args))
 if args and args[0] == 'run' and '--name' in args and args[args.index('--name')+1].startswith('crust-factory-egress-target-'):
-    print(fb.register_run_container(root, args))
+    print(fb.register_container(root, args))
     sys.exit(0)
 if args and args[0] == 'run' and '--name' in args and args[args.index('--name')+1].startswith('crust-factory-egress-control-'):
     print('egress-control: ok')
@@ -137,8 +137,7 @@ if args and args[0] == 'rm':
     if owned.exists() and owned.read_text().strip() in targets:
         owned.unlink()
     sys.exit(fb.remove_containers(root, args, fail=(mode == 'cleanup-fail')))
-worker_cid = fb.register_run_container(root, args)
-(root/'worker-container-id').write_text(worker_cid)
+worker_cid = fb.register_container(root, args)
 mounts = [args[i+1] for i,a in enumerate(args) if a == '--mount']
 job = next(m for m in mounts if 'target=/work' in m)
 tree = pathlib.Path(job.split('source=',1)[1].split(',',1)[0])
@@ -364,6 +363,12 @@ if mode == 'leak-duplicate':
                 self.fail("standalone worker did not launch within five seconds")
             time.sleep(0.01)
         pids = json.loads(pidfile.read_text())
+        # Snapshot the daemon-owned worker container ID from the shared fake registry before signalling.
+        active_containers = json.loads((self.directory / "containers.json").read_text())
+        worker_cid = next(
+            cid for cid, info in active_containers.items()
+            if info.get("name", "").startswith("crust-worker-")
+        )
         child.send_signal(signal.SIGINT)
         stdout, stderr = child.communicate(timeout=5)
         self.assertNotEqual(child.returncode, 0, stdout)
@@ -372,7 +377,6 @@ if mode == 'leak-duplicate':
             path = Path(f"/proc/{pid}/stat")
             self.assertTrue(not path.exists() or path.read_text().split(") ", 1)[1][0] == "Z",
                             f"owned process {pid} is still running")
-        worker_cid = (self.directory / "worker-container-id").read_text().strip()
         cleanup_calls = list(map(json.loads, (self.directory / "cleanup-calls.jsonl").read_text().splitlines()))
         self.assertEqual(len(cleanup_calls), 1)
         removed_ids = cleanup_calls[0]["argv"][2:]
@@ -554,7 +558,7 @@ if mode == 'leak-duplicate':
         import socket as sock_mod
         import sys
         sys.path.insert(0, str(ROOT / "scripts"))
-        from factorylib.broker import ALLOWLIST, _host_probe_ips, base_docker_env
+        from factorylib.broker import ALLOWLIST, CONNECT_PROBE_HELPERS, _host_probe_ips, base_docker_env
         docker_bin = shutil.which("docker")
         self.env["FACTORY_DOCKER_BIN"] = docker_bin
         srv = sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM)
@@ -572,8 +576,9 @@ if mode == 'leak-duplicate':
 [ "$FACTORY_API_KEY" != "inference-test-value" ]
 [ ! -e /run/factory-broker/server.key ]
 python3 - <<'PY'
-import json, os, socket, ssl, urllib.parse
+import json, os, socket, ssl, sys, urllib.parse
 from pathlib import Path
+__CONNECT_HELPERS__
 assert os.environ['FACTORY_API_KEY'].startswith('fk-session-')
 for target in __PROBE_TARGETS__:
     try:
@@ -582,38 +587,10 @@ for target in __PROBE_TARGETS__:
         raise SystemExit(f'direct egress to {target!r} unexpectedly succeeded')
     except OSError:
         pass
-def read_head(sock, allow_trailing=False):
-    limit = 8192
-    buf = bytearray()
-    while b'\\r\\n\\r\\n' not in buf:
-        if len(buf) >= limit:
-            return b''
-        chunk = sock.recv(min(512, limit - len(buf)))
-        if not chunk:
-            return b''
-        buf.extend(chunk)
-    end = buf.index(b'\\r\\n\\r\\n') + 4
-    if not allow_trailing and len(buf) > end:
-        return b''
-    return bytes(buf[:end])
-
 proxy = urllib.parse.urlparse(os.environ['HTTPS_PROXY'])
 assert proxy.hostname and proxy.port
-allow_host = '__ALLOW_HOST__'
-crlf = bytes([13, 10])
-s = socket.create_connection((proxy.hostname, proxy.port), timeout=5.0)
-s.settimeout(5.0)
-s.sendall(b'CONNECT example.com:443 HTTP/1.1' + crlf + b'Host: example.com:443' + crlf + crlf)
-assert read_head(s, allow_trailing=True).startswith((b'HTTP/1.1 403', b'HTTP/1.0 403'))
-s.close()
-s = socket.create_connection((proxy.hostname, proxy.port), timeout=5.0)
-s.settimeout(5.0)
-s.sendall(b'CONNECT ' + allow_host.encode() + b':443 HTTP/1.1' + crlf + b'Host: ' + allow_host.encode() + b':443' + crlf + crlf)
-assert read_head(s).startswith((b'HTTP/1.1 200', b'HTTP/1.0 200'))
-ctx = ssl.create_default_context(cafile=os.environ['NODE_EXTRA_CA_CERTS'])
-tls = ctx.wrap_socket(s, server_hostname=allow_host)
-tls.close()
-""".replace("__PROBE_TARGETS__", repr(probe_targets)).replace("__ALLOW_HOST__", allow_host) + """
+verify_broker_connect(proxy.hostname, proxy.port, '__ALLOW_HOST__', os.environ['NODE_EXTRA_CA_CERTS'])
+""".replace("__CONNECT_HELPERS__", CONNECT_PROBE_HELPERS).replace("__PROBE_TARGETS__", repr(probe_targets)).replace("__ALLOW_HOST__", allow_host) + """
 context = json.loads(Path('.factory/context.json').read_text())
 scope = {key:context[key] for key in ('repository','issue','slug','work_item')}
 scope.update(areas=['core'], dependencies=[], risks=['bounded history'])

@@ -35,23 +35,19 @@ READY_MARKER = "ready"
 READY_TIMEOUT_SECONDS = 15.0
 
 EGRESS_TARGET_PORT = 18080
-EGRESS_TARGET_SCRIPT = """import os, socket, time
+EGRESS_TARGET_ENV = "PROBE_EGRESS_TARGET"
+EGRESS_TARGET_SCRIPT = f"""import socket
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(('0.0.0.0', int(os.environ['EGRESS_TARGET_PORT'])))
+srv.bind(('0.0.0.0', {EGRESS_TARGET_PORT}))
 srv.listen(8)
-srv.settimeout(0.5)
-deadline = time.monotonic() + 60.0
-while time.monotonic() < deadline:
-    try:
-        conn, _ = srv.accept()
-        conn.close()
-    except socket.timeout:
-        continue
+while True:
+    conn, _ = srv.accept()
+    conn.close()
 """
 
-EGRESS_CONTROL_SCRIPT = """import os, socket, time
-target = os.environ['CONTROL_EGRESS_TARGET']
+EGRESS_CONTROL_SCRIPT = f"""import os, socket, time
+target = os.environ[{EGRESS_TARGET_ENV!r}]
 ip, port = target.rsplit(':', 1)
 port = int(port)
 deadline = time.monotonic() + 5.0
@@ -65,11 +61,10 @@ while time.monotonic() < deadline:
     except OSError as err:
         last_err = err
         time.sleep(0.05)
-raise SystemExit(f'egress-control failed: {last_err}')
+raise SystemExit(f'egress-control failed: {{last_err}}')
 """
 
-PROBE_SCRIPT = """import errno, os, socket, ssl, sys, urllib.parse
-def read_head(sock, allow_trailing=False):
+CONNECT_PROBE_HELPERS = """def read_head(sock, allow_trailing=False):
     limit = 8192
     buf = bytearray()
     while b'\\r\\n\\r\\n' not in buf:
@@ -84,6 +79,27 @@ def read_head(sock, allow_trailing=False):
         return b''
     return bytes(buf[:end])
 
+def verify_broker_connect(broker_host, broker_port, allow_host, ca_path):
+    sock = socket.create_connection((broker_host, broker_port), timeout=5.0)
+    sock.settimeout(5.0)
+    sock.sendall(b'CONNECT example.com:443 HTTP/1.1\\r\\nHost: example.com:443\\r\\n\\r\\n')
+    resp = read_head(sock, allow_trailing=True)
+    sock.close()
+    if not resp.startswith((b'HTTP/1.1 403', b'HTTP/1.0 403')):
+        sys.exit(5)
+    sock = socket.create_connection((broker_host, broker_port), timeout=5.0)
+    sock.settimeout(5.0)
+    sock.sendall(f'CONNECT {allow_host}:443 HTTP/1.1\\r\\nHost: {allow_host}:443\\r\\n\\r\\n'.encode('ascii'))
+    resp = read_head(sock)
+    if not resp.startswith((b'HTTP/1.1 200', b'HTTP/1.0 200')):
+        sock.close()
+        sys.exit(6)
+    ctx = ssl.create_default_context(cafile=ca_path)
+    tls = ctx.wrap_socket(sock, server_hostname=allow_host)
+    tls.close()
+"""
+
+PROBE_SCRIPT = "import errno, os, socket, ssl, sys, urllib.parse\n" + CONNECT_PROBE_HELPERS + f"""
 token = os.environ.get('FACTORY_API_KEY', '')
 prefix = os.environ.get('PROBE_TOKEN_PREFIX', '')
 if not prefix or not token.startswith(prefix):
@@ -93,10 +109,8 @@ key_path = os.environ.get('PROBE_BROKER_KEY_PATH', '')
 if not ca or not os.path.isfile(ca) or not key_path or os.path.exists(key_path):
     sys.exit(3)
 proxy = urllib.parse.urlparse(os.environ['HTTPS_PROXY'])
-broker_host = proxy.hostname
-broker_port = proxy.port
 allow_host = os.environ['PROBE_ALLOW_HOST']
-egress = os.environ.get('PROBE_EGRESS_TARGET', '')
+egress = os.environ.get({EGRESS_TARGET_ENV!r}, '')
 if not egress or ':' not in egress:
     sys.exit(4)
 egress_ip, egress_port = egress.rsplit(':', 1)
@@ -117,23 +131,7 @@ for item in os.environ.get('PROBE_HOST_TARGETS', '').split(','):
         sys.exit(7)
     except OSError:
         pass
-sock = socket.create_connection((broker_host, broker_port), timeout=5.0)
-sock.settimeout(5.0)
-sock.sendall(b'CONNECT example.com:443 HTTP/1.1\\r\\nHost: example.com:443\\r\\n\\r\\n')
-resp = read_head(sock, allow_trailing=True)
-sock.close()
-if not resp.startswith((b'HTTP/1.1 403', b'HTTP/1.0 403')):
-    sys.exit(5)
-sock = socket.create_connection((broker_host, broker_port), timeout=5.0)
-sock.settimeout(5.0)
-sock.sendall(f'CONNECT {allow_host}:443 HTTP/1.1\\r\\nHost: {allow_host}:443\\r\\n\\r\\n'.encode('ascii'))
-resp = read_head(sock)
-if not resp.startswith((b'HTTP/1.1 200', b'HTTP/1.0 200')):
-    sock.close()
-    sys.exit(6)
-ctx = ssl.create_default_context(cafile=ca)
-tls = ctx.wrap_socket(sock, server_hostname=allow_host)
-tls.close()
+verify_broker_connect(proxy.hostname, proxy.port, allow_host, ca)
 print('broker-isolation: ok')
 """
 
@@ -479,50 +477,63 @@ def verify_topology(image, docker, budget=None, env=None):
             f"{ip}:{host_port}" for ip in _host_probe_ips(docker, clean_env, budget=budget)
         )
         broker.start()
+        # Use a dedicated user-defined non-internal bridge so default-bridge icc=false does not block the control.
+        egress_net = f"crust-factory-egress-net-{owner}"
+        net_code, _ = run(
+            [docker, "network", "create", "--label", f"crust.factory.run={owner}", egress_net],
+            env=clean_env, timeout=15, budget=budget,
+        )
+        if net_code != 0:
+            raise ValueError("controlled external-egress network creation failed")
         target_name = f"crust-factory-egress-target-{owner}"
         target_argv = [
             docker, "run", "-d", "--pull", "never",
             "--name", target_name,
-            "--network", "bridge",
+            "--network", egress_net,
             "--label", f"crust.factory.run={owner}",
             *container_sandbox_args(32, "64m", 1, "/tmp:rw,nosuid,nodev,size=16m,mode=1777"),
-            "--env", f"EGRESS_TARGET_PORT={EGRESS_TARGET_PORT}",
             "--entrypoint", "python3", image, "-B", "-c", EGRESS_TARGET_SCRIPT,
         ]
         target_code, _ = run(target_argv, env=clean_env, timeout=30, budget=budget)
         if target_code != 0:
             raise ValueError("controlled external-egress target failed to start")
-        inspect_code, bridge_ip_raw = run(
-            [docker, "inspect", "-f", "{{.NetworkSettings.Networks.bridge.IPAddress}}", target_name],
+        inspect_code, target_ip_raw = run(
+            [docker, "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", target_name],
             env=clean_env, timeout=15, budget=budget,
         )
-        bridge_ip = bridge_ip_raw.strip()
+        target_ip = target_ip_raw.strip()
         try:
-            ipaddress.ip_address(bridge_ip)
+            ipaddress.ip_address(target_ip)
         except ValueError:
-            bridge_ip = ""
-        if inspect_code != 0 or not bridge_ip:
+            target_ip = ""
+        if inspect_code != 0 or not target_ip:
             raise ValueError("controlled external-egress target address inspection failed")
-        egress_target = f"{bridge_ip}:{EGRESS_TARGET_PORT}"
-        control_argv = [
-            docker, "run", "--rm", "--pull", "never",
-            "--name", f"crust-factory-egress-control-{owner}",
-            "--network", "bridge",
-            "--label", f"crust.factory.run={owner}",
-            *container_sandbox_args(64, "128m", 1, "/tmp:rw,nosuid,nodev,size=32m,mode=1777"),
-            "--env", f"CONTROL_EGRESS_TARGET={egress_target}",
-            "--entrypoint", "python3", image, "-B", "-c", EGRESS_CONTROL_SCRIPT,
-        ]
-        ctrl_code, ctrl_output = run(control_argv, env=clean_env, timeout=30, budget=budget)
-        if ctrl_code != 0 or "egress-control: ok" not in ctrl_output.splitlines():
-            raise ValueError("controlled external-egress reachability control failed outside worker network")
+        egress_env_args = ["--env", f"{EGRESS_TARGET_ENV}={target_ip}:{EGRESS_TARGET_PORT}"]
+
+        def assert_egress_control(phase):
+            control_argv = [
+                docker, "run", "--rm", "--pull", "never",
+                "--name", f"crust-factory-egress-control-{phase}-{owner}",
+                "--network", egress_net,
+                "--label", f"crust.factory.run={owner}",
+                *container_sandbox_args(64, "128m", 1, "/tmp:rw,nosuid,nodev,size=32m,mode=1777"),
+                *egress_env_args,
+                "--entrypoint", "python3", image, "-B", "-c", EGRESS_CONTROL_SCRIPT,
+            ]
+            ctrl_code, ctrl_output = run(control_argv, env=clean_env, timeout=30, budget=budget)
+            if ctrl_code != 0 or "egress-control: ok" not in ctrl_output.splitlines():
+                raise ValueError(
+                    f"controlled external-egress reachability control ({phase}) failed outside worker network"
+                )
+
+        assert_egress_control("pre")
         probe_env = {**clean_env, **broker.worker_env_overlay()}
         argv = [
             docker, "run", "--rm", "--pull", "never",
             "--name", probe_name,
             *container_sandbox_args(128, "256m", 1, "/tmp:rw,nosuid,nodev,size=64m,mode=1777"),
             "--env", f"PROBE_ALLOW_HOST={ALLOWLIST[0]}",
-            "--env", f"PROBE_EGRESS_TARGET={egress_target}",
+            *egress_env_args,
             "--env", f"PROBE_HOST_TARGETS={host_targets}",
             "--env", f"PROBE_TOKEN_PREFIX={SESSION_TOKEN_PREFIX}",
             "--env", f"PROBE_BROKER_KEY_PATH={BROKER_KEY_TARGET}",
@@ -534,6 +545,8 @@ def verify_topology(image, docker, budget=None, env=None):
             raise ValueError("probe output contained synthetic upstream sentinel")
         if code != 0 or "broker-isolation: ok" not in output.splitlines():
             raise ValueError("worker inference isolation topology probe failed")
+        # Confirm target stayed alive and accepting connections throughout the negative worker check.
+        assert_egress_control("post")
         passed = True
     except (ValueError, OSError, subprocess.TimeoutExpired) as err:
         probe_error = err
