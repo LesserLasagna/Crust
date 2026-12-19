@@ -9,9 +9,12 @@ Finish one work item end-to-end before starting another (`board.maxInFlight: 1`)
    `WI-NNN` identity, archive the completed OpenSpec change, and strictly
    validate it. Keep the work item at `handoff` until implementation is merged.
 2. **Verify the committed tip**: merge current `origin/main` into the feature
-   branch when needed, run the feature-specific offline tests and full gate
-   (`gate: PASSED, every step ran`), and obtain exact-head independent scorer
-   evidence. Numeric scores alone do not replace that evidence.
+   branch when needed, run the feature-specific offline tests, full gate
+   (`gate: PASSED, every step ran`), `scripts/build-wasm` when
+   `crust-core`/`crust-app`/`web/` changed, and docs/auto-wiki checks
+   (`scripts/build-wiki` + `scripts/test-build-wiki`) when behavior, tools, or
+   workflows changed, and obtain exact-head independent scorer evidence. Numeric
+   scores alone do not replace that evidence.
 3. **Open Ready by default (`board.prDefaultState: ready`)**: create or reuse a
    non-draft implementation PR referencing the issue without closing it.
    Keep genuinely uncertain work draft and blocked from delivery.

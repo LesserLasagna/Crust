@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Compute deterministic release metadata for GitHub Actions release builds.
+#
+# Environment:
+#   GITHUB_REF_TYPE      "branch" or "tag"
+#   GITHUB_REF_NAME      "main" (for branch) or "v<workspace_version>" (for tag)
+#   GITHUB_RUN_NUMBER    Numeric workflow run number (required for branch=main)
+#   GITHUB_SHA           Commit SHA from Actions (falls back to local HEAD)
+#
+# Stdout output:
+#   tag, mode, cliff_args
+set -euo pipefail
+
+die() {
+  printf 'release-meta: %s\n' "$*" >&2
+  exit 1
+}
+
+if [ "$#" -gt 0 ]; then
+  die "unknown argument: $1"
+fi
+
+cargo_toml="Cargo.toml"
+[ -f "$cargo_toml" ] || die "Cargo.toml not found in working directory"
+
+version=$(
+  python3 - "$cargo_toml" <<'PY'
+import sys
+import tomllib
+from pathlib import Path
+
+data = tomllib.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+version = data.get("workspace", {}).get("package", {}).get("version")
+if not isinstance(version, str) or not version:
+    raise SystemExit("missing [workspace.package].version in Cargo.toml")
+print(version)
+PY
+) || exit 1
+
+semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+[[ $version =~ $semver ]] || die "unsupported workspace version '$version'"
+
+ref_type=${GITHUB_REF_TYPE:-}
+ref_name=${GITHUB_REF_NAME:-}
+
+case "$ref_type" in
+  branch)
+    [ "$ref_name" = "main" ] || die "branch releases require GITHUB_REF_NAME=main (got '$ref_name')"
+    run_number=${GITHUB_RUN_NUMBER:-}
+    [[ $run_number =~ ^[0-9]+$ ]] || die "GITHUB_RUN_NUMBER must be numeric (got '$run_number')"
+    raw_sha=${GITHUB_SHA:-}
+    if [ -z "$raw_sha" ]; then
+      raw_sha=$(git rev-parse --short=7 HEAD) || die "failed to resolve HEAD commit SHA"
+    fi
+    [[ $raw_sha =~ ^[0-9a-fA-F]{7,40}$ ]] || die "commit SHA must be 7..40 hex chars (got '$raw_sha')"
+    short_sha=${raw_sha:0:7}
+    short_sha=${short_sha,,}
+    base_version=${version%%+*}
+    if [[ $base_version == *-* ]]; then
+      tag="v${base_version}.main.${run_number}.g${short_sha}"
+    else
+      tag="v${base_version}-main.${run_number}.g${short_sha}"
+    fi
+    mode="publish"
+    cliff_args="--tag ${tag} --unreleased --strip header --output .reports/RELEASE_NOTES.md"
+    ;;
+  tag)
+    if [[ $ref_name == *-main.* || $ref_name == *.main.* ]]; then
+      die "automated CD tags cannot trigger tag draft releases: '$ref_name'"
+    fi
+    expected="v${version}"
+    [ "$ref_name" = "$expected" ] || die "release tag '$ref_name' must match workspace version '$expected'"
+    git merge-base --is-ancestor HEAD origin/main ||
+      die "tag commit HEAD is not an ancestor of origin/main"
+    tag="$ref_name"
+    mode="draft"
+    cliff_args='--latest --ignore-tags .*[-.]main\. --strip header --output .reports/RELEASE_NOTES.md'
+    ;;
+  *)
+    die "unsupported GITHUB_REF_TYPE: '$ref_type'"
+    ;;
+esac
+
+printf 'tag=%s\nmode=%s\ncliff_args=%s\n' "$tag" "$mode" "$cliff_args"

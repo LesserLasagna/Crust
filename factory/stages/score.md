@@ -6,7 +6,10 @@ Evaluate the `implement` stage output against every scorer in
 ## Procedure
 1. Read `<checkout>/.factory/context.json`, inspect its `base..head` diff, and read the
    affected requirements and files. The controller supplies verified exact-head
-   gate evidence; the scorer cannot create or replace that record.
+   gate evidence (`scripts/in-container just gate`,
+   `scripts/openspec validate --all --strict --no-interactive`, and when
+   applicable `scripts/build-wasm` and `scripts/test-build-wiki`); the scorer
+   cannot create or replace that record.
 2. Evaluate only the assigned scorer rubric. Each scorer gets a separate
    disposable checkout and inference context.
 3. Return a strict result with the assigned identity, scorer, verdict, finite

@@ -1,15 +1,24 @@
 //! System image clipboard abstraction backed by bounded [`arboard`] / Wayland reads
 //! with a headless no-op fallback.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::borrow::Cow;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Read;
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::{Command, Stdio};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
 use arboard::{Clipboard, Error as ArboardError, ImageData};
-use crust_core::{Canvas, SelectionBuffer, SelectionRect};
+use crust_core::SelectionBuffer;
+#[cfg(not(target_arch = "wasm32"))]
+use crust_core::{Canvas, SelectionRect};
 
 /// Maximum width or height accepted from the OS image clipboard (`16,384 px`).
 pub const MAX_CLIPBOARD_DIM: u32 = 16_384;
@@ -20,6 +29,7 @@ pub const MAX_CANVAS_RGBA_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum encoded PNG payload size (`32 MiB`) buffered from an external clipboard stream.
 pub const MAX_CLIPBOARD_PNG_BYTES: usize = 32 * 1024 * 1024;
 
+#[cfg(not(target_arch = "wasm32"))]
 const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Abstraction over an RGBA8 image clipboard (OS clipboard in desktop builds, fake/no-op in tests).
@@ -64,11 +74,13 @@ impl ImageClipboard for NoopClipboard {
 
 /// OS system clipboard backed by [`arboard::Clipboard`] and bounded Wayland reads,
 /// lazily initialized and kept alive so clipboard ownership persists across pastes.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct ArboardClipboard {
     inner: Option<Clipboard>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl std::fmt::Debug for ArboardClipboard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ArboardClipboard")
@@ -77,6 +89,7 @@ impl std::fmt::Debug for ArboardClipboard {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ArboardClipboard {
     fn clipboard_mut(&mut self) -> Result<&mut Clipboard, String> {
         if self.inner.is_none() {
@@ -89,6 +102,7 @@ impl ArboardClipboard {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ImageClipboard for ArboardClipboard {
     fn get_image(&mut self) -> Result<Option<SelectionBuffer>, String> {
         if should_use_bounded_wayland_paste() {
@@ -144,6 +158,7 @@ pub(crate) fn validate_canvas_budget(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn buffer_to_image_data(image: &SelectionBuffer) -> ImageData<'_> {
     ImageData {
         width: usize::try_from(image.width()).unwrap_or(0),
@@ -152,6 +167,7 @@ fn buffer_to_image_data(image: &SelectionBuffer) -> ImageData<'_> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn image_data_to_buffer(image: ImageData<'_>) -> Result<SelectionBuffer, String> {
     let width = u32::try_from(image.width)
         .map_err(|_| "clipboard image width overflows 32 bits".to_owned())?;
@@ -167,6 +183,7 @@ fn image_data_to_buffer(image: ImageData<'_>) -> Result<SelectionBuffer, String>
         .map_err(|err| err.to_string())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn map_get_image_result(
     res: Result<ImageData<'_>, ArboardError>,
 ) -> Result<Option<SelectionBuffer>, String> {
@@ -177,6 +194,7 @@ fn map_get_image_result(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_limited_bytes<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>, String> {
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
@@ -192,6 +210,7 @@ fn read_limited_bytes<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>, S
     Ok(buf)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_bounded_png<R: Read>(reader: R, max_bytes: usize) -> Result<SelectionBuffer, String> {
     let bytes = read_limited_bytes(reader, max_bytes)?;
     if bytes.is_empty() {
@@ -209,6 +228,7 @@ fn read_bounded_png<R: Read>(reader: R, max_bytes: usize) -> Result<SelectionBuf
         .ok_or_else(|| "clipboard PNG dimensions exceed buffer limits".to_owned())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_with_timeout<T, F>(timeout: Duration, op: F) -> Result<T, String>
 where
     T: Send + 'static,
@@ -225,15 +245,18 @@ where
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 enum WlPasteFailure {
     NotFound,
     Other(String),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn should_use_bounded_wayland_paste() -> bool {
     cfg!(all(unix, not(target_os = "macos"))) && std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_bounded_wl_paste(
     timeout: Duration,
     max_bytes: usize,
@@ -243,6 +266,7 @@ fn run_bounded_wl_paste(
     run_png_command_with_timeout(cmd, timeout, max_bytes)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn run_png_command_with_timeout(
     mut cmd: Command,
     timeout: Duration,
@@ -326,11 +350,27 @@ fn run_png_command_with_timeout(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
     use std::io::Cursor;
 
-    use crust_core::Color;
+    #[cfg(not(target_arch = "wasm32"))]
+    use crust_core::{Canvas, Color};
 
-    use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
+    use super::{
+        ArboardError, ImageData, MAX_CLIPBOARD_DIM, WlPasteFailure, buffer_to_image_data,
+        image_data_to_buffer, map_get_image_result, read_bounded_png, run_png_command_with_timeout,
+        run_with_timeout,
+    };
+    use super::{ImageClipboard, NoopClipboard, SelectionBuffer, validate_canvas_budget};
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::borrow::Cow;
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::process::Command;
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::thread;
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::time::Duration;
 
     #[test]
     fn noop_clipboard_returns_none_and_accepts_writes() {
@@ -341,6 +381,7 @@ mod tests {
         assert_eq!(clip.set_image(&buf), Ok(()));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn buffer_round_trips_through_arboard_image_data() {
         let pixels = vec![
@@ -355,6 +396,7 @@ mod tests {
         assert_eq!(restored, original);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn image_data_to_buffer_rejects_zero_and_oversized_dimensions() {
         let zero = ImageData {
@@ -376,6 +418,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn image_data_to_buffer_rejects_mismatched_pixel_length() {
         let bad = ImageData {
@@ -386,6 +429,7 @@ mod tests {
         assert!(image_data_to_buffer(bad).is_err());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn map_get_image_result_handles_empty_and_backend_errors() {
         assert_eq!(
@@ -418,6 +462,7 @@ mod tests {
         assert!(mem_err.contains("memory budget"));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn read_bounded_png_accepts_valid_png_and_rejects_oversized_stream() {
         let canvas = Canvas::new(2, 2, Color::RED).expect("2x2 canvas");
@@ -433,6 +478,7 @@ mod tests {
         assert!(err.contains("size limit"), "unexpected error: {err}");
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn run_with_timeout_returns_error_on_stalled_operation() {
         let err = run_with_timeout::<(), _>(Duration::from_millis(20), || {
