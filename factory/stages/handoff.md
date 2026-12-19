@@ -1,51 +1,50 @@
 # Stage: Handoff
 
-Finalize one approved feature item end-to-end across the board (`WIP = 1`).
-Never start the next item until the active item is merged into `main`, synced,
-`stage:done`, and closed.
+Controller-only delivery contract, not a privileged model stage.
+Finish one work item end-to-end before starting another (`board.maxInFlight: 1`).
 
 ## Procedure
 
-1. **Enforce serial delivery (`board.maxInFlight: 1`)**: finish the current work
-   item completely to `stage:done` and `CLOSED` before starting another.
-2. **Prepare completion artifacts and sync with `origin/main`**: merge
-   `origin/main` into the feature branch cleanly, verify
-   `factory/work-items/WI-NNN-*.md` has a unique sequential ID and `done` status,
-   ensure any active OpenSpec change is archived (`scripts/openspec archive`) and
-   strictly validated, and include any PR-supplied workflow files before final
-   checks.
-3. **Run the gate locally**: verify `scripts/in-container --no-fetch just gate`
-   prints `gate: PASSED, every step ran`, confirm `scripts/build-wasm` passed
-   when `crust-core`/`crust-app`/`web/` changed, confirm docs and auto-wiki
-   (`scripts/build-wiki` + `scripts/test-build-wiki`) are synchronized when
-   behavior/tools/workflows changed, and run any feature-specific offline test
-   suite.
-4. **Open Ready by default (`board.prDefaultState: ready`)**: create or mark the
-   pull request ready for review (`--draft` only when genuine unresolved
-   uncertainty remains).
-5. **Obtain a Droid or Claude Code review (`gates.independent_review`)**:
-   - Check `.github/workflows/droid-review.yml` (`Droid Auto Review`) on the
-     final PR head commit (which re-runs on `synchronize`).
-   - Every PR MUST have a completed **Droid** or **Claude Code** review on its
-     final head before merge. A skipped, superseded, or failed run or generic
-     subagent alone is not an approval.
-   - If Droid skips or fails on usage quota, turn budget, or availability, run
-     a read-only **Claude Code** review along both **Standards** (`AGENTS.md`,
-     `docs/code-review.md`) and **Spec** (GitHub issue, archived OpenSpec
-     change, work item) axes, fix valid findings, and post a concise summary
-     comment on the PR. Never merge without either Droid or Claude Code review.
-6. **Resolve findings and CI**: fix every valid finding in a Conventional Commit
-   with zero AI attribution, re-run `just gate`, and push. Reply to every
-   review thread following `docs/code-review.md` (resolving fixed or
-   out-of-scope threads while leaving disputed threads for the maintainer), and
-   wait for CI (`gate`, `CodeQL`, `openspec`, and offline test workflows) plus
-   any remaining thread resolution before merging.
-7. **Merge and sync `main`**: confirm the PR already carries the OpenSpec
-   archive (when applicable) and `done` work item, merge the PR
-   (`gh pr merge <PR> --merge --delete-branch`), fast-forward local `main`, and
-   delete the local feature branch.
-8. **Close out the board**:
-   - Run `FACTORY_PROJECT_NUMBER=4 scripts/feature-pipeline advance <issue> --to done --slug <slug> --reason "Merged PR #<PR>"`.
-   - Ensure the issue is `CLOSED` (recording any external SaaS or UI follow-up
-     steps in its closing comment).
-   - Verify `scripts/feature-pipeline audit-labels --all --state all` exits `0`.
+1. **Prepare completion artifacts**: verify the work item's unique sequential
+   `WI-NNN` identity, archive the completed OpenSpec change, and strictly
+   validate it. Keep the work item at `handoff` until implementation is merged.
+2. **Verify the committed tip**: merge current `origin/main` into the feature
+   branch when needed, run the feature-specific offline tests, full gate
+   (`gate: PASSED, every step ran`), `scripts/build-wasm` when
+   `crust-core`/`crust-app`/`web/` changed, and docs/auto-wiki checks
+   (`scripts/build-wiki` + `scripts/test-build-wiki`) when behavior, tools, or
+   workflows changed, and obtain exact-head independent scorer evidence. Numeric
+   scores alone do not replace that evidence.
+3. **Open Ready by default (`board.prDefaultState: ready`)**: create or reuse a
+   non-draft implementation PR referencing the issue without closing it.
+   Keep genuinely uncertain work draft and blocked from delivery.
+4. **Obtain independent Droid or Claude Code review (`gates.independent_review`)**:
+   require current-head CI and a completed trusted code/security review on the
+   final PR head with executed preflight and review steps. If Droid skips or
+   fails on usage quota, turn budget, or availability, follow the mandatory
+   read-only **Claude Code** review procedure along Standards and Spec axes in
+   [Code review](../../docs/code-review.md#when-droid-is-unavailable-or-skipped)
+   and post its summary on the PR. A skipped, superseded, or failed run or
+   generic subagent alone is not an approval; the controller still requires
+   verifiable trusted review evidence and a fallback comment alone cannot
+   satisfy its delivery guard.
+5. **Resolve findings and merge implementation**: fix valid findings, rerun
+   affected validation, and reply to every review thread under the policy in
+   [Code review](../../docs/code-review.md#responding). Wait for current-head
+   CI and resolved threads. Merge only the verified head by protected immediate
+   squash. A moved main requires a normal feature-branch merge and fresh
+   validation within policy.
+6. **Deliver completion metadata**: create a second protected PR from current
+   main containing only the work item's `done` metadata. Apply the same review,
+   validation, and protected squash requirements. Verify both merges, strict
+   specs, and done metadata on current main through `factory-delivery done`
+   before applying `stage:done` or closing the issue.
+7. **Close out the board**: sync the delivery checkout to main without changing
+   another worktree, confirm the issue is `CLOSED`, and run
+   `scripts/feature-pipeline audit-labels --all --state all` and
+   `scripts/feature-pipeline audit-project --owner LesserLasagna --project 4`.
+   Record external SaaS or UI follow-up in the closing comment and clean only
+   owned scratch resources after verified finalization.
+
+The controller preserves open PRs and checkpoints on failure. Neither workers
+nor the controller push directly to main or bypass repository protection.
