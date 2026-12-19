@@ -272,6 +272,15 @@ extern "C" {
     fn js_result_bytes(res: &JsValue) -> Vec<u8>;
 }
 
+/// Reads a `Uint8Array` payload from a JS result object, returning empty bytes if absent.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn result_bytes(res: &JsValue) -> Vec<u8> {
+    js_result_bytes(res)
+}
+
 /// Completed asynchronous browser file I/O event delivered back to [`PaintApp`](crate::PaintApp).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
