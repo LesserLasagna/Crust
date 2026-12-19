@@ -44,13 +44,43 @@ CONTROL_DIRECTORIES = (".githooks/", ".devcontainer/", ".config/", "scripts/fact
                        "factory/runners/", "factory/stages/", "factory/scorers/")
 
 
+QUOTA_TERMINAL_RE = re.compile(
+    r'^(?:\s*Error during droid execution:|\s*\{"detail":.*"(?:status|code)"\s*:\s*(?:402|429))'
+)
+QUOTA_SIGNAL_RE = re.compile(
+    r'"status"\s*:\s*(?:402|429)|\b(?:402|429)\b\s+(?:Payment Required|Too Many Requests|\{)'
+    r'|Payment Required|5-hour standard usage limit|extra usage balance is empty'
+    r'|insufficient_quota|Too Many Requests|rate[- ]?limit(?:\s+(?:exceeded|reached))?',
+    re.IGNORECASE,
+)
+RESET_HINT_RE = re.compile(r'resets in [0-9]+[A-Za-z0-9 ]*')
+
+
+def extract_quota_pause_reason(output):
+    """Classify terminal Droid HTTP 402/429 quota lines without reflecting raw logs."""
+    terminal_line = None
+    for line in output.splitlines()[-25:]:
+        if QUOTA_TERMINAL_RE.search(line):
+            terminal_line = line
+    if not terminal_line or not QUOTA_SIGNAL_RE.search(terminal_line):
+        return None
+    hint_match = RESET_HINT_RE.search(terminal_line)
+    hint = hint_match.group(0).strip() if hint_match else ""
+    if hint:
+        return f"Paused: Factory Droid quota or rate limit reached ({hint}); re-dispatch once quota resets."
+    return "Paused: Factory Droid quota or rate limit reached; re-dispatch once quota resets."
+
+
 class WorkerFailure(ValueError):
-    def __init__(self, reason, checkout):
+    def __init__(self, reason, checkout, *, quota_pause=False):
         secret = os.environ.get("FACTORY_API_KEY", "")
         if secret and secret in reason:
             reason = "worker diagnostics contained inference credentials"
+            quota_pause = False
         super().__init__(f"{reason}; checkout preserved at {checkout}")
         self.checkout = checkout
+        self.reason = reason
+        self.quota_pause = quota_pause
 
 
 @dataclass
@@ -247,14 +277,17 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
                 'mkdir -m 700 "$HOME" && exec /opt/droid exec --auto high -o json '
                 '"Read .factory/prompt.md and perform only its current-stage contract."']
         try:
-            code, _ = run(argv, env=docker_env, timeout=contract["policy"]["worker_seconds"],
-                          budget=budget)
+            code, worker_output = run(argv, env=docker_env, timeout=contract["policy"]["worker_seconds"],
+                                      budget=budget)
         finally:
             # Killing a Docker client does not stop its daemon-owned container.
             cleanup_code, _ = run([docker, "rm", "--force", name], env=docker_env, timeout=15)
             if cleanup_code:
                 raise ValueError("owned container cleanup failed; verify and remove only this run's container")
         if code:
+            quota_reason = extract_quota_pause_reason(worker_output)
+            if quota_reason:
+                raise WorkerFailure(quota_reason, checkout, quota_pause=True)
             raise ValueError("isolated worker exited unsuccessfully")
         remove_worker_git(checkout / ".git")
         secret = os.environ["FACTORY_API_KEY"]
@@ -323,6 +356,8 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
         succeeded = True
         return WorkerOutput(result, artifacts, modes)
     except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+        if isinstance(error, WorkerFailure):
+            raise
         if isinstance(error, subprocess.TimeoutExpired):
             error = ValueError("isolated worker timeout exhausted; resume the same issue")
         raise WorkerFailure(str(error), checkout) from None

@@ -428,6 +428,84 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
 
 
 
+    def pauses_cleanly_on_worker_quota_and_preserves_crash_exit(self):
+        from factorylib.worker import extract_quota_pause_reason
+        self.assertEqual(
+            extract_quota_pause_reason(
+                "sample resets in 99h\n"
+                'Error during droid execution: 402 {"detail":"You\'ve reached your 5-hour standard usage limit '
+                '(resets in 2h 18min) and your Extra Usage balance is empty.","status":402,"title":"Payment Required"}\n'
+            ),
+            "Paused: Factory Droid quota or rate limit reached (resets in 2h 18min); re-dispatch once quota resets.",
+        )
+        self.assertEqual(
+            extract_quota_pause_reason(
+                "Error during droid execution: 429 Too Many Requests: rate limit exceeded\n"
+            ),
+            "Paused: Factory Droid quota or rate limit reached; re-dispatch once quota resets.",
+        )
+        self.assertIsNone(
+            extract_quota_pause_reason(
+                "Implementing usage limit checks (resets in 99h)\n"
+                "Error during droid execution: unexpected internal failure\n"
+            )
+        )
+        self.assertIsNone(
+            extract_quota_pause_reason("unexpected internal error (context issue #402 mention only)\n")
+        )
+
+        # End-to-end controller pause on HTTP 402: exit 75 by default, exit 0 with FACTORY_NONFATAL_QUOTA=1.
+        original_docker = self.docker.read_text()
+        self.docker.write_text(
+            "#!/bin/sh\n"
+            "case \"$1\" in\n"
+            "  rm|ps|volume) exit 0 ;;\n"
+            "esac\n"
+            "case \" $* \" in\n"
+            "  *' --entrypoint /opt/droid '*) echo 'droid 0.0.0-fixture'; exit 0 ;;\n"
+            "  *' image inspect '*) exit 0 ;;\n"
+            "esac\n"
+            "if [ -f \"$(dirname \"$0\")/crash-mode\" ]; then\n"
+            "  printf 'Error during droid execution: unexpected internal failure\\n' >&2\n"
+            "  exit 1\n"
+            "fi\n"
+            "printf 'sample resets in 99h\\n'\n"
+            "printf 'Error during droid execution: 402 {\"detail\":\"5-hour standard usage limit (resets in 2h 18min)\",\"status\":402}\\n' >&2\n"
+            "exit 1\n"
+        )
+        self.docker.chmod(0o755)
+        crash_flag = self.docker.parent / "crash-mode"
+        try:
+            summary = self.directory / "step-summary.md"
+            self.env["FACTORY_NONFATAL_QUOTA"] = "0"
+            default_res = self.controller()
+            self.assertEqual(default_res.returncode, 75, default_res.stdout + default_res.stderr)
+            self.assertIn("::warning::Paused: Factory Droid quota or rate limit reached (resets in 2h 18min)",
+                          default_res.stdout)
+            state = json.loads((self.directory / "forge-state.json").read_text())
+            self.assertIn({"name": "stage:blocked"}, state["labels"])
+            # Reset to open triage and verify non-fatal quota mode exits 0 and writes step summary.
+            (self.directory / "forge-state.json").write_text(
+                json.dumps({"labels": [{"name": "feature-pipeline"}], "comments": [], "items": []}))
+            self.env["FACTORY_NONFATAL_QUOTA"] = "1"
+            self.env["GITHUB_STEP_SUMMARY"] = str(summary)
+            nonfatal = self.controller()
+            self.assertEqual(nonfatal.returncode, 0, nonfatal.stdout + nonfatal.stderr)
+            self.assertIn("Droid pipeline paused (quota / rate limit)", summary.read_text())
+            self.assertIn("resets in 2h 18min", summary.read_text())
+            # Non-quota crash still exits 1 even when FACTORY_NONFATAL_QUOTA=1.
+            (self.directory / "forge-state.json").write_text(
+                json.dumps({"labels": [{"name": "feature-pipeline"}], "comments": [], "items": []}))
+            crash_flag.write_text("1")
+            crash_res = self.controller()
+            self.assertEqual(crash_res.returncode, 1, crash_res.stdout + crash_res.stderr)
+        finally:
+            crash_flag.unlink(missing_ok=True)
+            self.env.pop("FACTORY_NONFATAL_QUOTA", None)
+            self.env.pop("GITHUB_STEP_SUMMARY", None)
+            self.docker.write_text(original_docker)
+            self.docker.chmod(0o755)
+
     def rejects_checkpoint_authority_revoked_between_readbacks(self):
         prefix = "<!-- crust-factory-checkpoint:v1 issue=1001 stage=triage slug=issue-1001 wi=WI-1001 -->"
         (self.directory / "forge-state.json").write_text(json.dumps({
@@ -446,6 +524,7 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryControllerTests(name) for name in (
+        "pauses_cleanly_on_worker_quota_and_preserves_crash_exit",
         "rejects_checkpoint_authority_revoked_between_readbacks",
         "controller_children_reuse_both_inherited_factory_locks",
         "installs_stored_gh_login_in_a_private_git_credential_helper",

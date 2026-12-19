@@ -17,7 +17,7 @@ from .contract import unique_object
 from .forge import Forge
 from .process import Budget, Cancelled, run
 from .readiness import offline, Report
-from .worker import execute_worker, identity_fields, ROOT, verify_spec
+from .worker import WorkerFailure, execute_worker, identity_fields, ROOT, verify_spec
 from .quality import (Quality, RevisionNeeded, SECRETS, remove_owned_build,
                       volume_names)
 
@@ -568,13 +568,41 @@ def main(argv=None):
         controller.run()
         result = 0
     except (ValueError, OSError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
-        reason = "execution operation timed out; resume the same issue" if isinstance(
-            error, subprocess.TimeoutExpired) else str(error)
+        quota_pause = isinstance(error, WorkerFailure) and error.quota_pause
+        reason = (error.reason if quota_pause else
+                  "execution operation timed out; resume the same issue" if isinstance(
+                      error, subprocess.TimeoutExpired) else str(error))
         primary_failure = reason
         if controller:
             controller.save(blocker=reason)
-        print(f"run-droid-pipeline: blocked: {reason}", file=__import__("sys").stderr)
-        result = 1
+            if quota_pause and controller.authorized and controller.state:
+                try:
+                    controller.pipeline("advance", "--to", "blocked", "--slug",
+                                        controller.state["slug"], "--reason", reason)
+                    controller.state["stage"] = "blocked"
+                    controller.state["reason"] = reason
+                    controller.state["transition"] = None
+                    controller.save(blocker=reason)
+                    controller.publish()
+                except (ValueError, OSError, subprocess.TimeoutExpired):
+                    pass
+        if quota_pause:
+            print(f"::warning::{reason} (issue #{args.issue})")
+            summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+            if summary:
+                try:
+                    with open(summary, "a", encoding="utf-8") as stream:
+                        stream.write(
+                            "## Droid pipeline paused (quota / rate limit)\n\n"
+                            f"- Issue: #{args.issue}\n"
+                            f"- Status: {reason}\n"
+                        )
+                except OSError:
+                    pass
+            result = 0 if os.environ.get("FACTORY_NONFATAL_QUOTA") == "1" else 75
+        else:
+            print(f"run-droid-pipeline: blocked: {reason}", file=__import__("sys").stderr)
+            result = 1
     finally:
         if controller:
             try:

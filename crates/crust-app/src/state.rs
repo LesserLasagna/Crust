@@ -4,9 +4,10 @@ use std::path::PathBuf;
 
 use crate::clipboard::{ImageClipboard, NoopClipboard};
 use crate::telemetry::{self, Event};
+use crate::updates::UpdateCheckState;
 use crust_core::{
-    Canvas, Color, DEFAULT_FONT_SIZE, History, Point, SelectionBuffer, SelectionRect, StrokeStyle,
-    Tool,
+    Canvas, Color, DEFAULT_FONT_SIZE, History, Point, ResizeMode, SelectionBuffer, SelectionRect,
+    StrokeStyle, Tool,
 };
 
 /// Default canvas width in pixels on startup.
@@ -155,14 +156,31 @@ pub(crate) struct ActiveSelection {
 pub(crate) enum PendingAction {
     /// Open the New Canvas modal.
     NewCanvas,
-    /// Open the Open PNG modal.
+    /// Open a PNG file via the path prompt (desktop) or browser file picker (`wasm32`).
     OpenPath,
+    /// Open a drag-and-dropped PNG image buffer.
+    OpenDropped,
     /// Close the application window.
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(test)),
+        expect(dead_code, reason = "window quit is desktop-only")
+    )]
     Quit,
 }
 
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) use persistence::WebFileIntent;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) use resize::{CanvasResizeDrag, ResizeHandle};
+
 /// Currently open modal dialog.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
@@ -190,10 +208,20 @@ pub(crate) enum ActiveModal {
         width_text: String,
         /// New height input text.
         height_text: String,
+        /// Resize algorithm (`Crop / Extend` or nearest-neighbor `Stretch`).
+        mode: ResizeMode,
+        /// Whether editing one dimension keeps the paired dimension proportional.
+        lock_aspect: bool,
+        /// Locked width-to-height ratio captured when opening the modal or toggling lock on.
+        aspect_ratio: f64,
         /// Validation error shown inside the dialog, if any.
         error: Option<String>,
     },
     /// Open PNG file path prompt.
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(test)),
+        expect(dead_code, reason = "local path open prompt is desktop-only")
+    )]
     OpenPath {
         /// File path input text.
         path_text: String,
@@ -207,6 +235,10 @@ pub(crate) enum ActiveModal {
         /// Validation or I/O error shown inside the dialog, if any.
         error: Option<String>,
     },
+    /// Application version, license, and documentation links dialog.
+    About,
+    /// Explicit on-demand GitHub release update check dialog.
+    CheckUpdates,
 }
 
 /// Semantic commands triggered by keyboard shortcuts.
@@ -240,6 +272,8 @@ pub(crate) enum ShortcutCommand {
     ZoomOut,
     /// Reset zoom to `100%`.
     ResetZoom,
+    /// Toggle the pixel grid overlay shown at `>= 400%` zoom.
+    TogglePixelGrid,
     /// Cut the active selection to the in-app clipboard.
     Cut,
     /// Copy the active selection to the in-app clipboard.
@@ -323,6 +357,10 @@ pub(crate) enum ClipboardSync {
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "texture refresh, quit, Shift constraint, and pixel grid are independent flags, not one state machine"
+)]
 pub(crate) struct PaintAppState {
     /// Committed pixel canvas.
     pub(crate) canvas: Canvas,
@@ -346,10 +384,18 @@ pub(crate) struct PaintAppState {
     pub(crate) cursor_pos: Option<Point>,
     /// Currently visible modal dialog.
     pub(crate) modal: ActiveModal,
+    /// Latest status of any explicit `Help -> Check for Updates...` request.
+    pub(crate) update_check: UpdateCheckState,
     /// Deferred action waiting for an untitled `Save As` completion.
     pub(crate) pending_after_save: Option<PendingAction>,
+    /// Deferred drag-and-dropped PNG `(name, bytes)` awaiting confirmation.
+    pub(crate) pending_dropped_file: Option<(String, Vec<u8>)>,
+    /// Next browser file I/O intent awaiting execution by the `wasm32` bridge.
+    pub(crate) pending_web_intent: Option<WebFileIntent>,
     /// Active drag interaction, if any.
     pub(crate) drag: Option<DragState>,
+    /// Active interactive canvas edge/corner resize drag preview, if any.
+    pub(crate) resize_drag: Option<CanvasResizeDrag>,
     /// Active rectangular selection (and optional floating payload), if any.
     pub(crate) selection: Option<ActiveSelection>,
     /// In-app RGBA8 clipboard buffer populated by `Copy` / `Cut`.
@@ -372,6 +418,8 @@ pub(crate) struct PaintAppState {
     next_text_entry_id: u64,
     /// Text tool font size in pixels (a multiple of 8 in `8..=128`).
     pub(crate) font_size: u32,
+    /// Whether the pixel grid overlay is enabled (drawn only at `>= 400%` zoom).
+    pub(crate) show_pixel_grid: bool,
     /// Reusable scratch buffer for live shape previews.
     preview_buf: Vec<u8>,
 }
@@ -410,8 +458,12 @@ impl PaintAppState {
             status_message: "Ready".to_owned(),
             cursor_pos: None,
             modal: ActiveModal::None,
+            update_check: UpdateCheckState::Idle,
             pending_after_save: None,
+            pending_dropped_file: None,
+            pending_web_intent: None,
             drag: None,
+            resize_drag: None,
             selection: None,
             clipboard: None,
             clipboard_sync: ClipboardSync::Synced,
@@ -423,6 +475,7 @@ impl PaintAppState {
             text_entry: None,
             next_text_entry_id: 1,
             font_size: DEFAULT_FONT_SIZE,
+            show_pixel_grid: false,
             preview_buf: Vec::new(),
         }
     }
@@ -741,7 +794,7 @@ impl PaintAppState {
 
     /// Lifts pixels on first movement (clearing origin with `secondary_color`) and shifts
     /// the floating selection by `(dx, dy)`.
-    fn move_active_selection_by(&mut self, dx: i32, dy: i32) {
+    pub(crate) fn move_active_selection_by(&mut self, dx: i32, dy: i32) {
         self.lift_selection_if_stationary();
         if let Some(floating) = self.selection.as_mut().and_then(|s| s.floating.as_mut()) {
             floating.offset = Point::new(
@@ -846,9 +899,13 @@ impl PaintAppState {
         }
     }
 
-    /// Cancels an open text entry or any active drag, or cancels/restores an active
-    /// selection on `Escape`.
+    /// Cancels an active resize drag, an open text entry, any active drag, or
+    /// cancels/restores an active selection on `Escape`.
     pub(crate) fn cancel_selection_or_drag(&mut self) {
+        if self.resize_drag.is_some() {
+            self.cancel_canvas_resize();
+            return;
+        }
         if self.text_entry.is_some() {
             self.cancel_text_entry();
             return;
@@ -1079,6 +1136,7 @@ impl PaintAppState {
     /// Opens the New Canvas modal initialized with current canvas dimensions.
     pub(crate) fn open_new_modal(&mut self) {
         self.pending_after_save = None;
+        self.pending_dropped_file = None;
         self.cancel_stroke();
         self.modal = ActiveModal::NewCanvas {
             width_text: self.canvas.width().to_string(),
@@ -1121,6 +1179,7 @@ impl PaintAppState {
                 self.text_entry = None;
                 self.texture_dirty = true;
                 self.modal = ActiveModal::None;
+                self.pending_web_intent = Some(WebFileIntent::ClearRetainedHandle);
                 self.status_message = format!("Created {w}x{h} canvas");
             }
             Err(err) => {
@@ -1129,256 +1188,41 @@ impl PaintAppState {
         }
     }
 
-    /// Opens the Resize Canvas modal initialized with current canvas dimensions.
-    pub(crate) fn open_resize_modal(&mut self) {
-        self.pending_after_save = None;
-        self.cancel_stroke();
-        self.modal = ActiveModal::ResizeCanvas {
-            width_text: self.canvas.width().to_string(),
-            height_text: self.canvas.height().to_string(),
-            error: None,
-        };
-    }
-
-    /// Validates and confirms the Resize Canvas modal, pushing history only on actual resize.
-    pub(crate) fn confirm_resize_canvas(&mut self) {
-        let ActiveModal::ResizeCanvas {
-            width_text,
-            height_text,
-            error,
-        } = &mut self.modal
-        else {
-            return;
-        };
-
-        let (new_w, new_h) = match parse_dimensions(width_text, height_text) {
-            Ok(dims) => dims,
-            Err(msg) => {
-                *error = Some(msg);
-                return;
-            }
-        };
-
-        if new_w == self.canvas.width() && new_h == self.canvas.height() {
-            self.modal = ActiveModal::None;
-            return;
-        }
-
-        let before = self.canvas.clone();
-        match self.canvas.resize(new_w, new_h, self.secondary_color) {
-            Ok(()) => {
-                self.history.push(&before);
-                self.drag = None;
-                self.selection = None;
-                self.text_entry = None;
-                self.texture_dirty = true;
-                self.modal = ActiveModal::None;
-                self.status_message = format!("Resized canvas to {new_w}x{new_h}");
-            }
-            Err(err) => {
-                *error = Some(err.to_string());
-            }
-        }
-    }
-
-    /// Opens the Open PNG modal prefilled with `active_path` (or empty string).
-    pub(crate) fn open_load_modal(&mut self) {
-        self.pending_after_save = None;
-        self.cancel_stroke();
-        let path_text = self
-            .active_path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        self.modal = ActiveModal::OpenPath {
-            path_text,
-            error: None,
-        };
-    }
-
-    /// Requests opening a PNG file, prompting first if unsaved changes exist.
-    pub(crate) fn request_open_path(&mut self) {
-        self.request_guarded_action(PendingAction::OpenPath);
-    }
-
-    /// Requests quitting the application, prompting first if unsaved changes exist.
-    pub(crate) fn request_quit(&mut self) {
-        self.request_guarded_action(PendingAction::Quit);
-    }
-
-    fn request_guarded_action(&mut self, action: PendingAction) {
-        self.cancel_stroke();
-        self.pending_after_save = None;
-        if self.canvas.is_dirty() {
-            self.modal = ActiveModal::ConfirmUnsaved { action };
-        } else {
-            self.execute_pending_action(action);
-        }
-    }
-
-    fn execute_pending_action(&mut self, action: PendingAction) {
-        match action {
-            PendingAction::NewCanvas => self.open_new_modal(),
-            PendingAction::OpenPath => self.open_load_modal(),
-            PendingAction::Quit => self.should_quit = true,
-        }
-    }
-
-    /// Saves the document from the unsaved-changes confirmation modal and continues the
-    /// pending action, routing untitled canvases through Save As first.
-    pub(crate) fn confirm_unsaved_save(&mut self) {
-        let ActiveModal::ConfirmUnsaved { action } = self.modal else {
-            return;
-        };
-        if self.active_path.is_some() {
-            self.save();
-            if !self.canvas.is_dirty() {
-                self.pending_after_save = None;
-                self.modal = ActiveModal::None;
-                self.execute_pending_action(action);
-            }
-        } else {
-            self.open_save_as_with_pending(Some(action));
-        }
-    }
-
-    /// Discards unsaved changes in the confirmation modal and executes the pending action.
-    pub(crate) fn confirm_unsaved_discard(&mut self) {
-        let ActiveModal::ConfirmUnsaved { action } = self.modal else {
-            return;
-        };
-        self.pending_after_save = None;
-        self.modal = ActiveModal::None;
-        self.execute_pending_action(action);
-    }
-
-    /// Cancels the unsaved-changes confirmation modal without discarding edits.
-    pub(crate) fn confirm_unsaved_cancel(&mut self) {
-        if matches!(self.modal, ActiveModal::ConfirmUnsaved { .. }) {
-            self.close_modal();
-        }
-    }
-
-    /// Validates and confirms loading a PNG from the path in the Open modal.
-    pub(crate) fn confirm_open_path(&mut self) {
-        let ActiveModal::OpenPath { path_text, error } = &mut self.modal else {
-            return;
-        };
-
-        let trimmed = path_text.trim().to_owned();
-        if trimmed.is_empty() {
-            *error = Some("Enter a file path".to_owned());
-            return;
-        }
-
-        let started = std::time::Instant::now();
-        let result = Canvas::load_png(&trimmed);
-        telemetry::record(Event::Open, result.is_ok(), started.elapsed());
-        match result {
-            Ok(loaded) => {
-                let w = loaded.width();
-                let h = loaded.height();
-                self.canvas = loaded;
-                self.history.clear();
-                self.active_path = Some(PathBuf::from(&trimmed));
-                self.drag = None;
-                self.selection = None;
-                self.text_entry = None;
-                self.texture_dirty = true;
-                self.modal = ActiveModal::None;
-                self.status_message = format!("Opened {trimmed} ({w}x{h})");
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                *error = Some(msg.clone());
-                self.status_message = msg;
-            }
-        }
-    }
-
-    /// Commits any open text entry, then saves to `active_path` if set, otherwise opens the
-    /// Save As modal.
-    pub(crate) fn save(&mut self) {
-        let Some(path) = self.active_path.clone() else {
-            self.open_save_as_modal();
-            return;
-        };
-
-        self.confirm_text_entry();
-        self.commit_floating_selection();
-        let started = std::time::Instant::now();
-        let result = self.canvas.save_png(&path);
-        telemetry::record(Event::Save, result.is_ok(), started.elapsed());
-        match result {
-            Ok(()) => {
-                self.canvas.mark_clean();
-                self.status_message = format!("Saved {}", path.display());
-            }
-            Err(err) => {
-                self.status_message = err.to_string();
-            }
-        }
-    }
-
-    /// Opens the Save As modal prefilled with `active_path` or `"untitled.png"`.
-    pub(crate) fn open_save_as_modal(&mut self) {
-        self.open_save_as_with_pending(None);
-    }
-
-    fn open_save_as_with_pending(&mut self, pending: Option<PendingAction>) {
-        self.confirm_text_entry();
-        self.cancel_stroke();
-        self.pending_after_save = pending;
-        let path_text = self
-            .active_path
-            .as_ref()
-            .map_or_else(|| "untitled.png".to_owned(), |p| p.display().to_string());
-        self.modal = ActiveModal::SaveAsPath {
-            path_text,
-            error: None,
-        };
-    }
-
-    /// Validates and confirms saving a PNG to the path in the Save As modal.
-    pub(crate) fn confirm_save_as_path(&mut self) {
-        let trimmed = {
-            let ActiveModal::SaveAsPath { path_text, error } = &mut self.modal else {
-                return;
-            };
-            let trimmed = path_text.trim().to_owned();
-            if trimmed.is_empty() {
-                *error = Some("Enter a file path".to_owned());
-                return;
-            }
-            trimmed
-        };
-
-        self.commit_floating_selection();
-        let started = std::time::Instant::now();
-        let result = self.canvas.save_png(&trimmed);
-        telemetry::record(Event::Save, result.is_ok(), started.elapsed());
-        match result {
-            Ok(()) => {
-                self.canvas.mark_clean();
-                self.active_path = Some(PathBuf::from(&trimmed));
-                self.modal = ActiveModal::None;
-                self.status_message = format!("Saved {trimmed}");
-                if let Some(action) = self.pending_after_save.take() {
-                    self.execute_pending_action(action);
-                }
-            }
-            Err(err) => {
-                if let ActiveModal::SaveAsPath { error, .. } = &mut self.modal {
-                    *error = Some(err.to_string());
-                }
-            }
-        }
-    }
-
     /// Closes any active modal without applying changes.
     pub(crate) fn close_modal(&mut self) {
         self.pending_after_save = None;
+        self.pending_dropped_file = None;
         self.modal = ActiveModal::None;
+    }
+
+    /// Opens the `Help -> About Crust` modal dialog when no document modal is active.
+    pub(crate) fn open_about_modal(&mut self) {
+        if self.modal != ActiveModal::None
+            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
+        {
+            return;
+        }
+        self.pending_after_save = None;
+        self.pending_dropped_file = None;
+        self.drag = None;
+        self.modal = ActiveModal::About;
+    }
+
+    /// Opens the `Help -> Check for Updates...` modal dialog when no document modal is active.
+    pub(crate) fn open_check_updates_modal(&mut self) {
+        if self.modal != ActiveModal::None
+            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
+        {
+            return;
+        }
+        self.pending_after_save = None;
+        self.pending_dropped_file = None;
+        self.drag = None;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.update_check = UpdateCheckState::WebManaged;
+        }
+        self.modal = ActiveModal::CheckUpdates;
     }
 
     /// Dispatches a keyboard shortcut command.
@@ -1398,8 +1242,14 @@ impl PaintAppState {
             ShortcutCommand::Redo => {
                 let _ = self.redo();
             }
+            #[cfg(not(target_arch = "wasm32"))]
             ShortcutCommand::Save => self.save(),
+            #[cfg(not(target_arch = "wasm32"))]
             ShortcutCommand::SaveAs => self.open_save_as_modal(),
+            #[cfg(target_arch = "wasm32")]
+            ShortcutCommand::Save => self.queue_web_save(false, false),
+            #[cfg(target_arch = "wasm32")]
+            ShortcutCommand::SaveAs => self.queue_web_save_as(false),
             ShortcutCommand::Open => self.request_open_path(),
             ShortcutCommand::New => self.request_new_canvas(),
             ShortcutCommand::SelectTool(tool) => self.set_tool(tool),
@@ -1408,6 +1258,7 @@ impl PaintAppState {
             ShortcutCommand::ZoomIn => self.zoom_in(),
             ShortcutCommand::ZoomOut => self.zoom_out(),
             ShortcutCommand::ResetZoom => self.reset_zoom(),
+            ShortcutCommand::TogglePixelGrid => self.toggle_pixel_grid(),
             ShortcutCommand::Cut => self.cut_selection(),
             ShortcutCommand::Copy => self.copy_selection(),
             ShortcutCommand::Paste => self.paste_selection(),
@@ -1424,6 +1275,9 @@ impl PaintAppState {
 mod clipboard;
 mod constrain;
 mod formatting;
+mod persistence;
+mod pixel_grid;
+mod resize;
 #[cfg(test)]
 mod tests;
 mod text;

@@ -657,6 +657,18 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "crust-cli"
+version = "0.1.0"
+dependencies = [
+ "crust-core",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]
@@ -664,6 +676,13 @@ name = "crust-core"
 version = "0.1.0"
 dependencies = [
  "png",
+]
+
+[[package]]
+name = "crust-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
