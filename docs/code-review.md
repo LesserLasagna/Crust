@@ -8,7 +8,7 @@ answer it. `AGENTS.md` holds the short rule: answer every review comment.
 
 | Reviewer | Workflow | When it runs | What it posts |
 | --- | --- | --- | --- |
-| Droid review | [droid-review.yml](../.github/workflows/droid-review.yml) | A non-draft pull request is opened, reopened, marked ready for review, or updated (`synchronize`) | Inline comments on the diff and a summary review, plus security findings |
+| Droid review | [droid-review.yml](../.github/workflows/droid-review.yml) | A non-draft pull request is opened, edited, reopened, marked ready for review, or updated (`synchronize`) | Inline comments on the diff and a summary review, plus security findings |
 | Risk checklist | [pr-review.yml](../.github/workflows/pr-review.yml) | A pull request is opened, updated, reopened, or marked ready for review | A checklist in the Actions job summary, plus a pull request comment when the token can write |
 | `@droid` | [droid.yml](../.github/workflows/droid.yml) | A comment, review, or pull request body mentions `@droid` | A reply, or commits when asked to change code |
 | CodeQL | [codeql.yml](../.github/workflows/codeql.yml) | Pushes to `main` and pull requests | Code scanning alerts on the pull request |
@@ -16,9 +16,20 @@ answer it. `AGENTS.md` holds the short rule: answer every review comment.
 
 Droid review runs on every push to a ready pull request (`synchronize`), with
 `cancel-in-progress: true` so newer pushes cancel stale runs and review the
-final head. You can also comment `@droid review` on the pull request to ask for
-another pass manually (contributors without repository write access must ask a
-maintainer to post the command).
+final head. Each new head invalidates old factory delivery evidence. Edited
+events also force fresh full code and security review, including same-head base
+retargets. The workflow checks out the pinned upstream action and applies a
+bounded compatibility patch because that release otherwise remembers only the
+head and can reuse an identical diff. The patch checks its source anchors and
+fails closed if they change. Verify its behavior without credentials with
+`node scripts/tests/check_droid_retarget.mjs <pinned-action-checkout>` after
+applying the workflow's inline patch. This exercises the pinned lifecycle,
+same-head planner, identical-diff guard and security reuse guard. The upstream
+Bun suite requires a separately provisioned Bun runtime.
+
+For an additional manual pass,
+comment `@droid review` on the pull request (contributors without repository
+write access must ask a maintainer to post the command).
 
 ### When Droid review skips
 
