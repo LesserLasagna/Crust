@@ -69,11 +69,13 @@ fn web_clipboard_png_limit_and_pending_write_precedence() {
     let patch = SelectionBuffer::from_rgba(2, 2, [255, 0, 0, 255].repeat(4)).unwrap();
 
     // Even before the browser write resolves, app-initiated Paste prefers local cut pixels.
+    assert!(!state.prefers_local_web_clipboard());
     assert!(state.copy_to_web_clipboard(&patch, "Cut selection"));
     let Some(WebClipboardIntent::WritePng { seq, .. }) = state.take_web_clipboard_intent() else {
         panic!("expected WritePng");
     };
     assert_eq!(state.clipboard_sync, ClipboardSync::LocalOnly);
+    assert!(state.prefers_local_web_clipboard());
     state.paste_web_selection();
     assert_eq!(state.take_web_clipboard_intent(), None);
     assert_eq!(state.selection_outline_rect(), Some((0, 0, 2, 2)));
@@ -83,6 +85,7 @@ fn web_clipboard_png_limit_and_pending_write_precedence() {
     state.cancel_selection_or_drag();
     state.finish_web_clipboard_copy_ok(seq);
     assert_eq!(state.clipboard_sync, ClipboardSync::Synced);
+    assert!(!state.prefers_local_web_clipboard());
     state.paste_web_selection();
     assert!(matches!(
         state.take_web_clipboard_intent(),
@@ -144,6 +147,7 @@ fn web_clipboard_local_cut_precedence_vs_external_paste_event() {
         panic!("expected WritePng");
     };
     state.finish_web_clipboard_copy_error(seq, "NotAllowedError");
+    assert!(state.prefers_local_web_clipboard());
 
     // App-initiated paste prefers the locally retained buffer without queuing ReadImage.
     state.paste_web_selection();
@@ -159,6 +163,7 @@ fn web_clipboard_local_cut_precedence_vs_external_paste_event() {
         .finish_web_clipboard_paste_bytes(None, doc_gen, &external_png)
         .unwrap();
     assert_eq!(state.clipboard_sync, ClipboardSync::Synced);
+    assert!(!state.prefers_local_web_clipboard());
     assert_eq!(state.selection_outline_rect(), Some((0, 0, 3, 2)));
 }
 

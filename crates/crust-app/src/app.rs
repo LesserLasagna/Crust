@@ -488,8 +488,12 @@ impl PaintApp {
     fn pump_web_clipboard(&mut self, ctx: &egui::Context) {
         let image_paste_enabled =
             self.state.modal == ActiveModal::None && self.state.text_entry.is_none();
-        self.web_clipboard
-            .sync(ctx, image_paste_enabled, self.state.document_generation);
+        self.web_clipboard.sync(
+            ctx,
+            image_paste_enabled,
+            self.state.document_generation,
+            self.state.prefers_local_web_clipboard(),
+        );
         for event in self.web_clipboard.drain_events() {
             match event {
                 WebClipboardEvent::PasteBytes {
