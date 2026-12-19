@@ -127,14 +127,16 @@ services:
     command: ["--workspace", "${RDC_LSP_ROOT:-/workspace}", "--lsp", "rust-analyzer"]
 
 volumes:
+  # The factory gate names fresh per-run volumes so one candidate's build
+  # cannot change the cache or artifacts a later gate trusts.
   cargo-home:
-    name: crust-cargo-home
+    name: ${RDC_CARGO_HOME_VOLUME:-crust-cargo-home}
   # Override per worktree (RDC_TARGET_VOLUME) when several dev containers of
   # one project build at once: cargo judges a local crate fresh by mtime, and
   # every worktree is mounted at the same /workspace.
   cargo-target:
     name: ${RDC_TARGET_VOLUME:-crust-target}
   gate-target:
-    name: crust-gate-target
+    name: ${RDC_GATE_TARGET_VOLUME:-crust-gate-target}
   lsp-target:
     name: crust-lsp-target

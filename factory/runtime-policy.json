@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "delivery": "protected-two-pr-atomic",
+  "revision_attempts": 3,
+  "main_refresh_attempts": 3,
+  "external_wait_seconds": 600,
+  "worker_seconds": 600,
+  "total_seconds": 3480
+}
