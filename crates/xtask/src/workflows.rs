@@ -54,6 +54,17 @@ fn key_value(line: &str) -> Option<(&str, &str)> {
     Some((unquote(key), unquote(value)))
 }
 
+/// Splits a YAML flow sequence (`[a, b]`) into unquoted, non-empty items.
+fn flow_items(chunk: &str) -> impl Iterator<Item = &str> {
+    chunk
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(unquote)
+        .filter(|item| !item.is_empty())
+}
+
 /// The events a workflow triggers on, each with its 1-based line.
 fn triggers(lines: &[&str]) -> Vec<(String, usize)> {
     let mut out = Vec::new();
@@ -66,14 +77,7 @@ fn triggers(lines: &[&str]) -> Vec<(String, usize)> {
     };
     if !value.is_empty() {
         let push_flow = |out: &mut Vec<(String, usize)>, chunk: &str, line_no: usize| {
-            let trimmed = chunk.trim().trim_start_matches('[').trim_end_matches(']');
-            out.extend(
-                trimmed
-                    .split(',')
-                    .map(unquote)
-                    .filter(|name| !name.is_empty())
-                    .map(|name| (name.to_owned(), line_no)),
-            );
+            out.extend(flow_items(chunk).map(|name| (name.to_owned(), line_no)));
         };
         push_flow(&mut out, value, at + 1);
         if value.starts_with('[') && !value.contains(']') {
@@ -313,6 +317,19 @@ struct Workflow {
 const REQUIRED_REVIEW_ACTIONS: [&str; 4] =
     ["opened", "ready_for_review", "reopened", "synchronize"];
 
+fn apply_concurrency_field<'a>(
+    key: &str,
+    value: &'a str,
+    cancel: &mut bool,
+    group: &mut Option<&'a str>,
+) {
+    if key == "cancel-in-progress" && value == "true" {
+        *cancel = true;
+    } else if key == "group" {
+        *group = Some(value);
+    }
+}
+
 /// Returns `true` when `on.pull_request.types` explicitly subscribes to all
 /// four required review activity types (`opened`, `ready_for_review`,
 /// `reopened`, and `synchronize`). Default `pull_request` omits
@@ -341,10 +358,20 @@ fn pull_request_triggers_review_events(lines: &[&str]) -> bool {
     }) else {
         return false;
     };
-    if !pr_value.is_empty() {
-        return false;
-    }
     let mut seen: Vec<&str> = Vec::new();
+    if !pr_value.is_empty() {
+        let Some(inner) = pr_value.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+            return false;
+        };
+        if let Some((key, value)) = inner.split_once(':')
+            && unquote(key) == "types"
+        {
+            seen.extend(flow_items(value));
+        }
+        return REQUIRED_REVIEW_ACTIONS
+            .iter()
+            .all(|required| seen.contains(required));
+    }
     let mut child_iter = rest;
     while let Some(line) = child_iter.next() {
         if line.trim().is_empty() {
@@ -377,20 +404,13 @@ fn pull_request_triggers_review_events(lines: &[&str]) -> bool {
                 }
             }
         } else {
-            let chunk = v.trim_start_matches('[').trim_end_matches(']');
-            seen.extend(
-                chunk
-                    .split(',')
-                    .map(unquote)
-                    .filter(|item| !item.is_empty()),
-            );
+            seen.extend(flow_items(v));
             if v.starts_with('[') && !v.contains(']') {
                 for next in child_iter.by_ref() {
                     if !next.trim().is_empty() && indent(next) <= d {
                         break;
                     }
-                    let part = next.trim().trim_start_matches('[').trim_end_matches(']');
-                    seen.extend(part.split(',').map(unquote).filter(|item| !item.is_empty()));
+                    seen.extend(flow_items(next));
                     if next.contains(']') {
                         break;
                     }
@@ -405,7 +425,7 @@ fn pull_request_triggers_review_events(lines: &[&str]) -> bool {
 
 /// Returns `true` when top-level `concurrency:` sets `cancel-in-progress: true`
 /// and uses a stable PR-scoped `group` containing
-/// `github.event.pull_request.number` (without `github.sha` or
+/// `github.event.pull_request.number` or `github.ref` (without `github.sha` or
 /// `github.event.pull_request.head.sha`).
 fn cancels_pr_in_progress(lines: &[&str]) -> bool {
     let mut rest = lines.iter();
@@ -417,18 +437,9 @@ fn cancels_pr_in_progress(lines: &[&str]) -> bool {
     };
     let mut cancel = false;
     let mut group: Option<&str> = None;
-    if value.starts_with('{') && value.ends_with('}') {
-        for (k, v) in value
-            .trim_start_matches('{')
-            .trim_end_matches('}')
-            .split(',')
-            .filter_map(key_value)
-        {
-            if k == "cancel-in-progress" && v == "true" {
-                cancel = true;
-            } else if k == "group" {
-                group = Some(v);
-            }
+    if let Some(inner) = value.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        for (k, v) in inner.split(',').filter_map(key_value) {
+            apply_concurrency_field(k, v, &mut cancel, &mut group);
         }
     } else if value.is_empty() {
         for line in rest {
@@ -439,20 +450,38 @@ fn cancels_pr_in_progress(lines: &[&str]) -> bool {
                 break;
             }
             if let Some((k, v)) = key_value(line) {
-                if k == "cancel-in-progress" && v == "true" {
-                    cancel = true;
-                } else if k == "group" {
-                    group = Some(v);
-                }
+                apply_concurrency_field(k, v, &mut cancel, &mut group);
             }
         }
     }
     cancel
         && group.is_some_and(|g| {
-            g.contains("github.event.pull_request.number")
+            (g.contains("github.event.pull_request.number") || g.contains("github.ref"))
                 && !g.contains("github.sha")
                 && !g.contains("github.event.pull_request.head.sha")
         })
+}
+
+fn branch_admits_action(branch: &str, action: &str) -> bool {
+    if skips_pull_request(branch) {
+        return false;
+    }
+    for clause in branch.split("&&") {
+        let clause = clause.trim();
+        if let Some((lhs, rhs)) = clause.split_once("!=")
+            && lhs.trim().ends_with("github.event.action")
+            && unquote(rhs.trim().trim_end_matches(')')) == action
+        {
+            return false;
+        }
+        if let Some((lhs, rhs)) = clause.split_once("==")
+            && lhs.trim().ends_with("github.event.action")
+            && unquote(rhs.trim().trim_end_matches(')')) != action
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Returns `true` when an `if:` expression excludes any required PR review
@@ -461,28 +490,11 @@ fn skips_review_action(condition: &str) -> bool {
     if !condition.contains("github.event.action") {
         return false;
     }
-    let mut allowed: Vec<&str> = Vec::new();
-    let mut saw_eq = false;
-    for clause in condition.split(['&', '|']) {
-        let clause = clause.trim();
-        if let Some((lhs, rhs)) = clause.split_once("!=")
-            && lhs.trim().ends_with("github.event.action")
-        {
-            let value = unquote(rhs.trim().trim_end_matches(')'));
-            if REQUIRED_REVIEW_ACTIONS.contains(&value) {
-                return true;
-            }
-        } else if let Some((lhs, rhs)) = clause.split_once("==")
-            && lhs.trim().ends_with("github.event.action")
-        {
-            saw_eq = true;
-            allowed.push(unquote(rhs.trim().trim_end_matches(')')));
-        }
-    }
-    saw_eq
-        && !REQUIRED_REVIEW_ACTIONS
-            .iter()
-            .all(|required| allowed.contains(required))
+    REQUIRED_REVIEW_ACTIONS.iter().any(|action| {
+        !condition
+            .split("||")
+            .any(|branch| branch_admits_action(branch, action))
+    })
 }
 
 fn inspect(rel: &Path, text: &str) -> Workflow {
@@ -749,6 +761,25 @@ mod tests {
             "",
         );
         assert_eq!(run(&[("review.yml", &default_pr)]).len(), 1);
+    }
+
+    #[test]
+    fn accepts_inline_mapping_ref_group_and_or_action_guard() {
+        let inline_pr = REVIEW.replace(
+            "  pull_request:\n    types: [opened, ready_for_review, reopened, synchronize]",
+            "  pull_request: {types: [opened, ready_for_review, reopened, synchronize]}",
+        );
+        assert!(run(&[("review.yml", &inline_pr)]).is_empty());
+        let ref_group = REVIEW.replace(
+            "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
+            "${{ github.workflow }}-${{ github.ref }}",
+        );
+        assert!(run(&[("review.yml", &ref_group)]).is_empty());
+        let or_guard = REVIEW.replace(
+            "  review:\n    steps:",
+            "  review:\n    if: github.event_name == 'pull_request' || github.event.action == 'created'\n    steps:",
+        );
+        assert!(run(&[("review.yml", &or_guard)]).is_empty());
     }
 
     #[test]
