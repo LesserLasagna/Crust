@@ -102,6 +102,19 @@ impl PaintAppState {
         }
     }
 
+    /// Returns `true` when the in-app clipboard holds a local buffer that has not yet synced (or
+    /// failed to sync) to the browser OS clipboard, so `Ctrl+V` should prefer local pixels.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "web clipboard local-only check is used on wasm32 and unit tests"
+        )
+    )]
+    pub(crate) const fn prefers_local_web_clipboard(&self) -> bool {
+        matches!(self.clipboard_sync, ClipboardSync::LocalOnly) && self.clipboard.is_some()
+    }
+
     /// Handles app-initiated `Paste` (`Ctrl+V` / `Edit -> Paste`) on `wasm32`, preferring the
     /// locally retained clipboard buffer when the previous copy/cut has not yet synced (or failed
     /// to sync) to the browser clipboard (`ClipboardSync::LocalOnly`). Suppressed while a modal or
