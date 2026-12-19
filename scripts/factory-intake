@@ -2,11 +2,17 @@
 # Factory admission gate: verify an OpenSpec change has every required artifact
 # and passes strict OpenSpec validation before entering `implement`.
 set -euo pipefail
-top=$(cd "$(dirname "$0")/.." && pwd)
+self=$(cd "$(dirname "$0")/.." && pwd)
+top=$self
+# --tree DIR admits another checkout using this script's own OpenSpec launcher.
+if [ "${1:-}" = --tree ]; then
+  top=$(cd "${2:?--tree needs a directory}" && pwd)
+  shift 2
+fi
 cd "$top"
 
 if [ "$#" -ne 1 ] || [ -z "${1:-}" ]; then
-  printf 'usage: scripts/factory-intake <change-name>\n' >&2
+  printf 'usage: scripts/factory-intake [--tree DIR] <change-name>\n' >&2
   exit 2
 fi
 
@@ -45,9 +51,10 @@ for spec_file in "${delta_specs[@]}"; do
   fi
 done
 
-"$top/scripts/check-spec-first" cross-specs --change "$change"
-"$top/scripts/check-spec-first" cross-specs
-scripts/openspec validate "$change" --type change --strict --no-interactive
-scripts/openspec validate --all --strict --no-interactive
+cd "$self"
+"$self/scripts/check-spec-first" --tree "$top" cross-specs --change "$change"
+"$self/scripts/check-spec-first" --tree "$top" cross-specs
+"$self/scripts/openspec" --tree "$top" validate "$change" --type change --strict --no-interactive
+"$self/scripts/openspec" --tree "$top" validate --all --strict --no-interactive
 
 printf 'factory-intake: APPROVED (%s)\n' "$change"

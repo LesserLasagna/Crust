@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Validate bounded, identity-bound worker/scorer/checkpoint JSON."""
+
+import argparse
+from pathlib import Path
+import sys
+
+from factorylib.evidence import load_result, validate_checkpoint, validate_result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kind", choices=["worker", "scorer", "checkpoint"])
+    parser.add_argument("path", type=Path)
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--issue", required=True, type=int)
+    parser.add_argument("--slug", required=True)
+    parser.add_argument("--head", required=True)
+    parser.add_argument("--stage", required=True)
+    parser.add_argument("--scorer", default="")
+    parser.add_argument("--require-approve", action="store_true")
+    args = parser.parse_args()
+    expected = {"repository": args.repo, "issue": args.issue, "slug": args.slug,
+                "head": args.head, "stage": args.stage, "scorer": args.scorer}
+    try:
+        value = load_result(args.path)
+        if args.kind == "checkpoint":
+            validate_checkpoint(value, expected)
+        else:
+            validate_result(args.kind, value, expected, args.require_approve)
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        print(f"factory-evidence: blocked: {error}", file=sys.stderr)
+        return 1
+    print("factory-evidence: structurally valid; live postconditions still required")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

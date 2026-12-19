@@ -3,16 +3,54 @@
 # OpenSpec image (`OPENSPEC_IMAGE`) mounted on the repository root.
 set -euo pipefail
 top=$(cd "$(dirname "$0")/.." && pwd)
+image=${OPENSPEC_IMAGE:-pictcaster-openspec:3645c5561a27}
+if [ "${1:-}" = --print-image ]; then
+  printf "%s\\n" "$image"
+  exit 0
+fi
+backend_file=
+if [ "${1:-}" = --backend-file ]; then
+  backend_file=${2:?--backend-file needs a path}
+  shift 2
+fi
+# --tree DIR validates another checkout with this trusted launcher.
+if [ "${1:-}" = --tree ]; then
+  top=$(cd "${2:?--tree needs a directory}" && pwd)
+  shift 2
+fi
+
+if [ -n "${FACTORY_OPENSPEC_BIN:-}" ]; then
+  executable=$(command -v "$FACTORY_OPENSPEC_BIN") || {
+    printf "openspec: configured FACTORY_OPENSPEC_BIN is not executable.\\n" >&2
+    exit 1
+  }
+  if [[ "$executable" != /* ]]; then
+    executable="$PWD/$executable"
+  fi
+  [ -z "$backend_file" ] || printf 'local\n' >"$backend_file"
+  cd "$top"
+  exec "$executable" "$@"
+fi
 
 if command -v openspec >/dev/null 2>&1; then
+  [ -z "$backend_file" ] || printf 'local\n' >"$backend_file"
   cd "$top"
   exec openspec "$@"
 fi
 
-command -v docker >/dev/null 2>&1 || {
+docker=${FACTORY_DOCKER_BIN:-docker}
+command -v "$docker" >/dev/null 2>&1 || {
   printf 'openspec: neither openspec nor docker found in PATH.\n' >&2
   exit 1
 }
 
-image=${OPENSPEC_IMAGE:-pictcaster-openspec:3645c5561a27}
-exec docker run --rm -u "$(id -u):$(id -g)" -v "$top:/work" -w /work "$image" "$@"
+run_args=(--rm --pull never)
+if [ -n "${RDC_OWNER:-}" ]; then
+  [[ "$RDC_OWNER" =~ ^[a-f0-9]{32}$ ]] || {
+    printf 'openspec: invalid run owner\n' >&2
+    exit 2
+  }
+  run_args+=(--label "crust.factory.run=$RDC_OWNER")
+fi
+[ -z "$backend_file" ] || printf 'docker\n' >"$backend_file"
+exec "$docker" run "${run_args[@]}" -u "$(id -u):$(id -g)" -v "$top:/work" -w /work "$image" "$@"

@@ -13,6 +13,9 @@ trap 'rm -rf "$tmpdir"' EXIT
 state_dir="$tmpdir/state"
 bin_dir="$tmpdir/bin"
 worktree="$tmpdir/worktree"
+runtime_dir="$tmpdir/runtime"
+mkdir -m 700 -p "$runtime_dir"
+export XDG_RUNTIME_DIR="$runtime_dir"
 mkdir -p "$state_dir/issues" "$state_dir/labels" "$bin_dir" \
   "$worktree/factory/work-items" "$worktree/openspec/changes"
 
@@ -26,6 +29,67 @@ sub=${1:-}
 shift || true
 
 case "$sub" in
+  api)
+    printf '%s\n' "$*" >>"$state/api.log"
+    path=${1:-}
+    if [ "$path" = "--method" ]; then
+      [ "$2" = "PATCH" ] || exit 2
+      [ "${MOCK_CHECKPOINT_FAIL:-0}" != "1" ] || exit 1
+      path=$3
+      shift 3
+      id=${path##*/}
+      issue=$((id - 1000))
+      [ "$1" = "-f" ] || exit 2
+      printf '%s\n' "${2#body=}" >"$state/issues/$issue/checkpoint"
+      {
+        printf -- '---COMMENT---\n'
+        printf '%s\n' "${2#body=}"
+      } >"$state/issues/$issue/comments"
+      exit 0
+    fi
+    case "$path" in
+      graphql)
+        printf '%s\n' "$*" >>"$state/project_api.log"
+        if [ "${MOCK_PROJECT_API_FAIL:-0}" = "1" ]; then
+          printf 'gh: Could not resolve to a ProjectV2 with the number 4.\n' >&2
+          exit 1
+        fi
+        if [ -f "$state/project_workflows" ]; then
+          cat "$state/project_workflows"
+        fi
+        ;;
+      user)
+        printf 'repository-owner\n'
+        ;;
+      repos/*/issues/comments/*)
+        id=${path##*/}
+        cat "$state/issues/$((id - 1000))/checkpoint"
+        ;;
+      repos/*/issues/*/comments)
+        issue=${path%/comments}
+        issue=${issue##*/}
+        if [ -f "$state/issues/$issue/checkpoint" ]; then
+          marker=$(grep '^<!-- crust-factory-checkpoint:v1 ' "$state/issues/$issue/checkpoint")
+          author=repository-owner
+          if [ -f "$state/issues/$issue/checkpoint-author" ]; then author=$(cat "$state/issues/$issue/checkpoint-author"); fi
+          printf '%s\t%s\t%s\n' "$((1000 + issue))" "$author" "$marker"
+        fi
+        ;;
+      repos/*/collaborators/*/permission)
+        actor=${path#*/collaborators/}
+        actor=${actor%/permission}
+        if [ "$actor" = "repository-owner" ]; then printf 'admin\n'; exit 0; fi
+        [ -f "$state/permissions/$actor" ] || exit 1
+        cat "$state/permissions/$actor"
+        ;;
+      repos/*/issues/*)
+        issue=${path##*/}
+        [ -d "$state/issues/$issue" ] || exit 1
+        printf '%s\t%s\n' "${MOCK_ISSUE_STATE:-open}" "${MOCK_IS_PR:-false}"
+        ;;
+      *) exit 2 ;;
+    esac
+    ;;
   label)
     action=${1:-}
     shift || true
@@ -47,34 +111,94 @@ case "$sub" in
   project)
     action=${1:-}
     shift || true
+    if [ "$action" = "item-list" ]; then
+      [ "${MOCK_PROJECT_READ_FAIL:-0}" != "1" ] || exit 1
+      if [ "${MOCK_PROJECT_POST_READ_FAIL:-0}" = "1" ] && [ -f "$state/added_project_item" ]; then exit 1; fi
+      while [ "$#" -gt 0 ]; do
+        if [ "$1" = "--jq" ]; then
+          query=$2
+          url=${query#*https://github.com/}
+          url="https://github.com/${url%%\"*}"
+          [ -f "$state/project_items" ] || break
+          # Mirrors jq: only a downcased comparison matches the canonical URL.
+          if [[ "$query" == *ascii_downcase* ]]; then
+            grep -Fix "$url" "$state/project_items" | tr '[:upper:]' '[:lower:]' || true
+          else
+            grep -Fx "$url" "$state/project_items" || true
+          fi
+          break
+        fi
+        shift
+      done
+      exit 0
+    fi
     [ "$action" = "item-add" ] || exit 2
     if [ "${MOCK_PROJECT_FAIL:-0}" = "1" ]; then
       exit 1
     fi
     printf '%s\n' "$*" >>"$state/project_adds.log"
-    ;;
-  api)
-    printf '%s\n' "$*" >>"$state/project_api.log"
-    if [ "${MOCK_PROJECT_API_FAIL:-0}" = "1" ]; then
-      printf 'gh: Could not resolve to a ProjectV2 with the number 4.\n' >&2
-      exit 1
-    fi
-    if [ -f "$state/project_workflows" ]; then
-      cat "$state/project_workflows"
-    fi
+    touch "$state/added_project_item"
+    [ "${MOCK_PROJECT_SKIP_ADD:-0}" != "1" ] || exit 0
+    while [ "$#" -gt 0 ]; do
+      # The forge stores the canonical repository spelling, whatever the request used.
+      if [ "$1" = "--url" ]; then printf 'https://github.com/LesserLasagna/Crust/issues/%s\n' "${2##*/}" >>"$state/project_items"; break; fi
+      shift
+    done
     ;;
   issue)
     action=${1:-}
     shift || true
     if [ "$action" = "list" ]; then
+      filter="" limit=1000 count=0 query=""
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --label) filter=$2; shift 2 ;;
+          --limit) limit=$2; shift 2 ;;
+          --jq) query=$2; shift 2 ;;
+          *) shift ;;
+        esac
+      done
+      if [ -n "$query" ] && [[ "$query" == *"WIP scan"* ]]; then printf 'scan\n' >>"$state/wip-scans"; fi
+      if [ -n "$query" ] && [[ "$query" == *"WIP scan"* ]] && [ "${MOCK_WIP_SCAN:-0}" != "1" ]; then exit 0; fi
+      if [ -n "$query" ] && [[ "$query" == *"WIP scan"* ]]; then
+        python3 - "$state" "$limit" "$query" <<'PY_WIP'
+import json
+from pathlib import Path
+import subprocess
+import sys
+rows = []
+for directory in sorted((Path(sys.argv[1]) / "issues").iterdir()):
+    labels = (directory / "labels").read_text().splitlines()
+    state = directory / "state"
+    rows.append({"number": int(directory.name), "labels": [{"name": label} for label in labels],
+                 "state": state.read_text().strip() if state.exists() else "OPEN"})
+    if len(rows) >= int(sys.argv[2]):
+        break
+result = subprocess.run(["jq", "-r", sys.argv[3]], input=json.dumps(rows), text=True)
+sys.exit(result.returncode)
+PY_WIP
+        exit 0
+      fi
       for dir in "$state"/issues/*; do
         [ -d "$dir" ] || continue
         num=$(basename "$dir")
+        if [ -n "$filter" ] && ! grep -Fxq "$filter" "$dir/labels" 2>/dev/null; then
+          continue
+        fi
         csv=""
         if [ -f "$dir/labels" ]; then
           csv=$(tr '\n' ',' <"$dir/labels" | sed 's/,$//')
         fi
+        if [ -n "$query" ] && [[ "$query" == *"WIP scan"* ]]; then
+          active=0
+          while IFS= read -r label; do
+            case "$label" in stage:*) [ "$label" = "stage:done" ] || active=1 ;; esac
+          done <"$dir/labels"
+          [ "$active" -eq 1 ] || continue
+        fi
         printf '%s|%s\n' "$num" "$csv"
+        count=$((count + 1))
+        [ "$count" -lt "$limit" ] || break
       done
       exit 0
     fi
@@ -153,6 +277,10 @@ case "$sub" in
             *) shift ;;
           esac
         done
+        if [[ "$body" == '<!-- crust-factory-checkpoint:v1 '* ]]; then
+          printf '%s\n' "$body" >"$issue_dir/checkpoint"
+          printf 'repository-owner\n' >"$issue_dir/checkpoint-author"
+        fi
         {
           printf -- '---COMMENT---\n'
           printf '%s\n' "$body"
@@ -173,6 +301,7 @@ EOF
 cat >"$bin_dir/factory-intake" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+[ "${1:-}" != --tree ] || shift 2
 printf '%s\n' "$*" >>"${MOCK_STATE_DIR:?}/intake.log"
 if [ "${MOCK_INTAKE_FAIL:-0}" = "1" ]; then
   printf 'factory-intake: REJECTED (%s)\n' "${1:-}" >&2
@@ -190,7 +319,21 @@ if [ "${MOCK_GATE_FAIL:-0}" = "1" ]; then
   printf 'gate: FAILED\n' >&2
   exit 1
 fi
+if [ "${MOCK_GATE_MISSING:-0}" = "1" ]; then
+  printf 'tests passed\n'
+  exit 0
+fi
 printf 'gate: PASSED, every step ran\n'
+EOF
+
+cat >"$bin_dir/mock-git" <<'EOF'
+#!/bin/sh
+case "$1" in
+  rev-parse) printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n' ;;
+  status) exit 0 ;;
+  -c) [ "${7:-}" = checkout ] || exit 1 ;;
+  *) exit 1 ;;
+esac
 EOF
 
 # Stub openspec controllable via MOCK_OPENSPEC_FAIL.
@@ -205,15 +348,28 @@ fi
 printf 'Totals: 4 passed, 0 failed (4 items)\n'
 EOF
 
-chmod +x "$bin_dir/gh" "$bin_dir/factory-intake" "$bin_dir/mock-gate" "$bin_dir/openspec"
+chmod +x "$bin_dir/gh" "$bin_dir/factory-intake" "$bin_dir/mock-gate" "$bin_dir/mock-git" "$bin_dir/openspec"
 
 export MOCK_STATE_DIR="$state_dir"
 export FACTORY_GH_BIN="$bin_dir/gh"
 export FACTORY_INTAKE_BIN="$bin_dir/factory-intake"
 export FACTORY_GATE_CMD="$bin_dir/mock-gate"
+export FACTORY_EVIDENCE_DIR="$tmpdir/evidence"
+export FACTORY_DOCKER_BIN=/bin/true
+export FACTORY_GIT_BIN="$bin_dir/mock-git"
 export FACTORY_OPENSPEC_BIN="$bin_dir/openspec"
+cat >"$bin_dir/delivery.py" <<'EOF'
+import os
+import sys
+from pathlib import Path
+with (Path(os.environ["MOCK_STATE_DIR"]) / "delivery.log").open("a") as stream:
+    stream.write(" ".join(sys.argv[1:]) + "\n")
+sys.exit(1 if os.environ.get("MOCK_DELIVERY_FAIL") == "1" else 0)
+EOF
+export FACTORY_DELIVERY_BIN="$bin_dir/delivery.py"
 export FACTORY_WORKTREE="$worktree"
 export FACTORY_REPO="LesserLasagna/Crust"
+export FACTORY_ACTOR="repository-owner"
 
 tests_run=0
 
@@ -259,6 +415,20 @@ assert_stage_is() {
     fail "issue #$num expected stage '$expected', got '$actual'"
 }
 
+scorer_fixtures() {
+  local issue=$1 slug=$2 score=${3:-0.8} name directory
+  directory=$(PYTHONPATH="$top/scripts" python3 -B -c 'import sys; from factorylib.quality import Quality; print(Quality(*sys.argv[1:3], int(sys.argv[3]), sys.argv[4], "WI-001").directory)' \
+    "$worktree" LesserLasagna/Crust "$issue" "$slug")
+  mkdir -p "$directory"
+  for name in code-quality spec-conformance; do
+    jq -n --arg scorer "$name" --arg slug "$slug" --argjson issue "$issue" --argjson score "$score" '
+      {version:1,repository:"LesserLasagna/Crust",issue:$issue,slug:$slug,
+       head:"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",stage:"score",scorer:$scorer,
+       verdict:"approve",score:$score,evidence:["Fixture verified against the current head."],findings:[]}
+    ' >"$directory/$name.json"
+  done
+}
+
 # 1. sync-labels creates feature-pipeline (fc6183) and all 7 stage:* labels.
 "$pipeline" sync-labels
 expected_labels=(
@@ -288,9 +458,12 @@ status_out=$("$pipeline" status 10)
 grep -q 'issue: #10' <<<"$status_out" || fail "status missing issue number"
 grep -q 'stage: unassigned' <<<"$status_out" || fail "status should report unassigned"
 
-# Non-fatal project sync check.
-FACTORY_PROJECT_NUMBER=4 MOCK_PROJECT_FAIL=1 \
-  "$pipeline" start 10 --slug demo-feat --wi WI-010 --apply-label >/dev/null
+# Required project sync blocks admission and resumes after recovery.
+if FACTORY_PROJECT_NUMBER=4 MOCK_PROJECT_FAIL=1 \
+  "$pipeline" start 10 --slug demo-feat --wi WI-010 --apply-label >/dev/null 2>&1; then
+  fail "required project failure must block start"
+fi
+FACTORY_PROJECT_NUMBER=4 "$pipeline" start 10 --slug demo-feat --wi WI-010 --apply-label >/dev/null
 assert_has_label 10 "feature-pipeline"
 assert_stage_is 10 "triage"
 grep -q 'Crust Feature Pipeline' "$state_dir/issues/10/comments" || \
@@ -307,6 +480,8 @@ printf 'keep-existing\n' >"$worktree/openspec/changes/scaffold-test/proposal.md"
 "$pipeline" start 11 --slug scaffold-test --wi WI-011 --scaffold >/dev/null
 [ -f "$worktree/factory/work-items/WI-011-scaffold-test.md" ] || \
   fail "scaffold should create work-item markdown"
+grep -Fq 'feat/issue-11-scaffold-test' "$worktree/factory/work-items/WI-011-scaffold-test.md" || \
+  fail "work item must use deterministic issue branch"
 [ -f "$worktree/openspec/changes/scaffold-test/specs/scaffold-test/spec.md" ] || \
   fail "scaffold should create delta spec"
 grep -Fxq 'keep-existing' "$worktree/openspec/changes/scaffold-test/proposal.md" || \
@@ -377,24 +552,31 @@ if "$pipeline" advance 10 --to handoff --code-score 0.9 --spec-score 0.79 >/dev/
 fi
 assert_stage_is 10 "score"
 
+if "$pipeline" advance 10 --to handoff --code-score 1.0 --spec-score 1.0 >/dev/null 2>&1; then
+  fail "legacy numeric scores must not replace independent scorer evidence"
+fi
+scorer_fixtures 10 demo-feat 1.01
+if "$pipeline" advance 10 --to handoff --code-score 0.8 --spec-score 0.8 >/dev/null 2>&1; then
+  fail "scores above one must not pass"
+fi
+scorer_fixtures 10 demo-feat
 "$pipeline" advance 10 --to handoff --code-score 0.8 --spec-score 0.95 >/dev/null
 assert_stage_is 10 "handoff"
 pass "score -> handoff enforces code-score >= 0.8 and spec-score >= 0.8"
 
-# 11. handoff -> done blocked on failing openspec validate, then succeeds when passing.
-if MOCK_OPENSPEC_FAIL=1 "$pipeline" advance 10 --to "done" >/dev/null 2>&1; then
-  fail "handoff -> done should fail when openspec validate fails"
+# 11. handoff -> done is guarded by the independent remote delivery verifier.
+if MOCK_DELIVERY_FAIL=1 "$pipeline" advance 10 --to "done" >/dev/null 2>&1; then
+  fail "handoff -> done should fail when remote delivery verification fails"
 fi
 assert_stage_is 10 "handoff"
 
 "$pipeline" advance 10 --to "done" >/dev/null
 assert_stage_is 10 "done"
-grep -Fxq 'validate --all --strict --no-interactive' "$state_dir/openspec.log" || \
-  fail "openspec validate not invoked with --all --strict --no-interactive"
+grep -q '^done ' "$state_dir/delivery.log" || fail "strict delivery verifier not invoked"
 if "$pipeline" advance 10 --to blocked --reason "cannot block done" >/dev/null 2>&1; then
   fail "done should be terminal"
 fi
-pass "handoff -> done guarded by openspec validate and done is terminal"
+pass "handoff -> done requires verified delivery and done is terminal"
 
 # 12. blocked requires --reason and unblocks cleanly with target guard enforcement.
 init_issue 12 "feature-pipeline" "stage:spec"
@@ -408,18 +590,26 @@ assert_stage_is 12 "blocked"
 grep -q 'waiting on upstream fixture' "$state_dir/issues/12/comments" || \
   fail "blocked comment missing reason"
 
-if MOCK_INTAKE_FAIL=1 "$pipeline" advance 12 --to implement --slug demo-feat >/dev/null 2>&1; then
+if MOCK_INTAKE_FAIL=1 "$pipeline" advance 12 --to implement --slug demo-feat --reason "upstream fixture ready" >/dev/null 2>&1; then
   fail "unblocking to implement should enforce factory-intake guard"
 fi
 assert_stage_is 12 "blocked"
 
-"$pipeline" advance 12 --to implement --slug demo-feat >/dev/null
+if "$pipeline" advance 12 --to implement --slug demo-feat >/dev/null 2>&1; then
+  fail "blocked recovery without --reason should fail"
+fi
+assert_stage_is 12 "blocked"
+
+"$pipeline" advance 12 --to implement --slug demo-feat --reason "upstream fixture ready" >/dev/null
 assert_stage_is 12 "implement"
 pass "blocked requires reason and enforces target guard on unblock"
 
 # 13. run end-to-end happy path and stop-on-guard-failure check.
 init_issue 13
+scorer_fixtures 13 e2e-feat
+: >"$state_dir/wip-scans"
 FACTORY_PROJECT_NUMBER=4 "$pipeline" run 13 --slug e2e-feat --wi WI-013 --code-score 0.9 --spec-score 0.9 >/dev/null
+[ "$(wc -l <"$state_dir/wip-scans")" -eq 1 ] || fail "unstaged run must scan WIP only once"
 assert_has_label 13 "feature-pipeline"
 assert_stage_is 13 "done"
 grep -q '4 --owner LesserLasagna --url https://github.com/LesserLasagna/Crust/issues/13' \
@@ -481,7 +671,281 @@ FACTORY_API_KEY="" "$runner" 42 >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 1 ] || fail "run-droid-pipeline should exit 1 when FACTORY_API_KEY is unset (got $rc)"
 pass "run-droid-pipeline validates arguments and FACTORY_API_KEY offline"
 
-# 17. audit-project requires the four built-in project workflows to be enabled.
+# 17. authorize admits only maintainers before any issue, label, or board write.
+mkdir -p "$state_dir/permissions"
+printf 'write\n' >"$state_dir/permissions/maintainer"
+printf 'read\n' >"$state_dir/permissions/reader"
+init_issue 40
+before=$(find "$state_dir" -type f -newer "$state_dir/permissions/reader" | sort)
+"$pipeline" authorize --actor maintainer >/dev/null || fail "write actor should be authorized"
+for actor in reader unknown 'bad/actor'; do
+  if "$pipeline" authorize --actor "$actor" >/dev/null 2>&1; then
+    fail "actor '$actor' must not be authorized"
+  fi
+done
+after=$(find "$state_dir" -type f -newer "$state_dir/permissions/reader" ! -name api.log | sort)
+[ "$before" = "$after" ] || fail "authorize must not mutate issue, label, or board state"
+[ ! -s "$state_dir/issues/40/labels" ] || fail "unauthorized admission must not add labels"
+pass "authorize admits maintainers only and performs no writes"
+
+# 18. Repeated and partially scaffolded admission reuse identity and comment.
+init_issue 11 "feature-pipeline"
+rm -f "$state_dir/issues/11/checkpoint"
+"$pipeline" start 11 --slug scaffold-test --wi WI-011 --scaffold >/dev/null
+"$pipeline" start 11 --scaffold >/dev/null
+[ "$(grep -c -- '---COMMENT---' "$state_dir/issues/11/comments")" -eq 1 ] || \
+  fail "repeated start must reuse one checkpoint comment"
+grep -Fxq 'keep-existing' "$worktree/openspec/changes/scaffold-test/proposal.md" || \
+  fail "replay must preserve existing proposal"
+rm "$worktree/openspec/changes/scaffold-test/design.md"
+"$pipeline" start 11 --scaffold >/dev/null
+[ -f "$worktree/openspec/changes/scaffold-test/design.md" ] || fail "replay must complete missing artifacts"
+before=$(cksum "$state_dir/issues/11/labels" "$state_dir/issues/11/comments" "$state_dir/issues/11/checkpoint")
+for args in '--slug conflicting-slug' '--wi WI-099'; do
+  read -r -a replay_args <<<"$args"
+  if "$pipeline" start 11 "${replay_args[@]}" --scaffold >/dev/null 2>&1; then
+    fail "conflicting replay must fail"
+  fi
+done
+after=$(cksum "$state_dir/issues/11/labels" "$state_dir/issues/11/comments" "$state_dir/issues/11/checkpoint")
+[ "$before" = "$after" ] || fail "conflicting replay must not mutate remote state"
+pass "start replay preserves identity, comment, and existing files"
+
+init_issue 41 "feature-pipeline"
+cat >"$worktree/factory/work-items/WI-041-recovered.md" <<'EOF'
+# WI-041: recovered
+
+- **GitHub Issue**: `#41`
+EOF
+"$pipeline" start 41 --scaffold >/dev/null
+grep -q 'slug=recovered wi=WI-041' "$state_dir/issues/41/checkpoint" || fail "recover identity from work item before checkpoint exists"
+init_issue 42 "feature-pipeline"
+if "$pipeline" start 42 --slug recovered --wi WI-041 --scaffold >/dev/null 2>&1; then
+  fail "work item owned by another issue must be rejected"
+fi
+[ ! -s "$state_dir/issues/42/comments" ] || fail "identity conflict must not create checkpoint"
+assert_lacks_label 42 stage:triage
+pass "start recovers local identity and rejects conflicting work-item ownership"
+
+init_issue 43 "feature-pipeline"
+if FACTORY_PROJECT_NUMBER=4 MOCK_PROJECT_READ_FAIL=1 "$pipeline" run 43 --slug project-blocked --code-score 0.9 --spec-score 0.9 >/dev/null 2>&1; then
+  fail "project read failure must block worker pipeline"
+fi
+assert_lacks_label 43 stage:implement
+FACTORY_PROJECT_NUMBER=4 "$pipeline" start 43 --slug project-blocked >/dev/null
+FACTORY_PROJECT_NUMBER=4 "$pipeline" start 43 --slug project-blocked >/dev/null
+[ "$(grep -c '/issues/43$' "$state_dir/project_items")" -eq 1 ] || fail "project retry must not duplicate item"
+pass "required project readback blocks execution and retries without duplicates"
+
+init_issue 44 "feature-pipeline"
+for marker in \
+  '<!-- crust-factory-checkpoint:v1 issue=99 stage=triage slug=safe wi=WI-044 -->' \
+  '<!-- crust-factory-checkpoint:v1 issue=44 stage=done slug=safe wi=WI-044 -->' \
+  '<!-- crust-factory-checkpoint:v1 issue=44 stage=triage slug=safe wi=WI-044 success=true -->' \
+  '<!-- crust-factory-checkpoint:v1 stage=triage slug=safe wi=WI-044 -->'; do
+  printf '%s\n' "$marker" >"$state_dir/issues/44/checkpoint"
+  if "$pipeline" start 44 --slug safe --wi WI-044 >/dev/null 2>&1; then
+    fail "stale or malformed remote checkpoint must fail"
+  fi
+  assert_lacks_label 44 stage:triage
+done
+rm "$state_dir/issues/44/checkpoint"
+"$pipeline" start 44 --slug safe --wi WI-044 >/dev/null
+local_record="$worktree/.reports/factory/LesserLasagna-Crust-44.json"
+[ -f "$local_record" ] || fail "admission must save sanitized local checkpoint"
+jq '. + {gate_passed:true}' "$local_record" >"$tmpdir/forged.json"
+cp "$tmpdir/forged.json" "$local_record"
+if "$pipeline" start 44 --slug safe --wi WI-044 >/dev/null 2>&1; then
+  fail "fabricated local success must fail strict validation"
+fi
+pass "admission rejects stale remote and forged local checkpoints"
+
+for attempt in 46 47 48 49 50; do
+  init_issue "$attempt" "feature-pipeline"
+  python3 - "$pipeline" "$attempt" <<'PY'
+import subprocess
+import sys
+children = []
+try:
+    for _ in range(2):
+        children.append(subprocess.Popen(
+            [sys.argv[1], "start", "--wi", sys.argv[2], sys.argv[2],
+             "--slug", "concurrent-admission-" + sys.argv[2], "--scaffold"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+    for child in children:
+        output, error = child.communicate(timeout=10)
+        if child.returncode:
+            raise RuntimeError(error)
+finally:
+    for child in children:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+PY
+  [ "$(grep -c -- '---COMMENT---' "$state_dir/issues/$attempt/comments")" -eq 1 ] || \
+    fail "concurrent admission must create one checkpoint"
+done
+pass "five concurrent admissions reuse one issue execution and checkpoint"
+
+init_issue 51 "feature-pipeline"
+"$pipeline" start 51 --slug stage-replay >/dev/null
+"$pipeline" advance 51 --to spec --slug stage-replay >/dev/null
+before=$(cksum "$state_dir/issues/51/comments" "$state_dir/issues/51/labels")
+"$pipeline" advance 51 --to spec --slug stage-replay >/dev/null || fail "verified same-stage replay must succeed"
+after=$(cksum "$state_dir/issues/51/comments" "$state_dir/issues/51/labels")
+[ "$before" = "$after" ] || fail "same-stage replay must not write labels or comments"
+"$pipeline" advance 51 --to blocked --reason "waiting for validated spec" >/dev/null
+grep -q 'waiting for validated spec' "$state_dir/issues/51/checkpoint" || fail "blocked reason must be retained in checkpoint"
+"$pipeline" advance 51 --to spec --reason "validated spec ready" >/dev/null
+[ "$(grep -c -- '---COMMENT---' "$state_dir/issues/51/comments")" -eq 1 ] || fail "transitions must update one checkpoint"
+init_issue 52 "feature-pipeline" "stage:triage" "stage:spec"
+before=$(cksum "$state_dir/issues/52/comments" "$state_dir/issues/52/labels")
+if "$pipeline" run 52 --slug conflicting-stages --code-score 0.9 --spec-score 0.9 >/dev/null 2>&1; then
+  fail "run must reject conflicting stage labels"
+fi
+after=$(cksum "$state_dir/issues/52/comments" "$state_dir/issues/52/labels")
+[ "$before" = "$after" ] || fail "conflicting stages must not mutate remote state"
+pass "stage replay, blocked recovery, and conflicting labels preserve exact remote state"
+
+init_issue 53 "feature-pipeline"
+rm -f "$state_dir/added_project_item"
+if FACTORY_PROJECT_NUMBER=4 MOCK_PROJECT_POST_READ_FAIL=1 "$pipeline" start 53 --slug project-partial >/dev/null 2>&1; then
+  fail "unverified project write must block admission"
+fi
+assert_lacks_label 53 stage:triage
+FACTORY_PROJECT_NUMBER=4 "$pipeline" start 53 --slug project-partial >/dev/null
+[ "$(grep -c '/issues/53$' "$state_dir/project_items")" -eq 1 ] || fail "recover partial project write without duplicate item"
+init_issue 54 "feature-pipeline"
+if FACTORY_PROJECT_NUMBER=4 MOCK_PROJECT_SKIP_ADD=1 "$pipeline" start 54 --slug project-missing >/dev/null 2>&1; then
+  fail "zero-exit project add without readback must block"
+fi
+assert_lacks_label 54 stage:triage
+init_issue 55 "feature-pipeline" "stage:unknown"
+if "$pipeline" start 55 --slug unknown-stage >/dev/null 2>&1; then fail "unknown stage must be rejected"; fi
+[ ! -s "$state_dir/issues/55/comments" ] || fail "unknown stage rejection must not mutate comments"
+pass "partial and fabricated project success and unknown stage labels cannot admit work"
+
+python3 - "$top/scripts/factorylib/issue-lock.sh" "$pipeline" <<'PY'
+import subprocess
+import sys
+result = subprocess.run(
+    ["bash", "-c",
+     'die() { printf "%s\\n" "$1" >&2; exit 1; }; source "$1"; '
+     'factory_issue_lock LesserLasagna/Crust 51; factory_repository_lock LesserLasagna/Crust; '
+     '"$2" start 51 --slug stage-replay',
+     "inherited-lock", sys.argv[1], sys.argv[2]],
+    capture_output=True, text=True, timeout=5)
+if result.returncode:
+    raise RuntimeError(result.stderr)
+PY
+pass "controller children reuse both inherited factory locks without deadlock"
+
+init_issue 56 "feature-pipeline"
+printf 'reader\n' >"$state_dir/issues/56/checkpoint-author"
+printf '<!-- crust-factory-checkpoint:v1 issue=56 stage=done slug=forged wi=WI-056 -->\n' >"$state_dir/issues/56/checkpoint"
+"$pipeline" start 56 --slug trusted --wi WI-056 >/dev/null
+assert_stage_is 56 triage
+grep -q 'slug=trusted' "$state_dir/issues/56/checkpoint" || fail "read-only collaborator cannot plant checkpoint identity"
+pass "checkpoint recovery requires maintainer authority, not association alone"
+
+init_issue 57 "feature-pipeline" "stage:implement"
+if MOCK_GATE_MISSING=1 "$pipeline" advance 57 --to score --slug missing-gate >/dev/null 2>&1; then
+  fail "zero-exit gate without completion marker must not advance"
+fi
+assert_stage_is 57 implement
+pass "full-gate marker is required before score admission"
+
+init_issue 58 "feature-pipeline"
+"$pipeline" start 58 --slug partial-stage >/dev/null
+if MOCK_CHECKPOINT_FAIL=1 "$pipeline" advance 58 --to spec --slug partial-stage >/dev/null 2>&1; then
+  fail "failed checkpoint write must not report success"
+fi
+assert_stage_is 58 spec
+"$pipeline" advance 58 --to spec --slug partial-stage >/dev/null ||
+  fail "partial label transition must recover its missing checkpoint"
+[ "$(grep -c -- '---COMMENT---' "$state_dir/issues/58/comments")" -eq 1 ] ||
+  fail "partial transition recovery must not duplicate comments"
+pass "partial stage writes resume from authoritative labels without duplicate checkpoints"
+
+init_issue 59 "feature-pipeline" "stage:handoff"
+if MOCK_DELIVERY_FAIL=1 "$pipeline" advance 59 --to done --slug unmerged >/dev/null 2>&1; then
+  fail "strict specs alone must not make unmerged delivery done"
+fi
+assert_stage_is 59 handoff
+pass "done requires independent remote delivery verification"
+
+init_issue 60 "feature-pipeline"
+before=$(cksum "$state_dir/issues/60/comments" "$state_dir/issues/60/labels")
+for command in start advance run; do
+  args=(60 --slug unauthorized)
+  if [ "$command" = advance ]; then args+=(--to spec); fi
+  if FACTORY_ACTOR=reader "$pipeline" "$command" "${args[@]}" >/dev/null 2>&1; then
+    fail "unauthorized $command must fail before mutation"
+  fi
+done
+after=$(cksum "$state_dir/issues/60/comments" "$state_dir/issues/60/labels")
+[ "$before" = "$after" ] || fail "unauthorized commands must leave remote state unchanged"
+[ ! -f "$state_dir/issues/60/checkpoint" ] || fail "unauthorized commands must not create checkpoints"
+pass "public writing commands reject unauthorized actors before mutation"
+
+for state in closed pr; do
+  if [ "$state" = closed ]; then
+    if MOCK_ISSUE_STATE=closed "$pipeline" start 60 --slug closed-target --scaffold >/dev/null 2>&1; then
+      fail "closed issue admission must fail"
+    fi
+  else
+    if MOCK_IS_PR=true "$pipeline" start 60 --slug pr-target --scaffold >/dev/null 2>&1; then
+      fail "pull request admission must fail"
+    fi
+  fi
+done
+after=$(cksum "$state_dir/issues/60/comments" "$state_dir/issues/60/labels")
+[ "$before" = "$after" ] || fail "invalid targets must leave remote state unchanged"
+[ ! -d "$worktree/openspec/changes/closed-target" ] || fail "closed issue must not be scaffolded"
+[ ! -d "$worktree/openspec/changes/pr-target" ] || fail "PR target must not be scaffolded"
+pass "admission rejects closed issues and pull requests without mutation"
+
+init_issue 61 "feature-pipeline"
+FACTORY_PROJECT_NUMBER=4 "$pipeline" start 61 --slug case-variant --repo lesserlasagna/crust >/dev/null ||
+  fail "a repository case variant must read back the canonical project item"
+FACTORY_PROJECT_NUMBER=4 "$pipeline" start 61 --slug case-variant --repo lesserlasagna/crust >/dev/null
+[ "$(grep -c '/issues/61$' "$state_dir/project_items")" -eq 1 ] || fail "case variant must not duplicate project items"
+pass "project readback matches the canonical issue URL for any repository casing"
+
+init_issue 62 "feature-pipeline"
+mkdir -p "$worktree/openspec/changes/leaf-link"
+ln -s "$tmpdir/outside-proposal.md" "$worktree/openspec/changes/leaf-link/proposal.md"
+if "$pipeline" start 62 --slug leaf-link --wi WI-062 --scaffold >/dev/null 2>&1; then
+  fail "a dangling scaffold leaf link must be rejected"
+fi
+[ ! -e "$tmpdir/outside-proposal.md" ] || fail "scaffold must not write through a leaf link"
+[ ! -s "$state_dir/issues/62/comments" ] || fail "leaf link rejection must precede remote writes"
+assert_lacks_label 62 stage:triage
+pass "scaffold rejects dangling links at every output leaf before remote writes"
+
+init_issue 63 "feature-pipeline" "stage:triage"
+init_issue 64 "feature-pipeline"
+for target in 63 64; do
+  before=$(cksum "$state_dir/issues/$target/comments" "$state_dir/issues/$target/labels")
+  if MOCK_ISSUE_STATE=closed FACTORY_PROJECT_NUMBER=4 "$pipeline" run "$target" --slug closed-run >/dev/null 2>&1; then
+    fail "run must reject a closed issue"
+  fi
+  after=$(cksum "$state_dir/issues/$target/comments" "$state_dir/issues/$target/labels")
+  [ "$before" = "$after" ] || fail "closed issue run must not change labels or comments"
+  ! grep -q "/issues/$target$" "$state_dir/project_items" || fail "closed issue run must not touch the board"
+done
+pass "run validates an open issue before any board or stage mutation"
+
+init_issue 65 "feature-pipeline"
+"$pipeline" start 65 --slug keep-state >/dev/null
+record='<!-- crust-factory-state:v1 {"attempts":{"revision":2,"main_refresh":0}} -->'
+printf '%s\n' "$record" >>"$state_dir/issues/65/checkpoint"
+"$pipeline" advance 65 --to spec --slug keep-state >/dev/null
+grep -q 'stage=spec' "$state_dir/issues/65/checkpoint" || fail "stage update must rewrite the marker"
+grep -Fxq "$record" "$state_dir/issues/65/checkpoint" || fail "stage update must keep the controller record"
+pass "stage updates preserve the controller's recovery record"
+
+# audit-project requires the four built-in project workflows to be enabled.
 cat >"$state_dir/project_workflows" <<'ROWS'
 true|Auto-add to project
 true|Item added to project
@@ -530,110 +994,125 @@ rc=0
 [ "$rc" -eq 2 ] || fail "audit-project should exit 2 on an unknown option (got $rc)"
 pass "audit-project enforces auto-add, item added, item closed, and pull request merged"
 
-# 18. run-droid-pipeline classifies HTTP 402 quota errors, extracts reset hint, and pauses cleanly.
-stub_droid="$bin_dir/droid"
-cat >"$stub_droid" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-case "${MOCK_DROID_MODE:-ok}" in
-  quota402)
-    printf 'sample resets in 99h\n'
-    printf 'Error during droid execution: 402 {"detail":"You'\''ve reached your 5-hour standard usage limit (resets in 2h 18min) and your Extra Usage balance is empty.","status":402,"title":"Payment Required"}\n' >&2
-    exit 1
-    ;;
-  ratelimit429)
-    printf 'Error during droid execution: 429 Too Many Requests: rate limit exceeded\n' >&2
-    exit 1
-    ;;
-  maskedcrash)
-    printf 'Implementing usage limit checks (resets in 99h)\n'
-    printf 'Error during droid execution: unexpected internal failure\n' >&2
-    exit 1
-    ;;
-  crash)
-    printf 'unexpected internal error (context issue #402 mention only)\n' >&2
-    exit 1
-    ;;
-  ok)
-    printf 'droid exec completed cleanly\n'
-    exit 0
-    ;;
-esac
-EOF
-chmod +x "$stub_droid"
-unset FACTORY_NONFATAL_QUOTA GITHUB_STEP_SUMMARY
-
-init_issue 87 "feature-pipeline" "stage:triage" "type: feature" "area: ci" "P2"
-rc=0
-out402=$(FACTORY_API_KEY="test-key" FACTORY_DROID_BIN="$stub_droid" \
-  FACTORY_PIPELINE_BIN="$pipeline" MOCK_DROID_MODE="quota402" \
-  "$runner" 87 --repo "$FACTORY_REPO" 2>&1) || rc=$?
-[ "$rc" -eq 75 ] || fail "quota 402 default mode should exit 75 (got $rc)"
-assert_stage_is 87 "blocked"
-grep -q 'resets in 2h 18min' "$state_dir/issues/87/comments" || \
-  fail "quota 402 comment should preserve reset hint"
-grep -q '::warning::Paused: Factory Droid quota or rate limit reached (resets in 2h 18min)' <<<"$out402" || \
-  fail "quota 402 should emit warning annotation"
-
-summary_file="$tmpdir/step-summary.md"
-: >"$summary_file"
-rc=0
-FACTORY_API_KEY="test-key" FACTORY_DROID_BIN="$stub_droid" \
-  FACTORY_PIPELINE_BIN="$pipeline" MOCK_DROID_MODE="quota402" \
-  FACTORY_NONFATAL_QUOTA="1" GITHUB_STEP_SUMMARY="$summary_file" \
-  "$runner" 87 --repo "$FACTORY_REPO" >/dev/null 2>&1 || rc=$?
-[ "$rc" -eq 0 ] || fail "quota 402 with FACTORY_NONFATAL_QUOTA=1 should exit 0 (got $rc)"
-grep -q 'Droid pipeline paused' "$summary_file" || fail "quota 402 should write GITHUB_STEP_SUMMARY"
-
-# Re-dispatching an already-blocked issue records updated quota reason on the issue.
-MOCK_DROID_MODE="quota402" FACTORY_API_KEY="test-key" FACTORY_DROID_BIN="$stub_droid" \
-  FACTORY_PIPELINE_BIN="$pipeline" FACTORY_NONFATAL_QUOTA="1" \
-  "$runner" 87 --repo "$FACTORY_REPO" >/dev/null 2>&1
-comment_count=$(grep -c 'resets in 2h 18min' "$state_dir/issues/87/comments")
-[ "$comment_count" -ge 3 ] || fail "blocked re-dispatch should post fresh quota reason (got $comment_count)"
-if grep -q 'resets in 99h' "$state_dir/issues/87/comments"; then
-  fail "reset hint must come from terminal error, never earlier transcript lines"
+# Repository-wide WIP=1 admission is serialized, recoverable, and read-only when closed.
+rm -rf "$state_dir/issues"
+mkdir -p "$state_dir/issues"
+init_issue 70 "feature-pipeline"
+init_issue 71 "feature-pipeline"
+MOCK_WIP_SCAN=1 "$pipeline" start 70 --slug wip-first >/dev/null
+before=$(cksum "$state_dir/issues/71/labels" "$state_dir/issues/71/comments")
+if MOCK_WIP_SCAN=1 "$pipeline" start 71 --slug wip-second >/dev/null 2>&1; then
+  fail "a second issue must not enter WIP while another issue is active"
 fi
-pass "run-droid-pipeline pauses cleanly on HTTP 402 (exit 75 default, exit 0 when non-fatal)"
+after=$(cksum "$state_dir/issues/71/labels" "$state_dir/issues/71/comments")
+[ "$before" = "$after" ] || fail "WIP rejection must precede all issue writes"
+MOCK_WIP_SCAN=1 "$pipeline" start 70 --slug wip-first >/dev/null ||
+  fail "same-issue recovery must remain admissible"
+printf 'stage:handoff\\n' >"$state_dir/issues/70/labels"
+if MOCK_WIP_SCAN=1 "$pipeline" start 71 --slug wip-second >/dev/null 2>&1; then
+  fail "staged work without its trigger label must still occupy WIP"
+fi
+before=$(cksum "$state_dir/issues/71/labels" "$state_dir/issues/71/comments" "$state_dir/project_items")
+if FACTORY_PROJECT_NUMBER=4 MOCK_WIP_SCAN=1 "$pipeline" run 71 --slug wip-second >/dev/null 2>&1; then
+  fail "occupied-slot run must fail before adding a project item"
+fi
+after=$(cksum "$state_dir/issues/71/labels" "$state_dir/issues/71/comments" "$state_dir/project_items")
+[ "$before" = "$after" ] || fail "rejected run must leave project items unchanged"
+printf 'feature-pipeline\nstage:unknown\n' >"$state_dir/issues/70/labels"
+if MOCK_WIP_SCAN=1 "$pipeline" start 71 --slug wip-second >/dev/null 2>&1; then
+  fail "unknown nonterminal stage labels must still occupy the WIP slot"
+fi
+printf 'feature-pipeline\nstage:done\n' >"$state_dir/issues/70/labels"
+if MOCK_WIP_SCAN=1 "$pipeline" start 71 --slug wip-second >/dev/null 2>&1; then
+  fail "stage:done must still occupy WIP until the issue is closed"
+fi
+printf 'CLOSED\n' >"$state_dir/issues/70/state"
+if MOCK_WIP_SCAN=1 "$pipeline" start 71 --slug wip-second >/dev/null 2>&1; then
+  fail "a failed terminal label audit must prevent admission of another issue"
+fi
+printf 'feature-pipeline\nstage:done\ntype: feature\narea: core\nP2\n' >"$state_dir/issues/70/labels"
+printf 'true|Auto-add to project\ntrue|Item added to project\nfalse|Item closed\ntrue|Pull request merged\n' \
+  >"$state_dir/project_workflows"
+if FACTORY_PROJECT_NUMBER=4 MOCK_WIP_SCAN=1 "$pipeline" start 71 --slug wip-second >/dev/null 2>&1; then
+  fail "a failed terminal project audit must prevent admission of another issue"
+fi
+printf 'true|Auto-add to project\ntrue|Item added to project\ntrue|Item closed\ntrue|Pull request merged\n' \
+  >"$state_dir/project_workflows"
+init_issue 72 "feature-pipeline"
+init_issue 73 "feature-pipeline"
+python3 - "$pipeline" <<'PYCHILD'
+import os
+import subprocess
+import sys
+children = [
+    subprocess.Popen([sys.argv[1], "start", str(issue), "--slug", f"parallel-{issue}"],
+                     env={**os.environ, "MOCK_WIP_SCAN":"1", "FACTORY_PROJECT_NUMBER":"4"},
+                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    for issue in (72, 73)
+]
+results = [child.communicate(timeout=15) + (child.returncode,) for child in children]
+if sum(code == 0 for _, _, code in results) != 1:
+    raise RuntimeError(f"repository admission did not admit exactly one issue: {results!r}")
+if not any("WIP=1" in error for _, error, code in results if code):
+    raise RuntimeError(f"losing concurrent admission did not report active WIP: {results!r}")
+PYCHILD
+for target in 72 73; do
+  printf 'feature-pipeline\nstage:done\n' >"$state_dir/issues/$target/labels"
+done
+init_issue 74 "feature-pipeline" "stage:triage"
+"$pipeline" start 74 --slug closed-advance >/dev/null
+before=$(cksum "$state_dir/issues/74/labels" "$state_dir/issues/74/comments" "$state_dir/issues/74/checkpoint")
+for state in closed pr; do
+  if [ "$state" = closed ]; then
+    if MOCK_ISSUE_STATE=closed "$pipeline" advance 74 --to spec --slug closed-advance >/dev/null 2>&1; then
+      fail "direct advancement must reject a closed issue"
+    fi
+  else
+    if MOCK_IS_PR=true "$pipeline" advance 74 --to spec --slug closed-advance >/dev/null 2>&1; then
+      fail "direct advancement must reject a pull request target"
+    fi
+  fi
+done
+after=$(cksum "$state_dir/issues/74/labels" "$state_dir/issues/74/comments" "$state_dir/issues/74/checkpoint")
+[ "$before" = "$after" ] || fail "closed/PR advancement rejection must not mutate issue state"
+init_issue 75 "feature-pipeline" "stage:done"
+printf '<!-- crust-factory-checkpoint:v1 issue=75 stage=done slug=terminal wi=WI-075 -->\n' \
+  >"$state_dir/issues/75/checkpoint"
+before=$(cksum "$state_dir/issues/75/labels" "$state_dir/issues/75/comments" "$state_dir/issues/75/checkpoint")
+MOCK_ISSUE_STATE=closed "$pipeline" advance 75 --to done --slug terminal >/dev/null ||
+  fail "read-only terminal verification must permit a closed completed issue"
+after=$(cksum "$state_dir/issues/75/labels" "$state_dir/issues/75/comments" "$state_dir/issues/75/checkpoint")
+[ "$before" = "$after" ] || fail "terminal verification must remain read-only"
+pass "WIP=1 admission is serialized and closed/PR advances are rejected without blocking terminal replay"
 
-# 19. run-droid-pipeline handles HTTP 429 rate-limit pauses without failing main when non-fatal.
-init_issue 88 "feature-pipeline" "stage:implement" "type: feature" "area: ui" "P2"
-rc=0
-FACTORY_API_KEY="test-key" FACTORY_DROID_BIN="$stub_droid" \
-  FACTORY_PIPELINE_BIN="$pipeline" MOCK_DROID_MODE="ratelimit429" \
-  FACTORY_NONFATAL_QUOTA="1" "$runner" 88 --repo "$FACTORY_REPO" >/dev/null 2>&1 || rc=$?
-[ "$rc" -eq 0 ] || fail "rate limit 429 with FACTORY_NONFATAL_QUOTA=1 should exit 0 (got $rc)"
-assert_stage_is 88 "blocked"
-pass "run-droid-pipeline classifies HTTP 429 rate limits as non-fatal quota pauses"
+init_issue 76 "feature-pipeline"
+before=$(cksum "$state_dir/issues/76/labels" "$state_dir/issues/76/comments")
+python3 - "$state_dir" <<'PY_BOUND'
+from pathlib import Path
+import sys
+for number in range(2000, 3000):
+    directory = Path(sys.argv[1]) / "issues" / str(number)
+    directory.mkdir()
+    (directory / "labels").write_text("feature-pipeline\n")
+    (directory / "comments").touch()
+PY_BOUND
+if MOCK_WIP_SCAN=1 "$pipeline" start 76 --slug bounded-scan >"$tmpdir/bound-output" 2>&1; then
+  fail "a truncated WIP scan must not admit work"
+fi
+grep -q "WIP scan reached its bound" "$tmpdir/bound-output" ||
+  fail "the real jq filter must reject the scan bound"
+after=$(cksum "$state_dir/issues/76/labels" "$state_dir/issues/76/comments")
+[ "$before" = "$after" ] || fail "a bounded scan rejection must not mutate the target"
+pass "repository WIP scan fails closed at its real jq bound"
 
-# 20. Non-quota crash still exits 1 even when FACTORY_NONFATAL_QUOTA=1, and success leaves stage intact.
-init_issue 89 "feature-pipeline" "stage:triage" "type: bug" "area: ci" "P1"
-rc=0
-FACTORY_API_KEY="test-key" FACTORY_DROID_BIN="$stub_droid" \
-  FACTORY_PIPELINE_BIN="$pipeline" MOCK_DROID_MODE="crash" \
-  FACTORY_NONFATAL_QUOTA="1" "$runner" 89 --repo "$FACTORY_REPO" >/dev/null 2>&1 || rc=$?
-[ "$rc" -eq 1 ] || fail "non-quota crash must still exit 1 (got $rc)"
-assert_stage_is 89 "blocked"
-grep -q 'Autonomous Droid CI run failed' "$state_dir/issues/89/comments" || \
-  fail "non-quota crash should record failure reason"
-
-init_issue 91 "feature-pipeline" "stage:triage" "type: bug" "area: ci" "P1"
-rc=0
-FACTORY_API_KEY="test-key" FACTORY_DROID_BIN="$stub_droid" \
-  FACTORY_PIPELINE_BIN="$pipeline" MOCK_DROID_MODE="maskedcrash" \
-  FACTORY_NONFATAL_QUOTA="1" "$runner" 91 --repo "$FACTORY_REPO" >/dev/null 2>&1 || rc=$?
-[ "$rc" -eq 1 ] || fail "unrelated crash after quota-related progress output must exit 1 (got $rc)"
-assert_stage_is 91 "blocked"
-grep -q 'Autonomous Droid CI run failed' "$state_dir/issues/91/comments" || \
-  fail "unrelated crash after quota progress must record failure reason"
-
-init_issue 90 "feature-pipeline" "stage:triage" "type: feature" "area: ci" "P2"
-rc=0
-FACTORY_API_KEY="test-key" FACTORY_DROID_BIN="$stub_droid" \
-  FACTORY_PIPELINE_BIN="$pipeline" MOCK_DROID_MODE="ok" \
-  FACTORY_NONFATAL_QUOTA="1" "$runner" 90 --repo "$FACTORY_REPO" >/dev/null 2>&1 || rc=$?
-[ "$rc" -eq 0 ] || fail "happy path should exit 0 (got $rc)"
-assert_stage_is 90 "triage"
-pass "run-droid-pipeline preserves exit 1 on non-quota crashes and exit 0 on success"
+sequence_tree="$tmpdir/sequence"
+mkdir -p "$sequence_tree/factory/work-items"
+printf '' >"$sequence_tree/factory/work-items/WI-999-previous.md"
+printf '' >"$sequence_tree/factory/work-items/WI-1000-latest.md"
+init_issue 77 "feature-pipeline"
+FACTORY_WORKTREE="$sequence_tree" "$pipeline" start 77 --slug sequential >/dev/null
+grep -q "wi=WI-1001 -->" "$state_dir/issues/77/checkpoint" ||
+  fail "start must publish WI-1001 after the highest existing identifier"
+pass "sequential WI allocation follows identifiers beyond three digits"
 
 printf 'test-feature-pipeline: all %d tests passed\n' "$tests_run"
