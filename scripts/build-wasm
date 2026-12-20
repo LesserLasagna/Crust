@@ -48,7 +48,47 @@ cp web/index.html "$stage_dir/index.html"
 cp web/boot.js "$stage_dir/boot.js"
 cp web/_headers "$stage_dir/_headers"
 
-for required in _headers index.html boot.js crust_app.js crust_app_bg.wasm; do
+pkg_version=$(awk '
+  /^\[workspace\.package\]/ { in_pkg = 1; next }
+  /^\[/ { in_pkg = 0 }
+  in_pkg && /^version[[:space:]]*=/ {
+    gsub(/.*=[[:space:]]*"|".*/, "")
+    print
+    exit
+  }
+' Cargo.toml)
+if [ -z "$pkg_version" ]; then
+  printf 'build-wasm: failed to read [workspace.package].version from Cargo.toml\n' >&2
+  exit 1
+fi
+
+raw_tag=${CRUST_RELEASE_TAG:-}
+raw_tag=${raw_tag#"${raw_tag%%[![:space:]]*}"}
+raw_tag=${raw_tag%"${raw_tag##*[![:space:]]}"}
+case "$raw_tag" in
+  v*) release_version=${raw_tag#v} ;;
+  V*) release_version=${raw_tag#V} ;;
+  *) release_version=$raw_tag ;;
+esac
+if [ -z "$release_version" ]; then
+  release_version=$pkg_version
+  release_tag="v${pkg_version}"
+else
+  release_tag="v${release_version}"
+fi
+
+release_sha=${CRUST_RELEASE_SHA:-${GITHUB_SHA:-}}
+if [ -z "$release_sha" ]; then
+  release_sha=$(git rev-parse --short=7 HEAD 2>/dev/null || printf 'unknown')
+fi
+
+jq -n \
+  --arg tag "$release_tag" \
+  --arg version "$release_version" \
+  --arg sha "$release_sha" \
+  '{tag: $tag, version: $version, sha: $sha}' >"$stage_dir/version.json"
+
+for required in _headers index.html boot.js crust_app.js crust_app_bg.wasm version.json; do
   if [ ! -s "$stage_dir/$required" ]; then
     printf 'build-wasm: missing or empty output %s/%s\n' "$stage_dir" "$required" >&2
     exit 1
@@ -57,7 +97,14 @@ done
 
 mkdir -p "$out_dir"
 rm -rf "$out_dir/snippets"
-cp "$stage_dir/_headers" "$stage_dir/index.html" "$stage_dir/boot.js" "$stage_dir/crust_app.js" "$stage_dir/crust_app_bg.wasm" "$out_dir/"
+cp \
+  "$stage_dir/_headers" \
+  "$stage_dir/index.html" \
+  "$stage_dir/boot.js" \
+  "$stage_dir/crust_app.js" \
+  "$stage_dir/crust_app_bg.wasm" \
+  "$stage_dir/version.json" \
+  "$out_dir/"
 if [ -d "$stage_dir/snippets" ]; then
   cp -R "$stage_dir/snippets" "$out_dir/snippets"
 fi

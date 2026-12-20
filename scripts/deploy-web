@@ -13,6 +13,7 @@
 #   --smoke-url URL         Base URL for post-deploy checks (default https://crust.run)
 #   --skip-smoke            Skip HTTP smoke verification after deploy
 #   --allow-unconfigured    Exit 0 with a notice when CLOUDFLARE_API_TOKEN is unset
+#   --allow-legacy-manifest Allow rollback to legacy archives without version.json
 #   --local-auth            Allow local `cf auth` credentials without CLOUDFLARE_API_TOKEN
 #   --dry-run               Pass --dry-run to `cf deploy` and skip smoke checks
 #   --help                  Show usage
@@ -40,6 +41,7 @@ version_message=
 smoke_url=${SMOKE_URL:-https://crust.run}
 skip_smoke=0
 allow_unconfigured=0
+allow_legacy_manifest=0
 local_auth=0
 dry_run=0
 
@@ -76,6 +78,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --allow-unconfigured)
       allow_unconfigured=1
+      shift
+      ;;
+    --allow-legacy-manifest)
+      allow_legacy_manifest=1
       shift
       ;;
     --local-auth)
@@ -168,6 +174,42 @@ for required in _headers index.html boot.js crust_app.js crust_app_bg.wasm; do
   fi
 done
 
+has_version_json=0
+if [ -e "$stage_bundle/version.json" ]; then
+  if [ ! -s "$stage_bundle/version.json" ]; then
+    die "bundle missing or empty file: version.json"
+  fi
+  has_version_json=1
+elif [ "$allow_legacy_manifest" -ne 1 ]; then
+  die "bundle missing or empty file: version.json"
+else
+  note "Proceeding without version.json for legacy release ${release_tag:-local bundle} (--allow-legacy-manifest)."
+fi
+
+validate_version_json() {
+  local manifest=$1
+  local expected_tag=${2:-}
+  [ -s "$manifest" ] || return 1
+  jq -se --arg expected "$expected_tag" '
+    length == 1 and (.[0] |
+      type == "object"
+      and (.tag | type == "string" and (gsub("^\\s+|\\s+$"; "") | length > 0))
+      and (.version | type == "string" and (gsub("^\\s+|\\s+$"; "") | length > 0))
+      and (.sha | type == "string" and (gsub("^\\s+|\\s+$"; "") | length > 0))
+      and ($expected == "" or .tag == $expected)
+    )
+  ' "$manifest" >/dev/null 2>&1
+}
+
+if [ "$has_version_json" -eq 1 ]; then
+  if ! validate_version_json "$stage_bundle/version.json" "$release_tag"; then
+    if [ -n "$release_tag" ]; then
+      die "bundle version.json is missing required fields or tag does not match $release_tag"
+    fi
+    die "bundle version.json must be a single JSON object with non-blank tag, version, and sha fields"
+  fi
+fi
+
 inline_scripts=$(grep -ci '<script' "$stage_bundle/index.html" || true)
 external_boot=$(grep -c '<script type="module" src="./boot.js"></script>' "$stage_bundle/index.html" || true)
 if [ "$external_boot" -lt 1 ] || [ "$inline_scripts" -ne "$external_boot" ]; then
@@ -238,7 +280,14 @@ while :; do
     && "$curl_bin" -fsS --max-time 15 -o "$workdir/crust_app.js" "$smoke_url/crust_app.js" \
     && [ -s "$workdir/crust_app.js" ] \
     && "$curl_bin" -fsS --max-time 15 -D "$wasm_headers" -o /dev/null "$smoke_url/crust_app_bg.wasm" \
-    && grep -qiE '^content-type:[[:space:]]*application/wasm\b' "$wasm_headers"; then
+    && grep -qiE '^content-type:[[:space:]]*application/wasm\b' "$wasm_headers" \
+    && {
+      [ "$has_version_json" -eq 0 ] \
+        || {
+          "$curl_bin" -fsS --max-time 15 -o "$workdir/version.json" "$smoke_url/version.json" \
+            && validate_version_json "$workdir/version.json" "$release_tag"
+        }
+    }; then
     note "Verified live WebAssembly deployment at $smoke_url (${release_tag:-local bundle})."
     exit 0
   fi

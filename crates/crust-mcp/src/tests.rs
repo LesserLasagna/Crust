@@ -98,6 +98,10 @@ fn server_args_parse_flags_and_reject_invalid_values() {
         parse_server_args(&["-V".into()]),
         Ok(ServerCommand::Version)
     );
+    assert_eq!(
+        parse_server_args(&["--version".into()]),
+        Ok(ServerCommand::Version)
+    );
 
     let parsed = parse_server_args(&[
         "--cli".into(),
@@ -158,6 +162,10 @@ fn mcp_lifecycle_and_jsonrpc_error_codes_match_spec() {
     assert_eq!(lines[2]["id"], 2);
     assert_eq!(lines[2]["result"]["protocolVersion"], "2024-11-05");
     assert_eq!(lines[2]["result"]["serverInfo"]["name"], "crust-mcp");
+    assert_eq!(
+        lines[2]["result"]["serverInfo"]["version"],
+        crust_core::version::release_version()
+    );
     assert_eq!(lines[3]["id"], 3);
     assert_eq!(lines[3]["result"], json!({}));
     assert_eq!(lines[4]["error"]["code"], -32601);

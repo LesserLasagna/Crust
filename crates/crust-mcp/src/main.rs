@@ -16,7 +16,7 @@ fn main() -> ExitCode {
             let _ = writeln!(
                 io::stdout().lock(),
                 "crust-mcp {}",
-                env!("CARGO_PKG_VERSION")
+                crust_core::version::release_version()
             );
             ExitCode::SUCCESS
         }

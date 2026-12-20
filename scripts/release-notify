@@ -31,13 +31,8 @@ url=${RELEASE_URL:-}
 semver='^v([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?)$'
 [[ $tag =~ $semver ]] || die "not a release tag: '$tag'"
 raw_version=${BASH_REMATCH[1]}
-base_version=$raw_version
-cd_suffix='^(.+)[.-]main\.[0-9]+\.g[0-9a-f]{7}$'
-if [[ $raw_version =~ $cd_suffix ]]; then
-  base_version=${BASH_REMATCH[1]}
-fi
 # Must match the release the app reports (crates/crust-app/src/telemetry.rs).
-version="crust@${base_version}"
+version="crust@${raw_version}"
 [ -n "$url" ] || die 'RELEASE_URL is required'
 
 token=${SENTRY_AUTH_TOKEN:-}

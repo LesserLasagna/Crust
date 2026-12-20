@@ -682,6 +682,7 @@ dependencies = [
 name = "crust-mcp"
 version = "0.1.0"
 dependencies = [
+ "crust-core",
  "serde_json",
 ]
 
