@@ -42,10 +42,10 @@ jobs:
           scripts/test-author-identity
           if [ "$EVENT_NAME" = "pull_request" ]; then
             scripts/check-author-identity --range "$BASE_SHA..$HEAD_SHA"
-          elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+          elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
             scripts/check-author-identity --range "$BEFORE_SHA..$HEAD_SHA"
           else
-            scripts/check-author-identity --range -1 "$HEAD_SHA"
+            scripts/check-author-identity --range "$HEAD_SHA"
           fi
       - name: Log in to ghcr.io
         env:
