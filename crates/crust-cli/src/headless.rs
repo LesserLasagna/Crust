@@ -192,11 +192,13 @@ pub(crate) fn execute_headless(
         | Command::ViewZoomStep { .. } => Err(RuntimeError(
             "Command requires a live crust GUI session (omit --file)".to_owned(),
         )),
-        Command::Help | Command::Version | Command::UpdateCheck | Command::OpenApi => {
-            Err(RuntimeError(
-                "Internal dispatch error: global command reached headless runner".to_owned(),
-            ))
-        }
+        Command::Help
+        | Command::VersionFlag
+        | Command::Version
+        | Command::UpdateCheck
+        | Command::OpenApi => Err(RuntimeError(
+            "Internal dispatch error: global command reached headless runner".to_owned(),
+        )),
     }
 }
 

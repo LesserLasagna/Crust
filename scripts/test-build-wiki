@@ -124,21 +124,26 @@ awk '
 ' "$out1/Installation-and-Releases.md" >"$snippet_file"
 [ -s "$snippet_file" ]
 
-printf '#!/usr/bin/env sh\ntouch ran\n' >"$install_dir/crust"
-chmod +x "$install_dir/crust"
-tar -C "$install_dir" -czf "$install_dir/crust-linux-x86_64.tar.gz" crust
-rm -f "$install_dir/crust" "$install_dir/ran"
+for bin in crust crust-cli crust-mcp; do
+  printf '#!/usr/bin/env sh\ntouch "ran-%s"\n' "$bin" >"$install_dir/$bin"
+  chmod +x "$install_dir/$bin"
+done
+tar -C "$install_dir" -czf "$install_dir/crust-linux-x86_64.tar.gz" crust crust-cli crust-mcp
+rm -f "$install_dir/crust" "$install_dir/crust-cli" "$install_dir/crust-mcp" \
+  "$install_dir/ran-crust" "$install_dir/ran-crust-cli" "$install_dir/ran-crust-mcp"
 printf '0000000000000000000000000000000000000000000000000000000000000000  crust-linux-x86_64.tar.gz\n' >"$install_dir/SHA256SUMS"
 if (cd "$install_dir" && sh "$snippet_file" 2>/dev/null); then
   printf 'test-build-wiki: expected checksum failure to abort install snippet\n' >&2
   exit 1
 fi
-if [ -e "$install_dir/crust" ] || [ -e "$install_dir/ran" ]; then
+if [ -e "$install_dir/crust" ] || [ -e "$install_dir/ran-crust" ]; then
   printf 'test-build-wiki: corrupted archive was extracted or executed\n' >&2
   exit 1
 fi
 (cd "$install_dir" && sha256sum crust-linux-x86_64.tar.gz >SHA256SUMS && sh "$snippet_file")
-[ -e "$install_dir/ran" ]
+for bin in crust crust-cli crust-mcp; do
+  [ -e "$install_dir/ran-$bin" ]
+done
 printf 'ok: install snippet aborts on checksum mismatch and succeeds when valid\n'
 
 # 7. Offline tests for scripts/publish-wiki error classification, ref/freshness guards, and happy path.

@@ -2,11 +2,13 @@
 
 ## Purpose
 
-Defines Crust's release observability: the release health dashboard kept as code (crash-free sessions, error count, and operation success rate per release), the operation transaction status it relies on, continuous deployment of `main` builds and the WebAssembly bundle to `https://crust.run` (and alias `crust.lesserlasagna.com`), automated GitHub Wiki publishing, and release notifications/Sentry markers.
+Defines Crust's release observability: the release health dashboard kept as code (crash-free sessions, error count, and operation success rate per release), the operation transaction status it relies on, the shared `crust_core::version::release_version()` contract across Desktop GUI, WebAssembly `version.json`, CLI, and MCP, the fan-out/fan-in 2-output release pipeline with headless Playwright E2E smoke verification, continuous deployment to `https://crust.run` (and alias `crust.lesserlasagna.com`), automated GitHub Wiki publishing, and release notifications/Sentry markers.
 
 ## Surface Parity
 
-- internal-only: configures GitHub Actions CI/CD release publishing (`.github/workflows/release.yml`, `.github/workflows/deploy-web.yml`, `.github/workflows/wiki.yml`), release metadata/deploy/wiki scripts (`scripts/release-meta`, `scripts/build-wasm`, `scripts/deploy-web`, `scripts/build-wiki`, `scripts/publish-wiki`, `scripts/release-notify`, `scripts/sentry-dashboard`), and Cloudflare static assets (`web/cloudflare.config.ts`, `web/_headers`, `web/index.html`, `web/boot.js`) preserving Desktop local document privacy alongside Web HTTPS + zero-knowledge client-side execution rather than adding commands to `crust-cli`, `openapi/crust-api.yaml`, or `crust-mcp`.
+- Desktop GUI: `crust` consumes `crust_core::version::release_version()` for `-V`/`--version`, `Help -> About Crust`, and Sentry telemetry (`crust@<version>`), preserving local document privacy.
+- WebAssembly: `scripts/build-wasm` stamps `version.json` (`tag`, `version`, `sha`) alongside `web/_headers`, `index.html`, `boot.js`, `crust_app.js`, and `crust_app_bg.wasm`; `scripts/e2e-wasm-smoke.mjs` verifies zero console/page errors, visible `#crust-canvas`, valid `/version.json`, and zero outbound non-loopback requests in the optional `profiles: [e2e]` Playwright sidecar; `scripts/deploy-web` verifies live `https://crust.run/version.json` tag match.
+- CLI/OpenAPI/MCP: `crust-cli` (`-V`/`--version`, `version --json`) and `crust-mcp` (`-V`/`--version`, MCP `initialize` `serverInfo.version`) consume the same `crust_core::version::release_version()`, are packaged and version-asserted alongside `crust` in `crust-linux-x86_64.tar.gz`, and preserve existing `GET /v1/meta` OpenAPI contract compatibility.
 
 ## Requirements
 
@@ -58,7 +60,7 @@ Publishing a GitHub release SHALL run `scripts/release-notify`, which MUST creat
 - THEN the page links `docs/dashboards/release-health.json` and names the provisioning script and notification settings
 
 ### Requirement: Continuous Deployment on Main
-Pushing to `main` SHALL run `.github/workflows/release.yml` with the full gate suite, build two outputs (`crust-linux-x86_64.tar.gz` and `crust-web-wasm.tar.gz`) plus combined `SHA256SUMS`, resolve SemVer tag `v<workspace_version>-main.<run_number>.g<short_sha>` via `scripts/release-meta`, publish idempotently, and run `scripts/release-notify` mapped to `crust@<version>`. Manual `v<version>` tags keep creating draft releases ignoring `-main.` tags.
+Pushing to `main` SHALL run `.github/workflows/release.yml` as a fan-out/fan-in DAG: `prepare` (`release-meta`, `just gate`, OpenSpec checks), parallel `build-native` (`crust`, `crust-cli`, `crust-mcp` with `--version` checks) and `build-wasm` (`version.json`, Playwright smoke), `publish-release` (single `SHA256SUMS`), then `deploy-web` (`workflow_call`) and `announce` (`crust@<version>`). Manual `v<version>` tags create draft releases ignoring `-main.` tags.
 
 #### Scenario: Green main push publishes two release artifacts
 - GIVEN a push to `main` with `[workspace.package].version` equal to `0.1.0`, `GITHUB_RUN_NUMBER=42`, and short commit `0123456`
@@ -75,8 +77,18 @@ Pushing to `main` SHALL run `.github/workflows/release.yml` with the full gate s
 - WHEN `scripts/release-meta` runs
 - THEN it exits non-zero with a clear diagnostic and emits no release outputs
 
+#### Scenario: Fan-out DAG builds native binaries and WASM in parallel after prepare
+- GIVEN a green `prepare` job outputting one commit SHA, `tag`, `version`, `mode`, and `cliff_args` after `just gate` and OpenSpec validation
+- WHEN `build-native` and `build-wasm` run concurrently
+- THEN `build-native` compiles `crust`, `crust-cli`, and `crust-mcp` together with `CRUST_RELEASE_TAG`, asserts all three `--version` outputs match `version`, packages `crust-linux-x86_64.tar.gz`, and `publish-release` merges both artifacts under one `SHA256SUMS` before parallel `deploy-web` (`workflow_call`) and `announce`
+
+#### Scenario: Shared release version and preflight keep all outputs aligned
+- GIVEN `crust_core::version::release_version()` (`CRUST_RELEASE_TAG` stripped of leading `v`, fallback `CARGO_PKG_VERSION`) and `scripts/preflight.sh` checking that `wasm-bindgen` matches `Cargo.lock`
+- WHEN a release build produces `crust`, `crust-cli`, `crust-mcp`, Sentry telemetry, and WebAssembly `version.json` (`tag`, `version`, `sha`)
+- THEN `crust` (`-V`/`--version`, UI, Sentry `crust@<version>`), `crust-cli` (`-V`/`--version`, `version --json`), `crust-mcp` (`-V`/`--version`, MCP `initialize` `serverInfo`), and `version.json` all derive from the same release tag/version contract, while `rust-devcontainer` remains single-image with optional `profiles: [e2e]` Playwright sidecar in `.devcontainer/compose.yaml` mounting `/reports/wasm-dist` read-only
+
 ### Requirement: Continuous Deployment of WebAssembly Build to Cloudflare
-Publishing a release SHALL verify `SHA256SUMS`, deploy `crust-web-wasm.tar.gz` (with `web/_headers`) to `https://crust.run` (and `crust.lesserlasagna.com`) via `cf deploy` and `web/cloudflare.config.ts`, and verify `/`, `/crust_app.js`, and `application/wasm` `/crust_app_bg.wasm`. Automatic runs without `CLOUDFLARE_API_TOKEN` SHALL skip cleanly with a notice when allowed; manual dispatch or partial config MUST fail loudly.
+Publishing a release SHALL run `deploy-web` via reusable `workflow_call` in `.github/workflows/deploy-web.yml` to verify `SHA256SUMS`, deploy `crust-web-wasm.tar.gz` (with `web/_headers` and `version.json`) to `https://crust.run` (`crust.lesserlasagna.com`) via `cf deploy` and `web/cloudflare.config.ts`, and verify `/`, `/crust_app.js`, `application/wasm` `/crust_app_bg.wasm`, and live `/version.json` tag match. Unconfigured runs skip only with `--allow-unconfigured`.
 
 #### Scenario: Published release verifies checksums, deploys via cf, and passes smoke checks
 - GIVEN a published release containing `crust-web-wasm.tar.gz` and `SHA256SUMS` plus valid Cloudflare credentials
@@ -92,6 +104,16 @@ Publishing a release SHALL verify `SHA256SUMS`, deploy `crust-web-wasm.tar.gz` (
 - GIVEN `web/_headers` defining `index.html`, `.js`, and `application/wasm` `.wasm` headers
 - WHEN `scripts/build-wasm` packages the bundle
 - THEN `_headers` is included and verified alongside `index.html`, `crust_app.js`, and `crust_app_bg.wasm`
+
+#### Scenario: Reusable deploy workflow verifies live version.json tag match
+- GIVEN `release.yml` invokes `.github/workflows/deploy-web.yml` via `workflow_call` with `tag` after `publish-release`
+- WHEN `scripts/deploy-web` checks the extracted bundle and live `https://crust.run/version.json`
+- THEN it validates `version.json` contains `tag`, `version`, and `sha`, fails on missing/malformed metadata or tag mismatch, and confirms live `/version.json` reports the deployed `tag`
+
+#### Scenario: Build-time Playwright smoke checks WASM startup and offline isolation
+- GIVEN `scripts/build-wasm` produced `/reports/wasm-dist` with `version.json`
+- WHEN `build-wasm` (or the optional `profiles: [e2e]` sidecar) runs `scripts/e2e-wasm-smoke.mjs`
+- THEN it verifies zero console/page errors, visible `#crust-canvas`, valid `/version.json`, and zero outbound non-loopback requests
 
 ### Requirement: Strict HTTPS and Zero-Knowledge Web Privacy
 `crust.run` and `crust.lesserlasagna.com` SHALL enforce HTTPS-only serving (`http://` -> `https://` `301`/`308`, HSTS, `upgrade-insecure-requests`), hardened `web/_headers` (`Content-Security-Policy` with `connect-src 'self'` and external `web/boot.js`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Permissions-Policy`), and strict zero-knowledge client-side isolation (no server storage bindings, third-party URLs, cookies, or `wasm32` telemetry).
@@ -118,3 +140,32 @@ Publishing a release SHALL verify `SHA256SUMS`, deploy `crust-web-wasm.tar.gz` (
 - GIVEN `.github/workflows/wiki.yml` triggered on `main` push or `workflow_dispatch` with SHA-pinned checkouts and `persist-credentials: false`
 - WHEN `Crust.wiki.git` already exists vs when the one-time GitHub Wiki UI bootstrap has not yet run
 - THEN existing wikis receive a clean commit and push only when content changed, whereas an uninitialized wiki emits a notice and exits `0` on push while failing loudly on `workflow_dispatch`
+
+### Requirement: Shared Release Version Contract
+`crust_core::version::release_version()` SHALL be the single source of truth (`CRUST_RELEASE_TAG` stripped of leading `v`, fallback `CARGO_PKG_VERSION`), feeding `crust` (`-V`/`--version`, UI, Sentry `crust@<version>`), `crust-cli` (`-V`/`--version`, `version --json`), `crust-mcp` (`-V`/`--version`, `initialize` `serverInfo`), and WebAssembly `version.json` (`tag`, `version`, `sha`).
+
+#### Scenario: All shipped outputs agree on one release tag version
+- GIVEN a release build invoked with `CRUST_RELEASE_TAG=v0.1.0-main.42.g0123456` and commit SHA `0123456`
+- WHEN `crust --version`, `crust-cli --version`, `crust-cli version --json`, `crust-mcp --version`, MCP `initialize`, Sentry telemetry options, and `version.json` are inspected
+- THEN every native surface reports `0.1.0-main.42.g0123456`, Sentry reports `crust@0.1.0-main.42.g0123456`, and `version.json` records `tag: "v0.1.0-main.42.g0123456"`, `version: "0.1.0-main.42.g0123456"`, and the commit `sha`
+
+### Requirement: Headless WebAssembly Smoke Test and E2E Sidecar
+`build-wasm` SHALL run `scripts/e2e-wasm-smoke.mjs` via headless Playwright against the staged bundle on loopback to assert zero console/page errors, visible `#crust-canvas`, valid `/version.json`, and zero outbound non-loopback requests. `rust-devcontainer` SHALL remain single-image, with `.devcontainer/compose.yaml` adding an optional `profiles: [e2e]` Playwright sidecar mounting `/reports/wasm-dist` read-only.
+
+#### Scenario: Playwright smoke test verifies client-side WASM startup and offline isolation
+- GIVEN a built WebAssembly bundle in `/reports/wasm-dist` containing `index.html`, `boot.js`, `crust_app.js`, `crust_app_bg.wasm`, and `version.json`
+- WHEN `scripts/e2e-wasm-smoke.mjs` executes in the `profiles: [e2e]` Playwright sidecar or CI `build-wasm` job
+- THEN it serves the bundle strictly on `127.0.0.1`, verifies zero console/page errors, a visible non-zero `#crust-canvas`, valid `/version.json`, and zero outbound non-loopback requests
+
+#### Scenario: Default devcontainer stack stays single-image without starting E2E
+- GIVEN `.devcontainer/compose.yaml`
+- WHEN standard `dev` or `tools` services are started without `--profile e2e`
+- THEN `rust-devcontainer` remains unchanged as a single image and the Playwright sidecar does not start unless explicitly selected
+
+### Requirement: Wasm-Bindgen Lockfile Preflight Check
+`scripts/preflight.sh` SHALL verify that the installed `wasm-bindgen` CLI version matches the pinned `wasm-bindgen` crate version in `Cargo.lock`, reporting any mismatch as a preflight failure without installing or modifying tools.
+
+#### Scenario: Preflight detects wasm-bindgen version mismatch against Cargo.lock
+- GIVEN `Cargo.lock` pins `wasm-bindgen` to version `X` and `wasm-bindgen --version` reports version `Y != X`
+- WHEN `scripts/preflight.sh` runs
+- THEN it reports the version mismatch and exits non-zero without installing or updating any tool

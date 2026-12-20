@@ -216,3 +216,11 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - GIVEN a clean canvas and a text, origin, color, and font size
 - WHEN `copy_rgba_with_text_preview` fills a buffer and `draw_text` later runs on a clone with the same arguments
 - THEN the buffer equals the clone's pixels while the original canvas pixels and `is_dirty()` remain unchanged
+
+### Requirement: Shared Release Version Resolution
+`crust-core` SHALL export `crust_core::version::release_version()` returning build-time `CRUST_RELEASE_TAG` (trimmed, stripped of one leading `v`/`V`) or falling back to `CARGO_PKG_VERSION`, with a `build.rs` `rerun-if-env-changed=CRUST_RELEASE_TAG` directive so release builds never reuse a stale cached version.
+
+#### Scenario: Release tag normalization and fallback
+- GIVEN raw release tag strings with leading `v`, leading `V`, surrounding whitespace, empty strings, or unset `CRUST_RELEASE_TAG`
+- WHEN `crust_core::version` resolves the version string
+- THEN a single leading `v`/`V` is stripped after trimming, and blank or unset values fall back to `CARGO_PKG_VERSION`

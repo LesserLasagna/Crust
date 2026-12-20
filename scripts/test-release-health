@@ -76,7 +76,7 @@ op=$(jq -r '.widgets[] | select(.widgetType == "transaction-like") | .queries[0]
 [ "$op" = 'transaction.op:desktop.operation' ] || fail "success widget filters '$op'"
 grep -q '"desktop.operation"' "$top/crates/crust-app/src/telemetry.rs" ||
   fail 'telemetry no longer uses transaction op desktop.operation'
-grep -q 'concat!("crust@"' "$top/crates/crust-app/src/telemetry.rs" ||
+grep -q 'crust_core::version::sentry_release()' "$top/crates/crust-app/src/telemetry.rs" ||
   fail 'telemetry no longer reports release crust@<version>'
 grep -q '](dashboards/release-health.json)' "$top/docs/observability.md" ||
   fail 'docs/observability.md does not link the dashboard'
@@ -205,13 +205,13 @@ run release-notify RELEASE_TAG="$cd_tag" RELEASE_URL=https://example.invalid/cd 
   RELEASE_WEBHOOK_URL=https://hooks.example.invalid/x ||
   fail "notify failed on CD tag: $(cat "$tmpdir/out")"
 [ "$(calls)" = 3 ] || fail "expected 3 requests on CD notify, got $(calls)"
-[ "$(jq -r .version "$bin/1.body")" = 'crust@0.1.0' ] || fail 'CD Sentry release did not map to crust@0.1.0'
-grep -qx 'url = "https://sentry.io/api/0/organizations/acme/releases/crust%400.1.0/deploys/"' "$bin/2.config" ||
-  fail 'CD deploy URL did not use crust@0.1.0'
+[ "$(jq -r .version "$bin/1.body")" = 'crust@0.1.0-main.42.g0123456' ] || fail 'CD Sentry release did not retain full version'
+grep -qx 'url = "https://sentry.io/api/0/organizations/acme/releases/crust%400.1.0-main.42.g0123456/deploys/"' "$bin/2.config" ||
+  fail 'CD deploy URL did not use crust@0.1.0-main.42.g0123456'
 [ "$(jq -r .name "$bin/2.body")" = "$cd_tag" ] || fail 'CD deploy name did not retain full tag'
 [ "$(jq -r .text "$bin/3.body")" = "Crust ${cd_tag} released: https://example.invalid/cd" ] ||
   fail 'CD webhook message mismatch'
-pass 'notify maps CD tags to embedded crust@<version> while preserving full tag announcements'
+pass 'notify retains full CD release identity across Sentry release, deploy, and webhook'
 
 # --- release-meta ---------------------------------------------------------
 
