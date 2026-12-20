@@ -11,10 +11,18 @@ set -euo pipefail
 # Read every ref line before anything can touch stdin.
 # Each line: <local ref> <local sha> <remote ref> <remote sha>
 zero=$(git hash-object --stdin </dev/null | tr '0-9a-f' '0')
+repo_root=$(git rev-parse --show-toplevel)
 commits=
-while read -r _local_ref local_sha _remote_ref _remote_sha; do
+while read -r _local_ref local_sha _remote_ref remote_sha; do
   [ "$local_sha" != "$zero" ] || continue # a deletion
   commit=$(git rev-parse --verify --quiet "$local_sha^{commit}") || continue
+  if [ "$remote_sha" = "$zero" ]; then
+    "$repo_root/scripts/check-author-identity" --range "$commit" --not --remotes \
+      || hooks_fail "author/committer identity check failed for new ref tip $(git log -1 --format=%h "$commit")."
+  else
+    "$repo_root/scripts/check-author-identity" --range "$remote_sha..$commit" \
+      || hooks_fail "author/committer identity check failed for $remote_sha..$commit."
+  fi
   case " $commits " in
     *" $commit "*) ;;
     *) commits="$commits $commit" ;;
