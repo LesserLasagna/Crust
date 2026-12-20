@@ -26,7 +26,6 @@ check_ident_pair() {
 allowed=(
   "325714933+LesserLasagna@users.noreply.github.com"
   "325714933+lesserlasagna@users.noreply.github.com"
-  "LesserLasagna@pm.me"
   "ops@lesserlasagna.com"
   "noreply@github.com"
   "49699333+dependabot[bot]@users.noreply.github.com"
@@ -41,6 +40,7 @@ pass "ident accepts allowlisted pseudonymous, noreply, and bot emails"
 
 disallowed=(
   ""
+  "LesserLasagna@pm.me"
   "alice@example.com"
   "bob@corp.invalid"
   "evil@notlesserlasagna.com"
@@ -72,7 +72,7 @@ make_commit() {
 make_commit "a.txt" "325714933+LesserLasagna@users.noreply.github.com" "noreply@github.com"
 base=$(git -C "$repo" rev-parse HEAD)
 make_commit "b.txt" "ops@lesserlasagna.com" "49699333+dependabot[bot]@users.noreply.github.com"
-make_commit "c.txt" "LesserLasagna@pm.me" "325714933+lesserlasagna@users.noreply.github.com"
+make_commit "c.txt" "crust@lesserlasagna.com" "325714933+lesserlasagna@users.noreply.github.com"
 good_head=$(git -C "$repo" rev-parse HEAD)
 
 if ! (cd "$repo" && "$checker" --range "$base..$good_head"); then

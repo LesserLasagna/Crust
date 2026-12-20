@@ -31,7 +31,7 @@ is_allowed_email() {
   esac
   lower=$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')
   case "$lower" in
-    325714933+lesserlasagna@users.noreply.github.com | lesserlasagna@pm.me | noreply@github.com)
+    325714933+lesserlasagna@users.noreply.github.com | noreply@github.com)
       return 0
       ;;
   esac
