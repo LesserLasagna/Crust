@@ -26,12 +26,6 @@ pub fn release_version() -> &'static str {
     normalize_release_version(option_env!("CRUST_RELEASE_TAG"), env!("CARGO_PKG_VERSION"))
 }
 
-/// Returns the canonical `v`-prefixed release tag for the running build.
-#[must_use]
-pub fn release_tag() -> String {
-    format!("v{}", release_version())
-}
-
 /// Returns the Sentry release identifier (`crust@<version>`) for the running build.
 #[must_use]
 pub fn sentry_release() -> String {
@@ -40,7 +34,7 @@ pub fn sentry_release() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_release_version, release_tag, release_version, sentry_release};
+    use super::{normalize_release_version, release_version, sentry_release};
 
     #[test]
     fn normalize_release_version_strips_single_prefix_and_falls_back() {
@@ -64,10 +58,9 @@ mod tests {
     }
 
     #[test]
-    fn release_tag_and_sentry_release_derive_from_release_version() {
+    fn sentry_release_derives_from_release_version() {
         let version = release_version();
         assert!(!version.is_empty());
-        assert_eq!(release_tag(), format!("v{version}"));
         assert_eq!(sentry_release(), format!("crust@{version}"));
     }
 }

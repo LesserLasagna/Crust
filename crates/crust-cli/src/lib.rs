@@ -32,10 +32,10 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
             let _ = out.write_all(USAGE.as_bytes());
             return 0;
         }
-        Command::VersionFlag => {
-            let _ = writeln!(out, "crust-cli {}", crust_core::version::release_version());
-            return 0;
-        }
+        Command::VersionFlag => Ok(CliOutput::Text(format!(
+            "crust-cli {}\n",
+            crust_core::version::release_version()
+        ))),
         Command::Version => Ok(CliOutput::Json(version_metadata_json())),
         Command::OpenApi => {
             if parsed.opts.json {

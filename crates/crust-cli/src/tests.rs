@@ -523,3 +523,58 @@ fn version_flags_match_shared_release_version_and_json_command() {
     let parsed: Value = serde_json::from_str(&json_out).unwrap();
     assert_eq!(parsed["version"], expected);
 }
+
+#[test]
+fn draw_text_accepts_literal_version_flag_value() {
+    let dir = temp_dir("draw-text-version");
+    let path = dir.join("canvas.png");
+    Canvas::new(32, 32, crust_core::Color::WHITE)
+        .unwrap()
+        .save_png(&path)
+        .unwrap();
+    let path_str = path.to_str().unwrap();
+
+    let (code, out, err) = invoke(&[
+        "--file",
+        path_str,
+        "draw",
+        "text",
+        "--x",
+        "1",
+        "--y",
+        "1",
+        "--text",
+        "--version",
+    ]);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(err.is_empty());
+    assert!(
+        !out.starts_with("crust-cli "),
+        "literal --version text triggered version flag: {out}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn version_flag_reports_stdout_write_failure() {
+    struct FailingWriter;
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("disk full"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let args = vec!["--version".to_owned()];
+    let mut out = FailingWriter;
+    let mut err = Vec::new();
+    let code = run(&args, &mut out, &mut err);
+    assert_eq!(code, 1);
+    assert!(
+        String::from_utf8_lossy(&err).contains("failed writing stdout"),
+        "expected stdout failure message, got: {}",
+        String::from_utf8_lossy(&err)
+    );
+}

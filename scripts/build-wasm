@@ -52,7 +52,7 @@ pkg_version=$(awk '
   /^\[workspace\.package\]/ { in_pkg = 1; next }
   /^\[/ { in_pkg = 0 }
   in_pkg && /^version[[:space:]]*=/ {
-    gsub(/.*="|".*/, "")
+    gsub(/.*=[[:space:]]*"|".*/, "")
     print
     exit
   }
