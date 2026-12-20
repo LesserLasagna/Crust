@@ -255,6 +255,24 @@ Revert the faulty source change through a reviewed PR and gate it before a
 replacement tag. This desktop app has no automatic updater or remote binary
 rollback; installed users must choose which version to run.
 
+### Continuous-delivery release retention
+
+Automated `main` builds create continuous-delivery GitHub Releases and git tags
+(`v<version>-main.<run_number>.g<sha7>`). After `publish-release` and
+`deploy-web` succeed, [release.yml](../../.github/workflows/release.yml) runs
+[prune-cd-releases](../../scripts/prune-cd-releases) to keep only the newest
+`CD_RELEASE_KEEP` (default `10`, configurable via repository variable
+`CD_RELEASE_KEEP`) published CD releases and delete older CD releases together
+with their git tags.
+
+- Manual SemVer releases/tags (`vX.Y.Z`, prereleases), draft releases, the
+  current `latest` release, and the tag served at
+  `https://crust.run/version.json` are always preserved.
+- Preview locally with `scripts/prune-cd-releases --dry-run`.
+- If `https://crust.run/version.json` is unreachable, pruning fails closed
+  without deleting anything; pass `--skip-live-check` only for deliberate
+  manual maintenance.
+
 ### Cloudflare WebAssembly hosting (`crust.lesserlasagna.com`)
 
 Each published release containing `crust-web-wasm.tar.gz` deploys automatically

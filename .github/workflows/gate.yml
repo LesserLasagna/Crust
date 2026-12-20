@@ -64,6 +64,7 @@ jobs:
           scripts/test-release-health
           scripts/test-deploy-web
           scripts/test-build-wiki
+          scripts/test-prune-cd-releases
           scripts/in-container --no-fetch just build-wasm /reports/wasm-dist
       - name: Gate summary
         if: always()
