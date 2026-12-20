@@ -145,7 +145,12 @@ def read_contract(tree):
     declared = [line.split(":", 1)[1].strip()
                 for line in (tree / ".devcontainer/compose.yaml").read_text().splitlines()
                 if re.match(r"^\s+image:\s", line)]
-    if declared != [f"${{RDC_IMAGE:-{image}}}"]:
+    expected_runner = f"${{RDC_IMAGE:-{image}}}"
+    e2e_pattern = r"\$\{E2E_IMAGE:-mcr\.microsoft\.com/playwright:v[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9-]+\}"
+    if expected_runner not in declared or any(
+        entry != expected_runner and not re.fullmatch(e2e_pattern, entry)
+        for entry in declared
+    ):
         raise ValueError("compose image does not match kit pin")
     blueprint = manifest["blueprint"]
     fields(blueprint, {"worker", "start", "stages"})
