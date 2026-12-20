@@ -412,7 +412,7 @@ fn strip_global_flags(args: &[String]) -> Result<(GlobalOpts, Vec<String>), CliU
         idx += 1;
         match arg.as_str() {
             "-h" | "--help" => opts.help = true,
-            "-V" | "--version" => opts.version = true,
+            "-V" | "--version" if rest.is_empty() => opts.version = true,
             "--json" => opts.json = true,
             "--file" => {
                 let p = take_value(args, &mut idx, "--file")?;

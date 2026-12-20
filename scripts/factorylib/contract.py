@@ -142,16 +142,40 @@ def read_contract(tree):
         raise ValueError("invalid pinned runner image")
     if runner["environment"]["containerImage"] != image:
         raise ValueError("runner containerImage does not match kit pin")
-    declared = [line.split(":", 1)[1].strip()
-                for line in (tree / ".devcontainer/compose.yaml").read_text().splitlines()
-                if re.match(r"^\s+image:\s", line)]
     expected_runner = f"${{RDC_IMAGE:-{image}}}"
     e2e_pattern = r"\$\{E2E_IMAGE:-mcr\.microsoft\.com/playwright:v[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9-]+\}"
-    if expected_runner not in declared or any(
-        entry != expected_runner and not re.fullmatch(e2e_pattern, entry)
-        for entry in declared
-    ):
+    top_section = None
+    service_name = None
+    x_image_values = []
+    service_images = []
+    for raw in (tree / ".devcontainer/compose.yaml").read_text().splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent == 0 and ":" in raw:
+            top_section = raw.split(":", 1)[0].strip()
+            service_name = None
+            continue
+        if top_section == "services" and indent == 2 and ":" in stripped:
+            service_name = stripped.split(":", 1)[0].strip()
+            continue
+        if re.match(r"^\s+image:\s", raw):
+            value = raw.split(":", 1)[1].strip()
+            if top_section == "x-image":
+                x_image_values.append(value)
+            elif top_section == "services" and service_name:
+                service_images.append((service_name, value))
+            else:
+                raise ValueError("compose image does not match kit pin")
+    if x_image_values != [expected_runner]:
         raise ValueError("compose image does not match kit pin")
+    for svc, value in service_images:
+        if svc == "e2e":
+            if not re.fullmatch(e2e_pattern, value):
+                raise ValueError("compose image does not match kit pin")
+        elif value != expected_runner:
+            raise ValueError("compose image does not match kit pin")
     blueprint = manifest["blueprint"]
     fields(blueprint, {"worker", "start", "stages"})
     fields(blueprint["start"], {"to"})

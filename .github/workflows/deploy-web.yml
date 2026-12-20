@@ -29,7 +29,12 @@ on:
       allow_unconfigured:
         description: Skip cleanly when CLOUDFLARE_API_TOKEN is unset
         required: false
-        default: true
+        default: false
+        type: boolean
+      allow_legacy_manifest:
+        description: Allow rollback to legacy release archives without version.json
+        required: false
+        default: false
         type: boolean
       smoke_url:
         description: Base HTTPS URL for post-deploy smoke checks
@@ -49,6 +54,11 @@ on:
         type: string
       allow_unconfigured:
         description: Skip cleanly when CLOUDFLARE_API_TOKEN is unset
+        required: false
+        default: false
+        type: boolean
+      allow_legacy_manifest:
+        description: Allow rollback to legacy release archives without version.json
         required: false
         default: false
         type: boolean
@@ -96,6 +106,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
           ALLOW_UNCONFIGURED: ${{ inputs.allow_unconfigured }}
+          ALLOW_LEGACY_MANIFEST: ${{ inputs.allow_legacy_manifest }}
           SMOKE_URL: ${{ inputs.smoke_url }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -113,5 +124,8 @@ jobs:
           # Under workflow_call, callers control allow_unconfigured via input.
           if [ "$EVENT_NAME" = "release" ] || [ "$ALLOW_UNCONFIGURED" = "true" ]; then
             args+=(--allow-unconfigured)
+          fi
+          if [ "$ALLOW_LEGACY_MANIFEST" = "true" ]; then
+            args+=(--allow-legacy-manifest)
           fi
           scripts/deploy-web "${args[@]}"

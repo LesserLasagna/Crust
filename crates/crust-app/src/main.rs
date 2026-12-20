@@ -20,13 +20,13 @@ fn native_options() -> eframe::NativeOptions {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn parse_version_flag(args: &[String]) -> bool {
+fn parse_version_flag(args: &[std::ffi::OsString]) -> bool {
     matches!(args, [flag] if flag == "-V" || flag == "--version")
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run() -> eframe::Result {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if parse_version_flag(&args) {
         use std::io::Write;
         let mut stdout = std::io::stdout().lock();
@@ -66,13 +66,24 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn parse_version_flag_matches_short_and_long_flags_only() {
-        assert!(super::parse_version_flag(&["-V".to_owned()]));
-        assert!(super::parse_version_flag(&["--version".to_owned()]));
+        use std::ffi::OsString;
+        assert!(super::parse_version_flag(&[OsString::from("-V")]));
+        assert!(super::parse_version_flag(&[OsString::from("--version")]));
         assert!(!super::parse_version_flag(&[]));
-        assert!(!super::parse_version_flag(&["drawing.png".to_owned()]));
+        assert!(!super::parse_version_flag(&[OsString::from("drawing.png")]));
         assert!(!super::parse_version_flag(&[
-            "--version".to_owned(),
-            "extra".to_owned()
+            OsString::from("--version"),
+            OsString::from("extra"),
         ]));
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), unix))]
+    #[test]
+    fn parse_version_flag_ignores_non_utf8_os_args() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        assert!(!super::parse_version_flag(&[OsString::from_vec(vec![
+            0xff
+        ])]));
     }
 }

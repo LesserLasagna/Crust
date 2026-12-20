@@ -46,6 +46,9 @@ jobs:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACTOR: ${{ github.actor }}
         run: printf '%s' "$TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
       - name: Verify gate, specs, and offline scripts
         env:
           GATE_SNAPSHOT: "1"
@@ -59,7 +62,7 @@ jobs:
           scripts/test-deploy-web
           scripts/test-build-wiki
           scripts/check-spec-first cross-specs
-          scripts/openspec validate --all --strict --no-interactive
+          npx --yes @fission-ai/openspec@2.1.1 validate --all --strict --no-interactive
       - name: Preserve prepare reports
         if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -80,7 +83,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
       - name: Log in to ghcr.io
         env:
@@ -122,7 +124,7 @@ jobs:
 
   build-wasm:
     needs: prepare
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
@@ -130,7 +132,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
       - name: Log in to ghcr.io
         env:
@@ -146,10 +147,11 @@ jobs:
           # shellcheck disable=SC2016
           scripts/in-container env \
             "CRUST_RELEASE_TAG=$RELEASE_TAG" \
+            "EXPECTED_VERSION=$RELEASE_VERSION" \
             "CRUST_RELEASE_SHA=$RELEASE_SHA" \
             sh -c '
               scripts/build-wasm /reports/wasm-dist &&
-              jq -e --arg tag "$CRUST_RELEASE_TAG" --arg version "${CRUST_RELEASE_TAG#v}" --arg sha "$CRUST_RELEASE_SHA" \
+              jq -e --arg tag "$CRUST_RELEASE_TAG" --arg version "$EXPECTED_VERSION" --arg sha "$CRUST_RELEASE_SHA" \
                 ".tag == \$tag and .version == \$version and .sha == \$sha" \
                 /reports/wasm-dist/version.json >/dev/null
             '
@@ -186,7 +188,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Download native release artifact
@@ -291,7 +292,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
           persist-credentials: false
       - name: Announce published release
         env:

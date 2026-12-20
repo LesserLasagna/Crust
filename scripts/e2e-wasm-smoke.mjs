@@ -29,24 +29,62 @@ const MIME_TYPES = {
   ".svg": "image/svg+xml",
 };
 
-const SECURITY_HEADERS = {
-  "Content-Security-Policy":
-    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' blob: data:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
-  "Referrer-Policy": "no-referrer",
-  "X-Content-Type-Options": "nosniff",
-  "X-Frame-Options": "DENY",
-  "Cross-Origin-Opener-Policy": "same-origin",
-  "Cross-Origin-Resource-Policy": "same-origin",
-};
+// Load HTTP security headers from the staged `_headers` file's `/*` rule block,
+// stripping only HTTPS-only directives incompatible with HTTP loopback serving:
+// - `Strict-Transport-Security` (ignored over HTTP / only meaningful over TLS)
+// - `upgrade-insecure-requests` inside `Content-Security-Policy` (would rewrite
+//   subresource requests from http://127.0.0.1 to https://127.0.0.1 and fail)
+function loadSecurityHeaders(rootDir) {
+  const headersPath = path.join(rootDir, "_headers");
+  if (!fs.existsSync(headersPath)) {
+    throw new Error(`Bundle missing required _headers file: ${headersPath}`);
+  }
+  const headers = {};
+  let inGlobalBlock = false;
+  for (const rawLine of fs.readFileSync(headersPath, "utf8").split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      continue;
+    }
+    if (!/^\s/.test(rawLine)) {
+      inGlobalBlock = trimmed === "/*";
+      continue;
+    }
+    if (!inGlobalBlock) {
+      continue;
+    }
+    const colon = trimmed.indexOf(":");
+    if (colon <= 0) {
+      continue;
+    }
+    const name = trimmed.slice(0, colon).trim();
+    let value = trimmed.slice(colon + 1).trim();
+    if (name.toLowerCase() === "strict-transport-security") {
+      continue;
+    }
+    if (name.toLowerCase() === "content-security-policy") {
+      value = value
+        .split(";")
+        .map((part) => part.trim())
+        .filter((part) => part && part.toLowerCase() !== "upgrade-insecure-requests")
+        .join("; ");
+    }
+    headers[name] = value;
+  }
+  if (Object.keys(headers).length === 0) {
+    throw new Error(`No global /* security headers found in ${headersPath}`);
+  }
+  return headers;
+}
 
-function createStaticServer(rootDir) {
+function createStaticServer(rootDir, securityHeaders) {
   return http.createServer((req, res) => {
     const rawUrl = new URL(req.url ?? "/", "http://127.0.0.1");
     let pathname;
     try {
       pathname = decodeURIComponent(rawUrl.pathname);
     } catch {
-      res.writeHead(400, SECURITY_HEADERS);
+      res.writeHead(400, securityHeaders);
       res.end("Bad request");
       return;
     }
@@ -55,20 +93,20 @@ function createStaticServer(rootDir) {
     }
     const resolved = path.resolve(rootDir, `.${pathname}`);
     if (resolved !== rootDir && !resolved.startsWith(`${rootDir}${path.sep}`)) {
-      res.writeHead(403, SECURITY_HEADERS);
+      res.writeHead(403, securityHeaders);
       res.end("Forbidden");
       return;
     }
     fs.readFile(resolved, (err, data) => {
       if (err) {
-        res.writeHead(err.code === "ENOENT" ? 404 : 500, SECURITY_HEADERS);
+        res.writeHead(err.code === "ENOENT" ? 404 : 500, securityHeaders);
         res.end(err.code === "ENOENT" ? "Not found" : "Internal server error");
         return;
       }
       const ext = path.extname(resolved).toLowerCase();
       const contentType = MIME_TYPES[ext] ?? "application/octet-stream";
       res.writeHead(200, {
-        ...SECURITY_HEADERS,
+        ...securityHeaders,
         "Content-Type": contentType,
         "Cache-Control": pathname === "/version.json" ? "no-cache" : "no-store",
       });
@@ -120,6 +158,7 @@ function assertValidVersionManifest(manifest) {
 
 async function main() {
   for (const required of [
+    "_headers",
     "index.html",
     "boot.js",
     "crust_app.js",
@@ -132,7 +171,8 @@ async function main() {
     }
   }
 
-  const server = createStaticServer(bundleDir);
+  const securityHeaders = loadSecurityHeaders(bundleDir);
+  const server = createStaticServer(bundleDir, securityHeaders);
   let browser;
   try {
     await new Promise((resolve, reject) => {
@@ -183,6 +223,12 @@ async function main() {
       waitUntil: "networkidle",
       timeout: timeoutMs,
     });
+
+    await page.waitForFunction(
+      () => document.documentElement.dataset.crustReady === "true",
+      null,
+      { timeout: timeoutMs },
+    );
 
     const canvas = page.locator("#crust-canvas");
     await canvas.waitFor({ state: "visible", timeout: timeoutMs });
