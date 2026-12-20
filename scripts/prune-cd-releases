@@ -100,7 +100,15 @@ merged="$workdir/releases.json"
 jq -s 'add // []' "$raw_pages" >"$merged" \
   || die "failed to parse paginated releases JSON for $repo"
 
-latest_tag=$("$gh_bin" api "repos/$repo/releases/latest" --jq '.tag_name // ""' 2>/dev/null || true)
+latest_err="$workdir/latest.err"
+latest_tag=
+if latest_out=$("$gh_bin" api "repos/$repo/releases/latest" --jq '.tag_name // ""' 2>"$latest_err"); then
+  latest_tag=$latest_out
+elif grep -qiE 'HTTP 404|404|not found' "$latest_err"; then
+  latest_tag=
+else
+  die "failed to query latest release for $repo: $(tr '\n' ' ' <"$latest_err")"
+fi
 
 cd_total=$(jq '
   [ .[]
@@ -118,7 +126,7 @@ jq -r \
     | select(.draft != true)
     | select((.tag_name // "") | test("^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?[-.]main\\.[0-9]+\\.g[0-9a-f]{7}$"))
   ]
-  | sort_by([(.published_at // .created_at // ""), ((.tag_name | capture("[-.]main\\.(?<n>[0-9]+)\\.g") | .n | tonumber))])
+  | sort_by([((.tag_name | capture("[-.]main\\.(?<n>[0-9]+)\\.g") | .n | tonumber)), (.published_at // .created_at // "")])
   | reverse
   | .[$keep:]
   | map(.tag_name)
@@ -127,16 +135,24 @@ jq -r \
 ' "$merged" >"$to_prune"
 
 pruned=0
+delete_failures=0
 while IFS= read -r tag; do
   [ -n "$tag" ] || continue
   if [ "$dry_run" -eq 1 ]; then
     printf 'prune-cd-releases: [dry-run] would delete %s\n' "$tag"
+    pruned=$((pruned + 1))
   else
-    "$gh_bin" release delete "$tag" --repo "$repo" --cleanup-tag --yes \
-      || die "failed to delete release $tag"
-    printf 'prune-cd-releases: deleted %s\n' "$tag"
+    del_err="$workdir/delete.err"
+    if "$gh_bin" release delete "$tag" --repo "$repo" --cleanup-tag --yes 2>"$del_err"; then
+      printf 'prune-cd-releases: deleted %s\n' "$tag"
+      pruned=$((pruned + 1))
+    elif grep -qiE 'release not found|HTTP 404|not found' "$del_err"; then
+      printf 'prune-cd-releases: already deleted %s\n' "$tag"
+    else
+      printf 'prune-cd-releases: failed to delete %s: %s\n' "$tag" "$(tr '\n' ' ' <"$del_err")" >&2
+      delete_failures=$((delete_failures + 1))
+    fi
   fi
-  pruned=$((pruned + 1))
 done <"$to_prune"
 
 kept=$((cd_total - pruned))
@@ -145,3 +161,6 @@ if [ "$dry_run" -eq 1 ]; then
   mode_note=" [dry-run]"
 fi
 note "prune-cd-releases: kept=${kept} pruned=${pruned}${mode_note} (keep=${keep}, live=${live_tag:-skipped}, latest=${latest_tag:-none})"
+if [ "$delete_failures" -gt 0 ]; then
+  die "${delete_failures} release deletion(s) failed"
+fi

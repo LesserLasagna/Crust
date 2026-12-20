@@ -171,14 +171,14 @@ Publishing a release SHALL run `deploy-web` via reusable `workflow_call` in `.gi
 - THEN it reports the version mismatch and exits non-zero without installing or updating any tool
 
 ### Requirement: Continuous-Delivery Release Retention and Pruning
-`scripts/prune-cd-releases` SHALL prune automated continuous-delivery GitHub Releases and their git tags matching `[-.]main\.[0-9]+\.g[0-9a-f]{7}` beyond the newest `CD_RELEASE_KEEP` (default `10`), while preserving manual SemVer releases/tags, draft releases, the `latest` release, and the tag currently live at `https://crust.run/version.json`. `.github/workflows/release.yml` SHALL invoke it after `publish-release` and `deploy-web` succeed on `mode == 'publish'`.
+`scripts/prune-cd-releases` SHALL prune published CD releases/tags matching `^v<semver>[-.]main\.<n>\.g<sha7>$` beyond the newest `CD_RELEASE_KEEP` (default `10`, ordered by run number then timestamp), preserving SemVer releases, drafts, `latest`, and the live `crust.run/version.json` tag, and failing closed on non-404 API errors. `release.yml` SHALL invoke it after `publish-release` and `deploy-web`.
 
 #### Scenario: Automated CD pruning keeps newest N releases and preserves protected releases
 - GIVEN a repository containing manual SemVer releases (`v0.1.0`, `v0.2.0-rc.1`), draft releases, a `latest` release, a live `crust.run` release tag, and more than `CD_RELEASE_KEEP` published CD releases
 - WHEN `scripts/prune-cd-releases --keep N` runs
-- THEN only published CD releases older than the newest `N` that are neither `latest` nor the live `crust.run` tag are deleted via `gh release delete <tag> --cleanup-tag --yes`, and all manual SemVer, draft, `latest`, and live releases remain untouched
+- THEN only published CD releases older than the newest `N` (by numeric run number) that are neither `latest` nor the live `crust.run` tag are deleted via `gh release delete <tag> --cleanup-tag --yes`, and all manual SemVer, draft, `latest`, and live releases remain untouched
 
 #### Scenario: Dry-run and fail-closed guards prevent accidental release deletion
-- GIVEN `--dry-run`, an invalid `--keep` value (`0` or non-numeric), or an unreachable live `version.json` endpoint without `--skip-live-check`
+- GIVEN `--dry-run`, an invalid `--keep` value (`0` or non-numeric), an unreachable live `version.json` endpoint without `--skip-live-check`, or a non-404 error querying `releases/latest`
 - WHEN `scripts/prune-cd-releases` runs
-- THEN `--dry-run` performs zero deletions and logs what would be removed, while invalid retention counts or unreachable live metadata fail non-zero without deleting any release
+- THEN `--dry-run` performs zero deletions and logs what would be removed, while invalid retention counts, unreachable live metadata, or non-404 `latest` API failures exit non-zero without deleting any release
