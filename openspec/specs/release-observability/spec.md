@@ -179,6 +179,6 @@ Publishing a release SHALL run `deploy-web` via reusable `workflow_call` in `.gi
 - THEN only published CD releases older than the newest `N` (by numeric run number) that are neither `latest` nor the live `crust.run` tag are deleted via `gh release delete <tag> --cleanup-tag --yes`, and all manual SemVer, draft, `latest`, and live releases remain untouched
 
 #### Scenario: Dry-run and fail-closed guards prevent accidental release deletion
-- GIVEN `--dry-run`, an invalid `--keep` value (`0` or non-numeric), an unreachable live `version.json` endpoint without `--skip-live-check`, or a non-404 error querying `releases/latest`
+- GIVEN `--dry-run`, an invalid `--keep` value (`0` or non-numeric), an unreachable or HTTP 500 live `version.json` endpoint without `--skip-live-check`, or a non-404 error querying `releases/latest`
 - WHEN `scripts/prune-cd-releases` runs
-- THEN `--dry-run` performs zero deletions and logs what would be removed, while invalid retention counts, unreachable live metadata, or non-404 `latest` API failures exit non-zero without deleting any release
+- THEN `--dry-run` performs zero deletions and logs what would be removed, HTTP 404 on `/version.json` emits a notice and proceeds safely (for pre-manifest deploys), and invalid counts or non-404 errors exit non-zero without deleting any release

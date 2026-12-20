@@ -87,10 +87,17 @@ trap cleanup EXIT
 live_tag=
 if [ "$skip_live_check" -eq 0 ]; then
   live_json="$workdir/live-version.json"
-  "$curl_bin" -fsS --max-time 15 -o "$live_json" "$live_url" \
+  live_http=$("$curl_bin" -sS --max-time 15 -w '%{http_code}' -o "$live_json" "$live_url") \
     || die "failed to fetch live version manifest from $live_url"
-  live_tag=$(jq -er '.tag | select(type == "string" and length > 0)' "$live_json" 2>/dev/null) \
-    || die "live version manifest missing valid .tag field: $live_url"
+  if [ "$live_http" = "404" ]; then
+    printf '::notice::prune-cd-releases: %s returned HTTP 404 (legacy/unconfigured web deploy); proceeding without live tag pin\n' "$live_url"
+    live_tag=
+  elif [ "$live_http" = "200" ]; then
+    live_tag=$(jq -er '.tag | select(type == "string" and length > 0)' "$live_json" 2>/dev/null) \
+      || die "live version manifest missing valid .tag field: $live_url"
+  else
+    die "failed to fetch live version manifest from $live_url (HTTP $live_http)"
+  fi
 fi
 
 raw_pages="$workdir/releases-pages.json"

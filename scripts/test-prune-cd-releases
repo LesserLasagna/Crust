@@ -56,9 +56,11 @@ cat >"$bin/curl" <<'STUB'
 set -euo pipefail
 dir=$(cd "$(dirname "$0")" && pwd)
 out_file=
+write_out=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) out_file=$2; shift 2 ;;
+    -w) write_out=$2; shift 2 ;;
     --max-time) shift 2 ;;
     -*) shift ;;
     *) shift ;;
@@ -67,13 +69,24 @@ done
 if [ -f "$dir/curl.fail" ]; then
   exit 22
 fi
+if [ -f "$dir/curl.404" ]; then
+  : >"$out_file"
+  [ -n "$write_out" ] && printf '404'
+  exit 0
+fi
+if [ -f "$dir/curl.500" ]; then
+  : >"$out_file"
+  [ -n "$write_out" ] && printf '500'
+  exit 0
+fi
 cat "$dir/live.json" >"$out_file"
+[ -n "$write_out" ] && printf '200'
 STUB
 chmod +x "$bin/gh" "$bin/curl"
 
 reset_stubs() {
-  rm -f "$bin/deleted.calls" "$bin/deleted.tags" "$bin/curl.fail" "$bin/latest.tag" \
-    "$bin/latest.fail" "$bin/latest.404" "$bin/delete.404"
+  rm -f "$bin/deleted.calls" "$bin/deleted.tags" "$bin/curl.fail" "$bin/curl.404" "$bin/curl.500" \
+    "$bin/latest.tag" "$bin/latest.fail" "$bin/latest.404" "$bin/delete.404"
   printf '{"tag":"v0.1.0-main.1.g1111111"}\n' >"$bin/live.json"
   cat >"$bin/releases.json" <<'JSON'
 [
@@ -136,12 +149,34 @@ if GH_BIN="$bin/gh" CURL_BIN="$bin/curl" "$script" --repo acme/crust --keep 2 2>
   fail "succeeded when live version.json fetch failed"
 fi
 rm -f "$bin/curl.fail"
+touch "$bin/curl.500"
+if GH_BIN="$bin/gh" CURL_BIN="$bin/curl" "$script" --repo acme/crust --keep 2 2>/dev/null; then
+  fail "succeeded when live version.json returned HTTP 500"
+fi
+rm -f "$bin/curl.500"
 touch "$bin/latest.fail"
 if GH_BIN="$bin/gh" CURL_BIN="$bin/curl" "$script" --repo acme/crust --keep 2 2>/dev/null; then
   fail "succeeded when latest release query failed with HTTP 500"
 fi
 [ ! -f "$bin/deleted.calls" ] || fail "failed guards must not delete releases"
-pass "fails closed on invalid --keep, unreachable live manifest, and non-404 latest errors"
+pass "fails closed on invalid --keep, unreachable/500 live manifest, and non-404 latest errors"
+
+# 3b. HTTP 404 on live version.json emits a notice and proceeds safely (legacy/unconfigured web deploy).
+reset_stubs
+touch "$bin/curl.404"
+printf 'v0.1.0-main.0.g0000000\n' >"$bin/latest.tag"
+out=$(GH_BIN="$bin/gh" CURL_BIN="$bin/curl" "$script" --repo acme/crust --keep 2)
+[[ "$out" == *"::notice::"* ]] || fail "expected notice on HTTP 404 live manifest: $out"
+if [ ! -f "$bin/deleted.tags" ]; then
+  fail "expected deleted.tags on HTTP 404 live manifest"
+else
+  grep -qx 'v0.1.0-main.3.g3333333' "$bin/deleted.tags" || fail "expected main.3 deleted on 404 live manifest"
+  grep -qx 'v0.1.0-main.1.g1111111' "$bin/deleted.tags" || fail "expected main.1 deleted on 404 live manifest"
+  if grep -qx 'v0.1.0-main.0.g0000000' "$bin/deleted.tags"; then
+    fail "protected latest tag main.0 must not be deleted on 404 live manifest"
+  fi
+fi
+pass "tolerates HTTP 404 live manifest with notice while preserving latest, SemVer, and drafts"
 
 # 4. 404 from /releases/latest and already-deleted race (404) are handled safely.
 reset_stubs

@@ -269,9 +269,11 @@ with their git tags.
   current `latest` release, and the tag served at
   `https://crust.run/version.json` are always preserved.
 - Preview locally with `scripts/prune-cd-releases --dry-run`.
-- If `https://crust.run/version.json` is unreachable, pruning fails closed
-  without deleting anything; pass `--skip-live-check` only for deliberate
-  manual maintenance.
+- If `https://crust.run/version.json` returns HTTP 404 (pre-manifest or
+  unconfigured web deploy), pruning logs a notice and proceeds without a live
+  tag pin (still protecting newest `N`, `latest`, SemVer, and drafts). Any
+  network error or non-404 HTTP status fails closed without deleting anything;
+  pass `--skip-live-check` only for deliberate manual maintenance.
 
 ### Cloudflare WebAssembly hosting (`crust.lesserlasagna.com`)
 
