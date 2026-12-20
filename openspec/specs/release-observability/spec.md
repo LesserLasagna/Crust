@@ -169,3 +169,16 @@ Publishing a release SHALL run `deploy-web` via reusable `workflow_call` in `.gi
 - GIVEN `Cargo.lock` pins `wasm-bindgen` to version `X` and `wasm-bindgen --version` reports version `Y != X`
 - WHEN `scripts/preflight.sh` runs
 - THEN it reports the version mismatch and exits non-zero without installing or updating any tool
+
+### Requirement: Continuous-Delivery Release Retention and Pruning
+`scripts/prune-cd-releases` SHALL prune automated continuous-delivery GitHub Releases and their git tags matching `[-.]main\.[0-9]+\.g[0-9a-f]{7}` beyond the newest `CD_RELEASE_KEEP` (default `10`), while preserving manual SemVer releases/tags, draft releases, the `latest` release, and the tag currently live at `https://crust.run/version.json`. `.github/workflows/release.yml` SHALL invoke it after `publish-release` and `deploy-web` succeed on `mode == 'publish'`.
+
+#### Scenario: Automated CD pruning keeps newest N releases and preserves protected releases
+- GIVEN a repository containing manual SemVer releases (`v0.1.0`, `v0.2.0-rc.1`), draft releases, a `latest` release, a live `crust.run` release tag, and more than `CD_RELEASE_KEEP` published CD releases
+- WHEN `scripts/prune-cd-releases --keep N` runs
+- THEN only published CD releases older than the newest `N` that are neither `latest` nor the live `crust.run` tag are deleted via `gh release delete <tag> --cleanup-tag --yes`, and all manual SemVer, draft, `latest`, and live releases remain untouched
+
+#### Scenario: Dry-run and fail-closed guards prevent accidental release deletion
+- GIVEN `--dry-run`, an invalid `--keep` value (`0` or non-numeric), or an unreachable live `version.json` endpoint without `--skip-live-check`
+- WHEN `scripts/prune-cd-releases` runs
+- THEN `--dry-run` performs zero deletions and logs what would be removed, while invalid retention counts or unreachable live metadata fail non-zero without deleting any release

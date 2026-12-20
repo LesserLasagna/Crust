@@ -61,6 +61,7 @@ jobs:
           scripts/test-release-health
           scripts/test-deploy-web
           scripts/test-build-wiki
+          scripts/test-prune-cd-releases
           scripts/check-spec-first cross-specs
           npx --yes @fission-ai/openspec@2.1.1 validate --all --strict --no-interactive
       - name: Preserve prepare reports
@@ -303,3 +304,20 @@ jobs:
           SENTRY_URL: ${{ vars.SENTRY_URL }}
           RELEASE_WEBHOOK_URL: ${{ secrets.RELEASE_WEBHOOK_URL }}
         run: scripts/release-notify
+
+  prune-releases:
+    needs: [prepare, publish-release, deploy-web]
+    if: needs.prepare.outputs.mode == 'publish'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prune old continuous-delivery releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CD_RELEASE_KEEP: ${{ vars.CD_RELEASE_KEEP || '10' }}
+        run: scripts/prune-cd-releases

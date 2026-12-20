@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Offline regression tests for scripts/prune-cd-releases.
+# Uses stub gh and curl executables in an isolated temp directory; no network required.
+set -euo pipefail
+
+top=$(cd "$(dirname "$0")/.." && pwd)
+script="$top/scripts/prune-cd-releases"
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+
+bin="$tmpdir/bin"
+mkdir -p "$bin"
+
+cat >"$bin/gh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+dir=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = "api" ]; then
+  shift
+  if [ "${1:-}" = "--paginate" ]; then
+    cat "$dir/releases.json"
+    exit 0
+  fi
+  case "${1:-}" in
+    */releases/latest)
+      if [ -f "$dir/latest.tag" ]; then
+        cat "$dir/latest.tag"
+      fi
+      exit 0
+      ;;
+  esac
+  exit 1
+elif [ "${1:-}" = "release" ] && [ "${2:-}" = "delete" ]; then
+  printf '%s\n' "$*" >>"$dir/deleted.calls"
+  printf '%s\n' "$3" >>"$dir/deleted.tags"
+  exit 0
+fi
+printf 'unexpected stub gh args: %s\n' "$*" >&2
+exit 2
+STUB
+
+cat >"$bin/curl" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+dir=$(cd "$(dirname "$0")" && pwd)
+out_file=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out_file=$2; shift 2 ;;
+    --max-time) shift 2 ;;
+    -*) shift ;;
+    *) shift ;;
+  esac
+done
+if [ -f "$dir/curl.fail" ]; then
+  exit 22
+fi
+cat "$dir/live.json" >"$out_file"
+STUB
+chmod +x "$bin/gh" "$bin/curl"
+
+reset_stubs() {
+  rm -f "$bin/deleted.calls" "$bin/deleted.tags" "$bin/curl.fail" "$bin/latest.tag"
+  printf '{"tag":"v0.1.0-main.1.g1111111"}\n' >"$bin/live.json"
+  cat >"$bin/releases.json" <<'JSON'
+[
+  {"tag_name":"v0.1.0-main.5.g5555555","draft":false,"published_at":"2026-12-20T05:00:00Z"},
+  {"tag_name":"v0.1.0-main.4.g4444444","draft":false,"published_at":"2026-12-20T04:00:00Z"},
+  {"tag_name":"v0.1.0-main.3.g3333333","draft":false,"published_at":"2026-12-20T03:00:00Z"},
+  {"tag_name":"v0.1.0-main.2.g2222222","draft":true,"published_at":"2026-12-20T02:00:00Z"},
+  {"tag_name":"v0.1.0","draft":false,"published_at":"2026-12-19T01:00:00Z"}
+]
+[
+  {"tag_name":"v0.2.0-rc.1","draft":false,"published_at":"2026-12-18T01:00:00Z"},
+  {"tag_name":"v0.1.0-main.1.g1111111","draft":false,"published_at":"2026-12-17T01:00:00Z"},
+  {"tag_name":"v0.1.0-main.0.g0000000","draft":false,"published_at":"2026-12-16T01:00:00Z"}
+]
+JSON
+}
+
+failures=0
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  failures=$((failures + 1))
+}
+pass() {
+  printf 'ok: %s\n' "$*"
+}
+
+# 1. Multi-page pagination, --keep 2, SemVer/draft/latest/live preservation.
+reset_stubs
+printf 'v0.1.0-main.0.g0000000\n' >"$bin/latest.tag"
+out=$(GH_BIN="$bin/gh" CURL_BIN="$bin/curl" "$script" --repo acme/crust --keep 2)
+[ -f "$bin/deleted.tags" ] || fail "expected v0.1.0-main.3.g3333333 to be deleted"
+[ "$(cat "$bin/deleted.tags")" = "v0.1.0-main.3.g3333333" ] || fail "unexpected deleted tags: $(cat "$bin/deleted.tags")"
+grep -q -- '--repo acme/crust --cleanup-tag --yes' "$bin/deleted.calls" || fail "missing --cleanup-tag --yes flags"
+[[ "$out" == *"kept=4 pruned=1"* ]] || fail "unexpected summary: $out"
+pass "keeps newest N CD releases and protects SemVer, drafts, latest, and live tags across pages"
+
+# 2. --dry-run makes zero deletions.
+reset_stubs
+out=$(GH_BIN="$bin/gh" CURL_BIN="$bin/curl" "$script" --repo acme/crust --keep 2 --dry-run)
+[ ! -f "$bin/deleted.calls" ] || fail "dry-run must not call gh release delete"
+[[ "$out" == *"[dry-run] would delete v0.1.0-main.3.g3333333"* ]] || fail "dry-run missing main.3: $out"
+[[ "$out" == *"[dry-run] would delete v0.1.0-main.0.g0000000"* ]] || fail "dry-run missing main.0: $out"
+pass "dry-run reports deletions without mutating GitHub"
+
+# 3. Fails closed on invalid --keep and unreachable live version manifest.
+reset_stubs
+for bad_keep in 0 -1 abc ""; do
+  if GH_BIN="$bin/gh" CURL_BIN="$bin/curl" "$script" --repo acme/crust --keep "$bad_keep" 2>/dev/null; then
+    fail "accepted invalid --keep '$bad_keep'"
+  fi
+done
+touch "$bin/curl.fail"
+if GH_BIN="$bin/gh" CURL_BIN="$bin/curl" "$script" --repo acme/crust --keep 2 2>/dev/null; then
+  fail "succeeded when live version.json fetch failed"
+fi
+[ ! -f "$bin/deleted.calls" ] || fail "failed live check must not delete releases"
+pass "fails closed on invalid --keep and unreachable live manifest"
+
+# 4. --skip-live-check bypasses manifest fetch cleanly.
+reset_stubs
+touch "$bin/curl.fail"
+GH_BIN="$bin/gh" CURL_BIN="$bin/curl" "$script" --repo acme/crust --keep 2 --skip-live-check >/dev/null
+grep -qx 'v0.1.0-main.3.g3333333' "$bin/deleted.tags" || fail "expected main.3 deleted with --skip-live-check"
+grep -qx 'v0.1.0-main.1.g1111111' "$bin/deleted.tags" || fail "expected main.1 deleted with --skip-live-check"
+grep -qx 'v0.1.0-main.0.g0000000' "$bin/deleted.tags" || fail "expected main.0 deleted with --skip-live-check"
+pass "--skip-live-check allows pruning without fetching live manifest"
+
+if [ "$failures" -gt 0 ]; then
+  printf 'test-prune-cd-releases: %d failure(s)\n' "$failures" >&2
+  exit 1
+fi
+printf 'test-prune-cd-releases: all passed\n'
