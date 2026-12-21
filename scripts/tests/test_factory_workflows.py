@@ -1,5 +1,8 @@
 """Workflow admission and token policy checks on the checked-in workflows."""
 
+import hashlib
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 import re
 import subprocess
@@ -72,9 +75,17 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", body)
         self.assertIn("automatic_security_review: true", body)
         self.assertIn("uses: ./.reports/droid-action", body)
-        self.assertIn("ref: 035954f0d86a72304d87a75a8625aa34699e1274", body)
-        self.assertIn('options.context.eventAction === "edited"', body)
-        self.assertIn('context.eventAction === "edited"', body)
+        self.assertRegex(body, r"(?m)repository:\s+Factory-AI/droid-action\n\s+ref:\s+[0-9a-f]{40}(?:\s+#.*)?$")
+        # Prefer the trusted base checkout; bootstrap only with an exact SHA-256 digest pin.
+        self.assertIn("python3 -I .reports/review-base/scripts/patch-droid-retarget .reports/droid-action", body)
+        self.assertIn("python3 -I scripts/patch-droid-retarget .reports/droid-action", body)
+        self.assertNotIn("python3 - <<", body)
+        patch_bytes = (ROOT / "scripts/patch-droid-retarget").read_bytes()
+        patch_digest = hashlib.sha256(patch_bytes).hexdigest()
+        self.assertIn(f'expected="{patch_digest}"', body)
+        patch_script = patch_bytes.decode("utf-8")
+        self.assertIn('options.context.eventAction === "edited"', patch_script)
+        self.assertIn('context.eventAction === "edited"', patch_script)
         triggers = re.search(r"review_auto_triggers: (.*)", body)
         self.assertIsNotNone(triggers)
         self.assertEqual(set(triggers[1].split(",")),
@@ -98,6 +109,152 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertIn("path: .reports/factory/*.json", body)
         self.assertNotIn("path: .reports/\n", body)
 
+    def requires_ci_verification_of_shared_droid_retarget_patch(self):
+        pr_trigger = re.search(r"^  pull_request:\n((?:    .*\n)+)", self.text, re.M)
+        self.assertIsNotNone(pr_trigger)
+        pr_types = re.search(r"types:\s*\[([^\]]+)\]", pr_trigger[1])
+        self.assertIsNotNone(pr_types)
+        self.assertEqual(
+            {t.strip() for t in pr_types[1].split(",")},
+            {"opened", "synchronize", "reopened", "edited", "ready_for_review"},
+        )
+
+        verify = job(self.text, "verify-droid-retarget")
+        self.assertIn("contents: read", verify)
+        self.assertNotIn("secrets.", verify)
+        self.assertIn("repository: Factory-AI/droid-action", verify)
+        self.assertNotRegex(verify, r"repository:\s+Factory-AI/droid-action\n\s+ref:\s+\$\{\{")
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", verify)
+        self.assertIn(".reports/review-base/scripts/patch-droid-retarget .reports/droid-action-base", verify)
+        self.assertIn("scripts/patch-droid-retarget --print-pin", verify)
+        self.assertEqual(verify.count("persist-credentials: false"), 3)
+        self.assertRegex(verify, r"(?m)^\s*run: scripts/patch-droid-retarget \.reports/droid-action$")
+        self.assertRegex(verify, r"(?m)^\s*run: node scripts/tests/check_droid_retarget\.mjs \.reports/droid-action$")
+        self.assertRegex(verify, r"(?m)^\s*uses: oven-sh/setup-bun@[0-9a-fA-F]{40}(?:\s+#.*)?$")
+        self.assertIn("bun install --frozen-lockfile", verify)
+        self.assertIn("bun test", verify)
+
+        script = str(ROOT / "scripts/patch-droid-retarget")
+        pin = subprocess.run([script, "--print-pin"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(pin.returncode, 0, pin.stderr)
+        pinned_sha = pin.stdout.strip()
+        self.assertRegex(pinned_sha, r"^[0-9a-f]{40}$")
+        review = (WORKFLOWS / "droid-review.yml").read_text()
+        self.assertRegex(review, rf"(?m)^\s*ref:\s+{re.escape(pinned_sha)}(?:\s+#.*)?$")
+        self.assertRegex(verify, rf"(?m)^\s*ref:\s+{re.escape(pinned_sha)}(?:\s+#.*)?$")
+
+        loader = SourceFileLoader("patch_droid_retarget", script)
+        spec = spec_from_loader(loader.name, loader)
+        patch_mod = module_from_spec(spec)
+        loader.exec_module(patch_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Flow-style checkout mapping is supported and extracts the full 40-char SHA.
+            flow_wf = root / "flow.yml"
+            flow_sha = "a" * 40
+            flow_wf.write_text(
+                "jobs:\n  droid-review:\n    steps:\n"
+                "      - uses: actions/checkout@abc\n"
+                f"        with: {{repository: Factory-AI/droid-action, ref: {flow_sha}, path: .reports/droid-action}}\n"
+            )
+            self.assertEqual(patch_mod.extract_pinned_ref(flow_wf), flow_sha)
+
+            # Multiline block scalar on the step's opening dash key does not swallow sibling keys,
+            # and uppercase/mixed-case 40-char hex SHAs normalize to lowercase.
+            multiline_wf = root / "multiline.yml"
+            mixed_sha = "AbCdEf0123456789" * 2 + "DeAdBeEf"
+            multiline_wf.write_text(
+                "jobs:\n  droid-review:\n    steps:\n"
+                "      - name: >-\n"
+                "          Checkout pinned review action\n"
+                "          across multiple lines\n"
+                "        uses: actions/checkout@abc\n"
+                "        with:\n"
+                "          repository: Factory-AI/droid-action\n"
+                f"          ref: {mixed_sha}\n"
+                "          path: .reports/droid-action\n"
+            )
+            self.assertEqual(patch_mod.extract_pinned_ref(multiline_wf), mixed_sha.lower())
+
+            # Checkout-shaped text inside a run block scalar, a strategy.matrix.steps axis,
+            # or outside direct jobs.droid-review.steps is ignored.
+            heredoc_wf = root / "heredoc.yml"
+            heredoc_sha = "b" * 40
+            decoy_sha = "c" * 40
+            heredoc_wf.write_text(
+                "jobs:\n"
+                "  droid-review:\n"
+                "    strategy:\n"
+                "      matrix:\n"
+                "        steps:\n"
+                "          - uses: actions/checkout@abc\n"
+                "            with:\n"
+                "              repository: Factory-AI/droid-action\n"
+                f"              ref: {decoy_sha}\n"
+                "              path: .reports/droid-action\n"
+                "    steps:\n"
+                "      - name: Print example yaml\n"
+                "        run: |\n"
+                "          cat <<'YAML'\n"
+                "          - uses: actions/checkout@abc\n"
+                "            with:\n"
+                "              repository: Factory-AI/droid-action\n"
+                f"              ref: {decoy_sha}\n"
+                "              path: .reports/droid-action\n"
+                "          YAML\n"
+                "      - uses: actions/checkout@abc\n"
+                "        with:\n"
+                "          repository: Factory-AI/droid-action\n"
+                f"          ref: {heredoc_sha}\n"
+                "          path: .reports/droid-action\n"
+            )
+            self.assertEqual(patch_mod.extract_pinned_ref(heredoc_wf), heredoc_sha)
+
+            # Invalid or missing pin fails closed.
+            bad_wf = root / "bad.yml"
+            bad_wf.write_text("jobs:\n  droid-review:\n    steps:\n      - uses: actions/checkout@abc\n        with:\n          repository: Factory-AI/droid-action\n          ref: v14\n          path: .reports/droid-action\n")
+            with self.assertRaises(ValueError):
+                patch_mod.extract_pinned_ref(bad_wf)
+
+            # Applying the patch transforms both files atomically and fails closed on anchor drift.
+            lc = root / "src/github/operations/review-lifecycle.ts"
+            tag = root / "src/tag/index.ts"
+            lc.parent.mkdir(parents=True)
+            tag.parent.mkdir(parents=True)
+            lc_orig = (
+                "export async function prepareReviewLifecycle(options) {\n"
+                "  const plan = planIncrementalReview({\n"
+                "    full: options.full,\n"
+                "  });\n"
+                "  return { full: options.full, plan };\n"
+                "}\n"
+            )
+            tag_orig = (
+                "export async function hasExistingSecurityReview(octokit, context): Promise<boolean> {\n"
+                "  const { owner, repo } = context.repository;\n"
+                "  return Boolean(owner && repo);\n"
+                "}\n"
+            )
+            lc.write_text(lc_orig)
+            tag.write_text(tag_orig)
+            ok = subprocess.run([script, str(root)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn('const full = options.full || options.context.eventAction === "edited";', lc.read_text())
+            self.assertNotIn("full: options.full,", lc.read_text())
+            self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
+
+            # Re-applying against already-patched files fails closed.
+            again = subprocess.run([script, str(root)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(again.returncode, 1)
+
+            # Drift in the second file leaves the first file untouched.
+            lc.write_text(lc_orig)
+            tag.write_text("export async function hasExistingSecurityReview() { return false; }\n")
+            drift = subprocess.run([script, str(root)], capture_output=True, text=True, timeout=15)
+            self.assertEqual(drift.returncode, 1)
+            self.assertEqual(lc.read_text(), lc_orig)
+
     def isolates_retarget_patch_python_from_pr_working_directory(self):
         review = (WORKFLOWS / "droid-review.yml").read_text()
         match = re.search(
@@ -115,6 +272,10 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             (root / "pathlib.py").write_text(
                 f"open({str(marker)!r}, 'w').write('ran')\nraise RuntimeError('poison pathlib')\n"
             )
+            base_helper = root / ".reports/review-base/scripts/patch-droid-retarget"
+            base_helper.parent.mkdir(parents=True)
+            base_helper.write_bytes((ROOT / "scripts/patch-droid-retarget").read_bytes())
+            base_helper.chmod(0o755)
             lifecycle = root / ".reports/droid-action/src/github/operations/review-lifecycle.ts"
             lifecycle.parent.mkdir(parents=True)
             lifecycle.write_text(
@@ -134,7 +295,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "}\n"
             )
             result = subprocess.run(
-                ["/bin/sh", "-eu", "-c", script],
+                ["bash", "-euo", "pipefail", "-c", script],
                 cwd=root,
                 capture_output=True,
                 text=True,
@@ -144,7 +305,6 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             self.assertFalse(marker.exists(), "PR-controlled pathlib.py executed during workflow patch")
             self.assertIn('options.context.eventAction === "edited"', lifecycle.read_text())
             self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
-
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(

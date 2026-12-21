@@ -72,22 +72,20 @@ jobs:
       - name: Bind retargeted reviews to fresh code and security results
         if: steps.key.outputs.present == 'true'
         run: |
-          python3 -I - <<'PY'
-          from pathlib import Path
-          root = Path(".reports/droid-action/src")
-          lifecycle = root / "github/operations/review-lifecycle.ts"
-          text = lifecycle.read_text()
-          anchor = "  const plan = planIncrementalReview({"
-          assert text.count(anchor) == 1
-          text = text.replace(anchor, '  const full = options.full || options.context.eventAction === "edited";\n' + anchor)
-          assert text.count("full: options.full,") == 2
-          lifecycle.write_text(text.replace("full: options.full,", "full,"))
-          tag = root / "tag/index.ts"
-          text = tag.read_text()
-          anchor = "): Promise<boolean> {\n  const { owner, repo } = context.repository;"
-          assert text.count(anchor) == 1
-          tag.write_text(text.replace(anchor, '): Promise<boolean> {\n  if (context.eventAction === "edited") return false;\n  const { owner, repo } = context.repository;'))
-          PY
+          set -euo pipefail
+          if [ -x .reports/review-base/scripts/patch-droid-retarget ]; then
+            python3 -I .reports/review-base/scripts/patch-droid-retarget .reports/droid-action
+          else
+            # Bootstrap only until the base branch carries scripts/patch-droid-retarget;
+            # verify the exact trusted digest before executing it.
+            expected="313f4d3d4fa644faf0893f9bfc013221033303cf9918bbd4092767c2866bf9c0"
+            actual="$(sha256sum scripts/patch-droid-retarget | awk '{print $1}')"
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::Refusing unverified PR-controlled patch-droid-retarget during bootstrap"
+              exit 1
+            fi
+            python3 -I scripts/patch-droid-retarget .reports/droid-action
+          fi
       - name: Run Droid Auto Review
         if: steps.key.outputs.present == 'true'
         uses: ./.reports/droid-action
