@@ -98,6 +98,25 @@ class FactoryContractTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("compose image", result.stderr)
 
+    def rejects_arbitrary_compose_image_alongside_pinned_e2e_sidecar(self):
+        compose = self.tree / ".devcontainer/compose.yaml"
+        original = compose.read_text()
+        self.assertEqual(self.contract().returncode, 0)
+        compose.write_text(original + "\n  rogue:\n    image: ubuntu:latest\n")
+        result = self.contract()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("compose image", result.stderr)
+        gate_override = original.replace(
+            "  gate:\n    <<: [*image, *hardening]\n",
+            "  gate:\n    <<: [*image, *hardening]\n"
+            "    image: ${E2E_IMAGE:-mcr.microsoft.com/playwright:v1.52.0-noble}\n",
+        )
+        self.assertNotEqual(gate_override, original)
+        compose.write_text(gate_override)
+        result = self.contract()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("compose image", result.stderr)
+
     def supported_folded_outputs_are_plain_text(self):
         result = subprocess.run(
             [sys.executable, "-B", "-c",

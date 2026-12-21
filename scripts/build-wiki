@@ -223,7 +223,7 @@ Crust provides a focused classic Paint workspace with nearest-neighbor `0.25x` t
 ## Desktop vs Browser WebAssembly Workflows
 
 - **Desktop (`x11` / `wayland`):** Opens and saves PNG files directly via local filesystem paths (`OpenPath` / `SaveAsPath`) and syncs clipboard PNG data with the OS clipboard.
-- **Browser (`https://crust.run`, alias `crust.lesserlasagna.com`):** Uses `showOpenFilePicker` (with `<input type="file" accept="image/png">` fallback) and canvas drag-and-drop for Open, `showSaveFilePicker` with a retained file handle (falling back to `<a download>` Blob download) for Save/Save As, normalized basename display, and a `beforeunload` unsaved-changes guard.
+- **Browser (`https://crust.run`, alias `crust.lesserlasagna.com`):** Uses `showOpenFilePicker` (with `<input type="file" accept="image/png">` fallback) and canvas drag-and-drop for Open, `showSaveFilePicker` with a retained file handle (falling back to `<a download>` Blob download) for Save/Save As, normalized basename display, a `beforeunload` unsaved-changes guard, and OS image clipboard Copy/Cut/Paste via browser `paste` events and `navigator.clipboard.read()`/`write()` (`image/png` with bounded client-side validation and in-app fallback when denied or unavailable).
 EOF
 
 {
@@ -234,7 +234,7 @@ EOF
 
 Open **[https://crust.run](https://crust.run)** (or alias [crust.lesserlasagna.com](https://crust.lesserlasagna.com)) in any WebAssembly + WebGL capable browser. Static assets deploy continuously from `main` releases via Cloudflare Workers Static Assets (`web/cloudflare.config.ts`).
 
-## Linux Desktop Binary
+## Linux Native Binaries (`crust`, `crust-cli`, `crust-mcp`)
 
 1. Download `crust-linux-x86_64.tar.gz` and `SHA256SUMS` from [GitHub Releases](https://github.com/LesserLasagna/Crust/releases).
 2. Verify the archive checksum before extracting and launching:
@@ -242,7 +242,9 @@ Open **[https://crust.run](https://crust.run)** (or alias [crust.lesserlasagna.c
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing &&
   tar -xzf crust-linux-x86_64.tar.gz &&
-  ./crust
+  ./crust --version &&
+  ./crust-cli --version &&
+  ./crust-mcp --version
 ```
 
 ## Build from Source
@@ -253,11 +255,13 @@ Run inside the pinned devcontainer or directly with Rust matching `rust-toolchai
 cargo run --release -p crust-app --bin crust --locked
 ```
 
-Build the browser WebAssembly bundle locally:
+Build the browser WebAssembly bundle (including `version.json`) locally:
 
 ```sh
 scripts/in-container just build-wasm
 ```
+
+An optional `profiles: [e2e]` Playwright sidecar in `.devcontainer/compose.yaml` runs `scripts/e2e-wasm-smoke.mjs` against `/reports/wasm-dist` read-only while keeping `rust-devcontainer` single-image.
 
 ## Release Automation & Operations
 
@@ -274,7 +278,7 @@ EOF
 
 - **Are my drawings uploaded to a server?** No. On `https://crust.run` (and `crust.lesserlasagna.com`), Crust executes 100% client-side inside WebAssembly. Response headers enforce HTTPS (`301`/`308`), HSTS, strict Content-Security-Policy (`connect-src 'self'`, zero inline `<script>`), `Referrer-Policy: no-referrer`, and `X-Content-Type-Options: nosniff`. There are zero server databases, KV/R2/D1 bindings, cookies, or `wasm32` analytics beacons.
 - **Why does Save prompt for a filename in Firefox or Safari?** Browsers without `window.showSaveFilePicker` use Blob `<a download>` downloads instead of writing back to the original file. Save prompts for a normalized `.png` filename only when the document is untitled; Save As always prompts.
-- **Clipboard image paste on WebAssembly:** OS image clipboard sync is desktop-only (`NoopClipboard` on `wasm32`); use in-app selection Copy/Cut/Paste, File Open, or PNG drag-and-drop in the browser.
+- **Clipboard image Copy/Cut/Paste on WebAssembly:** Crust bridges `Ctrl+C`/`Ctrl+X`/`Ctrl+V` and `Edit` menu actions to browser `paste` events and `navigator.clipboard.read()`/`write()` (`image/png`), decoding and validating images strictly client-side (`1..=16384`, `32 MiB` PNG, `64 MiB` RGBA8) with zero network calls. If clipboard permissions are denied or the API is unavailable, Copy/Cut still retain the in-app buffer (`LocalOnly`) and Paste falls back cleanly to the in-app clipboard.
 
 ## Telemetry & Local Signals
 

@@ -192,20 +192,30 @@ the review cannot be skipped silently. At each review the owner:
 
 ### Continuous deployment on `main`
 
-Every green push to `main` automatically runs [Release](../../.github/workflows/release.yml):
+Every green push to `main` automatically runs [Release](../../.github/workflows/release.yml) as a fan-out/fan-in DAG:
 
-1. `scripts/release-meta` derives a deterministic monotonic SemVer tag
-   `v<workspace_version>-main.<run_number>.g<short_sha>` from `Cargo.toml`.
-2. The job verifies the full gate suite (`kit-drift`, `just gate`,
+1. `prepare` runs `scripts/release-meta` to derive a deterministic monotonic
+   SemVer tag `v<workspace_version>-main.<run_number>.g<short_sha>` from
+   `Cargo.toml` and verifies the full gate suite (`kit-drift`, `just gate`,
    `test-posthog`, `test-dev-watch`, `test-release-health`, `test-deploy-web`,
-   `test-build-wiki`), builds the Linux release binary and browser WebAssembly
-   bundle (`scripts/build-wasm`), and packages `crust-linux-x86_64.tar.gz`,
-   `crust-web-wasm.tar.gz`, plus combined `SHA256SUMS`.
-3. `git-cliff` generates changelog notes for unreleased commits, idempotently
-   publishes the GitHub Release targeting the pushed commit, runs
-   `scripts/release-notify` for Sentry release/deploy markers (mapped to the
-   compiled `crust@<version>`) and webhook notifications when configured, and
-   runs `scripts/deploy-web --release "$RELEASE_TAG" --allow-unconfigured`.
+   `test-build-wiki`, `check-spec-first cross-specs`, and strict OpenSpec
+   validation).
+2. In parallel, `build-native` compiles `crust`, `crust-cli`, and `crust-mcp`
+   with `CRUST_RELEASE_TAG` (from `crust_core::version`), asserts `--version`
+   on all three binaries, and packages `crust-linux-x86_64.tar.gz`; `build-wasm`
+   runs `scripts/build-wasm` (stamping `version.json`), runs the headless
+   Playwright smoke test `scripts/e2e-wasm-smoke.mjs` (zero console/page errors,
+   visible `#crust-canvas`, valid `/version.json`, zero outbound non-loopback
+   requests), and packages `crust-web-wasm.tar.gz`.
+3. `publish-release` merges both artifacts under one combined `SHA256SUMS`,
+   generates changelog notes with `git-cliff`, and idempotently publishes the
+   GitHub Release targeting the resolved commit SHA.
+4. In parallel post-publish, `deploy-web` invokes
+   `.github/workflows/deploy-web.yml` via `workflow_call` (validating bundle
+   and live `https://crust.run/version.json` tag match, skipping only with
+   `--allow-unconfigured` when Cloudflare credentials are unset), and
+   `announce` runs `scripts/release-notify` for Sentry release `crust@<version>`
+   and webhook notifications when configured.
 
 ### Release cadence
 
@@ -244,6 +254,26 @@ recommended download link, and direct users to the previous verified release.
 Revert the faulty source change through a reviewed PR and gate it before a
 replacement tag. This desktop app has no automatic updater or remote binary
 rollback; installed users must choose which version to run.
+
+### Continuous-delivery release retention
+
+Automated `main` builds create continuous-delivery GitHub Releases and git tags
+(`v<version>-main.<run_number>.g<sha7>`). After `publish-release` and
+`deploy-web` succeed, [release.yml](../../.github/workflows/release.yml) runs
+[prune-cd-releases](../../scripts/prune-cd-releases) to keep only the newest
+`CD_RELEASE_KEEP` (default `10`, configurable via repository variable
+`CD_RELEASE_KEEP`) published CD releases and delete older CD releases together
+with their git tags.
+
+- Manual SemVer releases/tags (`vX.Y.Z`, prereleases), draft releases, the
+  current `latest` release, and the tag served at
+  `https://crust.run/version.json` are always preserved.
+- Preview locally with `scripts/prune-cd-releases --dry-run`.
+- If `https://crust.run/version.json` returns HTTP 404 (pre-manifest or
+  unconfigured web deploy), pruning logs a notice and proceeds without a live
+  tag pin (still protecting newest `N`, `latest`, SemVer, and drafts). Any
+  network error or non-404 HTTP status fails closed without deleting anything;
+  pass `--skip-live-check` only for deliberate manual maintenance.
 
 ### Cloudflare WebAssembly hosting (`crust.lesserlasagna.com`)
 

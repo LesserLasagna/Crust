@@ -135,6 +135,25 @@ elif command -v cargo >/dev/null 2>&1; then
   else
     bad 'offline resolution (cargo metadata --locked --offline): fetch first'
   fi
+  locked_wb=$(awk '
+    /^\[\[package\]\]/ { is_wb = 0; next }
+    /^name = "wasm-bindgen"$/ { is_wb = 1; next }
+    is_wb && /^version = "/ { gsub(/^version = "|"$/, ""); print; exit }
+  ' Cargo.lock)
+  if [ -n "$locked_wb" ]; then
+    if ! command -v wasm-bindgen >/dev/null 2>&1; then
+      bad "wasm-bindgen $locked_wb (Cargo.lock pins $locked_wb; required for scripts/build-wasm)"
+    else
+      wb_out=$(wasm-bindgen --version 2>&1 | head -n 1)
+      wb_ver=${wb_out#wasm-bindgen }
+      wb_ver=${wb_ver%% *}
+      if [ "$wb_ver" = "$locked_wb" ]; then
+        ok "wasm-bindgen $wb_ver (matches Cargo.lock)"
+      else
+        bad "wasm-bindgen $locked_wb (Cargo.lock pins $locked_wb, found: $wb_out)"
+      fi
+    fi
+  fi
 fi
 
 printf 'preflight: kit pins (KIT_DRIFT=%s)\n' "${KIT_DRIFT:-warn}"

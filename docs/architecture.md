@@ -25,16 +25,29 @@ flowchart LR
 (`crates/crust-app/src/state.rs`) compiles identically for Desktop and
 WebAssembly (`wasm32`), keeping interaction state and command reduction shared
 so the two UI targets do not drift. Only thin adapters sit behind `#[cfg(...)]`
-(`api/`/`arboard`/native FS on Desktop vs `web.rs`/`web_io.rs` in browser).
+(`api/`/`arboard`/native FS on Desktop vs `web.rs`/`web_io.rs`/`web_clipboard.rs` in browser).
+On `wasm32`, `web_clipboard.rs` bridges DOM `paste` events and async
+`navigator.clipboard.read()`/`write()` (`image/png`) into `PaintAppState`'s
+`WebClipboardIntent` queue, sharing `decode_bounded_clipboard_png`,
+`encode_clipboard_png`, and `place_pasted_patch` with desktop while keeping
+in-app fallback (`ClipboardSync::LocalOnly`) when permissions are denied or the
+browser API is unavailable.
 
 `crust-cli` drives both headless PNG editing (`--file` over `crust-core`) and
 live Desktop sessions (`crust-api` loopback HTTP/JSON). `crust-mcp` exposes
 tools, resources, and prompts over stdio and delegates strictly via direct argv
-spawning to `crust-cli --json`.
+spawning to `crust-cli --json`. All three native binaries (`crust`,
+`crust-cli`, `crust-mcp`) and desktop telemetry share one compile-time version
+contract via `crust_core::version::release_version()` (`CRUST_RELEASE_TAG` with
+`CARGO_PKG_VERSION` fallback), mirrored into the WebAssembly bundle's static
+`version.json` (`tag`, `version`, `sha`).
 
 `xtask` implements repository-policy checks and gate report generation using
 only the standard library. The gate runs the workspace and tooling in the same
 unified pinned container (`rust-devcontainer`) locally, in hooks, and in CI.
+An optional `profiles: [e2e]` Playwright sidecar in `.devcontainer/compose.yaml`
+runs `scripts/e2e-wasm-smoke.mjs` against `/reports/wasm-dist` read-only without
+adding browser dependencies to the single Rust devcontainer image.
 
 ## Boundaries and contracts
 

@@ -14,6 +14,8 @@ use crate::theme;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::updates::UpdateCheckState;
 #[cfg(target_arch = "wasm32")]
+use crate::web_clipboard::{WebClipboardBridge, WebClipboardEvent};
+#[cfg(target_arch = "wasm32")]
 use crate::web_io::{WebIoBridge, WebIoEvent};
 
 mod chrome;
@@ -123,6 +125,9 @@ pub struct PaintApp {
     /// Non-blocking browser file I/O bridge for `wasm32`.
     #[cfg(target_arch = "wasm32")]
     web_io: WebIoBridge,
+    /// Non-blocking browser OS clipboard image bridge for `wasm32`.
+    #[cfg(target_arch = "wasm32")]
+    web_clipboard: WebClipboardBridge,
 }
 
 impl Default for PaintApp {
@@ -147,6 +152,8 @@ impl Default for PaintApp {
             api_bridge: None,
             #[cfg(target_arch = "wasm32")]
             web_io: WebIoBridge::default(),
+            #[cfg(target_arch = "wasm32")]
+            web_clipboard: WebClipboardBridge::default(),
         }
     }
 }
@@ -385,6 +392,11 @@ impl PaintApp {
                 match command {
                     ShortcutCommand::Save => self.trigger_save(),
                     ShortcutCommand::SaveAs => self.trigger_save_as(),
+                    ShortcutCommand::Paste => {
+                        if !self.web_clipboard.take_shortcut_paste_handled() {
+                            self.state.handle_shortcut(command);
+                        }
+                    }
                     _ => self.state.handle_shortcut(command),
                 }
             } else {
@@ -470,6 +482,59 @@ impl PaintApp {
             self.web_io.dispatch(intent, ctx);
         }
         self.web_io.sync_dirty_guard(self.state.canvas.is_dirty());
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn pump_web_clipboard(&mut self, ctx: &egui::Context) {
+        let image_paste_enabled =
+            self.state.modal == ActiveModal::None && self.state.text_entry.is_none();
+        self.web_clipboard.sync(
+            ctx,
+            image_paste_enabled,
+            self.state.document_generation,
+            self.state.prefers_local_web_clipboard(),
+        );
+        for event in self.web_clipboard.drain_events() {
+            match event {
+                WebClipboardEvent::PasteBytes {
+                    seq,
+                    doc_gen,
+                    bytes,
+                } => {
+                    if image_paste_enabled {
+                        let _ = self
+                            .state
+                            .finish_web_clipboard_paste_bytes(seq, doc_gen, &bytes);
+                    }
+                }
+                WebClipboardEvent::PasteEmpty { seq, doc_gen } => {
+                    if image_paste_enabled {
+                        self.state.finish_web_clipboard_paste_empty(seq, doc_gen);
+                    }
+                }
+                WebClipboardEvent::PasteRejected { seq, doc_gen, msg } => {
+                    if image_paste_enabled {
+                        self.state
+                            .finish_web_clipboard_paste_rejected(seq, doc_gen, &msg);
+                    }
+                }
+                WebClipboardEvent::PasteUnavailable { seq, doc_gen, msg } => {
+                    if image_paste_enabled {
+                        self.state
+                            .finish_web_clipboard_paste_error(seq, doc_gen, &msg);
+                    }
+                }
+                WebClipboardEvent::CopyOk { seq } => {
+                    self.state.finish_web_clipboard_copy_ok(seq);
+                }
+                WebClipboardEvent::CopyError { seq, msg } => {
+                    self.state.finish_web_clipboard_copy_error(seq, &msg);
+                }
+            }
+        }
+        while let Some(intent) = self.state.take_web_clipboard_intent() {
+            self.web_clipboard.dispatch(intent, ctx);
+        }
     }
 
     fn menu_button(ui: &mut egui::Ui, label: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -1147,7 +1212,10 @@ impl PaintApp {
             }
         }
         #[cfg(target_arch = "wasm32")]
-        self.pump_web_io(&ctx);
+        {
+            self.pump_web_io(&ctx);
+            self.pump_web_clipboard(&ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.pump_update_check();
         self.state
@@ -1162,7 +1230,10 @@ impl PaintApp {
         self.ui_text_overlay(&ctx);
         self.ui_modals(&ctx);
         #[cfg(target_arch = "wasm32")]
-        self.pump_web_io(&ctx);
+        {
+            self.pump_web_io(&ctx);
+            self.pump_web_clipboard(&ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.pump_update_check();
 

@@ -16,9 +16,7 @@ use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
 use arboard::{Clipboard, Error as ArboardError, ImageData};
-use crust_core::SelectionBuffer;
-#[cfg(not(target_arch = "wasm32"))]
-use crust_core::{Canvas, SelectionRect};
+use crust_core::{Canvas, SelectionBuffer, SelectionRect};
 
 /// Maximum width or height accepted from the OS image clipboard (`16,384 px`).
 pub const MAX_CLIPBOARD_DIM: u32 = 16_384;
@@ -210,15 +208,29 @@ fn read_limited_bytes<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>, S
     Ok(buf)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-fn read_bounded_png<R: Read>(reader: R, max_bytes: usize) -> Result<SelectionBuffer, String> {
-    let bytes = read_limited_bytes(reader, max_bytes)?;
+/// Decodes a bounded RGBA8 PNG clipboard payload into a [`SelectionBuffer`].
+///
+/// Rejects empty streams, encoded payloads exceeding [`MAX_CLIPBOARD_PNG_BYTES`] (`32 MiB`),
+/// decoded RGBA8 buffers exceeding [`MAX_CANVAS_RGBA_BYTES`] (`64 MiB`), and dimensions
+/// outside `1..=MAX_CLIPBOARD_DIM` (`1..=16,384 px`).
+///
+/// # Errors
+/// Returns a human-readable error if the payload is empty, exceeds byte or dimension limits,
+/// or fails PNG decoding.
+pub fn decode_bounded_clipboard_png(bytes: &[u8]) -> Result<SelectionBuffer, String> {
     if bytes.is_empty() {
         return Err("clipboard PNG stream is empty".to_owned());
     }
-    let canvas = Canvas::from_png_bytes_budgeted(&bytes, MAX_CANVAS_RGBA_BYTES)
+    if bytes.len() > MAX_CLIPBOARD_PNG_BYTES {
+        return Err("clipboard image stream exceeds size limit".to_owned());
+    }
+    let canvas = Canvas::from_png_bytes_budgeted(bytes, MAX_CANVAS_RGBA_BYTES)
         .map_err(|err| err.to_string())?;
-    if canvas.width() > MAX_CLIPBOARD_DIM || canvas.height() > MAX_CLIPBOARD_DIM {
+    if canvas.width() == 0
+        || canvas.height() == 0
+        || canvas.width() > MAX_CLIPBOARD_DIM
+        || canvas.height() > MAX_CLIPBOARD_DIM
+    {
         return Err("clipboard PNG dimensions exceed supported bounds".to_owned());
     }
     let full = SelectionRect::new(0, 0, canvas.width(), canvas.height())
@@ -226,6 +238,22 @@ fn read_bounded_png<R: Read>(reader: R, max_bytes: usize) -> Result<SelectionBuf
     canvas
         .copy_region(full)
         .ok_or_else(|| "clipboard PNG dimensions exceed buffer limits".to_owned())
+}
+
+/// Encodes a [`SelectionBuffer`] into RGBA8 PNG bytes suitable for clipboard writes.
+///
+/// # Errors
+/// Returns a human-readable error if constructing the temporary canvas or encoding PNG fails.
+pub fn encode_clipboard_png(image: &SelectionBuffer) -> Result<Vec<u8>, String> {
+    let canvas = Canvas::from_rgba(image.width(), image.height(), image.as_rgba().to_vec())
+        .map_err(|err| err.to_string())?;
+    canvas.to_png_bytes().map_err(|err| err.to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_bounded_png<R: Read>(reader: R, max_bytes: usize) -> Result<SelectionBuffer, String> {
+    let bytes = read_limited_bytes(reader, max_bytes)?;
+    decode_bounded_clipboard_png(&bytes)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -358,11 +386,13 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     use super::{
-        ArboardError, ImageData, MAX_CLIPBOARD_DIM, WlPasteFailure, buffer_to_image_data,
-        image_data_to_buffer, map_get_image_result, read_bounded_png, run_png_command_with_timeout,
-        run_with_timeout,
+        ArboardError, ImageData, WlPasteFailure, buffer_to_image_data, image_data_to_buffer,
+        map_get_image_result, read_bounded_png, run_png_command_with_timeout, run_with_timeout,
     };
-    use super::{ImageClipboard, NoopClipboard, SelectionBuffer, validate_canvas_budget};
+    use super::{
+        ImageClipboard, MAX_CLIPBOARD_DIM, MAX_CLIPBOARD_PNG_BYTES, NoopClipboard, SelectionBuffer,
+        decode_bounded_clipboard_png, encode_clipboard_png, validate_canvas_budget,
+    };
     #[cfg(not(target_arch = "wasm32"))]
     use std::borrow::Cow;
     #[cfg(not(target_arch = "wasm32"))]
@@ -460,6 +490,54 @@ mod tests {
         let mem_err =
             validate_canvas_budget(5000, 5000, None).expect_err("100 MiB exceeds 64 MiB cap");
         assert!(mem_err.contains("memory budget"));
+    }
+
+    #[test]
+    fn encode_and_decode_bounded_clipboard_png_round_trip_and_enforce_bounds() {
+        let pixels = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+        ];
+        let original = SelectionBuffer::from_rgba(2, 2, pixels).expect("valid 2x2 patch");
+        let encoded = encode_clipboard_png(&original).expect("PNG encode succeeds");
+        let decoded = decode_bounded_clipboard_png(&encoded).expect("valid PNG decodes");
+        assert_eq!(decoded, original);
+
+        let empty_err = decode_bounded_clipboard_png(&[]).expect_err("empty PNG must fail");
+        assert!(empty_err.contains("empty"), "unexpected error: {empty_err}");
+
+        let corrupt_err =
+            decode_bounded_clipboard_png(b"not-a-png").expect_err("corrupt PNG must fail");
+        assert!(!corrupt_err.is_empty());
+
+        let too_large = vec![0_u8; MAX_CLIPBOARD_PNG_BYTES + 1];
+        let size_err =
+            decode_bounded_clipboard_png(&too_large).expect_err("oversized payload must fail");
+        assert!(
+            size_err.contains("size limit"),
+            "unexpected error: {size_err}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn decode_bounded_clipboard_png_rejects_dimensions_and_rgba_budget_over_limit() {
+        let too_wide =
+            Canvas::new(MAX_CLIPBOARD_DIM + 1, 1, Color::WHITE).expect("16385x1 canvas constructs");
+        let wide_png = too_wide.to_png_bytes().expect("wide PNG encodes");
+        let wide_err =
+            decode_bounded_clipboard_png(&wide_png).expect_err("width > 16384 must fail");
+        assert!(
+            wide_err.contains("dimensions")
+                || wide_err.contains("bounds")
+                || wide_err.contains("limit"),
+            "unexpected error: {wide_err}"
+        );
+
+        let over_budget = Canvas::new(4097, 4096, Color::BLACK).expect("4097x4096 canvas");
+        let budget_png = over_budget.to_png_bytes().expect("budget PNG encodes");
+        let budget_err =
+            decode_bounded_clipboard_png(&budget_png).expect_err("RGBA8 > 64 MiB must fail");
+        assert!(!budget_err.is_empty());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

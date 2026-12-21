@@ -9,6 +9,7 @@ pub mod selection;
 pub mod text;
 pub mod tools;
 pub mod transforms;
+pub mod version;
 
 pub use canvas::{Canvas, CanvasError, Point, ResizeMode};
 pub use color::{Color, PALETTE_16};

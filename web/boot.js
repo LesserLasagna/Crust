@@ -19,9 +19,11 @@ async function boot() {
   const { default: init, start_crust } = await import("./crust_app.js");
   await init();
   await start_crust("crust-canvas");
+  document.documentElement.dataset.crustReady = "true";
 }
 
 boot().catch((err) => {
+  document.documentElement.dataset.crustReady = "error";
   const banner = document.getElementById("crust-error");
   if (banner) {
     banner.textContent = "Crust failed to initialize WebAssembly/WebGL: " + String(err);
