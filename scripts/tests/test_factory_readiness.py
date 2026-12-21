@@ -604,15 +604,24 @@ sys.exit(99)
             proc.communicate(timeout=5)
             self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
             for pid in (gate_pid, plugin_pid):
+                stat_path = Path(f"/proc/{pid}/stat")
                 kill_deadline = time.monotonic() + 2.0
                 while time.monotonic() < kill_deadline:
-                    try:
-                        os.kill(pid, 0)
-                        time.sleep(0.02)
-                    except ProcessLookupError:
+                    if not stat_path.exists():
                         break
-                with self.assertRaises(ProcessLookupError):
-                    os.kill(pid, 0)
+                    try:
+                        if stat_path.read_text().rsplit(") ", 1)[1][0] == "Z":
+                            break
+                    except OSError:
+                        break
+                    time.sleep(0.02)
+                stopped = not stat_path.exists()
+                if not stopped:
+                    try:
+                        stopped = stat_path.read_text().rsplit(") ", 1)[1][0] == "Z"
+                    except OSError:
+                        stopped = True
+                self.assertTrue(stopped, f"owned child {pid} is still running")
         finally:
             if proc.poll() is None:
                 try:
@@ -620,12 +629,6 @@ sys.exit(99)
                 except ProcessLookupError:
                     pass
                 proc.wait(timeout=5)
-            for pid in (gate_pid, plugin_pid):
-                if pid is not None:
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
             if proc.stdout:
                 proc.stdout.close()
             if proc.stderr:
@@ -857,20 +860,32 @@ sys.exit(99)
         self.assertEqual(res_gate_fail.returncode, 7)
         self.assertIn("failed to remove fetch lease", res_gate_fail.stderr)
 
-        # Removal timeout returns nonzero and reports the retained lease.
+        # Removal timeout returns nonzero, reports the retained lease, and stops the stalled rm process.
         real_sleep = shutil.which("sleep")
         sleep_shim = self.bin / "sleep"
         sleep_shim.write_text(f"#!/bin/sh\nif [ \"$1\" = 15 ]; then exec {real_sleep} 0.2; fi\nexec {real_sleep} \"$@\"\n")
         sleep_shim.chmod(0o755)
+        (self.bin / "rm-mode").write_text("timeout")
+        to_proc = subprocess.Popen(
+            [str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "true"],
+            env=run_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
+        )
         try:
-            (self.bin / "rm-mode").write_text("timeout")
-            res_timeout = subprocess.run(
-                [str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "true"],
-                env=run_env, capture_output=True, text=True, timeout=10,
-            )
-            self.assertNotEqual(res_timeout.returncode, 0)
-            self.assertIn("failed to remove fetch lease", res_timeout.stderr)
+            _to_out, to_err = to_proc.communicate(timeout=10)
+            self.assertNotEqual(to_proc.returncode, 0)
+            self.assertIn("failed to remove fetch lease", to_err)
         finally:
+            if to_proc.poll() is None:
+                try:
+                    os.killpg(to_proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                to_proc.wait(timeout=5)
+            if to_proc.stdout:
+                to_proc.stdout.close()
+            if to_proc.stderr:
+                to_proc.stderr.close()
             sleep_shim.unlink(missing_ok=True)
 
         # Non-owner stalled fetch terminates promptly on PID-directed SIGTERM (no deferred traps).
