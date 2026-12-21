@@ -93,6 +93,8 @@ if args[:2] == ['network', 'create']:
 if args[:2] == ['network', 'inspect']:
     sys.exit(fb.handle_network_inspect(args, mode=mode))
 if args[:2] == ['network', 'ls']:
+    with (root/'broker-calls.jsonl').open('a') as stream:
+        stream.write(json.dumps({'argv':args, 'environment_names':sorted(os.environ)})+'\\n')
     sys.exit(fb.handle_network_ls(root, args))
 if args[:2] == ['network', 'connect']:
     with (root/'broker-calls.jsonl').open('a') as stream:
@@ -507,8 +509,11 @@ if mode == 'leak-duplicate':
         }
         issue_payload = json.loads(self.issue.read_text())
 
+        rm_timeouts = []
+
         def run_with_rm_timeout(argv, *args, **kwargs):
             if len(argv) >= 4 and argv[1:3] == ["rm", "--force"]:
+                rm_timeouts.append(list(argv))
                 raise subprocess.TimeoutExpired(argv, 15)
             return real_run(argv, *args, **kwargs)
 
@@ -516,6 +521,30 @@ if mode == 'leak-duplicate':
             with patch.object(quality_mod, "run", side_effect=run_with_rm_timeout):
                 with self.assertRaisesRegex(ValueError, "owned run cleanup failed"):
                     worker_mod.execute_worker(self.tree, expected, issue_payload, "WI-1001")
+
+        self.assertGreaterEqual(len(rm_timeouts), 1)
+        broker_calls = list(map(json.loads, (self.directory / "broker-calls.jsonl").read_text().splitlines()))
+        net_create = next(c["argv"] for c in broker_calls if c["argv"][:2] == ["network", "create"])
+        owner_label = net_create[net_create.index("--label") + 1]
+        created_net = net_create[-1]
+        # Network reconciliation must run with the exact ownership filter and remove the created network.
+        net_ls_calls = [c["argv"] for c in broker_calls if c["argv"][:2] == ["network", "ls"]]
+        self.assertTrue(
+            any(f"label={owner_label}" in argv for argv in net_ls_calls),
+            f"expected owned network ls filter {owner_label}, got {net_ls_calls}",
+        )
+        net_rm_calls = [c["argv"] for c in broker_calls if c["argv"][:2] == ["network", "rm"]]
+        nets = json.loads((self.directory / "networks.json").read_text())
+        expected_nid = next(nid for nid, info in nets.items() if info["name"] == created_net)
+        self.assertTrue(
+            any(argv == ["network", "rm", expected_nid] for argv in net_rm_calls),
+            f"expected network rm for {expected_nid} ({created_net}), got {net_rm_calls}",
+        )
+        # Broker scratch directory (parent of mounted /run/factory-broker-state) must be removed.
+        create_entry = next(c for c in broker_calls if c["argv"][:1] == ["create"])
+        state_mount = next(m for m in create_entry["mounts"] if "target=/run/factory-broker-state" in m)
+        scratch_dir = Path(state_mount.split("source=", 1)[1].split(",", 1)[0]).parent
+        self.assertFalse(scratch_dir.exists(), f"broker scratch directory survived teardown: {scratch_dir}")
 
     def rejects_incomplete_or_wrong_identity_specs_and_dependency_edits(self):
         (self.directory / "mode").write_text("spec-valid")

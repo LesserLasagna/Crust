@@ -1,5 +1,6 @@
 """Offline TLS, protocol, isolation, and lifecycle tests for the inference broker."""
 
+import gzip
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,17 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from factorylib import broker, broker_server  # noqa: E402
 from factorylib.broker import ALLOWLIST, InferenceBroker, _verify_isolated_network, mint_pki  # noqa: E402
+
+
+def _read_exact(reader, count):
+    """Test-only exact-count reader built on BufferedReader.read_some."""
+    out = bytearray()
+    while len(out) < count:
+        chunk = reader.read_some(count - len(out))
+        if not chunk:
+            raise broker_server.ProtocolError(400, "Unexpected EOF in body")
+        out.extend(chunk)
+    return bytes(out)
 
 
 def _write_pki_docker_fake(directory, fail_on_call=None):
@@ -68,6 +80,7 @@ class _UpstreamHandler(socketserver.BaseRequestHandler):
     """Minimal TLS HTTP/1.1 upstream fixture supporting SSE, 100-continue, and early rejection."""
 
     def handle(self):
+        self.request.settimeout(5.0)
         tls = self.server.ssl_ctx.wrap_socket(self.request, server_side=True)
         tls.settimeout(5.0)
         reader = broker_server.BufferedReader(tls)
@@ -81,38 +94,38 @@ class _UpstreamHandler(socketserver.BaseRequestHandler):
                 path = parts[1]
                 hdr_map = {k.lower(): v for k, v in headers}
                 if path == "/expect-reject":
+                    self.server.received.append({
+                        "start": start,
+                        "headers": hdr_map,
+                        "body": "",
+                    })
                     body_out = b"early-rejection"
                     tls.sendall(
                         f"HTTP/1.1 413 Payload Too Large\r\n"
                         f"Content-Length: {len(body_out)}\r\n"
                         f"Connection: close\r\n\r\n".encode("ascii") + body_out
                     )
+                    return
+                if path == "/expect-reject-after-slice":
+                    first_slice = _read_exact(reader, 256)
                     self.server.received.append({
                         "start": start,
                         "headers": hdr_map,
-                        "body": "",
+                        "body": first_slice.decode("utf-8", errors="replace"),
                     })
-                    return
-                if path == "/expect-reject-after-slice":
-                    first_slice = reader.read_exact(256)
                     body_out = b"early-after-slice"
                     tls.sendall(
                         f"HTTP/1.1 413 Payload Too Large\r\n"
                         f"Content-Length: {len(body_out)}\r\n"
                         f"Connection: close\r\n\r\n".encode("ascii") + body_out
                     )
-                    self.server.received.append({
-                        "start": start,
-                        "headers": hdr_map,
-                        "body": first_slice.decode("utf-8", errors="replace"),
-                    })
                     return
                 if path == "/expect-continue" and "100-continue" in hdr_map.get("expect", "").lower():
                     tls.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
                 mode, length = broker_server.parse_framing(headers, is_request=True)
                 body = b""
                 if mode == "length" and length:
-                    body = reader.read_exact(length)
+                    body = _read_exact(reader, length)
                 elif mode == "chunked":
                     chunks = []
                     while True:
@@ -121,8 +134,8 @@ class _UpstreamHandler(socketserver.BaseRequestHandler):
                             while reader.read_line():
                                 pass
                             break
-                        chunks.append(reader.read_exact(size))
-                        reader.read_exact(2)
+                        chunks.append(_read_exact(reader, size))
+                        reader.read_crlf()
                     body = b"".join(chunks)
                 self.server.received.append({
                     "start": start,
@@ -143,6 +156,36 @@ class _UpstreamHandler(socketserver.BaseRequestHandler):
                         f"{len(c1):x}\r\n".encode("ascii") + c1 + b"\r\n"
                         + f"{len(c2):x}\r\n".encode("ascii") + c2 + b"\r\n"
                         + b"0\r\n\r\n"
+                    )
+                elif path == "/reflect-metadata":
+                    secret = self.server.secret_to_reflect
+                    tls.sendall(
+                        f"HTTP/1.1 200 OK {secret}\r\n"
+                        f"Transfer-Encoding: chunked\r\n"
+                        f"X-Name-{secret}: val-{secret}\r\n"
+                        f"\r\n"
+                        f"4\r\nbody\r\n"
+                        f"0\r\n"
+                        f"X-Trailer: leak-{secret}\r\n"
+                        f"\r\n".encode("ascii")
+                    )
+                elif path == "/gzip-reflect":
+                    secret = self.server.secret_to_reflect
+                    gz = gzip.compress(f"compressed-{secret}".encode("utf-8"))
+                    tls.sendall(
+                        f"HTTP/1.1 200 OK\r\n"
+                        f"Content-Encoding: gzip\r\n"
+                        f"Content-Length: {len(gz)}\r\n"
+                        f"\r\n".encode("ascii") + gz
+                    )
+                elif path == "/identity-reflect":
+                    secret = self.server.secret_to_reflect
+                    payload = f"plain-{secret}".encode("utf-8")
+                    tls.sendall(
+                        f"HTTP/1.1 200 OK\r\n"
+                        f"Content-Encoding: identity\r\n"
+                        f"Content-Length: {len(payload)}\r\n"
+                        f"\r\n".encode("ascii") + payload
                     )
                 elif path == "/large-chunked-resp":
                     chunk = b"R" * 2048
@@ -379,7 +422,7 @@ class FactoryBrokerTests(unittest.TestCase):
                 start, headers = broker_server.read_http_head(reader)
                 self.assertTrue(start.startswith("HTTP/1.1 200"), start)
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                self.assertEqual(json.loads(reader.read_exact(cl))["ok"], True)
+                self.assertEqual(json.loads(_read_exact(reader, cl))["ok"], True)
 
                 # 2. Keep-alive second request: valid X-Api-Key + chunked SSE reflecting upstream key
                 tls.sendall(
@@ -401,8 +444,8 @@ class FactoryBrokerTests(unittest.TestCase):
                         while reader.read_line():
                             pass
                         break
-                    sse_chunks.append(reader.read_exact(size))
-                    self.assertEqual(reader.read_exact(2), b"\r\n")
+                    sse_chunks.append(_read_exact(reader, size))
+                    reader.read_crlf()
                 sse_body = b"".join(sse_chunks).decode("utf-8")
                 self.assertNotIn(self.upstream_key, sse_body)
                 self.assertIn("*" * len(self.upstream_key), sse_body)
@@ -444,7 +487,7 @@ class FactoryBrokerTests(unittest.TestCase):
                 final_start, headers = broker_server.read_http_head(reader)
                 self.assertTrue(final_start.startswith("HTTP/1.1 200"), final_start)
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                self.assertEqual(json.loads(reader.read_exact(cl))["len"], len(payload))
+                self.assertEqual(json.loads(_read_exact(reader, cl))["len"], len(payload))
 
             # Early final 413 rejection arrives without waiting for client body.
             with self._open_tunnel("api.factory.ai") as tls:
@@ -459,7 +502,7 @@ class FactoryBrokerTests(unittest.TestCase):
                 final_start, headers = broker_server.read_http_head(reader)
                 self.assertTrue(final_start.startswith("HTTP/1.1 413"), final_start)
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                self.assertEqual(reader.read_exact(cl), b"early-rejection")
+                self.assertEqual(_read_exact(reader, cl), b"early-rejection")
 
             # Eager client sends headers+body immediately while upstream ignores Expect and waits for body.
             with self._open_tunnel("api.factory.ai") as tls:
@@ -475,7 +518,7 @@ class FactoryBrokerTests(unittest.TestCase):
                 final_start, headers = broker_server.read_http_head(reader)
                 self.assertTrue(final_start.startswith("HTTP/1.1 200"), final_start)
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                self.assertEqual(json.loads(reader.read_exact(cl))["len"], len(eager))
+                self.assertEqual(json.loads(_read_exact(reader, cl))["len"], len(eager))
 
             # Client sends body after a brief continue wait while upstream waits for body (no deadlock/replay).
             with self._open_tunnel("api.factory.ai") as tls:
@@ -493,7 +536,7 @@ class FactoryBrokerTests(unittest.TestCase):
                 final_start, headers = broker_server.read_http_head(reader)
                 self.assertTrue(final_start.startswith("HTTP/1.1 200"), final_start)
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                self.assertEqual(json.loads(reader.read_exact(cl))["len"], len(delayed))
+                self.assertEqual(json.loads(_read_exact(reader, cl))["len"], len(delayed))
 
             # Eager multi-slice upload where upstream sends 413 after slice 1 and closes:
             # broker forwards 413 (not 502) and never replays request bytes.
@@ -518,7 +561,7 @@ class FactoryBrokerTests(unittest.TestCase):
                     final_start, headers = broker_server.read_http_head(reader)
                     self.assertTrue(final_start.startswith("HTTP/1.1 413"), final_start)
                     cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                    self.assertEqual(reader.read_exact(cl), b"early-after-slice")
+                    self.assertEqual(_read_exact(reader, cl), b"early-after-slice")
 
         self.assertEqual(len(self.upstream.received), 5)
         self.assertEqual(self.upstream.received[0]["body"], "hello-delayed")
@@ -550,7 +593,7 @@ class FactoryBrokerTests(unittest.TestCase):
                 start, headers = broker_server.read_http_head(reader)
                 self.assertTrue(start.startswith("HTTP/1.1 200"), start)
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                self.assertEqual(json.loads(reader.read_exact(cl))["len"], 900)
+                self.assertEqual(json.loads(_read_exact(reader, cl))["len"], 900)
 
             # Multiple chunks each under 1024 bytes but crossing aggregate cap get 413.
             with self._open_tunnel("api.factory.ai") as tls:
@@ -585,8 +628,8 @@ class FactoryBrokerTests(unittest.TestCase):
                         while reader.read_line():
                             pass
                         break
-                    parts.append(reader.read_exact(size))
-                    reader.read_exact(2)
+                    parts.append(_read_exact(reader, size))
+                    reader.read_crlf()
                 self.assertEqual(len(b"".join(parts)), 2048)
 
         # Controlled reader: the relay must forward each source chunk in bounded slices,
@@ -612,10 +655,11 @@ class FactoryBrokerTests(unittest.TestCase):
                 del self.wire[:limit]
                 return data
 
-            def read_exact(self, count):
-                data = bytes(self.wire[:count])
-                del self.wire[:count]
-                return data
+            def read_crlf(self):
+                data = bytes(self.wire[:2])
+                del self.wire[:2]
+                if data != b"\r\n":
+                    raise broker_server.ProtocolError(400, "Malformed chunk terminator")
 
         class RecordingWriter:
             def __init__(self):
@@ -649,7 +693,7 @@ class FactoryBrokerTests(unittest.TestCase):
                 start, headers = broker_server.read_http_head(reader)
                 self.assertTrue(start.startswith("HTTP/1.1 200"), start)
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                self.assertEqual(json.loads(reader.read_exact(cl))["path"], "/close-after-response")
+                self.assertEqual(json.loads(_read_exact(reader, cl))["path"], "/close-after-response")
                 # The upstream closed while idle; the next request must use a fresh connection.
                 tls.sendall(
                     f"POST /v1/after-idle-close HTTP/1.1\r\n"
@@ -660,12 +704,79 @@ class FactoryBrokerTests(unittest.TestCase):
                 start, headers = broker_server.read_http_head(reader)
                 self.assertTrue(start.startswith("HTTP/1.1 200"), start)
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                self.assertEqual(json.loads(reader.read_exact(cl))["len"], 4)
+                self.assertEqual(json.loads(_read_exact(reader, cl))["len"], 4)
         # The POST was written exactly once; nothing written before the close was replayed.
         posts = [item for item in self.upstream.received
                  if item["start"].startswith("POST /v1/after-idle-close")]
         self.assertEqual(len(posts), 1)
         self.assertEqual(posts[0]["body"], "body")
+
+    def rejects_compressed_upstream_responses_and_redacts_response_metadata(self):
+        mask = "*" * len(self.upstream_key)
+        with patch.dict(os.environ, {"SSL_CERT_FILE": str(self.up_ca)}), self._patch_upstream():
+            # 1. Client Accept-Encoding is rewritten to identity; status reason, header, and trailer redact secrets.
+            with self._open_tunnel("api.factory.ai") as tls:
+                reader = broker_server.BufferedReader(tls)
+                tls.sendall(
+                    f"GET /reflect-metadata HTTP/1.1\r\n"
+                    f"Host: api.factory.ai\r\n"
+                    f"X-Api-Key: {self.session_token}\r\n"
+                    f"Accept-Encoding: gzip, deflate, br\r\n\r\n".encode("ascii")
+                )
+                start, headers = broker_server.read_http_head(reader)
+                self.assertEqual(start, f"HTTP/1.1 200 OK {mask}")
+                self.assertNotIn(self.upstream_key, start)
+                hdr_map = {k.lower(): v for k, v in headers}
+                self.assertEqual(hdr_map[f"x-name-{mask}"], f"val-{mask}")
+                chunks = []
+                trailers = []
+                while True:
+                    size = int(reader.read_line().split(b";", 1)[0].strip(), 16)
+                    if size == 0:
+                        while True:
+                            line = reader.read_line()
+                            if not line:
+                                break
+                            trailers.append(line.decode("latin-1"))
+                        break
+                    chunks.append(_read_exact(reader, size))
+                    reader.read_crlf()
+                self.assertEqual(b"".join(chunks), b"body")
+                self.assertEqual(trailers, [f"X-Trailer: leak-{mask}"])
+                self.assertNotIn(self.upstream_key, "\n".join(trailers))
+
+            # 2. Upstream gzip response reflecting credential is rejected 502 before forwarding headers or body.
+            with self._open_tunnel("api.factory.ai") as tls:
+                reader = broker_server.BufferedReader(tls)
+                tls.sendall(
+                    f"GET /gzip-reflect HTTP/1.1\r\n"
+                    f"Host: api.factory.ai\r\n"
+                    f"X-Api-Key: {self.session_token}\r\n\r\n".encode("ascii")
+                )
+                start, headers = broker_server.read_http_head(reader)
+                self.assertTrue(start.startswith("HTTP/1.1 502"), start)
+                hdr_map = {k.lower(): v for k, v in headers}
+                self.assertNotIn("content-encoding", hdr_map)
+                cl = int(hdr_map["content-length"])
+                err_body = _read_exact(reader, cl)
+                self.assertIn(b"Content-Encoding", err_body)
+                self.assertNotIn(self.upstream_key.encode("utf-8"), err_body)
+
+            # 3. Explicit Content-Encoding: identity is allowed and still redacted.
+            with self._open_tunnel("api.factory.ai") as tls:
+                reader = broker_server.BufferedReader(tls)
+                tls.sendall(
+                    f"GET /identity-reflect HTTP/1.1\r\n"
+                    f"Host: api.factory.ai\r\n"
+                    f"X-Api-Key: {self.session_token}\r\n\r\n".encode("ascii")
+                )
+                start, headers = broker_server.read_http_head(reader)
+                self.assertTrue(start.startswith("HTTP/1.1 200"), start)
+                cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
+                body = _read_exact(reader, cl).decode("utf-8")
+                self.assertEqual(body, f"plain-{mask}")
+
+        self.assertEqual(self.upstream.received[0]["headers"]["accept-encoding"], "identity")
 
     def enforces_host_isolation_network_policy_bind_host_and_connection_limit(self):
         # _verify_isolated_network rejects ordinary --internal bridges, IPv6, and host gateways.
@@ -992,8 +1103,6 @@ class FactoryBrokerTests(unittest.TestCase):
                 "HTTPS_PROXY": f"http://127.0.0.1:{port}",
                 "PROBE_EGRESS_TARGET": egress_target,
                 "PROBE_HOST_TARGETS": "",
-                "PROBE_TOKEN_PREFIX": broker.SESSION_TOKEN_PREFIX,
-                "PROBE_BROKER_KEY_PATH": str(self.root / "nonexistent-broker-key"),
             }
             try:
                 res = subprocess.run(

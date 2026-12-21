@@ -102,12 +102,10 @@ def verify_broker_connect(broker_host, broker_port, ca_path):
 
 PROBE_SCRIPT = "import errno, os, socket, ssl, sys, urllib.parse\n" + CONNECT_PROBE_HELPERS + f"""
 token = os.environ.get('FACTORY_API_KEY', '')
-prefix = os.environ.get('PROBE_TOKEN_PREFIX', '')
-if not prefix or not token.startswith(prefix):
+if not token.startswith({SESSION_TOKEN_PREFIX!r}):
     sys.exit(2)
 ca = os.environ.get('NODE_EXTRA_CA_CERTS', '')
-key_path = os.environ.get('PROBE_BROKER_KEY_PATH', '')
-if not ca or not os.path.isfile(ca) or not key_path or os.path.exists(key_path):
+if not ca or not os.path.isfile(ca) or os.path.exists({BROKER_KEY_TARGET!r}):
     sys.exit(3)
 proxy = urllib.parse.urlparse(os.environ['HTTPS_PROXY'])
 egress = os.environ.get({EGRESS_TARGET_ENV!r}, '')
@@ -534,8 +532,6 @@ def verify_topology(image, docker, budget=None, env=None):
             *container_sandbox_args(128, "256m", 1, "/tmp:rw,nosuid,nodev,size=64m,mode=1777"),
             *egress_env_args,
             "--env", f"PROBE_HOST_TARGETS={host_targets}",
-            "--env", f"PROBE_TOKEN_PREFIX={SESSION_TOKEN_PREFIX}",
-            "--env", f"PROBE_BROKER_KEY_PATH={BROKER_KEY_TARGET}",
             *broker.worker_args(),
             "--entrypoint", "python3", image, "-B", "-c", PROBE_SCRIPT,
         ]

@@ -78,7 +78,7 @@ def extract_quota_pause_reason(output):
 
 
 class WorkerFailure(ValueError):
-    def __init__(self, reason, checkout, extra_secrets=(), *, quota_pause=False):
+    def __init__(self, reason, checkout, extra_secrets, *, quota_pause=False):
         if contains_any_secret(reason, (os.environ.get("FACTORY_API_KEY", ""), *extra_secrets)):
             reason = "worker diagnostics contained inference credentials"
             quota_pause = False
