@@ -38,6 +38,7 @@ class FactoryReadinessTests(unittest.TestCase):
         preflight.write_text("#!/bin/sh\nprintf 'preflight: ready\\n'\n")
         preflight.chmod(0o755)
         self.env = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}",
+                    "FACTORY_DOCKER_BIN": str(self.bin / "docker"),
                     "FACTORY_PREFLIGHT_CMD": str(preflight),
                     "FACTORY_OPENSPEC_BIN": str(self.bin / "openspec")}
 
@@ -72,13 +73,17 @@ if args and args[0] == 'create':
     sys.exit(fb.handle_broker_create(root, args, fail=(mode == 'create-fail')))
 if args and args[0] == 'start':
     sys.exit(fb.handle_broker_start(root, args, fail=(mode == 'start-fail')))
+if args[:2] == ['volume', 'ls']:
+    sys.exit(fb.handle_volume_ls(root, args))
+if args[:2] == ['volume', 'rm']:
+    sys.exit(fb.handle_volume_rm(root, args))
 if args and args[0] == 'inspect':
     sys.exit(fb.handle_broker_inspect(root, args, fail=(mode == 'inspect-fail')))
 if args[:1] == ['ps']:
     for cid in fb.list_containers(root, args):
         print(cid)
     sys.exit(0)
-if args[:2] == ['rm', '--force']:
+if args[:1] == ['rm']:
     sys.exit(fb.remove_containers(root, args))
 if '--name' in args and args[args.index('--name')+1].startswith('crust-factory-egress-target-'):
     if mode == 'target-fail':
@@ -183,6 +188,826 @@ sys.exit(99)
             (self.bin / "broker-mode").unlink()
         finally:
             self.env["PATH"] = saved_path
+
+    def factory_volumes(self, *args):
+        return subprocess.run(
+            ["python3", "-B", str(ROOT / "scripts/factory-volumes"), *args],
+            env=self.env, capture_output=True, text=True, timeout=15,
+        )
+
+    def reports_and_cleans_only_unused_per_run_factory_volumes(self):
+        from factorylib.quality import FACTORY_VOLUME_PATTERN, volume_names
+        owner_a = "a" * 32
+        owner_b = "b" * 32
+        owner_used = "c" * 32
+        owner_cluster = "d" * 32
+        owner_shared = "e" * 32
+        for generated in volume_names(owner_a):
+            self.assertIsNotNone(FACTORY_VOLUME_PATTERN.fullmatch(generated))
+        for invalid in ("crust-factory-scratch", "crust-factory-target-short",
+                        f"crust-factory-other-{owner_a}", f"crust-factory-target-{owner_a.upper()}"):
+            self.assertIsNone(FACTORY_VOLUME_PATTERN.fullmatch(invalid))
+        orphan_a = f"crust-factory-target-{owner_a}"
+        sibling_a = f"crust-factory-cargo-{owner_a}"
+        orphan_b = f"crust-factory-cargo-{owner_b}"
+        used = f"crust-factory-cargo-{owner_used}"
+        cluster_only = f"crust-factory-target-{owner_cluster}"
+        shared_name = f"crust-factory-cargo-{owner_shared}"
+        (self.bin / "volumes.json").write_text(json.dumps({
+            orphan_a: {},
+            sibling_a: {},
+            orphan_b: {},
+            used: {},
+            cluster_only: {"scope": "global", "availability": "active"},
+            shared_name: {"scopes": ["local", "global"]},
+            "crust-factory-scratch": {},
+            "crust-factory-target-short": {},
+        }))
+        (self.bin / "containers.json").write_text(json.dumps({
+            "c" * 12: {"name": "user", "label": "", "networks": [], "volumes": [used]},
+            "d" * 12: {"name": "live-a", "label": "", "networks": [], "volumes": [sibling_a]},
+        }))
+        result = self.readiness("--offline")
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        self.assertEqual(checks["orphaned-volumes"]["state"], "blocked", result.stdout)
+        self.assertTrue(checks["orphaned-volumes"]["required"])
+        evidence = checks["orphaned-volumes"]["evidence"]
+        remediation = checks["orphaned-volumes"]["remediation"]
+        for expected in (orphan_a, orphan_b, shared_name):
+            self.assertIn(expected, evidence)
+        for excluded in (sibling_a, used, cluster_only, "crust-factory-scratch", "crust-factory-target-short"):
+            self.assertNotIn(excluded, evidence)
+        expected_cmd = (
+            "scripts/factory-volumes cleanup "
+            + " ".join(sorted((orphan_a, orphan_b, shared_name)))
+        )
+        self.assertIn(expected_cmd, remediation)
+        self.assertNotIn(sibling_a, remediation)
+
+        # Invalid owner or non-factory volume selections are rejected without mutating volumes.
+        bad_owner = self.factory_volumes("cleanup", "--owner", "not-hex")
+        self.assertEqual(bad_owner.returncode, 1)
+        bad_vol = self.factory_volumes("cleanup", "crust-factory-scratch")
+        self.assertEqual(bad_vol.returncode, 1)
+
+        # Combining --owner and exact volume intersects both restrictions:
+        # mismatched owner/name selects nothing, and matching owner + cargo preserves target sibling.
+        (self.bin / "containers.json").write_text(json.dumps(
+            {"c" * 12: {"name": "user", "label": "", "networks": [], "volumes": [used]}}))
+        mismatch = self.factory_volumes("cleanup", "--owner", owner_b, orphan_a)
+        self.assertEqual(mismatch.returncode, 0, mismatch.stdout + mismatch.stderr)
+        self.assertIn("no unused", mismatch.stdout)
+        narrow = self.factory_volumes("cleanup", "--owner", owner_a, sibling_a)
+        self.assertEqual(narrow.returncode, 0, narrow.stdout + narrow.stderr)
+        self.assertEqual(narrow.stdout.strip(), f"removed {sibling_a}")
+        vols = json.loads((self.bin / "volumes.json").read_text())
+        self.assertNotIn(sibling_a, vols)
+        self.assertIn(orphan_a, vols)
+
+        # Even if sibling_a becomes unused again after reporting, executing the emitted
+        # exact-name remediation deletes only purely local reported volumes, preserves
+        # sibling_a, and refuses to call `volume rm` on shared_name while a same-named
+        # Swarm cluster volume exists (preventing fall-through deletion under races).
+        vols[sibling_a] = {}
+        (self.bin / "volumes.json").write_text(json.dumps(vols))
+        emitted_targets = sorted((orphan_a, orphan_b, shared_name))
+        clean_emitted = self.factory_volumes("cleanup", *emitted_targets)
+        self.assertEqual(clean_emitted.returncode, 1, clean_emitted.stdout + clean_emitted.stderr)
+        self.assertIn(shared_name, clean_emitted.stderr)
+        vols = json.loads((self.bin / "volumes.json").read_text())
+        self.assertNotIn(orphan_a, vols)
+        self.assertNotIn(orphan_b, vols)
+        self.assertIn(sibling_a, vols)
+        self.assertEqual(vols[shared_name]["scopes"], ["local", "global"])
+        self.assertIn(cluster_only, vols)
+
+        # A second cleanup targeting shared_name also fails closed and preserves the cluster copy.
+        second_shared = self.factory_volumes("cleanup", shared_name)
+        self.assertEqual(second_shared.returncode, 1, second_shared.stdout + second_shared.stderr)
+        vols = json.loads((self.bin / "volumes.json").read_text())
+        self.assertEqual(vols[shared_name]["scopes"], ["local", "global"])
+
+        # Owner-scoped cleanup removes sibling_a cleanly.
+        clean_sibling = self.factory_volumes("cleanup", "--owner", owner_a)
+        self.assertEqual(clean_sibling.returncode, 0, clean_sibling.stdout + clean_sibling.stderr)
+        self.assertEqual(clean_sibling.stdout.strip(), f"removed {sibling_a}")
+
+        # Only cluster, colliding, in-use, and unrecognized volumes survive; every rm omitted --force
+        # and never attempted `docker volume rm` against the Swarm-colliding shared_name.
+        remaining = json.loads((self.bin / "volumes.json").read_text())
+        self.assertEqual(
+            sorted(remaining),
+            sorted(["crust-factory-scratch", "crust-factory-target-short", used, cluster_only, shared_name]),
+        )
+        rm_calls = [json.loads(line) for line in (self.bin / "volume-rm-calls.jsonl").read_text().splitlines()]
+        self.assertTrue(rm_calls)
+        self.assertTrue(all(not call["forced"] for call in rm_calls), rm_calls)
+        self.assertTrue(all(shared_name not in call["targets"] for call in rm_calls), rm_calls)
+        # Once the colliding local volume is resolved, only the global cluster copy remains and readiness passes.
+        remaining[shared_name] = {"scopes": ["global"]}
+        (self.bin / "volumes.json").write_text(json.dumps(remaining))
+        self.assert_ready(self.readiness("--offline"))
+
+    def reports_unused_volumes_without_mutation_and_skips_empty_cleanup(self):
+        orphan1 = "crust-factory-cargo-" + "1" * 32
+        orphan2 = "crust-factory-target-" + "2" * 32
+        (self.bin / "volumes.json").write_text(json.dumps({orphan1: {}, orphan2: {}}))
+        listing = self.factory_volumes("list")
+        self.assertEqual(listing.returncode, 0, listing.stdout + listing.stderr)
+        self.assertEqual(listing.stdout.split(), [orphan1, orphan2])
+        filtered = self.factory_volumes("list", "--owner", "1" * 32)
+        self.assertEqual(filtered.returncode, 0, filtered.stdout + filtered.stderr)
+        self.assertEqual(filtered.stdout.split(), [orphan1])
+        self.assertEqual(json.loads((self.bin / "volumes.json").read_text()), {orphan1: {}, orphan2: {}})
+
+        # Partial failure reports confirmed deletions on stdout, failed volume on stderr, and exits nonzero.
+        (self.bin / "volume-rm-fail.json").write_text(json.dumps({"fail": [orphan2]}))
+        partial = self.factory_volumes("cleanup")
+        self.assertEqual(partial.returncode, 1)
+        self.assertIn(f"removed {orphan1}", partial.stdout)
+        self.assertIn(orphan2, partial.stderr)
+        self.assertEqual(json.loads((self.bin / "volumes.json").read_text()), {orphan2: {}})
+
+        # Clear failure condition, clean remaining volume, then confirm repeated cleanup is a no-op.
+        (self.bin / "volume-rm-fail.json").unlink()
+        final = self.factory_volumes("cleanup")
+        self.assertEqual(final.returncode, 0, final.stdout + final.stderr)
+        self.assertIn(orphan2, final.stdout)
+        empty = self.factory_volumes("cleanup")
+        self.assertEqual(empty.returncode, 0, empty.stdout + empty.stderr)
+        self.assertIn("no unused", empty.stdout)
+        self.assertEqual(json.loads((self.bin / "volumes.json").read_text()), {})
+
+    def reports_sigterm_stops_factory_volume_cleanup_without_starting_next_removal(self):
+        vol1 = "crust-factory-cargo-" + "3" * 32
+        vol2 = "crust-factory-target-" + "4" * 32
+        (self.bin / "volumes.json").write_text(json.dumps({vol1: {}, vol2: {}}))
+        (self.bin / "volume-rm-pause.json").write_text(json.dumps({
+            "target": vol1, "ready": "rm-ready.pid", "abort": "rm-abort", "timeout": 10.0,
+        }))
+        proc = subprocess.Popen(
+            ["python3", "-B", str(ROOT / "scripts/factory-volumes"), "cleanup"],
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
+        )
+        child_pid = None
+        verified_reaped = False
+        try:
+            ready = self.bin / "rm-ready.pid"
+            deadline = time.monotonic() + 5.0
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(ready.exists(), "docker volume rm did not reach paused state")
+            child_pid = int(ready.read_text().strip())
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
+            # Child Docker process was stopped and reaped by CLI cancellation (before any abort marker).
+            kill_deadline = time.monotonic() + 2.0
+            while time.monotonic() < kill_deadline:
+                try:
+                    os.kill(child_pid, 0)
+                    time.sleep(0.02)
+                except ProcessLookupError:
+                    verified_reaped = True
+                    break
+            self.assertTrue(verified_reaped, "docker volume rm child remained alive after CLI SIGTERM")
+        finally:
+            if not verified_reaped:
+                # Ownership-safe abort marker stops any detached fake Docker without signaling a raw PID.
+                (self.bin / "rm-abort").write_text("1")
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+        calls = [json.loads(line) for line in (self.bin / "volume-rm-calls.jsonl").read_text().splitlines()]
+        self.assertEqual([c["targets"] for c in calls], [[vol1]])
+        self.assertIn(vol2, json.loads((self.bin / "volumes.json").read_text()))
+
+    def uses_fetch_lease_so_cleanup_cannot_erase_live_run_cargo_cache(self):
+        owner = "f" * 32
+        cargo_vol = f"crust-factory-cargo-{owner}"
+        target_vol = f"crust-factory-target-{owner}"
+        docker = self.bin / "docker"
+        docker.write_text(f"""#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
+import fake_broker_docker as fb
+root = pathlib.Path({str(self.bin)!r})
+args = sys.argv[1:]
+if args[:2] == ['image', 'inspect']:
+    sys.exit(0)
+if args[:1] == ['compose']:
+    if 'config' in args and '--images' in args:
+        print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
+        sys.exit(0)
+    if 'run' in args:
+        run_idx = args.index('run')
+        sub = args[run_idx + 1:]
+        has_rm = '--rm' in sub
+        name = sub[sub.index('--name') + 1] if '--name' in sub else f'ephemeral-{{os.getpid()}}'
+        label = fb.label_of(sub)
+        service = 'fetch' if 'fetch' in sub else 'gate'
+        cargo = os.environ['RDC_CARGO_HOME_VOLUME']
+        target = os.environ['RDC_GATE_TARGET_VOLUME']
+        if service == 'fetch':
+            vols = fb.load_map(root / 'volumes.json')
+            vols[cargo] = {{'populated': True}}
+            fb.save_map(root / 'volumes.json', vols)
+            if not has_rm:
+                ctrs = fb.load_map(root / 'containers.json')
+                ctrs['a' * 12] = {{'name': name, 'label': label, 'networks': [], 'volumes': [cargo]}}
+                fb.save_map(root / 'containers.json', ctrs)
+            (root / 'fetch-exited').write_text('1')
+            sys.exit(0)
+        # Gate waits for the test to run concurrent orphan cleanup during the fetch-to-gate interval.
+        deadline = time.monotonic() + 10.0
+        while not (root / 'gate-go').exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        vols = fb.load_map(root / 'volumes.json')
+        if not vols.get(cargo, {{}}).get('populated'):
+            sys.stderr.write('cargo cache was erased before gate attached\\n')
+            sys.exit(42)
+        vols[target] = {{}}
+        fb.save_map(root / 'volumes.json', vols)
+        payload = sys.stdin.read()
+        print(f'gate-attached-with-populated-cache:{{payload}}')
+        sys.exit(0)
+if args[:2] == ['volume', 'ls']:
+    sys.exit(fb.handle_volume_ls(root, args))
+if args[:2] == ['volume', 'rm']:
+    sys.exit(fb.handle_volume_rm(root, args))
+if args[:1] == ['ps']:
+    for cid in fb.list_containers(root, args):
+        print(cid)
+    sys.exit(0)
+if args[:2] == ['rm', '--force']:
+    sys.exit(fb.remove_containers(root, args))
+sys.exit(99)
+""")
+        docker.chmod(0o755)
+        run_env = {
+            **self.env,
+            "FACTORY_DOCKER_BIN": str(docker),
+            "RDC_OWNER": owner,
+            "RDC_CARGO_HOME_VOLUME": cargo_vol,
+            "RDC_GATE_TARGET_VOLUME": target_vol,
+            "RDC_REPORTS": str(self.tree / "reports"),
+            "COMPOSE_DISABLE_ENV_FILE": "1",
+        }
+        run_env.pop("RUST_DEVCONTAINER", None)
+        proc = subprocess.Popen(
+            [str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "true"],
+            env=run_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while not (self.bin / "fetch-exited").exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue((self.bin / "fetch-exited").exists(), "fetch did not finish")
+            # During the fetch-to-gate interval, orphan listing and cleanup must leave cargo_vol untouched.
+            listing = self.factory_volumes("list")
+            self.assertEqual(listing.returncode, 0, listing.stderr)
+            self.assertNotIn(cargo_vol, listing.stdout.split())
+            cleanup = self.factory_volumes("cleanup")
+            self.assertEqual(cleanup.returncode, 0, cleanup.stdout + cleanup.stderr)
+            self.assertIn("no unused", cleanup.stdout)
+            vols = json.loads((self.bin / "volumes.json").read_text())
+            self.assertTrue(vols.get(cargo_vol, {}).get("populated"))
+            (self.bin / "gate-go").write_text("1")
+            out, err = proc.communicate(input="caller-stdin-payload", timeout=10)
+            self.assertEqual(proc.returncode, 0, out + err)
+            self.assertIn("gate-attached-with-populated-cache:caller-stdin-payload", out)
+            # EXIT trap removed the fetch lease container after gate completed.
+            self.assertEqual(json.loads((self.bin / "containers.json").read_text()), {})
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+    def uses_sigterm_forwarding_to_stop_owner_scoped_gate_and_release_lease(self):
+        owner = "e" * 32
+        cargo_vol = f"crust-factory-cargo-{owner}"
+        target_vol = f"crust-factory-target-{owner}"
+        docker = self.bin / "docker"
+        docker.write_text(f"""#!/usr/bin/env python3
+import os, pathlib, signal, subprocess, sys, time
+sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
+import fake_broker_docker as fb
+root = pathlib.Path({str(self.bin)!r})
+args = sys.argv[1:]
+if args[:2] == ['image', 'inspect']:
+    sys.exit(0)
+if args[:1] == ['compose']:
+    if 'config' in args and '--images' in args:
+        print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
+        sys.exit(0)
+    if 'run' in args:
+        run_idx = args.index('run')
+        sub = args[run_idx + 1:]
+        name = sub[sub.index('--name') + 1] if '--name' in sub else f'ephemeral-{{os.getpid()}}'
+        label = fb.label_of(sub)
+        service = 'fetch' if 'fetch' in sub else 'gate'
+        if service == 'fetch':
+            ctrs = fb.load_map(root / 'containers.json')
+            ctrs['b' * 12] = {{'name': name, 'label': label, 'networks': [], 'volumes': [os.environ['RDC_CARGO_HOME_VOLUME']]}}
+            fb.save_map(root / 'containers.json', ctrs)
+            sys.exit(0)
+        # Gate child simulates Docker CLI v27 spawning a Compose plugin child without forwarding
+        # SIGTERM itself: both wrapper and plugin must receive process-group SIGTERM/SIGKILL.
+        plugin = subprocess.Popen([
+            sys.executable, '-c',
+            f"import os, pathlib, signal, time\\n"
+            f"root = pathlib.Path({str(self.bin)!r})\\n"
+            f"def on_term(_n, _f):\\n"
+            f"    t = root / 'plugin-term-seen.tmp'\\n"
+            f"    t.write_text('1')\\n"
+            f"    t.replace(root / 'plugin-term-seen')\\n"
+            f"signal.signal(signal.SIGTERM, on_term)\\n"
+            f"p = root / 'compose-plugin.pid.tmp'\\n"
+            f"p.write_text(str(os.getpid()))\\n"
+            f"p.replace(root / 'compose-plugin.pid')\\n"
+            f"end = time.monotonic() + 15.0\\n"
+            f"while time.monotonic() < end:\\n"
+            f"    time.sleep(0.05)\\n"
+        ])
+        def on_term(_n, _f):
+            t = root / 'term-seen.tmp'
+            t.write_text('1')
+            t.replace(root / 'term-seen')
+        signal.signal(signal.SIGTERM, on_term)
+        p = root / 'gate-child.pid.tmp'
+        p.write_text(str(os.getpid()))
+        p.replace(root / 'gate-child.pid')
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            time.sleep(0.05)
+        plugin.terminate()
+        plugin.wait(timeout=2)
+        sys.exit(0)
+if args[:1] == ['rm']:
+    sys.exit(fb.remove_containers(root, args))
+sys.exit(99)
+""")
+        docker.chmod(0o755)
+        run_env = {
+            **self.env,
+            "RDC_OWNER": owner,
+            "RDC_CARGO_HOME_VOLUME": cargo_vol,
+            "RDC_GATE_TARGET_VOLUME": target_vol,
+            "RDC_REPORTS": str(self.tree / "reports"),
+            "COMPOSE_DISABLE_ENV_FILE": "1",
+        }
+        run_env.pop("RUST_DEVCONTAINER", None)
+        proc = subprocess.Popen(
+            [str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "true"],
+            env=run_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
+        )
+        gate_pid = None
+        plugin_pid = None
+        try:
+            pid_file = self.bin / "gate-child.pid"
+            plugin_pid_file = self.bin / "compose-plugin.pid"
+            deadline = time.monotonic() + 5.0
+            while (not pid_file.exists() or not plugin_pid_file.exists()) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(pid_file.exists(), "owner-scoped gate child did not start")
+            self.assertTrue(plugin_pid_file.exists(), "compose plugin child did not start")
+            gate_pid = int(pid_file.read_text().strip())
+            plugin_pid = int(plugin_pid_file.read_text().strip())
+            # 1st SIGTERM to launcher PID signals the child process group (both wrapper and Compose plugin).
+            proc.send_signal(signal.SIGTERM)
+            term_seen = self.bin / "term-seen"
+            plugin_term_seen = self.bin / "plugin-term-seen"
+            t_deadline = time.monotonic() + 5.0
+            while (not term_seen.exists() or not plugin_term_seen.exists()) and time.monotonic() < t_deadline:
+                time.sleep(0.02)
+            self.assertTrue(term_seen.exists(), "gate child did not receive forwarded 1st SIGTERM")
+            self.assertTrue(plugin_term_seen.exists(), "compose plugin did not receive process-group 1st SIGTERM")
+            # 2nd SIGTERM to launcher PID escalates and stops both wrapper and Compose plugin before lease removal.
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 128 + signal.SIGTERM)
+            for pid in (gate_pid, plugin_pid):
+                stat_path = Path(f"/proc/{pid}/stat")
+                kill_deadline = time.monotonic() + 2.0
+                while time.monotonic() < kill_deadline:
+                    if not stat_path.exists():
+                        break
+                    try:
+                        if stat_path.read_text().rsplit(") ", 1)[1][0] == "Z":
+                            break
+                    except OSError:
+                        break
+                    time.sleep(0.02)
+                stopped = not stat_path.exists()
+                if not stopped:
+                    try:
+                        stopped = stat_path.read_text().rsplit(") ", 1)[1][0] == "Z"
+                    except OSError:
+                        stopped = True
+                self.assertTrue(stopped, f"owned child {pid} is still running")
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+        # Fetch lease container was removed during signal teardown.
+        self.assertEqual(json.loads((self.bin / "containers.json").read_text()), {})
+
+    def uses_explicit_owner_scoped_recovery_for_abandoned_fetch_leases(self):
+        from factorylib.quality import remove_owned_containers
+        owner_dead = "5" * 32
+        owner_live = "6" * 32
+        dead_cargo = f"crust-factory-cargo-{owner_dead}"
+        live_cargo = f"crust-factory-cargo-{owner_live}"
+        # remove_owned_containers reuses OWNER_HEX_PATTERN strictly.
+        for bad in ("", "short", "5" * 31, "5" * 33, "A" * 32, "g" * 32):
+            with self.assertRaisesRegex(ValueError, "invalid owned-container cleanup identity"):
+                remove_owned_containers(str(self.bin / "docker"), bad, env=self.env)
+
+        dead_cid = "1" * 64
+        live_cid = "2" * 64
+        running_cid = "3" * 64
+        decoy_cid = "4" * 64
+        (self.bin / "volumes.json").write_text(json.dumps({dead_cargo: {}, live_cargo: {}}))
+        (self.bin / "containers.json").write_text(json.dumps({
+            dead_cid: {
+                "name": f"crust-fetch-lease-{owner_dead}-99999",
+                "label": f"crust.factory.run={owner_dead}",
+                "status": "exited",
+                "networks": [],
+                "volumes": [dead_cargo],
+            },
+            # Unrelated stopped container whose name equals the lease's 12-char short ID:
+            # --no-trunc full-ID removal must target dead_cid, never decoy_cid.
+            decoy_cid: {
+                "name": dead_cid[:12],
+                "label": "",
+                "status": "exited",
+                "networks": [],
+                "volumes": [],
+            },
+            live_cid: {
+                "name": f"crust-fetch-lease-{owner_live}-88888",
+                "label": f"crust.factory.run={owner_live}",
+                "status": "exited",
+                "networks": [],
+                "volumes": [live_cargo],
+            },
+            running_cid: {
+                "name": f"crust-fetch-lease-{owner_dead}-77777",
+                "label": f"crust.factory.run={owner_dead}",
+                "status": "running",
+                "networks": [],
+                "volumes": [],
+            },
+        }))
+        # Without --release-abandoned-lease, exited fetch leases protect live fetch-to-gate caches.
+        plain = self.factory_volumes("cleanup", "--owner", owner_dead)
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        self.assertIn("no unused", plain.stdout)
+        self.assertIn(dead_cargo, json.loads((self.bin / "volumes.json").read_text()))
+
+        # --release-abandoned-lease requires cleanup + --owner, and validates volume selectors BEFORE any mutation.
+        missing_owner = self.factory_volumes("cleanup", "--release-abandoned-lease")
+        self.assertEqual(missing_owner.returncode, 1)
+        wrong_action = self.factory_volumes("list", "--owner", owner_dead, "--release-abandoned-lease")
+        self.assertEqual(wrong_action.returncode, 1)
+        bad_vol = self.factory_volumes("cleanup", "--owner", owner_dead, "--release-abandoned-lease", "crust-factory-scratch")
+        self.assertEqual(bad_vol.returncode, 1)
+        self.assertIn(dead_cid, json.loads((self.bin / "containers.json").read_text()))
+        self.assertIn(dead_cargo, json.loads((self.bin / "volumes.json").read_text()))
+
+        # Disjoint --owner and VOLUME selectors must intersect to empty without releasing any lease.
+        disjoint = self.factory_volumes("cleanup", "--owner", owner_dead, "--release-abandoned-lease", live_cargo)
+        self.assertEqual(disjoint.returncode, 0, disjoint.stdout + disjoint.stderr)
+        self.assertIn("no unused", disjoint.stdout)
+        self.assertIn(dead_cid, json.loads((self.bin / "containers.json").read_text()))
+        self.assertIn(dead_cargo, json.loads((self.bin / "volumes.json").read_text()))
+
+        # Explicit owner-scoped recovery releases only owner_dead's exited lease (by full 64-char ID)
+        # and cleans dead_cargo, preserving decoy_cid, owner_live's lease/cache, and any running container.
+        recovered = self.factory_volumes("cleanup", "--owner", owner_dead, "--release-abandoned-lease")
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertIn(f"released crust-fetch-lease-{owner_dead}-99999", recovered.stdout)
+        self.assertIn(f"removed {dead_cargo}", recovered.stdout)
+        vols = json.loads((self.bin / "volumes.json").read_text())
+        self.assertNotIn(dead_cargo, vols)
+        self.assertIn(live_cargo, vols)
+        ctrs = json.loads((self.bin / "containers.json").read_text())
+        self.assertNotIn(dead_cid, ctrs)
+        self.assertIn(decoy_cid, ctrs)
+        self.assertIn(live_cid, ctrs)
+        self.assertIn(running_cid, ctrs)
+
+    def uses_cancellation_aware_lease_removal_when_docker_rm_stalls(self):
+        owner = "7" * 32
+        cargo_vol = f"crust-factory-cargo-{owner}"
+        target_vol = f"crust-factory-target-{owner}"
+        docker = self.bin / "docker"
+        docker.write_text(f"""#!/usr/bin/env python3
+import os, pathlib, sys, time
+root = pathlib.Path({str(self.bin)!r})
+args = sys.argv[1:]
+if args[:2] == ['image', 'inspect']:
+    sys.exit(0)
+if args[:1] == ['compose']:
+    if 'config' in args and '--images' in args:
+        print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
+        sys.exit(0)
+    if 'run' in args:
+        sys.exit(0)
+if args[:2] == ['rm', '--force']:
+    pid_file = root / 'rm-stalled.pid'
+    pending = root / 'rm-stalled.pid.tmp'
+    pending.write_text(str(os.getpid()))
+    pending.replace(pid_file)
+    time.sleep(30)
+    sys.exit(0)
+sys.exit(99)
+""")
+        docker.chmod(0o755)
+        run_env = {
+            **self.env,
+            "RDC_OWNER": owner,
+            "RDC_CARGO_HOME_VOLUME": cargo_vol,
+            "RDC_GATE_TARGET_VOLUME": target_vol,
+            "RDC_REPORTS": str(self.tree / "reports"),
+            "COMPOSE_DISABLE_ENV_FILE": "1",
+        }
+        run_env.pop("RUST_DEVCONTAINER", None)
+        proc = subprocess.Popen(
+            [str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "true"],
+            env=run_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
+        )
+        rm_pid = None
+        try:
+            pid_file = self.bin / "rm-stalled.pid"
+            deadline = time.monotonic() + 5.0
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(pid_file.exists(), "lease removal subprocess did not stall as expected")
+            rm_pid = int(pid_file.read_text().strip())
+            # Repeated PID-directed SIGTERM terminates both the stalled docker rm and the launcher promptly,
+            # reporting the retained lease and returning nonzero.
+            proc.send_signal(signal.SIGTERM)
+            time.sleep(0.05)
+            proc.send_signal(signal.SIGTERM)
+            _stdout, stderr = proc.communicate(timeout=5)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("failed to remove fetch lease", stderr)
+            self.assertIsNotNone(rm_pid)
+            kill_deadline = time.monotonic() + 2.0
+            while time.monotonic() < kill_deadline:
+                try:
+                    os.kill(rm_pid, 0)
+                    time.sleep(0.02)
+                except ProcessLookupError:
+                    break
+            with self.assertRaises(ProcessLookupError):
+                os.kill(rm_pid, 0)
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if proc.poll() is None:
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+        # Daemon rejection, removal timeout, and already-absent lease handling after successful gate.
+        docker.write_text(f"""#!/usr/bin/env python3
+import os, pathlib, sys, time
+root = pathlib.Path({str(self.bin)!r})
+args = sys.argv[1:]
+mode = (root / 'rm-mode').read_text().strip() if (root / 'rm-mode').exists() else ''
+if args[:2] == ['image', 'inspect']:
+    sys.exit(0)
+if args[:1] == ['compose']:
+    if 'config' in args and '--images' in args:
+        print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
+        sys.exit(0)
+    if 'run' in args:
+        if mode == 'nonowner-stall' and 'fetch' in args:
+            p = root / 'nonowner-fetch.pid.tmp'
+            p.write_text(str(os.getpid()))
+            p.replace(root / 'nonowner-fetch.pid')
+            time.sleep(30)
+            sys.exit(0)
+        if mode == 'gate-fail' and 'fetch' not in args:
+            sys.exit(7)
+        sys.exit(0)
+if args[:2] == ['rm', '--force']:
+    if mode == 'absent':
+        sys.stderr.write(f"Error response from daemon: No such container: {{args[2]}}\\n")
+        sys.exit(1)
+    if mode in ('daemon-fail', 'gate-fail'):
+        sys.stderr.write("Error response from daemon: permission denied\\n")
+        sys.exit(1)
+    if mode == 'timeout':
+        time.sleep(30)
+        sys.exit(0)
+    sys.exit(0)
+sys.exit(99)
+""")
+        docker.chmod(0o755)
+        (self.bin / "rm-mode").write_text("absent")
+        res_absent = subprocess.run(
+            [str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "true"],
+            env=run_env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(res_absent.returncode, 0, res_absent.stderr)
+
+        (self.bin / "rm-mode").write_text("daemon-fail")
+        res_fail = subprocess.run(
+            [str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "true"],
+            env=run_env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(res_fail.returncode, 0)
+        self.assertIn("failed to remove fetch lease", res_fail.stderr)
+
+        (self.bin / "rm-mode").write_text("gate-fail")
+        res_gate_fail = subprocess.run(
+            [str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "true"],
+            env=run_env, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(res_gate_fail.returncode, 7)
+        self.assertIn("failed to remove fetch lease", res_gate_fail.stderr)
+
+        # Removal timeout returns nonzero, reports the retained lease, and stops the stalled rm process.
+        real_sleep = shutil.which("sleep")
+        sleep_shim = self.bin / "sleep"
+        sleep_shim.write_text(f"#!/bin/sh\nif [ \"$1\" = 15 ]; then exec {real_sleep} 0.2; fi\nexec {real_sleep} \"$@\"\n")
+        sleep_shim.chmod(0o755)
+        (self.bin / "rm-mode").write_text("timeout")
+        to_proc = subprocess.Popen(
+            [str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "true"],
+            env=run_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
+        )
+        try:
+            _to_out, to_err = to_proc.communicate(timeout=10)
+            self.assertNotEqual(to_proc.returncode, 0)
+            self.assertIn("failed to remove fetch lease", to_err)
+        finally:
+            if to_proc.poll() is None:
+                try:
+                    os.killpg(to_proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                to_proc.wait(timeout=5)
+            if to_proc.stdout:
+                to_proc.stdout.close()
+            if to_proc.stderr:
+                to_proc.stderr.close()
+            sleep_shim.unlink(missing_ok=True)
+
+        # Non-owner stalled fetch terminates promptly on PID-directed SIGTERM (no deferred traps).
+        nonowner_env = {k: v for k, v in run_env.items() if k != "RDC_OWNER"}
+        (self.bin / "rm-mode").write_text("nonowner-stall")
+        no_proc = subprocess.Popen(
+            [str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "true"],
+            env=nonowner_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
+        )
+        try:
+            npid = self.bin / "nonowner-fetch.pid"
+            deadline = time.monotonic() + 5.0
+            while not npid.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(npid.exists(), "non-owner fetch did not start")
+            no_proc.send_signal(signal.SIGTERM)
+            no_proc.communicate(timeout=3)
+            self.assertNotEqual(no_proc.returncode, 0)
+        finally:
+            try:
+                os.killpg(no_proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if no_proc.poll() is None:
+                no_proc.wait(timeout=5)
+            if no_proc.stdout:
+                no_proc.stdout.close()
+            if no_proc.stderr:
+                no_proc.stderr.close()
+
+    def uses_deferred_signal_delivery_when_sigterm_arrives_at_startup(self):
+        owner = "8" * 32
+        cargo_vol = f"crust-factory-cargo-{owner}"
+        target_vol = f"crust-factory-target-{owner}"
+        docker = self.bin / "docker"
+        docker.write_text(f"""#!/usr/bin/env python3
+import os, pathlib, signal, sys, time
+root = pathlib.Path({str(self.bin)!r})
+args = sys.argv[1:]
+if args[:2] == ['image', 'inspect']:
+    sys.exit(0)
+if args[:1] == ['compose']:
+    if 'config' in args and '--images' in args:
+        print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
+        sys.exit(0)
+    if 'run' in args and 'fetch' in args:
+        (root / 'fetch-done').write_text('1')
+        sys.exit(0)
+    if 'run' in args:
+        def on_term(_signum, _frame):
+            with (root / 'events.log').open('a') as f:
+                f.write('child-terminated\\n')
+            sys.exit(143)
+        signal.signal(signal.SIGTERM, on_term)
+        pid_file = root / 'child.pid'
+        pending = root / 'child.pid.tmp'
+        pending.write_text(str(os.getpid()))
+        pending.replace(pid_file)
+        time.sleep(30)
+        sys.exit(0)
+if args[:2] == ['rm', '--force']:
+    with (root / 'events.log').open('a') as f:
+        f.write('lease-removed\\n')
+    sys.exit(0)
+sys.exit(99)
+""")
+        docker.chmod(0o755)
+        # Inject SIGTERM from the parent shell's DEBUG trap immediately before `active_child=$!`
+        # so the test deterministically hits the startup-to-registration interval without adding
+        # any test-only hook to scripts/in-container.
+        bash_env = self.bin / "inject-startup-sigterm.sh"
+        bash_env.write_text(f"""set -T
+_test_inject_startup_sigterm() {{
+  if [ "${{BASH_COMMAND:-}}" = 'active_child=$!' ] && [ -f "{self.bin}/fetch-done" ] && [ ! -f "{self.bin}/injected" ]; then
+    : > "{self.bin}/injected"
+    local i=0
+    while [ ! -f "{self.bin}/child.pid" ] && [ "$i" -lt 250 ]; do
+      sleep 0.02
+      i=$((i + 1))
+    done
+    kill -s TERM "$$"
+  fi
+}}
+trap _test_inject_startup_sigterm DEBUG
+""")
+        run_env = {
+            **self.env,
+            "BASH_ENV": str(bash_env),
+            "RDC_OWNER": owner,
+            "RDC_CARGO_HOME_VOLUME": cargo_vol,
+            "RDC_GATE_TARGET_VOLUME": target_vol,
+            "RDC_REPORTS": str(self.tree / "reports"),
+            "COMPOSE_DISABLE_ENV_FILE": "1",
+        }
+        run_env.pop("RUST_DEVCONTAINER", None)
+        proc = subprocess.Popen(
+            [str(ROOT / "scripts/in-container"), "--tree", str(self.tree), "true"],
+            env=run_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
+        )
+        out = err = ""
+        try:
+            out, err = proc.communicate(timeout=15)
+            self.assertTrue((self.bin / "injected").exists(), "DEBUG trap did not fire before active_child=$!")
+            self.assertEqual(proc.returncode, 143, out + err)
+            events = (self.bin / "events.log").read_text().splitlines()
+            self.assertEqual(events, ["child-terminated", "lease-removed"])
+            child_pid = int((self.bin / "child.pid").read_text().strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            if proc.poll() is None:
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
 
     def blocks_an_explicit_openspec_override_that_does_not_resolve(self):
         self.write_fake_docker(allow_image_inspect=True)

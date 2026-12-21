@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""List or remove unused local per-run factory cache volumes; never touches in-use, cluster, or unrecognized volumes."""
+
+import argparse
+import os
+import subprocess
+import sys
+
+from factorylib.process import install_termination_handlers
+from factorylib.quality import (
+    FACTORY_VOLUME_PATTERN,
+    SECRETS,
+    orphaned_factory_volumes,
+    release_abandoned_fetch_leases,
+    remove_orphaned_volumes,
+    validate_volume_selection,
+)
+
+
+def main():
+    install_termination_handlers()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("list", "cleanup"),
+                        help="list reports unused local per-run volumes; cleanup removes matching unused local volumes")
+    parser.add_argument("--owner", action="append", default=[], metavar="OWNER",
+                        help="restrict selection to a 32-char lowercase hex run owner (repeatable)")
+    parser.add_argument("--release-abandoned-lease", action="store_true",
+                        help="cleanup only: release exited fetch-lease containers for the specified --owner before removing unused volumes")
+    parser.add_argument("volumes", nargs="*", metavar="VOLUME",
+                        help="restrict selection to exact per-run factory cache volume names")
+    args = parser.parse_args()
+    if args.release_abandoned_lease and (args.action != "cleanup" or not args.owner):
+        print("factory-volumes: blocked: --release-abandoned-lease requires cleanup with at least one --owner",
+              file=sys.stderr)
+        return 1
+    env = {key: value for key, value in os.environ.items() if key not in SECRETS}
+    docker = os.environ.get("FACTORY_DOCKER_BIN", "docker")
+    try:
+        if args.action == "list":
+            for name in orphaned_factory_volumes(docker, env=env, owners=args.owner, volumes=args.volumes):
+                print(name)
+        else:
+            owner_set, volume_set = validate_volume_selection(owners=args.owner, volumes=args.volumes)
+            released = []
+            lease_failed = []
+            if args.release_abandoned_lease:
+                lease_owners = owner_set
+                if volume_set:
+                    volume_owners = {FACTORY_VOLUME_PATTERN.fullmatch(v).group(1) for v in volume_set}
+                    lease_owners = owner_set & volume_owners
+                if lease_owners:
+                    released, lease_failed = release_abandoned_fetch_leases(docker, sorted(lease_owners), env=env)
+                    for name in released:
+                        print(f"released {name}")
+            removed, failed = remove_orphaned_volumes(docker, env=env, owners=args.owner, volumes=args.volumes)
+            for name in removed:
+                print(f"removed {name}")
+            all_failed = lease_failed + failed
+            if all_failed:
+                print("factory-volumes: failed to remove: " + ", ".join(all_failed), file=sys.stderr)
+                return 1
+            if not removed and not released:
+                print("no unused per-run factory cache volumes")
+    except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+        print(f"factory-volumes: blocked: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

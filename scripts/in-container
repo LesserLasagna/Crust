@@ -61,21 +61,187 @@ export RDC_TREE=$tree
 export RDC_REPORTS=${RDC_REPORTS:-$top/.reports}
 mkdir -p "$RDC_REPORTS"
 compose=("$docker" compose --ansi never -f "$top/.devcontainer/compose.yaml")
-run_args=(--rm -T)
+common_run_args=(-T)
 if [ -n "${RDC_OWNER:-}" ]; then
   [[ "$RDC_OWNER" =~ ^[a-f0-9]{32}$ ]] || {
     printf 'in-container: invalid run owner\n' >&2
     exit 2
   }
-  run_args+=(--label "crust.factory.run=$RDC_OWNER")
+  common_run_args+=(--label "crust.factory.run=$RDC_OWNER")
 fi
+run_args=(--rm "${common_run_args[@]}")
 
 image=$("${compose[@]}" config --images dev | head -n1)
 if ! "$docker" image inspect "$image" >/dev/null 2>&1; then
   printf 'in-container: pulling %s (first run; a private image needs docker login ghcr.io)...\n' "$image" >&2
   "${compose[@]}" pull dev >&2
 fi
-if [ "$fetch" = 1 ] && ! "${compose[@]}" run "${run_args[@]}" fetch >&2; then
-  printf 'in-container: cargo fetch --locked failed; going on with the cache as it is.\n' >&2
+fetch_lease=""
+active_child=""
+starting_child=0
+pending_sig=""
+pending_code=""
+terminating=0
+escalated=0
+signal_child_tree() {
+  local sig=$1 pid=$2
+  local file child
+  local -a children=()
+  for file in "/proc/$pid/task/"*/children; do
+    [ -r "$file" ] || continue
+    children=()
+    read -r -a children <"$file" 2>/dev/null || true
+    for child in "${children[@]}"; do
+      signal_child_tree "$sig" "$child"
+    done
+  done
+  kill -s "$sig" "$pid" 2>/dev/null || true
+}
+escalate_signal() {
+  escalated=1
+  if [ -n "$active_child" ]; then
+    signal_child_tree KILL "$active_child"
+  fi
+}
+reap_active_child() {
+  while [ -n "$active_child" ] && kill -0 "$active_child" 2>/dev/null; do
+    wait "$active_child" 2>/dev/null || true
+  done
+  if [ -n "$active_child" ]; then
+    wait "$active_child" 2>/dev/null || true
+    active_child=""
+  fi
+}
+stop_active_child() {
+  local sig=$1
+  if [ -n "$active_child" ]; then
+    signal_child_tree "$sig" "$active_child"
+    reap_active_child
+  fi
+}
+cleanup_fetch_lease() {
+  local orig_rc=$?
+  if [ -z "$fetch_lease" ]; then
+    return "$orig_rc"
+  fi
+  local lease=$fetch_lease
+  fetch_lease=""
+  escalated=0
+  trap escalate_signal INT TERM HUP
+  local rm_err_file
+  rm_err_file=$(mktemp "${TMPDIR:-/tmp}/crust-lease-rm.XXXXXX" 2>/dev/null || true)
+  if [ -n "$rm_err_file" ]; then
+    "$docker" rm --force "$lease" </dev/null >/dev/null 2>"$rm_err_file" &
+  else
+    "$docker" rm --force "$lease" </dev/null >/dev/null 2>&1 &
+  fi
+  active_child=$!
+  if [ "$escalated" = 1 ]; then
+    signal_child_tree KILL "$active_child"
+  fi
+  # Supervise both lease removal and the 15s timer in this shell so only the
+  # reaping parent ever signals active_child or the timer.
+  sleep 15 >/dev/null 2>&1 &
+  local timer=$!
+  local timer_alive=1
+  local timed_out=0
+  local rm_rc=0
+  while [ -n "$active_child" ] && kill -0 "$active_child" 2>/dev/null; do
+    wait -n 2>/dev/null || true
+    if ! kill -0 "$active_child" 2>/dev/null; then
+      wait "$active_child" || rm_rc=$?
+      active_child=""
+      break
+    fi
+    if ! kill -0 "$timer" 2>/dev/null; then
+      timer_alive=0
+      timed_out=1
+      signal_child_tree KILL "$active_child"
+      break
+    fi
+  done
+  while [ -n "$active_child" ]; do
+    local wrc=0
+    wait "$active_child" || wrc=$?
+    if ! kill -0 "$active_child" 2>/dev/null; then
+      rm_rc=$wrc
+      active_child=""
+    fi
+  done
+  if [ "$timer_alive" = 1 ]; then
+    signal_child_tree TERM "$timer"
+    wait "$timer" 2>/dev/null || true
+  fi
+  local rm_err=""
+  if [ -n "$rm_err_file" ] && [ -f "$rm_err_file" ]; then
+    rm_err=$(cat "$rm_err_file" 2>/dev/null || true)
+    rm -f "$rm_err_file" 2>/dev/null || true
+  fi
+  local lease_absent=0
+  if [ "$rm_rc" -ne 0 ] && [ "$timed_out" = 0 ] && [ "$escalated" = 0 ]; then
+    if printf '%s' "$rm_err" | grep -qiE 'no such container|not found'; then
+      lease_absent=1
+    fi
+  fi
+  if [ "$timed_out" = 1 ] || [ "$escalated" = 1 ] || { [ "$rm_rc" -ne 0 ] && [ "$lease_absent" = 0 ]; }; then
+    printf 'in-container: failed to remove fetch lease %s (cleanup incomplete; inspect with scripts/factory-volumes)\n' "$lease" >&2
+    if [ "$orig_rc" -eq 0 ]; then
+      exit 1
+    fi
+  fi
+  return "$orig_rc"
+}
+forward_signal() {
+  local sig=$1 code=$2
+  if [ "$starting_child" = 1 ]; then
+    pending_sig=$sig
+    pending_code=$code
+    return
+  fi
+  if [ "$terminating" = 1 ]; then
+    escalate_signal
+    return
+  fi
+  terminating=1
+  trap escalate_signal INT TERM HUP
+  stop_active_child "$sig"
+  exit "$code"
+}
+run_tracked() {
+  local rc=0
+  starting_child=1
+  "$@" <&0 &
+  active_child=$!
+  starting_child=0
+  if [ -n "$pending_sig" ]; then
+    forward_signal "$pending_sig" "$pending_code"
+  fi
+  wait "$active_child" || rc=$?
+  active_child=""
+  return "$rc"
+}
+
+if [ "$fetch" = 1 ]; then
+  trap cleanup_fetch_lease EXIT
+  trap 'forward_signal INT 130' INT
+  trap 'forward_signal TERM 143' TERM
+  trap 'forward_signal HUP 129' HUP
+  if [ -n "${RDC_OWNER:-}" ]; then
+    # Retain the fetch container as an owner-labeled reference on cargo-home until
+    # the follow-up container finishes, so concurrent orphan cleanup cannot erase
+    # freshly fetched dependencies during the interval between compose runs.
+    fetch_lease="crust-fetch-lease-${RDC_OWNER}-$$"
+    if ! run_tracked "${compose[@]}" run "${common_run_args[@]}" --name "$fetch_lease" fetch </dev/null >&2; then
+      printf 'in-container: cargo fetch --locked failed; going on with the cache as it is.\n' >&2
+    fi
+  elif ! run_tracked "${compose[@]}" run "${run_args[@]}" fetch </dev/null >&2; then
+    printf 'in-container: cargo fetch --locked failed; going on with the cache as it is.\n' >&2
+  fi
 fi
+if [ -n "$fetch_lease" ]; then
+  rc=0
+  run_tracked "${compose[@]}" run "${run_args[@]}" "$service" "$@" || rc=$?
+  exit "$rc"
+fi
+trap - EXIT INT TERM HUP
 exec "${compose[@]}" run "${run_args[@]}" "$service" "$@"

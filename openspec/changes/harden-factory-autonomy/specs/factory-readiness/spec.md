@@ -103,3 +103,41 @@ Readiness SHALL report `worker-inference-isolation` as passed only from verifiab
 - GIVEN an internal per-run network and credential-injecting broker isolate the upstream key and reject non-allowlisted CONNECT targets
 - WHEN readiness runs
 - THEN it reports `worker-inference-isolation` as passed from container and network topology evidence without contacting the inference endpoint
+
+### Requirement: Orphaned Factory Volume Hygiene
+Offline readiness SHALL block `orphaned-volumes` on unused local per-run caches and remediate with exact displayed names. Owner-scoped launches SHALL keep a fetch-to-gate lease and forward termination signals to the active child before releasing it. `scripts/factory-volumes` SHALL exclude Swarm volumes, intersect `--owner` and volume selectors, remove selected unused local volumes without `--force`, report partial failures nonzero, stop its child on `SIGTERM`, and leave other volumes untouched.
+
+#### Scenario: Interrupted run leftovers are reported
+- GIVEN a run killed before its owned-resource cleanup left a local per-run factory cache volume no container references
+- WHEN offline readiness runs with a validated manifest
+- THEN it reports `orphaned-volumes` as blocked, names the leftover volumes, and remediates with the exact displayed volume names so later daemon changes cannot widen deletion
+
+#### Scenario: Cleanup removes only selected unused local factory volumes
+- GIVEN unused local per-run factory volumes from multiple owners, an in-use per-run factory volume, a Swarm cluster volume, and volumes outside the per-run naming pattern
+- WHEN the explicit cleanup command runs with an owner or exact-volume selection
+- THEN it removes only the selected unused local per-run volumes without `--force` and leaves every other owner, in-use, cluster, and unrecognized volume untouched
+
+#### Scenario: Live run cache survives cleanup during the fetch-to-gate interval
+- GIVEN an owner-scoped `scripts/in-container` invocation whose `fetch` container has exited before the offline `gate` container attaches
+- WHEN `scripts/factory-volumes cleanup` runs during that interval
+- THEN the owner-labeled fetch container reference keeps the per-run Cargo cache intact until the gate finishes
+
+#### Scenario: Abandoned fetch lease is recovered explicitly by owner
+- GIVEN a hard-killed owner-scoped run left an exited `crust-fetch-lease-<owner>-<pid>` container referencing its Cargo cache
+- WHEN `scripts/factory-volumes cleanup --owner <owner> --release-abandoned-lease` runs
+- THEN only that owner's exited fetch lease and now-unreferenced local cache are removed while other owners and running containers remain untouched
+
+#### Scenario: Partial failure reports confirmed deletions and fails nonzero
+- GIVEN a cleanup selection where one volume succeeds and another fails removal
+- WHEN `scripts/factory-volumes cleanup` runs
+- THEN it prints confirmed deletions, identifies the failed volume on stderr, and exits nonzero
+
+#### Scenario: SIGTERM stops active cleanup without starting further removals
+- GIVEN `scripts/factory-volumes cleanup` is running a removal against Docker
+- WHEN it receives `SIGTERM`
+- THEN it stops and reaps the active Docker child and exits without starting subsequent removals
+
+#### Scenario: No leftovers remain
+- GIVEN no unused local per-run factory cache volumes
+- WHEN offline readiness runs
+- THEN it reports `orphaned-volumes` as passed
