@@ -77,6 +77,20 @@ def extract_quota_pause_reason(output):
     return "Paused: Factory Droid quota or rate limit reached; re-dispatch once quota resets."
 
 
+def _parsed_contains_secret(value, secrets_to_check):
+    if isinstance(value, str):
+        return contains_any_secret(value, secrets_to_check)
+    if isinstance(value, dict):
+        return any(
+            _parsed_contains_secret(k, secrets_to_check)
+            or _parsed_contains_secret(v, secrets_to_check)
+            for k, v in value.items()
+        )
+    if isinstance(value, list):
+        return any(_parsed_contains_secret(item, secrets_to_check) for item in value)
+    return False
+
+
 class WorkerFailure(ValueError):
     def __init__(self, reason, checkout, extra_secrets, *, quota_pause=False):
         if contains_any_secret(reason, (os.environ.get("FACTORY_API_KEY", ""), *extra_secrets)):
@@ -311,6 +325,8 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
         if result_path.stat().st_size <= 65536:
             secret_free(result_path.read_bytes(), secret, session_secret)
         result = load_result(result_path)
+        if _parsed_contains_secret(result, (secret, session_secret)):
+            raise ValueError("worker output contains inference credentials")
         validate_result("scorer" if scorer else "worker", result,
                         {**expected, "scorer": scorer}, require_approve=False)
         if inspect(["git", "rev-parse", "HEAD"]).strip() != expected["head"]:
@@ -386,7 +402,10 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
                     raise ValueError("worker changed dependency, lint, target, or test-discovery "
                                      "policy without explicit approval")
         if stage == "triage":
-            verify_scope(load_result(checkout / ".factory/triage.json"), expected, work_item)
+            triage_data = load_result(checkout / ".factory/triage.json")
+            if _parsed_contains_secret(triage_data, (secret, session_secret)):
+                raise ValueError("worker output contains inference credentials")
+            verify_scope(triage_data, expected, work_item)
         if stage == "spec":
             verify_spec(checkout, expected, work_item)
         succeeded = True

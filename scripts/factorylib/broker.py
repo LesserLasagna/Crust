@@ -411,8 +411,11 @@ class InferenceBroker:
             def remove_networks(net_ids):
                 failed = False
                 for net_id in net_ids:
-                    rm_code, _ = run([self.docker, "network", "rm", net_id], env=self.env, timeout=30)
-                    if rm_code:
+                    try:
+                        rm_code, _ = run([self.docker, "network", "rm", net_id], env=self.env, timeout=30)
+                        if rm_code:
+                            failed = True
+                    except (OSError, subprocess.TimeoutExpired):
                         failed = True
                 return failed
             try:
@@ -430,7 +433,10 @@ class InferenceBroker:
             except (OSError, ValueError, subprocess.TimeoutExpired) as err:
                 errors.append(str(err))
         if self.scratch and self.scratch.exists():
-            shutil.rmtree(self.scratch, ignore_errors=True)
+            try:
+                shutil.rmtree(self.scratch)
+            except OSError:
+                errors.append("per-run inference broker scratch cleanup failed")
         if errors:
             raise ValueError("; ".join(errors))
 

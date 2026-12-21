@@ -129,10 +129,10 @@ jobs:
     runs-on: ubuntu-latest
     # Hosted setup and cache warm-up run before the controller's own 58-minute budget.
     timeout-minutes: 80
-    # Only delivery events share this group: taxonomy audits cannot replace a
-    # pending authorized run, and every issue spelling resolves to one number.
+    # Serialize all hosted deliveries across issues for this repository so
+    # WIP=1 admission cannot race across separate hosted runners.
     concurrency:
-      group: feature-pipeline-delivery-${{ github.repository }}-${{ needs.board-intake.outputs.issue }}
+      group: feature-pipeline-delivery-${{ github.repository }}
       cancel-in-progress: false
     permissions:
       contents: read

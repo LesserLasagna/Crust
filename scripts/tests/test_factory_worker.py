@@ -292,6 +292,10 @@ if mode == 'oversize-evidence':
 body = json.dumps(result, ensure_ascii=mode != 'oversize-evidence')
 if mode == 'leak-duplicate':
     body = body[:-1] + ', "' + os.environ['FACTORY_API_KEY'] + '": 1, "' + os.environ['FACTORY_API_KEY'] + '": 2}'
+if mode == 'leak-escaped-session':
+    tok = os.environ['FACTORY_API_KEY']
+    escaped = f'\\\\u{ord(tok[0]):04x}' + tok[1:]
+    body = body.replace('"Scope inspected against the issue."', f'"{escaped}"')
 (tree/'.factory/result.json').write_text(body)
 """)
         self.docker.chmod(0o755)
@@ -497,6 +501,13 @@ if mode == 'leak-duplicate':
         self.assertNotIn("GH_TOKEN", calls[0]["environment_names"])
         self.assertEqual(calls[0]["argv"][:2], ["rm", "--force"])
 
+        # JSON-escaped session token in parsed scorer evidence is still rejected.
+        subprocess.run(["git", "update-ref", "refs/remotes/origin/main", self.head], cwd=self.tree, check=True)
+        (self.directory / "mode").write_text("leak-escaped-session")
+        escaped_res = self.worker("score", "--scorer", "code-quality")
+        self.assertNotEqual(escaped_res.returncode, 0)
+        self.assertIn("worker output contains inference credentials", escaped_res.stderr)
+
     def tears_down_broker_when_worker_removal_raises_timeout(self):
         import sys
         from unittest.mock import patch
@@ -584,16 +595,12 @@ if mode == 'leak-duplicate':
     @unittest.skipUnless(os.environ.get("FACTORY_REAL_WORKER_SMOKE") == "1",
                          "opt-in real-container smoke, no model request")
     def runs_in_the_pinned_container_without_forge_credentials_or_socket(self):
-        import socket as sock_mod
         import sys
         sys.path.insert(0, str(ROOT / "scripts"))
-        from factorylib.broker import CONNECT_PROBE_HELPERS, _host_probe_ips, base_docker_env
+        from factorylib.broker import CONNECT_PROBE_HELPERS, _bind_host_listener, _host_probe_ips, base_docker_env
         docker_bin = shutil.which("docker")
         self.env["FACTORY_DOCKER_BIN"] = docker_bin
-        srv = sock_mod.socket(sock_mod.AF_INET, sock_mod.SOCK_STREAM)
-        srv.setsockopt(sock_mod.SOL_SOCKET, sock_mod.SO_REUSEADDR, 1)
-        srv.bind(("0.0.0.0", 0))
-        srv.listen(5)
+        srv = _bind_host_listener()
         host_port = srv.getsockname()[1]
         self.addCleanup(srv.close)
         probe_targets = [("192.0.2.1", 443)] + [

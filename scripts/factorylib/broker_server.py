@@ -132,31 +132,43 @@ class BufferedReader:
             self.sock.settimeout(saved_timeout)
 
 
+def _has_prohibited_ctl(raw, allow_tab=False):
+    for byte in raw:
+        if byte == 0x7F or (byte < 0x20 and not (allow_tab and byte == 0x09)):
+            return True
+    return False
+
+
 def read_http_head(reader):
     """Read start-line and headers; return None on clean EOF before start-line."""
     start = reader.read_line()
     if start is None:
         return None
-    if b"\x00" in start:
+    if _has_prohibited_ctl(start):
         raise ProtocolError(400, "Invalid start line")
     total = len(start) + 2
     headers = []
     while True:
-        line = reader.read_line(MAX_HEADER_BYTES - total)
+        try:
+            line = reader.read_line(MAX_HEADER_BYTES - total)
+        except ProtocolError as err:
+            if str(err) == "Line too long":
+                raise ProtocolError(431, "Header fields too large") from None
+            raise
         if line is None:
             raise ProtocolError(400, "Unexpected EOF in headers")
         total += len(line) + 2
-        if total > MAX_HEADER_BYTES:
-            raise ProtocolError(431, "Header fields too large")
         if not line:
             break
-        if len(headers) >= MAX_HEADERS or b":" not in line or b"\x00" in line:
+        if len(headers) >= MAX_HEADERS or b":" not in line:
             raise ProtocolError(400, "Malformed header")
         name_raw, value_raw = line.split(b":", 1)
+        if _has_prohibited_ctl(name_raw) or _has_prohibited_ctl(value_raw, allow_tab=True):
+            raise ProtocolError(400, "Malformed header")
         name = name_raw.decode("latin-1")
         if not name or any(ch.isspace() for ch in name):
             raise ProtocolError(400, "Malformed header name")
-        headers.append((name, value_raw.decode("latin-1").strip()))
+        headers.append((name, value_raw.decode("latin-1").strip(" \t")))
     return start.decode("latin-1"), headers
 
 
@@ -472,18 +484,19 @@ class BrokerHandler(socketserver.BaseRequestHandler):
         try:
             self._serve_tunnel(tls_client, host)
         finally:
-            try:
-                tls_client.close()
-            except OSError:
-                pass
+            self._close_quietly(tls_client)
 
     def _read_upstream_head(self, upstream_reader):
-        resp_head = read_http_head(upstream_reader)
+        try:
+            resp_head = read_http_head(upstream_reader)
+        except ProtocolError as err:
+            raise ProtocolError(502, str(err)) from None
         if resp_head is None:
             raise ProtocolError(502, "Empty upstream response")
         resp_start, resp_headers = resp_head
         resp_parts = resp_start.split(" ", 2)
-        if len(resp_parts) < 2 or not resp_parts[1].isdigit():
+        if (len(resp_parts) < 2 or len(resp_parts[1]) != 3
+                or not resp_parts[1].isascii() or not resp_parts[1].isdigit()):
             raise ProtocolError(502, "Malformed upstream status")
         return resp_start, resp_headers, resp_parts[0], int(resp_parts[1])
 

@@ -187,6 +187,19 @@ class _UpstreamHandler(socketserver.BaseRequestHandler):
                         f"Content-Length: {len(payload)}\r\n"
                         f"\r\n".encode("ascii") + payload
                     )
+                elif path == "/bad-status-superscript":
+                    tls.sendall(b"HTTP/1.1 \xb200 OK\r\nContent-Length: 0\r\n\r\n")
+                    return
+                elif path == "/bad-status-huge":
+                    tls.sendall(b"HTTP/1.1 " + b"2" * 5000 + b" OK\r\nContent-Length: 0\r\n\r\n")
+                    return
+                elif path == "/bad-upstream-header":
+                    tls.sendall(b"HTTP/1.1 200 OK\r\nBad Header: value\r\n\r\n")
+                    return
+                elif path == "/bad-upstream-truncated":
+                    tls.sendall(b"HTTP/1.1 200 OK\r\nX-Partial: value")
+                    tls.close()
+                    return
                 elif path == "/large-chunked-resp":
                     chunk = b"R" * 2048
                     tls.sendall(
@@ -776,7 +789,124 @@ class FactoryBrokerTests(unittest.TestCase):
                 body = _read_exact(reader, cl).decode("utf-8")
                 self.assertEqual(body, f"plain-{mask}")
 
+            # 4. Bare LF inside header value (CWE-444 smuggling attempt) is rejected 400 before upstream.
+            received_before = len(self.upstream.received)
+            with self._open_tunnel("api.factory.ai") as tls:
+                reader = broker_server.BufferedReader(tls)
+                tls.sendall(
+                    f"POST /v1/smuggle HTTP/1.1\r\n"
+                    f"Host: api.factory.ai\r\n"
+                    f"X-Api-Key: {self.session_token}\r\n"
+                    f"X-Sneaky: ok\nTransfer-Encoding: chunked\r\n"
+                    f"Content-Length: 0\r\n\r\n".encode("ascii")
+                )
+                start, _ = broker_server.read_http_head(reader)
+                self.assertTrue(start.startswith("HTTP/1.1 400"), start)
+            self.assertEqual(len(self.upstream.received), received_before)
+
+            # 5. Oversized aggregate headers return 431 (distinct from 400 syntax errors).
+            with self._open_tunnel("api.factory.ai") as tls:
+                reader = broker_server.BufferedReader(tls)
+                big_val = "A" * 16384
+                tls.sendall(
+                    (
+                        f"GET /v1/big-headers HTTP/1.1\r\n"
+                        f"Host: api.factory.ai\r\n"
+                        f"X-Api-Key: {self.session_token}\r\n"
+                        + "".join(f"X-Pad-{i}: {big_val}\r\n" for i in range(3))
+                    ).encode("ascii")
+                )
+                time.sleep(0.02)
+                tls.sendall(f"X-Pad-3: {big_val}\r\n".encode("ascii"))
+                start, _ = broker_server.read_http_head(reader)
+                self.assertTrue(start.startswith("HTTP/1.1 431"), start)
+            self.assertEqual(len(self.upstream.received), received_before)
+
+            # 6. Malformed/superscript/giant upstream statuses and malformed/truncated upstream headers return 502.
+            for bad_path in (
+                "/bad-status-superscript",
+                "/bad-status-huge",
+                "/bad-upstream-header",
+                "/bad-upstream-truncated",
+            ):
+                with self.subTest(bad_path=bad_path):
+                    with self._open_tunnel("api.factory.ai") as tls:
+                        reader = broker_server.BufferedReader(tls)
+                        tls.sendall(
+                            f"GET {bad_path} HTTP/1.1\r\n"
+                            f"Host: api.factory.ai\r\n"
+                            f"X-Api-Key: {self.session_token}\r\n\r\n".encode("ascii")
+                        )
+                        start, _ = broker_server.read_http_head(reader)
+                        self.assertTrue(start.startswith("HTTP/1.1 502"), (bad_path, start))
+
         self.assertEqual(self.upstream.received[0]["headers"]["accept-encoding"], "identity")
+
+    def cleans_remaining_networks_after_timeout_and_reports_scratch_errors(self):
+        # 1. One network-removal timeout must not skip removing remaining owned networks.
+        owner = "a" * 32
+        b = InferenceBroker("img", "fk-up", docker="/bin/false", owner=owner, env={})
+        b._container_attempted = False
+        b._network_attempted = True
+        b.scratch = Path(tempfile.mkdtemp(dir=self.root))
+        rm_attempted = []
+
+        net1, net2 = "1" * 12, "2" * 12
+
+        def fake_run(argv, *args, **kwargs):
+            if argv[1:3] == ["network", "ls"]:
+                return 0, f"{net1}\n{net2}\n" if not rm_attempted else f"{net1}\n"
+            if argv[1:3] == ["network", "rm"]:
+                rm_attempted.append(argv[3])
+                if argv[3] == net1:
+                    raise subprocess.TimeoutExpired(argv, 30)
+                return 0, ""
+            return 0, ""
+
+        with patch.object(broker, "run", side_effect=fake_run):
+            with self.assertRaisesRegex(ValueError, "per-run internal broker network cleanup failed"):
+                b.close()
+        self.assertEqual(rm_attempted, [net1, net2])
+        self.assertFalse(b.scratch.exists())
+
+        # 2. Scratch deletion failure is reported instead of silently leaving ephemeral PKI behind.
+        b2 = InferenceBroker("img", "fk-up", docker="/bin/false", owner=owner, env={})
+        b2._container_attempted = False
+        b2._network_attempted = False
+        b2.scratch = Path(tempfile.mkdtemp(dir=self.root))
+        (b2.scratch / "server.key").write_text("ephemeral")
+        with patch.object(broker.shutil, "rmtree", side_effect=OSError("EACCES")):
+            with self.assertRaisesRegex(ValueError, "scratch cleanup failed"):
+                b2.close()
+        self.assertTrue((b2.scratch / "server.key").exists())
+
+        # 3. Fake broker honors BROKER_READY_FILE and fake inspect requires a registered container.
+        import fake_broker_docker as fb
+        froot = Path(tempfile.mkdtemp(dir=self.root))
+        self.assertEqual(fb.handle_broker_inspect(froot, ["inspect", "missing-target"]), 1)
+        state_dir = froot / "state"
+        state_dir.mkdir()
+        self.assertEqual(
+            fb.handle_broker_create(
+                froot,
+                ["create", "--name", "b-missing-env", "--mount", f"type=bind,source={state_dir},target=/state"],
+            ),
+            0,
+        )
+        self.assertEqual(fb.handle_broker_start(froot, ["start", "b-missing-env"]), 1)
+        self.assertEqual(
+            fb.handle_broker_create(
+                froot,
+                [
+                    "create", "--name", "b-mismatch",
+                    "--env", "BROKER_READY_FILE=/other/ready",
+                    "--mount", f"type=bind,source={state_dir},target=/state",
+                ],
+            ),
+            0,
+        )
+        self.assertEqual(fb.handle_broker_start(froot, ["start", "b-mismatch"]), 1)
+        self.assertEqual(fb.handle_broker_inspect(froot, ["inspect", "b-mismatch"]), 0)
 
     def enforces_host_isolation_network_policy_bind_host_and_connection_limit(self):
         # _verify_isolated_network rejects ordinary --internal bridges, IPv6, and host gateways.

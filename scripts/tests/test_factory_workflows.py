@@ -48,9 +48,9 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertIsNone(re.search(r"^concurrency:", self.text, re.M))
         droid = job(self.text, "droid-pipeline")
         group = re.search(r"^      group: (.*)$", droid, re.M)[1]
-        self.assertIn("github.repository", group)
-        self.assertIn("needs.board-intake.outputs.issue", group)
+        self.assertEqual(group, "feature-pipeline-delivery-${{ github.repository }}")
         self.assertNotIn("inputs.issue_number", group)
+        self.assertNotIn("needs.board-intake.outputs.issue", group)
         self.assertIn("cancel-in-progress: false", droid)
 
     def rejects_workflow_suppressing_token_fallback(self):

@@ -121,11 +121,20 @@ def register_container(root, args):
 
 
 def handle_broker_create(root, args, fail=False):
-    mounts = [args[i + 1] for i, a in enumerate(args) if a == "--mount"]
-    state_mount = next((m for m in mounts if "target=/run/factory-broker-state" in m), "")
-    state_dir = state_mount.split("source=", 1)[1].split(",", 1)[0] if state_mount else ""
+    mounts = {}
+    for i, a in enumerate(args):
+        if a == "--mount" and i + 1 < len(args):
+            parts = dict(kv.split("=", 1) for kv in args[i + 1].split(",") if "=" in kv)
+            if "target" in parts and "source" in parts:
+                mounts[parts["target"]] = parts["source"]
+    ready_file = ""
+    for i, a in enumerate(args):
+        if a == "--env" and i + 1 < len(args) and args[i + 1].startswith("BROKER_READY_FILE="):
+            ready_file = args[i + 1].split("=", 1)[1]
     cname = args[args.index("--name") + 1]
-    (root / f"broker-state-{cname}").write_text(state_dir)
+    (root / f"broker-state-{cname}.json").write_text(
+        json.dumps({"mounts": mounts, "ready_file": ready_file})
+    )
     if fail:
         return 1
     print(register_container(root, args))
@@ -135,14 +144,29 @@ def handle_broker_create(root, args, fail=False):
 def handle_broker_start(root, args, fail=False):
     if fail:
         return 1
-    state_file = root / f"broker-state-{args[1]}"
-    if state_file.exists() and state_file.read_text():
-        (pathlib.Path(state_file.read_text()) / "ready").write_text("ready\n")
-    return 0
+    state_file = root / f"broker-state-{args[1]}.json"
+    if not state_file.exists():
+        return 1
+    state = json.loads(state_file.read_text())
+    ready_file = state.get("ready_file", "")
+    if not ready_file:
+        return 1
+    for target, source in state.get("mounts", {}).items():
+        prefix = target.rstrip("/") + "/"
+        if ready_file.startswith(prefix):
+            rel = ready_file[len(prefix):]
+            (pathlib.Path(source) / rel).write_text("ready\n")
+            return 0
+    return 1
 
 
 def handle_broker_inspect(root, args, fail=False):
     if fail:
+        return 1
+    target = args[-1] if args else ""
+    ctrs = load_map(root / "containers.json")
+    found = target in ctrs or any(info.get("name") == target for info in ctrs.values())
+    if not found:
         return 1
     print("172.17.0.99")
     return 0
