@@ -51,9 +51,9 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertIsNone(re.search(r"^concurrency:", self.text, re.M))
         droid = job(self.text, "droid-pipeline")
         group = re.search(r"^      group: (.*)$", droid, re.M)[1]
-        self.assertIn("github.repository", group)
-        self.assertIn("needs.board-intake.outputs.issue", group)
+        self.assertEqual(group, "feature-pipeline-delivery-${{ github.repository }}")
         self.assertNotIn("inputs.issue_number", group)
+        self.assertNotIn("needs.board-intake.outputs.issue", group)
         self.assertIn("cancel-in-progress: false", droid)
 
     def rejects_workflow_suppressing_token_fallback(self):
@@ -77,7 +77,8 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertIn("uses: ./.reports/droid-action", body)
         self.assertRegex(body, r"(?m)repository:\s+Factory-AI/droid-action\n\s+ref:\s+[0-9a-f]{40}(?:\s+#.*)?$")
         # Prefer the trusted base checkout; bootstrap only with an exact SHA-256 digest pin.
-        self.assertIn(".reports/review-base/scripts/patch-droid-retarget .reports/droid-action", body)
+        self.assertIn("python3 -I .reports/review-base/scripts/patch-droid-retarget .reports/droid-action", body)
+        self.assertIn("python3 -I scripts/patch-droid-retarget .reports/droid-action", body)
         self.assertNotIn("python3 - <<", body)
         patch_bytes = (ROOT / "scripts/patch-droid-retarget").read_bytes()
         patch_digest = hashlib.sha256(patch_bytes).hexdigest()
@@ -176,7 +177,8 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             )
             self.assertEqual(patch_mod.extract_pinned_ref(multiline_wf), mixed_sha.lower())
 
-            # Checkout-shaped text inside a run block scalar or outside jobs.droid-review.steps is ignored.
+            # Checkout-shaped text inside a run block scalar, a strategy.matrix.steps axis,
+            # or outside direct jobs.droid-review.steps is ignored.
             heredoc_wf = root / "heredoc.yml"
             heredoc_sha = "b" * 40
             decoy_sha = "c" * 40
@@ -185,7 +187,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "  droid-review:\n"
                 "    strategy:\n"
                 "      matrix:\n"
-                "        example:\n"
+                "        steps:\n"
                 "          - uses: actions/checkout@abc\n"
                 "            with:\n"
                 "              repository: Factory-AI/droid-action\n"
@@ -253,11 +255,61 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             self.assertEqual(drift.returncode, 1)
             self.assertEqual(lc.read_text(), lc_orig)
 
+    def isolates_retarget_patch_python_from_pr_working_directory(self):
+        review = (WORKFLOWS / "droid-review.yml").read_text()
+        match = re.search(
+            r"- name: Bind retargeted reviews to fresh code and security results\n"
+            r"\s+if: [^\n]+\n"
+            r"\s+run: \|\n((?:          .*\n)+)",
+            review,
+        )
+        self.assertIsNotNone(match)
+        script = "\n".join(line[10:] for line in match[1].splitlines()) + "\n"
+        self.assertIn("python3 -I ", script)
+        with tempfile.TemporaryDirectory(prefix="crust-workflow-python-") as tmp:
+            root = Path(tmp)
+            marker = root / "poisoned"
+            (root / "pathlib.py").write_text(
+                f"open({str(marker)!r}, 'w').write('ran')\nraise RuntimeError('poison pathlib')\n"
+            )
+            base_helper = root / ".reports/review-base/scripts/patch-droid-retarget"
+            base_helper.parent.mkdir(parents=True)
+            base_helper.write_bytes((ROOT / "scripts/patch-droid-retarget").read_bytes())
+            base_helper.chmod(0o755)
+            lifecycle = root / ".reports/droid-action/src/github/operations/review-lifecycle.ts"
+            lifecycle.parent.mkdir(parents=True)
+            lifecycle.write_text(
+                "function review() {\n"
+                "  const plan = planIncrementalReview({\n"
+                "    full: options.full,\n"
+                "  });\n"
+                "  run({ full: options.full, });\n"
+                "}\n"
+            )
+            tag = root / ".reports/droid-action/src/tag/index.ts"
+            tag.parent.mkdir(parents=True)
+            tag.write_text(
+                "async function shouldSkip(context: any): Promise<boolean> {\n"
+                "  const { owner, repo } = context.repository;\n"
+                "  return Boolean(owner && repo);\n"
+                "}\n"
+            )
+            result = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", script],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(marker.exists(), "PR-controlled pathlib.py executed during workflow patch")
+            self.assertIn('options.context.eventAction === "edited"', lifecycle.read_text())
+            self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(
         FeaturePipelineWorkflowTests(name) for name in dir(FeaturePipelineWorkflowTests)
-        if name.startswith(("authorizes_", "serializes_", "rejects_", "requires_"))
+        if name.startswith(("authorizes_", "serializes_", "rejects_", "requires_", "isolates_"))
     )
 
 

@@ -8,20 +8,22 @@ answer it. `AGENTS.md` holds the short rule: answer every review comment.
 
 | Reviewer | Workflow | When it runs | What it posts |
 | --- | --- | --- | --- |
-| Droid review | [droid-review.yml](../.github/workflows/droid-review.yml) | A non-draft pull request is opened, updated, reopened, or marked ready for review | Inline comments on the diff and a summary review, plus security findings |
+| Droid review | [droid-review.yml](../.github/workflows/droid-review.yml) | A non-draft pull request is opened, edited, reopened, marked ready for review, or updated (`synchronize`) | Inline comments on the diff and a summary review, plus security findings |
 | Risk checklist | [pr-review.yml](../.github/workflows/pr-review.yml) | A pull request is opened, updated, reopened, or marked ready for review | A checklist in the Actions job summary, plus a pull request comment when the token can write |
 | `@droid` | [droid.yml](../.github/workflows/droid.yml) | A comment, review, or pull request body mentions `@droid` | A reply, or commits when asked to change code |
 | CodeQL | [codeql.yml](../.github/workflows/codeql.yml) | Pushes to `main` and pull requests | Code scanning alerts on the pull request |
 | The gate | [gate.yml](../.github/workflows/gate.yml) | Pushes to `main` and pull requests | A status check running the same `just gate` you run locally |
 
-Droid review runs again on every push to a ready pull request. Each new head
-invalidates old factory delivery evidence. Edited events also force fresh full
-code and security review, including same-head base retargets. The workflow checks
-out the pinned upstream action and applies a bounded compatibility patch because
-that release otherwise remembers only the head and can reuse an identical diff.
-The shared patch script (`scripts/patch-droid-retarget`) checks its source
-anchors and fails closed if they change. In `droid-review.yml`, the credentialed
-review job runs the helper from the trusted base checkout
+Droid review runs on every push to a ready pull request (`synchronize`), with
+`cancel-in-progress: true` so newer pushes cancel stale runs and review the
+final head. Each new head invalidates old factory delivery evidence. Edited
+events also force fresh full code and security review, including same-head base
+retargets. The workflow checks out the pinned upstream action and applies a
+bounded compatibility patch because that release otherwise remembers only the
+head and can reuse an identical diff. The shared patch script
+(`scripts/patch-droid-retarget`) checks its source anchors and fails closed if
+they change. In `droid-review.yml`, the credentialed review job runs the helper
+from the trusted base checkout with `python3 -I`
 (`.reports/review-base/scripts/patch-droid-retarget`, with a SHA-256 pinned
 bootstrap only while the base branch lacks it). CI (`verify-droid-retarget` in
 [feature-pipeline.yml](../.github/workflows/feature-pipeline.yml)) checks out
@@ -52,19 +54,36 @@ The job finishes green with a notice, and posts nothing, when:
 
 ### When Droid is unavailable or skipped
 
-Ordinary workflow failures (such as a failed checkout, API error, usage quota
+The pinned action defaults to 100 turns for candidate generation but only 40
+for validation. Large pull requests can exhaust validation with
+`Droid Exec exceeded the maximum of 40 turns`. Our automatic review workflow
+sets `review_validator_max_turns: '100'` using the pinned action's supported
+input. This keeps deep code review and security review enabled and retains the
+60-minute job deadline; it does not hide an exhausted budget or approve a
+partial review. See the [action inputs](https://github.com/Factory-AI/droid-action/blob/035954f0d86a72304d87a75a8625aa34699e1274/action.yml)
+and [Factory review configuration](https://docs.factory.com/automations/code-review-ci#configuration).
+
+If the larger budget still runs out, follow the mandatory **Claude Code**
+review fallback below. A failed, skipped, or partial review is not an approval.
+
+Every pull request MUST have a completed review from either **Droid**
+(`Droid Auto Review` / `@droid review`) or **Claude Code** (`claude` CLI or
+Claude Code review) on its final head commit before merge. Ordinary workflow
+failures (such as a failed checkout, API error, usage quota or turn-budget
 exhaustion, or timeout) fail the `Droid Auto Review` job instead of finishing
-green, and a clean skip is not an approval. When Droid skips or fails solely on
-usage quota/availability:
+green, and a clean skip or generic subagent review alone is not an approval.
+When Droid skips or fails solely on usage quota, turn-budget exhaustion, the
+validation deadline, or availability:
 
 1. Inspect the failed run log to confirm it is not a repository or security
    issue, while still fixing any unrelated workflow errors normally.
-2. Run an independent reviewer agent or harness along both the repo standards
-   (`AGENTS.md`, this file) and the originating spec (issue, OpenSpec, work
-   item).
+2. Run a read-only **Claude Code** review (`claude` CLI or Claude Code review)
+   along both the repo standards (`AGENTS.md`, this file) and the originating
+   spec (issue, OpenSpec, work item) against the final PR diff.
 3. Fix every valid finding with `just gate` green, confirm all other CI checks
-   pass, and post a concise review summary comment on the pull request before
-   merging (never self-approve without an independent review).
+   pass, and post a concise Claude Code review summary comment on the pull
+   request before merging (never merge without a completed Droid or Claude Code
+   review on the final head).
 
 ## Reading Droid comments
 

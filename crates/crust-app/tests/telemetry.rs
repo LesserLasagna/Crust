@@ -1,5 +1,7 @@
 //! Consent and privacy checks through the telemetry API.
 
+#![cfg(not(target_arch = "wasm32"))]
+
 use crust_app::telemetry::{Config, Event, Telemetry};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -361,10 +363,7 @@ fn opted_in_failure_reaches_sentry_with_release_and_operation_only() {
         ]
     );
     assert_eq!(sorted_keys(&event["tags"]), ["operation", "session_id"]);
-    assert_eq!(
-        event["release"],
-        concat!("crust@", env!("CARGO_PKG_VERSION"))
-    );
+    assert_eq!(event["release"], crust_core::version::sentry_release());
     assert_eq!(event["environment"], "desktop");
     assert_eq!(event["message"], "application failure");
     assert_eq!(event["tags"]["operation"], "open");

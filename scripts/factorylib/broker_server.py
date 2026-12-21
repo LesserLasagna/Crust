@@ -41,7 +41,6 @@ class ProtocolError(ValueError):
     def __init__(self, status, reason):
         super().__init__(reason)
         self.status = status
-        self.reason = reason
 
 
 class StreamRedactor:
@@ -103,13 +102,14 @@ class BufferedReader:
                     raise ProtocolError(400, "Unexpected EOF in headers")
                 return None
 
-    def read_exact(self, count):
-        while len(self.buf) < count:
-            if not self._fill(min(CHUNK_SLICE_BYTES, max(4096, count - len(self.buf)))):
+    def read_crlf(self):
+        while len(self.buf) < 2:
+            if not self._fill(4096):
                 raise ProtocolError(400, "Unexpected EOF in body")
-        out = bytes(self.buf[:count])
-        del self.buf[:count]
-        return out
+        out = bytes(self.buf[:2])
+        del self.buf[:2]
+        if out != b"\r\n":
+            raise ProtocolError(400, "Malformed chunk terminator")
 
     def read_some(self, limit):
         if self.buf:
@@ -132,32 +132,51 @@ class BufferedReader:
             self.sock.settimeout(saved_timeout)
 
 
+def _has_prohibited_ctl(raw, allow_tab=False):
+    for byte in raw:
+        if byte == 0x7F or (byte < 0x20 and not (allow_tab and byte == 0x09)):
+            return True
+    return False
+
+
 def read_http_head(reader):
     """Read start-line and headers; return None on clean EOF before start-line."""
     start = reader.read_line()
     if start is None:
         return None
-    if b"\x00" in start:
+    if _has_prohibited_ctl(start):
         raise ProtocolError(400, "Invalid start line")
     total = len(start) + 2
     headers = []
     while True:
-        line = reader.read_line(MAX_HEADER_BYTES - total)
+        try:
+            line = reader.read_line(MAX_HEADER_BYTES - total)
+        except ProtocolError as err:
+            if str(err) == "Line too long":
+                raise ProtocolError(431, "Header fields too large") from None
+            raise
         if line is None:
             raise ProtocolError(400, "Unexpected EOF in headers")
         total += len(line) + 2
-        if total > MAX_HEADER_BYTES:
-            raise ProtocolError(431, "Header fields too large")
         if not line:
             break
-        if len(headers) >= MAX_HEADERS or b":" not in line or b"\x00" in line:
+        if len(headers) >= MAX_HEADERS or b":" not in line:
             raise ProtocolError(400, "Malformed header")
         name_raw, value_raw = line.split(b":", 1)
+        if _has_prohibited_ctl(name_raw) or _has_prohibited_ctl(value_raw, allow_tab=True):
+            raise ProtocolError(400, "Malformed header")
         name = name_raw.decode("latin-1")
         if not name or any(ch.isspace() for ch in name):
             raise ProtocolError(400, "Malformed header name")
-        headers.append((name, value_raw.decode("latin-1").strip()))
+        headers.append((name, value_raw.decode("latin-1").strip(" \t")))
     return start.decode("latin-1"), headers
+
+
+def parse_ascii_decimal(raw, max_digits, reason):
+    """Parse a bounded ASCII base-10 integer before calling int()."""
+    if not raw or len(raw) > max_digits or not raw.isascii() or not raw.isdigit():
+        raise ProtocolError(400, reason)
+    return int(raw)
 
 
 def parse_connect_target(target):
@@ -167,10 +186,8 @@ def parse_connect_target(target):
     if target.count(":") != 1:
         raise ProtocolError(400, "Invalid CONNECT authority")
     host_raw, port_raw = target.split(":", 1)
-    if not port_raw.isdigit():
-        raise ProtocolError(400, "Invalid CONNECT port")
     host = host_raw.lower().rstrip(".")
-    port = int(port_raw)
+    port = parse_ascii_decimal(port_raw, 5, "Invalid CONNECT port")
     if not host or port < 1 or port > 65535:
         raise ProtocolError(400, "Invalid CONNECT authority")
     return host, port
@@ -193,7 +210,7 @@ def swap_auth_header(name_lower, value, session_token, upstream_key):
 
     Returns (rewritten_value, matched).
     """
-    if not session_token or name_lower not in AUTH_HEADERS:
+    if not value.isascii() or not session_token or name_lower not in AUTH_HEADERS:
         return value, False
     if hmac.compare_digest(value, session_token):
         return upstream_key, True
@@ -235,21 +252,22 @@ def send_error(sock, status, reason):
 
 def parse_framing(headers, is_request):
     """Return ('chunked', None), ('length', n), or ('none'/'eof', None); reject smuggling."""
+    err_status = 400 if is_request else 502
     te_values = [v.lower() for k, v in headers if k.lower() == "transfer-encoding"]
     cl_values = [v for k, v in headers if k.lower() == "content-length"]
     if te_values and cl_values:
-        raise ProtocolError(400, "Conflicting Content-Length and Transfer-Encoding")
+        raise ProtocolError(err_status, "Conflicting Content-Length and Transfer-Encoding")
     if len(cl_values) > 1:
-        raise ProtocolError(400, "Duplicate Content-Length")
+        raise ProtocolError(err_status, "Duplicate Content-Length")
     if te_values:
         if len(te_values) != 1 or te_values[0] != "chunked":
-            raise ProtocolError(400, "Unsupported Transfer-Encoding")
+            raise ProtocolError(err_status, "Unsupported Transfer-Encoding")
         return "chunked", None
     if cl_values:
-        raw = cl_values[0]
-        if not raw.isdigit():
-            raise ProtocolError(400, "Invalid Content-Length")
-        length = int(raw)
+        try:
+            length = parse_ascii_decimal(cl_values[0], 18, "Invalid Content-Length")
+        except ProtocolError as err:
+            raise ProtocolError(err_status, str(err)) from None
         if is_request and length > MAX_BODY_BYTES:
             raise ProtocolError(413, "Request body too large")
         return "length", length
@@ -323,13 +341,23 @@ def relay_chunked(reader, writer, redactor=None, max_bytes=None, check_early=Non
             early = _send_checked(writer, b"0\r\n", check_early)
             if early is not None:
                 return early
-            # Forward optional trailers until terminating blank line.
+            # Forward optional trailers until terminating blank line, redacting reflected keys.
             while True:
                 trailer = reader.read_line()
                 if trailer is None:
                     raise ProtocolError(502, "Premature EOF in chunked trailers")
                 if not trailer:
                     return _send_checked(writer, b"\r\n", check_early)
+                if redactor and redactor.secret and redactor.secret in trailer:
+                    name, sep, val = trailer.partition(b":")
+                    if sep:
+                        trailer = (
+                            name.replace(redactor.secret, redactor.mask)
+                            + sep
+                            + val.replace(redactor.secret, redactor.mask)
+                        )
+                    else:
+                        trailer = trailer.replace(redactor.secret, redactor.mask)
                 early = _send_checked(writer, trailer + b"\r\n", check_early)
                 if early is not None:
                     return early
@@ -351,23 +379,20 @@ def relay_chunked(reader, writer, redactor=None, max_bytes=None, check_early=Non
                 )
                 if early is not None:
                     return early
-        crlf = reader.read_exact(2)
-        if crlf != b"\r\n":
-            raise ProtocolError(400, "Malformed chunk terminator")
+        reader.read_crlf()
 
 
-def relay_eof(reader, writer, redactor=None):
+def relay_eof(reader, writer, redactor):
     while True:
         chunk = reader.read_some(CHUNK_SLICE_BYTES)
         if not chunk:
             break
-        out = redactor.feed(chunk) if redactor else chunk
+        out = redactor.feed(chunk)
         if out:
             writer.sendall(out)
-    if redactor:
-        tail = redactor.flush()
-        if tail:
-            writer.sendall(tail)
+    tail = redactor.flush()
+    if tail:
+        writer.sendall(tail)
 
 
 def connection_closes(version, headers):
@@ -390,14 +415,33 @@ def expects_continue(headers):
     )
 
 
+def validate_response_encoding(headers):
+    """Reject any non-identity Content-Encoding so compressed bodies cannot bypass redaction."""
+    for k, v in headers:
+        if k.lower() != "content-encoding":
+            continue
+        tokens = [tok.strip().lower() for tok in v.split(",")]
+        if not any(tokens) or any(tok not in ("", "identity") for tok in tokens):
+            raise ProtocolError(502, "Unsupported upstream Content-Encoding")
+
+
 def format_response_head(resp_start, resp_headers, secret):
     mask = "*" * len(secret) if secret else ""
+    parts = resp_start.split(" ", 2)
+    if len(parts) == 3 and secret and secret in parts[2]:
+        parts[2] = parts[2].replace(secret, mask)
+        safe_start = " ".join(parts)
+    else:
+        safe_start = resp_start
     safe_headers = [
-        (k, v.replace(secret, mask) if secret and secret in v else v)
+        (
+            k.replace(secret, mask) if secret and secret in k else k,
+            v.replace(secret, mask) if secret and secret in v else v,
+        )
         for k, v in resp_headers
     ]
     return (
-        resp_start + "\r\n"
+        safe_start + "\r\n"
         + "".join(f"{k}: {v}\r\n" for k, v in safe_headers)
         + "\r\n"
     ).encode("latin-1")
@@ -426,7 +470,7 @@ class BrokerHandler(socketserver.BaseRequestHandler):
         try:
             host, port = parse_connect_target(target)
         except ProtocolError as err:
-            send_error(self.request, err.status, err.reason)
+            send_error(self.request, err.status, str(err))
             return
         if port != UPSTREAM_PORT or host not in self.server.allowlist:
             send_error(self.request, 403, "Forbidden")
@@ -440,42 +484,49 @@ class BrokerHandler(socketserver.BaseRequestHandler):
         try:
             self._serve_tunnel(tls_client, host)
         finally:
-            try:
-                tls_client.close()
-            except OSError:
-                pass
+            self._close_quietly(tls_client)
 
     def _read_upstream_head(self, upstream_reader):
-        resp_head = read_http_head(upstream_reader)
+        try:
+            resp_head = read_http_head(upstream_reader)
+        except ProtocolError as err:
+            raise ProtocolError(502, str(err)) from None
         if resp_head is None:
             raise ProtocolError(502, "Empty upstream response")
         resp_start, resp_headers = resp_head
         resp_parts = resp_start.split(" ", 2)
-        if len(resp_parts) < 2 or not resp_parts[1].isdigit():
+        if (len(resp_parts) < 2 or len(resp_parts[1]) != 3
+                or not resp_parts[1].isascii() or not resp_parts[1].isdigit()):
             raise ProtocolError(502, "Malformed upstream status")
         return resp_start, resp_headers, resp_parts[0], int(resp_parts[1])
 
-    def _forward_upstream_head(self, upstream_reader, tls_client):
+    def _forward_upstream_head(self, upstream_reader, tls_client, method):
         resp_start, resp_headers, resp_version, status = self._read_upstream_head(upstream_reader)
         if status == 101:
             raise ProtocolError(502, "Unexpected upstream upgrade")
+        no_body = method == "HEAD" or (100 <= status < 200) or status in (204, 304)
+        if no_body:
+            resp_mode, resp_length = "none", None
+        else:
+            validate_response_encoding(resp_headers)
+            resp_mode, resp_length = parse_framing(resp_headers, is_request=False)
         tls_client.sendall(
             format_response_head(resp_start, resp_headers, self.server.upstream_key)
         )
-        return resp_headers, resp_version, status
+        return resp_headers, resp_version, status, resp_mode, resp_length
 
-    def _poll_early_upstream_response(self, upstream_reader, tls_client):
+    def _poll_early_upstream_response(self, upstream_reader, tls_client, method):
         """Forward any ready upstream interim responses; return early final tuple if status >= 200."""
         while upstream_reader.try_fill_nonblocking() == "data":
-            resp_headers, resp_version, status = self._forward_upstream_head(
-                upstream_reader, tls_client
+            resp_headers, resp_version, status, resp_mode, resp_length = self._forward_upstream_head(
+                upstream_reader, tls_client, method
             )
             if 100 <= status < 200:
                 continue
-            return resp_headers, resp_version, status
+            return resp_headers, resp_version, status, resp_mode, resp_length
         return None
 
-    def _await_continue_or_body(self, client_reader, upstream_reader):
+    def _await_continue_or_body(self, client_reader, upstream_reader, method):
         """Wait for 100 Continue / early final from upstream or eager body upload from client."""
         tls_client = client_reader.sock
         upstream = upstream_reader.sock
@@ -492,14 +543,14 @@ class BrokerHandler(socketserver.BaseRequestHandler):
                 if not readable:
                     raise socket.timeout("expect 100-continue wait timed out")
                 continue
-            resp_headers, resp_version, status = self._forward_upstream_head(
-                upstream_reader, tls_client
+            resp_headers, resp_version, status, resp_mode, resp_length = self._forward_upstream_head(
+                upstream_reader, tls_client, method
             )
             if status == 100:
                 return True, None
             if 100 < status < 200:
                 continue
-            return False, (resp_headers, resp_version, status)
+            return False, (resp_headers, resp_version, status, resp_mode, resp_length)
 
     @staticmethod
     def _close_quietly(sock):
@@ -509,8 +560,9 @@ class BrokerHandler(socketserver.BaseRequestHandler):
             pass
 
     @staticmethod
-    def _upstream_idle_readable(upstream, upstream_reader):
+    def _upstream_idle_readable(upstream_reader):
         """True when an idle upstream socket has unread data, close_notify, or EOF."""
+        upstream = upstream_reader.sock
         if upstream_reader.buf or upstream.pending() > 0:
             return True
         try:
@@ -529,39 +581,38 @@ class BrokerHandler(socketserver.BaseRequestHandler):
             )
         return None
 
-    def _wait_for_next_request(self, tls_client, client_reader, upstream, upstream_reader):
+    def _wait_for_next_request(self, client_reader, upstream_reader):
         """Observe idle upstream closure before accepting the next keep-alive request."""
-        if upstream is None or client_reader.buf or tls_client.pending() > 0:
-            return upstream, upstream_reader
-        if self._upstream_idle_readable(upstream, upstream_reader):
+        tls_client = client_reader.sock
+        if upstream_reader is None or client_reader.buf or tls_client.pending() > 0:
+            return upstream_reader
+        upstream = upstream_reader.sock
+        if self._upstream_idle_readable(upstream_reader):
             self._close_quietly(upstream)
-            return None, None
+            return None
         timeout = tls_client.gettimeout()
         try:
             readable, _, _ = select.select([tls_client, upstream], [], [], timeout)
         except OSError:
             self._close_quietly(upstream)
-            return None, None
+            return None
         if not readable:
             raise socket.timeout("idle tunnel timeout")
         if upstream in readable:
             self._close_quietly(upstream)
-            return None, None
-        return upstream, upstream_reader
+            return None
+        return upstream_reader
 
     def _serve_tunnel(self, tls_client, target_host):
         client_reader = BufferedReader(tls_client)
-        upstream = None
         upstream_reader = None
         try:
             while True:
                 try:
-                    upstream, upstream_reader = self._wait_for_next_request(
-                        tls_client, client_reader, upstream, upstream_reader
-                    )
+                    upstream_reader = self._wait_for_next_request(client_reader, upstream_reader)
                     head = read_http_head(client_reader)
                 except ProtocolError as err:
-                    send_error(tls_client, err.status, err.reason)
+                    send_error(tls_client, err.status, str(err))
                     return
                 except OSError:
                     return
@@ -583,14 +634,14 @@ class BrokerHandler(socketserver.BaseRequestHandler):
                         raise ProtocolError(501, "Upgrade Not Supported")
                     req_mode, req_length = parse_framing(headers, is_request=True)
                 except ProtocolError as err:
-                    send_error(tls_client, err.status, err.reason)
+                    send_error(tls_client, err.status, str(err))
                     return
 
                 out_headers = []
                 authenticated = False
                 for name, value in headers:
                     lower = name.lower()
-                    if lower in HOP_BY_HOP:
+                    if lower in HOP_BY_HOP or lower == "accept-encoding":
                         continue
                     rewritten, matched = swap_auth_header(
                         lower, value, self.server.session_token, self.server.upstream_key
@@ -604,6 +655,7 @@ class BrokerHandler(socketserver.BaseRequestHandler):
                 tls_client.settimeout(IO_TIMEOUT)
                 if not host_headers:
                     out_headers.insert(0, ("Host", target_host))
+                out_headers.append(("Accept-Encoding", "identity"))
 
                 req_wire = (
                     start_line + "\r\n"
@@ -612,60 +664,67 @@ class BrokerHandler(socketserver.BaseRequestHandler):
                 ).encode("latin-1")
 
                 # Reconnect before writing if an idle upstream closed (never replay after writing).
-                if upstream is not None and self._upstream_idle_readable(upstream, upstream_reader):
-                    self._close_quietly(upstream)
-                    upstream = None
+                if upstream_reader is not None and self._upstream_idle_readable(upstream_reader):
+                    self._close_quietly(upstream_reader.sock)
                     upstream_reader = None
                 # Lazily connect upstream on first authenticated request (never on CONNECT alone).
-                if upstream is None:
+                if upstream_reader is None:
                     try:
-                        upstream = connect_upstream(target_host)
-                        upstream_reader = BufferedReader(upstream)
+                        upstream_reader = BufferedReader(connect_upstream(target_host))
                     except OSError:
                         send_error(tls_client, 502, "Bad Gateway")
                         return
 
                 early_final = None
                 try:
-                    upstream.sendall(req_wire)
+                    upstream_reader.sock.sendall(req_wire)
                     has_body = (req_mode == "length" and req_length > 0) or req_mode == "chunked"
                     send_body = True
                     expect_cont = has_body and expects_continue(headers)
                     if expect_cont:
                         send_body, early_final = self._await_continue_or_body(
-                            client_reader, upstream_reader
+                            client_reader, upstream_reader, method
                         )
                     if send_body:
                         check_early = (
-                            (lambda: self._poll_early_upstream_response(upstream_reader, tls_client))
+                            (lambda: self._poll_early_upstream_response(
+                                upstream_reader, tls_client, method
+                            ))
                             if expect_cont else None
                         )
                         early_final = self._relay_request_body(
-                            client_reader, upstream, req_mode, req_length, check_early=check_early
+                            client_reader, upstream_reader.sock, req_mode, req_length,
+                            check_early=check_early,
                         )
                 except ProtocolError as err:
-                    send_error(tls_client, err.status, err.reason)
+                    send_error(tls_client, err.status, str(err))
                     return
                 except OSError:
                     send_error(tls_client, 502, "Bad Gateway")
                     return
 
-                # Read upstream response (forwarding any 1xx interim responses).
+                # Read upstream response head (forwarding any 1xx interim responses).
                 try:
                     if early_final is not None:
-                        resp_headers, resp_version, status = early_final
+                        resp_headers, resp_version, status, resp_mode, resp_length = early_final
                     else:
                         while True:
-                            resp_headers, resp_version, status = self._forward_upstream_head(
-                                upstream_reader, tls_client
+                            resp_headers, resp_version, status, resp_mode, resp_length = (
+                                self._forward_upstream_head(upstream_reader, tls_client, method)
                             )
                             if 100 <= status < 200:
                                 continue
                             break
+                except ProtocolError as err:
+                    send_error(tls_client, err.status, str(err))
+                    return
+                except OSError:
+                    send_error(tls_client, 502, "Bad Gateway")
+                    return
 
-                    no_body = method == "HEAD" or (100 <= status < 200) or status in (204, 304)
-                    if not no_body:
-                        resp_mode, resp_length = parse_framing(resp_headers, is_request=False)
+                # Stream response body after the validated final head has been sent.
+                try:
+                    if resp_mode != "none":
                         redactor = StreamRedactor(self.server.upstream_key)
                         if resp_mode == "length":
                             relay_length(upstream_reader, tls_client, resp_length, redactor=redactor)
@@ -682,11 +741,8 @@ class BrokerHandler(socketserver.BaseRequestHandler):
                         or connection_closes(resp_version, resp_headers)):
                     return
         finally:
-            if upstream is not None:
-                try:
-                    upstream.close()
-                except OSError:
-                    pass
+            if upstream_reader is not None:
+                self._close_quietly(upstream_reader.sock)
 
 
 class BrokerServer(socketserver.ThreadingTCPServer):

@@ -57,8 +57,10 @@ def extract_pinned_ref(workflow_path=WORKFLOW_PATH):
     """Extract the single 40-char Factory-AI/droid-action ref from jobs.droid-review.steps."""
     raw_lines = Path(workflow_path).read_text(encoding="utf-8").splitlines()
     in_jobs = False
+    jobs_child_indent = None
     in_job = False
     job_indent = None
+    job_child_indent = None
     in_steps = False
     steps_indent = None
     step_indent = None
@@ -100,16 +102,25 @@ def extract_pinned_ref(workflow_path=WORKFLOW_PATH):
                 flush()
             break
         if not in_job:
-            if stripped == "droid-review:":
+            if jobs_child_indent is None or ind < jobs_child_indent:
+                jobs_child_indent = ind
+            if ind == jobs_child_indent and stripped == "droid-review:":
                 in_job = True
                 job_indent = ind
+                job_child_indent = None
+            elif ":" in stripped:
+                _, raw_val = stripped.split(":", 1)
+                if BLOCK_SCALAR_RE.fullmatch(raw_val.strip()):
+                    block_scalar_indent = ind
             continue
         if ind <= job_indent:
             if in_step:
                 flush()
             break
+        if job_child_indent is None or ind < job_child_indent:
+            job_child_indent = ind
         if not in_steps:
-            if stripped == "steps:" and ind > job_indent:
+            if ind == job_child_indent and stripped == "steps:":
                 in_steps = True
                 steps_indent = ind
                 step_indent = None

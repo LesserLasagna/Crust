@@ -1,5 +1,6 @@
 """Offline TLS, protocol, isolation, and lifecycle tests for the inference broker."""
 
+import gzip
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,17 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from factorylib import broker, broker_server  # noqa: E402
 from factorylib.broker import ALLOWLIST, InferenceBroker, _verify_isolated_network, mint_pki  # noqa: E402
+
+
+def _read_exact(reader, count):
+    """Test-only exact-count reader built on BufferedReader.read_some."""
+    out = bytearray()
+    while len(out) < count:
+        chunk = reader.read_some(count - len(out))
+        if not chunk:
+            raise broker_server.ProtocolError(400, "Unexpected EOF in body")
+        out.extend(chunk)
+    return bytes(out)
 
 
 def _write_pki_docker_fake(directory, fail_on_call=None):
@@ -68,6 +80,7 @@ class _UpstreamHandler(socketserver.BaseRequestHandler):
     """Minimal TLS HTTP/1.1 upstream fixture supporting SSE, 100-continue, and early rejection."""
 
     def handle(self):
+        self.request.settimeout(5.0)
         tls = self.server.ssl_ctx.wrap_socket(self.request, server_side=True)
         tls.settimeout(5.0)
         reader = broker_server.BufferedReader(tls)
@@ -81,38 +94,38 @@ class _UpstreamHandler(socketserver.BaseRequestHandler):
                 path = parts[1]
                 hdr_map = {k.lower(): v for k, v in headers}
                 if path == "/expect-reject":
+                    self.server.received.append({
+                        "start": start,
+                        "headers": hdr_map,
+                        "body": "",
+                    })
                     body_out = b"early-rejection"
                     tls.sendall(
                         f"HTTP/1.1 413 Payload Too Large\r\n"
                         f"Content-Length: {len(body_out)}\r\n"
                         f"Connection: close\r\n\r\n".encode("ascii") + body_out
                     )
+                    return
+                if path == "/expect-reject-after-slice":
+                    first_slice = _read_exact(reader, 256)
                     self.server.received.append({
                         "start": start,
                         "headers": hdr_map,
-                        "body": "",
+                        "body": first_slice.decode("utf-8", errors="replace"),
                     })
-                    return
-                if path == "/expect-reject-after-slice":
-                    first_slice = reader.read_exact(256)
                     body_out = b"early-after-slice"
                     tls.sendall(
                         f"HTTP/1.1 413 Payload Too Large\r\n"
                         f"Content-Length: {len(body_out)}\r\n"
                         f"Connection: close\r\n\r\n".encode("ascii") + body_out
                     )
-                    self.server.received.append({
-                        "start": start,
-                        "headers": hdr_map,
-                        "body": first_slice.decode("utf-8", errors="replace"),
-                    })
                     return
                 if path == "/expect-continue" and "100-continue" in hdr_map.get("expect", "").lower():
                     tls.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
                 mode, length = broker_server.parse_framing(headers, is_request=True)
                 body = b""
                 if mode == "length" and length:
-                    body = reader.read_exact(length)
+                    body = _read_exact(reader, length)
                 elif mode == "chunked":
                     chunks = []
                     while True:
@@ -121,8 +134,8 @@ class _UpstreamHandler(socketserver.BaseRequestHandler):
                             while reader.read_line():
                                 pass
                             break
-                        chunks.append(reader.read_exact(size))
-                        reader.read_exact(2)
+                        chunks.append(_read_exact(reader, size))
+                        reader.read_crlf()
                     body = b"".join(chunks)
                 self.server.received.append({
                     "start": start,
@@ -144,6 +157,49 @@ class _UpstreamHandler(socketserver.BaseRequestHandler):
                         + f"{len(c2):x}\r\n".encode("ascii") + c2 + b"\r\n"
                         + b"0\r\n\r\n"
                     )
+                elif path == "/reflect-metadata":
+                    secret = self.server.secret_to_reflect
+                    tls.sendall(
+                        f"HTTP/1.1 200 OK {secret}\r\n"
+                        f"Transfer-Encoding: chunked\r\n"
+                        f"X-Name-{secret}: val-{secret}\r\n"
+                        f"\r\n"
+                        f"4\r\nbody\r\n"
+                        f"0\r\n"
+                        f"X-Trailer: leak-{secret}\r\n"
+                        f"\r\n".encode("ascii")
+                    )
+                elif path == "/gzip-reflect":
+                    secret = self.server.secret_to_reflect
+                    gz = gzip.compress(f"compressed-{secret}".encode("utf-8"))
+                    tls.sendall(
+                        f"HTTP/1.1 200 OK\r\n"
+                        f"Content-Encoding: gzip\r\n"
+                        f"Content-Length: {len(gz)}\r\n"
+                        f"\r\n".encode("ascii") + gz
+                    )
+                elif path == "/identity-reflect":
+                    secret = self.server.secret_to_reflect
+                    payload = f"plain-{secret}".encode("utf-8")
+                    tls.sendall(
+                        f"HTTP/1.1 200 OK\r\n"
+                        f"Content-Encoding: identity\r\n"
+                        f"Content-Length: {len(payload)}\r\n"
+                        f"\r\n".encode("ascii") + payload
+                    )
+                elif path == "/bad-status-superscript":
+                    tls.sendall(b"HTTP/1.1 \xb200 OK\r\nContent-Length: 0\r\n\r\n")
+                    return
+                elif path == "/bad-status-huge":
+                    tls.sendall(b"HTTP/1.1 " + b"2" * 5000 + b" OK\r\nContent-Length: 0\r\n\r\n")
+                    return
+                elif path == "/bad-upstream-header":
+                    tls.sendall(b"HTTP/1.1 200 OK\r\nBad Header: value\r\n\r\n")
+                    return
+                elif path == "/bad-upstream-truncated":
+                    tls.sendall(b"HTTP/1.1 200 OK\r\nX-Partial: value")
+                    tls.close()
+                    return
                 elif path == "/large-chunked-resp":
                     chunk = b"R" * 2048
                     tls.sendall(
@@ -226,13 +282,24 @@ class FactoryBrokerTests(unittest.TestCase):
         self.broker_port = self.broker.server_address[1]
         self.upstream_port = self.upstream.server_address[1]
 
+    def _stop_server(self, server, thread, label, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        stopper = threading.Thread(target=server.shutdown, daemon=True)
+        stopper.start()
+        stopper.join(max(0.0, deadline - time.monotonic()))
+        thread.join(max(0.0, deadline - time.monotonic()))
+        try:
+            server.server_close()
+        except OSError:
+            pass
+        if stopper.is_alive() or thread.is_alive():
+            self.fail(f"{label} server did not shut down within {timeout}s")
+
     def _stop_upstream(self):
-        self.upstream.shutdown()
-        self.upstream.server_close()
+        self._stop_server(self.upstream, self.up_thread, "upstream")
 
     def _stop_broker(self):
-        self.broker.shutdown()
-        self.broker.server_close()
+        self._stop_server(self.broker, self.broker_thread, "broker")
 
     def _patch_upstream(self):
         real_create = socket.create_connection
@@ -368,7 +435,7 @@ class FactoryBrokerTests(unittest.TestCase):
                 start, headers = broker_server.read_http_head(reader)
                 self.assertTrue(start.startswith("HTTP/1.1 200"), start)
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                self.assertEqual(json.loads(reader.read_exact(cl))["ok"], True)
+                self.assertEqual(json.loads(_read_exact(reader, cl))["ok"], True)
 
                 # 2. Keep-alive second request: valid X-Api-Key + chunked SSE reflecting upstream key
                 tls.sendall(
@@ -390,8 +457,8 @@ class FactoryBrokerTests(unittest.TestCase):
                         while reader.read_line():
                             pass
                         break
-                    sse_chunks.append(reader.read_exact(size))
-                    self.assertEqual(reader.read_exact(2), b"\r\n")
+                    sse_chunks.append(_read_exact(reader, size))
+                    reader.read_crlf()
                 sse_body = b"".join(sse_chunks).decode("utf-8")
                 self.assertNotIn(self.upstream_key, sse_body)
                 self.assertIn("*" * len(self.upstream_key), sse_body)
@@ -433,7 +500,7 @@ class FactoryBrokerTests(unittest.TestCase):
                 final_start, headers = broker_server.read_http_head(reader)
                 self.assertTrue(final_start.startswith("HTTP/1.1 200"), final_start)
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                self.assertEqual(json.loads(reader.read_exact(cl))["len"], len(payload))
+                self.assertEqual(json.loads(_read_exact(reader, cl))["len"], len(payload))
 
             # Early final 413 rejection arrives without waiting for client body.
             with self._open_tunnel("api.factory.ai") as tls:
@@ -448,7 +515,7 @@ class FactoryBrokerTests(unittest.TestCase):
                 final_start, headers = broker_server.read_http_head(reader)
                 self.assertTrue(final_start.startswith("HTTP/1.1 413"), final_start)
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                self.assertEqual(reader.read_exact(cl), b"early-rejection")
+                self.assertEqual(_read_exact(reader, cl), b"early-rejection")
 
             # Eager client sends headers+body immediately while upstream ignores Expect and waits for body.
             with self._open_tunnel("api.factory.ai") as tls:
@@ -464,7 +531,7 @@ class FactoryBrokerTests(unittest.TestCase):
                 final_start, headers = broker_server.read_http_head(reader)
                 self.assertTrue(final_start.startswith("HTTP/1.1 200"), final_start)
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                self.assertEqual(json.loads(reader.read_exact(cl))["len"], len(eager))
+                self.assertEqual(json.loads(_read_exact(reader, cl))["len"], len(eager))
 
             # Client sends body after a brief continue wait while upstream waits for body (no deadlock/replay).
             with self._open_tunnel("api.factory.ai") as tls:
@@ -482,7 +549,7 @@ class FactoryBrokerTests(unittest.TestCase):
                 final_start, headers = broker_server.read_http_head(reader)
                 self.assertTrue(final_start.startswith("HTTP/1.1 200"), final_start)
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                self.assertEqual(json.loads(reader.read_exact(cl))["len"], len(delayed))
+                self.assertEqual(json.loads(_read_exact(reader, cl))["len"], len(delayed))
 
             # Eager multi-slice upload where upstream sends 413 after slice 1 and closes:
             # broker forwards 413 (not 502) and never replays request bytes.
@@ -507,7 +574,7 @@ class FactoryBrokerTests(unittest.TestCase):
                     final_start, headers = broker_server.read_http_head(reader)
                     self.assertTrue(final_start.startswith("HTTP/1.1 413"), final_start)
                     cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                    self.assertEqual(reader.read_exact(cl), b"early-after-slice")
+                    self.assertEqual(_read_exact(reader, cl), b"early-after-slice")
 
         self.assertEqual(len(self.upstream.received), 5)
         self.assertEqual(self.upstream.received[0]["body"], "hello-delayed")
@@ -539,7 +606,7 @@ class FactoryBrokerTests(unittest.TestCase):
                 start, headers = broker_server.read_http_head(reader)
                 self.assertTrue(start.startswith("HTTP/1.1 200"), start)
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                self.assertEqual(json.loads(reader.read_exact(cl))["len"], 900)
+                self.assertEqual(json.loads(_read_exact(reader, cl))["len"], 900)
 
             # Multiple chunks each under 1024 bytes but crossing aggregate cap get 413.
             with self._open_tunnel("api.factory.ai") as tls:
@@ -574,8 +641,8 @@ class FactoryBrokerTests(unittest.TestCase):
                         while reader.read_line():
                             pass
                         break
-                    parts.append(reader.read_exact(size))
-                    reader.read_exact(2)
+                    parts.append(_read_exact(reader, size))
+                    reader.read_crlf()
                 self.assertEqual(len(b"".join(parts)), 2048)
 
         # Controlled reader: the relay must forward each source chunk in bounded slices,
@@ -601,10 +668,11 @@ class FactoryBrokerTests(unittest.TestCase):
                 del self.wire[:limit]
                 return data
 
-            def read_exact(self, count):
-                data = bytes(self.wire[:count])
-                del self.wire[:count]
-                return data
+            def read_crlf(self):
+                data = bytes(self.wire[:2])
+                del self.wire[:2]
+                if data != b"\r\n":
+                    raise broker_server.ProtocolError(400, "Malformed chunk terminator")
 
         class RecordingWriter:
             def __init__(self):
@@ -638,7 +706,7 @@ class FactoryBrokerTests(unittest.TestCase):
                 start, headers = broker_server.read_http_head(reader)
                 self.assertTrue(start.startswith("HTTP/1.1 200"), start)
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                self.assertEqual(json.loads(reader.read_exact(cl))["path"], "/close-after-response")
+                self.assertEqual(json.loads(_read_exact(reader, cl))["path"], "/close-after-response")
                 # The upstream closed while idle; the next request must use a fresh connection.
                 tls.sendall(
                     f"POST /v1/after-idle-close HTTP/1.1\r\n"
@@ -649,12 +717,196 @@ class FactoryBrokerTests(unittest.TestCase):
                 start, headers = broker_server.read_http_head(reader)
                 self.assertTrue(start.startswith("HTTP/1.1 200"), start)
                 cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
-                self.assertEqual(json.loads(reader.read_exact(cl))["len"], 4)
+                self.assertEqual(json.loads(_read_exact(reader, cl))["len"], 4)
         # The POST was written exactly once; nothing written before the close was replayed.
         posts = [item for item in self.upstream.received
                  if item["start"].startswith("POST /v1/after-idle-close")]
         self.assertEqual(len(posts), 1)
         self.assertEqual(posts[0]["body"], "body")
+
+    def rejects_compressed_upstream_responses_and_redacts_response_metadata(self):
+        mask = "*" * len(self.upstream_key)
+        with patch.dict(os.environ, {"SSL_CERT_FILE": str(self.up_ca)}), self._patch_upstream():
+            # 1. Client Accept-Encoding is rewritten to identity; status reason, header, and trailer redact secrets.
+            with self._open_tunnel("api.factory.ai") as tls:
+                reader = broker_server.BufferedReader(tls)
+                tls.sendall(
+                    f"GET /reflect-metadata HTTP/1.1\r\n"
+                    f"Host: api.factory.ai\r\n"
+                    f"X-Api-Key: {self.session_token}\r\n"
+                    f"Accept-Encoding: gzip, deflate, br\r\n\r\n".encode("ascii")
+                )
+                start, headers = broker_server.read_http_head(reader)
+                self.assertEqual(start, f"HTTP/1.1 200 OK {mask}")
+                self.assertNotIn(self.upstream_key, start)
+                hdr_map = {k.lower(): v for k, v in headers}
+                self.assertEqual(hdr_map[f"x-name-{mask}"], f"val-{mask}")
+                chunks = []
+                trailers = []
+                while True:
+                    size = int(reader.read_line().split(b";", 1)[0].strip(), 16)
+                    if size == 0:
+                        while True:
+                            line = reader.read_line()
+                            if not line:
+                                break
+                            trailers.append(line.decode("latin-1"))
+                        break
+                    chunks.append(_read_exact(reader, size))
+                    reader.read_crlf()
+                self.assertEqual(b"".join(chunks), b"body")
+                self.assertEqual(trailers, [f"X-Trailer: leak-{mask}"])
+                self.assertNotIn(self.upstream_key, "\n".join(trailers))
+
+            # 2. Upstream gzip response reflecting credential is rejected 502 before forwarding headers or body.
+            with self._open_tunnel("api.factory.ai") as tls:
+                reader = broker_server.BufferedReader(tls)
+                tls.sendall(
+                    f"GET /gzip-reflect HTTP/1.1\r\n"
+                    f"Host: api.factory.ai\r\n"
+                    f"X-Api-Key: {self.session_token}\r\n\r\n".encode("ascii")
+                )
+                start, headers = broker_server.read_http_head(reader)
+                self.assertTrue(start.startswith("HTTP/1.1 502"), start)
+                hdr_map = {k.lower(): v for k, v in headers}
+                self.assertNotIn("content-encoding", hdr_map)
+                cl = int(hdr_map["content-length"])
+                err_body = _read_exact(reader, cl)
+                self.assertIn(b"Content-Encoding", err_body)
+                self.assertNotIn(self.upstream_key.encode("utf-8"), err_body)
+
+            # 3. Explicit Content-Encoding: identity is allowed and still redacted.
+            with self._open_tunnel("api.factory.ai") as tls:
+                reader = broker_server.BufferedReader(tls)
+                tls.sendall(
+                    f"GET /identity-reflect HTTP/1.1\r\n"
+                    f"Host: api.factory.ai\r\n"
+                    f"X-Api-Key: {self.session_token}\r\n\r\n".encode("ascii")
+                )
+                start, headers = broker_server.read_http_head(reader)
+                self.assertTrue(start.startswith("HTTP/1.1 200"), start)
+                cl = int(dict((k.lower(), v) for k, v in headers)["content-length"])
+                body = _read_exact(reader, cl).decode("utf-8")
+                self.assertEqual(body, f"plain-{mask}")
+
+            # 4. Bare LF inside header value (CWE-444 smuggling attempt) is rejected 400 before upstream.
+            received_before = len(self.upstream.received)
+            with self._open_tunnel("api.factory.ai") as tls:
+                reader = broker_server.BufferedReader(tls)
+                tls.sendall(
+                    f"POST /v1/smuggle HTTP/1.1\r\n"
+                    f"Host: api.factory.ai\r\n"
+                    f"X-Api-Key: {self.session_token}\r\n"
+                    f"X-Sneaky: ok\nTransfer-Encoding: chunked\r\n"
+                    f"Content-Length: 0\r\n\r\n".encode("ascii")
+                )
+                start, _ = broker_server.read_http_head(reader)
+                self.assertTrue(start.startswith("HTTP/1.1 400"), start)
+            self.assertEqual(len(self.upstream.received), received_before)
+
+            # 5. Oversized aggregate headers return 431 (distinct from 400 syntax errors).
+            with self._open_tunnel("api.factory.ai") as tls:
+                reader = broker_server.BufferedReader(tls)
+                big_val = "A" * 16384
+                tls.sendall(
+                    (
+                        f"GET /v1/big-headers HTTP/1.1\r\n"
+                        f"Host: api.factory.ai\r\n"
+                        f"X-Api-Key: {self.session_token}\r\n"
+                        + "".join(f"X-Pad-{i}: {big_val}\r\n" for i in range(3))
+                    ).encode("ascii")
+                )
+                time.sleep(0.02)
+                tls.sendall(f"X-Pad-3: {big_val}\r\n".encode("ascii"))
+                start, _ = broker_server.read_http_head(reader)
+                self.assertTrue(start.startswith("HTTP/1.1 431"), start)
+            self.assertEqual(len(self.upstream.received), received_before)
+
+            # 6. Malformed/superscript/giant upstream statuses and malformed/truncated upstream headers return 502.
+            for bad_path in (
+                "/bad-status-superscript",
+                "/bad-status-huge",
+                "/bad-upstream-header",
+                "/bad-upstream-truncated",
+            ):
+                with self.subTest(bad_path=bad_path):
+                    with self._open_tunnel("api.factory.ai") as tls:
+                        reader = broker_server.BufferedReader(tls)
+                        tls.sendall(
+                            f"GET {bad_path} HTTP/1.1\r\n"
+                            f"Host: api.factory.ai\r\n"
+                            f"X-Api-Key: {self.session_token}\r\n\r\n".encode("ascii")
+                        )
+                        start, _ = broker_server.read_http_head(reader)
+                        self.assertTrue(start.startswith("HTTP/1.1 502"), (bad_path, start))
+
+        self.assertEqual(self.upstream.received[0]["headers"]["accept-encoding"], "identity")
+
+    def cleans_remaining_networks_after_timeout_and_reports_scratch_errors(self):
+        # 1. One network-removal timeout must not skip removing remaining owned networks.
+        owner = "a" * 32
+        b = InferenceBroker("img", "fk-up", docker="/bin/false", owner=owner, env={})
+        b._container_attempted = False
+        b._network_attempted = True
+        b.scratch = Path(tempfile.mkdtemp(dir=self.root))
+        rm_attempted = []
+
+        net1, net2 = "1" * 12, "2" * 12
+
+        def fake_run(argv, *args, **kwargs):
+            if argv[1:3] == ["network", "ls"]:
+                return 0, f"{net1}\n{net2}\n" if not rm_attempted else f"{net1}\n"
+            if argv[1:3] == ["network", "rm"]:
+                rm_attempted.append(argv[3])
+                if argv[3] == net1:
+                    raise subprocess.TimeoutExpired(argv, 30)
+                return 0, ""
+            return 0, ""
+
+        with patch.object(broker, "run", side_effect=fake_run):
+            with self.assertRaisesRegex(ValueError, "per-run internal broker network cleanup failed"):
+                b.close()
+        self.assertEqual(rm_attempted, [net1, net2])
+        self.assertFalse(b.scratch.exists())
+
+        # 2. Scratch deletion failure is reported instead of silently leaving ephemeral PKI behind.
+        b2 = InferenceBroker("img", "fk-up", docker="/bin/false", owner=owner, env={})
+        b2._container_attempted = False
+        b2._network_attempted = False
+        b2.scratch = Path(tempfile.mkdtemp(dir=self.root))
+        (b2.scratch / "server.key").write_text("ephemeral")
+        with patch.object(broker.shutil, "rmtree", side_effect=OSError("EACCES")):
+            with self.assertRaisesRegex(ValueError, "scratch cleanup failed"):
+                b2.close()
+        self.assertTrue((b2.scratch / "server.key").exists())
+
+        # 3. Fake broker honors BROKER_READY_FILE and fake inspect requires a registered container.
+        import fake_broker_docker as fb
+        froot = Path(tempfile.mkdtemp(dir=self.root))
+        self.assertEqual(fb.handle_broker_inspect(froot, ["inspect", "missing-target"]), 1)
+        state_dir = froot / "state"
+        state_dir.mkdir()
+        self.assertEqual(
+            fb.handle_broker_create(
+                froot,
+                ["create", "--name", "b-missing-env", "--mount", f"type=bind,source={state_dir},target=/state"],
+            ),
+            0,
+        )
+        self.assertEqual(fb.handle_broker_start(froot, ["start", "b-missing-env"]), 1)
+        self.assertEqual(
+            fb.handle_broker_create(
+                froot,
+                [
+                    "create", "--name", "b-mismatch",
+                    "--env", "BROKER_READY_FILE=/other/ready",
+                    "--mount", f"type=bind,source={state_dir},target=/state",
+                ],
+            ),
+            0,
+        )
+        self.assertEqual(fb.handle_broker_start(froot, ["start", "b-mismatch"]), 1)
+        self.assertEqual(fb.handle_broker_inspect(froot, ["inspect", "b-mismatch"]), 0)
 
     def enforces_host_isolation_network_policy_bind_host_and_connection_limit(self):
         # _verify_isolated_network rejects ordinary --internal bridges, IPv6, and host gateways.
@@ -683,7 +935,7 @@ class FactoryBrokerTests(unittest.TestCase):
             ALLOWLIST, self.session_token, self.upstream_key,
         )
         small.conn_slots = threading.BoundedSemaphore(1)
-        t = threading.Thread(target=small.serve_forever, daemon=True)
+        t = threading.Thread(target=small.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         t.start()
         try:
             port = small.server_address[1]
@@ -696,8 +948,7 @@ class FactoryBrokerTests(unittest.TestCase):
                     resp = second.recv(512)
                     self.assertTrue(resp.startswith(b"HTTP/1.1 503"), resp)
         finally:
-            small.shutdown()
-            small.server_close()
+            self._stop_server(small, t, "one-slot broker")
 
         # Moving BROKER_ALIAS / BROKER_PORT updates worker args, broker create, and readiness together,
         # and worker_args() neutralizes lowercase no_proxy and alternate Docker proxy variables.
@@ -847,12 +1098,23 @@ class FactoryBrokerTests(unittest.TestCase):
             self.assertEqual(set(list_filters), {f"label=crust.factory.run={'d' * 32}"})
 
         # Case 4: verify_topology() surfaces sanitized cleanup failure alongside a failed probe.
+        def fake_verify_run(argv, *args, **kwargs):
+            if argv[1:3] == ["network", "create"]:
+                return (0, "netid1234567\n")
+            if "--name" in argv and argv[argv.index("--name") + 1].startswith("crust-factory-egress-target-"):
+                return (0, "abcdef123456\n")
+            if len(argv) >= 2 and argv[1] == "inspect":
+                return (0, "172.17.0.99\n")
+            if "--name" in argv and argv[argv.index("--name") + 1].startswith("crust-factory-egress-control-"):
+                return (0, "egress-control: ok\n")
+            return (1, "probe failed")
+
         with (
             patch.object(broker, "_host_probe_ips", return_value=["172.17.0.1"]),
             patch.object(InferenceBroker, "start", return_value=None),
             patch.object(InferenceBroker, "worker_env_overlay", return_value={"FACTORY_API_KEY": "fk-session-test"}),
             patch.object(InferenceBroker, "worker_args", return_value=[]),
-            patch.object(broker, "run", return_value=(1, "probe failed")),
+            patch.object(broker, "run", side_effect=fake_verify_run),
             patch.object(InferenceBroker, "close", side_effect=ValueError("per-run internal broker network remains after cleanup")),
         ):
             with self.assertRaises(ValueError) as ctx:
@@ -863,11 +1125,185 @@ class FactoryBrokerTests(unittest.TestCase):
             self.assertNotIn("fk-probe-upstream-", msg)
             self.assertNotIn("fk-session-", msg)
 
+    def rejects_malformed_decimal_fields_and_non_ascii_auth_cleanly(self):
+        # Non-ASCII superscript digit and 5,000-digit CONNECT ports return HTTP 400 (never ValueError).
+        for bad_port in (b"\xb2", b"4" * 5000):
+            with socket.create_connection(("127.0.0.1", self.broker_port), timeout=5.0) as sock:
+                sock.settimeout(5.0)
+                sock.sendall(b"CONNECT api.factory.ai:" + bad_port + b" HTTP/1.1\r\nHost: api.factory.ai\r\n\r\n")
+                resp = sock.recv(512)
+                self.assertTrue(resp.startswith(b"HTTP/1.1 400"), resp)
+
+        # Non-ASCII digit and 5,000-digit Content-Length inside tunnel return HTTP 400 cleanly.
+        # Non-ASCII Authorization header returns HTTP 403 before any upstream connection.
+        with self._patch_upstream():
+            for bad_cl in (b"\xb2", b"9" * 5000):
+                with self._open_tunnel("api.factory.ai") as tls:
+                    reader = broker_server.BufferedReader(tls)
+                    tls.sendall(
+                        b"POST /v1/bad-cl HTTP/1.1\r\n"
+                        b"Host: api.factory.ai\r\n"
+                        + f"X-Api-Key: {self.session_token}\r\n".encode("ascii")
+                        + b"Content-Length: " + bad_cl + b"\r\n\r\n"
+                    )
+                    start, _ = broker_server.read_http_head(reader)
+                    self.assertTrue(start.startswith("HTTP/1.1 400"), start)
+
+            with self._open_tunnel("api.factory.ai") as tls:
+                reader = broker_server.BufferedReader(tls)
+                tls.sendall(
+                    b"GET /v1/non-ascii-auth HTTP/1.1\r\n"
+                    b"Host: api.factory.ai\r\n"
+                    b"Authorization: Bearer \xe9\xe9\r\n\r\n"
+                )
+                start, _ = broker_server.read_http_head(reader)
+                self.assertTrue(start.startswith("HTTP/1.1 403"), start)
+        self.assertEqual(self.upstream.received, [])
+
+    def completes_readiness_probe_when_connect_response_is_split_across_reads(self):
+        server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        server_ctx.load_cert_chain(certfile=str(self.broker_cert), keyfile=str(self.broker_key))
+
+        def run_probe_against_split_server(first_frags, second_frags, egress_target=None):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(4)
+            srv.settimeout(0.1)
+            port = srv.getsockname()[1]
+            if egress_target is None:
+                # Bind after srv so the closed egress port is guaranteed distinct from the listener port.
+                closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                closed_sock.bind(("127.0.0.1", 0))
+                closed_port = closed_sock.getsockname()[1]
+                closed_sock.close()
+                egress_target = f"127.0.0.1:{closed_port}"
+            stop = threading.Event()
+            errors = []
+
+            def serve():
+                handled = 0
+                deadline = time.monotonic() + 10.0
+                try:
+                    while handled < 2 and not stop.is_set() and time.monotonic() < deadline:
+                        try:
+                            conn, _ = srv.accept()
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+                        handled += 1
+                        with conn:
+                            conn.settimeout(5.0)
+                            req = b""
+                            while b"\r\n\r\n" not in req:
+                                chunk = conn.recv(256)
+                                if not chunk:
+                                    break
+                                req += chunk
+                            if b"CONNECT example.com:443" in req:
+                                for frag in first_frags:
+                                    conn.sendall(frag)
+                                    time.sleep(0.01)
+                            else:
+                                for frag in second_frags:
+                                    conn.sendall(frag)
+                                    time.sleep(0.01)
+                                with server_ctx.wrap_socket(conn, server_side=True) as tls:
+                                    tls.settimeout(2.0)
+                                    try:
+                                        tls.recv(16)
+                                    except OSError:
+                                        pass
+                except BaseException as exc:
+                    errors.append(exc)
+                finally:
+                    try:
+                        srv.close()
+                    except OSError:
+                        pass
+
+            worker = threading.Thread(target=serve, daemon=True)
+            worker.start()
+            env = {
+                **os.environ,
+                "FACTORY_API_KEY": f"{broker.SESSION_TOKEN_PREFIX}probe1234",
+                "NODE_EXTRA_CA_CERTS": str(self.broker_ca),
+                "HTTPS_PROXY": f"http://127.0.0.1:{port}",
+                "PROBE_EGRESS_TARGET": egress_target,
+                "PROBE_HOST_TARGETS": "",
+            }
+            try:
+                res = subprocess.run(
+                    [sys.executable, "-B", "-c", broker.PROBE_SCRIPT],
+                    env=env, capture_output=True, text=True, timeout=15,
+                )
+            finally:
+                stop.set()
+                try:
+                    srv.close()
+                except OSError:
+                    pass
+                worker.join(timeout=5.0)
+            self.assertFalse(worker.is_alive(), "split-response fixture thread remained blocked after probe exit")
+            self.assertEqual(errors, [])
+            return res
+
+        # 1. Split 403 and split 200 (after status line, before terminating CRLFCRLF) succeed cleanly.
+        res = run_probe_against_split_server(
+            (b"HTTP/1.1 ", b"403 Forbidden\r\n", b"Content-Length: 4\r\n\r\n", b"deny"),
+            (b"HTTP/1.1 200", b" Connection", b" Established\r\n", b"X-Proxy: ok\r\n", b"\r\n"),
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("broker-isolation: ok", res.stdout)
+
+        # 2. Early probe exit before the second connection still terminates the bounded listener cleanly.
+        early = run_probe_against_split_server(
+            (b"HTTP/1.1 500 Internal Error\r\n\r\n",),
+            (b"HTTP/1.1 200 Connection Established\r\n\r\n",),
+        )
+        self.assertEqual(early.returncode, 5)
+
+        # 3. Reachable PROBE_EGRESS_TARGET fails the probe with exit 4 (unrestricted network regression).
+        live_target = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        live_target.bind(("127.0.0.1", 0))
+        live_target.listen(4)
+        self.addCleanup(live_target.close)
+        unrestricted = run_probe_against_split_server(
+            (b"HTTP/1.1 403 Forbidden\r\n\r\n",),
+            (b"HTTP/1.1 200 Connection Established\r\n\r\n",),
+            f"127.0.0.1:{live_target.getsockname()[1]}",
+        )
+        self.assertEqual(unrestricted.returncode, 4)
+
+    def fails_bounded_server_teardown_promptly_when_serving_thread_stalls(self):
+        release = threading.Event()
+
+        class StalledServer:
+            def shutdown(self):
+                release.wait(timeout=5.0)
+
+            def server_close(self):
+                pass
+
+        stalled = threading.Thread(target=release.wait, kwargs={"timeout": 5.0}, daemon=True)
+        stalled.start()
+        started = time.monotonic()
+        try:
+            with self.assertRaisesRegex(AssertionError, "stalled-fixture server did not shut down"):
+                self._stop_server(StalledServer(), stalled, "stalled-fixture", timeout=0.15)
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 1.0)
+        finally:
+            release.set()
+            stalled.join(timeout=2.0)
+
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(
         FactoryBrokerTests(name) for name in dir(FactoryBrokerTests)
-        if name.startswith(("mints_", "rejects_", "completes_", "swaps_", "relays_", "enforces_", "cleans_", "reconnects_"))
+        if name.startswith(("mints_", "rejects_", "completes_", "swaps_", "relays_", "enforces_", "cleans_", "reconnects_", "fails_"))
     )
 
 

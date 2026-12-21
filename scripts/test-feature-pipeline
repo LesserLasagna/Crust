@@ -216,7 +216,21 @@ PY_WIP
 
     case "$action" in
       view)
-        cat "$labels_file"
+        wants_json=0
+        wants_jq=0
+        while [ "$#" -gt 0 ]; do
+          case "$1" in
+            --json) wants_json=1; shift 2 ;;
+            --jq) wants_jq=1; shift 2 ;;
+            --repo) shift 2 ;;
+            *) shift ;;
+          esac
+        done
+        if [ "$wants_json" -eq 1 ] && [ "$wants_jq" -eq 0 ]; then
+          printf '{"number":%s,"title":"Test issue","body":"","labels":[]}\n' "$issue"
+        else
+          cat "$labels_file"
+        fi
         ;;
       edit)
         add_csv="" remove_csv=""

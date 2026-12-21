@@ -1,9 +1,9 @@
 """Per-run inference broker lifecycle, ephemeral PKI, and topology verification."""
 
+import ipaddress
 import json
 import os
 from pathlib import Path
-import re
 import secrets
 import shutil
 import socket
@@ -25,28 +25,100 @@ ALLOWLIST = (
 )
 BROKER_ALIAS = "factory-broker"
 BROKER_PORT = 3128
+SESSION_TOKEN_PREFIX = "fk-session-"
 CA_MOUNT_TARGET = "/run/factory-broker/ca.pem"
+BROKER_SCRIPT_TARGET = "/opt/broker/broker_server.py"
+BROKER_CERT_TARGET = "/run/factory-broker/server.pem"
+BROKER_KEY_TARGET = "/run/factory-broker/server.key"
 STATE_MOUNT_TARGET = "/run/factory-broker-state"
 READY_MARKER = "ready"
 READY_TIMEOUT_SECONDS = 15.0
 
-PROBE_SCRIPT = """import os, socket, ssl, sys, urllib.parse
+EGRESS_TARGET_PORT = 18080
+EGRESS_TARGET_ENV = "PROBE_EGRESS_TARGET"
+EGRESS_TARGET_SCRIPT = f"""import socket
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(('0.0.0.0', {EGRESS_TARGET_PORT}))
+srv.listen(8)
+while True:
+    conn, _ = srv.accept()
+    conn.close()
+"""
+
+EGRESS_CONTROL_SCRIPT = f"""import os, socket, time
+target = os.environ[{EGRESS_TARGET_ENV!r}]
+ip, port = target.rsplit(':', 1)
+port = int(port)
+deadline = time.monotonic() + 5.0
+last_err = None
+while time.monotonic() < deadline:
+    try:
+        sock = socket.create_connection((ip, port), timeout=1.0)
+        sock.close()
+        print('egress-control: ok')
+        raise SystemExit(0)
+    except OSError as err:
+        last_err = err
+        time.sleep(0.05)
+raise SystemExit(f'egress-control failed: {{last_err}}')
+"""
+
+CONNECT_PROBE_HELPERS = """def read_head(sock, allow_trailing=False):
+    limit = 8192
+    buf = bytearray()
+    while b'\\r\\n\\r\\n' not in buf:
+        if len(buf) >= limit:
+            return b''
+        chunk = sock.recv(min(512, limit - len(buf)))
+        if not chunk:
+            return b''
+        buf.extend(chunk)
+    end = buf.index(b'\\r\\n\\r\\n') + 4
+    if not allow_trailing and len(buf) > end:
+        return b''
+    return bytes(buf[:end])
+
+def verify_broker_connect(broker_host, broker_port, ca_path):
+    allow_host = """ + repr(ALLOWLIST[0]) + """
+    sock = socket.create_connection((broker_host, broker_port), timeout=5.0)
+    sock.settimeout(5.0)
+    sock.sendall(b'CONNECT example.com:443 HTTP/1.1\\r\\nHost: example.com:443\\r\\n\\r\\n')
+    resp = read_head(sock, allow_trailing=True)
+    sock.close()
+    if not resp.startswith((b'HTTP/1.1 403', b'HTTP/1.0 403')):
+        sys.exit(5)
+    sock = socket.create_connection((broker_host, broker_port), timeout=5.0)
+    sock.settimeout(5.0)
+    sock.sendall(f'CONNECT {allow_host}:443 HTTP/1.1\\r\\nHost: {allow_host}:443\\r\\n\\r\\n'.encode('ascii'))
+    resp = read_head(sock)
+    if not resp.startswith((b'HTTP/1.1 200', b'HTTP/1.0 200')):
+        sock.close()
+        sys.exit(6)
+    ctx = ssl.create_default_context(cafile=ca_path)
+    tls = ctx.wrap_socket(sock, server_hostname=allow_host)
+    tls.close()
+"""
+
+PROBE_SCRIPT = "import errno, os, socket, ssl, sys, urllib.parse\n" + CONNECT_PROBE_HELPERS + f"""
 token = os.environ.get('FACTORY_API_KEY', '')
-if not token.startswith('fk-session-'):
+if not token.startswith({SESSION_TOKEN_PREFIX!r}):
     sys.exit(2)
 ca = os.environ.get('NODE_EXTRA_CA_CERTS', '')
-if not ca or not os.path.isfile(ca) or os.path.exists('/run/factory-broker/server.key'):
+if not ca or not os.path.isfile(ca) or os.path.exists({BROKER_KEY_TARGET!r}):
     sys.exit(3)
 proxy = urllib.parse.urlparse(os.environ['HTTPS_PROXY'])
-broker_host = proxy.hostname
-broker_port = proxy.port
-allow_host = os.environ['PROBE_ALLOW_HOST']
+egress = os.environ.get({EGRESS_TARGET_ENV!r}, '')
+if not egress or ':' not in egress:
+    sys.exit(4)
+egress_ip, egress_port = egress.rsplit(':', 1)
 try:
-    sock = socket.create_connection(('192.0.2.1', 443), timeout=1.0)
+    sock = socket.create_connection((egress_ip, int(egress_port)), timeout=1.0)
     sock.close()
     sys.exit(4)
-except OSError:
-    pass
+except OSError as exc:
+    if exc.errno not in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ECONNREFUSED):
+        sys.exit(4)
 for item in os.environ.get('PROBE_HOST_TARGETS', '').split(','):
     if not item:
         continue
@@ -57,23 +129,7 @@ for item in os.environ.get('PROBE_HOST_TARGETS', '').split(','):
         sys.exit(7)
     except OSError:
         pass
-sock = socket.create_connection((broker_host, broker_port), timeout=5.0)
-sock.settimeout(5.0)
-sock.sendall(b'CONNECT example.com:443 HTTP/1.1\\r\\nHost: example.com:443\\r\\n\\r\\n')
-resp = sock.recv(512)
-sock.close()
-if not resp.startswith((b'HTTP/1.1 403', b'HTTP/1.0 403')):
-    sys.exit(5)
-sock = socket.create_connection((broker_host, broker_port), timeout=5.0)
-sock.settimeout(5.0)
-sock.sendall(f'CONNECT {allow_host}:443 HTTP/1.1\\r\\nHost: {allow_host}:443\\r\\n\\r\\n'.encode('ascii'))
-resp = sock.recv(512)
-if not resp.startswith((b'HTTP/1.1 200', b'HTTP/1.0 200')):
-    sock.close()
-    sys.exit(6)
-ctx = ssl.create_default_context(cafile=ca)
-tls = ctx.wrap_socket(sock, server_hostname=allow_host)
-tls.close()
+verify_broker_connect(proxy.hostname, proxy.port, ca)
 print('broker-isolation: ok')
 """
 
@@ -227,7 +283,7 @@ class InferenceBroker:
         self.budget = budget
         self.network = f"crust-factory-net-{self.owner}"
         self.container = f"crust-factory-broker-{self.owner}"
-        self.session_token = f"fk-session-{secrets.token_hex(24)}"
+        self.session_token = f"{SESSION_TOKEN_PREFIX}{secrets.token_hex(24)}"
         self.proxy_url = f"http://{BROKER_ALIAS}:{BROKER_PORT}"
         self.scratch = None
         self.ca_cert = None
@@ -305,14 +361,14 @@ class InferenceBroker:
             "--env", f"BROKER_ALLOWLIST={','.join(ALLOWLIST)}",
             "--env", f"BROKER_BIND_HOST={BROKER_ALIAS}",
             "--env", f"BROKER_PORT={BROKER_PORT}",
-            "--env", "BROKER_CERT=/run/factory-broker/server.pem",
-            "--env", "BROKER_KEY=/run/factory-broker/server.key",
+            "--env", f"BROKER_CERT={BROKER_CERT_TARGET}",
+            "--env", f"BROKER_KEY={BROKER_KEY_TARGET}",
             "--env", f"BROKER_READY_FILE={STATE_MOUNT_TARGET}/{READY_MARKER}",
-            "--mount", f"type=bind,source={BROKER_SCRIPT.resolve()},target=/opt/broker/broker_server.py,readonly",
-            "--mount", f"type=bind,source={self.server_cert},target=/run/factory-broker/server.pem,readonly",
-            "--mount", f"type=bind,source={self.server_key},target=/run/factory-broker/server.key,readonly",
+            "--mount", f"type=bind,source={BROKER_SCRIPT.resolve()},target={BROKER_SCRIPT_TARGET},readonly",
+            "--mount", f"type=bind,source={self.server_cert},target={BROKER_CERT_TARGET},readonly",
+            "--mount", f"type=bind,source={self.server_key},target={BROKER_KEY_TARGET},readonly",
             "--mount", f"type=bind,source={self.state_dir},target={STATE_MOUNT_TARGET}",
-            "--entrypoint", "python3", self.image, "-B", "/opt/broker/broker_server.py",
+            "--entrypoint", "python3", self.image, "-B", BROKER_SCRIPT_TARGET,
         ]
         code, _ = run(create_argv, env=broker_env, timeout=30, budget=self.budget)
         if code:
@@ -343,7 +399,7 @@ class InferenceBroker:
             time.sleep(0.05)
 
     def close(self):
-        from .quality import remove_owned_containers
+        from .quality import reconcile_owned_resources, remove_owned_containers
         errors = []
         if self._container_attempted:
             try:
@@ -352,41 +408,35 @@ class InferenceBroker:
             except (ValueError, OSError, subprocess.TimeoutExpired) as err:
                 errors.append(str(err))
         if self._network_attempted:
-            try:
-                net_label = f"label=crust.factory.run={self.owner}"
-                code, listed = run(
-                    [self.docker, "network", "ls", "-q", "--filter", net_label],
-                    env=self.env, timeout=15,
-                )
-                net_ids = listed.split()
-                if code or len(net_ids) > 100 or any(not re.fullmatch(r"[a-f0-9]{12,64}", nid) for nid in net_ids):
-                    errors.append("per-run internal broker network inspection failed")
-                else:
-                    net_failed = False
-                    for net_id in net_ids:
-                        rm_code, _ = run(
-                            [self.docker, "network", "rm", net_id],
-                            env=self.env, timeout=30,
-                        )
+            def remove_networks(net_ids):
+                failed = False
+                for net_id in net_ids:
+                    try:
+                        rm_code, _ = run([self.docker, "network", "rm", net_id], env=self.env, timeout=30)
                         if rm_code:
-                            net_failed = True
-                    if net_failed:
-                        errors.append("per-run internal broker network cleanup failed")
-                    elif net_ids:
-                        rb_code, remaining = run(
-                            [self.docker, "network", "ls", "-q", "--filter", net_label],
-                            env=self.env, timeout=15,
-                        )
-                        if rb_code or remaining.strip():
-                            errors.append("per-run internal broker network remains after cleanup")
-                        else:
-                            self._network_attempted = False
-                    else:
-                        self._network_attempted = False
+                            failed = True
+                    except (OSError, subprocess.TimeoutExpired):
+                        failed = True
+                return failed
+            try:
+                reconcile_owned_resources(
+                    self.owner,
+                    lambda label: run([self.docker, "network", "ls", "-q", "--filter", label],
+                                      env=self.env, timeout=15),
+                    remove_networks,
+                    invalid_owner_error="invalid owned-network cleanup identity",
+                    readback_error="per-run internal broker network inspection failed",
+                    remove_error="per-run internal broker network cleanup failed",
+                    remaining_error="per-run internal broker network remains after cleanup",
+                )
+                self._network_attempted = False
             except (OSError, ValueError, subprocess.TimeoutExpired) as err:
                 errors.append(str(err))
         if self.scratch and self.scratch.exists():
-            shutil.rmtree(self.scratch, ignore_errors=True)
+            try:
+                shutil.rmtree(self.scratch)
+            except OSError:
+                errors.append("per-run inference broker scratch cleanup failed")
         if errors:
             raise ValueError("; ".join(errors))
 
@@ -431,12 +481,62 @@ def verify_topology(image, docker, budget=None, env=None):
             f"{ip}:{host_port}" for ip in _host_probe_ips(docker, clean_env, budget=budget)
         )
         broker.start()
+        # Use a dedicated user-defined non-internal bridge so default-bridge icc=false does not block the control.
+        egress_net = f"crust-factory-egress-net-{owner}"
+        net_code, _ = run(
+            [docker, "network", "create", "--label", f"crust.factory.run={owner}", egress_net],
+            env=clean_env, timeout=15, budget=budget,
+        )
+        if net_code != 0:
+            raise ValueError("controlled external-egress network creation failed")
+        target_name = f"crust-factory-egress-target-{owner}"
+        target_argv = [
+            docker, "run", "-d", "--pull", "never",
+            "--name", target_name,
+            "--network", egress_net,
+            "--label", f"crust.factory.run={owner}",
+            *container_sandbox_args(32, "64m", 1, "/tmp:rw,nosuid,nodev,size=16m,mode=1777"),
+            "--entrypoint", "python3", image, "-B", "-c", EGRESS_TARGET_SCRIPT,
+        ]
+        target_code, _ = run(target_argv, env=clean_env, timeout=30, budget=budget)
+        if target_code != 0:
+            raise ValueError("controlled external-egress target failed to start")
+        inspect_code, target_ip_raw = run(
+            [docker, "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", target_name],
+            env=clean_env, timeout=15, budget=budget,
+        )
+        target_ip = target_ip_raw.strip()
+        try:
+            ipaddress.ip_address(target_ip)
+        except ValueError:
+            target_ip = ""
+        if inspect_code != 0 or not target_ip:
+            raise ValueError("controlled external-egress target address inspection failed")
+        egress_env_args = ["--env", f"{EGRESS_TARGET_ENV}={target_ip}:{EGRESS_TARGET_PORT}"]
+
+        def assert_egress_control(phase):
+            control_argv = [
+                docker, "run", "--rm", "--pull", "never",
+                "--name", f"crust-factory-egress-control-{phase}-{owner}",
+                "--network", egress_net,
+                "--label", f"crust.factory.run={owner}",
+                *container_sandbox_args(64, "128m", 1, "/tmp:rw,nosuid,nodev,size=32m,mode=1777"),
+                *egress_env_args,
+                "--entrypoint", "python3", image, "-B", "-c", EGRESS_CONTROL_SCRIPT,
+            ]
+            ctrl_code, ctrl_output = run(control_argv, env=clean_env, timeout=30, budget=budget)
+            if ctrl_code != 0 or "egress-control: ok" not in ctrl_output.splitlines():
+                raise ValueError(
+                    f"controlled external-egress reachability control ({phase}) failed outside worker network"
+                )
+
+        assert_egress_control("pre")
         probe_env = {**clean_env, **broker.worker_env_overlay()}
         argv = [
             docker, "run", "--rm", "--pull", "never",
             "--name", probe_name,
             *container_sandbox_args(128, "256m", 1, "/tmp:rw,nosuid,nodev,size=64m,mode=1777"),
-            "--env", f"PROBE_ALLOW_HOST={ALLOWLIST[0]}",
+            *egress_env_args,
             "--env", f"PROBE_HOST_TARGETS={host_targets}",
             *broker.worker_args(),
             "--entrypoint", "python3", image, "-B", "-c", PROBE_SCRIPT,
@@ -446,6 +546,8 @@ def verify_topology(image, docker, budget=None, env=None):
             raise ValueError("probe output contained synthetic upstream sentinel")
         if code != 0 or "broker-isolation: ok" not in output.splitlines():
             raise ValueError("worker inference isolation topology probe failed")
+        # Confirm target stayed alive and accepting connections throughout the negative worker check.
+        assert_egress_control("post")
         passed = True
     except (ValueError, OSError, subprocess.TimeoutExpired) as err:
         probe_error = err

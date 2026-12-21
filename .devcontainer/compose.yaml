@@ -20,7 +20,7 @@
 name: crust
 
 x-image: &image
-  image: ${RDC_IMAGE:-ghcr.io/lesserlasagna/rust-devcontainer@sha256:d4b21af89652e5c9159d38c82bede1ab7640d4fb7d475b76ffb0a99cf0478d8b}
+  image: ${RDC_IMAGE:-ghcr.io/lesserlasagna/rust-devcontainer@sha256:d56c473f846547fe697b25c3f5e59bc23476f2bc7ad40e73b5b99e1177eb9bd4}
   pull_policy: missing
 
 x-hardening: &hardening
@@ -82,8 +82,8 @@ services:
       <<: *env
       HOME: /tmp
       CARGO_NET_OFFLINE: "true"
-      # 1 when the tree is an export (hooks, CI): the gate then rebuilds the
-      # workspace's own crates, never trusting a build of another tree.
+      # Exports (hooks, CI) also rebuild workspace crates in fast check mode.
+      # All gates lock; full gates always rebuild, including ordinary checkouts.
       GATE_SNAPSHOT: ${GATE_SNAPSHOT:-0}
       GATE_KEEP_GOING: ${GATE_KEEP_GOING:-0}
       GATE_REPORTS_DIR: /reports
@@ -125,6 +125,39 @@ services:
       - lsp-target:/cache/target
     entrypoint: ["mcp-language-server"]
     command: ["--workspace", "${RDC_LSP_ROOT:-/workspace}", "--lsp", "rust-analyzer"]
+
+  # Optional Playwright sidecar for WebAssembly runtime smoke checks.
+  # Keeps rust-devcontainer single-image; only starts with `--profile e2e`.
+  e2e:
+    image: ${E2E_IMAGE:-mcr.microsoft.com/playwright:v1.52.0-noble}
+    pull_policy: missing
+    profiles: [e2e]
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    init: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    network_mode: none
+    pids_limit: ${E2E_PIDS_LIMIT:-1024}
+    mem_limit: ${E2E_MEM_LIMIT:-4g}
+    cpus: ${E2E_CPUS:-2}
+    shm_size: "1g"
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=1g,mode=1777
+    working_dir: /workspace
+    environment:
+      HOME: /tmp
+      EXPECTED_RELEASE_TAG: ${EXPECTED_RELEASE_TAG:-}
+    volumes:
+      - type: bind
+        source: ${RDC_TREE:-..}
+        target: /workspace
+        read_only: true
+      - type: bind
+        source: ${RDC_REPORTS:-../.reports}/wasm-dist
+        target: /reports/wasm-dist
+        read_only: true
+    command: ["node", "/workspace/scripts/e2e-wasm-smoke.mjs", "/reports/wasm-dist"]
 
 volumes:
   # The factory gate names fresh per-run volumes so one candidate's build

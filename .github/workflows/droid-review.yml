@@ -74,17 +74,17 @@ jobs:
         run: |
           set -euo pipefail
           if [ -x .reports/review-base/scripts/patch-droid-retarget ]; then
-            .reports/review-base/scripts/patch-droid-retarget .reports/droid-action
+            python3 -I .reports/review-base/scripts/patch-droid-retarget .reports/droid-action
           else
             # Bootstrap only until the base branch carries scripts/patch-droid-retarget;
             # verify the exact trusted digest before executing it.
-            expected="dc81f663b9c18e6eb0cee4f4b143a7c822b6b82fe49faa8e99a8fdecae3c9bee"
+            expected="313f4d3d4fa644faf0893f9bfc013221033303cf9918bbd4092767c2866bf9c0"
             actual="$(sha256sum scripts/patch-droid-retarget | awk '{print $1}')"
             if [ "$actual" != "$expected" ]; then
               echo "::error::Refusing unverified PR-controlled patch-droid-retarget during bootstrap"
               exit 1
             fi
-            scripts/patch-droid-retarget .reports/droid-action
+            python3 -I scripts/patch-droid-retarget .reports/droid-action
           fi
       - name: Run Droid Auto Review
         if: steps.key.outputs.present == 'true'
@@ -95,4 +95,5 @@ jobs:
           automatic_review: true
           review_auto_triggers: opened,edited,reopened,synchronize,ready_for_review
           automatic_security_review: true
+          review_validator_max_turns: '100'
           allowed_bots: factory-droid

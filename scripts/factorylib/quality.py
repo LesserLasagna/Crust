@@ -54,8 +54,8 @@ def validate_volume_selection(owners=None, volumes=None):
     return owner_set, volume_set
 
 
-def orphaned_factory_volumes(docker, budget=None, env=None, owners=None, volumes=None):
-    """Sorted list of local per-run factory cache volumes no existing container references."""
+def _discover_orphaned_volumes(docker, budget=None, env=None, owners=None, volumes=None):
+    """Return (sorted local orphan names, set of non-local/Swarm volume names)."""
     owner_set, volume_set = validate_volume_selection(owners=owners, volumes=volumes)
     code, output = run(
         [docker, "volume", "ls", "--format", "{{json .}}"],
@@ -64,6 +64,7 @@ def orphaned_factory_volumes(docker, budget=None, env=None, owners=None, volumes
     if code:
         raise ValueError("factory cache volume listing failed")
     candidates = set()
+    swarm_names = set()
     for line in output.splitlines():
         line = line.strip()
         if not line:
@@ -74,12 +75,12 @@ def orphaned_factory_volumes(docker, budget=None, env=None, owners=None, volumes
             raise ValueError("factory cache volume listing is malformed") from None
         if not isinstance(record, dict) or not isinstance(record.get("Name"), str):
             raise ValueError("factory cache volume listing is malformed")
-        # Exclude Swarm cluster volumes: local `docker ps` cannot see remote-node mounts.
-        if record.get("Scope") != "local":
-            continue
-        if record.get("Availability") not in (None, "", "N/A"):
-            continue
         name = record["Name"]
+        # Exclude Swarm cluster volumes: local `docker ps` cannot see remote-node mounts,
+        # and `docker volume rm` cannot restrict deletion to local scope if names collide.
+        if record.get("Scope") != "local" or record.get("Availability") not in (None, "", "N/A"):
+            swarm_names.add(name)
+            continue
         match = FACTORY_VOLUME_PATTERN.fullmatch(name)
         if not match or name in candidates:
             continue
@@ -95,16 +96,27 @@ def orphaned_factory_volumes(docker, budget=None, env=None, owners=None, volumes
             raise ValueError(f"cannot verify usage of factory cache volume {name}")
         if not users.split():
             orphans.append(name)
+    return orphans, swarm_names
+
+
+def orphaned_factory_volumes(docker, budget=None, env=None, owners=None, volumes=None):
+    """Sorted list of local per-run factory cache volumes no existing container references."""
+    orphans, _ = _discover_orphaned_volumes(docker, budget=budget, env=env, owners=owners, volumes=volumes)
     return orphans
 
 
 def remove_orphaned_volumes(docker, env=None, owners=None, volumes=None):
     """Remove selected unused local per-run factory cache volumes; return (removed, failed)."""
-    orphans = orphaned_factory_volumes(docker, env=env, owners=owners, volumes=volumes)
+    orphans, swarm_names = _discover_orphaned_volumes(docker, env=env, owners=owners, volumes=volumes)
     removed = []
     failed = []
     for name in orphans:
-        # Omit --force so Docker keeps in-use protection and never touches same-named cluster volumes.
+        if name in swarm_names:
+            # Fail closed: `docker volume rm` has no --scope local flag and can fall
+            # through to deleting a same-named unused Swarm cluster volume under races.
+            failed.append(name)
+            continue
+        # Omit --force so Docker keeps in-use protection.
         code, _ = run([docker, "volume", "rm", name], timeout=60, env=env)
         if code == 0:
             removed.append(name)
@@ -158,22 +170,35 @@ def release_abandoned_fetch_leases(docker, owners, env=None):
     return released, failed
 
 
-def remove_owned_containers(docker, owner, env=None):
+def reconcile_owned_resources(owner, list_resources, remove_resources, *,
+                              invalid_owner_error, readback_error,
+                              remove_error, remaining_error):
     if not re.fullmatch(OWNER_HEX_PATTERN, owner):
-        raise ValueError("invalid owned-container cleanup identity")
+        raise ValueError(invalid_owner_error)
     label = f"label=crust.factory.run={owner}"
-    code, output = run([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)
+    code, output = list_resources(label)
     ids = output.split()
     if code or len(ids) > 100 or any(not re.fullmatch(r"[a-f0-9]{12,64}", value) for value in ids):
-        raise ValueError("owned build-container cleanup readback failed")
+        raise ValueError(readback_error)
     if not ids:
         return
-    code, _ = run([docker, "rm", "--force", *ids], env=env, timeout=15)
-    if code:
-        raise ValueError("owned build-container cleanup failed")
-    code, output = run([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)
+    if remove_resources(ids):
+        raise ValueError(remove_error)
+    code, output = list_resources(label)
     if code or output.strip():
-        raise ValueError("owned build containers remain after cleanup")
+        raise ValueError(remaining_error)
+
+
+def remove_owned_containers(docker, owner, env=None):
+    reconcile_owned_resources(
+        owner,
+        lambda label: run([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15),
+        lambda ids: run([docker, "rm", "--force", *ids], env=env, timeout=15)[0] != 0,
+        invalid_owner_error="invalid owned-container cleanup identity",
+        readback_error="owned build-container cleanup readback failed",
+        remove_error="owned build-container cleanup failed",
+        remaining_error="owned build containers remain after cleanup",
+    )
 
 
 def remove_owned_build(docker, owner, env=None):
@@ -284,9 +309,9 @@ class Quality:
         if code:
             raise ValueError("quality cannot materialize the committed gate snapshot")
 
-    def verify_gate_control(self, tree=None):
+    def verify_gate_control(self, tree):
         for relative in ("justfile", "scripts/gate"):
-            candidate = (tree or self.tree) / relative
+            candidate = tree / relative
             trusted = ROOT / relative
             if (candidate.is_symlink() or not candidate.is_file() or not trusted.is_file()
                     or candidate.read_bytes() != trusted.read_bytes()):

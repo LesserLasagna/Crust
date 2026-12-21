@@ -30,7 +30,23 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Check author identity allowlist
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          scripts/test-author-identity
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            scripts/check-author-identity --range "$BASE_SHA..$HEAD_SHA"
+          elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            scripts/check-author-identity --range "$BEFORE_SHA..$HEAD_SHA"
+          else
+            scripts/check-author-identity --range "$HEAD_SHA"
+          fi
       - name: Log in to ghcr.io
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -45,6 +61,11 @@ jobs:
           scripts/in-container just gate
           scripts/in-container --no-fetch just test-posthog
           scripts/in-container --no-fetch just test-dev-watch
+          scripts/test-release-health
+          scripts/test-deploy-web
+          scripts/test-build-wiki
+          scripts/test-prune-cd-releases
+          scripts/in-container --no-fetch just build-wasm /reports/wasm-dist
       - name: Gate summary
         if: always()
         run: |

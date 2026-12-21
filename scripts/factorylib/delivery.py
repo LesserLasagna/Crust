@@ -204,11 +204,14 @@ class Delivery:
         self.c.quality().score(self.issue)
         self.c.quality().handoff()
 
-    def push(self, branch):
+    def push(self, branch, kind=None):
         self.c.git("push", "origin", f"HEAD:refs/heads/{branch}", timeout=self.c.budget.remaining(600))
         remote = self.c.git("ls-remote", "--heads", "origin", f"refs/heads/{branch}").split()
         if len(remote) != 2 or remote[0] != self.c.state["head"]:
             raise ValueError("push readback did not confirm the exact checkpoint head")
+        if kind:
+            self.c.state.setdefault("verified", {}).pop(kind, None)
+            self.c.save()
         self.c.publish()
 
     def ensure_pr(self, branch, kind):
@@ -262,7 +265,8 @@ class Delivery:
         runs = c.forge.api(f"commits/{head}/check-runs?per_page=100")["check_runs"]
         if len(runs) >= 100:
             raise ValueError("required CI readback exceeds its bound")
-        changed = c.git("diff", "--no-renames", "--name-only", f"origin/main...{head}").splitlines()
+        changed = [path for path in c.git(
+            "diff", "--no-renames", "--name-only", "-z", f"origin/main...{head}").split("\0") if path]
         if any(path.startswith(FEATURE_PATHS) for path in changed):
             # Branch protection need not list the feature suite; handoff still requires it.
             required = [*required, {"context": FEATURE_TESTS, "feature": True}]
@@ -349,7 +353,7 @@ class Delivery:
                     raise ValueError(f"external wait budget exhausted: {error}; resume this PR") from None
                 time.sleep(min(0.2, remaining))
 
-    def refresh(self, branch, stale_base=None):
+    def refresh(self, branch, stale_base=None, kind=None):
         c = self.c
         c.git("fetch", "origin", "main")
         main = c.git("rev-parse", "origin/main")
@@ -388,7 +392,7 @@ class Delivery:
         c.state["evidence"] = []
         c.save()
         self.quality()
-        self.push(branch)
+        self.push(branch, kind=kind)
         return True
 
     def merged(self, number, head):
@@ -404,17 +408,26 @@ class Delivery:
         self.c.git("merge-base", "--is-ancestor", oid, "origin/main")
         return pr
 
+    def recover_merged(self, pr, kind):
+        record = (self.c.state.get("verified") or {}).get(kind)
+        if not isinstance(record, dict) or record.get("pr") != pr.get("number"):
+            raise ValueError(f"merged {kind} PR has no previously verified exact-head record")
+        merged_pr = self.merged(record["pr"], record["head"])
+        if merged_pr.get("baseRefOid") != record.get("base"):
+            raise ValueError(f"merged {kind} PR base changed after exact-head verification")
+        return merged_pr
+
     def merge(self, branch, pr, key, kind):
         c = self.c
         c.state[key] = pr["number"]
         c.save()
         if pr.get("state") == "MERGED":
-            return self.merged(pr["number"], pr["headRefOid"])
+            return self.recover_merged(pr, kind)
         # Preserve PR identity before any ref update so interrupted runs can always recover it.
         c.publish()
         stale_base = None
         while True:
-            self.refresh(branch, stale_base=stale_base)
+            self.refresh(branch, stale_base=stale_base, kind=kind)
             stale_base = None
             c.quality().handoff()
             before_wait_main = c.git("rev-parse", "origin/main")
@@ -422,7 +435,7 @@ class Delivery:
             if verified is None:
                 stale_base = before_wait_main
                 continue
-            if self.refresh(branch):
+            if self.refresh(branch, kind=kind):
                 continue
             verified_base, needs_approval = verified
             current = c.forge.read(
@@ -431,8 +444,9 @@ class Delivery:
                 "reviewDecision,mergeStateStatus")
             if current.get("headRefOid") != c.state["head"]:
                 raise ValueError("PR head changed before merge; revalidate before resuming")
-            if (current.get("baseRefName") != "main" or current.get("isDraft")
-                    or current.get("state") != "OPEN"):
+            if (current.get("baseRefName") != "main"
+                    or current.get("baseRefOid") != c.git("rev-parse", "origin/main")
+                    or current.get("isDraft")):
                 raise ValueError("PR target or state changed before merge; revalidate before resuming")
             links = current.get("closingIssuesReferences")
             if not isinstance(links, list) or links:
@@ -441,11 +455,23 @@ class Delivery:
             if decision in ("REVIEW_REQUIRED", "CHANGES_REQUESTED") or (
                     needs_approval and decision != "APPROVED"):
                 raise ValueError("required PR approval is missing before merge; cannot bypass approval rules")
-            if current.get("mergeStateStatus") not in ("CLEAN", "HAS_HOOKS"):
-                raise ValueError("PR mergeability changed before merge; revalidate before resuming")
             if current.get("baseRefOid") != verified_base:
                 stale_base = verified_base
                 continue
+            if current.get("state") == "MERGED":
+                c.state.setdefault("verified", {})[kind] = {
+                    "pr": pr["number"], "head": c.state["head"], "base": verified_base}
+                c.save()
+                c.publish()
+                raise ValueError("PR target or state changed before merge; revalidate before resuming")
+            if current.get("state") != "OPEN":
+                raise ValueError("PR target or state changed before merge; revalidate before resuming")
+            if current.get("mergeStateStatus") not in ("CLEAN", "HAS_HOOKS"):
+                raise ValueError("PR mergeability changed before merge; revalidate before resuming")
+            c.state.setdefault("verified", {})[kind] = {
+                "pr": pr["number"], "head": c.state["head"], "base": verified_base}
+            c.save()
+            c.publish()
             merged = self.atomic_merge(branch, pr, verified_base)
             if merged is None:
                 stale_base = verified_base
@@ -574,7 +600,7 @@ class Delivery:
             raise ValueError("done labels cannot substitute for verified implementation delivery")
         if existing and existing[0].get("state") == "MERGED":
             self.require_implementation_marker(existing[0])
-            implementation = self.merged(existing[0]["number"], existing[0]["headRefOid"])
+            implementation = self.recover_merged(existing[0], "implementation")
             c.state["delivery_pr"] = implementation["number"]
         else:
             if existing:
@@ -584,7 +610,7 @@ class Delivery:
                 c.state["evidence"] = []
             self.prepare_implementation(adopting=bool(existing))
             self.quality()
-            self.push(branch)
+            self.push(branch, kind="implementation")
             implementation = self.merge(branch, self.ensure_pr(branch, "implementation"),
                                         "delivery_pr", "implementation")
         metadata_branch = f"meta/issue-{c.issue_number}-{c.state['slug']}"
@@ -594,7 +620,7 @@ class Delivery:
         c.state["head"] = c.git("rev-parse", "HEAD")
         c.state["evidence"] = []
         if found and found[0].get("state") == "MERGED":
-            metadata = self.merged(found[0]["number"], found[0]["headRefOid"])
+            metadata = self.recover_merged(found[0], "metadata")
             c.state["metadata_pr"] = metadata["number"]
         else:
             # A pushed branch is reused whether or not its PR was opened before the stop.
@@ -613,7 +639,7 @@ class Delivery:
                 self.strict()
                 c.commit(f"docs(factory): finalize issue-{c.issue_number}")
             self.quality()
-            self.push(metadata_branch)
+            self.push(metadata_branch, kind="metadata")
             metadata = self.merge(metadata_branch, self.ensure_pr(metadata_branch, "metadata"),
                                   "metadata_pr", "metadata")
         c.git("checkout", "--detach", "origin/main")
@@ -637,7 +663,7 @@ class Delivery:
         if value.get("state") != "CLOSED":
             raise ValueError("issue closure readback failed; code and metadata remain delivered")
         env = c.pipeline_env()
-        c.call([c.pipeline_binary, "audit-labels", str(c.issue_number), "--state", "all",
+        c.call([c.pipeline_binary, "audit-labels", "--all", "--state", "all",
                 "--repo", c.repository], env=env)
         owner = c.repository.split("/")[0]
         c.call([c.pipeline_binary, "audit-project", "--owner", owner,
