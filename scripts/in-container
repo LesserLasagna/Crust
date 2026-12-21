@@ -238,10 +238,21 @@ if [ "$fetch" = 1 ]; then
     printf 'in-container: cargo fetch --locked failed; going on with the cache as it is.\n' >&2
   fi
 fi
+service_cmd=("$@")
+if [ "$service" = gate ]; then
+  gate_lock_wait=${GATE_LOCK_WAIT:-1800}
+  if [[ ! "$gate_lock_wait" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]]; then
+    printf 'in-container: GATE_LOCK_WAIT must be a non-negative number, not %s\n' "$gate_lock_wait" >&2
+    exit 2
+  fi
+  # Serialize every gate-service command on the shared gate target volume
+  # mountpoint itself so even unscoped `cargo clean` cannot unlink the lock.
+  service_cmd=(flock -w "$gate_lock_wait" /cache/target env GATE_LOCKED=/cache/target "$@")
+fi
 if [ -n "$fetch_lease" ]; then
   rc=0
-  run_tracked "${compose[@]}" run "${run_args[@]}" "$service" "$@" || rc=$?
+  run_tracked "${compose[@]}" run "${run_args[@]}" "$service" "${service_cmd[@]}" || rc=$?
   exit "$rc"
 fi
 trap - EXIT INT TERM HUP
-exec "${compose[@]}" run "${run_args[@]}" "$service" "$@"
+exec "${compose[@]}" run "${run_args[@]}" "$service" "${service_cmd[@]}"

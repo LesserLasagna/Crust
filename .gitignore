@@ -1,5 +1,6 @@
 # Build output and the gate's reports.
 /target/
+*.gate.lock
 /.reports/
 /.local/
 build/
