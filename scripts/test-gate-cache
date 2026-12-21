@@ -26,9 +26,38 @@ printf '\n' >>"$argv_log"
 case "$1" in
   metadata)
     [ ! -f "$(dirname "$0")/../fail-metadata" ] || exit 1
+    if [ -f "$(dirname "$0")/../inject-ext-proc-macro" ] && [[ " $* " != *" --no-deps "* ]]; then
+      "$REAL_CARGO" "$@" | jq '
+        .packages += [{
+          "id": "registry+https://example.invalid#ext-macro@0.1.0",
+          "name": "ext-macro",
+          "targets": [{"kind": ["proc-macro"], "name": "ext-macro"}]
+        }]
+      '
+      exit 0
+    fi
     exec "$REAL_CARGO" "$@"
     ;;
   clean) exec "$REAL_CARGO" "$@" ;;
+  llvm-cov)
+    if [ "${2:-}" = report ]; then
+      out=""
+      shift 2
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --output-path) out=${2:-}; shift 2 ;;
+          *) shift ;;
+        esac
+      done
+      if [ -n "$out" ]; then
+        if [ -f "$(dirname "$0")/../fixture.lcov" ]; then
+          cp "$(dirname "$0")/../fixture.lcov" "$out"
+        else
+          printf 'SF:%s/src/main.rs\nend_of_record\n' "$PWD" >"$out"
+        fi
+      fi
+    fi
+    ;;
   xtask)
     if [ "$2" = check ]; then
       exec "$REAL_CARGO" run --quiet --locked --offline -- check
@@ -185,4 +214,98 @@ run_gate full >"$tmp/metadata-failure.log" 2>&1 || status=$?
 [ "$status" -eq 1 ] || fail 'metadata failure did not fail the full gate'
 grep -q 'gate: FAILED: clean-local' "$tmp/metadata-failure.log" \
   || fail 'workspace discovery failure was not reported as failed cleanup'
+rm -f "$tmp/fail-metadata"
 printf 'PASS: failed workspace discovery cannot silently skip cleanup\n'
+
+# Foreign llvm-cov objects are purged while third-party .rlib/.rmeta and external proc-macro .so survive.
+printf 'fn main() { std::process::exit(0); }\n' >"$tmp/tree/src/main.rs"
+cov_dir=$tmp/target/llvm-cov-target
+mkdir -p "$cov_dir/debug/deps" "$cov_dir/debug/examples"
+touch "$cov_dir/workspace-1.profraw" "$cov_dir/workspace.profdata" "$cov_dir/workspace-profraw-list"
+touch "$cov_dir/debug/.cargo-lock" "$cov_dir/debug/crust" "$cov_dir/debug/examples/demo"
+touch "$cov_dir/debug/deps/libcrust_app.so" \
+      "$cov_dir/debug/deps/libforeign_crate-0123456789abcdef.so" \
+      "$cov_dir/debug/deps/foreign_test-0123456789abcdef" \
+      "$cov_dir/debug/deps/libserde-0123456789abcdef.rlib" \
+      "$cov_dir/debug/deps/libserde-0123456789abcdef.rmeta" \
+      "$cov_dir/debug/deps/serde-0123456789abcdef.d" \
+      "$cov_dir/debug/deps/libext_macro-0123456789abcdef.so"
+chmod +x "$cov_dir/debug/crust" "$cov_dir/debug/deps/foreign_test-0123456789abcdef"
+touch "$tmp/inject-ext-proc-macro"
+run_gate full >"$tmp/cov-clean.log" 2>&1 || fail 'full gate failed with seeded foreign cov objects'
+for purged in \
+  "$cov_dir/workspace-1.profraw" \
+  "$cov_dir/workspace.profdata" \
+  "$cov_dir/workspace-profraw-list" \
+  "$cov_dir/debug/crust" \
+  "$cov_dir/debug/examples/demo" \
+  "$cov_dir/debug/deps/libcrust_app.so" \
+  "$cov_dir/debug/deps/libforeign_crate-0123456789abcdef.so" \
+  "$cov_dir/debug/deps/foreign_test-0123456789abcdef"; do
+  [ ! -e "$purged" ] || fail "foreign coverage artifact survived clean_local: $purged"
+done
+for kept in \
+  "$cov_dir/debug/.cargo-lock" \
+  "$cov_dir/debug/deps/libserde-0123456789abcdef.rlib" \
+  "$cov_dir/debug/deps/libserde-0123456789abcdef.rmeta" \
+  "$cov_dir/debug/deps/serde-0123456789abcdef.d" \
+  "$cov_dir/debug/deps/libext_macro-0123456789abcdef.so"; do
+  [ -e "$kept" ] || fail "reusable third-party cache artifact was deleted: $kept"
+done
+rm -f "$tmp/inject-ext-proc-macro"
+printf 'PASS: clean_local purges foreign llvm-cov objects while keeping third-party caches\n'
+
+# Coverage fails closed if lcov.info references a file absent from or outside the gated tree.
+for bad_sf in \
+  "$tmp/tree/src/pixel_grid.rs" \
+  "$tmp/other-tree/src/main.rs" \
+  "$tmp/tree/src/../../other-tree/src/main.rs"; do
+  printf 'SF:%s\nend_of_record\n' "$bad_sf" >"$tmp/fixture.lcov"
+  status=0
+  run_gate full >"$tmp/foreign-lcov.log" 2>&1 || status=$?
+  [ "$status" -eq 1 ] || fail "foreign SF entry ($bad_sf) did not fail coverage"
+  grep -q 'gate: FAILED: coverage' "$tmp/foreign-lcov.log" \
+    || fail "foreign SF entry ($bad_sf) was not reported as coverage failure"
+  grep -q 'foreign build artifact' "$tmp/foreign-lcov.log" \
+    || fail "foreign SF entry ($bad_sf) lacked foreign-artifact diagnostic"
+done
+rm -f "$tmp/fixture.lcov"
+printf 'PASS: coverage step rejects foreign or out-of-tree source entries in lcov.info\n'
+
+# GATE_LOCKED only skips re-locking when it matches the effective target directory.
+status=0
+timeout 10 flock -w 2 "$tmp/target/.gate.lock" env GATE_LOCKED=/other/target GATE_LOCK_WAIT=0 \
+  PATH="$tmp/bin:$PATH" timeout 5 "$tmp/tree/scripts/gate" full \
+  >"$tmp/other-locked.log" 2>&1 || status=$?
+[ "$status" -eq 1 ] || fail 'mismatched GATE_LOCKED bypassed target lock'
+GATE_LOCKED="$tmp/target" run_gate full >"$tmp/same-locked.log" 2>&1 \
+  || fail 'matching GATE_LOCKED deadlocked or failed'
+printf 'PASS: GATE_LOCKED matches exact target path without bypassing or deadlocking\n'
+
+# scripts/in-container serializes gate-service commands on /cache/target/.gate.lock.
+cat >"$tmp/docker-source" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+log=$(dirname "$0")/../docker-args
+printf '%s\n' "$*" >>"$log"
+if [ "$1" = compose ] && [[ " $* " == *" config --images "* ]]; then
+  printf 'ghcr.io/lesserlasagna/rust-devcontainer@sha256:test\n'
+fi
+EOF
+cp "$tmp/docker-source" "$tmp/bin/fake-docker"
+chmod +x "$tmp/bin/fake-docker"
+: >"$tmp/docker-args"
+env -u RUST_DEVCONTAINER FACTORY_DOCKER_BIN="$tmp/bin/fake-docker" RDC_REPORTS="$tmp/reports" \
+  "$top/scripts/in-container" --no-fetch --tree "$tmp/tree" cargo build
+grep -q 'gate flock -w 1800 /cache/target/\.gate\.lock env GATE_LOCKED=/cache/target cargo build$' "$tmp/docker-args" \
+  || fail 'in-container did not lock /cache/target/.gate.lock for gate service'
+: >"$tmp/docker-args"
+env -u RUST_DEVCONTAINER FACTORY_DOCKER_BIN="$tmp/bin/fake-docker" RDC_REPORTS="$tmp/reports" \
+  "$top/scripts/in-container" --no-fetch --network --tree "$tmp/tree" cargo deny check advisories
+grep -q 'fetch cargo deny check advisories$' "$tmp/docker-args" \
+  || fail 'in-container unexpectedly wrapped --network fetch service with gate lock'
+status=0
+env -u RUST_DEVCONTAINER FACTORY_DOCKER_BIN="$tmp/bin/fake-docker" RDC_REPORTS="$tmp/reports" \
+  GATE_LOCK_WAIT=abc "$top/scripts/in-container" --no-fetch --tree "$tmp/tree" true >/dev/null 2>&1 || status=$?
+[ "$status" -eq 2 ] || fail 'in-container did not reject non-integer GATE_LOCK_WAIT'
+printf 'PASS: in-container serializes gate-service commands on /cache/target/.gate.lock\n'

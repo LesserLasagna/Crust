@@ -65,10 +65,11 @@ esac
 
 # One gate at a time per target directory: the hooks of several worktrees
 # share one cache volume, and cargo judges a local crate fresh by mtime.
-if [ -z "${GATE_LOCKED:-}" ]; then
-  mkdir -p "$target"
-  export GATE_LOCKED=1
-  exec flock -w "${GATE_LOCK_WAIT:-1800}" "$target/.gate.lock" "$PWD/scripts/gate" "$@"
+mkdir -p "$target"
+target_abs=$(cd "$target" && pwd)
+if [ "${GATE_LOCKED:-}" != "$target_abs" ]; then
+  export GATE_LOCKED=$target_abs
+  exec flock -w "${GATE_LOCK_WAIT:-1800}" "$target_abs/.gate.lock" "$PWD/scripts/gate" "$@"
 fi
 
 reports=${GATE_REPORTS_DIR:-$target/gate-reports}
@@ -77,7 +78,6 @@ mkdir -p "$reports"
 rm -f -- "$reports/junit.xml" "$reports/lcov.info" "$reports/coverage.txt" "$reports/summary.md"
 timings=$reports/timings.tsv
 : >"$timings"
-target_abs=$(cd "$target" && pwd)
 
 # nextest keeps its store (and the JUnit report) under the workspace's
 # target/ whatever CARGO_TARGET_DIR says, which is read-only in the gate
@@ -167,6 +167,62 @@ has_lib() {
       >/dev/null
 }
 
+# Purge stale or foreign executables, non-proc-macro shared libraries, and
+# profile data from the llvm-cov target directory while preserving third-party
+# .rlib/.rmeta and resolved external proc-macro .so caches.
+clean_cov_objects() {
+  local cov_target=${CARGO_LLVM_COV_TARGET_DIR:-$target_abs/llvm-cov-target}
+  [ -d "$cov_target" ] || return 0
+  local pm_list pm
+  pm_list=$(
+    cargo metadata --locked --offline --format-version 1 \
+      | jq -r '
+          .workspace_members as $ws
+          | .packages[]
+          | select(.id as $id | ($ws | index($id)) | not)
+          | .targets[]
+          | select(.kind | index("proc-macro"))
+          | .name | gsub("-"; "_")
+        '
+  ) || return
+  local -A ext_proc_macros=()
+  while IFS= read -r pm; do
+    [ -n "$pm" ] && ext_proc_macros["$pm"]=1
+  done <<<"$pm_list"
+
+  find "$cov_target" -maxdepth 1 -type f \
+    \( -name '*.profraw' -o -name '*.profdata' -o -name '*-profraw-list' \) -delete || return
+
+  local deps_dir profile_dir file base crate_part
+  while IFS= read -r -d '' deps_dir; do
+    profile_dir=${deps_dir%/deps}
+    find "$profile_dir" -maxdepth 1 -type f ! -name '.*' -delete || return
+    if [ -d "$profile_dir/examples" ]; then
+      find "$profile_dir/examples" -maxdepth 1 -type f -delete || return
+    fi
+    while IFS= read -r -d '' file; do
+      base=${file##*/}
+      case "$base" in
+        *.rlib | *.rmeta | *.d | *.o | *.a | *.rcgu.*)
+          continue
+          ;;
+        *.so | *.dylib | *.dll)
+          if [[ "$base" =~ ^lib([A-Za-z0-9_]+)-[0-9a-f]{16}\.(so|dylib|dll)$ ]]; then
+            crate_part=${BASH_REMATCH[1]}
+            if [ -n "${ext_proc_macros[$crate_part]:-}" ]; then
+              continue
+            fi
+          fi
+          rm -f -- "$file" || return
+          ;;
+        *)
+          rm -f -- "$file" || return
+          ;;
+      esac
+    done < <(find "$deps_dir" -maxdepth 1 -type f -print0)
+  done < <(find "$cov_target" -mindepth 2 -maxdepth 3 -type d -name deps -print0)
+}
+
 # Only workspace artifacts are untrusted; dependency builds remain reusable.
 clean_local() {
   local name packages
@@ -174,7 +230,8 @@ clean_local() {
   while IFS= read -r name; do
     cargo clean --locked --offline -p "$name" || return
   done <<<"$packages"
-  cargo llvm-cov clean --workspace
+  cargo llvm-cov clean --workspace || return
+  clean_cov_objects
 }
 
 tests_plain() {
@@ -203,6 +260,37 @@ tests_covered() {
 
 coverage() {
   cargo llvm-cov report --lcov --output-path "$reports/lcov.info" || return
+  if [ ! -f "$reports/lcov.info" ]; then
+    printf 'gate: coverage step did not produce %s/lcov.info\n' "$reports" >&2
+    return 1
+  fi
+  local workspace_root=$PWD sf_path candidate resolved parent
+  local foreign_sources=()
+  while IFS= read -r sf_path; do
+    [ -n "$sf_path" ] || continue
+    case "$sf_path" in
+      /*) candidate=$sf_path ;;
+      *) candidate=$workspace_root/$sf_path ;;
+    esac
+    if [ ! -e "$candidate" ]; then
+      foreign_sources+=("$sf_path")
+      continue
+    fi
+    parent=$(cd "$(dirname "$candidate")" 2>/dev/null && pwd) || {
+      foreign_sources+=("$sf_path")
+      continue
+    }
+    resolved=$parent/${candidate##*/}
+    case "$resolved" in
+      "$workspace_root"/*) ;;
+      *) foreign_sources+=("$sf_path") ;;
+    esac
+  done < <(sed -n 's/^SF://p' "$reports/lcov.info")
+  if [ "${#foreign_sources[@]}" -gt 0 ]; then
+    printf 'gate: coverage report references source file(s) absent from this tree (foreign build artifact): %s\n' \
+      "${foreign_sources[*]}" >&2
+    return 1
+  fi
   cargo llvm-cov report --summary-only --fail-under-lines "$coverage_min" | tee "$reports/coverage.txt"
 }
 
