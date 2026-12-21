@@ -19,10 +19,11 @@ application behavior.
 ## Requirements
 
 ### Requirement: Full gate cache isolation
-Every gate invocation, including fast checks, MUST serialize on locks outside
-Cargo's cleanup scope for the effective target and build directories. Full gates
-MUST clean workspace crate artifacts before running checks, regardless of
-`GATE_SNAPSHOT`. Third-party dependency artifacts MUST remain reusable.
+Every gate invocation, including fast checks, MUST serialize on shared locks
+outside Cargo's cleanup scope (independent of `TMPDIR`) for the effective target
+and Cargo-resolved build directories. Full gates MUST clean workspace crate
+artifacts before running checks, regardless of `GATE_SNAPSHOT`. Third-party
+dependency artifacts MUST remain reusable.
 
 #### Scenario: An older checkout replaces a newer checkout
 - GIVEN a shared target directory containing a workspace executable from another checkout
@@ -53,12 +54,12 @@ MUST clean workspace crate artifacts before running checks, regardless of
 - THEN the gate relaunches successfully after acquiring its lock
 
 ### Requirement: Coverage object and container-target isolation
-Full-gate cleanup MUST lock and sweep all effective `llvm-cov` roots (target,
-separate build dir, and env overrides, canonicalizing root symlinks) to purge
-foreign coverage objects while keeping third-party `.rlib`, `.rmeta`, and
-external proc-macro `.so` caches. Coverage MUST fail closed if `lcov.info`
-references any physically external or missing file. `scripts/in-container`
-`gate`-service runs MUST lock `/cache/target` across cleanup.
+Full-gate cleanup MUST lock and sweep only the active `llvm-cov` roots selected
+by `cargo-llvm-cov` (resolving templates and root symlinks) to purge foreign
+coverage objects while keeping third-party `.rlib`, `.rmeta`, and external
+proc-macro `.so` caches. Coverage MUST fail closed if `lcov.info` references
+any physically external or missing file. `scripts/in-container` `gate`-service
+runs MUST lock `/cache/target` first under the shared acquisition order.
 
 #### Scenario: Foreign coverage objects survive from another checkout
 - GIVEN a shared target directory or separate Cargo build directory whose effective `llvm-cov` root (including a symlinked `CARGO_LLVM_COV_TARGET_DIR`) contains a foreign shared library (`libcrust_app.so` or a foreign crate `.so`), foreign test or binary executables, or stale `.profraw`/`.profdata` files alongside third-party `.rlib` and external proc-macro `.so` caches

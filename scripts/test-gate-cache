@@ -91,16 +91,16 @@ for tool in rustfmt cargo-clippy cargo-nextest cargo-llvm-cov rustdoc \
   chmod +x "$tmp/bin/$tool"
 done
 
-export REAL_CARGO=$real_cargo REAL_FLOCK=$real_flock CARGO_TARGET_DIR=$tmp/target GATE_LOCK_DIR=$tmp/locks
-unset GATE_LOCKED GATE_SNAPSHOT GATE_REPORTS_DIR GATE_KEEP_GOING CARGO_BUILD_BUILD_DIR CARGO_LLVM_COV_TARGET_DIR CARGO_LLVM_COV_BUILD_DIR
+export REAL_CARGO=$real_cargo REAL_FLOCK=$real_flock CARGO_TARGET_DIR=$tmp/target
+unset GATE_LOCKED GATE_LOCKED_IDS GATE_PRIMARY_LOCK_ROOT GATE_SNAPSHOT GATE_REPORTS_DIR GATE_KEEP_GOING CARGO_BUILD_BUILD_DIR CARGO_LLVM_COV_TARGET_DIR CARGO_LLVM_COV_BUILD_DIR
 
 lock_for_dir() {
-  local abs hash
+  local abs parent base
   abs=$(realpath -m -- "$1")
-  mkdir -p "$GATE_LOCK_DIR"
-  chmod 0700 "$GATE_LOCK_DIR" 2>/dev/null || true
-  hash=$(printf '%s' "$abs" | sha256sum | awk '{print $1}')
-  printf '%s/%s.lock\n' "$GATE_LOCK_DIR" "$hash"
+  parent=$(dirname "$abs")
+  mkdir -p "$parent"
+  base=$(basename "$abs")
+  printf '%s/.%s.gate.lock\n' "$parent" "$base"
 }
 
 fail() {
@@ -342,6 +342,123 @@ timeout 10 flock -w 2 "$shared_cov_lock" env \
   || fail 'blocked gate deleted artifact in locked shared CARGO_LLVM_COV_TARGET_DIR'
 printf 'PASS: shared CARGO_LLVM_COV_TARGET_DIR serializes gates with distinct ordinary targets\n'
 
+# Different TMPDIR values still serialize on the same storage lock.
+mkdir -p "$tmp/tmp-a" "$tmp/tmp-b" "$tmp/tmpdir-target"
+tmpdir_lock=$(lock_for_dir "$tmp/tmpdir-target")
+status=0
+TMPDIR="$tmp/tmp-a" timeout 10 flock -w 2 "$tmpdir_lock" env \
+  TMPDIR="$tmp/tmp-b" CARGO_TARGET_DIR="$tmp/tmpdir-target" GATE_LOCK_WAIT=0 \
+  PATH="$tmp/bin:$PATH" timeout 5 "$tmp/tree/scripts/gate" full \
+  >"$tmp/tmpdir-locked.log" 2>&1 || status=$?
+[ "$status" -eq 1 ] || fail 'different TMPDIR bypassed the shared target lock'
+if grep -q '==> gate:' "$tmp/tmpdir-locked.log"; then
+  fail 'gate ran checks under different TMPDIR despite held target lock'
+fi
+printf 'PASS: different TMPDIR values contend on the same storage lock\n'
+
+# CARGO_BUILD_BUILD_DIR templates (e.g. {cargo-cache-home}) are resolved via Cargo BEFORE locking.
+mkdir -p "$tmp/cargo-home/shared-build/llvm-cov-target/debug/deps"
+touch "$tmp/cargo-home/shared-build/llvm-cov-target/debug/deps/libprobe.so"
+expanded_build_lock=$(lock_for_dir "$tmp/cargo-home/shared-build")
+status=0
+timeout 10 flock -w 2 "$expanded_build_lock" env \
+  CARGO_HOME="$tmp/cargo-home" CARGO_TARGET_DIR="$tmp/target-b" \
+  CARGO_BUILD_BUILD_DIR='{cargo-cache-home}/shared-build' GATE_LOCK_WAIT=0 \
+  PATH="$tmp/bin:$PATH" timeout 5 "$tmp/tree/scripts/gate" full \
+  >"$tmp/template-build-locked.log" 2>&1 || status=$?
+[ "$status" -eq 1 ] || fail 'templated CARGO_BUILD_BUILD_DIR was not locked before cleanup'
+[ -e "$tmp/cargo-home/shared-build/llvm-cov-target/debug/deps/libprobe.so" ] \
+  || fail 'blocked gate swept templated CARGO_BUILD_BUILD_DIR without its lock'
+CARGO_HOME="$tmp/cargo-home" CARGO_TARGET_DIR="$tmp/target-b" \
+  CARGO_BUILD_BUILD_DIR='{cargo-cache-home}/shared-build' \
+  run_gate full >"$tmp/template-build-sweep.log" 2>&1 \
+  || fail 'full gate failed with templated CARGO_BUILD_BUILD_DIR'
+[ ! -e "$tmp/cargo-home/shared-build/llvm-cov-target/debug/deps/libprobe.so" ] \
+  || fail 'templated CARGO_BUILD_BUILD_DIR foreign object survived cleanup'
+printf 'PASS: templated CARGO_BUILD_BUILD_DIR resolves before locking and sweeps cleanly\n'
+
+# Coverage overrides sweep ONLY the active roots selected by cargo-llvm-cov v0.9.2.
+# 1) CARGO_LLVM_COV_TARGET_DIR set (without BUILD_DIR override): inactive build-dir cache stays intact.
+mkdir -p "$tmp/active-ct/debug/deps" "$tmp/inactive-bd/llvm-cov-target/debug/deps"
+touch "$tmp/active-ct/debug/deps/libactive.so" "$tmp/inactive-bd/llvm-cov-target/debug/deps/libinactive.so"
+CARGO_BUILD_BUILD_DIR="$tmp/inactive-bd" CARGO_LLVM_COV_TARGET_DIR="$tmp/active-ct" \
+  run_gate full >"$tmp/override-only-ct.log" 2>&1 \
+  || fail 'full gate failed with CARGO_LLVM_COV_TARGET_DIR + CARGO_BUILD_BUILD_DIR'
+[ ! -e "$tmp/active-ct/debug/deps/libactive.so" ] || fail 'active CARGO_LLVM_COV_TARGET_DIR was not swept'
+[ -e "$tmp/inactive-bd/llvm-cov-target/debug/deps/libinactive.so" ] \
+  || fail 'inactive build-dir coverage cache was deleted when CARGO_LLVM_COV_TARGET_DIR was set'
+# 2) CARGO_LLVM_COV_BUILD_DIR set alone (without TARGET_DIR override): ignored by cargo-llvm-cov, stays intact.
+mkdir -p "$tmp/target/llvm-cov-target/debug/deps" "$tmp/inactive-cb/debug/deps"
+touch "$tmp/target/llvm-cov-target/debug/deps/libdefault.so" "$tmp/inactive-cb/debug/deps/libignored.so"
+CARGO_LLVM_COV_BUILD_DIR="$tmp/inactive-cb" run_gate full >"$tmp/override-only-cb.log" 2>&1 \
+  || fail 'full gate failed with ignored CARGO_LLVM_COV_BUILD_DIR'
+[ ! -e "$tmp/target/llvm-cov-target/debug/deps/libdefault.so" ] || fail 'default coverage root was not swept'
+[ -e "$tmp/inactive-cb/debug/deps/libignored.so" ] \
+  || fail 'ignored CARGO_LLVM_COV_BUILD_DIR was deleted when CARGO_LLVM_COV_TARGET_DIR was unset'
+# 3) Both CARGO_LLVM_COV_TARGET_DIR and CARGO_LLVM_COV_BUILD_DIR set: both active swept, build-dir cache intact.
+mkdir -p "$tmp/active-ct2/debug/deps" "$tmp/active-cb2/debug/deps" "$tmp/inactive-bd2/llvm-cov-target/debug/deps"
+touch "$tmp/active-ct2/debug/deps/libct2.so" \
+      "$tmp/active-cb2/debug/deps/libcb2.so" \
+      "$tmp/inactive-bd2/llvm-cov-target/debug/deps/libbd2.so"
+CARGO_BUILD_BUILD_DIR="$tmp/inactive-bd2" \
+  CARGO_LLVM_COV_TARGET_DIR="$tmp/active-ct2" \
+  CARGO_LLVM_COV_BUILD_DIR="$tmp/active-cb2" \
+  run_gate full >"$tmp/override-both.log" 2>&1 \
+  || fail 'full gate failed with both CARGO_LLVM_COV_TARGET_DIR and CARGO_LLVM_COV_BUILD_DIR'
+[ ! -e "$tmp/active-ct2/debug/deps/libct2.so" ] || fail 'active CARGO_LLVM_COV_TARGET_DIR was not swept'
+[ ! -e "$tmp/active-cb2/debug/deps/libcb2.so" ] || fail 'active CARGO_LLVM_COV_BUILD_DIR was not swept'
+[ -e "$tmp/inactive-bd2/llvm-cov-target/debug/deps/libbd2.so" ] \
+  || fail 'inactive build-dir coverage cache was deleted when both overrides were set'
+printf 'PASS: coverage overrides sweep only active cargo-llvm-cov roots and leave inactive caches intact\n'
+
+# Colon-containing target and coverage paths do not self-deadlock on inherited locks.
+colon_target="$tmp/crust:target"
+colon_cov="$tmp/crust:cov"
+for mode in check full; do
+  CARGO_LLVM_COV_TARGET_DIR="$colon_cov" GATE_LOCK_WAIT=0 \
+    run_gate "$mode" >"$tmp/colon-cov-$mode.log" 2>&1 \
+    || fail "$mode gate self-deadlocked on colon-containing coverage path"
+  # Cargo run itself rejects `:` in LD_LIBRARY_PATH, so verify the gate enters
+  # its steps after acquiring and recognizing the inherited colon target lock.
+  CARGO_TARGET_DIR="$colon_target" CARGO_LLVM_COV_TARGET_DIR="$colon_cov" GATE_LOCK_WAIT=0 \
+    run_gate "$mode" >"$tmp/colon-target-$mode.log" 2>&1 || true
+  grep -q '==> gate: fmt' "$tmp/colon-target-$mode.log" \
+    || fail "$mode gate self-deadlocked on colon-containing target path"
+done
+printf 'PASS: colon-containing storage paths round-trip through inherited lock ownership\n'
+
+# Primary container mountpoint lock root always sorts before lexically earlier roots
+# so launcher pre-locking and direct gates share one deadlock-free acquisition order.
+mkdir -p "$tmp/a-cargo" "$tmp/z-target"
+: >"$tmp/flock-args"
+GATE_PRIMARY_LOCK_ROOT="$tmp/z-target" CARGO_TARGET_DIR="$tmp/z-target" \
+  CARGO_LLVM_COV_TARGET_DIR="$tmp/a-cargo" GATE_LOCK_WAIT=5 \
+  run_gate full >"$tmp/order-direct.log" 2>&1 \
+  || fail 'direct gate failed with primary root sorting after coverage root'
+z_lock=$(lock_for_dir "$tmp/z-target")
+a_lock=$(lock_for_dir "$tmp/a-cargo")
+first_lock=$(sed -n '1p' "$tmp/flock-args")
+second_lock=$(sed -n '2p' "$tmp/flock-args")
+[[ "$first_lock" == *"$z_lock"* ]] || fail "direct gate did not lock primary root first: $first_lock"
+[[ "$second_lock" == *"$a_lock"* ]] || fail "direct gate did not lock secondary root second: $second_lock"
+# Bounded contention between a pre-locked launcher-style gate and a direct gate on (z-target, a-cargo).
+(
+  exec timeout 10 flock -w 5 "$z_lock" env \
+    GATE_PRIMARY_LOCK_ROOT="$tmp/z-target" GATE_LOCKED="$tmp/z-target" \
+    CARGO_TARGET_DIR="$tmp/z-target" CARGO_LLVM_COV_TARGET_DIR="$tmp/a-cargo" \
+    GATE_LOCK_WAIT=5 PATH="$tmp/bin:$PATH" "$tmp/tree/scripts/gate" full
+) >"$tmp/order-launcher.log" 2>&1 &
+p_launcher=$!
+(
+  exec env GATE_PRIMARY_LOCK_ROOT="$tmp/z-target" \
+    CARGO_TARGET_DIR="$tmp/z-target" CARGO_LLVM_COV_TARGET_DIR="$tmp/a-cargo" \
+    GATE_LOCK_WAIT=5 PATH="$tmp/bin:$PATH" timeout 15 "$tmp/tree/scripts/gate" full
+) >"$tmp/order-concurrent.log" 2>&1 &
+p_direct=$!
+wait "$p_launcher" || fail 'launcher-style gate failed during shared-root contention'
+wait "$p_direct" || fail 'direct gate deadlocked against launcher-style gate on shared roots'
+printf 'PASS: launcher pre-lock and direct gates share one deadlock-free lock acquisition order\n'
+
 wait_for_file() {
   local path=$1 deadline=$((SECONDS + 10))
   while [ ! -f "$path" ]; do
@@ -437,7 +554,7 @@ env -u RUST_DEVCONTAINER FACTORY_DOCKER_BIN="$tmp/bin/fake-docker" RDC_REPORTS="
   "$top/scripts/in-container" --no-fetch --tree "$tmp/tree" cargo build
 grep -q 'gate flock -w 1800 /cache/target env GATE_LOCKED=/cache/target cargo build$' "$tmp/docker-args" \
   || fail 'in-container did not lock /cache/target mountpoint for gate service'
-for valid_wait in 0 0.5 .5 12.25; do
+for valid_wait in 0 0.5 .5 1. 12.25; do
   : >"$tmp/docker-args"
   env -u RUST_DEVCONTAINER FACTORY_DOCKER_BIN="$tmp/bin/fake-docker" RDC_REPORTS="$tmp/reports" \
     GATE_LOCK_WAIT="$valid_wait" "$top/scripts/in-container" --no-fetch --tree "$tmp/tree" true \
@@ -450,7 +567,7 @@ env -u RUST_DEVCONTAINER FACTORY_DOCKER_BIN="$tmp/bin/fake-docker" RDC_REPORTS="
   "$top/scripts/in-container" --no-fetch --network --tree "$tmp/tree" cargo deny check advisories
 grep -q 'fetch cargo deny check advisories$' "$tmp/docker-args" \
   || fail 'in-container unexpectedly wrapped --network fetch service with gate lock'
-for bad_wait in abc -1 1.2.3 . 1.; do
+for bad_wait in abc -1 1.2.3 .; do
   status=0
   env -u RUST_DEVCONTAINER FACTORY_DOCKER_BIN="$tmp/bin/fake-docker" RDC_REPORTS="$tmp/reports" \
     GATE_LOCK_WAIT="$bad_wait" "$top/scripts/in-container" --no-fetch --tree "$tmp/tree" true >/dev/null 2>&1 || status=$?

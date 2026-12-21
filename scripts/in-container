@@ -241,7 +241,7 @@ fi
 service_cmd=("$@")
 if [ "$service" = gate ]; then
   gate_lock_wait=${GATE_LOCK_WAIT:-1800}
-  if [[ ! "$gate_lock_wait" =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]]; then
+  if [[ ! "$gate_lock_wait" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]]; then
     printf 'in-container: GATE_LOCK_WAIT must be a non-negative number, not %s\n' "$gate_lock_wait" >&2
     exit 2
   fi

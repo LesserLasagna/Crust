@@ -63,11 +63,9 @@ has_cargo_build_dir_config() {
 }
 
 target=${CARGO_TARGET_DIR:-}
-build_dir=${CARGO_BUILD_BUILD_DIR:-}
+build_dir=""
 need_metadata=0
-if [ -z "$target" ]; then
-  need_metadata=1
-elif [ -z "$build_dir" ] && has_cargo_build_dir_config; then
+if [ -z "$target" ] || [ -n "${CARGO_BUILD_BUILD_DIR:-}" ] || has_cargo_build_dir_config; then
   need_metadata=1
 fi
 if [ "$need_metadata" = 1 ]; then
@@ -75,15 +73,16 @@ if [ "$need_metadata" = 1 ]; then
     printf 'gate: INCOMPLETE, target-dir requires cargo and jq. Not green.\n' >&2
     exit 3
   fi
-  # Cargo also accepts target/build paths from configuration and CARGO_BUILD_*.
+  # Resolve Cargo's expanded target and build directories (including templates
+  # such as {cargo-cache-home} in CARGO_BUILD_BUILD_DIR or build.build-dir).
   meta_dirs=$(cargo metadata --locked --offline --no-deps --format-version 1 \
     | jq -er '[.target_directory, (.build_directory // "")] | @tsv') || {
     printf 'gate: could not resolve Cargo target directory\n' >&2
     exit 1
   }
   IFS=$'\t' read -r meta_target meta_build <<<"$meta_dirs"
-  [ -n "$target" ] || target=$meta_target
-  [ -n "$build_dir" ] || build_dir=$meta_build
+  target=$meta_target
+  build_dir=$meta_build
 fi
 coverage_min=${GATE_COVERAGE_MIN:-90}
 case "$coverage_min" in
@@ -93,7 +92,7 @@ case "$coverage_min" in
     ;;
 esac
 lock_wait=${GATE_LOCK_WAIT:-1800}
-if [[ ! "$lock_wait" =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]]; then
+if [[ ! "$lock_wait" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]]; then
   printf 'gate: GATE_LOCK_WAIT must be a non-negative number, not %s\n' "$lock_wait" >&2
   exit 2
 fi
@@ -110,6 +109,11 @@ if [ -n "$build_dir" ]; then
   }
 fi
 
+# Match cargo-llvm-cov v0.9.2 effective coverage-root selection exactly:
+# - When CARGO_LLVM_COV_TARGET_DIR is set, coverage writes there (and to
+#   CARGO_LLVM_COV_BUILD_DIR if also set); default build-dir is inactive.
+# - Otherwise, coverage writes to <target>/llvm-cov-target (and to
+#   <build-dir>/llvm-cov-target when separate); CARGO_LLVM_COV_BUILD_DIR is ignored.
 cov_roots=()
 add_cov_root() {
   local raw=$1 abs existing
@@ -120,48 +124,71 @@ add_cov_root() {
   done
   cov_roots+=("$abs")
 }
-add_cov_root "${CARGO_LLVM_COV_TARGET_DIR:-$target_abs/llvm-cov-target}" || exit 1
-if [ -n "${CARGO_LLVM_COV_BUILD_DIR:-}" ]; then
-  add_cov_root "$CARGO_LLVM_COV_BUILD_DIR" || exit 1
-fi
-if [ -n "$build_abs" ] && [ "$build_abs" != "$target_abs" ]; then
-  add_cov_root "$build_abs/llvm-cov-target" || exit 1
+if [ -n "${CARGO_LLVM_COV_TARGET_DIR:-}" ]; then
+  add_cov_root "$CARGO_LLVM_COV_TARGET_DIR" || exit 1
+  if [ -n "${CARGO_LLVM_COV_BUILD_DIR:-}" ]; then
+    add_cov_root "$CARGO_LLVM_COV_BUILD_DIR" || exit 1
+  fi
+else
+  add_cov_root "$target_abs/llvm-cov-target" || exit 1
+  if [ -n "$build_abs" ] && [ "$build_abs" != "$target_abs" ]; then
+    add_cov_root "$build_abs/llvm-cov-target" || exit 1
+  fi
 fi
 
-# Lock a mountpoint directory itself (e.g. Docker volume /cache/target) so it is
-# shared across containers and cannot be unlinked by `cargo clean`. For ordinary
-# directories, place locks outside Cargo's cleanup scope so full `cargo clean`
-# cannot unlink the lock inode or dirty a git checkout.
+# Derive a lock path anchored to the protected storage (independent of TMPDIR):
+# - Mountpoints (e.g. Docker volume /cache/target) or directories under a
+#   non-writable parent lock the directory itself, which `cargo clean` cannot unlink.
+# - Ordinary directories lock a sibling dotfile in their parent directory,
+#   outside Cargo's cleanup scope and shared by every caller accessing that storage.
 lock_path_for() {
-  local dir=$1
+  local dir=$1 parent base
   if [ "$dir" = "/" ] || { [ -d "$dir" ] && command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$dir"; }; then
     printf '%s\n' "$dir"
     return
   fi
-  local lock_dir=${GATE_LOCK_DIR:-${TMPDIR:-/tmp}/crust-gate-locks-$(id -u)}
-  mkdir -p "$lock_dir" || return
-  chmod 0700 "$lock_dir" 2>/dev/null || true
-  local hash
-  hash=$(printf '%s' "$dir" | sha256sum | awk '{print $1}') || return
-  printf '%s/%s.lock\n' "$lock_dir" "$hash"
+  parent=$(dirname "$dir")
+  if [ ! -d "$parent" ]; then
+    mkdir -p "$parent" 2>/dev/null || true
+  fi
+  if [ ! -d "$parent" ] || [ ! -w "$parent" ]; then
+    printf '%s\n' "$dir"
+    return
+  fi
+  base=$(basename "$dir")
+  if [ "$parent" = "/" ]; then
+    printf '/.%s.gate.lock\n' "$base"
+  else
+    printf '%s/.%s.gate.lock\n' "$parent" "$base"
+  fi
+}
+
+root_id() {
+  printf '%s' "$1" | sha256sum | awk '{print $1}'
 }
 
 root_is_locked() {
-  local root=$1 entry entry_abs
-  [ -n "${GATE_LOCKED:-}" ] || return 1
-  local IFS=':'
-  for entry in $GATE_LOCKED; do
-    [ -n "$entry" ] || continue
-    entry_abs=$(realpath -m -- "$entry" 2>/dev/null || printf '%s' "$entry")
-    if [ "$entry_abs" = "$root" ]; then
+  local root=$1 single_abs id
+  if [ -n "${GATE_LOCKED:-}" ]; then
+    single_abs=$(realpath -m -- "$GATE_LOCKED" 2>/dev/null || printf '%s' "$GATE_LOCKED")
+    if [ "$single_abs" = "$root" ]; then
       return 0
     fi
-  done
+  fi
+  if [ -n "${GATE_LOCKED_IDS:-}" ]; then
+    id=$(root_id "$root") || return 1
+    case " $GATE_LOCKED_IDS " in
+      *" $id "*) return 0 ;;
+    esac
+  fi
   return 1
 }
 
-# One gate at a time per effective storage root (target, build, and coverage
-# roots), acquired in sorted canonical order to prevent deadlocks.
+# One gate at a time per effective storage root (target, build, and active
+# coverage roots). Always place the container launcher's primary mountpoint
+# (/cache/target by default) first so direct gates and `scripts/in-container`
+# acquire locks in one globally consistent order without deadlock.
+primary_lock_root=$(realpath -m -- "${GATE_PRIMARY_LOCK_ROOT:-/cache/target}") || exit 1
 lock_roots=("$target_abs")
 if [ -n "$build_abs" ] && [ "$build_abs" != "$target_abs" ]; then
   lock_roots+=("$build_abs")
@@ -169,11 +196,20 @@ fi
 if [ "$mode" = full ] || [ "${GATE_SNAPSHOT:-0}" = 1 ]; then
   lock_roots+=("${cov_roots[@]}")
 fi
-mapfile -t sorted_lock_roots < <(printf '%s\n' "${lock_roots[@]}" | LC_ALL=C sort -u)
+mapfile -t sorted_lock_roots < <(
+  for root in "${lock_roots[@]}"; do
+    if [ "$root" = "$primary_lock_root" ]; then
+      printf '0\t%s\n' "$root"
+    else
+      printf '1\t%s\n' "$root"
+    fi
+  done | LC_ALL=C sort -u | cut -f2-
+)
 for lock_root in "${sorted_lock_roots[@]}"; do
   if ! root_is_locked "$lock_root"; then
     lock_path=$(lock_path_for "$lock_root") || exit 1
-    export GATE_LOCKED="${GATE_LOCKED:+$GATE_LOCKED:}$lock_root"
+    lock_id=$(root_id "$lock_root") || exit 1
+    export GATE_LOCKED_IDS="${GATE_LOCKED_IDS:+$GATE_LOCKED_IDS }$lock_id"
     exec flock -w "$lock_wait" "$lock_path" "$PWD/scripts/gate" "$@"
   fi
 done
@@ -275,20 +311,9 @@ has_lib() {
 }
 
 # Purge stale or foreign executables, non-proc-macro shared libraries, and
-# profile data from every effective llvm-cov root (target, separate build-dir,
-# and env overrides) while preserving third-party .rlib/.rmeta and resolved
-# external proc-macro .so caches.
+# profile data from the locked, active llvm-cov roots while preserving
+# third-party .rlib/.rmeta and resolved external proc-macro .so caches.
 clean_cov_objects() {
-  local meta pm_list pm meta_build
-  meta=$(cargo metadata --locked --offline --format-version 1) || return
-  meta_build=$(jq -r '.build_directory // empty' <<<"$meta") || return
-  if [ -n "$meta_build" ]; then
-    meta_build=$(realpath -m -- "$meta_build") || return
-    if [ "$meta_build" != "$target_abs" ]; then
-      add_cov_root "$meta_build/llvm-cov-target" || return
-    fi
-  fi
-
   local any_existing=0 cov_root
   for cov_root in "${cov_roots[@]}"; do
     if [ -d "$cov_root" ]; then
@@ -298,15 +323,17 @@ clean_cov_objects() {
   done
   [ "$any_existing" = 1 ] || return 0
 
+  local pm_list pm
   pm_list=$(
-    jq -r '
-        .workspace_members as $ws
-        | .packages[]
-        | select(.id as $id | ($ws | index($id)) | not)
-        | .targets[]
-        | select(.kind | index("proc-macro"))
-        | .name | gsub("-"; "_")
-      ' <<<"$meta"
+    cargo metadata --locked --offline --format-version 1 \
+      | jq -r '
+          .workspace_members as $ws
+          | .packages[]
+          | select(.id as $id | ($ws | index($id)) | not)
+          | .targets[]
+          | select(.kind | index("proc-macro"))
+          | .name | gsub("-"; "_")
+        '
   ) || return
   local -A ext_proc_macros=()
   while IFS= read -r pm; do
