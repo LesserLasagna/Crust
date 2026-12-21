@@ -15,7 +15,7 @@ use crate::theme;
 const TOOL_TILE_SIZE: egui::Vec2 = egui::vec2(49.0, 42.0);
 const TOOL_ICON_AREA: egui::Vec2 = egui::vec2(24.0, 22.0);
 
-fn mono(text: impl Into<String>, size: f32, color: egui::Color32) -> egui::RichText {
+pub(super) fn mono(text: impl Into<String>, size: f32, color: egui::Color32) -> egui::RichText {
     egui::RichText::new(text)
         .font(egui::FontId::monospace(size))
         .color(color)
@@ -373,10 +373,13 @@ impl PaintApp {
                         ui.label(mono("CRUST", 12.0, theme::SPARK).strong());
                         ui.separator();
 
-                        self.ui_file_menu(ui);
-                        self.ui_edit_menu(ui);
-                        self.ui_image_menu(ui);
-                        self.ui_view_menu(ui);
+                        ui.add_enabled_ui(!modal_open, |ui| {
+                            self.ui_file_menu(ui);
+                            self.ui_edit_menu(ui);
+                            self.ui_image_menu(ui);
+                            self.ui_view_menu(ui);
+                            self.ui_help_menu(ui);
+                        });
 
                         ui.separator();
                         save_clicked = self.render_doc_chip(ui, !modal_open);
@@ -389,7 +392,7 @@ impl PaintApp {
             .response;
         if !modal_open {
             if save_clicked {
-                self.state.save();
+                self.trigger_save();
             }
             match quick {
                 QuickAction::None => {}
@@ -409,8 +412,6 @@ impl PaintApp {
         let name = self.state.document_name();
         let w = self.state.canvas.width();
         let h = self.state.canvas.height();
-        let dirty = self.state.canvas.is_dirty();
-        let has_active_path = self.state.active_path.is_some();
         let max_title_w = (ui.available_width() - 155.0).max(72.0);
         egui::Frame::new()
             .fill(theme::PANEL)
@@ -431,6 +432,8 @@ impl PaintApp {
                             .truncate(),
                         );
                     });
+                    let dirty = self.state.canvas.is_dirty();
+                    let has_active_path = self.state.active_path.is_some();
                     compact_save_status_button(ui, dirty, has_active_path, controls_enabled)
                 })
                 .inner

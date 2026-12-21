@@ -2,7 +2,9 @@
 
 use crust_core::{Point, SelectionBuffer, SelectionRect, Tool};
 
-use super::{ActiveSelection, ClipboardSync, FloatingSelection, PaintAppState};
+#[cfg(not(target_arch = "wasm32"))]
+use super::ClipboardSync;
+use super::{ActiveSelection, FloatingSelection, PaintAppState};
 use crate::clipboard::{ImageClipboard, validate_canvas_budget};
 
 impl PaintAppState {
@@ -46,17 +48,65 @@ impl PaintAppState {
 
     /// Pastes an image from the OS clipboard (falling back to the in-app clipboard)
     /// as a floating selection at `(0, 0)`, auto-expanding the canvas within limits.
+    /// On `wasm32`, queues an asynchronous browser clipboard read instead.
     pub(crate) fn paste_selection(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = self.paste_selection_checked(None);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.paste_web_selection();
+        }
+    }
+
+    /// Pastes an image from the OS or in-app clipboard at `at` (default `(0, 0)`),
+    /// returning an error message if no image is available or limits are exceeded.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn paste_selection_checked(&mut self, at: Option<Point>) -> Result<(), String> {
         let Some(patch) = self.resolve_paste_patch() else {
-            return;
+            return Err(self.status_message.clone());
         };
+        self.place_pasted_patch(patch, at)
+    }
+
+    /// Validates, expands the canvas if needed, and places `patch` as a floating selection
+    /// at `at` (default `(0, 0)`), preserving single-step undo and `Escape` restore semantics.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the projected canvas exceeds pixel/memory or renderer
+    /// texture limits, if `patch` dimensions overflow coordinate bounds or do not intersect the
+    /// canvas at `at`, or if auto-expanding the canvas fails.
+    pub(crate) fn place_pasted_patch(
+        &mut self,
+        patch: SelectionBuffer,
+        at: Option<Point>,
+    ) -> Result<(), String> {
+        let origin = at.unwrap_or_else(|| Point::new(0, 0));
 
         let projected_w = self.canvas.width().max(patch.width());
         let projected_h = self.canvas.height().max(patch.height());
         if let Err(msg) = validate_canvas_budget(projected_w, projected_h, self.max_texture_side) {
             msg.clone_into(&mut self.status_message);
-            return;
+            return Err(msg.to_owned());
         }
+
+        let Ok(pw) = i32::try_from(patch.width()) else {
+            return Err("Pasted image width overflows coordinate bounds".to_owned());
+        };
+        let Ok(ph) = i32::try_from(patch.height()) else {
+            return Err("Pasted image height overflows coordinate bounds".to_owned());
+        };
+        let bounds = SelectionRect::from_points_clamped(
+            origin,
+            Point::new(
+                origin.x.saturating_add(pw.saturating_sub(1)),
+                origin.y.saturating_add(ph.saturating_sub(1)),
+            ),
+            projected_w,
+            projected_h,
+        )
+        .ok_or_else(|| "Pasted selection does not intersect the canvas".to_owned())?;
 
         self.confirm_text_entry();
         self.cancel_stroke();
@@ -66,30 +116,17 @@ impl PaintAppState {
             patch.width() > self.canvas.width() || patch.height() > self.canvas.height();
         let origin_snapshot = if needs_expand {
             let before = self.canvas.clone();
-            let new_w = self.canvas.width().max(patch.width());
-            let new_h = self.canvas.height().max(patch.height());
-            if let Err(err) = self.canvas.resize(new_w, new_h, self.secondary_color) {
-                self.status_message = format!("Paste failed: {err}");
-                return;
+            if let Err(err) = self
+                .canvas
+                .resize(projected_w, projected_h, self.secondary_color)
+            {
+                let msg = format!("Paste failed: {err}");
+                self.status_message.clone_from(&msg);
+                return Err(msg);
             }
             Some(before)
         } else {
             None
-        };
-
-        let Ok(pw) = i32::try_from(patch.width()) else {
-            return;
-        };
-        let Ok(ph) = i32::try_from(patch.height()) else {
-            return;
-        };
-        let Some(bounds) = SelectionRect::from_points_clamped(
-            Point::new(0, 0),
-            Point::new(pw - 1, ph - 1),
-            self.canvas.width(),
-            self.canvas.height(),
-        ) else {
-            return;
         };
 
         self.tool = Tool::Select;
@@ -98,49 +135,55 @@ impl PaintAppState {
             floating: Some(FloatingSelection {
                 origin_snapshot,
                 patch,
-                offset: Point::new(0, 0),
+                offset: origin,
             }),
         });
         self.texture_dirty = true;
         "Pasted selection".clone_into(&mut self.status_message);
+        Ok(())
     }
 
-    fn copy_to_clipboards(&mut self) -> bool {
-        let (copied, status) = if let Some(active) = &self.selection {
+    fn extract_copy_patch(&self) -> Option<(SelectionBuffer, &'static str)> {
+        if let Some(active) = &self.selection {
             let patch = if let Some(floating) = &active.floating {
                 floating.patch.clone()
             } else {
-                let Some(region) = self.canvas.copy_region(active.bounds) else {
-                    return false;
-                };
-                region
+                self.canvas.copy_region(active.bounds)?
             };
-            (patch, "Copied selection")
+            Some((patch, "Copied selection"))
         } else {
-            let Some(full_bounds) =
-                SelectionRect::new(0, 0, self.canvas.width(), self.canvas.height())
-            else {
-                return false;
-            };
-            let Some(full_canvas) = self.canvas.copy_region(full_bounds) else {
-                return false;
-            };
-            (full_canvas, "Copied canvas")
-        };
-
-        self.clipboard = Some(copied.clone());
-        if self.system_clipboard.set_image(&copied).is_ok() {
-            self.clipboard_sync = ClipboardSync::Synced;
-            status.clone_into(&mut self.status_message);
-            true
-        } else {
-            self.clipboard_sync = ClipboardSync::LocalOnly;
-            tracing::warn!("clipboard write failed");
-            self.status_message = format!("{status} (in-app only)");
-            false
+            let full_bounds = SelectionRect::new(0, 0, self.canvas.width(), self.canvas.height())?;
+            let full_canvas = self.canvas.copy_region(full_bounds)?;
+            Some((full_canvas, "Copied canvas"))
         }
     }
 
+    fn copy_to_clipboards(&mut self) -> bool {
+        let Some((copied, status)) = self.extract_copy_patch() else {
+            return false;
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.clipboard = Some(copied.clone());
+            if self.system_clipboard.set_image(&copied).is_ok() {
+                self.clipboard_sync = ClipboardSync::Synced;
+                status.clone_into(&mut self.status_message);
+                true
+            } else {
+                self.clipboard_sync = ClipboardSync::LocalOnly;
+                tracing::warn!("clipboard write failed");
+                self.status_message = format!("{status} (in-app only)");
+                false
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.copy_to_web_clipboard(&copied, status)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn resolve_paste_patch(&mut self) -> Option<SelectionBuffer> {
         if self.clipboard_sync == ClipboardSync::LocalOnly
             && let Some(local) = self.clipboard.clone()

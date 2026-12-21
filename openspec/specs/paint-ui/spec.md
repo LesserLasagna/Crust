@@ -2,7 +2,13 @@
 
 ## Purpose
 
-Defines Crust's minimal desktop Paint interface built on pure-Rust `eframe` (`glow`/`x11`/`wayland`) with headless-testable state in `PaintAppState`.
+Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `eframe` (`glow`/`x11`/`wayland` on native desktop and `WebRunner` on `wasm32-unknown-unknown`) with headless-testable state in `PaintAppState`.
+
+## Surface Parity
+
+- Desktop/Web GUI: `crust-app` implements Crust's interactive layout, tools, selection, canvas transforms, undo/redo history, zoom, modals, shortcuts, Forge-over-Nocturne theme, menu hover/open highlights, pixel grid overlay, PNG Open/Save/Save As flows, OS image clipboard Copy/Cut/Paste, and the `Help` menu (`About Crust`, `Check for Updates...`, and `Wiki / Documentation`) across native desktop (`x11`/`wayland`) and browser WebAssembly (`wasm32-unknown-unknown` via `eframe::WebRunner`). Desktop uses local filesystem paths (`OpenPath` / `SaveAsPath`), synchronous `ArboardClipboard` / bounded `wl-paste` image clipboard access, and on-demand GitHub Release checks only on explicit `Check for Updates...` click; WebAssembly transposes Open (`showOpenFilePicker` / `<input type="file" accept="image/png">` fallback + canvas PNG drag-and-drop), Save (`showSaveFilePicker` retained `FileSystemFileHandle` in-place write or `<a download>` Blob fallback), Save As, top-bar clickable Save status indicator, `ConfirmUnsaved`, filename-only title/status display, `beforeunload` dirty guard, and OS image clipboard integration (`paste` events, `navigator.clipboard.read()`, and `navigator.clipboard.write()` with client-side bounded PNG decode/encode and graceful in-app clipboard fallback) without OS path assumptions, executing 100% client-side over HTTPS with zero server storage, zero `wasm32` telemetry/analytics beacons, and zero background or `wasm32` update-check network calls (`connect-src 'self'` preserved; `Check for Updates...` informs the user that web builds update automatically on reload with a Releases link) to uphold the same zero-knowledge document privacy as local desktop editing. Remaining desktop-only exception on `wasm32`: `File -> Quit` window closing is omitted.
+- CLI/OpenAPI/MCP: document operations (canvas, draw, selection, transform, history, zoom, PNG file Open/Save, and state) alongside version/metadata inspection (`crust-cli version`, `GET /v1/meta`, `crust_get_meta`) and explicit on-demand update checking (`crust-cli update check --json`, `GET /v1/updates/check`, `crust_check_updates`) are mirrored cleanly by `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` (`wasm32` web builds run in the browser without a local TCP server).
+- `gui-only:` theme styling, menu hover/open highlights, chrome layout, the text overlay window, browser `<canvas>` WebAssembly mounting (`start_crust` / `web/index.html`), browser picker / download / `beforeunload` UX, and the pixel grid overlay only affect interactive viewport rendering and browser sandbox lifecycle and have no CLI/OpenAPI/MCP counterpart.
 
 ## Requirements
 
@@ -15,7 +21,7 @@ Defines Crust's minimal desktop Paint interface built on pure-Rust `eframe` (`gl
 - THEN it holds a clean `800x600` white canvas, `Tool::Pencil`, brush size `1`, black foreground, white background, `1.0` zoom, and no active modal
 
 ### Requirement: Classic Paint Layout and Crisp Pixel Viewport
-`crust-app` SHALL present a top menu bar (`File`, `Edit`, `View`), left tool and color panel (`PALETTE_16`, FG/BG swatches, swap, RGB picker), bottom status bar, and central scrollable viewport with checkerboard backdrop and nearest-neighbor `0.25x` to `16x` zoom.
+`crust-app` SHALL present a top menu bar (`File`, `Edit`, `Image`, `View`, `Help`), left tool and color panel (`PALETTE_16`, FG/BG swatches, swap, RGB picker), bottom status bar, and central scrollable viewport with checkerboard backdrop and nearest-neighbor `0.25x` to `16x` zoom.
 
 #### Scenario: Nearest-neighbor zoom clamping and coordinate mapping
 - GIVEN a `PaintAppState` viewport
@@ -41,12 +47,17 @@ Defines Crust's minimal desktop Paint interface built on pure-Rust `eframe` (`gl
 - THEN the preview is discarded without mutating the canvas or pushing history
 
 ### Requirement: Built-In Modals and PNG File Lifecycle
-`crust-app` SHALL provide built-in modal dialogs for `NewCanvas`, `ResizeCanvas`, `OpenPath`, and `SaveAsPath` with inline validation errors, clearing `is_dirty()` on successful save and resetting history on `New` or `Open`.
+`crust-app` SHALL provide built-in modals for `NewCanvas`, `ResizeCanvas` (via `Image -> Resize Canvas...` and `Edit -> Resize...`, offering `Crop / Extend` vs `Stretch (nearest-neighbor)`, optional `Lock aspect ratio`, and `1..=16384` validation), `OpenPath`, and `SaveAsPath` with inline errors, clearing `is_dirty()` on save and resetting history on `New` or `Open`.
 
 #### Scenario: Invalid modal input preserves state and surfaces error
 - GIVEN an open `NewCanvas`, `ResizeCanvas`, `OpenPath`, or `SaveAsPath` modal
-- WHEN invalid dimensions, empty paths, or unreadable PNG paths are confirmed
+- WHEN invalid dimensions (including `0` or `> 16384` for `ResizeCanvas`), empty paths, or unreadable PNG paths are confirmed
 - THEN the modal stays open with a descriptive inline `error` and leaves the existing canvas and undo history intact
+
+#### Scenario: Resize modal applies Crop or Stretch with aspect lock and single undo
+- GIVEN an open `ResizeCanvas` modal with `Lock aspect ratio` toggled on or off
+- WHEN the user edits width or height, selects `Crop / Extend` or `Stretch (nearest-neighbor)`, and confirms new valid dimensions
+- THEN aspect lock keeps the paired dimension synchronized on valid input, the chosen mode matches `POST /v1/canvas/resize` semantics, and a single `undo()` restores original dimensions and pixels (same-size confirms remain no-ops)
 
 #### Scenario: Save As, edit, save, and reopen round-trip
 - GIVEN a modified canvas with no active path
@@ -244,3 +255,130 @@ Defines Crust's minimal desktop Paint interface built on pure-Rust `eframe` (`gl
 - GIVEN an empty or unavailable OS image clipboard
 - WHEN `Paste` is triggered
 - THEN `crust-app` falls back to the in-app clipboard if present, or leaves the canvas unmodified with a non-failing status message
+
+### Requirement: Pixel Grid Toggle and Shortcut
+`PaintAppState` SHALL hold `show_pixel_grid` (default `false`), flipped by `toggle_pixel_grid`, by `Ctrl+G` (`ShortcutCommand::TogglePixelGrid`), and by the `View -> Pixel Grid (Ctrl+G)` checkbox. `Ctrl+G` MUST be ignored while a modal is open or a text field has focus, and plain `G` MUST keep selecting `Fill`.
+
+#### Scenario: Ctrl+G and the View menu toggle the grid
+- GIVEN a default application with `show_pixel_grid` set to `false`
+- WHEN `Ctrl+G` is pressed and then `View -> Pixel Grid (Ctrl+G)` is clicked
+- THEN `show_pixel_grid` becomes `true` with status `Pixel grid on`, then `false` with status `Pixel grid off`
+
+#### Scenario: Ctrl+G is ignored while a modal is open
+- GIVEN an open modal dialog
+- WHEN `Ctrl+G` is pressed
+- THEN `show_pixel_grid` is unchanged and the modal stays open
+
+### Requirement: Pixel Grid Zoom Threshold and Crisp Rendering
+`crust-app` SHALL draw the pixel grid only when `pixel_grid_visible()` holds (`show_pixel_grid` and `zoom >= 4.0`), as lines one physical pixel wide snapped to physical pixel centers at every interior canvas pixel boundary inside the visible viewport, above the canvas image and below the selection outline.
+
+#### Scenario: Grid visibility follows the 400 percent threshold
+- GIVEN `show_pixel_grid` set to `true`
+- WHEN zoom is `2.0`, just below `4.0`, `4.0`, `8.0`, or `16.0`
+- THEN `pixel_grid_visible()` is `false` below `4.0` and `true` at `4.0` and above, and is always `false` while `show_pixel_grid` is `false`
+
+#### Scenario: Only visible interior boundaries are drawn
+- GIVEN a canvas axis of `len` pixels at zoom `z` and a visible span of the viewport
+- WHEN grid line positions are computed
+- THEN they are `origin + i * z` for `i` in `1..len` limited to the visible span, and a 1-pixel axis or an empty span yields no lines
+
+### Requirement: Pixel Grid Is Display-Only
+Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgba()`, undo history, the dirty flag, an open text entry, shape preview, or floating selection, or any saved PNG.
+
+#### Scenario: Grid never reaches canvas pixels or PNG output
+- GIVEN a canvas with edits at zoom `8.0`
+- WHEN the grid is toggled on and a frame is rendered, and then the document is saved as PNG
+- THEN canvas bytes, `display_rgba()`, history depth, and dirty state after toggling and rendering equal their values before the toggle, and the reloaded PNG pixels equal the canvas pixels
+
+### Requirement: Menu Bar and Dropdown Item Hover Highlight
+`crust-app` SHALL highlight hovered menu bar headers and dropdown menu items with `SURFACE_HOVER` (`#3a415c`, distinct from `GROUND` and `PANEL`), an `ACCENT_LAVENDER` hover stroke, and `TEXT` foreground, and render active `widgets.open` headers with `SURFACE_HOVER` weak fill and `ACCENT_LAVENDER` border.
+
+#### Scenario: Hovered and open menu widgets visibly contrast with menu bar and dropdown surfaces
+- GIVEN `forge_visuals()` applied to the `crust-app` `egui::Context`
+- WHEN inspecting `widgets.hovered` and `widgets.open` alongside `GROUND` (`#202538`) and `PANEL` (`#292f44`)
+- THEN `SURFACE_HOVER` differs from both `GROUND` and `PANEL`, `widgets.hovered.weak_bg_fill` and `widgets.hovered.bg_fill` equal `SURFACE_HOVER` with `ACCENT_LAVENDER` stroke and `TEXT` foreground, and `widgets.open` uses `SURFACE_HOVER` weak fill and `ACCENT_LAVENDER` stroke
+
+### Requirement: WebAssembly Browser Entry Point
+`crust-app` SHALL compile its library target (`cdylib` + `rlib`) cleanly for `wasm32-unknown-unknown` by gating native-only clipboard, telemetry, timing, and TCP dependencies behind `#[cfg(not(target_arch = "wasm32"))]`, and MUST export `start_crust` via `wasm-bindgen` paired with `web/index.html` mounting `PaintApp` onto `<canvas id="crust-canvas">`.
+
+#### Scenario: WebAssembly library and bindgen bundle build cleanly
+- GIVEN the `wasm32-unknown-unknown` target and `wasm-bindgen` installed in the devcontainer
+- WHEN `scripts/build-wasm` compiles `crust-app --lib` and runs `wasm-bindgen --target web`
+- THEN it outputs non-empty `index.html`, `crust_app.js`, and `crust_app_bg.wasm` files with zero warnings under `-D warnings`
+
+#### Scenario: Browser runner mounts PaintApp onto canvas element
+- GIVEN `web/index.html` containing `<canvas id="crust-canvas">`
+- WHEN `start_crust("crust-canvas")` runs inside a WebAssembly-capable browser
+- THEN `eframe::WebRunner` locates the canvas element and mounts `PaintApp` without requiring OS filesystem or native OS clipboard APIs
+
+### Requirement: WebAssembly Browser File Open, Save, and Drag-and-Drop
+`crust-app` on `wasm32` SHALL support PNG Open (`Ctrl+O` / `File -> Open`), PNG canvas drag-and-drop, Save (`Ctrl+S` / `File -> Save` / Save icon), and Save As (`Ctrl+Shift+S`) via browser pickers/downloads (`showOpenFilePicker`/`<input type="file">`, retained-handle `showSaveFilePicker`/`<a download>` Blob fallback), preserving `ConfirmUnsaved`, filename-only display, `Canvas::from_png_bytes`, and `beforeunload` dirty guarding.
+
+#### Scenario: Browser Open and drag-and-drop decode PNG bytes identically to desktop
+- GIVEN an encoded PNG selected via browser file picker or dropped onto the canvas viewport
+- WHEN valid or invalid PNG bytes arrive in `PaintAppState`
+- THEN valid bytes decode via `Canvas::from_png_bytes`, clear history and dirty state, and display the basename filename, while invalid PNG bytes preserve the existing canvas and surface the decode error message without leaking OS paths
+
+#### Scenario: Browser Save retains handle on File System Access and falls back to filename-normalized download
+- GIVEN a canvas edited on `wasm32`
+- WHEN `Save` or `Save As` runs with File System Access support vs download fallback
+- THEN File System Access retains the chosen handle so subsequent `Save` writes in place and `Save As` opens a new picker, while download fallback normalizes `.png` filenames (prompting only when untitled on Save or on Save As), clears dirty state via `finish_external_save`, preserves `ConfirmUnsaved` (`Save` / `Discard` / `Cancel`) deferred continuation, and arms `beforeunload` only while `canvas.is_dirty()` is true
+
+### Requirement: Help Menu, About Dialog, On-Demand Update Check, and Wiki Link
+`crust-app` SHALL expose a `Help` menu (`About Crust`, `Check for Updates...`, `Wiki / Documentation`) showing build metadata and clickable links (`Repository`, `Releases`, `Wiki`), opening the Wiki in a new tab, and checking updates **only on explicit click** (desktop: non-blocking SemVer check on `releases/latest`; `wasm32`: zero network calls matching `connect-src 'self'`, reload notice + Releases link).
+
+#### Scenario: Help About dialog displays metadata and opens external documentation links
+- GIVEN `crust-app` on desktop or `wasm32`
+- WHEN the user opens `Help -> About Crust`
+- THEN `ActiveModal::About` displays running version (`CRUST_RELEASE_TAG` or `CARGO_PKG_VERSION`), target OS/arch metadata, `MIT` license, and clickable `Wiki`, `Releases`, and `Repository` links (`https://github.com/LesserLasagna/Crust/wiki`) launching via the desktop OS opener or browser tab, preserving unplaced text drafts and closing cleanly via `Close` or `Escape` without clobbering open document modals
+
+#### Scenario: Help Wiki action opens the repository Wiki without leaving the canvas
+- GIVEN `crust-app` with no blocking modal open
+- WHEN the user selects `Help -> Wiki / Documentation`
+- THEN `crust-app` opens `https://github.com/LesserLasagna/Crust/wiki` in a new browser tab without mutating canvas pixels or history
+
+#### Scenario: Desktop update check runs only on explicit click and preserves zero startup calls
+- GIVEN `PaintApp` constructed cleanly on desktop and then `Help -> Check for Updates...` explicitly invoked
+- WHEN startup completes vs explicit update check receives a `releases/latest` JSON payload or transport error
+- THEN zero network connections occur on startup, `Checking` transitions non-blockingly into `UpToDate`, `UpdateAvailable` (matching SemVer `major.minor.patch[-prerelease]`), or `Error` (never blocking canvas editing on cancel/close), and untrusted `html_url` values fall back to the canonical repository releases URL
+
+#### Scenario: WebAssembly update check honors strict zero-network privacy
+- GIVEN `crust-app` compiled for `wasm32-unknown-unknown`
+- WHEN the user selects `Help -> Check for Updates...`
+- THEN zero HTTP requests are initiated (`UpdateCheckState::WebManaged`), preserving `connect-src 'self'`, and the modal informs the user that `https://crust.lesserlasagna.com` updates automatically on reload with a link to GitHub Releases
+
+### Requirement: Interactive Canvas Resize Handles and Preview
+`crust-app` SHALL render right, bottom, and bottom-right resize handles outside the canvas border (inert behind modals) with directional cursors, a non-mutating dashed outline preview, and live `WxH → PWxPH` status-bar dimensions while dragging, clamping to `1..=16384`. Releasing commits a single undoable `Crop / Extend` resize (ignoring no-ops); `Escape` cancels without mutating canvas or history.
+
+#### Scenario: Dragging edge or corner handle previews dimensions without mutating canvas
+- GIVEN a canvas with no modal open and a pointer drag starting on the right, bottom, or bottom-right resize handle
+- WHEN the pointer moves to a new target coordinate (including beyond canvas bounds or below `1`)
+- THEN `Right` updates only width, `Bottom` updates only height, `BottomRight` updates both clamped to `1..=16384`, `status_bar_summary()` shows `WxH → PWxPH`, a dashed outline previews the target bounds, and `canvas`, `is_dirty()`, and `history` stay unchanged
+
+#### Scenario: Releasing resize handle commits once or ignores no-op
+- GIVEN an active interactive canvas resize drag
+- WHEN the pointer releases at changed dimensions vs unchanged dimensions
+- THEN changed dimensions commit one `Crop / Extend` resize (filling exposed area with `secondary_color`) with a single undo/redo snapshot, while unchanged dimensions close the drag as a no-op
+
+#### Scenario: Escape cancels active resize drag cleanly
+- GIVEN an active interactive canvas resize drag
+- WHEN `Escape` (`ShortcutCommand::CancelOrCloseModal`) is dispatched
+- THEN the resize drag cancels, the preview clears, and canvas dimensions, pixels, selection, dirty state, and history remain unchanged
+
+### Requirement: WebAssembly Browser Clipboard Image Copy and Paste
+`crust-app` on `wasm32` SHALL bridge `Copy` (`Ctrl+C`), `Cut` (`Ctrl+X`), and `Paste` (`Ctrl+V`) to the browser OS clipboard via `paste` events, `navigator.clipboard.read()`, and `navigator.clipboard.write()` (`image/png`), decoding client-side within `16384x16384`, `32 MiB` PNG, and `64 MiB` RGBA8 bounds with in-app fallback, undo/cancel parity, modal/text suppression, and zero network calls.
+
+#### Scenario: Browser paste event and clipboard read place decoded image as floating selection
+- GIVEN a `wasm32` canvas with no modal or text input focused
+- WHEN a `paste` event delivers a supported image item (`image/png`, `image/jpeg`, `image/webp`, `image/gif`, or `image/bmp`) or `Ctrl+V` / `Edit -> Paste` reads one via `navigator.clipboard.read()` (transcoding supported non-PNG blobs to PNG client-side after header dimension preflight, prioritizing `image/png` and then supported formats over unsupported ones)
+- THEN `decode_bounded_clipboard_png` enforces `1..=16384`, `32 MiB` PNG, and `64 MiB` RGBA8 limits, places the image as a floating selection at `(0, 0)` (auto-expanding with `secondary_color` if larger), `Escape` restores the pre-paste canvas, and committing supports a single undo step, while unsupported image formats are rejected without mutating the canvas
+
+#### Scenario: Browser copy and cut write PNG blob with graceful in-app fallback
+- GIVEN an active selection or whole canvas on `wasm32`
+- WHEN `Copy` or `Cut` runs with `navigator.clipboard.write()` permitted vs denied or unavailable
+- THEN the in-app clipboard updates immediately and `WebClipboardIntent::WritePng` writes `image/png` via `ClipboardItem`, while permission denial or unavailability preserves the in-app buffer (`ClipboardSync::LocalOnly`) with a non-failing status message
+
+#### Scenario: Browser paste suppresses modal/text conflicts and falls back cleanly
+- GIVEN an open modal, focused text input, empty/denied browser clipboard, or oversized/invalid image payload
+- WHEN a browser `paste` event or `Ctrl+V` / `Edit -> Paste` executes
+- THEN browser image paste is ignored while a modal or text input is active (preserving text paste), empty or denied reads fall back to the in-app clipboard or report a non-failing status, invalid or oversized payloads leave the canvas intact with an error status, and zero outbound network requests occur

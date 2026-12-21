@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# Prune old automated continuous-delivery GitHub Releases and their git tags
+# while preserving manual SemVer releases, drafts, the latest release, and the
+# tag currently live on https://crust.run/version.json.
+#
+# Usage:
+#   scripts/prune-cd-releases [OPTIONS]
+#
+# Options:
+#   --repo OWNER/REPO     Target GitHub repository (default: $GITHUB_REPOSITORY or LesserLasagna/Crust)
+#   --keep N              Number of newest CD releases to retain (default: $CD_RELEASE_KEEP or 10)
+#   --live-url URL        Live version manifest URL to protect (default: $LIVE_VERSION_URL or https://crust.run/version.json)
+#   --skip-live-check     Skip fetching the live version.json manifest
+#   --dry-run             Report deletions without modifying GitHub
+#   --help                Show usage
+set -euo pipefail
+
+usage() {
+  sed -n '2,15p' "$0"
+}
+
+die() {
+  printf 'prune-cd-releases: %s\n' "$*" >&2
+  exit 1
+}
+
+note() {
+  printf '%s\n' "$*"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    printf -- '- %s\n' "$*" >>"$GITHUB_STEP_SUMMARY"
+  fi
+}
+
+repo=${GITHUB_REPOSITORY:-LesserLasagna/Crust}
+keep=${CD_RELEASE_KEEP:-10}
+live_url=${LIVE_VERSION_URL:-https://crust.run/version.json}
+skip_live_check=0
+dry_run=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --repo)
+      [ "$#" -ge 2 ] || die "--repo requires OWNER/REPO"
+      repo=$2
+      shift 2
+      ;;
+    --keep)
+      [ "$#" -ge 2 ] || die "--keep requires a positive integer"
+      keep=$2
+      shift 2
+      ;;
+    --live-url)
+      [ "$#" -ge 2 ] || die "--live-url requires a URL"
+      live_url=$2
+      shift 2
+      ;;
+    --skip-live-check)
+      skip_live_check=1
+      shift
+      ;;
+    --dry-run)
+      dry_run=1
+      shift
+      ;;
+    --help | -h)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown argument: $1"
+      ;;
+  esac
+done
+
+[[ "$keep" =~ ^[1-9][0-9]*$ ]] || die "--keep must be a positive integer (got: '$keep')"
+[ -n "$repo" ] || die "--repo must not be empty"
+
+gh_bin=${GH_BIN:-gh}
+curl_bin=${CURL_BIN:-curl}
+
+workdir=$(mktemp -d)
+cleanup() {
+  rm -rf "$workdir"
+}
+trap cleanup EXIT
+
+live_tag=
+if [ "$skip_live_check" -eq 0 ]; then
+  live_json="$workdir/live-version.json"
+  live_http=$("$curl_bin" -sS --max-time 15 -w '%{http_code}' -o "$live_json" "$live_url") \
+    || die "failed to fetch live version manifest from $live_url"
+  if [ "$live_http" = "404" ]; then
+    printf '::notice::prune-cd-releases: %s returned HTTP 404 (legacy/unconfigured web deploy); proceeding without live tag pin\n' "$live_url"
+    live_tag=
+  elif [ "$live_http" = "200" ]; then
+    live_tag=$(jq -er '.tag | select(type == "string" and length > 0)' "$live_json" 2>/dev/null) \
+      || die "live version manifest missing valid .tag field: $live_url"
+  else
+    die "failed to fetch live version manifest from $live_url (HTTP $live_http)"
+  fi
+fi
+
+raw_pages="$workdir/releases-pages.json"
+merged="$workdir/releases.json"
+"$gh_bin" api --paginate "repos/$repo/releases?per_page=100" >"$raw_pages" \
+  || die "failed to list releases for $repo"
+jq -s 'add // []' "$raw_pages" >"$merged" \
+  || die "failed to parse paginated releases JSON for $repo"
+
+latest_err="$workdir/latest.err"
+latest_tag=
+if latest_out=$("$gh_bin" api "repos/$repo/releases/latest" --jq '.tag_name // ""' 2>"$latest_err"); then
+  latest_tag=$latest_out
+elif grep -qiE 'HTTP 404|404|not found' "$latest_err"; then
+  latest_tag=
+else
+  die "failed to query latest release for $repo: $(tr '\n' ' ' <"$latest_err")"
+fi
+
+cd_total=$(jq '
+  [ .[]
+    | select(.draft != true)
+    | select((.tag_name // "") | test("^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?[-.]main\\.[0-9]+\\.g[0-9a-f]{7}$"))
+  ] | length
+' "$merged")
+
+to_prune="$workdir/to-prune.txt"
+jq -r \
+  --argjson keep "$keep" \
+  --arg latest "$latest_tag" \
+  --arg live "$live_tag" '
+  [ .[]
+    | select(.draft != true)
+    | select((.tag_name // "") | test("^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?[-.]main\\.[0-9]+\\.g[0-9a-f]{7}$"))
+  ]
+  | sort_by([((.tag_name | capture("[-.]main\\.(?<n>[0-9]+)\\.g") | .n | tonumber)), (.published_at // .created_at // "")])
+  | reverse
+  | .[$keep:]
+  | map(.tag_name)
+  | map(select(. != $latest and . != $live))
+  | .[]
+' "$merged" >"$to_prune"
+
+pruned=0
+delete_failures=0
+while IFS= read -r tag; do
+  [ -n "$tag" ] || continue
+  if [ "$dry_run" -eq 1 ]; then
+    printf 'prune-cd-releases: [dry-run] would delete %s\n' "$tag"
+    pruned=$((pruned + 1))
+  else
+    del_err="$workdir/delete.err"
+    if "$gh_bin" release delete "$tag" --repo "$repo" --cleanup-tag --yes 2>"$del_err"; then
+      printf 'prune-cd-releases: deleted %s\n' "$tag"
+      pruned=$((pruned + 1))
+    elif grep -qiE 'release not found|HTTP 404|not found' "$del_err"; then
+      printf 'prune-cd-releases: already deleted %s\n' "$tag"
+    else
+      printf 'prune-cd-releases: failed to delete %s: %s\n' "$tag" "$(tr '\n' ' ' <"$del_err")" >&2
+      delete_failures=$((delete_failures + 1))
+    fi
+  fi
+done <"$to_prune"
+
+kept=$((cd_total - pruned))
+mode_note=
+if [ "$dry_run" -eq 1 ]; then
+  mode_note=" [dry-run]"
+fi
+note "prune-cd-releases: kept=${kept} pruned=${pruned}${mode_note} (keep=${keep}, live=${live_tag:-skipped}, latest=${latest_tag:-none})"
+if [ "$delete_failures" -gt 0 ]; then
+  die "${delete_failures} release deletion(s) failed"
+fi

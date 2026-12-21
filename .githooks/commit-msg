@@ -59,6 +59,14 @@ if line=$(grep -Ei -m1 "$attribution" <<<"$msg"); then
   reject "AI attribution is not allowed in commit messages: $line"
 fi
 
+# Author/committer identity must match the repository allowlist when committing.
+if [ "${COMMIT_MSG_STORED:-}" != 1 ]; then
+  repo_root=$(git rev-parse --show-toplevel)
+  if ! "$repo_root/scripts/check-author-identity" --ident; then
+    reject "commit author/committer identity is not in the repository allowlist"
+  fi
+fi
+
 # An empty message: git aborts it on its own.
 [ -n "$msg" ] || exit 0
 

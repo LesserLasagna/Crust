@@ -123,8 +123,12 @@ the new main. Online readiness reports `atomic-merge-destination` separately
 from branch protection, passing only when real remote evidence shows the
 controller identity may update `refs/heads/main` under every active
 pull-request ruleset. A separately authorized merge can still be recovered only
-after exact-head, main-target and merge-ancestry readback; this is not evidence
-that automatic delivery has been exercised.
+after exact-head, exact-base, main-target and merge-ancestry readback matching
+its previously verified checkpoint record; this logic is covered by offline
+tests, not evidence that automatic delivery has been exercised. Whenever
+`worker-inference-isolation` (or any other readiness check) is blocked, neither
+hosted dispatch nor `scripts/run-droid-pipeline` reaches that recovery path,
+even if both PRs are already merged and no worker invocation is needed.
 
 After confirmed implementation merge, a metadata-only PR from current main
 changes only this work-item's status. The same quality/review/protection checks

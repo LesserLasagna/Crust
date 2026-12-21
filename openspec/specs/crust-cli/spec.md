@@ -6,13 +6,13 @@ Defines Crust's full-featured CLI (`crust-cli`) providing complete scriptable pa
 
 ## Surface Parity
 
-- Desktop GUI: mirrors every canvas, drawing, selection, transform, history, and view capability of `crust-app` via either the live `crust-api` loopback server or offline `crust-core` headless execution.
-- CLI/OpenAPI/MCP: exposes the `canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`, and `openapi` command tree directly and backs all `crust-mcp` tool execution.
+- Desktop GUI: mirrors every canvas, drawing, selection, transform, history, view, version/metadata (`About Crust`), and explicit on-demand update check (`Check for Updates...`) capability of `crust-app` via either the live `crust-api` loopback server or offline `crust-core` headless execution.
+- CLI/OpenAPI/MCP: exposes the `canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`, `version`, `update`, and `openapi` command tree directly and backs all `crust-mcp` tool execution.
 
 ## Requirements
 
 ### Requirement: Full-Coverage CLI Command Tree and JSON Output
-`crust-cli` SHALL expose `canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`, and `openapi` subcommands providing full feature parity with `crust-app`, supporting `--json` structured output and deterministic exit codes (`0` ok, `1` runtime/API error, `2` usage/validation error).
+`crust-cli` SHALL expose `health`, `state`, `canvas`, `draw`, `select`, `transform`, `history`, `view`, and `openapi` subcommands providing full feature parity with `crust-app`, supporting `--json` structured output and deterministic exit codes (`0` ok, `1` runtime/API error, `2` usage/validation error).
 
 #### Scenario: Subcommands emit machine-readable JSON and deterministic exit codes
 - GIVEN `crust-cli` invoked with valid arguments vs malformed flags or invalid coordinates
@@ -26,3 +26,16 @@ Defines Crust's full-featured CLI (`crust-cli`) providing complete scriptable pa
 - GIVEN either a live `session.json` pointing to `crust-app` or `--file /tmp/work.png` with no display server
 - WHEN `crust-cli draw rect` runs with coordinates and `--json`
 - THEN live mode calls `POST /v1/draw/shape` with the Bearer token, and headless `--file` mode loads, mutates, saves the PNG via `crust-core`, and exits `0`
+
+### Requirement: Version Metadata and Explicit Update Check Commands
+`crust-cli` SHALL expose `-V`/`--version`, `crust-cli version` (matching `Help -> About Crust` / `GET /v1/meta`), and explicit `crust-cli update check` (matching `GET /v1/updates/check`). Version outputs MUST use `crust_core::version::release_version()`, support `--json` on subcommands, and perform zero background network calls on any other command.
+
+#### Scenario: CLI version and explicit update check return structured JSON metadata
+- GIVEN `crust-cli` invoked with `version --json` or explicit `update check --json`
+- WHEN executed offline (`version`) or explicitly querying latest release metadata (`update check`)
+- THEN `version --json` outputs `version`, `license`, `target`, `repository_url`, `releases_url`, and `wiki_url` with exit code `0`, and `update check --json` runs strictly on invocation and reports `current_version`, `latest_version`, `update_available`, `release_url`, and status cleanly
+
+#### Scenario: CLI -V and --version flags match shared release version
+- GIVEN `crust-cli` compiled with `CRUST_RELEASE_TAG=v0.1.0-main.42.g0123456` or without it
+- WHEN `crust-cli -V` or `crust-cli --version` runs
+- THEN stdout prints `crust-cli <release_version>` matching `crust_core::version::release_version()` and `version --json` with exit code `0`

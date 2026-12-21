@@ -1,14 +1,19 @@
 //! Explicitly consented, content-free application telemetry.
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use crate::logging::RedactingWriter;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::{
     analytics::Worker,
     flags::{self, Flag},
 };
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, OnceLock};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 /// Telemetry configuration. Missing or unrecognized consent disables everything.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct Config {
     consent: bool,
@@ -17,6 +22,7 @@ pub struct Config {
     dsn: Option<sentry::types::Dsn>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Config {
     /// Reads settings without mutating the process environment.
     #[must_use]
@@ -59,7 +65,7 @@ impl Config {
         Some(
             sentry::ClientOptions::new()
                 .dsn(&self.dsn.as_ref()?.to_string())
-                .release(concat!("crust@", env!("CARGO_PKG_VERSION")))
+                .release(crust_core::version::sentry_release())
                 .environment("desktop")
                 .server_name("crust-desktop")
                 .default_integrations(false)
@@ -80,7 +86,7 @@ impl Config {
                         timestamp: event.timestamp,
                         level: event.level,
                         message: Some("application failure".to_owned()),
-                        release: Some(concat!("crust@", env!("CARGO_PKG_VERSION")).into()),
+                        release: Some(crust_core::version::sentry_release().into()),
                         environment: Some("desktop".into()),
                         ..Default::default()
                     };
@@ -131,6 +137,7 @@ pub enum Event {
     Tool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Event {
     const fn name(self) -> &'static str {
         match self {
@@ -142,6 +149,7 @@ impl Event {
 }
 
 /// Owns telemetry resources for one application session.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct Telemetry {
     session: uuid::Uuid,
     analytics: Option<Worker>,
@@ -149,6 +157,7 @@ pub struct Telemetry {
     hub: Option<Arc<sentry::Hub>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Telemetry {
     /// Starts a telemetry session.
     ///
@@ -202,7 +211,7 @@ impl Telemetry {
                         "$geoip_disable": true,
                         "success": success,
                         "duration_ms": elapsed.as_secs_f64() * 1000.0,
-                        "release": env!("CARGO_PKG_VERSION")
+                        "release": crust_core::version::release_version()
                     }
                 })
                 .to_string(),
@@ -227,6 +236,7 @@ impl Telemetry {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Telemetry {
     fn drop(&mut self) {
         if let Some(hub) = &self.hub {
@@ -239,6 +249,7 @@ impl Drop for Telemetry {
 }
 
 /// Sends one operation's metrics, transaction, and failure event to the current hub.
+#[cfg(not(target_arch = "wasm32"))]
 fn record_sentry(event: &'static str, success: bool, elapsed: Duration) {
     sentry::metrics::counter("crust.operations", 1)
         .attribute("operation", event)
@@ -271,9 +282,11 @@ fn record_sentry(event: &'static str, success: bool, elapsed: Duration) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static GLOBAL: OnceLock<Telemetry> = OnceLock::new();
 
 /// Initializes process telemetry once. Configuration errors leave the app usable.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn initialize() {
     crate::logging::initialize();
     if let Ok(telemetry) = Telemetry::new(Config::from_lookup(|key| std::env::var(key).ok())) {
@@ -284,6 +297,7 @@ pub fn initialize() {
 }
 
 /// Runs the desktop event loop with its session's Sentry hub.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run<T>(operation: impl FnOnce() -> T) -> T {
     if let Some(hub) = GLOBAL.get().and_then(|telemetry| telemetry.hub.as_ref()) {
         sentry::Hub::run(Arc::clone(hub), operation)
@@ -293,13 +307,19 @@ pub fn run<T>(operation: impl FnOnce() -> T) -> T {
 }
 
 /// Records an operation in the process session, if initialized.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn record(event: Event, success: bool, elapsed: Duration) {
     if let Some(telemetry) = GLOBAL.get() {
         telemetry.record(event, success, elapsed);
     }
 }
 
+/// No-op telemetry recorder for browser WebAssembly builds without native transport.
+#[cfg(target_arch = "wasm32")]
+pub const fn record(_event: Event, _success: bool, _elapsed: std::time::Duration) {}
+
 /// Flushes queued events with a bounded wait before process exit.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn shutdown() {
     if let Some(telemetry) = GLOBAL.get() {
         if let Some(hub) = &telemetry.hub {
@@ -311,9 +331,12 @@ pub fn shutdown() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_arch = "wasm32"))]
     use super::{Config, record_sentry};
+    #[cfg(not(target_arch = "wasm32"))]
     use std::time::Duration;
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn transaction_statuses(envelopes: &[sentry::Envelope]) -> Vec<(String, String)> {
         envelopes
             .iter()
@@ -341,6 +364,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn operation_transactions_carry_success_status() {
         let config = Config::from_lookup(|key| match key {

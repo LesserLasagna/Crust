@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 import os
 from pathlib import Path
 import shutil
@@ -76,12 +77,25 @@ if args[:2] == ['volume', 'ls']:
     sys.exit(fb.handle_volume_ls(root, args))
 if args[:2] == ['volume', 'rm']:
     sys.exit(fb.handle_volume_rm(root, args))
+if args and args[0] == 'inspect':
+    sys.exit(fb.handle_broker_inspect(root, args, fail=(mode == 'inspect-fail')))
 if args[:1] == ['ps']:
     for cid in fb.list_containers(root, args):
         print(cid)
     sys.exit(0)
 if args[:1] == ['rm']:
     sys.exit(fb.remove_containers(root, args))
+if '--name' in args and args[args.index('--name')+1].startswith('crust-factory-egress-target-'):
+    if mode == 'target-fail':
+        sys.exit(7)
+    print(fb.register_container(root, args))
+    sys.exit(0)
+if '--name' in args and args[args.index('--name')+1].startswith('crust-factory-egress-control-'):
+    cname = args[args.index('--name')+1]
+    if mode == 'control-fail' or (mode == 'post-control-fail' and '-post-' in cname):
+        sys.exit(6)
+    print('egress-control: ok')
+    sys.exit(0)
 if '--name' in args and args[args.index('--name')+1].startswith('crust-factory-broker-probe-'):
     if mode == 'probe-fail':
         sys.exit(5)
@@ -123,6 +137,8 @@ sys.exit(99)
             python_link.symlink_to(sys.executable)
         saved_path = self.env["PATH"]
         self.env["PATH"] = str(self.bin)
+        calls_path = self.tree / "isolation-docker-calls.log"
+        self.write_fake_docker(calls_path=calls_path)
         try:
             result = self.readiness("--offline")
             checks = self.assert_ready(result)
@@ -131,8 +147,39 @@ sys.exit(99)
             self.assertNotIn("fk-secret-test-value", result.stdout + result.stderr)
             self.assertEqual(json.loads((self.bin / "containers.json").read_text()), {})
             self.assertEqual(json.loads((self.bin / "networks.json").read_text()), {})
+            # Verify positive control (pre + post) and isolated worker probe target the exact same inspected endpoint on distinct networks.
+            invocations = [
+                block.splitlines()
+                for block in calls_path.read_text().split("--\n")
+                if block.strip()
+            ]
+            def flag_values(argv, flag):
+                return [argv[i + 1] for i, item in enumerate(argv) if item == flag and i + 1 < len(argv)]
+            controls = [
+                argv for argv in invocations
+                if any(n.startswith("crust-factory-egress-control-") for n in flag_values(argv, "--name"))
+            ]
+            probes = [
+                argv for argv in invocations
+                if any(n.startswith("crust-factory-broker-probe-") for n in flag_values(argv, "--name"))
+            ]
+            self.assertEqual(len(controls), 2)
+            self.assertEqual(len(probes), 1)
+            expected_endpoint = "PROBE_EGRESS_TARGET=172.17.0.99:18080"
+            for ctrl in controls:
+                self.assertIn(expected_endpoint, flag_values(ctrl, "--env"))
+                ctrl_nets = flag_values(ctrl, "--network")
+                self.assertEqual(len(ctrl_nets), 1)
+                self.assertTrue(ctrl_nets[0].startswith("crust-factory-egress-net-"), ctrl_nets)
+            probe = probes[0]
+            self.assertIn(expected_endpoint, flag_values(probe, "--env"))
+            probe_nets = flag_values(probe, "--network")
+            self.assertEqual(len(probe_nets), 1)
+            self.assertTrue(probe_nets[0].startswith("crust-factory-net-"), probe_nets)
+            self.assertNotEqual(probe_nets[0], flag_values(controls[0], "--network")[0])
             for mode in ("net-fail", "not-internal", "host-exposed", "has-gateway",
-                         "create-fail", "start-fail", "probe-fail", "net-rm-fail"):
+                         "create-fail", "start-fail", "target-fail", "inspect-fail",
+                         "control-fail", "post-control-fail", "probe-fail", "net-rm-fail"):
                 with self.subTest(mode=mode):
                     (self.bin / "broker-mode").write_text(mode)
                     failed = self.readiness("--offline")
@@ -854,11 +901,10 @@ trap _test_inject_startup_sigterm DEBUG
         self.assertEqual(backend.read_text().strip(), "local")
 
     def rejects_preflight_with_a_different_valid_target_image(self):
-        old = "d4b21af89652e5c9159d38c82bede1ab7640d4fb7d475b76ffb0a99cf0478d8b"
         for path in (self.tree / ".kit-image-digest",
                      self.tree / ".devcontainer/compose.yaml",
                      self.tree / "factory/runners/rust-devcontainer.yaml"):
-            path.write_text(path.read_text().replace(old, "a" * 64))
+            path.write_text(re.sub(r"sha256:[0-9a-f]{64}", "sha256:" + "a" * 64, path.read_text()))
         calls = self.bin / "docker-diff-image-calls"
         self.write_fake_docker(calls_path=calls)
         self.env.pop("FACTORY_PREFLIGHT_CMD")
@@ -917,7 +963,7 @@ trap _test_inject_startup_sigterm DEBUG
         self.assertEqual(checks["preflight"]["state"], "not-run")
         self.env["FACTORY_PREFLIGHT_CMD"] = str(preflight)
         runner = self.tree / "factory/runners/rust-devcontainer.yaml"
-        runner.write_text(runner.read_text().replace("d4b21af8", "aaaaaaaa"))
+        runner.write_text(re.sub(r"sha256:[0-9a-f]{64}", "sha256:" + "a" * 64, runner.read_text()))
         result = self.readiness(human=True)
         self.assertEqual(result.returncode, 1)
         self.assertIn("blocked manifest", result.stdout)

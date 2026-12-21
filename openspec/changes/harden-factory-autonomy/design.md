@@ -126,8 +126,8 @@ checkpoint comment. Never store keys, full issue payloads, or raw prompts.
 The same issue always reuses its identity. Remote PR/head/merge readback is
 authoritative after restart; restored JSON is validated and cannot manufacture
 completed gates. An issue lock and repository admission lock propagate through
-controller children; one CI concurrency key per repo/issue covers manual and issue-label
-events together. WIP=1 admission requires audited closeout of other staged work.
+controller children; one repository-wide CI concurrency key covers manual and issue-label
+events across issues so hosted WIP=1 admission cannot race across runners. WIP=1 admission requires audited closeout of other staged work.
 
 Push only verified checkpoint commits through normal hooks. On hosted runner
 loss, unpublished partial implementation may be retried from the last verified
