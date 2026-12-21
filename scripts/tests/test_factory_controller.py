@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from factorylib.controller import Controller  # noqa: E402
 
 
-HARNESS = Path(__file__).resolve().parent / "controller_harness.py"
+HARNESS = ROOT / "scripts/factory-controller"
 
 
 class FactoryControllerTests(FactoryWorkerTests):
@@ -243,6 +243,7 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
         self.assertEqual(report["checkpoint"]["work_item"], "WI-019")
 
     def blocks_the_real_entry_point_before_any_worker_holds_the_inference_key(self):
+        (self.directory / "mode").write_text("broker-not-internal")
         result = subprocess.run([str(ROOT / "scripts/run-droid-pipeline"), "1001"],
                                 env=self.env, capture_output=True, text=True, timeout=15)
         self.assertNotEqual(result.returncode, 0)
@@ -465,26 +466,23 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
 
         # End-to-end controller pause on HTTP 402: exit 75 by default, exit 0 with FACTORY_NONFATAL_QUOTA=1.
         original_docker = self.docker.read_text()
-        self.docker.write_text(
-            "#!/bin/sh\n"
-            "case \"$1\" in\n"
-            "  rm|ps|volume) exit 0 ;;\n"
-            "esac\n"
-            "case \" $* \" in\n"
-            "  *' --entrypoint /opt/droid '*) echo 'droid 0.0.0-fixture'; exit 0 ;;\n"
-            "  *' image inspect '*) exit 0 ;;\n"
-            "esac\n"
-            "if [ -f \"$(dirname \"$0\")/crash-mode\" ]; then\n"
-            "  printf 'Error during droid execution: unexpected internal failure\\n' >&2\n"
-            "  exit 1\n"
-            "fi\n"
-            "printf 'sample resets in 99h\\n'\n"
-            "printf 'Error during droid execution: 402 {\"detail\":\"5-hour standard usage limit (resets in 2h 18min)\",\"status\":402}\\n' >&2\n"
-            "exit 1\n"
+        worker_hook = (
+            "if mode == 'missing':\n"
+            "    sys.exit(0)\n"
+            "if mode == 'crash-mode':\n"
+            "    print('Error during droid execution: unexpected internal failure', file=sys.stderr)\n"
+            "    sys.exit(1)\n"
+            "if mode == 'quota-402':\n"
+            "    print('sample resets in 99h')\n"
+            "    print('Error during droid execution: 402 ' + json.dumps("
+            "{'detail': '5-hour standard usage limit (resets in 2h 18min)', 'status': 402}), file=sys.stderr)\n"
+            "    sys.exit(1)\n"
         )
+        self.docker.write_text(original_docker.replace("if mode == 'missing':\n    sys.exit(0)\n", worker_hook, 1))
         self.docker.chmod(0o755)
-        crash_flag = self.docker.parent / "crash-mode"
+        mode_file = self.directory / "mode"
         try:
+            mode_file.write_text("quota-402")
             summary = self.directory / "step-summary.md"
             self.env["FACTORY_NONFATAL_QUOTA"] = "0"
             default_res = self.controller()
@@ -505,11 +503,11 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
             # Non-quota crash still exits 1 even when FACTORY_NONFATAL_QUOTA=1.
             (self.directory / "forge-state.json").write_text(
                 json.dumps({"labels": [{"name": "feature-pipeline"}], "comments": [], "items": []}))
-            crash_flag.write_text("1")
+            mode_file.write_text("crash-mode")
             crash_res = self.controller()
             self.assertEqual(crash_res.returncode, 1, crash_res.stdout + crash_res.stderr)
         finally:
-            crash_flag.unlink(missing_ok=True)
+            mode_file.unlink(missing_ok=True)
             self.env.pop("FACTORY_NONFATAL_QUOTA", None)
             self.env.pop("GITHUB_STEP_SUMMARY", None)
             self.docker.write_text(original_docker)
@@ -555,11 +553,26 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
                 subprocess.run(["git", "-C", str(work), "reset", "--hard", "-q", head], check=True, timeout=30)
 
                 fake_docker = self.directory / f"docker-{direction}"
+                tests_dir = str(Path(__file__).resolve().parent)
                 fake_docker.write_text(
                     "#!/usr/bin/env python3\n"
                     "import json, pathlib, shutil, sys\n"
+                    f"sys.path.insert(0, {tests_dir!r})\n"
+                    "import fake_broker_docker as fb\n"
+                    "root = pathlib.Path(__file__).parent\n"
                     "args = sys.argv[1:]\n"
-                    "if args and args[0] in ('ps', 'rm'): sys.exit(0)\n"
+                    "if '--mount' in args and any('target=/pki' in a for a in args): sys.exit(fb.handle_pki_mint(args))\n"
+                    "if args[:2] == ['network', 'create']: sys.exit(fb.handle_network_create(root, args))\n"
+                    "if args[:2] == ['network', 'inspect']: sys.exit(fb.handle_network_inspect(args))\n"
+                    "if args[:2] == ['network', 'ls']: sys.exit(fb.handle_network_ls(root, args))\n"
+                    "if args[:2] == ['network', 'connect']: sys.exit(fb.handle_network_connect(root, args))\n"
+                    "if args[:2] == ['network', 'rm']: sys.exit(fb.handle_network_rm(root, args))\n"
+                    "if args and args[0] == 'create': sys.exit(fb.handle_broker_create(root, args))\n"
+                    "if args and args[0] == 'start': sys.exit(fb.handle_broker_start(root, args))\n"
+                    "if args and args[0] == 'ps':\n"
+                    "    for cid in fb.list_containers(root, args): print(cid)\n"
+                    "    sys.exit(0)\n"
+                    "if args and args[0] == 'rm': sys.exit(fb.remove_containers(root, args))\n"
                     "mount = next(a for a in args if ',target=/work' in a)\n"
                     "checkout = pathlib.Path(mount.split('source=', 1)[1].split(',', 1)[0])\n"
                     "ctx = json.loads((checkout / '.factory/context.json').read_text())\n"

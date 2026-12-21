@@ -32,22 +32,35 @@ def volume_names(owner):
     return [f"crust-factory-cargo-{owner}", f"crust-factory-target-{owner}"]
 
 
-def remove_owned_containers(docker, owner, env=None):
+def reconcile_owned_resources(owner, list_resources, remove_resources, *,
+                              invalid_owner_error, readback_error,
+                              remove_error, remaining_error):
     if not re.fullmatch(r"[a-f0-9]{32}", owner):
-        raise ValueError("invalid owned-container cleanup identity")
+        raise ValueError(invalid_owner_error)
     label = f"label=crust.factory.run={owner}"
-    code, output = run([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)
+    code, output = list_resources(label)
     ids = output.split()
     if code or len(ids) > 100 or any(not re.fullmatch(r"[a-f0-9]{12,64}", value) for value in ids):
-        raise ValueError("owned build-container cleanup readback failed")
+        raise ValueError(readback_error)
     if not ids:
         return
-    code, _ = run([docker, "rm", "--force", *ids], env=env, timeout=15)
-    if code:
-        raise ValueError("owned build-container cleanup failed")
-    code, output = run([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15)
+    if remove_resources(ids):
+        raise ValueError(remove_error)
+    code, output = list_resources(label)
     if code or output.strip():
-        raise ValueError("owned build containers remain after cleanup")
+        raise ValueError(remaining_error)
+
+
+def remove_owned_containers(docker, owner, env=None):
+    reconcile_owned_resources(
+        owner,
+        lambda label: run([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15),
+        lambda ids: run([docker, "rm", "--force", *ids], env=env, timeout=15)[0] != 0,
+        invalid_owner_error="invalid owned-container cleanup identity",
+        readback_error="owned build-container cleanup readback failed",
+        remove_error="owned build-container cleanup failed",
+        remaining_error="owned build containers remain after cleanup",
+    )
 
 
 def remove_owned_build(docker, owner, env=None):

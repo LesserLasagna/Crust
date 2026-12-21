@@ -311,3 +311,26 @@ Delivery SHALL handle main movement across waits, preparation, and stale-ref rej
 - GIVEN a metadata PR changes status plus trailing bytes or executable mode
 - WHEN recovery validates the diff
 - THEN it rejects the PR because bytes or mode differ beyond the authorized status update
+
+### Requirement: Brokered Worker Inference
+Before starting a worker, the controller SHALL start a per-run HTTPS CONNECT broker holding `FACTORY_API_KEY` with pinned-image PKI. Workers SHALL hold only a disposable session token, proxy variables, and public CA on a host-isolated internal network (`inhibit_ipv4=true`). The broker SHALL bind only to its internal interface, allow only allowlisted hosts, and authenticate requests before dialing upstream. Cleanup SHALL remove owned containers and networks.
+
+#### Scenario: Worker holds no upstream key
+- GIVEN a tool-capable worker started by the controller
+- WHEN the worker container runs
+- THEN its environment and mounted files contain no upstream inference key and carry only the per-run session token, proxy address, and public CA certificate
+
+#### Scenario: Worker egress is limited to the broker and allowlisted Factory hosts
+- GIVEN a tool-capable worker started by the controller
+- WHEN any direct connection beyond the per-run internal network or any broker CONNECT to a non-allowlisted host is attempted
+- THEN the network or broker refuses it without exposing the upstream key
+
+#### Scenario: Broker startup failure fails closed
+- GIVEN the per-run broker cannot start or fails its topology verification
+- WHEN a worker stage would run
+- THEN the controller blocks the stage and never falls back to passing the upstream key to a worker
+
+#### Scenario: Run cleanup removes the broker
+- GIVEN an authorized run ends, times out, or is cancelled
+- WHEN the controller cleans up
+- THEN it removes the broker container and the per-run internal network it owns

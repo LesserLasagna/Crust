@@ -13,9 +13,11 @@ PR workflows. `GITHUB_TOKEN` is not a delivery fallback because its writes
 suppress those workflows. Secret presence does not prove a valid inference key
 or successful delivery. Default readiness spends no model credits.
 
-Autonomous delivery is blocked until worker inference is brokered outside the
-worker container: the readiness check `worker-inference-isolation` is always
-blocked and the hosted delivery job stops in its first step. See
+Worker inference is isolated through a per-run HTTPS CONNECT broker on a
+per-run Docker `--internal` network: only the broker container holds the
+upstream `FACTORY_API_KEY`, workers receive a disposable session token and an
+ephemeral public CA, and non-allowlisted egress is refused. Readiness verifies
+this topology in `worker-inference-isolation` without a model request. See
 [the factory overview](../factory/README.md#controller-execution-and-recovery).
 
 Repository variables `FACTORY_GIT_NAME` and `FACTORY_GIT_EMAIL` supply the

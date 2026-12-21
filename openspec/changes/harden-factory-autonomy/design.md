@@ -62,6 +62,32 @@ Build/gate execution retains the repository's offline container path. If this
 runner cannot execute the pinned binary, readiness blocks; it does not install
 tools into the image.
 
+Inference is brokered per run (#78): the controller starts a capability-free
+broker container (Python standard library + OpenSSL from the pinned
+`rust-devcontainer` image, keeping `ca.key` confined to container tmpfs) that
+alone holds the upstream `FACTORY_API_KEY`, attached to a per-run Docker
+`--internal` bridge with `com.docker.network.bridge.inhibit_ipv4=true` (no host
+bridge IPv4 gateway) and upstream egress. The broker binds its listener strictly
+to its internal worker-facing alias, enforces a short pre-authentication timeout
+and bounded connection slots, rejects `CONNECT` to non-allowlisted hosts,
+rejects unsupported HTTP `Upgrade` requests (`501`), handles `Expect: 100-continue`,
+caps aggregate fixed-length and chunked request bodies, and requires the verified
+per-run session token before dialing or writing upstream. A persistent upstream
+connection that closes while idle is retired before the next request is read and
+re-dialed lazily, so a worker request is never written into a dead connection and
+no already-written request bytes are ever replayed. The broker entry point takes
+its bind alias, port, and readiness marker from controller-provided settings only.
+Readiness skips the topology probe entirely when the trusted-image pin check
+blocked, and host-address discovery honors the run budget and cancellation.
+Workers join only the
+host-isolated internal network (no direct external or host-service egress),
+receive `HTTPS_PROXY`/`HTTP_PROXY`, the public ephemeral CA
+(`NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE`), and the disposable session token
+instead of the upstream key. Readiness verifies the internal network policy,
+denial of a benign host-side TCP listener, broker egress policy, and key
+isolation without performing a model request. A broker that cannot start or
+verify fails closed; no direct-key fallback exists.
+
 Trusted host-side validation must not resolve Python imports from a candidate
 working directory. Worker artifacts are path/type/size checked before host reads,
 and authoritative gate evidence uses an isolated snapshot of the verified
@@ -100,8 +126,8 @@ checkpoint comment. Never store keys, full issue payloads, or raw prompts.
 The same issue always reuses its identity. Remote PR/head/merge readback is
 authoritative after restart; restored JSON is validated and cannot manufacture
 completed gates. An issue lock and repository admission lock propagate through
-controller children; one CI concurrency key per repo/issue covers manual and issue-label
-events together. WIP=1 admission requires audited closeout of other staged work.
+controller children; one repository-wide CI concurrency key covers manual and issue-label
+events across issues so hosted WIP=1 admission cannot race across runners. WIP=1 admission requires audited closeout of other staged work.
 
 Push only verified checkpoint commits through normal hooks. On hosted runner
 loss, unpublished partial implementation may be retried from the last verified

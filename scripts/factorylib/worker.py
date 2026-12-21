@@ -11,6 +11,12 @@ import uuid
 import subprocess
 import tomllib
 
+from .broker import (
+    InferenceBroker,
+    base_docker_env as build_docker_env,
+    container_sandbox_args,
+    contains_any_secret,
+)
 from .contract import fields, read_contract
 from .evidence import load_result, relative_path, strings, validate_result
 from .process import run
@@ -71,10 +77,23 @@ def extract_quota_pause_reason(output):
     return "Paused: Factory Droid quota or rate limit reached; re-dispatch once quota resets."
 
 
+def _parsed_contains_secret(value, secrets_to_check):
+    if isinstance(value, str):
+        return contains_any_secret(value, secrets_to_check)
+    if isinstance(value, dict):
+        return any(
+            _parsed_contains_secret(k, secrets_to_check)
+            or _parsed_contains_secret(v, secrets_to_check)
+            for k, v in value.items()
+        )
+    if isinstance(value, list):
+        return any(_parsed_contains_secret(item, secrets_to_check) for item in value)
+    return False
+
+
 class WorkerFailure(ValueError):
-    def __init__(self, reason, checkout, *, quota_pause=False):
-        secret = os.environ.get("FACTORY_API_KEY", "")
-        if secret and secret in reason:
+    def __init__(self, reason, checkout, extra_secrets, *, quota_pause=False):
+        if contains_any_secret(reason, (os.environ.get("FACTORY_API_KEY", ""), *extra_secrets)):
             reason = "worker diagnostics contained inference credentials"
             quota_pause = False
         super().__init__(f"{reason}; checkout preserved at {checkout}")
@@ -162,8 +181,8 @@ def command(argv, tree, env, timeout=60, budget=None):
     return output
 
 
-def secret_free(data, secret):
-    if secret and secret.encode() in data:
+def secret_free(data, *secrets_to_check):
+    if contains_any_secret(data, (secret.encode() for secret in secrets_to_check if secret)):
         raise ValueError("worker output contains inference credentials")
     return data
 
@@ -203,7 +222,9 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
                "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
                "GIT_TERMINAL_PROMPT": "0"}
     docker = os.environ.get("FACTORY_DOCKER_BIN", "docker")
-    name = f"crust-worker-{expected['issue']}-{uuid.uuid4().hex}"
+    owner = uuid.uuid4().hex
+    name = f"crust-worker-{expected['issue']}-{owner}"
+    broker = None
     succeeded = False
     def prepare(argv, tree):
         return command(argv, tree, git_env, budget=budget)
@@ -258,44 +279,54 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
                "areas (core/io/ui/ci/deps/telemetry), dependencies (string list), risks (string list).")
         )
         (internal / "prompt.md").write_text(prompt)
-        docker_env = {key: os.environ[key] for key in ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONFIG")
-                      if key in os.environ}
-        docker_env["FACTORY_API_KEY"] = os.environ["FACTORY_API_KEY"]
-        argv = [docker, "run", "--rm", "--pull", "never", "--name", name,
-                "--label", f"crust.factory.issue={expected['issue']}",
-                "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-                "--pids-limit", "256", "--memory", "4g", "--cpus", "2",
-                "--user", f"{os.getuid()}:{os.getgid()}",
-                "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777",
-                "--env", "HOME=/tmp/crust-worker-home", "--env", "FACTORY_API_KEY",
-                "--env", "FACTORY_DROID_AUTO_UPDATE_ENABLED=false",
-                "--env", "GIT_CONFIG_GLOBAL=/dev/null", "--env", "GIT_CONFIG_NOSYSTEM=1",
-                "--mount", f"type=bind,source={checkout},target=/work",
-                "--mount", f"type=bind,source={Path(binary).resolve()},target=/opt/droid,readonly",
-                "--workdir", "/work", "--entrypoint", "/bin/sh", contract["image"], "-c",
-                'mkdir -m 700 "$HOME" && exec /opt/droid exec --auto high -o json '
-                '"Read .factory/prompt.md and perform only its current-stage contract."']
+        base_docker_env = build_docker_env()
+        broker = InferenceBroker(
+            contract["image"], os.environ["FACTORY_API_KEY"],
+            docker=docker, owner=owner, env=base_docker_env, budget=budget,
+        )
         try:
-            code, worker_output = run(argv, env=docker_env, timeout=contract["policy"]["worker_seconds"],
+            broker.start()
+            # Worker receives only the disposable per-run session token, never FACTORY_API_KEY.
+            worker_docker_env = {**base_docker_env, **broker.worker_env_overlay()}
+            argv = [docker, "run", "--rm", "--pull", "never", "--name", name,
+                    "--label", f"crust.factory.issue={expected['issue']}",
+                    *container_sandbox_args(256, "4g", 2, "/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777"),
+                    "--env", "HOME=/tmp/crust-worker-home",
+                    "--env", "FACTORY_DROID_AUTO_UPDATE_ENABLED=false",
+                    "--env", "GIT_CONFIG_GLOBAL=/dev/null", "--env", "GIT_CONFIG_NOSYSTEM=1",
+                    *broker.worker_args(),
+                    "--mount", f"type=bind,source={checkout},target=/work",
+                    "--mount", f"type=bind,source={Path(binary).resolve()},target=/opt/droid,readonly",
+                    "--workdir", "/work", "--entrypoint", "/bin/sh", contract["image"], "-c",
+                    'mkdir -m 700 "$HOME" && exec /opt/droid exec --auto high -o json '
+                    '"Read .factory/prompt.md and perform only its current-stage contract."']
+            code, worker_output = run(argv, env=worker_docker_env, timeout=contract["policy"]["worker_seconds"],
                                       budget=budget)
         finally:
-            # Killing a Docker client does not stop its daemon-owned container.
-            cleanup_code, _ = run([docker, "rm", "--force", name], env=docker_env, timeout=15)
-            if cleanup_code:
-                raise ValueError("owned container cleanup failed; verify and remove only this run's container")
+            # Both worker and broker containers carry crust.factory.run=<owner>, so one
+            # run-label reconciliation removes all owned containers before the network.
+            try:
+                broker.close()
+            except ValueError as err:
+                raise ValueError(
+                    f"owned run cleanup failed ({name}, run {broker.owner}): {err}"
+                ) from None
         if code:
             quota_reason = extract_quota_pause_reason(worker_output)
             if quota_reason:
-                raise WorkerFailure(quota_reason, checkout, quota_pause=True)
+                raise WorkerFailure(quota_reason, checkout, extra_secrets=(broker.session_token,), quota_pause=True)
             raise ValueError("isolated worker exited unsuccessfully")
         remove_worker_git(checkout / ".git")
         secret = os.environ["FACTORY_API_KEY"]
+        session_secret = broker.session_token
         result_path = internal / "result.json"
         if result_path.is_symlink() or not result_path.is_file():
             raise ValueError("worker did not produce a regular result file")
         if result_path.stat().st_size <= 65536:
-            secret_free(result_path.read_bytes(), secret)
+            secret_free(result_path.read_bytes(), secret, session_secret)
         result = load_result(result_path)
+        if _parsed_contains_secret(result, (secret, session_secret)):
+            raise ValueError("worker output contains inference credentials")
         validate_result("scorer" if scorer else "worker", result,
                         {**expected, "scorer": scorer}, require_approve=False)
         if inspect(["git", "rev-parse", "HEAD"]).strip() != expected["head"]:
@@ -356,7 +387,7 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
                     executable = os.fstat(stream.fileno()).st_mode & 0o111
                 if len(data) > ARTIFACT_BYTES:
                     raise ValueError("worker artifact is not a bounded regular file")
-                artifacts[file] = secret_free(data, secret)
+                artifacts[file] = secret_free(data, secret, session_secret)
                 modes[file] = 0o755 if executable else 0o644
             else:
                 artifacts[file] = None
@@ -371,7 +402,10 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
                     raise ValueError("worker changed dependency, lint, target, or test-discovery "
                                      "policy without explicit approval")
         if stage == "triage":
-            verify_scope(load_result(checkout / ".factory/triage.json"), expected, work_item)
+            triage_data = load_result(checkout / ".factory/triage.json")
+            if _parsed_contains_secret(triage_data, (secret, session_secret)):
+                raise ValueError("worker output contains inference credentials")
+            verify_scope(triage_data, expected, work_item)
         if stage == "spec":
             verify_spec(checkout, expected, work_item)
         succeeded = True
@@ -381,7 +415,8 @@ def execute_worker(source, expected, issue, work_item, scorer="", feedback="", b
             raise
         if isinstance(error, subprocess.TimeoutExpired):
             error = ValueError("isolated worker timeout exhausted; resume the same issue")
-        raise WorkerFailure(str(error), checkout) from None
+        extra = (broker.session_token,) if broker is not None else ()
+        raise WorkerFailure(str(error), checkout, extra_secrets=extra) from None
     finally:
         if succeeded:
             shutil.rmtree(directory)

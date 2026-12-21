@@ -9,8 +9,9 @@ import subprocess
 import tempfile
 import uuid
 
+from .broker import container_sandbox_args, verify_topology
 from .contract import read_contract
-from .process import run
+from .process import BudgetExhausted, Cancelled, run
 from .forge import completed_review, Forge
 from .protection import (NON_BLOCKING_PUSH_RULES, classic_blocks_beyond_push_allowlist,
                          classic_blocks_direct_push, classic_protection_selection,
@@ -95,6 +96,7 @@ def offline(tree, report, budget=None, env=None):
     command = os.environ.get("FACTORY_PREFLIGHT_CMD")
     argv = shlex.split(command) if command else [str(ROOT / "scripts/in-container"),
                                                 "--tree", str(tree), "just", "preflight"]
+    trusted_image = False
     if not contract or env.get("RUST_DEVCONTAINER") == "1":
         report.add("preflight", "blocked", "Validated manifest and enforced host sandbox required.",
                    "Resolve manifest failures and run readiness from the host.")
@@ -103,6 +105,7 @@ def offline(tree, report, budget=None, env=None):
         report.add("preflight", "blocked", "Target image differs from the trusted preflight image.",
                    "Use a controller with the same validated image pin as the target checkout.")
     else:
+        trusted_image = True
         owner = uuid.uuid4().hex
         reports = None
         if not command:
@@ -129,16 +132,35 @@ def offline(tree, report, budget=None, env=None):
                    "Pinned environment preflight passed." if passed
                    else "Preflight or owned-resource cleanup did not complete successfully.",
                    "" if passed else "Check runner availability and the bounded preflight command.")
-    inference_isolation(report)
+    inference_isolation(report, contract, budget, env, trusted_image)
     return contract
 
 
-def inference_isolation(report):
-    """Tool-capable workers hold the reusable upstream key until inference is brokered."""
-    report.add("worker-inference-isolation", "blocked",
-               "Workers would receive the reusable FACTORY_API_KEY alongside shell tools and open "
-               "egress; no brokered inference proxy exists.",
-               "Provide brokered inference with restricted worker egress before autonomous execution.")
+def inference_isolation(report, contract, budget, env, trusted_image):
+    """Verify per-run host-isolated internal network and credential-injecting broker without a model request."""
+    docker = shutil.which(os.environ.get("FACTORY_DOCKER_BIN", "docker"))
+    if not contract or not trusted_image:
+        report.add("worker-inference-isolation", "not-run",
+                   "Validated manifest matching the trusted controller image pin is required before verifying brokered worker isolation.",
+                   "Resolve the manifest or trusted-image blocker first.")
+        return
+    if not docker:
+        report.add("worker-inference-isolation", "blocked",
+                   "Docker is required to verify per-run brokered inference isolation.",
+                   "Use a runner with Docker provisioned; do not install a repair.")
+        return
+    try:
+        verify_topology(contract["image"], docker=docker, budget=budget, env=env)
+    except (Cancelled, BudgetExhausted):
+        raise
+    except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+        report.add("worker-inference-isolation", "blocked",
+                   f"Per-run brokered inference topology failed verification: {error}.",
+                   "Ensure Docker supports --internal networks with host IPv4 inhibition and the per-run broker passes verification.")
+        return
+    report.add("worker-inference-isolation", "passed",
+               "Per-run host-isolated internal network, pinned-image PKI, allowlisted HTTPS CONNECT "
+               "broker, and session-token isolation verified without a model request.")
 
 
 def sandbox(droid, *extra, name=None):
@@ -146,10 +168,7 @@ def sandbox(droid, *extra, name=None):
     if name:
         argv += ["--name", name]
     return argv + [
-        "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
-        "--pids-limit", "256", "--memory", "1g", "--cpus", "1",
-        "--user", f"{os.getuid()}:{os.getgid()}",
-        "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=256m,mode=1777",
+        *container_sandbox_args(256, "1g", 1, "/tmp:rw,exec,nosuid,nodev,size=256m,mode=1777"),
         *extra,
         "--mount", f"type=bind,source={os.path.realpath(droid)},target=/opt/droid,readonly"]
 
