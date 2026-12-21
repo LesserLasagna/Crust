@@ -91,8 +91,17 @@ for tool in rustfmt cargo-clippy cargo-nextest cargo-llvm-cov rustdoc \
   chmod +x "$tmp/bin/$tool"
 done
 
-export REAL_CARGO=$real_cargo REAL_FLOCK=$real_flock CARGO_TARGET_DIR=$tmp/target
-unset GATE_LOCKED GATE_SNAPSHOT GATE_REPORTS_DIR GATE_KEEP_GOING
+export REAL_CARGO=$real_cargo REAL_FLOCK=$real_flock CARGO_TARGET_DIR=$tmp/target GATE_LOCK_DIR=$tmp/locks
+unset GATE_LOCKED GATE_SNAPSHOT GATE_REPORTS_DIR GATE_KEEP_GOING CARGO_BUILD_BUILD_DIR CARGO_LLVM_COV_TARGET_DIR CARGO_LLVM_COV_BUILD_DIR
+
+lock_for_dir() {
+  local abs hash
+  abs=$(realpath -m -- "$1")
+  mkdir -p "$GATE_LOCK_DIR"
+  chmod 0700 "$GATE_LOCK_DIR" 2>/dev/null || true
+  hash=$(printf '%s' "$abs" | sha256sum | awk '{print $1}')
+  printf '%s/%s.lock\n' "$GATE_LOCK_DIR" "$hash"
+}
 
 fail() {
   printf 'FAIL: %s\n' "$1" >&2
@@ -137,9 +146,11 @@ grep -q 'gate: FAILED: repo-checks' "$tmp/false-pass.log" \
   || fail 'invalid source did not fail repository checks'
 printf 'PASS: stale success cannot accept invalid source\n'
 
+target_lock=$(lock_for_dir "$tmp/target")
+
 status=0
 : >"$tmp/cargo-args"
-timeout 10 flock -w 2 "$tmp/target/.gate.lock" env GATE_LOCK_WAIT=0 \
+timeout 10 flock -w 2 "$target_lock" env GATE_LOCK_WAIT=0 \
   PATH="$tmp/bin:$PATH" timeout 5 "$tmp/tree/scripts/gate" full \
   >"$tmp/locked.log" 2>&1 || status=$?
 [ "$status" -eq 1 ] || fail 'full gate did not respect another target lock'
@@ -150,7 +161,7 @@ fi
 printf 'PASS: full gate waits for the shared target lock\n'
 
 status=0
-timeout 10 flock -w 2 "$tmp/target/.gate.lock" env GATE_LOCK_WAIT=0 \
+timeout 10 flock -w 2 "$target_lock" env GATE_LOCK_WAIT=0 \
   PATH="$tmp/bin:$PATH" timeout 5 "$tmp/tree/scripts/gate" check \
   >"$tmp/check-locked.log" 2>&1 || status=$?
 [ "$status" -eq 1 ] || fail 'fast check did not respect another target lock'
@@ -193,11 +204,11 @@ for config in environment file; do
     for mode in full check; do
       status=0
       : >"$tmp/flock-args"
-      (cd "$tmp/$tree" && timeout 10 flock -w 2 "$tmp/target/.gate.lock" \
+      (cd "$tmp/$tree" && timeout 10 flock -w 2 "$target_lock" \
         "${cargo_env[@]}" GATE_LOCK_WAIT=0 PATH="$tmp/bin:$PATH" \
         timeout 5 scripts/gate "$mode") >"$tmp/config-locked.log" 2>&1 || status=$?
       [ "$status" -eq 1 ] || fail "$mode ignored the $config target lock in $tree"
-      expected_lock=$(printf '%q ' -w 0 "$tmp/target/.gate.lock" "$tmp/$tree/scripts/gate" "$mode")
+      expected_lock=$(printf '%q ' -w 0 "$target_lock" "$tmp/$tree/scripts/gate" "$mode")
       grep -Fxq -- "$expected_lock" "$tmp/flock-args" \
         || fail "$mode did not attempt the effective $config target lock in $tree"
       if grep -q '==> gate:' "$tmp/config-locked.log"; then
@@ -255,11 +266,16 @@ done
 rm -f "$tmp/inject-ext-proc-macro"
 printf 'PASS: clean_local purges foreign llvm-cov objects while keeping third-party caches\n'
 
-# Coverage fails closed if lcov.info references a file absent from or outside the gated tree.
+# Coverage fails closed for missing, external, and symlink-escaping SF entries,
+# while accepting ordinary in-tree sources (including via a symlinked tree root).
+ln -s "$tmp/other-tree/src/main.rs" "$tmp/tree/src/escape_file.rs"
+ln -s "$tmp/other-tree/src" "$tmp/tree/src/escape_dir"
 for bad_sf in \
   "$tmp/tree/src/pixel_grid.rs" \
   "$tmp/other-tree/src/main.rs" \
-  "$tmp/tree/src/../../other-tree/src/main.rs"; do
+  "$tmp/tree/src/../../other-tree/src/main.rs" \
+  "$tmp/tree/src/escape_file.rs" \
+  "$tmp/tree/src/escape_dir/main.rs"; do
   printf 'SF:%s\nend_of_record\n' "$bad_sf" >"$tmp/fixture.lcov"
   status=0
   run_gate full >"$tmp/foreign-lcov.log" 2>&1 || status=$?
@@ -269,20 +285,142 @@ for bad_sf in \
   grep -q 'foreign build artifact' "$tmp/foreign-lcov.log" \
     || fail "foreign SF entry ($bad_sf) lacked foreign-artifact diagnostic"
 done
-rm -f "$tmp/fixture.lcov"
-printf 'PASS: coverage step rejects foreign or out-of-tree source entries in lcov.info\n'
+rm -f "$tmp/fixture.lcov" "$tmp/tree/src/escape_file.rs" "$tmp/tree/src/escape_dir"
+ln -s "$tmp/tree" "$tmp/tree-link"
+PATH="$tmp/bin:$PATH" timeout 30 "$tmp/tree-link/scripts/gate" full >"$tmp/tree-link.log" 2>&1 \
+  || fail 'ordinary in-tree coverage failed when checkout was reached through a symlink'
+rm -f "$tmp/tree-link"
+printf 'PASS: coverage step rejects missing, external, and symlink-escaping SF entries while accepting in-tree sources\n'
 
-# GATE_LOCKED only skips re-locking when it matches the effective target directory.
+# Symlinked CARGO_LLVM_COV_TARGET_DIR still sweeps foreign objects without losing caches.
+mkdir -p "$tmp/real-cov/debug/deps"
+touch "$tmp/real-cov/debug/deps/libprobe.so" "$tmp/real-cov/debug/deps/libserde-0123456789abcdef.rlib"
+ln -s "$tmp/real-cov" "$tmp/cov-link"
+CARGO_LLVM_COV_TARGET_DIR="$tmp/cov-link" run_gate full >"$tmp/cov-link.log" 2>&1 \
+  || fail 'full gate failed with symlinked CARGO_LLVM_COV_TARGET_DIR'
+[ ! -e "$tmp/real-cov/debug/deps/libprobe.so" ] \
+  || fail 'foreign object survived cleanup through symlinked CARGO_LLVM_COV_TARGET_DIR'
+[ -e "$tmp/real-cov/debug/deps/libserde-0123456789abcdef.rlib" ] \
+  || fail 'third-party rlib deleted through symlinked CARGO_LLVM_COV_TARGET_DIR'
+rm -f "$tmp/cov-link"
+printf 'PASS: symlinked CARGO_LLVM_COV_TARGET_DIR sweeps foreign objects\n'
+
+# Separate Cargo build.build-dir coverage root is also swept while preserving caches.
+mkdir -p "$tmp/tree/.cargo" "$tmp/build-cache/llvm-cov-target/debug/deps"
+printf '[build]\ntarget-dir = "%s"\nbuild-dir = "%s"\n' "$tmp/target" "$tmp/build-cache" \
+  >"$tmp/tree/.cargo/config.toml"
+touch "$tmp/build-cache/llvm-cov-target/debug/deps/libprobe.so" \
+      "$tmp/build-cache/llvm-cov-target/debug/deps/foreign_bin-0123456789abcdef" \
+      "$tmp/build-cache/llvm-cov-target/debug/deps/libserde-0123456789abcdef.rlib" \
+      "$tmp/build-cache/llvm-cov-target/debug/deps/libext_macro-0123456789abcdef.so"
+chmod +x "$tmp/build-cache/llvm-cov-target/debug/deps/foreign_bin-0123456789abcdef"
+touch "$tmp/inject-ext-proc-macro"
+run_gate full >"$tmp/build-dir-cov.log" 2>&1 \
+  || fail 'full gate failed with separate build.build-dir'
+[ ! -e "$tmp/build-cache/llvm-cov-target/debug/deps/libprobe.so" ] \
+  || fail 'foreign shared object survived in separate build.build-dir coverage root'
+[ ! -e "$tmp/build-cache/llvm-cov-target/debug/deps/foreign_bin-0123456789abcdef" ] \
+  || fail 'foreign executable survived in separate build.build-dir coverage root'
+[ -e "$tmp/build-cache/llvm-cov-target/debug/deps/libserde-0123456789abcdef.rlib" ] \
+  || fail 'third-party rlib deleted in separate build.build-dir coverage root'
+[ -e "$tmp/build-cache/llvm-cov-target/debug/deps/libext_macro-0123456789abcdef.so" ] \
+  || fail 'external proc-macro deleted in separate build.build-dir coverage root'
+rm -f "$tmp/inject-ext-proc-macro" "$tmp/tree/.cargo/config.toml"
+printf 'PASS: separate Cargo build.build-dir coverage root is swept cleanly\n'
+
+# Shared CARGO_LLVM_COV_TARGET_DIR serializes direct gates with distinct CARGO_TARGET_DIRs.
+mkdir -p "$tmp/target-a" "$tmp/target-b" "$tmp/shared-cov/debug/deps"
+touch "$tmp/shared-cov/debug/deps/active_bin"
+shared_cov_lock=$(lock_for_dir "$tmp/shared-cov")
 status=0
-timeout 10 flock -w 2 "$tmp/target/.gate.lock" env GATE_LOCKED=/other/target GATE_LOCK_WAIT=0 \
+timeout 10 flock -w 2 "$shared_cov_lock" env \
+  CARGO_TARGET_DIR="$tmp/target-b" CARGO_LLVM_COV_TARGET_DIR="$tmp/shared-cov" \
+  GATE_LOCK_WAIT=0 PATH="$tmp/bin:$PATH" timeout 5 "$tmp/tree/scripts/gate" full \
+  >"$tmp/shared-cov-locked.log" 2>&1 || status=$?
+[ "$status" -eq 1 ] || fail 'direct gate bypassed shared CARGO_LLVM_COV_TARGET_DIR lock'
+[ -e "$tmp/shared-cov/debug/deps/active_bin" ] \
+  || fail 'blocked gate deleted artifact in locked shared CARGO_LLVM_COV_TARGET_DIR'
+printf 'PASS: shared CARGO_LLVM_COV_TARGET_DIR serializes gates with distinct ordinary targets\n'
+
+wait_for_file() {
+  local path=$1 deadline=$((SECONDS + 10))
+  while [ ! -f "$path" ]; do
+    [ "$SECONDS" -lt "$deadline" ] || fail "timed out waiting for $path"
+    sleep 0.05
+  done
+}
+
+# Full cargo clean cannot split mutual exclusion between a queued waiter and a late arrival.
+clean_target=$tmp/clean-target
+mkdir -p "$clean_target/debug"
+touch "$clean_target/debug/artifact"
+clean_lock=$(lock_for_dir "$clean_target")
+: >"$tmp/clean-race.log"
+cat >"$tmp/clean-holder-source" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'holder-ready\n' >"$1"
+deadline=$((SECONDS + 10))
+while [ ! -f "$2" ]; do [ "$SECONDS" -lt "$deadline" ] || exit 1; sleep 0.05; done
+(cd "$8" && CARGO_TARGET_DIR="$3" "$4" clean --locked --offline >/dev/null 2>&1 || true)
+printf 'cleaned\n' >"$5"
+deadline=$((SECONDS + 10))
+while [ ! -f "$6" ]; do [ "$SECONDS" -lt "$deadline" ] || exit 1; sleep 0.05; done
+sleep 0.2
+printf 'holder-exit\n' >>"$7"
+EOF
+cp "$tmp/clean-holder-source" "$tmp/bin/clean-holder"
+chmod +x "$tmp/bin/clean-holder"
+cat >"$tmp/clean-entrant-source" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s-enter\n' "$1" >>"$2"
+sleep 0.2
+printf '%s-exit\n' "$1" >>"$2"
+EOF
+cp "$tmp/clean-entrant-source" "$tmp/bin/clean-entrant"
+chmod +x "$tmp/bin/clean-entrant"
+flock "$clean_lock" "$tmp/bin/clean-holder" \
+  "$tmp/holder-ready" "$tmp/waiter-queued" "$clean_target" "$real_cargo" \
+  "$tmp/cleaned" "$tmp/late-queued" "$tmp/clean-race.log" "$tmp/tree" &
+holder_pid=$!
+wait_for_file "$tmp/holder-ready"
+(
+  printf 'queued\n' >"$tmp/waiter-queued"
+  exec flock -w 10 "$clean_lock" "$tmp/bin/clean-entrant" waiter "$tmp/clean-race.log"
+) &
+waiter_pid=$!
+wait_for_file "$tmp/cleaned"
+[ ! -d "$clean_target" ] || fail 'fixture cargo clean did not remove the disposable target directory'
+(
+  printf 'late\n' >"$tmp/late-queued"
+  exec flock -w 10 "$clean_lock" "$tmp/bin/clean-entrant" late "$tmp/clean-race.log"
+) &
+late_pid=$!
+wait "$holder_pid" "$waiter_pid" "$late_pid"
+events=$(tr '\n' ' ' <"$tmp/clean-race.log")
+case "$events" in
+  'holder-exit waiter-enter waiter-exit late-enter late-exit ' | \
+  'holder-exit late-enter late-exit waiter-enter waiter-exit ') ;;
+  *) fail "full cargo clean split mutual exclusion; events: $events" ;;
+esac
+printf 'PASS: full cargo clean preserves mutual exclusion across queued waiter and late arrival\n'
+
+# GATE_LOCKED canonicalizes target aliases without bypassing mismatched targets or deadlocking.
+status=0
+timeout 10 flock -w 2 "$target_lock" env GATE_LOCKED=/other/target GATE_LOCK_WAIT=0 \
   PATH="$tmp/bin:$PATH" timeout 5 "$tmp/tree/scripts/gate" full \
   >"$tmp/other-locked.log" 2>&1 || status=$?
 [ "$status" -eq 1 ] || fail 'mismatched GATE_LOCKED bypassed target lock'
-GATE_LOCKED="$tmp/target" run_gate full >"$tmp/same-locked.log" 2>&1 \
-  || fail 'matching GATE_LOCKED deadlocked or failed'
-printf 'PASS: GATE_LOCKED matches exact target path without bypassing or deadlocking\n'
+ln -s "$tmp/target" "$tmp/target-alias"
+timeout 10 flock -w 2 "$target_lock" env GATE_LOCKED="$tmp/target" GATE_LOCK_WAIT=0 \
+  CARGO_TARGET_DIR="$tmp/target-alias" PATH="$tmp/bin:$PATH" timeout 30 \
+  "$tmp/tree/scripts/gate" full >"$tmp/alias-locked.log" 2>&1 \
+  || fail 'symlinked CARGO_TARGET_DIR alias deadlocked against physical GATE_LOCKED'
+rm -f "$tmp/target-alias"
+printf 'PASS: GATE_LOCKED matches canonical target aliases without bypassing or deadlocking\n'
 
-# scripts/in-container serializes gate-service commands on /cache/target/.gate.lock.
+# scripts/in-container serializes gate-service commands on /cache/target and accepts fractional waits.
 cat >"$tmp/docker-source" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -297,15 +435,25 @@ chmod +x "$tmp/bin/fake-docker"
 : >"$tmp/docker-args"
 env -u RUST_DEVCONTAINER FACTORY_DOCKER_BIN="$tmp/bin/fake-docker" RDC_REPORTS="$tmp/reports" \
   "$top/scripts/in-container" --no-fetch --tree "$tmp/tree" cargo build
-grep -q 'gate flock -w 1800 /cache/target/\.gate\.lock env GATE_LOCKED=/cache/target cargo build$' "$tmp/docker-args" \
-  || fail 'in-container did not lock /cache/target/.gate.lock for gate service'
+grep -q 'gate flock -w 1800 /cache/target env GATE_LOCKED=/cache/target cargo build$' "$tmp/docker-args" \
+  || fail 'in-container did not lock /cache/target mountpoint for gate service'
+for valid_wait in 0 0.5 .5 12.25; do
+  : >"$tmp/docker-args"
+  env -u RUST_DEVCONTAINER FACTORY_DOCKER_BIN="$tmp/bin/fake-docker" RDC_REPORTS="$tmp/reports" \
+    GATE_LOCK_WAIT="$valid_wait" "$top/scripts/in-container" --no-fetch --tree "$tmp/tree" true \
+    || fail "in-container rejected valid GATE_LOCK_WAIT=$valid_wait"
+  grep -Fq "gate flock -w $valid_wait /cache/target env GATE_LOCKED=/cache/target true" "$tmp/docker-args" \
+    || fail "in-container did not forward GATE_LOCK_WAIT=$valid_wait"
+done
 : >"$tmp/docker-args"
 env -u RUST_DEVCONTAINER FACTORY_DOCKER_BIN="$tmp/bin/fake-docker" RDC_REPORTS="$tmp/reports" \
   "$top/scripts/in-container" --no-fetch --network --tree "$tmp/tree" cargo deny check advisories
 grep -q 'fetch cargo deny check advisories$' "$tmp/docker-args" \
   || fail 'in-container unexpectedly wrapped --network fetch service with gate lock'
-status=0
-env -u RUST_DEVCONTAINER FACTORY_DOCKER_BIN="$tmp/bin/fake-docker" RDC_REPORTS="$tmp/reports" \
-  GATE_LOCK_WAIT=abc "$top/scripts/in-container" --no-fetch --tree "$tmp/tree" true >/dev/null 2>&1 || status=$?
-[ "$status" -eq 2 ] || fail 'in-container did not reject non-integer GATE_LOCK_WAIT'
-printf 'PASS: in-container serializes gate-service commands on /cache/target/.gate.lock\n'
+for bad_wait in abc -1 1.2.3 . 1.; do
+  status=0
+  env -u RUST_DEVCONTAINER FACTORY_DOCKER_BIN="$tmp/bin/fake-docker" RDC_REPORTS="$tmp/reports" \
+    GATE_LOCK_WAIT="$bad_wait" "$top/scripts/in-container" --no-fetch --tree "$tmp/tree" true >/dev/null 2>&1 || status=$?
+  [ "$status" -eq 2 ] || fail "in-container did not reject invalid GATE_LOCK_WAIT=$bad_wait"
+done
+printf 'PASS: in-container serializes gate-service commands on /cache/target and supports fractional timeouts\n'

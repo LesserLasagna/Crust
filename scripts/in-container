@@ -241,15 +241,13 @@ fi
 service_cmd=("$@")
 if [ "$service" = gate ]; then
   gate_lock_wait=${GATE_LOCK_WAIT:-1800}
-  case "$gate_lock_wait" in
-    '' | *[!0-9]*)
-      printf 'in-container: GATE_LOCK_WAIT must be an integer, not %s\n' "$gate_lock_wait" >&2
-      exit 2
-      ;;
-  esac
-  # Serialize every gate-service command on the shared gate target volume so
-  # non-gate container builds cannot race an active gate run.
-  service_cmd=(flock -w "$gate_lock_wait" /cache/target/.gate.lock env GATE_LOCKED=/cache/target "$@")
+  if [[ ! "$gate_lock_wait" =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]]; then
+    printf 'in-container: GATE_LOCK_WAIT must be a non-negative number, not %s\n' "$gate_lock_wait" >&2
+    exit 2
+  fi
+  # Serialize every gate-service command on the shared gate target volume
+  # mountpoint itself so even unscoped `cargo clean` cannot unlink the lock.
+  service_cmd=(flock -w "$gate_lock_wait" /cache/target env GATE_LOCKED=/cache/target "$@")
 fi
 if [ -n "$fetch_lease" ]; then
   rc=0

@@ -42,18 +42,48 @@ case "$mode" in
     ;;
 esac
 
+has_cargo_build_dir_config() {
+  local dir=$PWD cfg
+  while :; do
+    for cfg in "$dir/.cargo/config.toml" "$dir/.cargo/config"; do
+      if [ -f "$cfg" ] && grep -q 'build-dir' "$cfg" 2>/dev/null; then
+        return 0
+      fi
+    done
+    [ "$dir" != "/" ] || break
+    dir=$(dirname "$dir")
+  done
+  local cargo_home=${CARGO_HOME:-${HOME:-}/.cargo}
+  for cfg in "$cargo_home/config.toml" "$cargo_home/config"; do
+    if [ -f "$cfg" ] && grep -q 'build-dir' "$cfg" 2>/dev/null; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 target=${CARGO_TARGET_DIR:-}
+build_dir=${CARGO_BUILD_BUILD_DIR:-}
+need_metadata=0
 if [ -z "$target" ]; then
+  need_metadata=1
+elif [ -z "$build_dir" ] && has_cargo_build_dir_config; then
+  need_metadata=1
+fi
+if [ "$need_metadata" = 1 ]; then
   if ! command -v cargo >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
     printf 'gate: INCOMPLETE, target-dir requires cargo and jq. Not green.\n' >&2
     exit 3
   fi
-  # Cargo also accepts target paths from configuration and CARGO_BUILD_TARGET_DIR.
-  target=$(cargo metadata --locked --offline --no-deps --format-version 1 \
-    | jq -er '.target_directory | select(type == "string" and length > 0)') || {
+  # Cargo also accepts target/build paths from configuration and CARGO_BUILD_*.
+  meta_dirs=$(cargo metadata --locked --offline --no-deps --format-version 1 \
+    | jq -er '[.target_directory, (.build_directory // "")] | @tsv') || {
     printf 'gate: could not resolve Cargo target directory\n' >&2
     exit 1
   }
+  IFS=$'\t' read -r meta_target meta_build <<<"$meta_dirs"
+  [ -n "$target" ] || target=$meta_target
+  [ -n "$build_dir" ] || build_dir=$meta_build
 fi
 coverage_min=${GATE_COVERAGE_MIN:-90}
 case "$coverage_min" in
@@ -62,17 +92,94 @@ case "$coverage_min" in
     exit 2
     ;;
 esac
-
-# One gate at a time per target directory: the hooks of several worktrees
-# share one cache volume, and cargo judges a local crate fresh by mtime.
-mkdir -p "$target"
-target_abs=$(cd "$target" && pwd)
-if [ "${GATE_LOCKED:-}" != "$target_abs" ]; then
-  export GATE_LOCKED=$target_abs
-  exec flock -w "${GATE_LOCK_WAIT:-1800}" "$target_abs/.gate.lock" "$PWD/scripts/gate" "$@"
+lock_wait=${GATE_LOCK_WAIT:-1800}
+if [[ ! "$lock_wait" =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]]; then
+  printf 'gate: GATE_LOCK_WAIT must be a non-negative number, not %s\n' "$lock_wait" >&2
+  exit 2
 fi
 
-reports=${GATE_REPORTS_DIR:-$target/gate-reports}
+target_abs=$(realpath -m -- "$target") || {
+  printf 'gate: could not canonicalize target directory %s\n' "$target" >&2
+  exit 1
+}
+build_abs=""
+if [ -n "$build_dir" ]; then
+  build_abs=$(realpath -m -- "$build_dir") || {
+    printf 'gate: could not canonicalize build directory %s\n' "$build_dir" >&2
+    exit 1
+  }
+fi
+
+cov_roots=()
+add_cov_root() {
+  local raw=$1 abs existing
+  [ -n "$raw" ] || return 0
+  abs=$(realpath -m -- "$raw") || return 1
+  for existing in "${cov_roots[@]}"; do
+    [ "$existing" != "$abs" ] || return 0
+  done
+  cov_roots+=("$abs")
+}
+add_cov_root "${CARGO_LLVM_COV_TARGET_DIR:-$target_abs/llvm-cov-target}" || exit 1
+if [ -n "${CARGO_LLVM_COV_BUILD_DIR:-}" ]; then
+  add_cov_root "$CARGO_LLVM_COV_BUILD_DIR" || exit 1
+fi
+if [ -n "$build_abs" ] && [ "$build_abs" != "$target_abs" ]; then
+  add_cov_root "$build_abs/llvm-cov-target" || exit 1
+fi
+
+# Lock a mountpoint directory itself (e.g. Docker volume /cache/target) so it is
+# shared across containers and cannot be unlinked by `cargo clean`. For ordinary
+# directories, place locks outside Cargo's cleanup scope so full `cargo clean`
+# cannot unlink the lock inode or dirty a git checkout.
+lock_path_for() {
+  local dir=$1
+  if [ "$dir" = "/" ] || { [ -d "$dir" ] && command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$dir"; }; then
+    printf '%s\n' "$dir"
+    return
+  fi
+  local lock_dir=${GATE_LOCK_DIR:-${TMPDIR:-/tmp}/crust-gate-locks-$(id -u)}
+  mkdir -p "$lock_dir" || return
+  chmod 0700 "$lock_dir" 2>/dev/null || true
+  local hash
+  hash=$(printf '%s' "$dir" | sha256sum | awk '{print $1}') || return
+  printf '%s/%s.lock\n' "$lock_dir" "$hash"
+}
+
+root_is_locked() {
+  local root=$1 entry entry_abs
+  [ -n "${GATE_LOCKED:-}" ] || return 1
+  local IFS=':'
+  for entry in $GATE_LOCKED; do
+    [ -n "$entry" ] || continue
+    entry_abs=$(realpath -m -- "$entry" 2>/dev/null || printf '%s' "$entry")
+    if [ "$entry_abs" = "$root" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# One gate at a time per effective storage root (target, build, and coverage
+# roots), acquired in sorted canonical order to prevent deadlocks.
+lock_roots=("$target_abs")
+if [ -n "$build_abs" ] && [ "$build_abs" != "$target_abs" ]; then
+  lock_roots+=("$build_abs")
+fi
+if [ "$mode" = full ] || [ "${GATE_SNAPSHOT:-0}" = 1 ]; then
+  lock_roots+=("${cov_roots[@]}")
+fi
+mapfile -t sorted_lock_roots < <(printf '%s\n' "${lock_roots[@]}" | LC_ALL=C sort -u)
+for lock_root in "${sorted_lock_roots[@]}"; do
+  if ! root_is_locked "$lock_root"; then
+    lock_path=$(lock_path_for "$lock_root") || exit 1
+    export GATE_LOCKED="${GATE_LOCKED:+$GATE_LOCKED:}$lock_root"
+    exec flock -w "$lock_wait" "$lock_path" "$PWD/scripts/gate" "$@"
+  fi
+done
+
+mkdir -p "$target_abs"
+reports=${GATE_REPORTS_DIR:-$target_abs/gate-reports}
 mkdir -p "$reports"
 # Reports belong to this invocation, including when a later step cannot run.
 rm -f -- "$reports/junit.xml" "$reports/lcov.info" "$reports/coverage.txt" "$reports/summary.md"
@@ -168,59 +275,80 @@ has_lib() {
 }
 
 # Purge stale or foreign executables, non-proc-macro shared libraries, and
-# profile data from the llvm-cov target directory while preserving third-party
-# .rlib/.rmeta and resolved external proc-macro .so caches.
+# profile data from every effective llvm-cov root (target, separate build-dir,
+# and env overrides) while preserving third-party .rlib/.rmeta and resolved
+# external proc-macro .so caches.
 clean_cov_objects() {
-  local cov_target=${CARGO_LLVM_COV_TARGET_DIR:-$target_abs/llvm-cov-target}
-  [ -d "$cov_target" ] || return 0
-  local pm_list pm
+  local meta pm_list pm meta_build
+  meta=$(cargo metadata --locked --offline --format-version 1) || return
+  meta_build=$(jq -r '.build_directory // empty' <<<"$meta") || return
+  if [ -n "$meta_build" ]; then
+    meta_build=$(realpath -m -- "$meta_build") || return
+    if [ "$meta_build" != "$target_abs" ]; then
+      add_cov_root "$meta_build/llvm-cov-target" || return
+    fi
+  fi
+
+  local any_existing=0 cov_root
+  for cov_root in "${cov_roots[@]}"; do
+    if [ -d "$cov_root" ]; then
+      any_existing=1
+      break
+    fi
+  done
+  [ "$any_existing" = 1 ] || return 0
+
   pm_list=$(
-    cargo metadata --locked --offline --format-version 1 \
-      | jq -r '
-          .workspace_members as $ws
-          | .packages[]
-          | select(.id as $id | ($ws | index($id)) | not)
-          | .targets[]
-          | select(.kind | index("proc-macro"))
-          | .name | gsub("-"; "_")
-        '
+    jq -r '
+        .workspace_members as $ws
+        | .packages[]
+        | select(.id as $id | ($ws | index($id)) | not)
+        | .targets[]
+        | select(.kind | index("proc-macro"))
+        | .name | gsub("-"; "_")
+      ' <<<"$meta"
   ) || return
   local -A ext_proc_macros=()
   while IFS= read -r pm; do
     [ -n "$pm" ] && ext_proc_macros["$pm"]=1
   done <<<"$pm_list"
 
-  find "$cov_target" -maxdepth 1 -type f \
-    \( -name '*.profraw' -o -name '*.profdata' -o -name '*-profraw-list' \) -delete || return
+  local cov_phys deps_dir profile_dir file base crate_part
+  for cov_root in "${cov_roots[@]}"; do
+    [ -d "$cov_root" ] || continue
+    cov_phys=$(cd "$cov_root" && pwd -P) || return
 
-  local deps_dir profile_dir file base crate_part
-  while IFS= read -r -d '' deps_dir; do
-    profile_dir=${deps_dir%/deps}
-    find "$profile_dir" -maxdepth 1 -type f ! -name '.*' -delete || return
-    if [ -d "$profile_dir/examples" ]; then
-      find "$profile_dir/examples" -maxdepth 1 -type f -delete || return
-    fi
-    while IFS= read -r -d '' file; do
-      base=${file##*/}
-      case "$base" in
-        *.rlib | *.rmeta | *.d | *.o | *.a | *.rcgu.*)
-          continue
-          ;;
-        *.so | *.dylib | *.dll)
-          if [[ "$base" =~ ^lib([A-Za-z0-9_]+)-[0-9a-f]{16}\.(so|dylib|dll)$ ]]; then
-            crate_part=${BASH_REMATCH[1]}
-            if [ -n "${ext_proc_macros[$crate_part]:-}" ]; then
-              continue
+    find "$cov_phys" -maxdepth 1 -type f \
+      \( -name '*.profraw' -o -name '*.profdata' -o -name '*-profraw-list' \) -delete || return
+
+    while IFS= read -r -d '' deps_dir; do
+      profile_dir=${deps_dir%/deps}
+      find "$profile_dir" -maxdepth 1 -type f ! -name '.*' -delete || return
+      if [ -d "$profile_dir/examples" ]; then
+        find "$profile_dir/examples" -maxdepth 1 -type f -delete || return
+      fi
+      while IFS= read -r -d '' file; do
+        base=${file##*/}
+        case "$base" in
+          *.rlib | *.rmeta | *.d | *.o | *.a | *.rcgu.*)
+            continue
+            ;;
+          *.so | *.dylib | *.dll)
+            if [[ "$base" =~ ^lib([A-Za-z0-9_]+)-[0-9a-f]{16}\.(so|dylib|dll)$ ]]; then
+              crate_part=${BASH_REMATCH[1]}
+              if [ -n "${ext_proc_macros[$crate_part]:-}" ]; then
+                continue
+              fi
             fi
-          fi
-          rm -f -- "$file" || return
-          ;;
-        *)
-          rm -f -- "$file" || return
-          ;;
-      esac
-    done < <(find "$deps_dir" -maxdepth 1 -type f -print0)
-  done < <(find "$cov_target" -mindepth 2 -maxdepth 3 -type d -name deps -print0)
+            rm -f -- "$file" || return
+            ;;
+          *)
+            rm -f -- "$file" || return
+            ;;
+        esac
+      done < <(find "$deps_dir" -maxdepth 1 -type f -print0)
+    done < <(find "$cov_phys" -mindepth 2 -maxdepth 3 -type d -name deps -print0)
+  done
 }
 
 # Only workspace artifacts are untrusted; dependency builds remain reusable.
@@ -264,7 +392,8 @@ coverage() {
     printf 'gate: coverage step did not produce %s/lcov.info\n' "$reports" >&2
     return 1
   fi
-  local workspace_root=$PWD sf_path candidate resolved parent
+  local workspace_root sf_path candidate resolved
+  workspace_root=$(pwd -P) || return
   local foreign_sources=()
   while IFS= read -r sf_path; do
     [ -n "$sf_path" ] || continue
@@ -272,15 +401,10 @@ coverage() {
       /*) candidate=$sf_path ;;
       *) candidate=$workspace_root/$sf_path ;;
     esac
-    if [ ! -e "$candidate" ]; then
+    if ! resolved=$(realpath -e -- "$candidate" 2>/dev/null); then
       foreign_sources+=("$sf_path")
       continue
     fi
-    parent=$(cd "$(dirname "$candidate")" 2>/dev/null && pwd) || {
-      foreign_sources+=("$sf_path")
-      continue
-    }
-    resolved=$parent/${candidate##*/}
     case "$resolved" in
       "$workspace_root"/*) ;;
       *) foreign_sources+=("$sf_path") ;;

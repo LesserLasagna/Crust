@@ -19,10 +19,10 @@ application behavior.
 ## Requirements
 
 ### Requirement: Full gate cache isolation
-Every gate invocation, including fast checks, MUST serialize on the target
-directory's gate lock. Full gates MUST clean workspace crate artifacts before
-running checks, regardless of `GATE_SNAPSHOT`. Third-party dependency artifacts
-MUST remain reusable.
+Every gate invocation, including fast checks, MUST serialize on locks outside
+Cargo's cleanup scope for the effective target and build directories. Full gates
+MUST clean workspace crate artifacts before running checks, regardless of
+`GATE_SNAPSHOT`. Third-party dependency artifacts MUST remain reusable.
 
 #### Scenario: An older checkout replaces a newer checkout
 - GIVEN a shared target directory containing a workspace executable from another checkout
@@ -30,31 +30,6 @@ MUST remain reusable.
 - WHEN the full gate runs without `GATE_SNAPSHOT`
 - THEN repository checks execute code rebuilt from the current source
 - AND stale artifacts cannot cause either a false pass or a false failure
-
-### Requirement: Coverage object and container-target isolation
-Full-gate cleanup MUST purge stale or foreign coverage objects (executables,
-non-proc-macro shared libraries, top-level artifacts, and profile data) from the
-effective `llvm-cov` target directory while keeping third-party `.rlib`,
-`.rmeta`, and external proc-macro `.so` caches. Coverage MUST fail closed if
-`lcov.info` references any file absent from or outside the gated tree.
-`scripts/in-container` `gate`-service commands MUST lock `/cache/target/.gate.lock`.
-
-#### Scenario: Foreign coverage objects survive from another checkout
-- GIVEN a shared target directory whose `llvm-cov-target` contains a foreign shared library (`libcrust_app.so` or a foreign crate `.so`), foreign test or binary executables, or stale `.profraw`/`.profdata` files alongside third-party `.rlib` and external proc-macro `.so` caches
-- WHEN the full gate runs
-- THEN cleanup purges the foreign shared libraries, executables, top-level artifacts, and profile data before coverage tests run
-- AND third-party `.rlib`, `.rmeta`, and external proc-macro `.so` caches remain intact
-
-#### Scenario: Coverage report contains a foreign source file
-- GIVEN a generated `lcov.info` contains an `SF:` entry pointing to a file absent from or outside the gated checkout
-- WHEN the full gate runs its coverage step
-- THEN the coverage step fails closed with a diagnostic naming the foreign source file
-
-#### Scenario: Non-gate container command shares the gate target volume
-- GIVEN `scripts/in-container` launches a command in the `gate` service
-- WHEN the container starts
-- THEN it acquires `/cache/target/.gate.lock` (setting `GATE_LOCKED=/cache/target`) before executing the command so non-gate builds cannot write into `crust-gate-target` concurrently with a gate run
-- AND a nested `scripts/gate` targeting `/cache/target` does not deadlock while a custom `CARGO_TARGET_DIR` still acquires its own target lock
 
 #### Scenario: Concurrent gates share a target directory
 - GIVEN a full gate and another full gate or fast check using the same target directory
@@ -76,6 +51,37 @@ effective `llvm-cov` target directory while keeping third-party `.rlib`,
 - GIVEN a contributor is in a subdirectory of the checkout
 - WHEN they invoke the gate through a relative path in full or check mode
 - THEN the gate relaunches successfully after acquiring its lock
+
+### Requirement: Coverage object and container-target isolation
+Full-gate cleanup MUST lock and sweep all effective `llvm-cov` roots (target,
+separate build dir, and env overrides, canonicalizing root symlinks) to purge
+foreign coverage objects while keeping third-party `.rlib`, `.rmeta`, and
+external proc-macro `.so` caches. Coverage MUST fail closed if `lcov.info`
+references any physically external or missing file. `scripts/in-container`
+`gate`-service runs MUST lock `/cache/target` across cleanup.
+
+#### Scenario: Foreign coverage objects survive from another checkout
+- GIVEN a shared target directory or separate Cargo build directory whose effective `llvm-cov` root (including a symlinked `CARGO_LLVM_COV_TARGET_DIR`) contains a foreign shared library (`libcrust_app.so` or a foreign crate `.so`), foreign test or binary executables, or stale `.profraw`/`.profdata` files alongside third-party `.rlib` and external proc-macro `.so` caches
+- WHEN the full gate runs
+- THEN cleanup purges the foreign shared libraries, executables, top-level artifacts, and profile data across every effective coverage root before coverage tests run
+- AND third-party `.rlib`, `.rmeta`, and external proc-macro `.so` caches remain intact
+
+#### Scenario: Shared coverage override serializes direct gates
+- GIVEN two direct gates with distinct `CARGO_TARGET_DIR` directories sharing one `CARGO_LLVM_COV_TARGET_DIR`
+- WHEN both run concurrently
+- THEN they acquire locks for all effective target, build, and coverage roots in a consistent sorted order across cleanup, tests, and reporting so neither can delete or corrupt the other's coverage artifacts
+
+#### Scenario: Coverage report contains a foreign or symlink-escaping source file
+- GIVEN a generated `lcov.info` contains an `SF:` entry pointing to a missing file, an external path, or an in-tree file or directory symlink resolving outside the physical checkout root
+- WHEN the full gate runs its coverage step
+- THEN the coverage step fails closed with a diagnostic naming the foreign source file (pre-run object cleanup remains the primary defense against stale objects whose source paths still exist in-tree)
+
+#### Scenario: Container-launched gate-service commands share the gate target volume
+- GIVEN `scripts/in-container` launches a command in the `gate` service (including unscoped `cargo clean` or fractional `GATE_LOCK_WAIT` values accepted by `flock`)
+- WHEN the container starts
+- THEN it acquires `flock` on the `/cache/target` mountpoint itself (setting `GATE_LOCKED=/cache/target`) so full cleanup cannot split the lock inode across queued waiters and new arrivals
+- AND a nested `scripts/gate` targeting `/cache/target` (even via a symlink alias) does not deadlock while a distinct target or coverage override still acquires its own lock
+- AND out-of-band direct commands inside a separate `dev` container that bypass both `scripts/in-container` and `scripts/gate` are outside launcher serialization and rely on full-gate pre-run cleanup
 
 ### Requirement: Fast loop compatibility
 The non-snapshot fast check MUST retain incremental workspace artifacts.
