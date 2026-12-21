@@ -15,7 +15,7 @@ from .contract import read_contract
 from .evidence import load_result, validate_checkpoint, validate_result
 from .contract import unique_object
 from .forge import Forge
-from .process import Budget, Cancelled, run
+from .process import Budget, BudgetExhausted, Cancelled, run
 from .readiness import offline, Report
 from .worker import WorkerFailure, execute_worker, identity_fields, ROOT, verify_spec
 from .quality import (Quality, RevisionNeeded, SECRETS, remove_owned_build,
@@ -195,6 +195,8 @@ class Controller:
         try:
             self.git("-c", "user.useConfigOnly=true", "var", "GIT_AUTHOR_IDENT")
             self.git("-c", "user.useConfigOnly=true", "var", "GIT_COMMITTER_IDENT")
+        except (Cancelled, BudgetExhausted):
+            raise
         except ValueError:
             raise ValueError("Git author identity is not configured; environment configuration failure") from None
 
