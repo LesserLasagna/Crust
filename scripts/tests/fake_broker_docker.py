@@ -250,7 +250,10 @@ def handle_volume_rm(root, args, fail=False):
     if pause_cfg.exists():
         cfg = json.loads(pause_cfg.read_text())
         if cfg.get("target") in targets:
-            (root / cfg["ready"]).write_text(str(os.getpid()))
+            ready_path = root / cfg["ready"]
+            pending = root / f"{cfg['ready']}.tmp"
+            pending.write_text(str(os.getpid()))
+            pending.replace(ready_path)
             deadline = time.monotonic() + float(cfg.get("timeout", 10.0))
             while time.monotonic() < deadline:
                 if cfg.get("abort") and (root / cfg["abort"]).exists():
@@ -281,12 +284,15 @@ def handle_volume_rm(root, args, fail=False):
         if isinstance(meta, dict) and "scopes" in meta:
             if forced:
                 del vols[target]
-            else:
+            elif "local" in meta["scopes"]:
                 remaining = [s for s in meta["scopes"] if s != "local"]
                 if remaining:
                     vols[target] = {**meta, "scopes": remaining}
                 else:
                     del vols[target]
+            else:
+                # Model real Docker's fallback: without a local volume, `volume rm` deletes the cluster copy.
+                del vols[target]
         else:
             del vols[target]
         print(target)

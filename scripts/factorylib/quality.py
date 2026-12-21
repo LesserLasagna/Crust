@@ -54,8 +54,8 @@ def validate_volume_selection(owners=None, volumes=None):
     return owner_set, volume_set
 
 
-def orphaned_factory_volumes(docker, budget=None, env=None, owners=None, volumes=None):
-    """Sorted list of local per-run factory cache volumes no existing container references."""
+def _discover_orphaned_volumes(docker, budget=None, env=None, owners=None, volumes=None):
+    """Return (sorted local orphan names, set of non-local/Swarm volume names)."""
     owner_set, volume_set = validate_volume_selection(owners=owners, volumes=volumes)
     code, output = run(
         [docker, "volume", "ls", "--format", "{{json .}}"],
@@ -64,6 +64,7 @@ def orphaned_factory_volumes(docker, budget=None, env=None, owners=None, volumes
     if code:
         raise ValueError("factory cache volume listing failed")
     candidates = set()
+    swarm_names = set()
     for line in output.splitlines():
         line = line.strip()
         if not line:
@@ -74,12 +75,12 @@ def orphaned_factory_volumes(docker, budget=None, env=None, owners=None, volumes
             raise ValueError("factory cache volume listing is malformed") from None
         if not isinstance(record, dict) or not isinstance(record.get("Name"), str):
             raise ValueError("factory cache volume listing is malformed")
-        # Exclude Swarm cluster volumes: local `docker ps` cannot see remote-node mounts.
-        if record.get("Scope") != "local":
-            continue
-        if record.get("Availability") not in (None, "", "N/A"):
-            continue
         name = record["Name"]
+        # Exclude Swarm cluster volumes: local `docker ps` cannot see remote-node mounts,
+        # and `docker volume rm` cannot restrict deletion to local scope if names collide.
+        if record.get("Scope") != "local" or record.get("Availability") not in (None, "", "N/A"):
+            swarm_names.add(name)
+            continue
         match = FACTORY_VOLUME_PATTERN.fullmatch(name)
         if not match or name in candidates:
             continue
@@ -95,16 +96,27 @@ def orphaned_factory_volumes(docker, budget=None, env=None, owners=None, volumes
             raise ValueError(f"cannot verify usage of factory cache volume {name}")
         if not users.split():
             orphans.append(name)
+    return orphans, swarm_names
+
+
+def orphaned_factory_volumes(docker, budget=None, env=None, owners=None, volumes=None):
+    """Sorted list of local per-run factory cache volumes no existing container references."""
+    orphans, _ = _discover_orphaned_volumes(docker, budget=budget, env=env, owners=owners, volumes=volumes)
     return orphans
 
 
 def remove_orphaned_volumes(docker, env=None, owners=None, volumes=None):
     """Remove selected unused local per-run factory cache volumes; return (removed, failed)."""
-    orphans = orphaned_factory_volumes(docker, env=env, owners=owners, volumes=volumes)
+    orphans, swarm_names = _discover_orphaned_volumes(docker, env=env, owners=owners, volumes=volumes)
     removed = []
     failed = []
     for name in orphans:
-        # Omit --force so Docker keeps in-use protection and never touches same-named cluster volumes.
+        if name in swarm_names:
+            # Fail closed: `docker volume rm` has no --scope local flag and can fall
+            # through to deleting a same-named unused Swarm cluster volume under races.
+            failed.append(name)
+            continue
+        # Omit --force so Docker keeps in-use protection.
         code, _ = run([docker, "volume", "rm", name], timeout=60, env=env)
         if code == 0:
             removed.append(name)
