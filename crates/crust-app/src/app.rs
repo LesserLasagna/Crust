@@ -300,20 +300,37 @@ impl PaintApp {
         }
     }
 
+    /// Whether a non-repeat `key` press whose own modifier snapshot satisfies
+    /// `accept` arrived this frame.
+    fn key_down_event(
+        i: &egui::InputState,
+        key: egui::Key,
+        accept: impl Fn(&egui::Modifiers) -> bool,
+    ) -> bool {
+        i.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: event_key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if *event_key == key && accept(modifiers)
+            )
+        })
+    }
+
     fn ctrl_key_pressed(i: &egui::InputState, key: egui::Key) -> bool {
-        (i.modifiers.command && i.key_pressed(key))
-            || i.events.iter().any(|event| {
-                matches!(
-                    event,
-                    egui::Event::Key {
-                        key: event_key,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                        ..
-                    } if *event_key == key && modifiers.command
-                )
-            })
+        (i.modifiers.command && i.key_pressed(key)) || Self::key_down_event(i, key, |m| m.command)
+    }
+
+    /// Whether `key` was pressed with `Ctrl`/`Cmd` held, `Shift` exactly as
+    /// `shift`, and no `Alt`, judged by the modifiers recorded on the key event
+    /// itself so a modifier released in the same frame cannot change which chord
+    /// is recognized.
+    fn exact_chord_pressed(i: &egui::InputState, key: egui::Key, shift: bool) -> bool {
+        Self::key_down_event(i, key, |m| m.command && m.shift == shift && !m.alt)
     }
 
     fn shortcut_from_input(
@@ -337,9 +354,8 @@ impl PaintApp {
             return Some(ShortcutCommand::OpenSettings);
         }
         if !text_edit_focused
-            && !i.modifiers.alt
-            && ((!shift && Self::ctrl_key_pressed(i, egui::Key::K))
-                || (shift && Self::ctrl_key_pressed(i, egui::Key::P)))
+            && (Self::exact_chord_pressed(i, egui::Key::K, false)
+                || Self::exact_chord_pressed(i, egui::Key::P, true))
         {
             return Some(ShortcutCommand::OpenOmniBar);
         }

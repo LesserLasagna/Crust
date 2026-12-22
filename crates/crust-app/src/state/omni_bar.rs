@@ -110,7 +110,12 @@ pub(crate) const OMNI_COMMANDS: [OmniEntry; 33] = [
         ShortcutCommand::SaveAs,
     ),
     OmniEntry::shortcut("Edit", "Undo", "Ctrl+Z", ShortcutCommand::Undo),
-    OmniEntry::shortcut("Edit", "Redo", "Ctrl+Y", ShortcutCommand::Redo),
+    OmniEntry::shortcut(
+        "Edit",
+        "Redo",
+        "Ctrl+Y / Ctrl+Shift+Z",
+        ShortcutCommand::Redo,
+    ),
     OmniEntry::shortcut("Edit", "Cut", "Ctrl+X", ShortcutCommand::Cut),
     OmniEntry::shortcut("Edit", "Copy", "Ctrl+C", ShortcutCommand::Copy),
     OmniEntry::shortcut("Edit", "Paste", "Ctrl+V", ShortcutCommand::Paste),
@@ -225,6 +230,15 @@ impl PaintAppState {
         }
         self.cancel_drag_previews();
         self.modal = ActiveModal::OmniBar(OmniBarDraft::default());
+    }
+
+    /// Dismisses an open Omni Bar without running a command. Unlike
+    /// [`Self::close_modal`], this keeps any deferred document action (such as a
+    /// browser save still completing before `New` / `Open`) intact.
+    pub(crate) fn close_omni_bar(&mut self) {
+        if matches!(self.modal, ActiveModal::OmniBar(_)) {
+            self.modal = ActiveModal::None;
+        }
     }
 
     /// Replaces the Omni Bar search text and highlights the best match.

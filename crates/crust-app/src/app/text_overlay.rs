@@ -4,6 +4,7 @@ use crust_core::{GLYPH_HEIGHT, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use eframe::egui;
 
 use super::{PaintApp, forge_primary_button, forge_secondary_button};
+use crate::state::ActiveModal;
 use crate::theme;
 
 /// Gap in screen points between the placement box and the overlay window.
@@ -75,6 +76,7 @@ impl PaintApp {
         let mut place = false;
         let mut cancel = false;
         let pos = self.text_overlay_pos(ctx.content_rect());
+        let inert = self.state.modal != ActiveModal::None;
 
         let window = egui::Window::new("Place Text")
             .frame(theme::modal_frame())
@@ -82,6 +84,11 @@ impl PaintApp {
             .resizable(false)
             .fixed_pos(pos)
             .show(ctx, |ui| {
+                // A modal or the Omni Bar on top keeps the draft visible but inert,
+                // so a click that lands here can only dismiss the overlay above.
+                if inert {
+                    ui.disable();
+                }
                 ui.push_id(entry_id, |ui| {
                     ui.horizontal(|ui| {
                         let label = ui.label("Text:");
@@ -123,7 +130,9 @@ impl PaintApp {
 
         self.state.set_text_entry_text(&text);
         self.state.set_font_size(font_size);
-        if cancel {
+        if inert {
+            // Nothing behind an overlay may commit or discard the draft.
+        } else if cancel {
             self.state.cancel_text_entry();
         } else if place {
             self.state.confirm_text_entry();

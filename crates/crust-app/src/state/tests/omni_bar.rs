@@ -136,6 +136,17 @@ fn omni_bar_opens_only_without_modal_and_blocks_canvas_shortcuts() {
     assert_eq!(state.tool, Tool::Pencil);
     assert!(!state.history.can_undo());
 
+    // Dismissing keeps a deferred document action that is still completing.
+    state.pending_after_save = Some(super::super::PendingAction::NewCanvas);
+    state.open_omni_bar();
+    state.handle_shortcut(ShortcutCommand::CancelOrCloseModal);
+    assert_eq!(state.modal, ActiveModal::None);
+    assert_eq!(
+        state.pending_after_save,
+        Some(super::super::PendingAction::NewCanvas)
+    );
+    state.pending_after_save = None;
+
     // It never replaces another open modal.
     state.open_settings_modal();
     state.open_omni_bar();

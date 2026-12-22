@@ -946,6 +946,19 @@ impl PaintAppState {
         }
     }
 
+    /// Cancels any active canvas-resize or pointer drag (discarding live shape and
+    /// marquee previews) before an overlay opens, leaving open text drafts and
+    /// floating selections untouched.
+    pub(crate) const fn cancel_drag_previews(&mut self) {
+        self.cancel_canvas_resize();
+        if matches!(
+            self.drag.take(),
+            Some(DragState::Shape { .. } | DragState::SelectMarquee { .. })
+        ) {
+            self.texture_dirty = true;
+        }
+    }
+
     /// Cancels an active resize drag, an open text entry, any active drag, or
     /// cancels/restores an active selection on `Escape`.
     pub(crate) fn cancel_selection_or_drag(&mut self) {
@@ -1278,7 +1291,11 @@ impl PaintAppState {
     pub(crate) fn handle_shortcut(&mut self, cmd: ShortcutCommand) {
         if self.modal != ActiveModal::None {
             if matches!(cmd, ShortcutCommand::CancelOrCloseModal) {
-                self.close_modal();
+                if matches!(self.modal, ActiveModal::OmniBar(_)) {
+                    self.close_omni_bar();
+                } else {
+                    self.close_modal();
+                }
             }
             return;
         }

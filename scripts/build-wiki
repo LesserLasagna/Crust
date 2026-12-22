@@ -219,6 +219,7 @@ Crust provides a focused classic Paint workspace with nearest-neighbor `0.25x` t
 - **Clipboard & Crop:** `Ctrl+X` (Cut), `Ctrl+C` (Copy selection or full canvas), `Ctrl+V` (Paste floating selection with auto-expand), `Edit -> Crop to Selection`.
 - **Image Transforms:** `Image -> Rotate 90° CW/CCW / 180°`, `Flip Horizontal / Vertical`, `Invert Colors`.
 - **Zoom & Pixel Grid:** `Ctrl+=` (Zoom In), `Ctrl+-` (Zoom Out), `Ctrl+0` (Reset `100%`), `Ctrl+G` (Toggle Pixel Grid at `>= 400%` zoom).
+- **Command Palette (Omni Bar):** `Ctrl+K` or `Ctrl+Shift+P` (also `View -> Command Palette...`) opens a fuzzy search over tools, file, edit, view, image-transform, and Settings commands; `Up`/`Down` to move, `Enter` to run, `Esc` to close.
 
 ## Desktop vs Browser WebAssembly Workflows
 

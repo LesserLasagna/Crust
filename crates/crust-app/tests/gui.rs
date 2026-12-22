@@ -931,12 +931,43 @@ fn omni_bar_dismisses_with_escape_or_outside_click_and_runs_clicked_rows() {
     harness.get_by_label("No matching commands");
     assert!(harness.get_by_label("COMMAND PALETTE").is_focused());
 
+    // Tab cannot move focus out of the search input.
+    harness.key_press(Key::Tab);
+    harness.run();
+    harness.run();
+    assert!(harness.get_by_label("COMMAND PALETTE").is_focused());
+
     // Background sidebar tools are disabled; clicking outside only dismisses.
     harness.get_by_label("Fill").click();
     harness.run();
     assert!(harness.query_by_label("COMMAND PALETTE").is_none());
     harness.get_by_label_contains("Pencil (1 px)");
     harness.get_by_label("Saved");
+
+    // A Place Text draft behind the palette is inert: clicking its Place button
+    // only dismisses the palette and leaves the draft uncommitted.
+    harness.key_press(Key::T);
+    harness.run();
+    click_canvas(&mut harness);
+    harness.event(Event::Text("Hi".to_owned()));
+    harness.run();
+    harness.get_by_label("View").click();
+    harness.run();
+    harness.get_by_label("Command Palette... (Ctrl+K)").click();
+    harness.run();
+    // An empty result list keeps the palette short so the Place button stays exposed.
+    harness.get_by_label("COMMAND PALETTE").type_text("zzzz");
+    harness.run();
+    harness.get_by_label("No matching commands");
+    harness.get_by_label("Place").click();
+    harness.run();
+    assert!(harness.query_by_label("COMMAND PALETTE").is_none());
+    harness.get_by_label("Place Text");
+    harness.get_by_label("Saved");
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.key_press(Key::B);
+    harness.run();
 
     // Clicking a row executes it.
     harness.key_press_modifiers(Modifiers::COMMAND, Key::K);

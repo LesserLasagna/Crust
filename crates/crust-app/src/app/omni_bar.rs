@@ -19,7 +19,7 @@ fn entry_hint(entry: &OmniEntry) -> &'static str {
     }
 }
 
-/// Renders one command row and returns the response of its button.
+/// Renders one command row; the title button and its shortcut hint form one click target.
 fn command_row(ui: &mut egui::Ui, entry: &OmniEntry, selected: bool, width: f32) -> egui::Response {
     ui.horizontal(|ui| {
         let (fill, stroke, text) = if selected {
@@ -37,8 +37,10 @@ fn command_row(ui: &mut egui::Ui, entry: &OmniEntry, selected: bool, width: f32)
             .corner_radius(theme::RADIUS_FRAME)
             .min_size(egui::vec2((width - HINT_COLUMN_WIDTH).max(120.0), 0.0));
         let response = ui.add(button);
-        ui.label(mono(entry_hint(entry), 10.5, theme::STEEL));
-        response
+        let hint = egui::Label::new(mono(entry_hint(entry), 10.5, theme::STEEL))
+            .selectable(false)
+            .sense(egui::Sense::click());
+        response | ui.add(hint)
     })
     .inner
 }
@@ -58,7 +60,15 @@ impl PaintApp {
         }
     }
 
-    /// Renders the Omni Bar overlay: a focused search field over the filtered
+    /// Highlighted row index of the open Omni Bar (`0` when it is closed).
+    const fn omni_selected(&self) -> usize {
+        match &self.state.modal {
+            ActiveModal::OmniBar(draft) => draft.selected,
+            _ => 0,
+        }
+    }
+
+    /// Renders the Omni Bar overlay: a focus-locked search field over the filtered
     /// command list, navigated with `Up` / `Down` and executed with `Enter` or a click.
     pub(super) fn ui_omni_bar(&mut self, ctx: &egui::Context, just_opened: bool) {
         let (up, down, enter) = ctx.input_mut(|i| {
@@ -68,14 +78,10 @@ impl PaintApp {
                 !just_opened && i.key_pressed(egui::Key::Enter),
             )
         });
-        if up != down {
-            self.state.move_omni_selection(down);
-        }
         let ActiveModal::OmniBar(draft) = &self.state.modal else {
             return;
         };
         let mut query = draft.query.clone();
-        let mut selected = draft.selected;
         let viewport = ctx.content_rect();
         let width = (viewport.width() - 48.0).clamp(220.0, 420.0);
         let list_height = (viewport.height() - 220.0).clamp(96.0, 300.0);
@@ -94,16 +100,24 @@ impl PaintApp {
                     .add(
                         egui::TextEdit::singleline(&mut query)
                             .hint_text("Type a command...")
+                            .lock_focus(true)
                             .desired_width(f32::INFINITY),
                     )
                     .labelled_by(label.id);
                 if !field.has_focus() {
                     field.request_focus();
                 }
+                // Apply this frame's typing before its navigation so a batched
+                // "last character, then Down" highlights within the new results.
                 let edited = field.changed();
                 if edited {
-                    selected = 0;
+                    self.state.set_omni_query(&query);
                 }
+                if up != down {
+                    self.state.move_omni_selection(down);
+                }
+                let selected = self.omni_selected();
+                let reveal = just_opened || edited || up || down;
                 let matches = omni_matches(&query);
                 ui.add_space(6.0);
                 if matches.is_empty() {
@@ -115,7 +129,7 @@ impl PaintApp {
                         for (index, entry) in matches.iter().enumerate() {
                             let is_selected = index == selected;
                             let row = command_row(ui, entry, is_selected, width);
-                            if is_selected && (up || down || edited) {
+                            if is_selected && reveal {
                                 row.scroll_to_me(None);
                             }
                             if row.clicked() {
@@ -126,21 +140,14 @@ impl PaintApp {
             });
 
         if let Some(command) = clicked {
-            self.state.close_modal();
+            self.state.close_omni_bar();
             self.run_omni_command(command);
-            return;
-        }
-        if let ActiveModal::OmniBar(draft) = &self.state.modal
-            && draft.query != query
-        {
-            self.state.set_omni_query(&query);
-        }
-        if enter {
+        } else if enter {
             if let Some(command) = self.state.take_omni_selection() {
                 self.run_omni_command(command);
             }
         } else if !just_opened && window.is_some_and(|inner| inner.response.clicked_elsewhere()) {
-            self.state.close_modal();
+            self.state.close_omni_bar();
         }
     }
 }

@@ -437,7 +437,7 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: Escape or clicking outside dismisses the Omni Bar without side effects
 - GIVEN an open Omni Bar with any query and highlight
 - WHEN `Escape` is pressed or the pointer clicks outside the Omni Bar
-- THEN the Omni Bar closes without executing a command and leaves the canvas, history, tool, selection, and preferences unchanged
+- THEN the Omni Bar closes without executing a command and leaves the canvas, history, tool, selection, any open `Place Text` draft (inert behind the Omni Bar), any deferred document action, and preferences unchanged
 
 #### Scenario: The command index covers tools, file, edit, view, transforms, and Settings
 - GIVEN an open Omni Bar with an empty query
