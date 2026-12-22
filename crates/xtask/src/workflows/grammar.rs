@@ -141,17 +141,11 @@ pub(super) fn flow_items(chunk: &str) -> Vec<String> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum QuoteState {
-    None,
-    Single,
-    Double,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum ScalarState {
     Start,
     Plain,
-    Quoted,
+    SingleQuoted,
+    DoubleQuoted,
     ClosedQuoted,
 }
 
@@ -159,7 +153,6 @@ enum ScalarState {
 /// item starting line numbers across wrapped lines and YAML escapes.
 pub(super) struct FlowSeqScanner {
     out: Vec<(String, usize)>,
-    quote: QuoteState,
     scalar: ScalarState,
     started: bool,
     line_continued: bool,
@@ -172,7 +165,6 @@ impl FlowSeqScanner {
     pub(super) const fn new() -> Self {
         Self {
             out: Vec::new(),
-            quote: QuoteState::None,
             scalar: ScalarState::Start,
             started: false,
             line_continued: false,
@@ -189,7 +181,9 @@ impl FlowSeqScanner {
 
     fn flush(&mut self) {
         let value = match self.scalar {
-            ScalarState::Quoted | ScalarState::ClosedQuoted => self.buf.as_str(),
+            ScalarState::SingleQuoted | ScalarState::DoubleQuoted | ScalarState::ClosedQuoted => {
+                self.buf.as_str()
+            }
             ScalarState::Start | ScalarState::Plain => self.buf.trim(),
         };
         if !value.is_empty()
@@ -216,15 +210,14 @@ impl FlowSeqScanner {
         let Some(&b) = bytes.get(*i) else {
             return false;
         };
-        match self.quote {
-            QuoteState::None => false,
-            QuoteState::Single => {
+        match self.scalar {
+            ScalarState::Start | ScalarState::Plain | ScalarState::ClosedQuoted => false,
+            ScalarState::SingleQuoted => {
                 if b == b'\'' {
                     if bytes.get(*i + 1) == Some(&b'\'') {
                         self.buf.push('\'');
                         *i += 2;
                     } else {
-                        self.quote = QuoteState::None;
                         self.scalar = ScalarState::ClosedQuoted;
                         *i += 1;
                     }
@@ -233,7 +226,7 @@ impl FlowSeqScanner {
                 }
                 true
             }
-            QuoteState::Double => {
+            ScalarState::DoubleQuoted => {
                 if b == b'\\' {
                     if *i + 1 >= bytes.len() {
                         self.line_continued = true;
@@ -252,7 +245,6 @@ impl FlowSeqScanner {
                         *i = bytes.len();
                     }
                 } else if b == b'"' {
-                    self.quote = QuoteState::None;
                     self.scalar = ScalarState::ClosedQuoted;
                     *i += 1;
                 } else {
@@ -266,11 +258,15 @@ impl FlowSeqScanner {
     /// Feeds one line into the sequence scanner, returning `true` once the
     /// closing `]` is encountered outside quoted strings.
     pub(super) fn feed_line(&mut self, line_no: usize, raw_line: &str) -> bool {
+        let in_quote = matches!(
+            self.scalar,
+            ScalarState::SingleQuoted | ScalarState::DoubleQuoted
+        );
         let line = if self.line_continued {
             self.line_continued = false;
             raw_line.trim_start()
         } else {
-            if self.quote != QuoteState::None && !self.buf.is_empty() && !self.buf.ends_with(' ') {
+            if in_quote && !self.buf.is_empty() && !self.buf.ends_with(' ') {
                 self.buf.push(' ');
             }
             raw_line
@@ -302,14 +298,12 @@ impl FlowSeqScanner {
                     i += 1;
                 }
                 b'\'' if self.scalar == ScalarState::Start => {
-                    self.quote = QuoteState::Single;
-                    self.scalar = ScalarState::Quoted;
+                    self.scalar = ScalarState::SingleQuoted;
                     self.item_line.get_or_insert(line_no);
                     i += 1;
                 }
                 b'"' if self.scalar == ScalarState::Start => {
-                    self.quote = QuoteState::Double;
-                    self.scalar = ScalarState::Quoted;
+                    self.scalar = ScalarState::DoubleQuoted;
                     self.item_line.get_or_insert(line_no);
                     i += 1;
                 }
@@ -544,11 +538,18 @@ fn split_flow_entry(entry: &str) -> Option<(String, &str)> {
 pub(super) fn parse_flow_mapping_with_lines(text: &str) -> Option<Vec<(String, usize, &str)>> {
     let inner = text.trim().strip_prefix('{')?.strip_suffix('}')?;
     let mut pairs = Vec::new();
+    let mut prev_offset = 0;
+    let mut line_offset = 0;
     for (offset, entry) in split_flow_top_level(inner)? {
         if entry.is_empty() {
             continue;
         }
-        let line_offset = inner.get(..offset)?.bytes().filter(|&b| b == b'\n').count();
+        line_offset += inner
+            .get(prev_offset..offset)?
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        prev_offset = offset;
         let (key, value) = split_flow_entry(entry)?;
         pairs.push((key, line_offset, value));
     }
@@ -755,7 +756,7 @@ fn lex_number(input: &str, start: usize) -> Option<(String, usize)> {
 /// Parses a 32-bit unsigned radix literal (`0x` / `0o`) using Actions runner
 /// signed 32-bit two's-complement semantics (`0o37777777777` -> `-1.0`).
 fn parse_radix_i32_as_f64(digits: &str, radix: u32) -> Option<f64> {
-    if digits.is_empty() {
+    if digits.is_empty() || !digits.chars().all(|ch| ch.is_digit(radix)) {
         return None;
     }
     let bits = u32::from_str_radix(digits, radix).ok()?;
@@ -763,14 +764,15 @@ fn parse_radix_i32_as_f64(digits: &str, radix: u32) -> Option<f64> {
 }
 
 fn parse_actions_number(raw: &str) -> Option<f64> {
-    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+    if let Some(hex) = raw.strip_prefix("0x") {
         return parse_radix_i32_as_f64(hex, 16);
     }
     if let Some(oct) = raw.strip_prefix("0o") {
         return parse_radix_i32_as_f64(oct, 8);
     }
-    if let Some(unsigned) = raw.strip_prefix('-').or_else(|| raw.strip_prefix('+'))
-        && (unsigned.starts_with("0x") || unsigned.starts_with("0X") || unsigned.starts_with("0o"))
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'))
     {
         return None;
     }
@@ -1170,10 +1172,16 @@ fn actions_loose_equal(left: &EvalVal<'_>, right: &EvalVal<'_>) -> Option<bool> 
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static EVAL_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Evaluates an expression to its runtime value (or `Unknown(truthiness)`) in
 /// a single linear-time pass over the AST, visiting each node at most once.
-fn eval_value<'a>(expr: &'a Expr, ctx: EvalCtx<'a>, visits: &mut usize) -> EvalVal<'a> {
-    *visits += 1;
+fn eval_value<'a>(expr: &'a Expr, ctx: EvalCtx<'a>) -> EvalVal<'a> {
+    #[cfg(test)]
+    EVAL_VISITS.with(|v| v.set(v.get() + 1));
     match expr {
         Expr::Bool(b) => EvalVal::Bool(*b),
         Expr::Null => EvalVal::Null,
@@ -1186,36 +1194,36 @@ fn eval_value<'a>(expr: &'a Expr, ctx: EvalCtx<'a>, visits: &mut usize) -> EvalV
             .action
             .map_or(EvalVal::Unknown(TriBool::Unknown), EvalVal::Str),
         Expr::Prop(_) | Expr::Unknown => EvalVal::Unknown(TriBool::Unknown),
-        Expr::Not(inner) => match eval_value(inner, ctx, visits).truthiness().not() {
+        Expr::Not(inner) => match eval_value(inner, ctx).truthiness().not() {
             TriBool::True => EvalVal::Bool(true),
             TriBool::False => EvalVal::Bool(false),
             TriBool::Unknown => EvalVal::Unknown(TriBool::Unknown),
         },
         Expr::And(lhs, rhs) => {
-            let left = eval_value(lhs, ctx, visits);
+            let left = eval_value(lhs, ctx);
             match left.truthiness() {
                 TriBool::False => left,
-                TriBool::True => eval_value(rhs, ctx, visits),
+                TriBool::True => eval_value(rhs, ctx),
                 TriBool::Unknown => {
-                    let right_tb = eval_value(rhs, ctx, visits).truthiness();
+                    let right_tb = eval_value(rhs, ctx).truthiness();
                     EvalVal::Unknown(TriBool::Unknown.and(right_tb))
                 }
             }
         }
         Expr::Or(lhs, rhs) => {
-            let left = eval_value(lhs, ctx, visits);
+            let left = eval_value(lhs, ctx);
             match left.truthiness() {
                 TriBool::True => left,
-                TriBool::False => eval_value(rhs, ctx, visits),
+                TriBool::False => eval_value(rhs, ctx),
                 TriBool::Unknown => {
-                    let right_tb = eval_value(rhs, ctx, visits).truthiness();
+                    let right_tb = eval_value(rhs, ctx).truthiness();
                     EvalVal::Unknown(TriBool::Unknown.or(right_tb))
                 }
             }
         }
         Expr::Cmp { lhs, op, rhs } => {
-            let left = eval_value(lhs, ctx, visits);
-            let right = eval_value(rhs, ctx, visits);
+            let left = eval_value(lhs, ctx);
+            let right = eval_value(rhs, ctx);
             let Some(equal) = actions_loose_equal(&left, &right) else {
                 return EvalVal::Unknown(TriBool::Unknown);
             };
@@ -1229,8 +1237,7 @@ fn eval_value<'a>(expr: &'a Expr, ctx: EvalCtx<'a>, visits: &mut usize) -> EvalV
 }
 
 fn eval_expr(expr: &Expr, ctx: EvalCtx<'_>) -> TriBool {
-    let mut visits = 0;
-    eval_value(expr, ctx, &mut visits).truthiness()
+    eval_value(expr, ctx).truthiness()
 }
 
 /// Normalizes an Actions expression by removing `${{ ... }}` wrappers and
@@ -1307,9 +1314,9 @@ pub(super) fn group_references_property(group: &str, target: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        EvalCtx, TriBool, decode_yaml_scalar, eval_value, flow_items, group_references_property,
-        parse_expr, parse_flow_mapping, parse_flow_sequence_lines, skips_pull_request,
-        skips_review_action,
+        EVAL_VISITS, EvalCtx, TriBool, decode_yaml_scalar, eval_value, flow_items,
+        group_references_property, parse_expr, parse_flow_mapping, parse_flow_sequence_lines,
+        skips_pull_request, skips_review_action,
     };
 
     #[test]
@@ -1428,8 +1435,9 @@ mod tests {
             nested = format!("({nested} || true) == true");
         }
         let expr = parse_expr(&nested).expect("50-level nested guard parses within depth bound");
-        let mut visits = 0;
-        let result = eval_value(&expr, EvalCtx::default(), &mut visits).truthiness();
+        EVAL_VISITS.with(|v| v.set(0));
+        let result = eval_value(&expr, EvalCtx::default()).truthiness();
+        let visits = EVAL_VISITS.with(std::cell::Cell::get);
         assert_eq!(result, TriBool::True);
         assert!(
             visits <= 250,
