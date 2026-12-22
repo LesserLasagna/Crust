@@ -203,10 +203,12 @@ Every green push to `main` automatically runs [Release](../../.github/workflows/
 2. In parallel, `build-native` compiles `crust`, `crust-cli`, and `crust-mcp`
    with `CRUST_RELEASE_TAG` (from `crust_core::version`), asserts `--version`
    on all three binaries, and packages `crust-linux-x86_64.tar.gz`; `build-wasm`
-   runs `scripts/build-wasm` (stamping `version.json`), runs the headless
-   Playwright smoke test `scripts/e2e-wasm-smoke.mjs` (zero console/page errors,
-   visible `#crust-canvas`, valid `/version.json`, zero outbound non-loopback
-   requests), and packages `crust-web-wasm.tar.gz`.
+   runs `scripts/build-wasm` (stamping `version.json` and the HTML-escaped
+   `<title>Untitled - Crust v<version></title>` in `index.html`), runs the
+   headless Playwright smoke test `scripts/e2e-wasm-smoke.mjs` (zero
+   console/page errors, visible `#crust-canvas`, `document.title` matching
+   `Untitled - Crust v<version>` from `/version.json`, valid `/version.json`,
+   zero outbound non-loopback requests), and packages `crust-web-wasm.tar.gz`.
 3. `publish-release` merges both artifacts under one combined `SHA256SUMS`,
    generates changelog notes with `git-cliff`, and idempotently publishes the
    GitHub Release targeting the resolved commit SHA.

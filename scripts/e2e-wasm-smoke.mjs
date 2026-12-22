@@ -244,6 +244,14 @@ async function main() {
     const versionJson = await versionRes.json();
     assertValidVersionManifest(versionJson);
 
+    const expectedTitle = `Untitled - Crust v${versionJson.version}`;
+    const actualTitle = await page.title();
+    if (actualTitle !== expectedTitle) {
+      throw new Error(
+        `Unexpected document.title: got '${actualTitle}', expected '${expectedTitle}'`,
+      );
+    }
+
     if (pageErrors.length > 0) {
       throw new Error(`Uncaught pageerror(s): ${pageErrors.join("; ")}`);
     }

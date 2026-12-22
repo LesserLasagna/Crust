@@ -9,7 +9,7 @@ use eframe::egui;
 fn native_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Untitled - Crust")
+            .with_title(crust_app::default_window_title())
             .with_inner_size([1120.0, 760.0])
             .with_min_inner_size([640.0, 480.0]),
         // Let Crust route Ctrl/Cmd+C/X/V itself so canvas clipboard works even when
@@ -59,7 +59,11 @@ mod tests {
     #[test]
     fn native_options_sets_viewport_sizes() {
         let opts = super::native_options();
-        assert_eq!(opts.viewport.title.as_deref(), Some("Untitled - Crust"));
+        let expected = format!(
+            "Untitled - Crust v{}",
+            crust_core::version::release_version()
+        );
+        assert_eq!(opts.viewport.title.as_deref(), Some(expected.as_str()));
         assert!(!opts.clipboard_shortcuts);
     }
 

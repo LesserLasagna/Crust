@@ -44,7 +44,6 @@ if [ -z "$wasm_path" ] || [ ! -f "$wasm_path" ]; then
 fi
 
 wasm-bindgen --out-dir "$stage_dir" --target web --no-typescript "$wasm_path"
-cp web/index.html "$stage_dir/index.html"
 cp web/boot.js "$stage_dir/boot.js"
 cp web/_headers "$stage_dir/_headers"
 
@@ -87,6 +86,34 @@ jq -n \
   --arg version "$release_version" \
   --arg sha "$release_sha" \
   '{tag: $tag, version: $version, sha: $sha}' >"$stage_dir/version.json"
+
+title_version=$(jq -rn --arg v "$release_version" '$v | @html')
+page_title="Untitled - Crust v${title_version}"
+TITLE_TEXT="$page_title" awk '
+  BEGIN {
+    replacement = "<title>" ENVIRON["TITLE_TEXT"] "</title>"
+    replaced = 0
+  }
+  {
+    if (!replaced) {
+      start = index($0, "<title>")
+      end = index($0, "</title>")
+      if (start > 0 && end > start) {
+        $0 = substr($0, 1, start - 1) replacement substr($0, end + 8)
+        replaced = 1
+      }
+    }
+    print
+  }
+  END {
+    if (!replaced) {
+      exit 1
+    }
+  }
+' web/index.html >"$stage_dir/index.html" || {
+  printf 'build-wasm: failed to stamp versioned <title> into web/index.html\n' >&2
+  exit 1
+}
 
 for required in _headers index.html boot.js crust_app.js crust_app_bg.wasm version.json; do
   if [ ! -s "$stage_dir/$required" ]; then

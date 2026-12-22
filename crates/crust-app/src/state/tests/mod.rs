@@ -376,7 +376,8 @@ fn status_bar_and_tool_labels() {
     );
     assert!(!summary.contains('*'));
     assert!(!summary.contains(" | "));
-    assert_eq!(state.window_title(), "Untitled - Crust");
+    let version = crust_core::version::release_version();
+    assert_eq!(state.window_title(), format!("Untitled - Crust v{version}"));
 
     state.set_cursor_pos(None);
     assert!(state.status_bar_summary().contains("(-, -) · 10x20"));
@@ -387,7 +388,19 @@ fn status_bar_and_tool_labels() {
         state.status_bar_summary(),
         "(-, -) · 10x20 · Pencil (1 px) · 100% · Untitled · ◆ modified"
     );
-    assert_eq!(state.window_title(), "Untitled* - Crust");
+    assert_eq!(
+        state.window_title(),
+        format!("Untitled* - Crust v{version}")
+    );
+
+    state.active_path = Some(PathBuf::from("/tmp/sprite.png"));
+    assert_eq!(
+        state.window_title(),
+        format!("sprite.png* - Crust v{version}")
+    );
+    state.active_path = Some(PathBuf::from("/tmp/   "));
+    assert_eq!(state.window_title(), format!("   * - Crust v{version}"));
+    state.active_path = None;
 
     for (tool, expected) in [
         (Tool::Pencil, "Pencil"),

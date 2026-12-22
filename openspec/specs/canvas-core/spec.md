@@ -4,11 +4,16 @@
 
 Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools, non-mutating shape preview helpers, and bounded undo/redo history in `crust-core`.
 
+## Cross-Spec Impact
+
+- `paint-ui` consumes `crust_core::version::format_window_title` for native desktop window titles and browser `document.title` updates.
+- `release-observability`, `crust-cli`, `crust-api`, and `crust-mcp` continue consuming `crust_core::version::release_version()` unchanged so all shipped surfaces agree on one canonical version string.
+
 ## Surface Parity
 
-- Desktop GUI: `crust-app` renders and mutates `Canvas` directly on native desktop, including `ResizeMode` (`Crop`, `Stretch`) and `Canvas::resize_stretch`.
-- WebAssembly: `crust-app` compiled for `wasm32-unknown-unknown` runs the exact same `crust-core` `Canvas`, `ResizeMode`, `History`, and raster logic 100% client-side.
-- CLI/OpenAPI/MCP: `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` expose the same `Canvas` operations and `crop`/`stretch` resize semantics (`crust-cli canvas resize`, `POST /v1/canvas/resize`, `crust-mcp canvas_resize`).
+- Desktop GUI: `crust-app` renders and mutates `Canvas` directly on native desktop, including `ResizeMode` (`Crop`, `Stretch`), `Canvas::resize_stretch`, and versioned native window titles (`crust_core::version::format_window_title`).
+- WebAssembly: `crust-app` compiled for `wasm32-unknown-unknown` runs the exact same `crust-core` `Canvas`, `ResizeMode`, `History`, raster logic, and versioned browser `document.title` formatting 100% client-side.
+- CLI/OpenAPI/MCP: `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` expose the same `Canvas` operations, `crop`/`stretch` resize semantics (`crust-cli canvas resize`, `POST /v1/canvas/resize`, `crust-mcp canvas_resize`), and canonical `crust_core::version::release_version()` reporting unchanged.
 
 ## Requirements
 
@@ -218,9 +223,14 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - THEN the buffer equals the clone's pixels while the original canvas pixels and `is_dirty()` remain unchanged
 
 ### Requirement: Shared Release Version Resolution
-`crust-core` SHALL export `crust_core::version::release_version()` returning build-time `CRUST_RELEASE_TAG` (trimmed, stripped of one leading `v`/`V`) or falling back to `CARGO_PKG_VERSION`, with a `build.rs` `rerun-if-env-changed=CRUST_RELEASE_TAG` directive so release builds never reuse a stale cached version.
+`crust-core` SHALL export `crust_core::version::release_version()` returning build-time `CRUST_RELEASE_TAG` (trimmed, stripped of one leading `v`/`V`) or falling back to `CARGO_PKG_VERSION` (with `build.rs` `rerun-if-env-changed=CRUST_RELEASE_TAG`), plus canonical title formatting helpers `format_window_title(document_name, is_dirty)` and `format_window_title_with_version(document_name, is_dirty, version)` producing `<doc>[*] - Crust v<version>`.
 
 #### Scenario: Release tag normalization and fallback
 - GIVEN raw release tag strings with leading `v`, leading `V`, surrounding whitespace, empty strings, or unset `CRUST_RELEASE_TAG`
 - WHEN `crust_core::version` resolves the version string
 - THEN a single leading `v`/`V` is stripped after trimming, and blank or unset values fall back to `CARGO_PKG_VERSION`
+
+#### Scenario: Canonical versioned window title formatting
+- GIVEN a document name (`Untitled`, `sprite.png`, empty, or a whitespace-only Unix filename), a clean or dirty flag, and an already-resolved version string (including one starting with `v` from `CRUST_RELEASE_TAG=vv1.2.3`)
+- WHEN `format_window_title` or `format_window_title_with_version` formats the title
+- THEN empty names fall back to `Untitled`, non-empty basenames (including whitespace-only filenames) are preserved verbatim, `*` is appended only when dirty, and the resolved version is interpolated unchanged after `Crust v` without double-stripping a leading `v`

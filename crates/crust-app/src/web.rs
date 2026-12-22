@@ -5,6 +5,13 @@ use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::PaintApp;
 
+/// Updates the browser tab `document.title` when running in a DOM context.
+pub(crate) fn set_document_title(title: &str) {
+    if let Some(document) = web_sys::window().and_then(|window| window.document()) {
+        document.set_title(title);
+    }
+}
+
 /// Mounts the Crust editor onto the HTML `<canvas>` identified by `canvas_id`.
 ///
 /// # Errors
@@ -28,6 +35,7 @@ pub async fn start_crust(canvas_id: &str) -> Result<(), wasm_bindgen::JsValue> {
     let canvas: web_sys::HtmlCanvasElement = element.dyn_into().map_err(|_| {
         wasm_bindgen::JsValue::from_str("canvas_id element is not an HTML <canvas>")
     })?;
+    set_document_title(&crate::default_window_title());
 
     eframe::WebRunner::new()
         .start(

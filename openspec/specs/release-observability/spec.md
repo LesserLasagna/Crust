@@ -4,10 +4,16 @@
 
 Defines Crust's release observability: the release health dashboard kept as code (crash-free sessions, error count, and operation success rate per release), the operation transaction status it relies on, the shared `crust_core::version::release_version()` contract across Desktop GUI, WebAssembly `version.json`, CLI, and MCP, the fan-out/fan-in 2-output release pipeline with headless Playwright E2E smoke verification, continuous deployment to `https://crust.run` (and alias `crust.lesserlasagna.com`), automated GitHub Wiki publishing, and release notifications/Sentry markers.
 
+## Cross-Spec Impact
+
+- `canvas-core` owns the shared `crust_core::version::release_version()` and `format_window_title()` helpers used across Desktop, WebAssembly, CLI, OpenAPI, and MCP.
+- `paint-ui` displays the versioned desktop window title and browser `document.title` verified against `/version.json` by `scripts/e2e-wasm-smoke.mjs`.
+- `crust-cli`, `crust-api`, and `crust-mcp` preserve their existing canonical version contracts unchanged.
+
 ## Surface Parity
 
-- Desktop GUI: `crust` consumes `crust_core::version::release_version()` for `-V`/`--version`, `Help -> About Crust`, and Sentry telemetry (`crust@<version>`), preserving local document privacy.
-- WebAssembly: `scripts/build-wasm` stamps `version.json` (`tag`, `version`, `sha`) alongside `web/_headers`, `index.html`, `boot.js`, `crust_app.js`, and `crust_app_bg.wasm`; `scripts/e2e-wasm-smoke.mjs` verifies zero console/page errors, visible `#crust-canvas`, valid `/version.json`, and zero outbound non-loopback requests in the optional `profiles: [e2e]` Playwright sidecar; `scripts/deploy-web` verifies live `https://crust.run/version.json` tag match.
+- Desktop GUI: `crust` consumes `crust_core::version::release_version()` for `-V`/`--version`, initial and live native window titles (`<document>[*] - Crust v<version>`), `Help -> About Crust`, and Sentry telemetry (`crust@<version>`), preserving local document privacy.
+- WebAssembly: `scripts/build-wasm` stamps `version.json` (`tag`, `version`, `sha`) and the HTML-escaped `<title>Untitled - Crust v<version></title>` into `index.html` alongside `web/_headers`, `boot.js`, `crust_app.js`, and `crust_app_bg.wasm`; `web.rs` keeps `document.title` synchronized at startup and on live edits; `scripts/e2e-wasm-smoke.mjs` verifies zero console/page errors, visible `#crust-canvas`, `document.title` matching `/version.json`, valid `/version.json`, and zero outbound non-loopback requests in the optional `profiles: [e2e]` Playwright sidecar; `scripts/deploy-web` verifies live `https://crust.run/version.json` tag match.
 - CLI/OpenAPI/MCP: `crust-cli` (`-V`/`--version`, `version --json`) and `crust-mcp` (`-V`/`--version`, MCP `initialize` `serverInfo.version`) consume the same `crust_core::version::release_version()`, are packaged and version-asserted alongside `crust` in `crust-linux-x86_64.tar.gz`, and preserve existing `GET /v1/meta` OpenAPI contract compatibility.
 
 ## Requirements
@@ -142,20 +148,20 @@ Publishing a release SHALL run `deploy-web` via reusable `workflow_call` in `.gi
 - THEN existing wikis receive a clean commit and push only when content changed, whereas an uninitialized wiki emits a notice and exits `0` on push while failing loudly on `workflow_dispatch`
 
 ### Requirement: Shared Release Version Contract
-`crust_core::version::release_version()` SHALL be the single source of truth (`CRUST_RELEASE_TAG` stripped of leading `v`, fallback `CARGO_PKG_VERSION`), feeding `crust` (`-V`/`--version`, UI, Sentry `crust@<version>`), `crust-cli` (`-V`/`--version`, `version --json`), `crust-mcp` (`-V`/`--version`, `initialize` `serverInfo`), and WebAssembly `version.json` (`tag`, `version`, `sha`).
+`crust_core::version::release_version()` SHALL be the single source of truth (`CRUST_RELEASE_TAG` stripped of leading `v`, fallback `CARGO_PKG_VERSION`), feeding `crust` (`-V`/`--version`, window title, UI, Sentry `crust@<version>`), `crust-cli` (`-V`/`--version`, `version --json`), `crust-mcp` (`-V`/`--version`, `initialize` `serverInfo`), and WebAssembly `index.html` `<title>`, `document.title`, and `version.json` (`tag`, `version`, `sha`).
 
 #### Scenario: All shipped outputs agree on one release tag version
 - GIVEN a release build invoked with `CRUST_RELEASE_TAG=v0.1.0-main.42.g0123456` and commit SHA `0123456`
-- WHEN `crust --version`, `crust-cli --version`, `crust-cli version --json`, `crust-mcp --version`, MCP `initialize`, Sentry telemetry options, and `version.json` are inspected
-- THEN every native surface reports `0.1.0-main.42.g0123456`, Sentry reports `crust@0.1.0-main.42.g0123456`, and `version.json` records `tag: "v0.1.0-main.42.g0123456"`, `version: "0.1.0-main.42.g0123456"`, and the commit `sha`
+- WHEN `crust --version`, desktop window title, `crust-cli --version`, `crust-cli version --json`, `crust-mcp --version`, MCP `initialize`, Sentry telemetry options, WebAssembly `index.html` `<title>` / `document.title`, and `version.json` are inspected
+- THEN every native surface reports `0.1.0-main.42.g0123456`, desktop and WebAssembly titles display `Untitled - Crust v0.1.0-main.42.g0123456`, Sentry reports `crust@0.1.0-main.42.g0123456`, and `version.json` records `tag: "v0.1.0-main.42.g0123456"`, `version: "0.1.0-main.42.g0123456"`, and the commit `sha`
 
 ### Requirement: Headless WebAssembly Smoke Test and E2E Sidecar
-`build-wasm` SHALL run `scripts/e2e-wasm-smoke.mjs` via headless Playwright against the staged bundle on loopback to assert zero console/page errors, visible `#crust-canvas`, valid `/version.json`, and zero outbound non-loopback requests. `rust-devcontainer` SHALL remain single-image, with `.devcontainer/compose.yaml` adding an optional `profiles: [e2e]` Playwright sidecar mounting `/reports/wasm-dist` read-only.
+`build-wasm` SHALL run `scripts/e2e-wasm-smoke.mjs` via headless Playwright against the staged bundle on loopback to assert zero console/page errors, visible `#crust-canvas`, `document.title` matching `Untitled - Crust v<version>`, valid `/version.json`, and zero outbound non-loopback requests. `rust-devcontainer` SHALL remain single-image, with `.devcontainer/compose.yaml` adding an optional `profiles: [e2e]` Playwright sidecar mounting `/reports/wasm-dist` read-only.
 
 #### Scenario: Playwright smoke test verifies client-side WASM startup and offline isolation
 - GIVEN a built WebAssembly bundle in `/reports/wasm-dist` containing `index.html`, `boot.js`, `crust_app.js`, `crust_app_bg.wasm`, and `version.json`
 - WHEN `scripts/e2e-wasm-smoke.mjs` executes in the `profiles: [e2e]` Playwright sidecar or CI `build-wasm` job
-- THEN it serves the bundle strictly on `127.0.0.1`, verifies zero console/page errors, a visible non-zero `#crust-canvas`, valid `/version.json`, and zero outbound non-loopback requests
+- THEN it serves the bundle strictly on `127.0.0.1`, verifies zero console/page errors, a visible non-zero `#crust-canvas`, `document.title` equal to `Untitled - Crust v<version>` matching `/version.json`, valid `/version.json`, and zero outbound non-loopback requests
 
 #### Scenario: Default devcontainer stack stays single-image without starting E2E
 - GIVEN `.devcontainer/compose.yaml`

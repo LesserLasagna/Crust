@@ -37,10 +37,13 @@ browser API is unavailable.
 live Desktop sessions (`crust-api` loopback HTTP/JSON). `crust-mcp` exposes
 tools, resources, and prompts over stdio and delegates strictly via direct argv
 spawning to `crust-cli --json`. All three native binaries (`crust`,
-`crust-cli`, `crust-mcp`) and desktop telemetry share one compile-time version
-contract via `crust_core::version::release_version()` (`CRUST_RELEASE_TAG` with
-`CARGO_PKG_VERSION` fallback), mirrored into the WebAssembly bundle's static
-`version.json` (`tag`, `version`, `sha`).
+`crust-cli`, `crust-mcp`), desktop and browser titles (`<document>[*] - Crust
+v<version>` via `crust_core::version::format_window_title` and the `web.rs`
+`set_document_title` adapter), and desktop telemetry share one compile-time
+version contract via `crust_core::version::release_version()`
+(`CRUST_RELEASE_TAG` with `CARGO_PKG_VERSION` fallback), mirrored into the
+WebAssembly bundle's static `version.json` (`tag`, `version`, `sha`) and
+staged `index.html` `<title>`.
 
 `xtask` implements repository-policy checks and gate report generation using
 only the standard library. The gate runs the workspace and tooling in the same
