@@ -53,6 +53,49 @@ fn key_value(line: &str) -> Option<(&str, &str)> {
     Some((key, unquote(value)))
 }
 
+fn collect_flow_seq_triggers<'a>(
+    first_line: usize,
+    first_chunk: &str,
+    rest: impl Iterator<Item = (usize, &'a &'a str)>,
+) -> Vec<(String, usize)> {
+    let mut scanner = FlowSeqScanner::new();
+    if !scanner.feed_line(first_line, first_chunk) {
+        for (i, line) in rest {
+            if !line.trim().is_empty() && indent(line) == 0 && !line.trim_start().starts_with(']') {
+                break;
+            }
+            if scanner.feed_line(i + 1, line) {
+                break;
+            }
+        }
+    }
+    scanner.finish()
+}
+
+fn collect_flow_map_triggers<'a>(
+    first_line: usize,
+    first_chunk: &str,
+    rest: impl Iterator<Item = (usize, &'a &'a str)>,
+) -> Vec<(String, usize)> {
+    let mut flow = first_chunk.trim().to_owned();
+    if let Some(parsed) = parse_flow_mapping(&flow) {
+        return parsed.into_iter().map(|(k, _)| (k, first_line)).collect();
+    }
+    for (_, line) in rest {
+        if !line.trim().is_empty() && indent(line) == 0 && !line.trim_start().starts_with('}') {
+            break;
+        }
+        flow.push(' ');
+        flow.push_str(line.trim());
+        if flow.ends_with('}')
+            && let Some(parsed) = parse_flow_mapping(&flow)
+        {
+            return parsed.into_iter().map(|(k, _)| (k, first_line)).collect();
+        }
+    }
+    Vec::new()
+}
+
 /// The events a workflow triggers on, each with its 1-based line.
 fn triggers(lines: &[&str]) -> Vec<(String, usize)> {
     let mut out = Vec::new();
@@ -65,41 +108,9 @@ fn triggers(lines: &[&str]) -> Vec<(String, usize)> {
     };
     if !value.is_empty() {
         if value.starts_with('[') {
-            let mut scanner = FlowSeqScanner::new();
-            if !scanner.feed_line(at + 1, value) {
-                for (i, line) in rest {
-                    if !line.trim().is_empty()
-                        && indent(line) == 0
-                        && !line.trim_start().starts_with(']')
-                    {
-                        break;
-                    }
-                    if scanner.feed_line(i + 1, line) {
-                        break;
-                    }
-                }
-            }
-            out.extend(scanner.finish());
+            out.extend(collect_flow_seq_triggers(at + 1, value, rest));
         } else if value.starts_with('{') {
-            let mut flow = value.to_owned();
-            if !flow.ends_with('}') {
-                for (_, line) in rest {
-                    if !line.trim().is_empty()
-                        && indent(line) == 0
-                        && !line.trim_start().starts_with('}')
-                    {
-                        break;
-                    }
-                    flow.push(' ');
-                    flow.push_str(line.trim());
-                    if flow.ends_with('}') {
-                        break;
-                    }
-                }
-            }
-            if let Some(entries) = parse_flow_mapping(&flow) {
-                out.extend(entries.into_iter().map(|(k, _)| (k, at + 1)));
-            }
+            out.extend(collect_flow_map_triggers(at + 1, value, rest));
         } else if let Some(decoded) = decode_yaml_scalar(value)
             && !decoded.is_empty()
         {
@@ -116,20 +127,16 @@ fn triggers(lines: &[&str]) -> Vec<(String, usize)> {
         if depth == 0 {
             break;
         }
-        if level.is_none() && line.trim_start().starts_with('[') {
-            let mut scanner = FlowSeqScanner::new();
-            if !scanner.feed_line(i + 1, line) {
-                for (j, next) in rest {
-                    if !next.trim().is_empty() && indent(next) == 0 {
-                        break;
-                    }
-                    if scanner.feed_line(j + 1, next) {
-                        break;
-                    }
-                }
+        if level.is_none() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('[') {
+                out.extend(collect_flow_seq_triggers(i + 1, trimmed, rest));
+                return out;
             }
-            out.extend(scanner.finish());
-            return out;
+            if trimmed.starts_with('{') {
+                out.extend(collect_flow_map_triggers(i + 1, trimmed, rest));
+                return out;
+            }
         }
         if depth != *level.get_or_insert(depth) {
             continue;
@@ -1368,6 +1375,11 @@ jobs:
                 "on: {\n  push,\n  pull_request_target\n}\njobs: {}\n",
             ),
             ("indent-seq.yml", "on:\n  [pull_request_target]\njobs: {}\n"),
+            ("indent-map.yml", "on:\n  {pull_request_target}\njobs: {}\n"),
+            (
+                "indent-map-wrap.yml",
+                "on:\n  {\n    push,\n    pull_request_target: {}\n  }\njobs: {}\n",
+            ),
             (
                 "esc-map.yml",
                 "on: {\"pull_request\\x5ftarget\": {}}\njobs: {}\n",

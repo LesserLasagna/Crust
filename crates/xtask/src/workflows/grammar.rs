@@ -650,7 +650,6 @@ fn lex_double_quoted(input: &str, start: usize) -> Option<(String, usize)> {
 }
 
 /// Scans a GitHub Actions numeric literal (optional sign, integer/decimal,
-/// Scans a GitHub Actions numeric literal (optional sign, integer/decimal,
 /// optional `e`/`E` exponent with optional `+`/`-`, `0x` hex, or `0o` octal)
 /// starting at `start`.
 fn lex_number(input: &str, start: usize) -> Option<(String, usize)> {
