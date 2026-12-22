@@ -321,6 +321,12 @@ impl PaintApp {
         })
     }
 
+    /// Whether `Enter` was freshly pressed (not an auto-repeat of a held key), so
+    /// the press that confirmed one overlay cannot also confirm the next.
+    fn fresh_enter_pressed(i: &egui::InputState) -> bool {
+        Self::key_down_event(i, egui::Key::Enter, |_| true)
+    }
+
     fn ctrl_key_pressed(i: &egui::InputState, key: egui::Key) -> bool {
         (i.modifiers.command && i.key_pressed(key)) || Self::key_down_event(i, key, |m| m.command)
     }
@@ -339,7 +345,7 @@ impl PaintApp {
         text_focus: bool,
         text_edit_focused: bool,
     ) -> Option<ShortcutCommand> {
-        if i.key_pressed(egui::Key::Escape) {
+        if Self::key_down_event(i, egui::Key::Escape, |_| true) {
             return Some(ShortcutCommand::CancelOrCloseModal);
         }
         if self.state.modal != ActiveModal::None {
@@ -1251,7 +1257,7 @@ impl PaintApp {
             return;
         }
 
-        let enter_pressed = !just_opened && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let enter_pressed = !just_opened && ctx.input(Self::fresh_enter_pressed);
         let mut outcome = ModalOutcome::None;
 
         let title = match &self.state.modal {

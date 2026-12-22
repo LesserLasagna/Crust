@@ -71,13 +71,13 @@ impl PaintApp {
     /// Renders the Omni Bar overlay: a focus-locked search field over the filtered
     /// command list, navigated with `Up` / `Down` and executed with `Enter` or a click.
     pub(super) fn ui_omni_bar(&mut self, ctx: &egui::Context, just_opened: bool) {
-        let (up, down, enter) = ctx.input_mut(|i| {
+        let (ups, downs) = ctx.input_mut(|i| {
             (
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
-                !just_opened && i.key_pressed(egui::Key::Enter),
+                i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
             )
         });
+        let enter = !just_opened && ctx.input(Self::fresh_enter_pressed);
         let ActiveModal::OmniBar(draft) = &self.state.modal else {
             return;
         };
@@ -113,11 +113,11 @@ impl PaintApp {
                 if edited {
                     self.state.set_omni_query(&query);
                 }
-                if up != down {
-                    self.state.move_omni_selection(down);
+                for _ in 0..ups.abs_diff(downs) {
+                    self.state.move_omni_selection(downs > ups);
                 }
                 let selected = self.omni_selected();
-                let reveal = just_opened || edited || up || down;
+                let reveal = just_opened || edited || ups != downs;
                 let matches = omni_matches(&query);
                 ui.add_space(6.0);
                 if matches.is_empty() {
@@ -128,7 +128,13 @@ impl PaintApp {
                     .show(ui, |ui| {
                         for (index, entry) in matches.iter().enumerate() {
                             let is_selected = index == selected;
-                            let row = command_row(ui, entry, is_selected, width);
+                            // Key rows by command so a click pending across a
+                            // query edit cannot land on whichever row took its place.
+                            let row = ui
+                                .push_id(entry.title(), |ui| {
+                                    command_row(ui, entry, is_selected, width)
+                                })
+                                .inner;
                             if is_selected && reveal {
                                 row.scroll_to_me(None);
                             }

@@ -147,6 +147,13 @@ fn omni_bar_opens_only_without_modal_and_blocks_canvas_shortcuts() {
     );
     state.pending_after_save = None;
 
+    // An unrelated browser save finishing in the background keeps the palette and its query.
+    state.open_omni_bar();
+    state.set_omni_query("fill");
+    state.finish_external_save("draft.png", Ok(()));
+    assert_eq!(draft(&state).query, "fill");
+    state.close_omni_bar();
+
     // It never replaces another open modal.
     state.open_settings_modal();
     state.open_omni_bar();

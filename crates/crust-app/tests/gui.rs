@@ -979,3 +979,30 @@ fn omni_bar_dismisses_with_escape_or_outside_click_and_runs_clicked_rows() {
     assert!(harness.query_by_label("COMMAND PALETTE").is_none());
     harness.get_by_label("◆ modified");
 }
+
+#[test]
+fn omni_bar_held_enter_does_not_confirm_the_dialog_it_opens() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run();
+    harness
+        .get_by_label("COMMAND PALETTE")
+        .type_text("new canvas");
+    harness.run();
+
+    // The press runs File: New Canvas...; auto-repeats of the same held key are ignored.
+    harness.key_down(Key::Enter);
+    harness.run();
+    harness.get_by_label("New Canvas");
+    harness.key_down(Key::Enter);
+    harness.run();
+    harness.get_by_label("New Canvas");
+    harness.key_up(Key::Enter);
+    harness.run();
+
+    // A fresh press confirms the dialog.
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(harness.query_by_label("New Canvas").is_none());
+    harness.get_by_label("Created 800x600 canvas");
+}

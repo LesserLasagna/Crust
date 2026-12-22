@@ -21,6 +21,14 @@ fn key_press(key: egui::Key, ctrl: bool, shift: bool) -> egui::RawInput {
                 repeat: false,
                 modifiers,
             },
+            // Release in the same frame so the next press is not an auto-repeat.
+            egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers,
+            },
         ],
         ..Default::default()
     }
