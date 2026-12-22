@@ -1,0 +1,666 @@
+//! Persistent user preferences with cross-platform storage and graceful fallback.
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Read;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
+
+use crust_core::{Color, DEFAULT_MAX_SNAPSHOTS, MAX_PNG_DIMENSION};
+
+use crate::state::{DEFAULT_CANVAS_HEIGHT, DEFAULT_CANVAS_WIDTH, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE};
+
+/// Current JSON schema version written to user preferences storage.
+pub const PREFERENCES_SCHEMA_VERSION: u32 = 1;
+/// Minimum configurable undo/redo history capacity.
+pub const MIN_HISTORY_LIMIT: usize = 1;
+/// Maximum configurable undo/redo history capacity.
+pub const MAX_HISTORY_LIMIT: usize = 512;
+/// Minimum configurable pixel-grid zoom visibility threshold (`200%`).
+pub const MIN_PIXEL_GRID_ZOOM: f32 = 2.0;
+/// Maximum configurable pixel-grid zoom visibility threshold (`1600%`).
+pub const MAX_PIXEL_GRID_ZOOM: f32 = 16.0;
+/// Default pixel-grid zoom visibility threshold (`400%`).
+pub const DEFAULT_PIXEL_GRID_ZOOM: f32 = 4.0;
+/// Maximum preferences payload size read from storage (`64 KiB`).
+const MAX_PREFERENCES_BYTES: u64 = 64 * 1024;
+
+/// Density mode for workspace chrome controls and tool tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChromeDensity {
+    /// Default comfortable spacing and tool tile sizing.
+    #[default]
+    Standard,
+    /// Tighter spacing and more compact tool tiles.
+    Compact,
+}
+
+impl ChromeDensity {
+    /// Returns the canonical serialized name (`"standard"` or `"compact"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Compact => "compact",
+        }
+    }
+
+    /// Parses a persisted chrome density value, falling back to [`Self::Standard`].
+    #[must_use]
+    pub const fn from_str_lossy(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("compact") {
+            Self::Compact
+        } else {
+            Self::Standard
+        }
+    }
+}
+
+/// Persistent application preferences configured via `Settings...` (`Ctrl+,`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UserPreferences {
+    /// Default width (px) for new canvases (`1..=16384`).
+    pub default_canvas_width: u32,
+    /// Default height (px) for new canvases (`1..=16384`).
+    pub default_canvas_height: u32,
+    /// Default opaque background fill color for new canvases.
+    pub default_background_color: Color,
+    /// Default brush/stroke diameter in pixels (`1..=64`).
+    pub default_brush_size: u16,
+    /// Whether the pixel grid overlay starts enabled.
+    pub pixel_grid_default: bool,
+    /// Minimum viewport zoom factor (`2.0..=16.0`) at which the pixel grid renders.
+    pub pixel_grid_min_zoom: f32,
+    /// Maximum number of undo/redo snapshots retained (`1..=512`).
+    pub history_limit: usize,
+    /// Workspace chrome spacing mode (`Standard` or `Compact`).
+    pub chrome_density: ChromeDensity,
+    /// Whether keyboard shortcut badges appear on tool tiles.
+    pub show_shortcut_hints: bool,
+    /// Opt-in remote telemetry preference (default `false`; `CRUST_TELEMETRY` env overrides).
+    pub telemetry_opt_in: bool,
+}
+
+impl Default for UserPreferences {
+    fn default() -> Self {
+        Self {
+            default_canvas_width: DEFAULT_CANVAS_WIDTH,
+            default_canvas_height: DEFAULT_CANVAS_HEIGHT,
+            default_background_color: Color::WHITE,
+            default_brush_size: MIN_BRUSH_SIZE,
+            pixel_grid_default: false,
+            pixel_grid_min_zoom: DEFAULT_PIXEL_GRID_ZOOM,
+            history_limit: DEFAULT_MAX_SNAPSHOTS,
+            chrome_density: ChromeDensity::Standard,
+            show_shortcut_hints: true,
+            telemetry_opt_in: false,
+        }
+    }
+}
+
+impl UserPreferences {
+    /// Clamps every field to valid, finite runtime bounds.
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        self.default_canvas_width = self.default_canvas_width.clamp(1, MAX_PNG_DIMENSION);
+        self.default_canvas_height = self.default_canvas_height.clamp(1, MAX_PNG_DIMENSION);
+        self.default_background_color.a = u8::MAX;
+        self.default_brush_size = self
+            .default_brush_size
+            .clamp(MIN_BRUSH_SIZE, MAX_BRUSH_SIZE);
+        self.pixel_grid_min_zoom = if self.pixel_grid_min_zoom.is_finite() {
+            self.pixel_grid_min_zoom
+                .clamp(MIN_PIXEL_GRID_ZOOM, MAX_PIXEL_GRID_ZOOM)
+        } else {
+            DEFAULT_PIXEL_GRID_ZOOM
+        };
+        self.history_limit = self
+            .history_limit
+            .clamp(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT);
+        self
+    }
+
+    /// Serializes preferences as pretty-printed versioned JSON.
+    #[must_use]
+    pub fn to_json_string(&self) -> String {
+        let clean = self.clone().sanitized();
+        let value = serde_json::json!({
+            "version": PREFERENCES_SCHEMA_VERSION,
+            "canvas": {
+                "default_width": clean.default_canvas_width,
+                "default_height": clean.default_canvas_height,
+                "default_background": format_hex_rgb(clean.default_background_color),
+                "default_brush_size": clean.default_brush_size,
+                "pixel_grid_default": clean.pixel_grid_default,
+                "pixel_grid_min_zoom": clean.pixel_grid_min_zoom,
+            },
+            "history": {
+                "limit": clean.history_limit,
+            },
+            "interface": {
+                "chrome_density": clean.chrome_density.as_str(),
+                "show_shortcut_hints": clean.show_shortcut_hints,
+            },
+            "privacy": {
+                "telemetry_opt_in": clean.telemetry_opt_in,
+            },
+        });
+        serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned())
+    }
+
+    /// Parses preferences from versioned JSON (`"version": 1`) with graceful
+    /// fallback to bounded defaults on malformed JSON, missing or unsupported
+    /// schema versions, unknown fields, or out-of-range numbers.
+    #[must_use]
+    pub fn from_json_str(raw: &str) -> Self {
+        let Ok(root) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return Self::default();
+        };
+        if root.get("version").and_then(serde_json::Value::as_u64)
+            != Some(u64::from(PREFERENCES_SCHEMA_VERSION))
+        {
+            return Self::default();
+        }
+        let mut prefs = Self::default();
+        if let Some(canvas) = root.get("canvas").and_then(serde_json::Value::as_object) {
+            if let Some(w) = canvas
+                .get("default_width")
+                .and_then(serde_json::Value::as_u64)
+            {
+                prefs.default_canvas_width = clamp_u64_to_u32(w, 1, MAX_PNG_DIMENSION);
+            }
+            if let Some(h) = canvas
+                .get("default_height")
+                .and_then(serde_json::Value::as_u64)
+            {
+                prefs.default_canvas_height = clamp_u64_to_u32(h, 1, MAX_PNG_DIMENSION);
+            }
+            if let Some(hex) = canvas
+                .get("default_background")
+                .and_then(serde_json::Value::as_str)
+                .and_then(parse_hex_rgb)
+            {
+                prefs.default_background_color = hex;
+            }
+            if let Some(brush) = canvas
+                .get("default_brush_size")
+                .and_then(serde_json::Value::as_u64)
+            {
+                prefs.default_brush_size = clamp_u64_to_u16(brush, MIN_BRUSH_SIZE, MAX_BRUSH_SIZE);
+            }
+            if let Some(grid) = canvas
+                .get("pixel_grid_default")
+                .and_then(serde_json::Value::as_bool)
+            {
+                prefs.pixel_grid_default = grid;
+            }
+            if let Some(zoom) = canvas
+                .get("pixel_grid_min_zoom")
+                .and_then(serde_json::Value::as_f64)
+            {
+                let clamped = zoom.clamp(
+                    f64::from(MIN_PIXEL_GRID_ZOOM),
+                    f64::from(MAX_PIXEL_GRID_ZOOM),
+                );
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "clamped strictly inside [2.0, 16.0] so narrowing f64 to f32 stays finite and in range"
+                )]
+                let zoom_f32 = clamped as f32;
+                prefs.pixel_grid_min_zoom = zoom_f32;
+            }
+        }
+        if let Some(limit) = root
+            .get("history")
+            .and_then(|h| h.get("limit"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            prefs.history_limit = clamp_u64_to_usize(limit, MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT);
+        }
+        if let Some(iface) = root.get("interface").and_then(serde_json::Value::as_object) {
+            if let Some(density) = iface
+                .get("chrome_density")
+                .and_then(serde_json::Value::as_str)
+            {
+                prefs.chrome_density = ChromeDensity::from_str_lossy(density);
+            }
+            if let Some(hints) = iface
+                .get("show_shortcut_hints")
+                .and_then(serde_json::Value::as_bool)
+            {
+                prefs.show_shortcut_hints = hints;
+            }
+        }
+        if let Some(opt_in) = root
+            .get("privacy")
+            .and_then(|p| p.get("telemetry_opt_in"))
+            .and_then(serde_json::Value::as_bool)
+        {
+            prefs.telemetry_opt_in = opt_in;
+        }
+        prefs.sanitized()
+    }
+}
+
+fn clamp_u64_to_u32(val: u64, min: u32, max: u32) -> u32 {
+    let clamped = val.clamp(u64::from(min), u64::from(max));
+    u32::try_from(clamped).unwrap_or(max)
+}
+
+fn clamp_u64_to_u16(val: u64, min: u16, max: u16) -> u16 {
+    let clamped = val.clamp(u64::from(min), u64::from(max));
+    u16::try_from(clamped).unwrap_or(max)
+}
+
+fn clamp_u64_to_usize(val: u64, min: usize, max: usize) -> usize {
+    let clamped = val.clamp(min as u64, max as u64);
+    usize::try_from(clamped).unwrap_or(max)
+}
+
+/// Formats an opaque RGB color as `#RRGGBB`.
+#[must_use]
+pub fn format_hex_rgb(color: Color) -> String {
+    format!("#{:02X}{:02X}{:02X}", color.r, color.g, color.b)
+}
+
+/// Parses an `#RRGGBB` (or `RRGGBB`) hex string into an opaque [`Color`].
+#[must_use]
+pub fn parse_hex_rgb(raw: &str) -> Option<Color> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(hex.get(0..2)?, 16).ok()?;
+    let g = u8::from_str_radix(hex.get(2..4)?, 16).ok()?;
+    let b = u8::from_str_radix(hex.get(4..6)?, 16).ok()?;
+    Some(Color::rgb(r, g, b))
+}
+
+/// Resolves the platform user preferences file path from environment variables,
+/// ignoring relative directory roots so preferences never depend on the working directory.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn default_preferences_path_from(
+    mut lookup: impl FnMut(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    let absolute_dir = |val: Option<String>| -> Option<PathBuf> {
+        let raw = val?;
+        if raw.is_empty() {
+            return None;
+        }
+        let dir = PathBuf::from(raw);
+        dir.is_absolute().then_some(dir)
+    };
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = absolute_dir(lookup("APPDATA")) {
+            return Some(appdata.join("crust").join("preferences.json"));
+        }
+        absolute_dir(lookup("USERPROFILE"))
+            .map(|home| home.join(".config").join("crust").join("preferences.json"))
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = absolute_dir(lookup("XDG_CONFIG_HOME")) {
+            return Some(xdg.join("crust").join("preferences.json"));
+        }
+        absolute_dir(lookup("HOME"))
+            .map(|home| home.join(".config").join("crust").join("preferences.json"))
+    }
+}
+
+/// Returns the default desktop preferences file path for the current user environment.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn default_preferences_path() -> Option<PathBuf> {
+    default_preferences_path_from(|key| std::env::var(key).ok())
+}
+
+/// Loads user preferences from `path`, falling back cleanly to defaults when the
+/// file is missing, oversized, unreadable, or corrupt.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn load_from_path(path: &Path) -> UserPreferences {
+    let Ok(file) = std::fs::File::open(path) else {
+        return UserPreferences::default();
+    };
+    let mut raw = String::new();
+    let Ok(read) = file
+        .take(MAX_PREFERENCES_BYTES + 1)
+        .read_to_string(&mut raw)
+    else {
+        return UserPreferences::default();
+    };
+    if read as u64 > MAX_PREFERENCES_BYTES {
+        return UserPreferences::default();
+    }
+    UserPreferences::from_json_str(&raw)
+}
+
+/// Atomically writes `bytes` to `path` via an exclusively created (`create_new`)
+/// private (`0o600` on Unix) temporary file in `path`'s parent directory, removing
+/// the temporary file on write, sync, or rename failure.
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if the parent directory cannot be created or if
+/// creating, writing, flushing/syncing, or renaming the temporary file fails.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_private_atomic_file(
+    path: &Path,
+    bytes: &[u8],
+    prefix: &str,
+    sync_file: bool,
+    restrict_dir: bool,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let (parent, has_explicit_parent) = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => (dir, true),
+        _ => (Path::new("."), false),
+    };
+    if has_explicit_parent {
+        std::fs::create_dir_all(parent)?;
+        if restrict_dir {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(err) =
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                {
+                    tracing::warn!("could not set private permissions on directory: {err}");
+                }
+            }
+        }
+    }
+
+    let tmp_name = format!(
+        ".{prefix}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().as_simple()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        if sync_file {
+            file.sync_all()?;
+        } else {
+            file.flush()?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Saves `prefs` atomically to `path`, creating parent directories as needed.
+///
+/// # Errors
+///
+/// Returns an error string if the directory cannot be created or the file cannot
+/// be written or renamed into place.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_to_path(path: &Path, prefs: &UserPreferences) -> Result<(), String> {
+    let payload = prefs.to_json_string();
+    write_private_atomic_file(path, payload.as_bytes(), "preferences", true, false)
+        .map_err(|err| format!("Could not save preferences file: {err}"))
+}
+
+/// Loads user preferences from the default platform location (desktop file or
+/// browser `localStorage`), falling back cleanly to [`UserPreferences::default`].
+#[must_use]
+pub fn load_user_preferences() -> UserPreferences {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        default_preferences_path()
+            .map_or_else(UserPreferences::default, |path| load_from_path(&path))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        web_storage::read_preferences_json()
+            .filter(|raw| raw.len() as u64 <= MAX_PREFERENCES_BYTES)
+            .as_deref()
+            .map_or_else(UserPreferences::default, UserPreferences::from_json_str)
+    }
+}
+
+/// Saves `prefs` to the default platform location (desktop file or browser `localStorage`).
+///
+/// # Errors
+///
+/// Returns an error string when the platform storage backend rejects the write.
+pub fn save_user_preferences(prefs: &UserPreferences) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let path = default_preferences_path()
+            .ok_or_else(|| "Could not determine user config directory".to_owned())?;
+        save_to_path(&path, prefs)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let payload = prefs.to_json_string();
+        if web_storage::write_preferences_json(&payload) {
+            Ok(())
+        } else {
+            Err(
+                "Browser localStorage is unavailable; preferences apply to this session only"
+                    .to_owned(),
+            )
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod web_storage {
+    use wasm_bindgen::prelude::wasm_bindgen;
+
+    #[wasm_bindgen(inline_js = r#"
+const PREFS_KEY = "crust.preferences.v1";
+
+export function read_preferences_json() {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return null;
+    return window.localStorage.getItem(PREFS_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function write_preferences_json(payload) {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return false;
+    window.localStorage.setItem(PREFS_KEY, String(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+"#)]
+    extern "C" {
+        pub(super) fn read_preferences_json() -> Option<String>;
+        pub(super) fn write_preferences_json(payload: &str) -> bool;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ChromeDensity, DEFAULT_PIXEL_GRID_ZOOM, MAX_HISTORY_LIMIT, MIN_HISTORY_LIMIT,
+        UserPreferences, format_hex_rgb, parse_hex_rgb,
+    };
+    use crust_core::{Color, MAX_PNG_DIMENSION};
+
+    #[test]
+    fn json_round_trip_preserves_custom_preferences() {
+        let custom = UserPreferences {
+            default_canvas_width: 1024,
+            default_canvas_height: 768,
+            default_background_color: Color::rgb(0x13, 0x17, 0x26),
+            default_brush_size: 8,
+            pixel_grid_default: true,
+            pixel_grid_min_zoom: 8.0,
+            history_limit: 120,
+            chrome_density: ChromeDensity::Compact,
+            show_shortcut_hints: false,
+            telemetry_opt_in: true,
+        };
+        let encoded = custom.to_json_string();
+        let decoded = UserPreferences::from_json_str(&encoded);
+        assert_eq!(decoded, custom);
+    }
+
+    #[test]
+    fn corrupt_missing_and_out_of_range_json_fall_back_safely() {
+        assert_eq!(
+            UserPreferences::from_json_str("not json{"),
+            UserPreferences::default()
+        );
+        assert_eq!(
+            UserPreferences::from_json_str("{}"),
+            UserPreferences::default()
+        );
+        // Missing or unsupported schema version never falls through (even with telemetry_opt_in).
+        assert_eq!(
+            UserPreferences::from_json_str(r#"{"privacy":{"telemetry_opt_in":true}}"#),
+            UserPreferences::default()
+        );
+        assert_eq!(
+            UserPreferences::from_json_str(
+                r#"{"version":2,"privacy":{"telemetry_opt_in":true},"canvas":{"default_width":320}}"#
+            ),
+            UserPreferences::default()
+        );
+
+        let clamped = UserPreferences::from_json_str(
+            r#"{
+                "version": 1,
+                "canvas": {
+                    "default_width": 0,
+                    "default_height": 5000000000,
+                    "default_background": "invalid",
+                    "default_brush_size": 65536,
+                    "pixel_grid_min_zoom": 0.5
+                },
+                "history": { "limit": 4294967296 },
+                "interface": { "chrome_density": "unknown" }
+            }"#,
+        );
+        assert_eq!(clamped.default_canvas_width, 1);
+        assert_eq!(clamped.default_canvas_height, MAX_PNG_DIMENSION);
+        assert_eq!(clamped.default_background_color, Color::WHITE);
+        assert_eq!(clamped.default_brush_size, 64);
+        assert!((clamped.pixel_grid_min_zoom - 2.0).abs() < f32::EPSILON);
+        assert_eq!(clamped.history_limit, MAX_HISTORY_LIMIT);
+        assert_eq!(clamped.chrome_density, ChromeDensity::Standard);
+
+        let non_finite = UserPreferences {
+            pixel_grid_min_zoom: f32::NAN,
+            history_limit: 0,
+            ..UserPreferences::default()
+        }
+        .sanitized();
+        assert!((non_finite.pixel_grid_min_zoom - DEFAULT_PIXEL_GRID_ZOOM).abs() < f32::EPSILON);
+        assert_eq!(non_finite.history_limit, MIN_HISTORY_LIMIT);
+    }
+
+    #[test]
+    fn hex_rgb_format_and_parse_round_trip() {
+        let color = Color::rgb(0xFC, 0x61, 0x83);
+        assert_eq!(format_hex_rgb(color), "#FC6183");
+        assert_eq!(parse_hex_rgb("#fc6183"), Some(color));
+        assert_eq!(parse_hex_rgb("FC6183"), Some(color));
+        assert_eq!(parse_hex_rgb("#12345"), None);
+        assert_eq!(parse_hex_rgb("#ZZZZZZ"), None);
+        assert_eq!(parse_hex_rgb("#+F0000"), None);
+        assert_eq!(parse_hex_rgb("#00+F00"), None);
+        assert_eq!(parse_hex_rgb("#ééé"), None);
+
+        let huge_zoom = UserPreferences::from_json_str(
+            r#"{"version":1,"canvas":{"pixel_grid_min_zoom":1e300}}"#,
+        );
+        assert!((huge_zoom.pixel_grid_min_zoom - 16.0).abs() < f32::EPSILON);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn desktop_path_resolution_and_file_persistence_round_trip() {
+        use super::{default_preferences_path_from, load_from_path, save_to_path};
+
+        #[cfg(not(windows))]
+        {
+            let xdg = default_preferences_path_from(|key| {
+                (key == "XDG_CONFIG_HOME").then(|| "/tmp/xdg-cfg".to_owned())
+            });
+            assert_eq!(
+                xdg.as_deref(),
+                Some(std::path::Path::new("/tmp/xdg-cfg/crust/preferences.json"))
+            );
+            let home = default_preferences_path_from(|key| {
+                (key == "HOME").then(|| "/tmp/home-user".to_owned())
+            });
+            assert_eq!(
+                home.as_deref(),
+                Some(std::path::Path::new(
+                    "/tmp/home-user/.config/crust/preferences.json"
+                ))
+            );
+            let rel_xdg = default_preferences_path_from(|key| match key {
+                "XDG_CONFIG_HOME" => Some(".config".to_owned()),
+                "HOME" => Some("/tmp/home-user".to_owned()),
+                _ => None,
+            });
+            assert_eq!(
+                rel_xdg.as_deref(),
+                Some(std::path::Path::new(
+                    "/tmp/home-user/.config/crust/preferences.json"
+                ))
+            );
+        }
+        assert!(default_preferences_path_from(|_| None).is_none());
+
+        let base = std::env::temp_dir().join(format!("crust-prefs-test-{}", std::process::id()));
+        let path = base.join("nested").join("preferences.json");
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Missing file falls back cleanly to defaults.
+        assert_eq!(load_from_path(&path), UserPreferences::default());
+
+        let prefs = UserPreferences {
+            default_canvas_width: 320,
+            default_canvas_height: 240,
+            default_brush_size: 4,
+            pixel_grid_default: true,
+            history_limit: 25,
+            chrome_density: ChromeDensity::Compact,
+            show_shortcut_hints: false,
+            ..UserPreferences::default()
+        };
+        save_to_path(&path, &prefs).expect("save preferences");
+        assert_eq!(load_from_path(&path), prefs);
+
+        // Corrupt file falls back cleanly without panicking.
+        std::fs::write(&path, "{{corrupt").expect("write corrupt");
+        assert_eq!(load_from_path(&path), UserPreferences::default());
+
+        // Oversized file falls back cleanly.
+        std::fs::write(&path, vec![b' '; 70 * 1024]).expect("write oversized");
+        assert_eq!(load_from_path(&path), UserPreferences::default());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

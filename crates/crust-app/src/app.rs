@@ -23,6 +23,7 @@ mod help;
 mod pixel_grid;
 mod pixel_icons;
 mod resize_handles;
+mod settings;
 mod text_overlay;
 
 const TOOLS: [Tool; 9] = [
@@ -58,6 +59,7 @@ enum OpenModalKind {
     SaveAsPath,
     About,
     CheckUpdates,
+    Settings,
 }
 
 const fn modal_kind(modal: &ActiveModal) -> OpenModalKind {
@@ -70,6 +72,7 @@ const fn modal_kind(modal: &ActiveModal) -> OpenModalKind {
         ActiveModal::SaveAsPath { .. } => OpenModalKind::SaveAsPath,
         ActiveModal::About => OpenModalKind::About,
         ActiveModal::CheckUpdates => OpenModalKind::CheckUpdates,
+        ActiveModal::Settings(_) => OpenModalKind::Settings,
     }
 }
 
@@ -78,6 +81,7 @@ enum ModalOutcome {
     None,
     Confirm,
     Discard,
+    ResetDefaults,
     Cancel,
 }
 
@@ -169,10 +173,22 @@ impl PaintApp {
     #[must_use]
     pub fn new_with_ctx(ctx: &egui::Context) -> Self {
         theme::apply_forge_theme(ctx);
+        let prefs = crate::preferences::load_user_preferences();
         #[cfg(not(target_arch = "wasm32"))]
         let app = {
-            let mut app = Self::with_clipboard(Box::new(ArboardClipboard::default()));
-            app.theme_applied = true;
+            let mut state = PaintAppState::with_preferences(prefs);
+            state.set_clipboard_backend(Box::new(ArboardClipboard::default()));
+            let last_title = state.window_title();
+            #[cfg_attr(
+                test,
+                expect(unused_mut, reason = "api_server is populated only outside tests")
+            )]
+            let mut app = Self {
+                state,
+                last_title,
+                theme_applied: true,
+                ..Self::default()
+            };
             #[cfg(not(test))]
             {
                 let wake_ctx = ctx.clone();
@@ -190,9 +206,15 @@ impl PaintApp {
             app
         };
         #[cfg(target_arch = "wasm32")]
-        let app = Self {
-            theme_applied: true,
-            ..Self::default()
+        let app = {
+            let state = PaintAppState::with_preferences(prefs);
+            let last_title = state.window_title();
+            Self {
+                state,
+                last_title,
+                theme_applied: true,
+                ..Self::default()
+            }
         };
         app
     }
@@ -275,18 +297,18 @@ impl PaintApp {
         }
     }
 
-    fn ctrl_g_pressed(i: &egui::InputState) -> bool {
-        (i.modifiers.command && i.key_pressed(egui::Key::G))
+    fn ctrl_key_pressed(i: &egui::InputState, key: egui::Key) -> bool {
+        (i.modifiers.command && i.key_pressed(key))
             || i.events.iter().any(|event| {
                 matches!(
                     event,
                     egui::Event::Key {
-                        key: egui::Key::G,
+                        key: event_key,
                         pressed: true,
                         repeat: false,
                         modifiers,
                         ..
-                    } if modifiers.command
+                    } if *event_key == key && modifiers.command
                 )
             })
     }
@@ -305,8 +327,11 @@ impl PaintApp {
         }
         let ctrl = i.modifiers.command;
         let shift = i.modifiers.shift;
-        if !text_edit_focused && Self::ctrl_g_pressed(i) {
+        if !text_edit_focused && Self::ctrl_key_pressed(i, egui::Key::G) {
             return Some(ShortcutCommand::TogglePixelGrid);
+        }
+        if !text_edit_focused && Self::ctrl_key_pressed(i, egui::Key::Comma) {
+            return Some(ShortcutCommand::OpenSettings);
         }
         if text_focus {
             if self.state.text_entry.is_some() && ctrl && i.key_pressed(egui::Key::S) {
@@ -641,6 +666,11 @@ impl PaintApp {
             }
             if ui.button("Resize...").clicked() {
                 self.state.open_resize_modal();
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Settings... (Ctrl+,)").clicked() {
+                self.state.open_settings_modal();
                 ui.close();
             }
         });
@@ -1072,6 +1102,9 @@ impl PaintApp {
             ActiveModal::CheckUpdates => {
                 return self.ui_check_updates_modal_body(ui);
             }
+            ActiveModal::Settings(_) => {
+                return self.ui_settings_modal_body(ui, just_opened);
+            }
             ActiveModal::None => {}
         }
         false
@@ -1083,11 +1116,25 @@ impl PaintApp {
             self.state.modal,
             ActiveModal::About | ActiveModal::CheckUpdates
         );
-        ui.horizontal(|ui| {
+        let is_settings_modal = matches!(self.state.modal, ActiveModal::Settings(_));
+        ui.horizontal_wrapped(|ui| {
             if is_info_modal {
                 let close_clicked = forge_primary_button(ui, "Close").clicked();
                 if close_clicked || enter_pressed {
                     ModalOutcome::Cancel
+                } else {
+                    ModalOutcome::None
+                }
+            } else if is_settings_modal {
+                let save_clicked = forge_primary_button(ui, "Save").clicked();
+                let reset_clicked = forge_secondary_button(ui, "Reset Defaults").clicked();
+                let cancel_clicked = forge_secondary_button(ui, "Cancel").clicked();
+                if cancel_clicked {
+                    ModalOutcome::Cancel
+                } else if reset_clicked {
+                    ModalOutcome::ResetDefaults
+                } else if save_clicked || enter_pressed {
+                    ModalOutcome::Confirm
                 } else {
                     ModalOutcome::None
                 }
@@ -1127,6 +1174,7 @@ impl PaintApp {
                 _ => self.state.close_modal(),
             },
             ModalOutcome::Discard => self.state.confirm_unsaved_discard(),
+            ModalOutcome::ResetDefaults => self.state.reset_settings_draft_to_defaults(),
             ModalOutcome::Confirm => match self.state.modal {
                 ActiveModal::ConfirmUnsaved { .. } => {
                     #[cfg(not(target_arch = "wasm32"))]
@@ -1146,6 +1194,7 @@ impl PaintApp {
                     #[cfg(target_arch = "wasm32")]
                     self.state.confirm_web_download_filename();
                 }
+                ActiveModal::Settings(_) => self.state.confirm_settings(),
                 ActiveModal::About | ActiveModal::CheckUpdates => self.state.close_modal(),
                 ActiveModal::None => {}
             },
@@ -1176,6 +1225,7 @@ impl PaintApp {
             ActiveModal::SaveAsPath { .. } => "Save PNG As",
             ActiveModal::About => "About Crust",
             ActiveModal::CheckUpdates => "Check for Updates",
+            ActiveModal::Settings(_) => "Settings",
         };
 
         egui::Window::new(title)
@@ -1198,6 +1248,8 @@ impl PaintApp {
             theme::apply_forge_theme(&ctx);
             self.theme_applied = true;
         }
+        self.state
+            .set_max_texture_side(ctx.input(|i| u32::try_from(i.max_texture_side).ok()));
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref bridge) = self.api_bridge {
             bridge.drain(&mut self.state);
@@ -1218,8 +1270,6 @@ impl PaintApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.pump_update_check();
-        self.state
-            .set_max_texture_side(ctx.input(|i| u32::try_from(i.max_texture_side).ok()));
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
         self.ui_menu_bar(ui);

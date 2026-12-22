@@ -1,0 +1,392 @@
+//! Application Settings modal draft, validation, and preference application for [`PaintAppState`].
+
+#[cfg(all(not(target_arch = "wasm32"), test))]
+use std::path::PathBuf;
+
+use crust_core::Canvas;
+
+use super::resize::parse_bounded_dimensions;
+use super::{ActiveModal, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, PaintAppState};
+use crate::clipboard::MAX_CANVAS_RGBA_BYTES;
+use crate::preferences::{
+    ChromeDensity, MAX_HISTORY_LIMIT, MAX_PIXEL_GRID_ZOOM, MIN_HISTORY_LIMIT, MIN_PIXEL_GRID_ZOOM,
+    UserPreferences, format_hex_rgb, parse_hex_rgb,
+};
+
+/// Active section tab inside the `Settings...` modal dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) enum SettingsSection {
+    /// Default new-canvas dimensions, background color, brush size, and pixel grid options.
+    #[default]
+    Canvas,
+    /// Bounded undo/redo stack capacity and live history stats.
+    History,
+    /// Chrome density, shortcut-hint visibility, and keyboard shortcuts overview.
+    Interface,
+    /// Opt-in remote telemetry preference and privacy policy summary.
+    Privacy,
+}
+
+impl SettingsSection {
+    /// All section tabs in display order.
+    pub(crate) const ALL: [Self; 4] = [Self::Canvas, Self::History, Self::Interface, Self::Privacy];
+
+    /// Display label for this tab.
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Canvas => "Canvas & Defaults",
+            Self::History => "History",
+            Self::Interface => "Interface",
+            Self::Privacy => "Privacy & Telemetry",
+        }
+    }
+}
+
+/// Editable draft state held while `ActiveModal::Settings` is open.
+#[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "pixel grid, shortcut hints, edited telemetry consent, and initial consent snapshot are independent draft booleans"
+)]
+pub(crate) struct SettingsDraft {
+    /// Currently selected settings section tab.
+    pub(crate) section: SettingsSection,
+    /// Editable default canvas width text.
+    pub(crate) width_text: String,
+    /// Editable default canvas height text.
+    pub(crate) height_text: String,
+    /// Single authoritative default background color text (`#RRGGBB`).
+    pub(crate) background_hex_text: String,
+    /// Editable default brush size text.
+    pub(crate) brush_size_text: String,
+    /// Whether the pixel grid starts enabled by default.
+    pub(crate) pixel_grid_default: bool,
+    /// Editable pixel-grid minimum zoom multiplier (e.g. `"4"` or `"4.04"`).
+    pub(crate) pixel_grid_min_zoom_text: String,
+    /// Editable undo/redo stack capacity text.
+    pub(crate) history_limit_text: String,
+    /// Editable workspace chrome density mode.
+    pub(crate) chrome_density: ChromeDensity,
+    /// Whether shortcut badges appear on tool tiles.
+    pub(crate) show_shortcut_hints: bool,
+    /// Opt-in remote telemetry preference.
+    pub(crate) telemetry_opt_in: bool,
+    /// Snapshot of `telemetry_opt_in` when this draft opened, used to avoid
+    /// overwriting a newer consent revocation from another desktop instance on
+    /// unrelated edits.
+    initial_telemetry_opt_in: bool,
+    /// Inline validation error message shown inside the dialog, if any.
+    pub(crate) error: Option<String>,
+}
+
+impl SettingsDraft {
+    /// Constructs a draft initialized from `prefs` at the given section.
+    #[must_use]
+    pub(crate) fn from_preferences(prefs: &UserPreferences, section: SettingsSection) -> Self {
+        Self {
+            section,
+            width_text: prefs.default_canvas_width.to_string(),
+            height_text: prefs.default_canvas_height.to_string(),
+            background_hex_text: format_hex_rgb(prefs.default_background_color),
+            brush_size_text: prefs.default_brush_size.to_string(),
+            pixel_grid_default: prefs.pixel_grid_default,
+            pixel_grid_min_zoom_text: prefs.pixel_grid_min_zoom.to_string(),
+            history_limit_text: prefs.history_limit.to_string(),
+            chrome_density: prefs.chrome_density,
+            show_shortcut_hints: prefs.show_shortcut_hints,
+            telemetry_opt_in: prefs.telemetry_opt_in,
+            initial_telemetry_opt_in: prefs.telemetry_opt_in,
+            error: None,
+        }
+    }
+
+    /// Validates all draft fields (including optional active renderer texture limits)
+    /// and returns a sanitized [`UserPreferences`].
+    pub(crate) fn validate(
+        &self,
+        max_texture_side: Option<u32>,
+    ) -> Result<UserPreferences, String> {
+        let (width, height) = parse_bounded_dimensions(&self.width_text, &self.height_text)?;
+        if let Some(limit) = max_texture_side
+            && (width > limit || height > limit)
+        {
+            return Err(format!(
+                "Default canvas dimensions exceed this renderer's {limit} px texture limit"
+            ));
+        }
+        let rgba_bytes = u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(4);
+        if rgba_bytes > MAX_CANVAS_RGBA_BYTES as u64 {
+            return Err(
+                "Default canvas dimensions exceed the 64 MiB startup memory budget".to_owned(),
+            );
+        }
+
+        let background_color = parse_hex_rgb(&self.background_hex_text)
+            .ok_or_else(|| "Background color must be a valid #RRGGBB hex value".to_owned())?;
+
+        let brush_size: u16 = self.brush_size_text.trim().parse().map_err(|_| {
+            format!("Default brush size must be an integer ({MIN_BRUSH_SIZE}..={MAX_BRUSH_SIZE})")
+        })?;
+        if !(MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE).contains(&brush_size) {
+            return Err(format!(
+                "Default brush size must be between {MIN_BRUSH_SIZE} and {MAX_BRUSH_SIZE}"
+            ));
+        }
+
+        let pixel_grid_min_zoom: f32 =
+            self.pixel_grid_min_zoom_text.trim().parse().map_err(|_| {
+                format!(
+                    "Pixel grid threshold must be a number ({MIN_PIXEL_GRID_ZOOM}..={MAX_PIXEL_GRID_ZOOM})"
+                )
+            })?;
+        if !pixel_grid_min_zoom.is_finite()
+            || !(MIN_PIXEL_GRID_ZOOM..=MAX_PIXEL_GRID_ZOOM).contains(&pixel_grid_min_zoom)
+        {
+            return Err(format!(
+                "Pixel grid zoom threshold must be between {MIN_PIXEL_GRID_ZOOM:.1}x and {MAX_PIXEL_GRID_ZOOM:.1}x"
+            ));
+        }
+
+        let history_limit: usize = self.history_limit_text.trim().parse().map_err(|_| {
+            format!("History limit must be an integer ({MIN_HISTORY_LIMIT}..={MAX_HISTORY_LIMIT})")
+        })?;
+        if !(MIN_HISTORY_LIMIT..=MAX_HISTORY_LIMIT).contains(&history_limit) {
+            return Err(format!(
+                "History limit must be between {MIN_HISTORY_LIMIT} and {MAX_HISTORY_LIMIT}"
+            ));
+        }
+
+        Ok(UserPreferences {
+            default_canvas_width: width,
+            default_canvas_height: height,
+            default_background_color: background_color,
+            default_brush_size: brush_size,
+            pixel_grid_default: self.pixel_grid_default,
+            pixel_grid_min_zoom,
+            history_limit,
+            chrome_density: self.chrome_density,
+            show_shortcut_hints: self.show_shortcut_hints,
+            telemetry_opt_in: self.telemetry_opt_in,
+        }
+        .sanitized())
+    }
+}
+
+/// Where [`PaintAppState::confirm_settings`] persists updated preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) enum PreferencesStorage {
+    /// Keep preferences in memory only (default for headless tests).
+    #[default]
+    MemoryOnly,
+    /// Persist to the platform default location (desktop file or `wasm32` `localStorage`).
+    PlatformDefault,
+    /// Persist to an explicit file path (used by persistence tests).
+    #[cfg(all(not(target_arch = "wasm32"), test))]
+    File(PathBuf),
+}
+
+impl PaintAppState {
+    /// Creates a [`PaintAppState`] initialized from persisted [`UserPreferences`]
+    /// backed by the platform default persistence store, bounding startup memory
+    /// before allocating the initial canvas.
+    #[must_use]
+    pub(crate) fn with_preferences(prefs: UserPreferences) -> Self {
+        let mut clean = prefs.sanitized();
+        let startup_bytes = u64::from(clean.default_canvas_width)
+            .saturating_mul(u64::from(clean.default_canvas_height))
+            .saturating_mul(4);
+        let (init_w, init_h, clamped_mem) = if startup_bytes > MAX_CANVAS_RGBA_BYTES as u64 {
+            (
+                super::DEFAULT_CANVAS_WIDTH,
+                super::DEFAULT_CANVAS_HEIGHT,
+                true,
+            )
+        } else {
+            (
+                clean.default_canvas_width,
+                clean.default_canvas_height,
+                false,
+            )
+        };
+        if clamped_mem {
+            clean.default_canvas_width = init_w;
+            clean.default_canvas_height = init_h;
+        }
+        let mut state = Canvas::new(init_w, init_h, clean.default_background_color)
+            .map_or_else(|_| Self::new(), Self::with_canvas);
+        state.preferences_storage = PreferencesStorage::PlatformDefault;
+        state.startup_canvas_pending_limit_check = true;
+        state.apply_preferences(clean);
+        if clamped_mem {
+            state.status_message = format!(
+                "Adjusted startup canvas to {init_w}x{init_h} (exceeded 64 MiB startup budget)"
+            );
+        }
+        state
+    }
+
+    /// Overrides the preferences persistence backend (used by isolated unit tests).
+    #[cfg(test)]
+    pub(crate) fn set_preferences_storage(&mut self, storage: PreferencesStorage) {
+        self.preferences_storage = storage;
+    }
+
+    /// Ensures the untouched preference-created startup canvas recovers cleanly
+    /// if its dimensions exceed the active renderer's maximum texture side.
+    /// Never overwrites later GUI or API documents.
+    pub(crate) fn recover_initial_canvas_for_texture_limit(&mut self) {
+        let Some(limit) = self.max_texture_side.filter(|&side| side >= 1) else {
+            return;
+        };
+        if !self.startup_canvas_pending_limit_check {
+            return;
+        }
+        self.startup_canvas_pending_limit_check = false;
+        if self.document_generation != 0
+            || self.canvas.is_dirty()
+            || self.history.can_undo()
+            || self.active_path.is_some()
+        {
+            return;
+        }
+        let cur_w = self.canvas.width();
+        let cur_h = self.canvas.height();
+        if cur_w <= limit && cur_h <= limit {
+            return;
+        }
+        let next_w = cur_w.min(limit);
+        let next_h = cur_h.min(limit);
+        if let Ok(recovered) =
+            Canvas::new(next_w, next_h, self.preferences.default_background_color)
+        {
+            self.canvas = recovered;
+            self.preferences.default_canvas_width = next_w;
+            self.preferences.default_canvas_height = next_h;
+            self.texture_dirty = true;
+            self.status_message = format!(
+                "Adjusted startup canvas to {next_w}x{next_h} (renderer texture limit {limit} px)"
+            );
+        }
+    }
+
+    /// Applies `prefs` to live workspace state without mutating existing canvas pixels.
+    pub(crate) fn apply_preferences(&mut self, prefs: UserPreferences) {
+        let clean = prefs.sanitized();
+        self.style.size = clean.default_brush_size;
+        self.show_pixel_grid = clean.pixel_grid_default;
+        self.history.set_max_snapshots(clean.history_limit);
+        self.preferences = clean;
+    }
+
+    /// Opens the `Settings...` modal dialog when no document modal is active,
+    /// cancelling any active resize or stroke drag cleanly without disturbing
+    /// open text drafts or floating selections.
+    pub(crate) fn open_settings_modal(&mut self) {
+        if self.modal != ActiveModal::None
+            && !matches!(
+                self.modal,
+                ActiveModal::About | ActiveModal::CheckUpdates | ActiveModal::Settings(_)
+            )
+        {
+            return;
+        }
+        self.pending_after_save = None;
+        self.pending_dropped_file = None;
+        self.cancel_canvas_resize();
+        if matches!(
+            self.drag.take(),
+            Some(super::DragState::Shape { .. } | super::DragState::SelectMarquee { .. })
+        ) {
+            self.texture_dirty = true;
+        }
+        let draft = SettingsDraft::from_preferences(&self.preferences, SettingsSection::Canvas);
+        self.modal = ActiveModal::Settings(draft);
+    }
+
+    /// Switches the active section tab inside an open `Settings...` modal.
+    pub(crate) const fn set_settings_section(&mut self, section: SettingsSection) {
+        if let ActiveModal::Settings(draft) = &mut self.modal {
+            draft.section = section;
+        }
+    }
+
+    /// Resets the open `Settings...` modal draft to [`UserPreferences::default`]
+    /// without closing or committing until the user clicks `Save`.
+    pub(crate) fn reset_settings_draft_to_defaults(&mut self) {
+        if let ActiveModal::Settings(draft) = &mut self.modal {
+            let section = draft.section;
+            let initial_consent = draft.initial_telemetry_opt_in;
+            *draft = SettingsDraft::from_preferences(&UserPreferences::default(), section);
+            draft.initial_telemetry_opt_in = initial_consent;
+        }
+    }
+
+    /// Validates, applies, and persists the open `Settings...` modal draft.
+    /// Keeps the modal open with an inline error if validation fails.
+    pub(crate) fn confirm_settings(&mut self) {
+        let max_side = self.max_texture_side;
+        let (mut validated, consent_changed) = match &mut self.modal {
+            ActiveModal::Settings(draft) => match draft.validate(max_side) {
+                Ok(prefs) => {
+                    let changed = draft.telemetry_opt_in != draft.initial_telemetry_opt_in;
+                    (prefs, changed)
+                }
+                Err(msg) => {
+                    draft.error = Some(msg);
+                    return;
+                }
+            },
+            _ => return,
+        };
+
+        // Preserve latest persisted telemetry consent if another instance changed it
+        // while this draft only modified unrelated settings.
+        if !consent_changed {
+            let latest_consent = match &self.preferences_storage {
+                PreferencesStorage::MemoryOnly => None,
+                PreferencesStorage::PlatformDefault => {
+                    Some(crate::preferences::load_user_preferences().telemetry_opt_in)
+                }
+                #[cfg(all(not(target_arch = "wasm32"), test))]
+                PreferencesStorage::File(path) => {
+                    Some(crate::preferences::load_from_path(path).telemetry_opt_in)
+                }
+            };
+            if let Some(latest) = latest_consent {
+                validated.telemetry_opt_in = latest;
+            }
+        }
+
+        self.apply_preferences(validated.clone());
+        let save_result = match &self.preferences_storage {
+            PreferencesStorage::MemoryOnly => Ok(()),
+            PreferencesStorage::PlatformDefault => {
+                crate::preferences::save_user_preferences(&validated)
+            }
+            #[cfg(all(not(target_arch = "wasm32"), test))]
+            PreferencesStorage::File(path) => crate::preferences::save_to_path(path, &validated),
+        };
+        self.modal = ActiveModal::None;
+        match save_result {
+            Ok(()) => "Saved settings".clone_into(&mut self.status_message),
+            Err(err) => {
+                self.status_message = format!("Settings applied (not persisted: {err})");
+            }
+        }
+    }
+}

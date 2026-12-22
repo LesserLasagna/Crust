@@ -491,6 +491,8 @@ fn exec_canvas_new(
     let canvas = Canvas::new(width, height, fill.unwrap_or(Color::WHITE))
         .map_err(|err| ApiError::unprocessable("invalid_dimensions", err.to_string()))?;
     state.canvas = canvas;
+    state.document_generation = state.document_generation.wrapping_add(1);
+    state.startup_canvas_pending_limit_check = false;
     state.history.clear();
     state.active_path = None;
     state.drag = None;
@@ -516,6 +518,8 @@ fn exec_canvas_open(state: &mut PaintAppState, path: &str) -> Result<HttpRespons
     let w = loaded.width();
     let h = loaded.height();
     state.canvas = loaded;
+    state.document_generation = state.document_generation.wrapping_add(1);
+    state.startup_canvas_pending_limit_check = false;
     state.history.clear();
     state.active_path = Some(PathBuf::from(path));
     state.drag = None;

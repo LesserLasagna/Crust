@@ -40,8 +40,11 @@ fn parse_positive_dim(text: &str) -> Option<u32> {
     (1..=MAX_PNG_DIMENSION).contains(&val).then_some(val)
 }
 
-/// Parses and validates resize modal width and height inputs against `1..=MAX_PNG_DIMENSION`.
-fn parse_resize_dimensions(width_text: &str, height_text: &str) -> Result<(u32, u32), String> {
+/// Parses and validates width and height inputs against `1..=MAX_PNG_DIMENSION`.
+pub(super) fn parse_bounded_dimensions(
+    width_text: &str,
+    height_text: &str,
+) -> Result<(u32, u32), String> {
     let (w, h) = parse_dimensions(width_text, height_text)?;
     if w > MAX_PNG_DIMENSION || h > MAX_PNG_DIMENSION {
         return Err(format!(
@@ -247,7 +250,7 @@ impl PaintAppState {
             else {
                 return;
             };
-            match parse_resize_dimensions(width_text, height_text) {
+            match parse_bounded_dimensions(width_text, height_text) {
                 Ok((w, h)) => (w, h, *mode),
                 Err(msg) => {
                     *error = Some(msg);

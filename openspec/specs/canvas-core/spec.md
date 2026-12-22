@@ -114,7 +114,7 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - THEN the returned output shows the previewed shape while the source canvas pixels and `is_dirty()` remain unchanged
 
 ### Requirement: Bounded Undo and Redo History
-`History` SHALL retain up to `max_snapshots` pre-edit `Canvas` snapshots (`DEFAULT_MAX_SNAPSHOTS = 50`), drop the oldest snapshot at capacity, clear the redo stack on new pushes, and restore dimensions and pixels on `undo` and `redo`.
+`History` SHALL retain up to `max_snapshots` combined undo/redo `Canvas` snapshots (`DEFAULT_MAX_SNAPSHOTS = 50`, resizable via `set_max_snapshots`) within a retained RGBA byte budget (`DEFAULT_MAX_HISTORY_BYTES`), drop oldest entries at capacity or byte budget, clear the chain when a snapshot exceeds the byte budget so undo/redo never skip over unrecorded edits, and restore dimensions and pixels on `undo` and `redo`.
 
 #### Scenario: Redo stack clears on new edit after undo
 - GIVEN a canvas where one edit was undone onto the redo stack
@@ -125,6 +125,11 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - GIVEN a `History` with capacity `N`
 - WHEN `N + 1` snapshots are pushed
 - THEN `undo_len()` stays `N` and the oldest snapshot is evicted
+
+#### Scenario: Dynamic shrink and byte budget preserve contiguous history
+- GIVEN a `History` with mixed undo/redo entries or a byte budget smaller than an oversized canvas edit
+- WHEN `set_max_snapshots` shrinks capacity or `push`/`undo`/`redo` encounters a snapshot exceeding `max_bytes`
+- THEN `undo_len() + redo_len()` stays within `max_snapshots`, `retained_bytes()` stays within `max_bytes`, and an unretainable snapshot clears the broken chain instead of allowing undo/redo to jump over missing edits
 
 ### Requirement: Selection Geometry and Detached Pixel Buffer
 `crust-core` SHALL provide a non-empty `SelectionRect` normalized and clamped to canvas bounds along with a `SelectionBuffer` holding a tightly packed RGBA8 pixel patch.

@@ -6,8 +6,8 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -352,12 +352,6 @@ fn default_session_path() -> Option<PathBuf> {
 }
 
 fn write_session_file(path: &Path, session: &SessionInfo) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "session path has no parent"))?;
-    fs::create_dir_all(parent)?;
-    set_dir_permissions(parent);
-
     let payload = json!({
         "url": session.url,
         "token": session.token,
@@ -365,44 +359,5 @@ fn write_session_file(path: &Path, session: &SessionInfo) -> io::Result<()> {
     });
     let serialized = serde_json::to_vec_pretty(&payload)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-
-    let tmp_name = format!(
-        ".session.{}.{}.tmp",
-        session.pid,
-        Uuid::new_v4().as_simple()
-    );
-    let tmp_path = parent.join(tmp_name);
-    let write_res = write_private_file(&tmp_path, &serialized);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
-    file.flush()?;
-    Ok(())
-}
-
-fn set_dir_permissions(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-    }
-    let _ = path;
+    crate::preferences::write_private_atomic_file(path, &serialized, "session", false, true)
 }

@@ -13,9 +13,11 @@ impl PaintAppState {
         self.system_clipboard = backend;
     }
 
-    /// Updates the active renderer's maximum single-texture side length in pixels.
-    pub(crate) const fn set_max_texture_side(&mut self, limit: Option<u32>) {
+    /// Updates the active renderer's maximum single-texture side length in pixels
+    /// and clamps any untouched startup canvas that exceeds it.
+    pub(crate) fn set_max_texture_side(&mut self, limit: Option<u32>) {
         self.max_texture_side = limit;
+        self.recover_initial_canvas_for_texture_limit();
     }
 
     /// Reads plain text from the OS clipboard when available (used by focused text widgets).

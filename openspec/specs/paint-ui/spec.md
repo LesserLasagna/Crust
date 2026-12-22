@@ -6,15 +6,16 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 
 ## Cross-Spec Impact
 
-- `canvas-core` provides `crust_core::version::release_version()` and `format_window_title()` so desktop and WebAssembly titles derive from the same canonical version source.
+- `canvas-core` provides `crust_core::version::release_version()`, `format_window_title()`, and `History::set_max_snapshots()` so desktop and WebAssembly titles derive from the canonical version source and Settings history limits apply cleanly to the bounded undo/redo stack.
+- `telemetry` (`openspec/specs/telemetry/spec.md`) and `PRIVACY.md` remain authoritative for opt-in telemetry: the Settings privacy preference defaults to `false`, explicit `CRUST_TELEMETRY` environment variables take precedence on desktop, and `wasm32` remains strictly zero outbound telemetry.
 - `release-observability` stamps the matching versioned `<title>` in `scripts/build-wasm` and verifies startup `document.title` parity against `/version.json` in `scripts/e2e-wasm-smoke.mjs`.
 - `crust-cli`, `crust-api`, and `crust-mcp` keep their existing canonical version contracts (`--version`, `version --json`, `GET /v1/meta`, MCP `initialize` `serverInfo.version`) unchanged.
 
 ## Surface Parity
 
-- Desktop/Web GUI: `crust-app` implements Crust's interactive layout, tools, selection, canvas transforms, undo/redo history, zoom, modals, shortcuts, Forge-over-Nocturne theme, menu hover/open highlights, pixel grid overlay, PNG Open/Save/Save As flows, OS image clipboard Copy/Cut/Paste, versioned window and browser tab titles (`<document>[*] - Crust v<release_version>` via native viewport commands on Desktop and the `web.rs` `set_document_title` adapter plus staged HTML `<title>` on WebAssembly), and the `Help` menu (`About Crust`, `Check for Updates...`, and `Wiki / Documentation`) across native desktop (`x11`/`wayland`) and browser WebAssembly (`wasm32-unknown-unknown` via `eframe::WebRunner`). Desktop uses local filesystem paths (`OpenPath` / `SaveAsPath`), synchronous `ArboardClipboard` / bounded `wl-paste` image clipboard access, and on-demand GitHub Release checks only on explicit `Check for Updates...` click; WebAssembly transposes Open (`showOpenFilePicker` / `<input type="file" accept="image/png">` fallback + canvas PNG drag-and-drop), Save (`showSaveFilePicker` retained `FileSystemFileHandle` in-place write or `<a download>` Blob fallback), Save As, top-bar clickable Save status indicator, `ConfirmUnsaved`, filename-only title/status display, `beforeunload` dirty guard, and OS image clipboard integration (`paste` events, `navigator.clipboard.read()`, and `navigator.clipboard.write()` with client-side bounded PNG decode/encode and graceful in-app clipboard fallback) without OS path assumptions, executing 100% client-side over HTTPS with zero server storage, zero `wasm32` telemetry/analytics beacons, and zero background or `wasm32` update-check network calls (`connect-src 'self'` preserved; `Check for Updates...` informs the user that web builds update automatically on reload with a Releases link) to uphold the same zero-knowledge document privacy as local desktop editing. Remaining desktop-only exception on `wasm32`: `File -> Quit` window closing is omitted.
+- Desktop/Web GUI: `crust-app` implements Crust's interactive layout, tools, selection, canvas transforms, undo/redo history, zoom, modals (including `Settings...` via `Edit -> Settings...` and `Ctrl+,` with persistent `UserPreferences`), shortcuts, Forge-over-Nocturne theme, menu hover/open highlights, pixel grid overlay, PNG Open/Save/Save As flows, OS image clipboard Copy/Cut/Paste, versioned window and browser tab titles (`<document>[*] - Crust v<release_version>` via native viewport commands on Desktop and the `web.rs` `set_document_title` adapter plus staged HTML `<title>` on WebAssembly), and the `Help` menu (`About Crust`, `Check for Updates...`, and `Wiki / Documentation`) across native desktop (`x11`/`wayland`) and browser WebAssembly (`wasm32-unknown-unknown` via `eframe::WebRunner`). Desktop uses local filesystem paths (`OpenPath` / `SaveAsPath`), a local user preferences JSON file (`$XDG_CONFIG_HOME/crust/preferences.json` / `~/.config/crust/preferences.json` / `%APPDATA%/crust/preferences.json`), synchronous `ArboardClipboard` / bounded `wl-paste` image clipboard access, and on-demand GitHub Release checks only on explicit `Check for Updates...` click; WebAssembly transposes Open (`showOpenFilePicker` / `<input type="file" accept="image/png">` fallback + canvas PNG drag-and-drop), Save (`showSaveFilePicker` retained `FileSystemFileHandle` in-place write or `<a download>` Blob fallback), Save As, top-bar clickable Save status indicator, `ConfirmUnsaved`, filename-only title/status display, `beforeunload` dirty guard, persistent preferences via browser `localStorage` (`crust.preferences.v1`) with graceful fallback, and OS image clipboard integration (`paste` events, `navigator.clipboard.read()`, and `navigator.clipboard.write()` with client-side bounded PNG decode/encode and graceful in-app clipboard fallback) without OS path assumptions, executing 100% client-side over HTTPS with zero server storage, zero `wasm32` telemetry/analytics beacons, and zero background or `wasm32` update-check network calls (`connect-src 'self'` preserved; `Check for Updates...` informs the user that web builds update automatically on reload with a Releases link) to uphold the same zero-knowledge document privacy as local desktop editing. Remaining desktop-only exception on `wasm32`: `File -> Quit` window closing is omitted.
 - CLI/OpenAPI/MCP: document operations (canvas, draw, selection, transform, history, zoom, PNG file Open/Save, and state) alongside version/metadata inspection (`crust-cli --version`, `crust-cli version`, `GET /v1/meta`, `crust_get_meta`, MCP `initialize` `serverInfo.version`) and explicit on-demand update checking (`crust-cli update check --json`, `GET /v1/updates/check`, `crust_check_updates`) are mirrored cleanly by `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` (`wasm32` web builds run in the browser without a local TCP server).
-- `gui-only:` theme styling, menu hover/open highlights, chrome layout, the text overlay window, browser `<canvas>` WebAssembly mounting (`start_crust` / `web/index.html`), native window / browser `<title>` rendering, browser picker / download / `beforeunload` UX, and the pixel grid overlay only affect interactive viewport rendering and browser sandbox lifecycle and have no CLI/OpenAPI/MCP counterpart.
+- `gui-only:` theme styling, menu hover/open highlights, chrome layout, the text overlay window, the interactive `Settings...` modal and local user preferences store, browser `<canvas>` WebAssembly mounting (`start_crust` / `web/index.html`), native window / browser `<title>` rendering, browser picker / download / `beforeunload` UX, and the pixel grid overlay only affect interactive viewport rendering and local UI ergonomics and have no CLI/OpenAPI/MCP counterpart.
 
 ## Requirements
 
@@ -281,12 +282,12 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 - THEN `show_pixel_grid` is unchanged and the modal stays open
 
 ### Requirement: Pixel Grid Zoom Threshold and Crisp Rendering
-`crust-app` SHALL draw the pixel grid only when `pixel_grid_visible()` holds (`show_pixel_grid` and `zoom >= 4.0`), as lines one physical pixel wide snapped to physical pixel centers at every interior canvas pixel boundary inside the visible viewport, above the canvas image and below the selection outline.
+`crust-app` SHALL draw the pixel grid only when `pixel_grid_visible()` holds (`show_pixel_grid` and `zoom >= preferences.pixel_grid_min_zoom`, defaulting to `4.0` / `400%` and configurable within `2.0..=16.0`), as lines one physical pixel wide snapped to physical pixel centers at every interior canvas pixel boundary inside the visible viewport, above the canvas image and below the selection outline.
 
-#### Scenario: Grid visibility follows the 400 percent threshold
+#### Scenario: Grid visibility follows the default 400 percent and custom thresholds
 - GIVEN `show_pixel_grid` set to `true`
-- WHEN zoom is `2.0`, just below `4.0`, `4.0`, `8.0`, or `16.0`
-- THEN `pixel_grid_visible()` is `false` below `4.0` and `true` at `4.0` and above, and is always `false` while `show_pixel_grid` is `false`
+- WHEN zoom is evaluated against the default `4.0` threshold (`2.0`, just below `4.0`, `4.0`, `8.0`, `16.0`) vs a custom `2.0` threshold configured in Settings
+- THEN `pixel_grid_visible()` is `false` below the active threshold and `true` at or above it (`2.0` becomes visible when configured to `2.0`), and is always `false` while `show_pixel_grid` is `false`
 
 #### Scenario: Only visible interior boundaries are drawn
 - GIVEN a canvas axis of `len` pixels at zoom `z` and a visible span of the viewport
@@ -393,3 +394,29 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - GIVEN an open modal, focused text input, empty/denied browser clipboard, or oversized/invalid image payload
 - WHEN a browser `paste` event or `Ctrl+V` / `Edit -> Paste` executes
 - THEN browser image paste is ignored while a modal or text input is active (preserving text paste), empty or denied reads fall back to the in-app clipboard or report a non-failing status, invalid or oversized payloads leave the canvas intact with an error status, and zero outbound network requests occur
+
+### Requirement: Application Settings Modal and Shortcut
+`crust-app` SHALL expose `Settings...` (`Edit -> Settings...` and `Ctrl+,` / `ShortcutCommand::OpenSettings`, ignored behind open modals and text inputs) styled with Nocturne Forge tokens across four sections (**Canvas & Defaults**, **History**, **Interface**, **Privacy & Telemetry**), validating numeric fields before saving and closing cleanly on `Cancel` or `Escape` without mutating active preferences.
+
+#### Scenario: Ctrl+, and Edit menu open Settings and switch sections
+- GIVEN `PaintApp` with no modal open
+- WHEN `Ctrl+,` is pressed or `Edit -> Settings...` is clicked and the user switches between `Canvas & Defaults`, `History`, `Interface`, and `Privacy & Telemetry`
+- THEN `ActiveModal::Settings` opens, displays the configured defaults and keyboard shortcuts overview, suppresses canvas shortcuts while open, and closes on `Escape` or `Cancel` without modifying active preferences
+
+#### Scenario: Settings validation rejects out-of-range fields and Save applies valid changes
+- GIVEN an open `ActiveModal::Settings` dialog
+- WHEN invalid dimensions (`0` or `> 16384`), brush size (`0` or `> 64`), pixel-grid threshold (`< 2.0` or `> 16.0`), or history limit (`0` or `> 512`) are submitted vs valid values
+- THEN invalid inputs keep the modal open with an inline error and unchanged preferences, while valid inputs update live state (brush size, pixel-grid toggle/threshold, history capacity, compact chrome / shortcut-hints flags, and defaults for `New Canvas`), persist preferences, and close the modal
+
+### Requirement: Persistent User Preferences with Graceful Fallback
+`crust-app` SHALL serialize `UserPreferences` (default canvas width/height, background color, brush size, pixel-grid default and threshold, history limit, chrome density/hints, and opt-in telemetry defaulting to `false`) to a local config JSON file on desktop and `localStorage` (`crust.preferences.v1`) on `wasm32`, falling back gracefully to bounded defaults on missing, unreadable, or corrupt data while honoring `CRUST_TELEMETRY` overrides.
+
+#### Scenario: Preferences round-trip through JSON storage and survive corrupt files
+- GIVEN a temporary preferences JSON path (desktop) or JSON payload (`wasm32`)
+- WHEN customized preferences are saved and reloaded vs when the file is missing, malformed JSON, or contains out-of-range values
+- THEN valid saved preferences reload identically across sessions, while missing or malformed storage falls back cleanly to `UserPreferences::default()` and out-of-range fields clamp to safe bounds without panicking
+
+#### Scenario: Privacy preference defaults off and honors CRUST_TELEMETRY overrides
+- GIVEN `UserPreferences::default()` vs `telemetry_opt_in = true`
+- WHEN `telemetry::Config::from_lookup_with_preference` evaluates desktop consent
+- THEN default preferences keep telemetry strictly off, explicit `CRUST_TELEMETRY=0` disables telemetry even if `telemetry_opt_in` is `true`, explicit `CRUST_TELEMETRY=1` enables consent even if `telemetry_opt_in` is `false`, and `wasm32` remains strictly zero outbound telemetry

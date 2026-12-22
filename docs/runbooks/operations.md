@@ -116,7 +116,8 @@ Preserve the original PNG before investigating. Reproduce using a disposable
 copy and follow [QA](../qa.md). Capture the displayed error locally without
 uploading filenames, drawings, or unreviewed logs.
 
-For telemetry errors, disable `CRUST_TELEMETRY` and restart. Drawing and saving
+For telemetry errors, set `CRUST_TELEMETRY=0` (or uncheck `Privacy & Telemetry`
+in `Edit -> Settings...` and save) and restart. Drawing and saving
 must remain usable. Check endpoint configuration, service status, and consent
 before re-enabling. The analytics circuit automatically probes after backoff;
 there is no persistent queue to recover. To set up, verify, or rotate the

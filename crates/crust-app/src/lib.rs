@@ -10,6 +10,7 @@ pub mod clipboard;
 pub mod flags;
 #[cfg(not(target_arch = "wasm32"))]
 mod logging;
+pub mod preferences;
 mod state;
 pub mod telemetry;
 mod theme;

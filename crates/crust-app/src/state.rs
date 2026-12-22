@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use crate::clipboard::{ImageClipboard, NoopClipboard};
+use crate::preferences::UserPreferences;
 use crate::telemetry::{self, Event};
 use crate::updates::UpdateCheckState;
 use crust_core::{
@@ -183,6 +184,11 @@ pub(crate) use resize::{CanvasResizeDrag, ResizeHandle};
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
+pub(crate) use settings::{PreferencesStorage, SettingsDraft, SettingsSection};
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
 pub(crate) use web_clipboard::WebClipboardIntent;
 
 /// Currently open modal dialog.
@@ -245,6 +251,8 @@ pub(crate) enum ActiveModal {
     About,
     /// Explicit on-demand GitHub release update check dialog.
     CheckUpdates,
+    /// Application settings and persistent user preferences dialog (`Ctrl+,`).
+    Settings(SettingsDraft),
 }
 
 /// Semantic commands triggered by keyboard shortcuts.
@@ -280,6 +288,8 @@ pub(crate) enum ShortcutCommand {
     ResetZoom,
     /// Toggle the pixel grid overlay shown at `>= 400%` zoom.
     TogglePixelGrid,
+    /// Open the application Settings modal (`Ctrl+,`).
+    OpenSettings,
     /// Cut the active selection to the in-app clipboard.
     Cut,
     /// Copy the active selection to the in-app clipboard.
@@ -432,8 +442,15 @@ pub(crate) struct PaintAppState {
     next_text_entry_id: u64,
     /// Text tool font size in pixels (a multiple of 8 in `8..=128`).
     pub(crate) font_size: u32,
-    /// Whether the pixel grid overlay is enabled (drawn only at `>= 400%` zoom).
+    /// Whether the pixel grid overlay is enabled (drawn only at `>= pixel_grid_min_zoom` zoom).
     pub(crate) show_pixel_grid: bool,
+    /// Active persistent user preferences.
+    pub(crate) preferences: UserPreferences,
+    /// Persistence backend for saving settings changes.
+    pub(crate) preferences_storage: PreferencesStorage,
+    /// Whether the current canvas is the untouched preference-created startup
+    /// canvas still awaiting its one-time renderer texture-limit check.
+    pub(crate) startup_canvas_pending_limit_check: bool,
     /// Reusable scratch buffer for live shape previews.
     preview_buf: Vec<u8>,
 }
@@ -494,6 +511,9 @@ impl PaintAppState {
             next_text_entry_id: 1,
             font_size: DEFAULT_FONT_SIZE,
             show_pixel_grid: false,
+            preferences: UserPreferences::default(),
+            preferences_storage: PreferencesStorage::MemoryOnly,
+            startup_canvas_pending_limit_check: false,
             preview_buf: Vec::new(),
         }
     }
@@ -1151,14 +1171,14 @@ impl PaintAppState {
         "Cleared canvas".clone_into(&mut self.status_message);
     }
 
-    /// Opens the New Canvas modal initialized with current canvas dimensions.
+    /// Opens the New Canvas modal initialized with configured default dimensions.
     pub(crate) fn open_new_modal(&mut self) {
         self.pending_after_save = None;
         self.pending_dropped_file = None;
         self.cancel_stroke();
         self.modal = ActiveModal::NewCanvas {
-            width_text: self.canvas.width().to_string(),
-            height_text: self.canvas.height().to_string(),
+            width_text: self.preferences.default_canvas_width.to_string(),
+            height_text: self.preferences.default_canvas_height.to_string(),
             error: None,
         };
     }
@@ -1187,7 +1207,7 @@ impl PaintAppState {
             }
         };
 
-        match Canvas::new(w, h, Color::WHITE) {
+        match Canvas::new(w, h, self.preferences.default_background_color) {
             Ok(new_canvas) => {
                 self.canvas = new_canvas;
                 self.document_generation = self.document_generation.wrapping_add(1);
@@ -1278,6 +1298,7 @@ impl PaintAppState {
             ShortcutCommand::ZoomOut => self.zoom_out(),
             ShortcutCommand::ResetZoom => self.reset_zoom(),
             ShortcutCommand::TogglePixelGrid => self.toggle_pixel_grid(),
+            ShortcutCommand::OpenSettings => self.open_settings_modal(),
             ShortcutCommand::Cut => self.cut_selection(),
             ShortcutCommand::Copy => self.copy_selection(),
             ShortcutCommand::Paste => self.paste_selection(),
@@ -1297,6 +1318,7 @@ mod formatting;
 mod persistence;
 mod pixel_grid;
 mod resize;
+mod settings;
 #[cfg(test)]
 mod tests;
 mod text;
