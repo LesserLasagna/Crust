@@ -1241,9 +1241,7 @@ impl PaintApp {
         if title != self.last_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             #[cfg(target_arch = "wasm32")]
-            if let Some(document) = web_sys::window().and_then(|window| window.document()) {
-                document.set_title(&title);
-            }
+            crate::web::set_document_title(&title);
             self.last_title = title;
         }
         #[cfg(not(target_arch = "wasm32"))]

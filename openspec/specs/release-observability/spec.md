@@ -4,10 +4,16 @@
 
 Defines Crust's release observability: the release health dashboard kept as code (crash-free sessions, error count, and operation success rate per release), the operation transaction status it relies on, the shared `crust_core::version::release_version()` contract across Desktop GUI, WebAssembly `version.json`, CLI, and MCP, the fan-out/fan-in 2-output release pipeline with headless Playwright E2E smoke verification, continuous deployment to `https://crust.run` (and alias `crust.lesserlasagna.com`), automated GitHub Wiki publishing, and release notifications/Sentry markers.
 
+## Cross-Spec Impact
+
+- `canvas-core` owns the shared `crust_core::version::release_version()` and `format_window_title()` helpers used across Desktop, WebAssembly, CLI, OpenAPI, and MCP.
+- `paint-ui` displays the versioned desktop window title and browser `document.title` verified against `/version.json` by `scripts/e2e-wasm-smoke.mjs`.
+- `crust-cli`, `crust-api`, and `crust-mcp` preserve their existing canonical version contracts unchanged.
+
 ## Surface Parity
 
-- Desktop GUI: `crust` consumes `crust_core::version::release_version()` for `-V`/`--version`, `Help -> About Crust`, and Sentry telemetry (`crust@<version>`), preserving local document privacy.
-- WebAssembly: `scripts/build-wasm` stamps `version.json` (`tag`, `version`, `sha`) alongside `web/_headers`, `index.html`, `boot.js`, `crust_app.js`, and `crust_app_bg.wasm`; `scripts/e2e-wasm-smoke.mjs` verifies zero console/page errors, visible `#crust-canvas`, valid `/version.json`, and zero outbound non-loopback requests in the optional `profiles: [e2e]` Playwright sidecar; `scripts/deploy-web` verifies live `https://crust.run/version.json` tag match.
+- Desktop GUI: `crust` consumes `crust_core::version::release_version()` for `-V`/`--version`, initial and live native window titles (`<document>[*] - Crust v<version>`), `Help -> About Crust`, and Sentry telemetry (`crust@<version>`), preserving local document privacy.
+- WebAssembly: `scripts/build-wasm` stamps `version.json` (`tag`, `version`, `sha`) and the HTML-escaped `<title>Untitled - Crust v<version></title>` into `index.html` alongside `web/_headers`, `boot.js`, `crust_app.js`, and `crust_app_bg.wasm`; `web.rs` keeps `document.title` synchronized at startup and on live edits; `scripts/e2e-wasm-smoke.mjs` verifies zero console/page errors, visible `#crust-canvas`, `document.title` matching `/version.json`, valid `/version.json`, and zero outbound non-loopback requests in the optional `profiles: [e2e]` Playwright sidecar; `scripts/deploy-web` verifies live `https://crust.run/version.json` tag match.
 - CLI/OpenAPI/MCP: `crust-cli` (`-V`/`--version`, `version --json`) and `crust-mcp` (`-V`/`--version`, MCP `initialize` `serverInfo.version`) consume the same `crust_core::version::release_version()`, are packaged and version-asserted alongside `crust` in `crust-linux-x86_64.tar.gz`, and preserve existing `GET /v1/meta` OpenAPI contract compatibility.
 
 ## Requirements

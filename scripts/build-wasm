@@ -87,9 +87,7 @@ jq -n \
   --arg sha "$release_sha" \
   '{tag: $tag, version: $version, sha: $sha}' >"$stage_dir/version.json"
 
-title_version=${release_version//&/&amp;}
-title_version=${title_version//</&lt;}
-title_version=${title_version//>/&gt;}
+title_version=$(jq -rn --arg v "$release_version" '$v | @html')
 page_title="Untitled - Crust v${title_version}"
 TITLE_TEXT="$page_title" awk '
   BEGIN {

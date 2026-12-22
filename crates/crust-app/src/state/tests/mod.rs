@@ -398,6 +398,8 @@ fn status_bar_and_tool_labels() {
         state.window_title(),
         format!("sprite.png* - Crust v{version}")
     );
+    state.active_path = Some(PathBuf::from("/tmp/   "));
+    assert_eq!(state.window_title(), format!("   * - Crust v{version}"));
     state.active_path = None;
 
     for (tool, expected) in [

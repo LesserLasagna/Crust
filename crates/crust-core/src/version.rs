@@ -32,26 +32,31 @@ pub fn sentry_release() -> String {
     format!("crust@{}", release_version())
 }
 
-/// Formats a window or browser page title using an explicit version string.
+/// Formats a window or browser page title using an already-resolved version string.
 ///
-/// Blank document names fall back to `"Untitled"`. Leading `v`/`V` prefixes
-/// and surrounding whitespace on `version` are normalized via
-/// [`normalize_release_version`], falling back to [`release_version`] when
-/// blank.
+/// Empty document names fall back to `"Untitled"`, while non-empty basenames
+/// (including whitespace-only filenames on Unix) are preserved verbatim.
+/// `version` is interpolated unchanged so values already normalized by
+/// [`normalize_release_version`] (such as `"v1.2.3"` from `CRUST_RELEASE_TAG=vv1.2.3`)
+/// are not stripped a second time; blank values fall back to [`release_version`].
 #[must_use]
 pub fn format_window_title_with_version(
     document_name: &str,
     is_dirty: bool,
     version: &str,
 ) -> String {
-    let doc = if document_name.trim().is_empty() {
+    let doc = if document_name.is_empty() {
         "Untitled"
     } else {
         document_name
     };
     let dirty = if is_dirty { "*" } else { "" };
-    let normalized = normalize_release_version(Some(version), release_version());
-    format!("{doc}{dirty} - Crust v{normalized}")
+    let resolved = if version.trim().is_empty() {
+        release_version()
+    } else {
+        version
+    };
+    format!("{doc}{dirty} - Crust v{resolved}")
 }
 
 /// Formats the canonical window or browser page title for the running build
@@ -97,7 +102,7 @@ mod tests {
     }
 
     #[test]
-    fn format_window_title_includes_version_dirty_marker_and_normalization() {
+    fn format_window_title_includes_version_dirty_marker_and_preserves_resolved_values() {
         let version = release_version();
         assert_eq!(
             format_window_title("Untitled", false),
@@ -117,15 +122,18 @@ mod tests {
         );
         assert_eq!(
             format_window_title("   ", true),
-            format!("Untitled* - Crust v{version}")
+            format!("   * - Crust v{version}")
         );
         assert_eq!(
-            format_window_title_with_version("sprite.png", true, "v0.1.0-main.42.g0123456"),
+            format_window_title_with_version("sprite.png", true, "0.1.0-main.42.g0123456"),
             "sprite.png* - Crust v0.1.0-main.42.g0123456"
         );
+        // Preserves a resolved value that still starts with `v` (e.g. from CRUST_RELEASE_TAG=vv1.2.3).
+        let single_stripped = normalize_release_version(Some("vv1.2.3"), version);
+        assert_eq!(single_stripped, "v1.2.3");
         assert_eq!(
-            format_window_title_with_version("Untitled", false, " V2.3.4 "),
-            "Untitled - Crust v2.3.4"
+            format_window_title_with_version("Untitled", false, single_stripped),
+            "Untitled - Crust vv1.2.3"
         );
         assert_eq!(
             format_window_title_with_version("Untitled", false, "   "),
