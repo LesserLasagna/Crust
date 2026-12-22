@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use self::grammar::{
     FlowSeqScanner, REQUIRED_REVIEW_ACTIONS, decode_yaml_scalar, flow_items,
     group_references_property, normalize_condition, parse_flow_mapping, skips_pull_request,
-    skips_review_action, strip_yaml_comment, unquote,
+    skips_review_action, strip_yaml_comment as strip_comment, unquote,
 };
 use crate::Finding;
 use crate::files::has_extension;
@@ -34,12 +34,6 @@ const WORKFLOW_DIR: &str = ".github/workflows";
 fn is_workflow(rel: &Path) -> bool {
     rel.parent() == Some(Path::new(WORKFLOW_DIR))
         && (has_extension(rel, "yml") || has_extension(rel, "yaml"))
-}
-
-/// The line without its comment: a `#` at the start or after whitespace outside
-/// quoted YAML scalars.
-fn strip_comment(line: &str) -> &str {
-    strip_yaml_comment(line)
 }
 
 fn indent(line: &str) -> usize {
@@ -72,22 +66,39 @@ fn triggers(lines: &[&str]) -> Vec<(String, usize)> {
     if !value.is_empty() {
         if value.starts_with('[') {
             let mut scanner = FlowSeqScanner::new();
-            let mut last_line = at + 1;
             if !scanner.feed_line(at + 1, value) {
                 for (i, line) in rest {
-                    if !line.trim().is_empty() && indent(line) == 0 {
+                    if !line.trim().is_empty()
+                        && indent(line) == 0
+                        && !line.trim_start().starts_with(']')
+                    {
                         break;
                     }
-                    last_line = i + 1;
                     if scanner.feed_line(i + 1, line) {
                         break;
                     }
                 }
             }
-            out.extend(scanner.finish(last_line));
+            out.extend(scanner.finish());
         } else if value.starts_with('{') {
-            if let Some(entries) = parse_flow_mapping(value) {
-                out.extend(entries.into_iter().map(|(k, _)| (k.to_owned(), at + 1)));
+            let mut flow = value.to_owned();
+            if !flow.ends_with('}') {
+                for (_, line) in rest {
+                    if !line.trim().is_empty()
+                        && indent(line) == 0
+                        && !line.trim_start().starts_with('}')
+                    {
+                        break;
+                    }
+                    flow.push(' ');
+                    flow.push_str(line.trim());
+                    if flow.ends_with('}') {
+                        break;
+                    }
+                }
+            }
+            if let Some(entries) = parse_flow_mapping(&flow) {
+                out.extend(entries.into_iter().map(|(k, _)| (k, at + 1)));
             }
         } else if let Some(decoded) = decode_yaml_scalar(value)
             && !decoded.is_empty()
@@ -97,7 +108,7 @@ fn triggers(lines: &[&str]) -> Vec<(String, usize)> {
         return out;
     }
     let mut level = None;
-    for (i, line) in rest {
+    for (i, line) in rest.by_ref() {
         if line.trim().is_empty() {
             continue;
         }
@@ -105,13 +116,29 @@ fn triggers(lines: &[&str]) -> Vec<(String, usize)> {
         if depth == 0 {
             break;
         }
+        if level.is_none() && line.trim_start().starts_with('[') {
+            let mut scanner = FlowSeqScanner::new();
+            if !scanner.feed_line(i + 1, line) {
+                for (j, next) in rest {
+                    if !next.trim().is_empty() && indent(next) == 0 {
+                        break;
+                    }
+                    if scanner.feed_line(j + 1, next) {
+                        break;
+                    }
+                }
+            }
+            out.extend(scanner.finish());
+            return out;
+        }
         if depth != *level.get_or_insert(depth) {
             continue;
         }
         let entry = line.trim().trim_start_matches("- ");
-        let name = unquote(entry.split_once(':').map_or(entry, |(key, _)| key));
-        if !name.is_empty() {
-            out.push((name.to_owned(), i + 1));
+        if let Some(name) = decode_yaml_scalar(entry.split_once(':').map_or(entry, |(key, _)| key))
+            && !name.is_empty()
+        {
+            out.push((name, i + 1));
         }
     }
     out
@@ -254,39 +281,59 @@ fn jobs(lines: &[&str]) -> Vec<Range<usize>> {
         .collect()
 }
 
+/// Joins indented continuation lines of an `if:` scalar (including double-quoted
+/// `\` line continuations and trailing comments after a closing quote) before
+/// YAML scalar decoding.
+fn decode_if_continuations(head_val: &str, rest: &[&str], key_indent: usize) -> Option<String> {
+    let mut raw = head_val.to_owned();
+    let double_quoted = raw.trim_start().starts_with('"');
+    for line in rest {
+        if !line.trim().is_empty() && indent(line) <= key_indent {
+            break;
+        }
+        let trailing_backslashes = raw.bytes().rev().take_while(|&b| b == b'\\').count();
+        if double_quoted && trailing_backslashes % 2 == 1 {
+            raw.pop();
+            raw.push_str(line.trim_start());
+        } else {
+            raw.push(' ');
+            raw.push_str(line.trim());
+        }
+    }
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+        decode_yaml_scalar(strip_comment(&raw))
+    } else {
+        decode_yaml_scalar(&raw)
+    }
+}
+
 /// The `if:` expression of a job or step block, including lines of a block
-/// scalar. Returns `Some(String::new())` when absent, and `None` when a
-/// double-quoted scalar contains an unsupported or malformed YAML escape.
+/// or wrapped quoted scalar. Returns `Some(String::new())` when absent, and
+/// `None` when a double-quoted scalar contains an unsupported or malformed YAML escape.
 fn if_condition(lines: &[&str], block: &Range<usize>) -> Option<String> {
     let Some(head) = lines.get(block.start) else {
         return Some(String::new());
     };
     let head_trimmed = head.trim_start();
     let key_indent = indent(head) + 2;
+    let body = lines.get(block.start + 1..block.end).unwrap_or_default();
     if head_trimmed.starts_with("- ")
         && let Some((k, v)) = raw_key_value(head)
         && k == "if"
     {
-        return decode_yaml_scalar(v);
+        return decode_if_continuations(v, body, key_indent);
     }
-    let body = lines.get(block.start + 1..block.end).unwrap_or_default();
     let Some(at) = body.iter().position(|line| {
         indent(line) == key_indent && raw_key_value(line).is_some_and(|(key, _)| key == "if")
     }) else {
         return Some(String::new());
     };
-    let mut condition = match body.get(at).and_then(|line| raw_key_value(line)) {
-        Some((_, value)) => decode_yaml_scalar(value)?,
-        None => String::new(),
-    };
-    for line in body.iter().skip(at + 1) {
-        if !line.trim().is_empty() && indent(line) <= key_indent {
-            break;
-        }
-        condition.push(' ');
-        condition.push_str(line.trim());
-    }
-    Some(condition)
+    let head_val = body
+        .get(at)
+        .and_then(|line| raw_key_value(line))
+        .map_or("", |(_, value)| value);
+    decode_if_continuations(head_val, body.get(at + 1..).unwrap_or_default(), key_indent)
 }
 
 fn pinned_local_reviewer(
@@ -367,13 +414,8 @@ fn collect_inline_pr_types<'a>(
     let entries = parse_flow_mapping(flow_text)?;
     let types = entries
         .into_iter()
-        .find(|(k, _)| *k == "types")
-        .map(|(_, value)| {
-            flow_items(value)
-                .into_iter()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
+        .find(|(k, _)| k == "types")
+        .map(|(_, value)| flow_items(value))
         .unwrap_or_default();
     Some(types)
 }
@@ -425,9 +467,9 @@ fn collect_block_pr_types<'a>(
                     }
                 }
             }
-            seen.extend(scanner.finish(1).into_iter().map(|(item, _)| item));
+            seen.extend(scanner.finish().into_iter().map(|(item, _)| item));
         } else {
-            seen.extend(flow_items(v).into_iter().map(str::to_owned));
+            seen.extend(flow_items(v));
         }
     }
     seen
@@ -449,7 +491,7 @@ fn pull_request_triggers_review_events(lines: &[&str]) -> bool {
         let Some(on_entries) = parse_flow_mapping(on_line) else {
             return false;
         };
-        let Some((_, pr_val)) = on_entries.into_iter().find(|(k, _)| *k == "pull_request") else {
+        let Some((_, pr_val)) = on_entries.into_iter().find(|(k, _)| k == "pull_request") else {
             return false;
         };
         let Some(types) = collect_inline_pr_types(pr_val, 0, [].iter()) else {
@@ -511,7 +553,7 @@ fn cancels_pr_in_progress(lines: &[&str]) -> bool {
             return false;
         };
         for (k, v) in entries {
-            apply_concurrency_field(k, unquote(v), &mut cancel, &mut group);
+            apply_concurrency_field(&k, unquote(v), &mut cancel, &mut group);
         }
     } else if value.is_empty() {
         for line in rest {
@@ -1247,6 +1289,109 @@ jobs:
             "on: { push: {}, pull_request: { types: [opened, reopened, synchronize] } }",
         );
         assert_eq!(run(&[("review.yml", &inline_on_missing)]).len(), 1);
+    }
+
+    #[test]
+    fn enforces_logical_operands_unicode_octals_wrapped_guards_and_escaped_triggers() {
+        // Logical operand short-circuit semantics (&&/|| return operands, not bool).
+        for reachable_guard in [
+            "('a' || 'b') != ('c' || 'd')",
+            "(github.event_name == 'pull_request' && 'x') != true",
+            "'É' == 'é'",
+        ] {
+            let checkout = format!(
+                "on: [pull_request]\njobs:\n  build:\n    if: {reachable_guard}\n    steps:\n      - uses: actions/checkout@abc\n"
+            );
+            assert_eq!(
+                run(&[("review.yml", REVIEW), ("reach.yml", &checkout)]),
+                vec![
+                    "workflows: .github/workflows/reach.yml:6: checkout in a pull_request workflow must set persist-credentials: false"
+                ],
+                "expected checkout finding for guard: {reachable_guard}"
+            );
+        }
+        for disabling_guard in [
+            "('a' || 'b') == ('c' || 'd')",
+            "'É' != 'é'",
+            "0o0",
+            "0o8",
+            "'github.event_name == ''pull_request'' &&\n      github.event.action != ''synchronize'''",
+            "\"github.event_name == 'pull_request' &&\n      github.event.action != 'synchronize'\"",
+        ] {
+            let yaml = REVIEW.replace(
+                "  review:\n    steps:",
+                &format!("  review:\n    if: {disabling_guard}\n    steps:"),
+            );
+            assert_eq!(
+                run(&[("review.yml", &yaml)]).len(),
+                1,
+                "expected reviewer disqualification for guard: {disabling_guard}"
+            );
+        }
+
+        // Nonzero octal literal keeps reviewer eligible.
+        let octal_ok = REVIEW.replace(
+            "  review:\n    steps:",
+            "  review:\n    if: 0o7\n    steps:",
+        );
+        assert!(run(&[("review.yml", &octal_ok)]).is_empty());
+
+        // Plain-scalar apostrophe with trailing YAML comment.
+        let plain_apostrophe_comment = REVIEW.replace(
+            "        with:\n          persist-credentials: false",
+            "        with: { path: a 'b, persist-credentials: false } # real comment",
+        );
+        assert!(run(&[("review.yml", &plain_apostrophe_comment)]).is_empty());
+
+        // Hex-escaped forbidden trigger in flow sequence & escaped activity in inline flow mapping.
+        let escaped_target = "on: [\"pull_request\\x5ftarget\"]\njobs: {}\n";
+        assert_eq!(
+            run(&[("review.yml", REVIEW), ("esc-trig.yml", escaped_target)]),
+            vec![
+                "workflows: .github/workflows/esc-trig.yml:1: pull_request_target runs with a write token and secrets beside pull-request code; use pull_request"
+            ]
+        );
+        let escaped_inline_type = REVIEW.replace(
+            "  pull_request:\n    types: [opened, ready_for_review, reopened, synchronize]",
+            "  pull_request: {types: [\"opened\", \"ready\\x5ffor_review\", reopened, synchronize]}",
+        );
+        assert!(run(&[("review.yml", &escaped_inline_type)]).is_empty());
+
+        // Implicit-null flow mappings, wrapped mappings, indented sequences, and escaped block keys.
+        for (name, yaml) in [
+            (
+                "flow-null.yml",
+                "on: {push, pull_request_target}\njobs: {}\n",
+            ),
+            (
+                "flow-wrap.yml",
+                "on: {\n  push,\n  pull_request_target\n}\njobs: {}\n",
+            ),
+            ("indent-seq.yml", "on:\n  [pull_request_target]\njobs: {}\n"),
+            (
+                "esc-map.yml",
+                "on: {\"pull_request\\x5ftarget\": {}}\njobs: {}\n",
+            ),
+            (
+                "esc-blk.yml",
+                "on:\n  \"pull_request\\x5ftarget\":\njobs: {}\n",
+            ),
+        ] {
+            assert_eq!(
+                run(&[("review.yml", REVIEW), (name, yaml)]).len(),
+                1,
+                "expected pull_request_target finding for {name}"
+            );
+        }
+
+        // Parenthesized `skips_pull_request` guard and wrapped quoted guard with `\` + trailing `#`.
+        let paren_skip = "on: [pull_request, push]\njobs:\n  build:\n    if: (github.event_name == 'push' || github.event_name == 'schedule') && true\n    steps:\n      - uses: actions/checkout@abc\n";
+        assert!(run(&[("review.yml", REVIEW), ("skip.yml", paren_skip)]).is_empty());
+        let wrapped_comment_cont = REVIEW.replace(
+            "  review:\n    steps:",
+            "  review:\n    if: \"github.event_name == 'pull_request' && \\\n      github.event.action != 'synchronize'\" # trailing\n    steps:",
+        );
+        assert_eq!(run(&[("review.yml", &wrapped_comment_cont)]).len(), 1);
     }
 
     #[test]

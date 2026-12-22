@@ -27,7 +27,7 @@ An exhausted budget MUST remain a visible failure, never an approval.
 - AND failure or a clean skip is not treated as approval
 
 ### Requirement: Automated Pull Request Code Review
-The repository SHALL run an automated code review on every non-draft pull request when it is opened, reopened, marked ready for review, or updated (`synchronize`), through a `pull_request` workflow that sets `automatic_review: true` and cancels superseded runs on push, and `cargo xtask check` MUST report a `workflows` finding when no such workflow exists.
+The repository SHALL run automated review on every non-draft PR when `opened`, `reopened`, `ready_for_review`, or `synchronize`, through a `pull_request` workflow setting `automatic_review: true` and cancelling superseded runs on push. `cargo xtask check` MUST validate activity types (block and inline flow mappings), `concurrency.group` property boundaries, and reviewer `if:` precedence via structured grammar checks, reporting a `workflows` finding when none qualifies.
 
 #### Scenario: Review runs when a pull request is ready or updated
 - GIVEN a non-draft pull request opened against `main` and `FACTORY_API_KEY` configured
@@ -38,6 +38,11 @@ The repository SHALL run an automated code review on every non-draft pull reques
 - GIVEN a workflow tree in which no `pull_request` workflow contains `automatic_review: true`
 - WHEN `cargo xtask check` runs
 - THEN it reports a `workflows` finding naming the missing automatic code review and exits `1`
+
+#### Scenario: Structured grammar validates reviewer guards, concurrency groups, and inline mappings
+- GIVEN a `pull_request` review workflow using parenthesized `if:` guards (e.g. `(github.event_name == 'pull_request' || github.event_name == 'issues') && github.event.action != 'synchronize'`), `concurrency.group` referencing `github.ref_type`/`github.ref_protected` instead of exact `github.ref`, or inline `pull_request:` flow mappings with sibling or reordered keys (e.g. `{branches: ['**'], types: [...]}`)
+- WHEN `cargo xtask check` evaluates the workflow
+- THEN parenthesized `synchronize` exclusions and non-`github.ref` prefix properties disqualify the reviewer, while valid sibling/reordered inline flow mappings and exact `github.ref` / `github.event.pull_request.number` concurrency groups qualify
 
 ### Requirement: Mandatory Droid or Claude Code Review Before Merge
 Every pull request SHALL have a completed **Droid** (`Droid Auto Review` or `@droid review`) or **Claude Code** review on its final head commit before merge. A generic subagent alone, a skipped job, or a superseded/failed run MUST NOT satisfy this gate.
@@ -53,7 +58,7 @@ Every pull request SHALL have a completed **Droid** (`Droid Auto Review` or `@dr
 - THEN the contributor runs a read-only **Claude Code** review across Standards and Spec axes on the final diff, fixes valid findings, and posts the Claude Code review summary on the PR
 
 ### Requirement: Reviewer Trust Boundary
-No workflow SHALL trigger on `pull_request_target`, and every `actions/checkout` step in a job that can run on `pull_request` MUST set `persist-credentials: false`; `cargo xtask check` MUST evaluate `if:` guards, inline flow mappings, and `concurrency.group` with structured grammar checks (parenthesized precedence, exact event/action literals, and exact property boundaries) and report each violation with file and line.
+No workflow SHALL trigger on `pull_request_target`, and every `actions/checkout` step in a job that can run on `pull_request` MUST set `persist-credentials: false`, so no reviewer runs pull-request code beside a persisted write token; `cargo xtask check` MUST evaluate trigger lists and `if:` guards with structured grammar checks (parenthesized precedence and exact event-name literals) and report each violation with its file and line.
 
 #### Scenario: Gate rejects a pull_request_target trigger
 - GIVEN a workflow whose `on:` block lists `pull_request_target`
@@ -64,11 +69,6 @@ No workflow SHALL trigger on `pull_request_target`, and every `actions/checkout`
 - GIVEN a `pull_request` workflow with an `actions/checkout` step lacking `persist-credentials: false`
 - WHEN `cargo xtask check` runs
 - THEN it reports a `workflows` finding at the checkout line, while the same step in a workflow without a `pull_request` trigger, or in a job whose `if:` admits only other events (such as exact `github.event_name == 'pull_request_review'`), passes
-
-#### Scenario: Structured workflow grammar enforces precedence, exact properties, and inline mappings
-- GIVEN a `pull_request` review workflow using parenthesized `if:` guards (e.g. `(github.event_name == 'pull_request' || github.event_name == 'issues') && github.event.action != 'synchronize'`), `concurrency.group` referencing `github.ref_type`/`github.ref_protected` instead of `github.ref`, or inline `pull_request:` flow mappings with sibling or reordered keys (e.g. `{branches: ['**'], types: [...]}`)
-- WHEN `cargo xtask check` evaluates the workflow
-- THEN parenthesized `synchronize` exclusions and non-`github.ref` prefix properties are rejected, while valid sibling/reordered inline flow mappings and `github.ref` / `github.event.pull_request.number` concurrency groups are accepted
 
 ### Requirement: Review Response Guide
 `docs/code-review.md` SHALL describe each automated reviewer, when it runs or skips, how to read its comments, and how to respond to each comment, and `AGENTS.md` and `README.md` MUST link to it.
