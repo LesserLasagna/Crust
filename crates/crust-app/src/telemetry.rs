@@ -33,6 +33,16 @@ impl Config {
         lookup("CRUST_TELEMETRY").map(|val| val == "1")
     }
 
+    /// OS-string-aware variant of [`Self::env_consent_override_from`]: treats a
+    /// present non-UTF-8 `CRUST_TELEMETRY` value as `Some(false)` (fail-closed)
+    /// rather than absent.
+    #[must_use]
+    pub fn env_consent_override_os(
+        mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
+    ) -> Option<bool> {
+        lookup("CRUST_TELEMETRY").map(|val| val.to_str() == Some("1"))
+    }
+
     /// Reads settings without mutating the process environment.
     #[must_use]
     pub fn from_lookup(lookup: impl FnMut(&str) -> Option<String>) -> Self {
@@ -46,7 +56,25 @@ impl Config {
         mut lookup: impl FnMut(&str) -> Option<String>,
         telemetry_opt_in: bool,
     ) -> Self {
-        let consent = lookup("CRUST_TELEMETRY").map_or(telemetry_opt_in, |value| value == "1");
+        let consent = Self::env_consent_override_from(&mut lookup).unwrap_or(telemetry_opt_in);
+        Self::build_with_consent(lookup, consent)
+    }
+
+    /// OS-string-aware variant of [`Self::from_lookup_with_preference`] that treats
+    /// present non-UTF-8 `CRUST_TELEMETRY` values as invalid (fail-closed).
+    #[must_use]
+    pub fn from_os_lookup_with_preference(
+        mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
+        telemetry_opt_in: bool,
+    ) -> Self {
+        let consent = Self::env_consent_override_os(&mut lookup).unwrap_or(telemetry_opt_in);
+        Self::build_with_consent(
+            |key| lookup(key).and_then(|val| val.into_string().ok()),
+            consent,
+        )
+    }
+
+    fn build_with_consent(mut lookup: impl FnMut(&str) -> Option<String>, consent: bool) -> Self {
         let session = uuid::Uuid::new_v4();
         let analytics = if consent && flags::enabled(Flag::Analytics, session, &mut lookup) {
             let host = lookup("CRUST_POSTHOG_HOST")
@@ -309,8 +337,8 @@ static GLOBAL: OnceLock<Telemetry> = OnceLock::new();
 pub fn initialize() {
     crate::logging::initialize();
     let prefs = crate::preferences::load_user_preferences();
-    if let Ok(telemetry) = Telemetry::new(Config::from_lookup_with_preference(
-        |key| std::env::var(key).ok(),
+    if let Ok(telemetry) = Telemetry::new(Config::from_os_lookup_with_preference(
+        |key| std::env::var_os(key),
         prefs.telemetry_opt_in,
     )) {
         let _ = GLOBAL.set(telemetry);
@@ -440,6 +468,29 @@ mod tests {
             Config::env_consent_override_from(|k| (k == "CRUST_TELEMETRY").then(|| "1".to_owned())),
             Some(true)
         );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            let invalid_os = OsString::from_vec(vec![0xff, 0xfe]);
+            assert_eq!(
+                Config::env_consent_override_os(|k| {
+                    (k == "CRUST_TELEMETRY").then(|| invalid_os.clone())
+                }),
+                Some(false)
+            );
+            let cfg = Config::from_os_lookup_with_preference(
+                |k| match k {
+                    "CRUST_TELEMETRY" => Some(invalid_os.clone()),
+                    "CRUST_SENTRY_DSN" => Some(OsString::from(dsn)),
+                    _ => None,
+                },
+                true,
+            );
+            assert!(!cfg.enabled());
+            assert!(cfg.sentry_options().is_none());
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

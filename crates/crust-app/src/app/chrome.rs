@@ -1,13 +1,13 @@
 //! Pixel-art / OpenCode-inspired declarative chrome sections for [`PaintApp`].
 
-use crust_core::{Color, PALETTE_16, Tool};
+use crust_core::{PALETTE_16, Tool};
 use eframe::egui;
 
 use super::pixel_icons::{
     ActionGlyph, action_bitmap, paint_bitmap, paint_brand_mark, tool_bitmap, tool_hotkey,
 };
 use super::{PaintApp, TOOLS, from_color32, to_color32};
-use crate::preferences::ChromeDensity;
+use crate::preferences::{ChromeDensity, format_hex_rgb};
 use crate::state::{
     ActiveModal, BRUSH_PRESETS, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, ShortcutCommand, tool_label,
 };
@@ -21,10 +21,6 @@ pub(super) fn mono(text: impl Into<String>, size: f32, color: egui::Color32) -> 
     egui::RichText::new(text)
         .font(egui::FontId::monospace(size))
         .color(color)
-}
-
-fn format_hex_rgb(color: Color) -> String {
-    format!("#{:02X}{:02X}{:02X}", color.r, color.g, color.b)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

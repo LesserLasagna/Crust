@@ -6,11 +6,18 @@ use crate::canvas::Canvas;
 
 /// Default maximum number of undo snapshots retained by [`History`].
 pub const DEFAULT_MAX_SNAPSHOTS: usize = 50;
+/// Default retained pixel-byte budget for [`History`] snapshots.
+#[cfg(target_arch = "wasm32")]
+pub const DEFAULT_MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
+/// Default retained pixel-byte budget for [`History`] snapshots.
+#[cfg(not(target_arch = "wasm32"))]
+pub const DEFAULT_MAX_HISTORY_BYTES: usize = 256 * 1024 * 1024;
 
 /// Bounded undo/redo history storing full [`Canvas`] snapshots.
 #[derive(Debug, Clone)]
 pub struct History {
     max_snapshots: usize,
+    max_bytes: usize,
     undo_stack: VecDeque<Canvas>,
     redo_stack: VecDeque<Canvas>,
 }
@@ -22,32 +29,66 @@ impl Default for History {
 }
 
 impl History {
-    /// Creates an empty [`History`] retaining at most `max_snapshots` undo entries.
+    /// Creates an empty [`History`] retaining at most `max_snapshots` entries
+    /// within [`DEFAULT_MAX_HISTORY_BYTES`].
     #[must_use]
     pub const fn new(max_snapshots: usize) -> Self {
+        Self::with_byte_budget(max_snapshots, DEFAULT_MAX_HISTORY_BYTES)
+    }
+
+    /// Creates an empty [`History`] bounded by both snapshot count and total
+    /// retained RGBA byte budget across undo and redo stacks.
+    #[must_use]
+    pub const fn with_byte_budget(max_snapshots: usize, max_bytes: usize) -> Self {
         Self {
             max_snapshots,
+            max_bytes,
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
         }
     }
 
-    /// Returns the configured maximum undo stack capacity.
+    /// Returns the configured maximum snapshot capacity across undo/redo history.
     #[must_use]
     pub const fn max_snapshots(&self) -> usize {
         self.max_snapshots
     }
 
-    /// Updates the maximum undo stack capacity, dropping the oldest undo
-    /// entries (and trimming redo entries) when the new limit is smaller.
+    /// Returns total RGBA8 bytes currently retained across undo and redo stacks.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        self.undo_stack
+            .iter()
+            .chain(self.redo_stack.iter())
+            .fold(0_usize, |acc, canvas| {
+                acc.saturating_add(canvas.as_rgba().len())
+            })
+    }
+
+    fn trim_to_bounds(&mut self, prefer_drop_redo: bool) {
+        while self.undo_stack.len() + self.redo_stack.len() > self.max_snapshots
+            || self.retained_bytes() > self.max_bytes
+        {
+            let dropped = if prefer_drop_redo {
+                self.redo_stack
+                    .pop_front()
+                    .or_else(|| self.undo_stack.pop_front())
+            } else {
+                self.undo_stack
+                    .pop_front()
+                    .or_else(|| self.redo_stack.pop_front())
+            };
+            if dropped.is_none() {
+                break;
+            }
+        }
+    }
+
+    /// Updates the maximum snapshot capacity, dropping oldest entries across
+    /// undo and redo stacks when the new limit is smaller.
     pub fn set_max_snapshots(&mut self, max_snapshots: usize) {
         self.max_snapshots = max_snapshots;
-        while self.undo_stack.len() > max_snapshots {
-            let _ = self.undo_stack.pop_front();
-        }
-        while self.redo_stack.len() > max_snapshots {
-            let _ = self.redo_stack.pop_front();
-        }
+        self.trim_to_bounds(true);
     }
 
     /// Returns `true` if at least one undo snapshot is available.
@@ -75,42 +116,43 @@ impl History {
     }
 
     /// Records a pre-edit snapshot and clears the redo stack.
-    /// If `max_snapshots == 0`, this is a no-op (still clears `redo_stack`).
-    /// When at capacity, drops the oldest undo snapshot first.
+    /// If `max_snapshots == 0` or the snapshot exceeds the byte budget, it is not retained.
+    /// When at capacity or byte budget, drops the oldest undo snapshots first.
     pub fn push(&mut self, snapshot: &Canvas) {
         self.redo_stack.clear();
-        if self.max_snapshots == 0 {
+        if self.max_snapshots == 0 || snapshot.as_rgba().len() > self.max_bytes {
             return;
         }
-        if self.undo_stack.len() == self.max_snapshots {
-            let _ = self.undo_stack.pop_front();
-        }
         self.undo_stack.push_back(snapshot.clone());
+        self.trim_to_bounds(true);
     }
 
     /// Restores the most recent undo snapshot into `current`, pushing `current`
-    /// onto the redo stack. Returns `false` if the undo stack is empty.
+    /// onto the redo stack within configured count and byte bounds.
+    /// Returns `false` if the undo stack is empty.
     pub fn undo(&mut self, current: &mut Canvas) -> bool {
         let Some(prev) = self.undo_stack.pop_back() else {
             return false;
         };
         let next_redo = std::mem::replace(current, prev);
-        self.redo_stack.push_back(next_redo);
+        if self.max_snapshots > 0 && next_redo.as_rgba().len() <= self.max_bytes {
+            self.redo_stack.push_back(next_redo);
+            self.trim_to_bounds(false);
+        }
         true
     }
 
     /// Re-applies the most recent redo snapshot into `current`, pushing `current`
-    /// onto the undo stack. Returns `false` if the redo stack is empty.
+    /// onto the undo stack within configured count and byte bounds.
+    /// Returns `false` if the redo stack is empty.
     pub fn redo(&mut self, current: &mut Canvas) -> bool {
         let Some(next) = self.redo_stack.pop_back() else {
             return false;
         };
         let next_undo = std::mem::replace(current, next);
-        if self.max_snapshots > 0 {
-            if self.undo_stack.len() == self.max_snapshots {
-                let _ = self.undo_stack.pop_front();
-            }
+        if self.max_snapshots > 0 && next_undo.as_rgba().len() <= self.max_bytes {
             self.undo_stack.push_back(next_undo);
+            self.trim_to_bounds(true);
         }
         true
     }
@@ -247,6 +289,28 @@ mod tests {
         assert_eq!(history.redo_len(), 1);
         assert!(history.redo(&mut canvas));
         assert_eq!(history.undo_len(), 1);
+        assert_eq!(history.undo_len() + history.redo_len(), 1);
+
+        // Mixed undo+redo shrink enforces total retained bound across undo transitions.
+        let mut mixed = History::new(4);
+        let mut c = Canvas::new(2, 2, Color::WHITE).unwrap();
+        history_push_color(&mut mixed, &mut c, Color::RED);
+        history_push_color(&mut mixed, &mut c, Color::BLUE);
+        assert!(mixed.undo(&mut c));
+        assert_eq!((mixed.undo_len(), mixed.redo_len()), (1, 1));
+        mixed.set_max_snapshots(1);
+        assert_eq!(mixed.undo_len() + mixed.redo_len(), 1);
+        assert!(mixed.undo(&mut c));
+        assert_eq!(mixed.undo_len() + mixed.redo_len(), 1);
+
+        // Byte-budget eviction caps retained bytes even when count limit is large.
+        let mut budgeted = History::with_byte_budget(512, 32);
+        let mut small = Canvas::new(2, 2, Color::WHITE).unwrap(); // 16 bytes each
+        for step in 1..=5_u8 {
+            history_push_color(&mut budgeted, &mut small, Color::rgb(step, 0, 0));
+        }
+        assert_eq!(budgeted.undo_len(), 2);
+        assert!(budgeted.retained_bytes() <= 32);
     }
 
     fn history_push_color(history: &mut History, canvas: &mut Canvas, color: Color) {

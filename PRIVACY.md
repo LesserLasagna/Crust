@@ -13,10 +13,16 @@ environment variables always take precedence over the saved preference, and
 WebAssembly builds never send outbound telemetry.
 Sentry additionally requires `CRUST_SENTRY_DSN`. Product analytics additionally
 requires `CRUST_POSTHOG_KEY` and `CRUST_ANALYTICS_PERCENT` above zero.
-Missing or invalid consent never enables telemetry, even with credentials.
+When `CRUST_TELEMETRY` is unset and no Settings opt-in is saved, or when an
+explicit `CRUST_TELEMETRY` value is not `1` (including `0`, invalid strings, or
+non-UTF-8 OS values), telemetry stays disabled even with credentials.
 See [.env.example](.env.example) for names and defaults. Never commit credentials.
 
-To opt out, unset `CRUST_TELEMETRY` or set it to `0`, then restart.
+To opt out permanently after enabling saved consent in Settings, uncheck the
+`Privacy & Telemetry` toggle, click **Save**, and restart Crust. To force
+telemetry off for a single process without changing saved preferences, export
+`CRUST_TELEMETRY=0` and restart (unsetting `CRUST_TELEMETRY` returns control to
+the saved Settings preference).
 Set the analytics percentage to `0` to disable only analytics. Rollout cohorts
 use a random session identifier, not a persistent installation or user ID.
 

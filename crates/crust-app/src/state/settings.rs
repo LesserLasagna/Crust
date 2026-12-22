@@ -3,8 +3,9 @@
 #[cfg(all(not(target_arch = "wasm32"), test))]
 use std::path::PathBuf;
 
-use crust_core::{Canvas, Color, MAX_PNG_DIMENSION};
+use crust_core::Canvas;
 
+use super::resize::parse_bounded_dimensions;
 use super::{ActiveModal, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, PaintAppState};
 use crate::preferences::{
     ChromeDensity, MAX_HISTORY_LIMIT, MAX_PIXEL_GRID_ZOOM, MIN_HISTORY_LIMIT, MIN_PIXEL_GRID_ZOOM,
@@ -51,6 +52,10 @@ impl SettingsSection {
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "pixel grid, shortcut hints, edited telemetry consent, and initial consent snapshot are independent draft booleans"
+)]
 pub(crate) struct SettingsDraft {
     /// Currently selected settings section tab.
     pub(crate) section: SettingsSection,
@@ -58,15 +63,13 @@ pub(crate) struct SettingsDraft {
     pub(crate) width_text: String,
     /// Editable default canvas height text.
     pub(crate) height_text: String,
-    /// Editable default background color (`#RRGGBB`).
+    /// Single authoritative default background color text (`#RRGGBB`).
     pub(crate) background_hex_text: String,
-    /// Selected default background color kept in sync with `background_hex_text`.
-    pub(crate) background_color: Color,
     /// Editable default brush size text.
     pub(crate) brush_size_text: String,
     /// Whether the pixel grid starts enabled by default.
     pub(crate) pixel_grid_default: bool,
-    /// Editable pixel-grid minimum zoom multiplier (e.g. `"4.0"` for 400%).
+    /// Editable pixel-grid minimum zoom multiplier (e.g. `"4"` or `"4.04"`).
     pub(crate) pixel_grid_min_zoom_text: String,
     /// Editable undo/redo stack capacity text.
     pub(crate) history_limit_text: String,
@@ -76,6 +79,10 @@ pub(crate) struct SettingsDraft {
     pub(crate) show_shortcut_hints: bool,
     /// Opt-in remote telemetry preference.
     pub(crate) telemetry_opt_in: bool,
+    /// Snapshot of `telemetry_opt_in` when this draft opened, used to avoid
+    /// overwriting a newer consent revocation from another desktop instance on
+    /// unrelated edits.
+    initial_telemetry_opt_in: bool,
     /// Inline validation error message shown inside the dialog, if any.
     pub(crate) error: Option<String>,
 }
@@ -89,33 +96,30 @@ impl SettingsDraft {
             width_text: prefs.default_canvas_width.to_string(),
             height_text: prefs.default_canvas_height.to_string(),
             background_hex_text: format_hex_rgb(prefs.default_background_color),
-            background_color: prefs.default_background_color,
             brush_size_text: prefs.default_brush_size.to_string(),
             pixel_grid_default: prefs.pixel_grid_default,
-            pixel_grid_min_zoom_text: format!("{:.1}", prefs.pixel_grid_min_zoom),
+            pixel_grid_min_zoom_text: prefs.pixel_grid_min_zoom.to_string(),
             history_limit_text: prefs.history_limit.to_string(),
             chrome_density: prefs.chrome_density,
             show_shortcut_hints: prefs.show_shortcut_hints,
             telemetry_opt_in: prefs.telemetry_opt_in,
+            initial_telemetry_opt_in: prefs.telemetry_opt_in,
             error: None,
         }
     }
 
-    /// Validates all draft fields and returns a sanitized [`UserPreferences`].
-    pub(crate) fn validate(&self) -> Result<UserPreferences, String> {
-        let width: u32 = self
-            .width_text
-            .trim()
-            .parse()
-            .map_err(|_| "Default width must be a positive integer (1..=16384)".to_owned())?;
-        let height: u32 = self
-            .height_text
-            .trim()
-            .parse()
-            .map_err(|_| "Default height must be a positive integer (1..=16384)".to_owned())?;
-        if !(1..=MAX_PNG_DIMENSION).contains(&width) || !(1..=MAX_PNG_DIMENSION).contains(&height) {
+    /// Validates all draft fields (including optional active renderer texture limits)
+    /// and returns a sanitized [`UserPreferences`].
+    pub(crate) fn validate(
+        &self,
+        max_texture_side: Option<u32>,
+    ) -> Result<UserPreferences, String> {
+        let (width, height) = parse_bounded_dimensions(&self.width_text, &self.height_text)?;
+        if let Some(limit) = max_texture_side
+            && (width > limit || height > limit)
+        {
             return Err(format!(
-                "Default canvas dimensions must be between 1 and {MAX_PNG_DIMENSION}"
+                "Default canvas dimensions exceed this renderer's {limit} px texture limit"
             ));
         }
 
@@ -188,32 +192,54 @@ pub(crate) enum PreferencesStorage {
 }
 
 impl PaintAppState {
-    /// Creates a [`PaintAppState`] initialized from persisted [`UserPreferences`] and
-    /// configured to persist future changes to `storage`.
+    /// Creates a [`PaintAppState`] initialized from persisted [`UserPreferences`]
+    /// backed by the platform default persistence store.
     #[must_use]
-    pub(crate) fn with_preferences(prefs: UserPreferences, storage: PreferencesStorage) -> Self {
+    pub(crate) fn with_preferences(prefs: UserPreferences) -> Self {
         let clean = prefs.sanitized();
-        let canvas = Canvas::new(
+        let mut state = Canvas::new(
             clean.default_canvas_width,
             clean.default_canvas_height,
             clean.default_background_color,
         )
-        .unwrap_or_else(|_| {
-            #[expect(
-                clippy::expect_used,
-                reason = "fallback 800x600 canvas dimensions are compile-time valid"
-            )]
-            Canvas::new(
-                super::DEFAULT_CANVAS_WIDTH,
-                super::DEFAULT_CANVAS_HEIGHT,
-                Color::WHITE,
-            )
-            .expect("default 800x600 canvas dimensions are valid")
-        });
-        let mut state = Self::with_canvas(canvas);
-        state.preferences_storage = storage;
+        .map_or_else(|_| Self::new(), Self::with_canvas);
+        state.preferences_storage = PreferencesStorage::PlatformDefault;
         state.apply_preferences(clean);
         state
+    }
+
+    /// Overrides the preferences persistence backend (used by isolated unit tests).
+    #[cfg(test)]
+    pub(crate) fn set_preferences_storage(&mut self, storage: PreferencesStorage) {
+        self.preferences_storage = storage;
+    }
+
+    /// Ensures an untouched startup canvas whose persisted default dimensions
+    /// exceed the active renderer's maximum texture side recovers cleanly before
+    /// GPU texture upload.
+    pub(crate) fn recover_initial_canvas_for_texture_limit(&mut self) {
+        let Some(limit) = self.max_texture_side.filter(|&side| side >= 1) else {
+            return;
+        };
+        if self.canvas.is_dirty() || self.history.can_undo() || self.active_path.is_some() {
+            return;
+        }
+        let cur_w = self.canvas.width();
+        let cur_h = self.canvas.height();
+        if cur_w <= limit && cur_h <= limit {
+            return;
+        }
+        let next_w = cur_w.min(limit);
+        let next_h = cur_h.min(limit);
+        if let Ok(recovered) =
+            Canvas::new(next_w, next_h, self.preferences.default_background_color)
+        {
+            self.canvas = recovered;
+            self.texture_dirty = true;
+            self.status_message = format!(
+                "Adjusted startup canvas to {next_w}x{next_h} (renderer texture limit {limit} px)"
+            );
+        }
     }
 
     /// Applies `prefs` to live workspace state without mutating existing canvas pixels.
@@ -225,7 +251,9 @@ impl PaintAppState {
         self.preferences = clean;
     }
 
-    /// Opens the `Settings...` modal dialog when no document modal is active.
+    /// Opens the `Settings...` modal dialog when no document modal is active,
+    /// cancelling any active resize or stroke drag cleanly without disturbing
+    /// open text drafts or floating selections.
     pub(crate) fn open_settings_modal(&mut self) {
         if self.modal != ActiveModal::None
             && !matches!(
@@ -237,7 +265,13 @@ impl PaintAppState {
         }
         self.pending_after_save = None;
         self.pending_dropped_file = None;
-        self.drag = None;
+        self.cancel_canvas_resize();
+        if matches!(
+            self.drag.take(),
+            Some(super::DragState::Shape { .. } | super::DragState::SelectMarquee { .. })
+        ) {
+            self.texture_dirty = true;
+        }
         let draft = SettingsDraft::from_preferences(&self.preferences, SettingsSection::Canvas);
         self.modal = ActiveModal::Settings(draft);
     }
@@ -254,16 +288,22 @@ impl PaintAppState {
     pub(crate) fn reset_settings_draft_to_defaults(&mut self) {
         if let ActiveModal::Settings(draft) = &mut self.modal {
             let section = draft.section;
+            let initial_consent = draft.initial_telemetry_opt_in;
             *draft = SettingsDraft::from_preferences(&UserPreferences::default(), section);
+            draft.initial_telemetry_opt_in = initial_consent;
         }
     }
 
     /// Validates, applies, and persists the open `Settings...` modal draft.
     /// Keeps the modal open with an inline error if validation fails.
     pub(crate) fn confirm_settings(&mut self) {
-        let validated = match &mut self.modal {
-            ActiveModal::Settings(draft) => match draft.validate() {
-                Ok(prefs) => prefs,
+        let max_side = self.max_texture_side;
+        let (mut validated, consent_changed) = match &mut self.modal {
+            ActiveModal::Settings(draft) => match draft.validate(max_side) {
+                Ok(prefs) => {
+                    let changed = draft.telemetry_opt_in != draft.initial_telemetry_opt_in;
+                    (prefs, changed)
+                }
                 Err(msg) => {
                     draft.error = Some(msg);
                     return;
@@ -271,6 +311,24 @@ impl PaintAppState {
             },
             _ => return,
         };
+
+        // Preserve latest persisted telemetry consent if another instance changed it
+        // while this draft only modified unrelated settings.
+        if !consent_changed {
+            let latest_consent = match &self.preferences_storage {
+                PreferencesStorage::MemoryOnly => None,
+                PreferencesStorage::PlatformDefault => {
+                    Some(crate::preferences::load_user_preferences().telemetry_opt_in)
+                }
+                #[cfg(all(not(target_arch = "wasm32"), test))]
+                PreferencesStorage::File(path) => {
+                    Some(crate::preferences::load_from_path(path).telemetry_opt_in)
+                }
+            };
+            if let Some(latest) = latest_consent {
+                validated.telemetry_opt_in = latest;
+            }
+        }
 
         self.apply_preferences(validated.clone());
         let save_result = match &self.preferences_storage {

@@ -176,10 +176,7 @@ impl PaintApp {
         let prefs = crate::preferences::load_user_preferences();
         #[cfg(not(target_arch = "wasm32"))]
         let app = {
-            let mut state = PaintAppState::with_preferences(
-                prefs,
-                crate::state::PreferencesStorage::PlatformDefault,
-            );
+            let mut state = PaintAppState::with_preferences(prefs);
             state.set_clipboard_backend(Box::new(ArboardClipboard::default()));
             let last_title = state.window_title();
             #[cfg_attr(
@@ -210,10 +207,7 @@ impl PaintApp {
         };
         #[cfg(target_arch = "wasm32")]
         let app = {
-            let state = PaintAppState::with_preferences(
-                prefs,
-                crate::state::PreferencesStorage::PlatformDefault,
-            );
+            let state = PaintAppState::with_preferences(prefs);
             let last_title = state.window_title();
             Self {
                 state,
@@ -336,6 +330,9 @@ impl PaintApp {
         if !text_edit_focused && Self::ctrl_g_pressed(i) {
             return Some(ShortcutCommand::TogglePixelGrid);
         }
+        if !text_edit_focused && ctrl && i.key_pressed(egui::Key::Comma) {
+            return Some(ShortcutCommand::OpenSettings);
+        }
         if text_focus {
             if self.state.text_entry.is_some() && ctrl && i.key_pressed(egui::Key::S) {
                 return Some(if shift {
@@ -396,7 +393,6 @@ impl PaintApp {
             (egui::Key::Plus, ShortcutCommand::ZoomIn),
             (egui::Key::Minus, ShortcutCommand::ZoomOut),
             (egui::Key::Num0, ShortcutCommand::ResetZoom),
-            (egui::Key::Comma, ShortcutCommand::OpenSettings),
         ]
         .into_iter()
         .find_map(|(key, cmd)| i.key_pressed(key).then_some(cmd))
@@ -1121,7 +1117,7 @@ impl PaintApp {
             ActiveModal::About | ActiveModal::CheckUpdates
         );
         let is_settings_modal = matches!(self.state.modal, ActiveModal::Settings(_));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if is_info_modal {
                 let close_clicked = forge_primary_button(ui, "Close").clicked();
                 if close_clicked || enter_pressed {

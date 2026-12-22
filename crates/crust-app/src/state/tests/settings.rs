@@ -1,10 +1,14 @@
-use crust_core::{Color, Tool};
+use crust_core::{Color, Point, Tool};
 
 use super::super::{
-    ActiveModal, PaintAppState, PreferencesStorage, SettingsSection, ShortcutCommand,
+    ActiveModal, PaintAppState, PointerButton, PreferencesStorage, ResizeHandle, SettingsSection,
+    ShortcutCommand,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use super::unique_temp_path;
-use crate::preferences::{ChromeDensity, UserPreferences, load_from_path};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::preferences::load_from_path;
+use crate::preferences::{ChromeDensity, UserPreferences};
 
 #[test]
 fn settings_shortcut_opens_switches_sections_and_escape_discards_edits() {
@@ -40,12 +44,14 @@ fn settings_shortcut_opens_switches_sections_and_escape_discards_edits() {
 #[test]
 fn settings_validation_rejects_bad_fields_and_reset_defaults_restores_draft() {
     let mut state = PaintAppState::new();
+    state.set_max_texture_side(Some(8192));
     state.open_settings_modal();
 
     for mutate in [
         (|d: &mut super::super::SettingsDraft| d.width_text = "0".to_owned())
             as fn(&mut super::super::SettingsDraft),
         |d| d.height_text = "20000".to_owned(),
+        |d| d.width_text = "16384".to_owned(),
         |d| d.background_hex_text = "not-a-color".to_owned(),
         |d| d.brush_size_text = "0".to_owned(),
         |d| d.brush_size_text = "65".to_owned(),
@@ -78,14 +84,80 @@ fn settings_validation_rejects_bad_fields_and_reset_defaults_restores_draft() {
 }
 
 #[test]
-fn settings_save_applies_live_state_and_persists_round_trip() {
+fn startup_recovers_persisted_canvas_exceeding_renderer_texture_limit() {
+    let oversized = UserPreferences {
+        default_canvas_width: 16_384,
+        default_canvas_height: 1,
+        ..UserPreferences::default()
+    };
+    let mut state = PaintAppState::with_preferences(oversized);
+    state.set_preferences_storage(PreferencesStorage::MemoryOnly);
+    assert_eq!((state.canvas.width(), state.canvas.height()), (16_384, 1));
+
+    // Renderer reports 8192 max texture side before first upload: canvas recovers cleanly.
+    state.set_max_texture_side(Some(8192));
+    assert_eq!((state.canvas.width(), state.canvas.height()), (8192, 1));
+    assert!(state.status_message.contains("8192"));
+}
+
+#[test]
+fn settings_preserves_exact_grid_threshold_and_cancels_active_gestures() {
+    let mut state = PaintAppState::new();
+    state.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        draft.pixel_grid_default = true;
+        draft.pixel_grid_min_zoom_text = "4.04".to_owned();
+    }
+    state.confirm_settings();
+    state.set_zoom(4.0);
+    assert!(!state.pixel_grid_visible());
+
+    // Reopening and saving an unrelated preference preserves 4.04 exactly.
+    state.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        draft.brush_size_text = "5".to_owned();
+    }
+    state.confirm_settings();
+    assert!((state.preferences.pixel_grid_min_zoom - 4.04).abs() < 1e-5);
+    assert!(!state.pixel_grid_visible());
+
+    // Opening Settings during a resize drag cancels the resize cleanly.
+    state.begin_canvas_resize(ResizeHandle::Right);
+    assert!(state.resize_drag.is_some());
+    state.open_settings_modal();
+    assert!(state.resize_drag.is_none());
+    state.close_modal();
+
+    // Opening Settings during a shape drag cancels and marks texture dirty.
+    state.set_tool(Tool::Rect);
+    state.begin_stroke(Point::new(1, 1), PointerButton::Primary);
+    state.continue_stroke(Point::new(10, 10));
+    state.texture_dirty = false;
+    state.open_settings_modal();
+    assert!(state.drag.is_none());
+    assert!(state.texture_dirty);
+    state.close_modal();
+
+    // Opening Settings preserves an open Place Text draft cleanly.
+    state.set_tool(Tool::Text);
+    state.begin_stroke(Point::new(2, 2), PointerButton::Primary);
+    state.set_text_entry_text("keep-me");
+    state.open_settings_modal();
+    assert_eq!(
+        state.text_entry.as_ref().map(|e| e.text.as_str()),
+        Some("keep-me")
+    );
+    state.close_modal();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn settings_save_applies_live_state_persists_and_respects_revoked_consent() {
     let path = unique_temp_path("settings-prefs.json");
     let _ = std::fs::remove_file(&path);
 
-    let mut state = PaintAppState::with_preferences(
-        UserPreferences::default(),
-        PreferencesStorage::File(path.clone()),
-    );
+    let mut state = PaintAppState::with_preferences(UserPreferences::default());
+    state.set_preferences_storage(PreferencesStorage::File(path.clone()));
     state.open_settings_modal();
     if let ActiveModal::Settings(draft) = &mut state.modal {
         draft.width_text = "320".to_owned();
@@ -130,21 +202,31 @@ fn settings_save_applies_live_state_and_persists_round_trip() {
         Some(Color::rgb(0x13, 0x17, 0x26))
     );
 
-    // Reloading from disk into a fresh PaintAppState restores exact preferences.
-    let reloaded_prefs = load_from_path(&path);
-    let fresh = PaintAppState::with_preferences(reloaded_prefs, PreferencesStorage::MemoryOnly);
-    assert_eq!(fresh.canvas.width(), 320);
-    assert_eq!(fresh.canvas.height(), 240);
-    assert_eq!(
-        fresh.canvas.get_pixel(0, 0),
-        Some(Color::rgb(0x13, 0x17, 0x26))
-    );
-    assert_eq!(fresh.style.size, 6);
-    assert!(fresh.show_pixel_grid);
-    assert_eq!(fresh.history.max_snapshots(), 16);
-    assert_eq!(fresh.preferences.chrome_density, ChromeDensity::Compact);
-    assert!(!fresh.preferences.show_shortcut_hints);
-    assert!(fresh.preferences.telemetry_opt_in);
+    // Two-instance race: both load telemetry_opt_in=true; instance A revokes consent;
+    // instance B changes only brush size and must NOT restore revoked consent.
+    let loaded_a = load_from_path(&path);
+    let loaded_b = load_from_path(&path);
+    assert!(loaded_a.telemetry_opt_in);
+    let mut inst_a = PaintAppState::with_preferences(loaded_a);
+    inst_a.set_preferences_storage(PreferencesStorage::File(path.clone()));
+    let mut inst_b = PaintAppState::with_preferences(loaded_b);
+    inst_b.set_preferences_storage(PreferencesStorage::File(path.clone()));
+
+    inst_a.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut inst_a.modal {
+        draft.telemetry_opt_in = false;
+    }
+    inst_a.confirm_settings();
+    assert!(!load_from_path(&path).telemetry_opt_in);
+
+    inst_b.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut inst_b.modal {
+        draft.brush_size_text = "10".to_owned();
+    }
+    inst_b.confirm_settings();
+    let after_b = load_from_path(&path);
+    assert_eq!(after_b.default_brush_size, 10);
+    assert!(!after_b.telemetry_opt_in);
 
     let _ = std::fs::remove_file(&path);
 }

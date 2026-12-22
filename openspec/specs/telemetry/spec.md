@@ -7,12 +7,17 @@ Opt-in, content-free error tracking in `crust-app`: Sentry stays off unless the 
 ## Requirements
 
 ### Requirement: Sentry Requires Explicit Consent and a Valid DSN
-Crust SHALL build a Sentry client only when `CRUST_TELEMETRY` is exactly `1` and `CRUST_SENTRY_DSN` parses as a DSN. Any other consent value, a missing or malformed DSN, or a DSN without consent MUST leave Sentry disabled with no network traffic.
+Crust SHALL build a Sentry client only when `CRUST_SENTRY_DSN` parses as a DSN and explicit consent holds: `CRUST_TELEMETRY=1` enables consent, any other set `CRUST_TELEMETRY` value (including `0`, invalid strings, or non-UTF-8 OS values) disables consent, and when `CRUST_TELEMETRY` is unset only a persisted desktop `telemetry_opt_in: true` preference (default `false`) enables consent. WebAssembly builds MUST never enable outbound telemetry.
 
 #### Scenario: DSN without consent
-- GIVEN `CRUST_SENTRY_DSN` holds a valid DSN
+- GIVEN `CRUST_SENTRY_DSN` holds a valid DSN and `telemetry_opt_in` is `false`
 - WHEN `CRUST_TELEMETRY` is missing, `0`, `true`, or ` 1`
 - THEN `Config::sentry_options` returns `None`
+
+#### Scenario: Persisted opt-in with CRUST_TELEMETRY precedence
+- GIVEN `CRUST_SENTRY_DSN` holds a valid DSN and persisted desktop preference `telemetry_opt_in` is `true`
+- WHEN `CRUST_TELEMETRY` is unset vs explicitly set to `0` or an invalid/non-UTF-8 value
+- THEN unset `CRUST_TELEMETRY` enables consent and returns client options, while explicit `0` or any non-`1` / non-UTF-8 value overrides persisted opt-in and returns `None`
 
 #### Scenario: Malformed DSN with consent
 - GIVEN `CRUST_TELEMETRY=1`

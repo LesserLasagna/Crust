@@ -772,4 +772,41 @@ fn settings_modal_opens_with_ctrl_comma_validates_switches_tabs_and_saves() {
     harness.key_press(Key::Escape);
     harness.run();
     assert!(harness.query_by_label("Settings").is_none());
+
+    // Ctrl+, works even when the top-bar Saved button has keyboard focus.
+    harness.get_by_label("Saved").focus();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    harness.run();
+    harness.get_by_label("Settings");
+
+    // Pressing Enter on a focused Settings checkbox toggles it without saving the modal.
+    harness
+        .get_by_label("Default brush size (px):")
+        .set_text_value_accesskit("9");
+    harness.run();
+    harness.get_by_label("Show pixel grid by default").focus();
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_label("Settings");
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Settings").is_none());
+    // Pending brush size 9 was NOT committed by Enter on the checkbox.
+    harness.get_by_label_contains("Pencil (4 px)");
+}
+
+#[test]
+fn settings_modal_footer_stays_reachable_on_narrow_viewport() {
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(320.0, 480.0))
+        .build_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    harness.run();
+    harness.get_by_label("Settings");
+    harness.get_by_label("Save").click();
+    harness.run();
+    assert!(harness.query_by_label("Settings").is_none());
 }

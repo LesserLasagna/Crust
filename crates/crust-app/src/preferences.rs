@@ -148,28 +148,32 @@ impl UserPreferences {
         serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned())
     }
 
-    /// Parses preferences from JSON with graceful fallback to bounded defaults on
-    /// malformed JSON, unknown fields, or out-of-range numbers.
+    /// Parses preferences from versioned JSON (`"version": 1`) with graceful
+    /// fallback to bounded defaults on malformed JSON, missing or unsupported
+    /// schema versions, unknown fields, or out-of-range numbers.
     #[must_use]
     pub fn from_json_str(raw: &str) -> Self {
         let Ok(root) = serde_json::from_str::<serde_json::Value>(raw) else {
             return Self::default();
         };
+        if root.get("version").and_then(serde_json::Value::as_u64)
+            != Some(u64::from(PREFERENCES_SCHEMA_VERSION))
+        {
+            return Self::default();
+        }
         let mut prefs = Self::default();
         if let Some(canvas) = root.get("canvas").and_then(serde_json::Value::as_object) {
             if let Some(w) = canvas
                 .get("default_width")
                 .and_then(serde_json::Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
             {
-                prefs.default_canvas_width = w;
+                prefs.default_canvas_width = clamp_u64_to_u32(w, 1, MAX_PNG_DIMENSION);
             }
             if let Some(h) = canvas
                 .get("default_height")
                 .and_then(serde_json::Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok())
             {
-                prefs.default_canvas_height = h;
+                prefs.default_canvas_height = clamp_u64_to_u32(h, 1, MAX_PNG_DIMENSION);
             }
             if let Some(hex) = canvas
                 .get("default_background")
@@ -181,9 +185,8 @@ impl UserPreferences {
             if let Some(brush) = canvas
                 .get("default_brush_size")
                 .and_then(serde_json::Value::as_u64)
-                .and_then(|v| u16::try_from(v).ok())
             {
-                prefs.default_brush_size = brush;
+                prefs.default_brush_size = clamp_u64_to_u16(brush, MIN_BRUSH_SIZE, MAX_BRUSH_SIZE);
             }
             if let Some(grid) = canvas
                 .get("pixel_grid_default")
@@ -207,9 +210,8 @@ impl UserPreferences {
             .get("history")
             .and_then(|h| h.get("limit"))
             .and_then(serde_json::Value::as_u64)
-            .and_then(|v| usize::try_from(v).ok())
         {
-            prefs.history_limit = limit;
+            prefs.history_limit = clamp_u64_to_usize(limit, MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT);
         }
         if let Some(iface) = root.get("interface").and_then(serde_json::Value::as_object) {
             if let Some(density) = iface
@@ -236,6 +238,21 @@ impl UserPreferences {
     }
 }
 
+fn clamp_u64_to_u32(val: u64, min: u32, max: u32) -> u32 {
+    let clamped = val.clamp(u64::from(min), u64::from(max));
+    u32::try_from(clamped).unwrap_or(max)
+}
+
+fn clamp_u64_to_u16(val: u64, min: u16, max: u16) -> u16 {
+    let clamped = val.clamp(u64::from(min), u64::from(max));
+    u16::try_from(clamped).unwrap_or(max)
+}
+
+fn clamp_u64_to_usize(val: u64, min: usize, max: usize) -> usize {
+    let clamped = val.clamp(min as u64, max as u64);
+    usize::try_from(clamped).unwrap_or(max)
+}
+
 /// Formats an opaque RGB color as `#RRGGBB`.
 #[must_use]
 pub fn format_hex_rgb(color: Color) -> String {
@@ -255,41 +272,32 @@ pub fn parse_hex_rgb(raw: &str) -> Option<Color> {
     Some(Color::rgb(r, g, b))
 }
 
-/// Resolves the platform user preferences file path from environment variables.
+/// Resolves the platform user preferences file path from environment variables,
+/// ignoring relative directory roots so preferences never depend on the working directory.
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn default_preferences_path_from(
     mut lookup: impl FnMut(&str) -> Option<String>,
 ) -> Option<PathBuf> {
+    let absolute_dir = |val: Option<String>| -> Option<PathBuf> {
+        let dir = PathBuf::from(val?.trim());
+        (!dir.as_os_str().is_empty() && dir.is_absolute()).then_some(dir)
+    };
     #[cfg(windows)]
     {
-        if let Some(appdata) = lookup("APPDATA").filter(|v| !v.trim().is_empty()) {
-            return Some(
-                PathBuf::from(appdata)
-                    .join("crust")
-                    .join("preferences.json"),
-            );
+        if let Some(appdata) = absolute_dir(lookup("APPDATA")) {
+            return Some(appdata.join("crust").join("preferences.json"));
         }
-        lookup("USERPROFILE")
-            .filter(|v| !v.trim().is_empty())
-            .map(|home| {
-                PathBuf::from(home)
-                    .join(".config")
-                    .join("crust")
-                    .join("preferences.json")
-            })
+        absolute_dir(lookup("USERPROFILE"))
+            .map(|home| home.join(".config").join("crust").join("preferences.json"))
     }
     #[cfg(not(windows))]
     {
-        if let Some(xdg) = lookup("XDG_CONFIG_HOME").filter(|v| !v.trim().is_empty()) {
-            return Some(PathBuf::from(xdg).join("crust").join("preferences.json"));
+        if let Some(xdg) = absolute_dir(lookup("XDG_CONFIG_HOME")) {
+            return Some(xdg.join("crust").join("preferences.json"));
         }
-        lookup("HOME").filter(|v| !v.trim().is_empty()).map(|home| {
-            PathBuf::from(home)
-                .join(".config")
-                .join("crust")
-                .join("preferences.json")
-        })
+        absolute_dir(lookup("HOME"))
+            .map(|home| home.join(".config").join("crust").join("preferences.json"))
     }
 }
 
@@ -321,6 +329,76 @@ pub fn load_from_path(path: &Path) -> UserPreferences {
     UserPreferences::from_json_str(&raw)
 }
 
+/// Atomically writes `bytes` to `path` via an exclusively created (`create_new`)
+/// private (`0o600` on Unix) temporary file in `path`'s parent directory, removing
+/// the temporary file on write, sync, or rename failure.
+///
+/// # Errors
+///
+/// Returns an [`std::io::Error`] if the parent directory cannot be created or if
+/// creating, writing, flushing/syncing, or renaming the temporary file fails.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_private_atomic_file(
+    path: &Path,
+    bytes: &[u8],
+    prefix: &str,
+    sync_file: bool,
+    restrict_dir: bool,
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "target path has no parent",
+            )
+        })?;
+    std::fs::create_dir_all(parent)?;
+    if restrict_dir {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let tmp_name = format!(
+        ".{prefix}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().as_simple()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(bytes)?;
+        if sync_file {
+            file.sync_all()?;
+        } else {
+            file.flush()?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Saves `prefs` atomically to `path`, creating parent directories as needed.
 ///
 /// # Errors
@@ -329,39 +407,9 @@ pub fn load_from_path(path: &Path) -> UserPreferences {
 /// be written or renamed into place.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_to_path(path: &Path, prefs: &UserPreferences) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|err| format!("Could not create preferences directory: {err}"))?;
-    }
     let payload = prefs.to_json_string();
-    let tmp_name = format!(".preferences.{}.tmp", std::process::id());
-    let tmp_path = path.with_file_name(tmp_name);
-    write_private_file(&tmp_path, payload.as_bytes())?;
-    std::fs::rename(&tmp_path, path).map_err(|err| {
-        let _ = std::fs::remove_file(&tmp_path);
-        format!("Could not commit preferences file: {err}")
-    })
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|err| format!("Could not open preferences file for writing: {err}"))?;
-    file.write_all(bytes)
-        .map_err(|err| format!("Could not write preferences file: {err}"))?;
-    file.sync_all()
-        .map_err(|err| format!("Could not flush preferences file: {err}"))
+    write_private_atomic_file(path, payload.as_bytes(), "preferences", true, true)
+        .map_err(|err| format!("Could not save preferences file: {err}"))
 }
 
 /// Loads user preferences from the default platform location (desktop file or
@@ -476,17 +524,29 @@ mod tests {
             UserPreferences::from_json_str("{}"),
             UserPreferences::default()
         );
+        // Missing or unsupported schema version never falls through (even with telemetry_opt_in).
+        assert_eq!(
+            UserPreferences::from_json_str(r#"{"privacy":{"telemetry_opt_in":true}}"#),
+            UserPreferences::default()
+        );
+        assert_eq!(
+            UserPreferences::from_json_str(
+                r#"{"version":2,"privacy":{"telemetry_opt_in":true},"canvas":{"default_width":320}}"#
+            ),
+            UserPreferences::default()
+        );
 
         let clamped = UserPreferences::from_json_str(
             r#"{
+                "version": 1,
                 "canvas": {
                     "default_width": 0,
-                    "default_height": 99999,
+                    "default_height": 5000000000,
                     "default_background": "invalid",
-                    "default_brush_size": 999,
+                    "default_brush_size": 65536,
                     "pixel_grid_min_zoom": 0.5
                 },
-                "history": { "limit": 9999 },
+                "history": { "limit": 4294967296 },
                 "interface": { "chrome_density": "unknown" }
             }"#,
         );
@@ -539,6 +599,19 @@ mod tests {
         #[cfg(not(windows))]
         assert_eq!(
             home.as_deref(),
+            Some(std::path::Path::new(
+                "/tmp/home-user/.config/crust/preferences.json"
+            ))
+        );
+        #[cfg(not(windows))]
+        let rel_xdg = default_preferences_path_from(|key| match key {
+            "XDG_CONFIG_HOME" => Some(".config".to_owned()),
+            "HOME" => Some("/tmp/home-user".to_owned()),
+            _ => None,
+        });
+        #[cfg(not(windows))]
+        assert_eq!(
+            rel_xdg.as_deref(),
             Some(std::path::Path::new(
                 "/tmp/home-user/.config/crust/preferences.json"
             ))

@@ -282,12 +282,12 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 - THEN `show_pixel_grid` is unchanged and the modal stays open
 
 ### Requirement: Pixel Grid Zoom Threshold and Crisp Rendering
-`crust-app` SHALL draw the pixel grid only when `pixel_grid_visible()` holds (`show_pixel_grid` and `zoom >= 4.0`), as lines one physical pixel wide snapped to physical pixel centers at every interior canvas pixel boundary inside the visible viewport, above the canvas image and below the selection outline.
+`crust-app` SHALL draw the pixel grid only when `pixel_grid_visible()` holds (`show_pixel_grid` and `zoom >= preferences.pixel_grid_min_zoom`, defaulting to `4.0` / `400%` and configurable within `2.0..=16.0`), as lines one physical pixel wide snapped to physical pixel centers at every interior canvas pixel boundary inside the visible viewport, above the canvas image and below the selection outline.
 
-#### Scenario: Grid visibility follows the 400 percent threshold
+#### Scenario: Grid visibility follows the default 400 percent and custom thresholds
 - GIVEN `show_pixel_grid` set to `true`
-- WHEN zoom is `2.0`, just below `4.0`, `4.0`, `8.0`, or `16.0`
-- THEN `pixel_grid_visible()` is `false` below `4.0` and `true` at `4.0` and above, and is always `false` while `show_pixel_grid` is `false`
+- WHEN zoom is evaluated against the default `4.0` threshold (`2.0`, just below `4.0`, `4.0`, `8.0`, `16.0`) vs a custom `2.0` threshold configured in Settings
+- THEN `pixel_grid_visible()` is `false` below the active threshold and `true` at or above it (`2.0` becomes visible when configured to `2.0`), and is always `false` while `show_pixel_grid` is `false`
 
 #### Scenario: Only visible interior boundaries are drawn
 - GIVEN a canvas axis of `len` pixels at zoom `z` and a visible span of the viewport
