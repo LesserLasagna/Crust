@@ -57,42 +57,69 @@ pub(super) fn unquote(name: &str) -> &str {
 }
 
 /// Decodes a YAML scalar value, unescaping doubled apostrophes (`''` -> `'`)
-/// inside single-quoted scalars and backslash escapes inside double-quoted
-/// scalars. Plain scalars are returned trimmed without modification.
-pub(super) fn decode_yaml_scalar(raw: &str) -> String {
+/// inside single-quoted scalars and standard YAML 1.2 escapes inside
+/// double-quoted scalars. Returns `None` on unsupported or malformed
+/// double-quoted escapes so callers can fail closed.
+pub(super) fn decode_yaml_scalar(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if let Some(inner) = trimmed
         .strip_prefix('\'')
         .and_then(|s| s.strip_suffix('\''))
         && !has_unescaped_single_quote(inner)
     {
-        return inner.replace("''", "'");
+        return Some(inner.replace("''", "'"));
     }
     if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
         && !has_unescaped_double_quote(inner)
     {
         return decode_double_quoted_escapes(inner);
     }
-    trimmed.to_owned()
+    Some(trimmed.to_owned())
 }
 
-fn decode_double_quoted_escapes(inner: &str) -> String {
+fn read_hex_escape(chars: &mut std::str::Chars<'_>, digits: usize) -> Option<char> {
+    let mut code: u32 = 0;
+    for _ in 0..digits {
+        let digit = chars.next()?.to_digit(16)?;
+        code = code.checked_mul(16)?.checked_add(digit)?;
+    }
+    char::from_u32(code)
+}
+
+fn decode_double_quoted_escapes(inner: &str) -> Option<String> {
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some(other) => out.push(other),
-                None => out.push('\\'),
-            }
-        } else {
+        if ch != '\\' {
             out.push(ch);
+            continue;
         }
+        let decoded = match chars.next()? {
+            '0' => '\0',
+            'a' => '\x07',
+            'b' => '\x08',
+            't' | '\t' => '\t',
+            'n' => '\n',
+            'v' => '\x0B',
+            'f' => '\x0C',
+            'r' => '\r',
+            'e' => '\x1B',
+            ' ' => ' ',
+            '"' => '"',
+            '/' => '/',
+            '\\' => '\\',
+            'N' => '\u{0085}',
+            '_' => '\u{00A0}',
+            'L' => '\u{2028}',
+            'P' => '\u{2029}',
+            'x' => read_hex_escape(&mut chars, 2)?,
+            'u' => read_hex_escape(&mut chars, 4)?,
+            'U' => read_hex_escape(&mut chars, 8)?,
+            _ => return None,
+        };
+        out.push(decoded);
     }
-    out
+    Some(out)
 }
 
 /// Splits a YAML flow sequence (`[a, b]`) into unquoted, non-empty items while
@@ -116,7 +143,7 @@ enum QuoteState {
     Double,
 }
 
-struct FlowSeqScanner {
+pub(super) struct FlowSeqScanner {
     out: Vec<(String, usize)>,
     quote: QuoteState,
     started: bool,
@@ -127,7 +154,7 @@ struct FlowSeqScanner {
 }
 
 impl FlowSeqScanner {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             out: Vec::new(),
             quote: QuoteState::None,
@@ -137,6 +164,11 @@ impl FlowSeqScanner {
             buf: String::new(),
             item_line: None,
         }
+    }
+
+    pub(super) fn finish(mut self, fallback_line: usize) -> Vec<(String, usize)> {
+        self.flush(fallback_line);
+        self.out
     }
 
     fn flush(&mut self, fallback_line: usize) {
@@ -200,7 +232,7 @@ impl FlowSeqScanner {
         }
     }
 
-    fn feed_line(&mut self, line_no: usize, raw_line: &str) -> bool {
+    pub(super) fn feed_line(&mut self, line_no: usize, raw_line: &str) -> bool {
         let line = if self.line_continued {
             self.line_continued = false;
             raw_line.trim_start()
@@ -272,6 +304,7 @@ impl FlowSeqScanner {
 /// Parses a (possibly multi-line) YAML flow sequence `[...]` while preserving
 /// single- and double-quoted state across line wraps (including YAML `\` line
 /// continuations) and retaining the 1-based starting line of each item.
+#[cfg(test)]
 pub(super) fn parse_flow_sequence_lines(chunks: &[(usize, &str)]) -> Vec<(String, usize)> {
     let mut scanner = FlowSeqScanner::new();
     for &(line_no, raw_line) in chunks {
@@ -280,11 +313,10 @@ pub(super) fn parse_flow_sequence_lines(chunks: &[(usize, &str)]) -> Vec<(String
         }
     }
     let last_line = chunks.last().map_or(1, |&(l, _)| l);
-    scanner.flush(last_line);
-    scanner.out
+    scanner.finish(last_line)
 }
 
-const fn try_open_flow_quote(
+pub(super) const fn try_open_flow_quote(
     b: u8,
     at_scalar_start: &mut bool,
     in_single: &mut bool,
@@ -308,30 +340,38 @@ const fn try_open_flow_quote(
     }
 }
 
-/// Returns `true` when `chunks` close a flow sequence (`]`) outside quoted strings.
-pub(super) fn flow_sequence_closes(chunks: &[(usize, &str)]) -> bool {
+/// Strips a YAML `#` comment (at line start or after whitespace) while
+/// preserving `#` inside single- or double-quoted strings and keeping
+/// apostrophes inside plain scalars intact.
+pub(super) fn strip_yaml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
     let mut at_scalar_start = true;
-    for &(_, line) in chunks {
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        while let Some(&b) = bytes.get(i) {
-            if advance_in_quotes(bytes, &mut i, &mut in_single, &mut in_double) {
-                continue;
-            }
-            if !try_open_flow_quote(b, &mut at_scalar_start, &mut in_single, &mut in_double) {
-                match b {
-                    b'[' | b',' => at_scalar_start = true,
-                    b']' => return true,
-                    c if c.is_ascii_whitespace() => {}
-                    _ => at_scalar_start = false,
-                }
-            }
-            i += 1;
+    let mut after_space = true;
+    while let Some(&b) = bytes.get(i) {
+        if advance_in_quotes(bytes, &mut i, &mut in_single, &mut in_double) {
+            after_space = false;
+            continue;
         }
+        if try_open_flow_quote(b, &mut at_scalar_start, &mut in_single, &mut in_double) {
+            after_space = false;
+        } else {
+            if b == b'#' && after_space {
+                return line.get(..i).unwrap_or(line).trim_end();
+            }
+            if b.is_ascii_whitespace() {
+                after_space = true;
+                at_scalar_start = true;
+            } else {
+                after_space = false;
+                at_scalar_start = matches!(b, b'[' | b'{' | b',' | b':');
+            }
+        }
+        i += 1;
     }
-    false
+    line.trim_end()
 }
 
 /// Advances `i` past the current byte when inside a single- or double-quoted
@@ -642,18 +682,40 @@ fn lex_number(input: &str, start: usize) -> Option<(String, usize)> {
     Some((input.get(start..i)?.to_owned(), i))
 }
 
-fn actions_number_is_truthy(raw: &str) -> Option<bool> {
-    let unsigned = raw
-        .strip_prefix('+')
-        .or_else(|| raw.strip_prefix('-'))
-        .unwrap_or(raw);
+fn parse_actions_number(raw: &str) -> Option<f64> {
+    let (neg, unsigned) = raw.strip_prefix('-').map_or_else(
+        || (false, raw.strip_prefix('+').unwrap_or(raw)),
+        |rest| (true, rest),
+    );
     if let Some(hex) = unsigned
         .strip_prefix("0x")
         .or_else(|| unsigned.strip_prefix("0X"))
     {
-        return u128::from_str_radix(hex, 16).ok().map(|v| v != 0);
+        if hex.is_empty() {
+            return None;
+        }
+        let mut val = 0.0_f64;
+        for ch in hex.chars() {
+            let digit = ch.to_digit(16)?;
+            val = val.mul_add(16.0, f64::from(digit));
+        }
+        return Some(if neg { -val } else { val });
     }
-    raw.parse::<f64>().ok().map(|n| n != 0.0 && !n.is_nan())
+    raw.parse::<f64>().ok()
+}
+
+fn f64_equal(a: f64, b: f64) -> bool {
+    if a.is_nan() || b.is_nan() {
+        return false;
+    }
+    let norm = |v: f64| {
+        if v == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            v.to_bits()
+        }
+    };
+    norm(a) == norm(b)
 }
 
 fn lex_expr(input: &str) -> Option<Vec<Token>> {
@@ -749,6 +811,7 @@ enum CmpOp {
 #[derive(Debug, Clone)]
 enum Expr {
     Bool(bool),
+    Num(f64),
     Str(String),
     Prop(String),
     Unknown,
@@ -903,15 +966,14 @@ impl<'a> ExprParser<'a> {
                 inner
             }
             Token::Str(value) => Expr::Str(value.clone()),
-            Token::Num(raw) => Expr::Bool(actions_number_is_truthy(raw)?),
+            Token::Num(raw) => Expr::Num(parse_actions_number(raw)?),
             Token::Ident(word) => {
                 if word.eq_ignore_ascii_case("true") {
                     Expr::Bool(true)
-                } else if word.eq_ignore_ascii_case("false")
-                    || word.eq_ignore_ascii_case("null")
-                    || word.eq_ignore_ascii_case("nan")
-                {
+                } else if word.eq_ignore_ascii_case("false") || word.eq_ignore_ascii_case("null") {
                     Expr::Bool(false)
+                } else if word.eq_ignore_ascii_case("nan") {
+                    Expr::Num(f64::NAN)
                 } else {
                     Expr::Prop(word.clone())
                 }
@@ -972,32 +1034,41 @@ impl TriBool {
 
 #[derive(Default, Clone, Copy)]
 struct EvalCtx<'a> {
-    event_name: Option<&'a str>,
     action: Option<&'a str>,
 }
 
 enum EvalVal<'a> {
     Str(&'a str),
     Bool(bool),
+    Num(f64),
 }
 
 fn resolve_val<'a>(expr: &'a Expr, ctx: EvalCtx<'a>) -> Option<EvalVal<'a>> {
     match expr {
         Expr::Str(s) => Some(EvalVal::Str(s.as_str())),
         Expr::Bool(b) => Some(EvalVal::Bool(*b)),
+        Expr::Num(n) => Some(EvalVal::Num(*n)),
         Expr::Prop(prop) if prop.eq_ignore_ascii_case("github.event_name") => {
-            ctx.event_name.map(EvalVal::Str)
+            Some(EvalVal::Str("pull_request"))
         }
         Expr::Prop(prop) if prop.eq_ignore_ascii_case("github.event.action") => {
             ctx.action.map(EvalVal::Str)
         }
-        _ => None,
+        Expr::Not(_) | Expr::And(_, _) | Expr::Or(_, _) | Expr::Cmp { .. } => {
+            match eval_expr(expr, ctx) {
+                TriBool::True => Some(EvalVal::Bool(true)),
+                TriBool::False => Some(EvalVal::Bool(false)),
+                TriBool::Unknown => None,
+            }
+        }
+        Expr::Prop(_) | Expr::Unknown => None,
     }
 }
 
 fn eval_expr(expr: &Expr, ctx: EvalCtx<'_>) -> TriBool {
     match expr {
         Expr::Bool(b) => TriBool::from_bool(*b),
+        Expr::Num(n) => TriBool::from_bool(*n != 0.0 && !n.is_nan()),
         Expr::Str(s) => TriBool::from_bool(!s.is_empty()),
         Expr::Prop(_) | Expr::Unknown => TriBool::Unknown,
         Expr::Not(inner) => eval_expr(inner, ctx).not(),
@@ -1010,6 +1081,7 @@ fn eval_expr(expr: &Expr, ctx: EvalCtx<'_>) -> TriBool {
             let equal = match (left, right) {
                 (EvalVal::Str(a), EvalVal::Str(b)) => a.eq_ignore_ascii_case(b),
                 (EvalVal::Bool(a), EvalVal::Bool(b)) => a == b,
+                (EvalVal::Num(a), EvalVal::Num(b)) => f64_equal(a, b),
                 _ => return TriBool::Unknown,
             };
             let result = match op {
@@ -1029,24 +1101,26 @@ pub(super) fn normalize_condition(condition: &str) -> String {
         .to_ascii_lowercase()
 }
 
-pub(super) fn skips_pull_request(condition: &str) -> bool {
+pub(super) fn skips_pull_request(condition: Option<&str>) -> bool {
+    let Some(condition) = condition else {
+        return false;
+    };
     if strip_expr_wrappers(condition).is_empty() {
         return false;
     }
     let Some(expr) = parse_expr(condition) else {
         return false;
     };
-    let ctx = EvalCtx {
-        event_name: Some("pull_request"),
-        action: None,
-    };
-    eval_expr(&expr, ctx) == TriBool::False
+    eval_expr(&expr, EvalCtx { action: None }) == TriBool::False
 }
 
 /// Returns `true` when an `if:` expression disables a reviewer, excludes
 /// `pull_request`, excludes any required PR review action (`opened`,
 /// `ready_for_review`, `reopened`, `synchronize`), or cannot be parsed.
-pub(super) fn skips_review_action(condition: &str) -> bool {
+pub(super) fn skips_review_action(condition: Option<&str>) -> bool {
+    let Some(condition) = condition else {
+        return true;
+    };
     if strip_expr_wrappers(condition).is_empty() {
         return false;
     }
@@ -1054,11 +1128,12 @@ pub(super) fn skips_review_action(condition: &str) -> bool {
         return true;
     };
     REQUIRED_REVIEW_ACTIONS.iter().any(|action| {
-        let ctx = EvalCtx {
-            event_name: Some("pull_request"),
-            action: Some(action),
-        };
-        eval_expr(&expr, ctx) == TriBool::False
+        eval_expr(
+            &expr,
+            EvalCtx {
+                action: Some(action),
+            },
+        ) == TriBool::False
     })
 }
 
@@ -1112,10 +1187,18 @@ mod tests {
             ]
         );
         assert_eq!(
-            decode_yaml_scalar("'github.event_name == ''pull_request'''"),
-            "github.event_name == 'pull_request'"
+            decode_yaml_scalar("'github.event_name == ''pull_request'''").as_deref(),
+            Some("github.event_name == 'pull_request'")
         );
-        assert_eq!(decode_yaml_scalar("\"a\\\"b\\\\c\""), "a\"b\\c");
+        assert_eq!(
+            decode_yaml_scalar("\"a\\\"b\\\\c\"").as_deref(),
+            Some("a\"b\\c")
+        );
+        assert_eq!(
+            decode_yaml_scalar("\"\\x31\\u0031\\U00000031\"").as_deref(),
+            Some("111")
+        );
+        assert!(decode_yaml_scalar("\"\\q\"").is_none());
         assert!(parse_flow_mapping("{a: [1, 2}").is_none());
         assert!(parse_flow_mapping("{a: 'unterminated}").is_none());
         assert!(parse_flow_mapping("{a: \"unterminated}").is_none());
@@ -1126,6 +1209,7 @@ mod tests {
     fn expr_grammar_handles_numbers_and_block_scalars() {
         for disabled in [
             "true == false",
+            "1 == 2",
             "''",
             "\"\"",
             "null",
@@ -1133,14 +1217,20 @@ mod tests {
             "-0.0",
             "0x0",
             "NaN",
+            "(github.event.action == 'opened') == true",
         ] {
             assert!(
-                skips_review_action(disabled),
+                skips_review_action(Some(disabled)),
                 "expected disabled: {disabled}"
             );
         }
+        assert!(!skips_pull_request(Some("1 != 2")));
+        assert!(skips_pull_request(Some("1 == 2")));
+        assert!(!skips_pull_request(None));
+        assert!(skips_review_action(None));
         for enabled in [
             "true == true",
+            "1 != 2",
             "'non-empty'",
             "1",
             "0x1",
@@ -1148,27 +1238,32 @@ mod tests {
             ">2-\n  github.event_name == 'pull_request'",
             ">-2\n  github.event_name == 'pull_request'",
         ] {
-            assert!(!skips_review_action(enabled), "expected enabled: {enabled}");
+            assert!(
+                !skips_review_action(Some(enabled)),
+                "expected enabled: {enabled}"
+            );
         }
     }
 
     #[test]
     fn expr_grammar_handles_quoted_braces_indexing_and_depth_bounds() {
-        assert!(!skips_review_action(
+        assert!(!skips_review_action(Some(
             "${{ github.event_name == 'pull_request' && '}}' != '' }}"
-        ));
-        assert!(!skips_review_action("fromJSON(needs.a.outputs.b)[0].flag"));
-        assert!(!skips_review_action(
+        )));
+        assert!(!skips_review_action(Some(
+            "fromJSON(needs.a.outputs.b)[0].flag"
+        )));
+        assert!(!skips_review_action(Some(
             "github.event.inputs['it''s'] == \"a\\\"b\""
-        ));
-        assert!(skips_pull_request(
+        )));
+        assert!(skips_pull_request(Some(
             "|- github.event_name == 'push' && github.event.inputs['x'] == 'y'"
-        ));
-        assert!(!skips_pull_request("unterminated 'string"));
-        assert!(!skips_pull_request("unterminated \"string"));
-        assert!(skips_review_action("unterminated 'string"));
+        )));
+        assert!(!skips_pull_request(Some("unterminated 'string")));
+        assert!(!skips_pull_request(Some("unterminated \"string")));
+        assert!(skips_review_action(Some("unterminated 'string")));
         let deep = format!("{}true{}", "(".repeat(70), ")".repeat(70));
-        assert!(skips_review_action(&deep));
+        assert!(skips_review_action(Some(&deep)));
         assert!(group_references_property(
             "${{ format('review-}}-{0}', github.ref) }}",
             "github.ref"
