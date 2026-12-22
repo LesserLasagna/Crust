@@ -7,12 +7,14 @@ use super::pixel_icons::{
     ActionGlyph, action_bitmap, paint_bitmap, paint_brand_mark, tool_bitmap, tool_hotkey,
 };
 use super::{PaintApp, TOOLS, from_color32, to_color32};
+use crate::preferences::ChromeDensity;
 use crate::state::{
     ActiveModal, BRUSH_PRESETS, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, ShortcutCommand, tool_label,
 };
 use crate::theme;
 
 const TOOL_TILE_SIZE: egui::Vec2 = egui::vec2(49.0, 42.0);
+const COMPACT_TOOL_TILE_SIZE: egui::Vec2 = egui::vec2(49.0, 34.0);
 const TOOL_ICON_AREA: egui::Vec2 = egui::vec2(24.0, 22.0);
 
 pub(super) fn mono(text: impl Into<String>, size: f32, color: egui::Color32) -> egui::RichText {
@@ -211,32 +213,50 @@ fn compact_preset_pill(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::
     resp
 }
 
-fn paint_tool_tile(ui: &mut egui::Ui, tool: Tool, selected: bool) -> egui::Response {
+fn paint_tool_tile(
+    ui: &mut egui::Ui,
+    tool: Tool,
+    selected: bool,
+    compact: bool,
+    show_shortcut_hints: bool,
+) -> egui::Response {
+    let tile_size = if compact {
+        COMPACT_TOOL_TILE_SIZE
+    } else {
+        TOOL_TILE_SIZE
+    };
     let (rect, resp, fg_color) =
-        allocate_styled_tile(ui, TOOL_TILE_SIZE, tile_mode_from_selected(selected));
+        allocate_styled_tile(ui, tile_size, tile_mode_from_selected(selected));
     let key_color = if selected {
         theme::VIEWPORT
     } else {
         theme::TEXT_SECONDARY
     };
 
+    let y_offset = if show_shortcut_hints { -3.0 } else { 0.0 };
     let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.center().x, rect.center().y - 3.0),
+        egui::pos2(rect.center().x, rect.center().y + y_offset),
         TOOL_ICON_AREA,
     );
     paint_bitmap(ui.painter(), icon_rect, &tool_bitmap(tool), fg_color);
 
-    ui.painter().text(
-        egui::pos2(rect.max.x - 4.0, rect.max.y - 3.0),
-        egui::Align2::RIGHT_BOTTOM,
-        tool_hotkey(tool),
-        egui::FontId::monospace(9.5),
-        key_color,
-    );
+    if show_shortcut_hints {
+        ui.painter().text(
+            egui::pos2(rect.max.x - 4.0, rect.max.y - 3.0),
+            egui::Align2::RIGHT_BOTTOM,
+            tool_hotkey(tool),
+            egui::FontId::monospace(9.5),
+            key_color,
+        );
+    }
 
     let label = tool_label(tool);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
-    resp.on_hover_text(format!("{label} ({})", tool_hotkey(tool)))
+    if show_shortcut_hints {
+        resp.on_hover_text(format!("{label} ({})", tool_hotkey(tool)))
+    } else {
+        resp.on_hover_text(label)
+    }
 }
 
 fn draw_panel_divider(painter: &egui::Painter, a: egui::Pos2, b: egui::Pos2) {
@@ -443,6 +463,8 @@ impl PaintApp {
 
     /// Renders the left pixel-art tool grid, brush size section, and palette sidebar.
     pub(super) fn render_left_sidebar(&mut self, ui: &mut egui::Ui) {
+        let compact = self.state.preferences.chrome_density == ChromeDensity::Compact;
+        let section_gap = if compact { 3.0 } else { 6.0 };
         let resp = egui::Panel::left("tool_panel")
             .show_separator_line(false)
             .resizable(false)
@@ -450,10 +472,10 @@ impl PaintApp {
             .frame(theme::side_panel_frame())
             .show(ui, |ui| {
                 self.render_tools_grid(ui);
-                ui.add_space(6.0);
+                ui.add_space(section_gap);
                 ui.separator();
                 self.render_brush_section(ui);
-                ui.add_space(6.0);
+                ui.add_space(section_gap);
                 ui.separator();
                 self.render_palette_section(ui);
             })
@@ -466,15 +488,21 @@ impl PaintApp {
     }
 
     fn render_tools_grid(&mut self, ui: &mut egui::Ui) {
-        let badge = format!("[{}]", tool_hotkey(self.state.tool));
+        let compact = self.state.preferences.chrome_density == ChromeDensity::Compact;
+        let show_hints = self.state.preferences.show_shortcut_hints;
+        let badge = if show_hints {
+            format!("[{}]", tool_hotkey(self.state.tool))
+        } else {
+            String::new()
+        };
         section_header_row(ui, "TOOLS", &badge);
-        ui.add_space(4.0);
+        ui.add_space(if compact { 2.0 } else { 4.0 });
         egui::Grid::new("pixel_tools_grid")
-            .spacing([4.0, 4.0])
+            .spacing([4.0, if compact { 2.0 } else { 4.0 }])
             .show(ui, |ui| {
                 for (idx, tool) in TOOLS.iter().copied().enumerate() {
                     let selected = self.state.tool == tool;
-                    if paint_tool_tile(ui, tool, selected).clicked() {
+                    if paint_tool_tile(ui, tool, selected, compact, show_hints).clicked() {
                         self.state.set_tool(tool);
                     }
                     if idx % 3 == 2 {

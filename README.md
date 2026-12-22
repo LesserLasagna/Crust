@@ -13,10 +13,11 @@ interface modeled after classic Paint:
 - `crates/crust-app` — lightweight desktop and WebAssembly (`wasm32`) GUI built on `eframe`/`egui` with
   zoom/pan, live shape preview (hold Shift for squares, circles, and
   45-degree lines), bitmap text placement (`T`), keyboard shortcuts, classic
-  16-color + custom RGB picker, and OS/browser image clipboard Copy/Cut/Paste
-  (client-side `paste` events and `navigator.clipboard.read()`/`write()` on
-  `wasm32` with bounded PNG validation and in-app fallback when denied or
-  unavailable).
+  16-color + custom RGB picker, in-app `Settings...` (`Ctrl+,`) with persistent
+  preferences (`preferences.json` on desktop, `localStorage` on `wasm32`), and
+  OS/browser image clipboard Copy/Cut/Paste (client-side `paste` events and
+  `navigator.clipboard.read()`/`write()` on `wasm32` with bounded PNG validation
+  and in-app fallback when denied or unavailable).
 - `factory/` — declarative software factory following the
   [Open Factory Spec](https://github.com/warpdotdev/open-factory-spec)
   (`schemaVersion: "0.1"`).

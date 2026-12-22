@@ -38,6 +38,18 @@ impl History {
         self.max_snapshots
     }
 
+    /// Updates the maximum undo stack capacity, dropping the oldest undo
+    /// entries (and trimming redo entries) when the new limit is smaller.
+    pub fn set_max_snapshots(&mut self, max_snapshots: usize) {
+        self.max_snapshots = max_snapshots;
+        while self.undo_stack.len() > max_snapshots {
+            let _ = self.undo_stack.pop_front();
+        }
+        while self.redo_stack.len() > max_snapshots {
+            let _ = self.redo_stack.pop_front();
+        }
+    }
+
     /// Returns `true` if at least one undo snapshot is available.
     #[must_use]
     pub fn can_undo(&self) -> bool {
@@ -95,6 +107,9 @@ impl History {
         };
         let next_undo = std::mem::replace(current, next);
         if self.max_snapshots > 0 {
+            if self.undo_stack.len() == self.max_snapshots {
+                let _ = self.undo_stack.pop_front();
+            }
             self.undo_stack.push_back(next_undo);
         }
         true
@@ -204,6 +219,34 @@ mod tests {
         assert!(!zero.can_undo());
         assert_eq!(zero.undo_len(), 0);
         assert!(!zero.undo(&mut canvas));
+    }
+
+    #[test]
+    fn set_max_snapshots_trims_oldest_entries_and_bounds_redo() {
+        let mut history = History::new(5);
+        let mut canvas = Canvas::new(2, 2, Color::WHITE).unwrap();
+        for i in 0..4_u8 {
+            history_push_color(
+                &mut history,
+                &mut canvas,
+                Color::rgb(i.saturating_mul(50), 0, 0),
+            );
+        }
+        assert_eq!(history.undo_len(), 4);
+        history.set_max_snapshots(2);
+        assert_eq!(history.max_snapshots(), 2);
+        assert_eq!(history.undo_len(), 2);
+        assert!(history.undo(&mut canvas));
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::rgb(100, 0, 0)));
+        assert!(history.undo(&mut canvas));
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::rgb(50, 0, 0)));
+        assert!(!history.undo(&mut canvas));
+        assert_eq!(history.redo_len(), 2);
+
+        history.set_max_snapshots(1);
+        assert_eq!(history.redo_len(), 1);
+        assert!(history.redo(&mut canvas));
+        assert_eq!(history.undo_len(), 1);
     }
 
     fn history_push_color(history: &mut History, canvas: &mut Canvas, color: Color) {

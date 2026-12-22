@@ -24,10 +24,29 @@ pub struct Config {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Config {
+    /// Returns an explicit process-level `CRUST_TELEMETRY` override if present:
+    /// `Some(true)` for `"1"`, `Some(false)` for any other set value, `None` when unset.
+    #[must_use]
+    pub fn env_consent_override_from(
+        mut lookup: impl FnMut(&str) -> Option<String>,
+    ) -> Option<bool> {
+        lookup("CRUST_TELEMETRY").map(|val| val == "1")
+    }
+
     /// Reads settings without mutating the process environment.
     #[must_use]
-    pub fn from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> Self {
-        let consent = lookup("CRUST_TELEMETRY").as_deref() == Some("1");
+    pub fn from_lookup(lookup: impl FnMut(&str) -> Option<String>) -> Self {
+        Self::from_lookup_with_preference(lookup, false)
+    }
+
+    /// Reads settings combining an optional persisted user opt-in preference with
+    /// process environment overrides (`CRUST_TELEMETRY` always takes precedence).
+    #[must_use]
+    pub fn from_lookup_with_preference(
+        mut lookup: impl FnMut(&str) -> Option<String>,
+        telemetry_opt_in: bool,
+    ) -> Self {
+        let consent = lookup("CRUST_TELEMETRY").map_or(telemetry_opt_in, |value| value == "1");
         let session = uuid::Uuid::new_v4();
         let analytics = if consent && flags::enabled(Flag::Analytics, session, &mut lookup) {
             let host = lookup("CRUST_POSTHOG_HOST")
@@ -289,7 +308,11 @@ static GLOBAL: OnceLock<Telemetry> = OnceLock::new();
 #[cfg(not(target_arch = "wasm32"))]
 pub fn initialize() {
     crate::logging::initialize();
-    if let Ok(telemetry) = Telemetry::new(Config::from_lookup(|key| std::env::var(key).ok())) {
+    let prefs = crate::preferences::load_user_preferences();
+    if let Ok(telemetry) = Telemetry::new(Config::from_lookup_with_preference(
+        |key| std::env::var(key).ok(),
+        prefs.telemetry_opt_in,
+    )) {
         let _ = GLOBAL.set(telemetry);
     } else {
         tracing::warn!("telemetry initialization failed");
@@ -362,6 +385,61 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn preference_consent_defaults_off_and_honors_env_overrides() {
+        let dsn = "https://public@sentry.invalid/1";
+        // Preference off, no env -> disabled.
+        let default_off = Config::from_lookup_with_preference(
+            |key| (key == "CRUST_SENTRY_DSN").then(|| dsn.to_owned()),
+            false,
+        );
+        assert!(!default_off.enabled());
+        assert!(default_off.sentry_options().is_none());
+
+        // Preference on, no env -> enabled with valid DSN.
+        let pref_on = Config::from_lookup_with_preference(
+            |key| (key == "CRUST_SENTRY_DSN").then(|| dsn.to_owned()),
+            true,
+        );
+        assert!(pref_on.enabled());
+        assert!(pref_on.sentry_options().is_some());
+
+        // Explicit CRUST_TELEMETRY=0 overrides persisted opt-in to disabled.
+        let env_off = Config::from_lookup_with_preference(
+            |key| match key {
+                "CRUST_TELEMETRY" => Some("0".to_owned()),
+                "CRUST_SENTRY_DSN" => Some(dsn.to_owned()),
+                _ => None,
+            },
+            true,
+        );
+        assert!(!env_off.enabled());
+        assert!(env_off.sentry_options().is_none());
+
+        // Explicit CRUST_TELEMETRY=1 overrides persisted opt-out to enabled.
+        let env_on = Config::from_lookup_with_preference(
+            |key| match key {
+                "CRUST_TELEMETRY" => Some("1".to_owned()),
+                "CRUST_SENTRY_DSN" => Some(dsn.to_owned()),
+                _ => None,
+            },
+            false,
+        );
+        assert!(env_on.enabled());
+        assert!(env_on.sentry_options().is_some());
+
+        assert_eq!(Config::env_consent_override_from(|_| None), None);
+        assert_eq!(
+            Config::env_consent_override_from(|k| (k == "CRUST_TELEMETRY").then(|| "0".to_owned())),
+            Some(false)
+        );
+        assert_eq!(
+            Config::env_consent_override_from(|k| (k == "CRUST_TELEMETRY").then(|| "1".to_owned())),
+            Some(true)
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

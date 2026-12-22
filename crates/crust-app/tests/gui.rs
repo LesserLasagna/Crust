@@ -706,3 +706,70 @@ fn resize_canvas_modal_validates_upper_bound() {
     harness.run();
     assert!(harness.query_by_label("Resize Canvas").is_none());
 }
+
+#[test]
+fn settings_modal_opens_with_ctrl_comma_validates_switches_tabs_and_saves() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    // Open Settings via Ctrl+,
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    harness.run();
+    harness.get_by_label("Settings");
+    harness.get_by_label("CANVAS & DEFAULTS");
+
+    // Validation keeps Settings open with inline error on invalid brush size.
+    harness
+        .get_by_label("Default brush size (px):")
+        .set_text_value_accesskit("999");
+    harness.run();
+    harness.get_by_label("Save").click();
+    harness.run();
+    harness.get_by_label("Default brush size must be between 1 and 64");
+    harness.get_by_label("Settings");
+
+    // Reset Defaults restores valid draft, then switch across all tabs and save custom settings.
+    harness.get_by_label("Reset Defaults").click();
+    harness.run();
+    harness
+        .get_by_label("Default brush size (px):")
+        .set_text_value_accesskit("4");
+    harness.run();
+
+    harness.get_by_label("History").click();
+    harness.run();
+    harness.get_by_label("HISTORY");
+    harness
+        .get_by_label("Max undo/redo snapshots:")
+        .set_text_value_accesskit("32");
+    harness.run();
+
+    harness.get_by_label("Interface").click();
+    harness.run();
+    harness.get_by_label("KEYBOARD SHORTCUTS");
+    harness.get_by_label("Compact").click();
+    harness.run();
+    harness
+        .get_by_label("Show keyboard shortcut hints on tool tiles")
+        .click();
+    harness.run();
+
+    harness.get_by_label("Privacy & Telemetry").click();
+    harness.run();
+    harness.get_by_label("PRIVACY & TELEMETRY");
+
+    harness.get_by_label("Save").click();
+    harness.run();
+    assert!(harness.query_by_label("Settings").is_none());
+    harness.get_by_label_contains("Pencil (4 px)");
+    harness.get_by_label("Saved settings");
+
+    // Open via Edit -> Settings... and close with Escape without mutating state.
+    harness.get_by_label("Edit").click();
+    harness.run();
+    harness.get_by_label("Settings... (Ctrl+,)").click();
+    harness.run();
+    harness.get_by_label("Settings");
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Settings").is_none());
+}

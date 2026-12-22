@@ -6,7 +6,11 @@ Crust does not automatically load `.env` files.
 
 ## Consent and configuration
 
-Explicitly export `CRUST_TELEMETRY=1` to opt in for that process.
+Explicitly export `CRUST_TELEMETRY=1` (or enable the opt-in toggle under
+`Edit -> Settings...` -> `Privacy & Telemetry`, which takes effect on the next
+desktop launch) to opt in. Explicit `CRUST_TELEMETRY=0` or `CRUST_TELEMETRY=1`
+environment variables always take precedence over the saved preference, and
+WebAssembly builds never send outbound telemetry.
 Sentry additionally requires `CRUST_SENTRY_DSN`. Product analytics additionally
 requires `CRUST_POSTHOG_KEY` and `CRUST_ANALYTICS_PERCENT` above zero.
 Missing or invalid consent never enables telemetry, even with credentials.

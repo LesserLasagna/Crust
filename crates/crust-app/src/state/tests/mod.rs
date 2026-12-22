@@ -7,6 +7,7 @@ mod clipboard;
 mod constrain;
 mod pixel_grid;
 mod resize;
+mod settings;
 mod text;
 mod transforms;
 mod web_clipboard;
