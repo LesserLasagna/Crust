@@ -3,19 +3,27 @@
 //! - no workflow triggers on `pull_request_target`, which runs with a write
 //!   token and secrets beside pull-request code;
 //! - every `actions/checkout` step in a job that can run on `pull_request`
-//!   sets `persist-credentials: false`; a job whose `if:` compares
-//!   `github.event_name ==` without naming `pull_request` never runs there;
+//!   sets `persist-credentials: false`; a job whose `if:` guard evaluates to
+//!   false for `github.event_name == 'pull_request'` never runs there;
 //! - some `pull_request` workflow runs an automatic code review
-//!   (`automatic_review: true`).
+//!   (`automatic_review: true`) on all four required PR activity types and
+//!   cancels superseded runs on push.
 //!
-//! The parser is line based and reads the YAML subset the workflows use: a
-//! top-level `on:` key and `- ` list items for steps.
+//! Workflow structure is read from the YAML subset GitHub Actions workflows
+//! use, while inline flow mappings, `concurrency.group` property references,
+//! and `if:` boolean/comparison expressions use dedicated structured parsers.
+
+mod grammar;
 
 use std::fs;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+use self::grammar::{
+    REQUIRED_REVIEW_ACTIONS, flow_items, group_references_property, is_disabled_condition,
+    normalize_condition, parse_flow_mapping, skips_pull_request, skips_review_action, unquote,
+};
 use crate::Finding;
 use crate::files::has_extension;
 
@@ -43,26 +51,11 @@ fn indent(line: &str) -> usize {
     line.len().saturating_sub(line.trim_start().len())
 }
 
-fn unquote(name: &str) -> &str {
-    name.trim().trim_matches(|c| c == '"' || c == '\'')
-}
-
 /// Splits `key: value` (or `- key: value`) into its trimmed key and value.
 fn key_value(line: &str) -> Option<(&str, &str)> {
     let entry = line.trim().trim_start_matches("- ");
     let (key, value) = entry.split_once(':')?;
     Some((unquote(key), unquote(value)))
-}
-
-/// Splits a YAML flow sequence (`[a, b]`) into unquoted, non-empty items.
-fn flow_items(chunk: &str) -> impl Iterator<Item = &str> {
-    chunk
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .split(',')
-        .map(unquote)
-        .filter(|item| !item.is_empty())
 }
 
 /// The events a workflow triggers on, each with its 1-based line.
@@ -77,7 +70,11 @@ fn triggers(lines: &[&str]) -> Vec<(String, usize)> {
     };
     if !value.is_empty() {
         let push_flow = |out: &mut Vec<(String, usize)>, chunk: &str, line_no: usize| {
-            out.extend(flow_items(chunk).map(|name| (name.to_owned(), line_no)));
+            out.extend(
+                flow_items(chunk)
+                    .into_iter()
+                    .map(|name| (name.to_owned(), line_no)),
+            );
         };
         push_flow(&mut out, value, at + 1);
         if value.starts_with('[') && !value.contains(']') {
@@ -187,11 +184,9 @@ fn step_with_input<'a>(
             continue;
         }
         if value.starts_with('{') && value.ends_with('}') {
-            let flow = value.trim_start_matches('{').trim_end_matches('}');
-            return flow
-                .split(',')
-                .filter_map(key_value)
-                .find_map(|(k, v)| (k == input_key).then_some(v));
+            return parse_flow_mapping(value)?
+                .into_iter()
+                .find_map(|(k, v)| (k == input_key).then(|| unquote(v)));
         }
         if !value.is_empty() {
             return None;
@@ -286,65 +281,6 @@ fn if_condition(lines: &[&str], block: &Range<usize>) -> String {
     condition
 }
 
-fn branch_excludes_pull_request(branch: &str) -> bool {
-    branch.split("&&").any(|conjunct| {
-        let trimmed = conjunct
-            .trim()
-            .trim_matches(|c| c == '(' || c == ')')
-            .trim();
-        let Some((lhs, rhs)) = trimmed.split_once("==") else {
-            return false;
-        };
-        if lhs.trim() != "github.event_name" {
-            return false;
-        }
-        let event = unquote(rhs);
-        !event.is_empty() && !event.contains("pull_request")
-    })
-}
-
-fn skips_pull_request(condition: &str) -> bool {
-    let expr = condition
-        .trim()
-        .trim_start_matches(['|', '>', '-', '+'])
-        .trim();
-    if expr.is_empty() || expr.contains("pull_request") {
-        return false;
-    }
-    let branches: Vec<&str> = expr.split("||").collect();
-    !branches.is_empty() && branches.into_iter().all(branch_excludes_pull_request)
-}
-
-fn normalize_condition(condition: &str) -> String {
-    let mut expr = condition
-        .trim()
-        .trim_start_matches(['|', '>', '-', '+'])
-        .trim();
-    if let Some(inner) = expr.strip_prefix("${{").and_then(|s| s.strip_suffix("}}")) {
-        expr = inner.trim();
-    }
-    expr.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
-}
-
-fn is_disabled_condition(condition: &str) -> bool {
-    let normalized = normalize_condition(condition);
-    if normalized.is_empty() {
-        return false;
-    }
-    normalized.split("||").all(|branch| {
-        branch.split("&&").any(|conjunct| {
-            let token = conjunct
-                .trim()
-                .trim_matches(|c| c == '(' || c == ')')
-                .trim();
-            matches!(token, "false" | "!true" | "0" | "''" | "\"\"" | "null")
-        })
-    })
-}
-
 fn pinned_local_reviewer(
     lines: &[&str],
     step: &Range<usize>,
@@ -380,9 +316,6 @@ struct Workflow {
     reviews_pull_requests: bool,
 }
 
-const REQUIRED_REVIEW_ACTIONS: [&str; 4] =
-    ["opened", "ready_for_review", "reopened", "synchronize"];
-
 fn apply_concurrency_field<'a>(
     key: &str,
     value: &'a str,
@@ -396,49 +329,49 @@ fn apply_concurrency_field<'a>(
     }
 }
 
-/// Returns `true` when `on.pull_request.types` explicitly subscribes to all
-/// four required review activity types (`opened`, `ready_for_review`,
-/// `reopened`, and `synchronize`). Default `pull_request` omits
-/// `ready_for_review`, so it returns `false`.
-fn pull_request_triggers_review_events(lines: &[&str]) -> bool {
-    let mut rest = lines.iter();
-    let Some(on_line) = rest.by_ref().find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        (indent(line) == 0 && unquote(key) == "on").then_some(value.trim())
-    }) else {
-        return false;
+fn collect_inline_pr_types<'a>(
+    pr_value: &'a str,
+    pr_indent: usize,
+    rest: std::slice::Iter<'a, &'a str>,
+) -> Option<Vec<String>> {
+    let wrapped_flow;
+    let flow_text = if pr_value.starts_with('{') && !pr_value.ends_with('}') {
+        let mut buf = pr_value.to_owned();
+        for next in rest {
+            let trimmed = next.trim();
+            if !trimmed.is_empty() && indent(next) <= pr_indent && !trimmed.starts_with('}') {
+                break;
+            }
+            buf.push(' ');
+            buf.push_str(trimmed);
+            if trimmed.ends_with('}') {
+                break;
+            }
+        }
+        wrapped_flow = buf;
+        wrapped_flow.as_str()
+    } else {
+        pr_value
     };
-    if !on_line.is_empty() {
-        return false;
-    }
-    let Some((pr_indent, pr_value)) = rest.by_ref().find_map(|line| {
-        if line.trim().is_empty() {
-            return None;
-        }
-        let d = indent(line);
-        if d == 0 {
-            return None;
-        }
-        let (key, value) = line.split_once(':')?;
-        (unquote(key) == "pull_request").then_some((d, value.trim()))
-    }) else {
-        return false;
-    };
-    let mut seen: Vec<&str> = Vec::new();
-    if !pr_value.is_empty() {
-        let Some(inner) = pr_value.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
-            return false;
-        };
-        if let Some((key, value)) = inner.split_once(':')
-            && unquote(key) == "types"
-        {
-            seen.extend(flow_items(value));
-        }
-        return REQUIRED_REVIEW_ACTIONS
-            .iter()
-            .all(|required| seen.contains(required));
-    }
-    let mut child_iter = rest;
+    let entries = parse_flow_mapping(flow_text)?;
+    let types = entries
+        .into_iter()
+        .find(|(k, _)| *k == "types")
+        .map(|(_, value)| {
+            flow_items(value)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    Some(types)
+}
+
+fn collect_block_pr_types<'a>(
+    pr_indent: usize,
+    mut child_iter: std::slice::Iter<'a, &'a str>,
+) -> Vec<String> {
+    let mut seen = Vec::new();
     while let Some(line) = child_iter.next() {
         if line.trim().is_empty() {
             continue;
@@ -466,17 +399,17 @@ fn pull_request_triggers_review_events(lines: &[&str]) -> bool {
                     break;
                 }
                 if is_seq_item {
-                    seen.push(unquote(trimmed.trim_start_matches("- ")));
+                    seen.push(unquote(trimmed.trim_start_matches("- ")).to_owned());
                 }
             }
         } else {
-            seen.extend(flow_items(v));
+            seen.extend(flow_items(v).into_iter().map(str::to_owned));
             if v.starts_with('[') && !v.contains(']') {
                 for next in child_iter.by_ref() {
                     if !next.trim().is_empty() && indent(next) <= d {
                         break;
                     }
-                    seen.extend(flow_items(next));
+                    seen.extend(flow_items(next).into_iter().map(str::to_owned));
                     if next.contains(']') {
                         break;
                     }
@@ -484,13 +417,58 @@ fn pull_request_triggers_review_events(lines: &[&str]) -> bool {
             }
         }
     }
+    seen
+}
+
+/// Returns `true` when `on.pull_request.types` explicitly subscribes to all
+/// four required review activity types (`opened`, `ready_for_review`,
+/// `reopened`, and `synchronize`). Default `pull_request` omits
+/// `ready_for_review`, so it returns `false`.
+fn pull_request_triggers_review_events(lines: &[&str]) -> bool {
+    let mut rest = lines.iter();
+    let Some(on_line) = rest.by_ref().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        (indent(line) == 0 && unquote(key) == "on").then_some(value.trim())
+    }) else {
+        return false;
+    };
+    if !on_line.is_empty() {
+        return false;
+    }
+    let mut pr_entry = None;
+    for line in rest.by_ref() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let d = indent(line);
+        if d == 0 {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':')
+            && unquote(key) == "pull_request"
+        {
+            pr_entry = Some((d, value.trim()));
+            break;
+        }
+    }
+    let Some((pr_indent, pr_value)) = pr_entry else {
+        return false;
+    };
+    let seen = if pr_value.is_empty() {
+        collect_block_pr_types(pr_indent, rest)
+    } else {
+        let Some(types) = collect_inline_pr_types(pr_value, pr_indent, rest) else {
+            return false;
+        };
+        types
+    };
     REQUIRED_REVIEW_ACTIONS
         .iter()
-        .all(|required| seen.contains(required))
+        .all(|required| seen.iter().any(|item| item == required))
 }
 
 /// Returns `true` when top-level `concurrency:` sets `cancel-in-progress: true`
-/// and uses a stable PR-scoped `group` containing
+/// and uses a stable PR-scoped `group` referencing exact
 /// `github.event.pull_request.number` or `github.ref` (without `github.sha` or
 /// `github.event.pull_request.head.sha`).
 fn cancels_pr_in_progress(lines: &[&str]) -> bool {
@@ -503,9 +481,12 @@ fn cancels_pr_in_progress(lines: &[&str]) -> bool {
     };
     let mut cancel = false;
     let mut group: Option<&str> = None;
-    if let Some(inner) = value.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-        for (k, v) in inner.split(',').filter_map(key_value) {
-            apply_concurrency_field(k, v, &mut cancel, &mut group);
+    if value.starts_with('{') && value.ends_with('}') {
+        let Some(entries) = parse_flow_mapping(value) else {
+            return false;
+        };
+        for (k, v) in entries {
+            apply_concurrency_field(k, unquote(v), &mut cancel, &mut group);
         }
     } else if value.is_empty() {
         for line in rest {
@@ -522,45 +503,11 @@ fn cancels_pr_in_progress(lines: &[&str]) -> bool {
     }
     cancel
         && group.is_some_and(|g| {
-            (g.contains("github.event.pull_request.number") || g.contains("github.ref"))
-                && !g.contains("github.sha")
-                && !g.contains("github.event.pull_request.head.sha")
+            (group_references_property(g, "github.event.pull_request.number")
+                || group_references_property(g, "github.ref"))
+                && !group_references_property(g, "github.sha")
+                && !group_references_property(g, "github.event.pull_request.head.sha")
         })
-}
-
-fn branch_admits_action(branch: &str, action: &str) -> bool {
-    if skips_pull_request(branch) {
-        return false;
-    }
-    for clause in branch.split("&&") {
-        let clause = clause.trim();
-        if let Some((lhs, rhs)) = clause.split_once("!=")
-            && lhs.trim().ends_with("github.event.action")
-            && unquote(rhs.trim().trim_end_matches(')')) == action
-        {
-            return false;
-        }
-        if let Some((lhs, rhs)) = clause.split_once("==")
-            && lhs.trim().ends_with("github.event.action")
-            && unquote(rhs.trim().trim_end_matches(')')) != action
-        {
-            return false;
-        }
-    }
-    true
-}
-
-/// Returns `true` when an `if:` expression excludes any required PR review
-/// action via `github.event.action`.
-fn skips_review_action(condition: &str) -> bool {
-    if !condition.contains("github.event.action") {
-        return false;
-    }
-    REQUIRED_REVIEW_ACTIONS.iter().any(|action| {
-        !condition
-            .split("||")
-            .any(|branch| branch_admits_action(branch, action))
-    })
 }
 
 fn inspect(rel: &Path, text: &str) -> Workflow {
@@ -984,6 +931,155 @@ jobs:
             "      - uses: Factory-AI/droid-action@def\n        if: ${{ false }}",
         );
         assert_eq!(run(&[("review.yml", &disabled_step)]).len(), 1);
+    }
+
+    #[test]
+    fn enforces_parenthesized_boolean_precedence_in_if_guards() {
+        let skipped_sync = REVIEW.replace(
+            "  review:\n    steps:",
+            "  review:\n    if: (github.event_name == 'pull_request' || github.event_name == 'issues') && github.event.action != 'synchronize'\n    steps:",
+        );
+        assert_eq!(run(&[("review.yml", &skipped_sync)]).len(), 1);
+
+        let negated_sync = REVIEW.replace(
+            "  review:\n    steps:",
+            "  review:\n    if: !(github.event.action == 'synchronize')\n    steps:",
+        );
+        assert_eq!(run(&[("review.yml", &negated_sync)]).len(), 1);
+
+        let reversed_sync = REVIEW.replace(
+            "  review:\n    steps:",
+            "  review:\n    if: 'synchronize' != github.event.action\n    steps:",
+        );
+        assert_eq!(run(&[("review.yml", &reversed_sync)]).len(), 1);
+
+        let disabled_parens = REVIEW.replace(
+            "  review:\n    steps:",
+            "  review:\n    if: (false || true) && false\n    steps:",
+        );
+        assert_eq!(run(&[("review.yml", &disabled_parens)]).len(), 1);
+
+        let malformed_guard = REVIEW.replace(
+            "  review:\n    steps:",
+            "  review:\n    if: (github.event_name == 'pull_request'\n    steps:",
+        );
+        assert_eq!(run(&[("review.yml", &malformed_guard)]).len(), 1);
+
+        let admits_all_actions = REVIEW.replace(
+            "  review:\n    steps:",
+            "  review:\n    if: (github.event_name == 'pull_request' || github.event_name == 'issues') && (github.event.action == 'opened' || github.event.action == 'ready_for_review' || github.event.action == 'reopened' || github.event.action == 'synchronize')\n    steps:",
+        );
+        assert!(run(&[("review.yml", &admits_all_actions)]).is_empty());
+
+        let with_call_and_rel = REVIEW.replace(
+            "  review:\n    steps:",
+            "  review:\n    if: (github.event_name == 'pull_request' || github.event_name == 'issues') && !contains(github.event.pull_request.labels.*.name, 'skip') && github.run_number > 0\n    steps:",
+        );
+        assert!(run(&[("review.yml", &with_call_and_rel)]).is_empty());
+    }
+
+    #[test]
+    fn matches_event_name_literals_exactly() {
+        let review_event_checkout = "on: [pull_request, pull_request_review]\njobs:\n  on_review:\n    if: github.event_name == 'pull_request_review'\n    steps:\n      - uses: actions/checkout@abc\n";
+        assert!(run(&[("review.yml", REVIEW), ("mixed.yml", review_event_checkout)]).is_empty());
+
+        let combined_checkout = "on: [pull_request, pull_request_review]\njobs:\n  both:\n    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_review'\n    steps:\n      - uses: actions/checkout@abc\n";
+        assert_eq!(
+            run(&[("review.yml", REVIEW), ("mixed.yml", combined_checkout)]),
+            vec![
+                "workflows: .github/workflows/mixed.yml:6: checkout in a pull_request workflow must set persist-credentials: false"
+            ]
+        );
+
+        let review_only_event = REVIEW.replace(
+            "  review:\n    steps:",
+            "  review:\n    if: github.event_name == 'pull_request_review'\n    steps:",
+        );
+        assert_eq!(run(&[("review.yml", &review_only_event)]).len(), 1);
+    }
+
+    #[test]
+    fn matches_concurrency_group_properties_on_exact_boundaries() {
+        for bad_group in [
+            "${{ github.workflow }}-${{ github.ref_type }}",
+            "${{ github.workflow }}-${{ github.ref_protected }}",
+            "${{ github.workflow }}-${{ github.ref_name }}",
+            "${{ 'github.ref' }}",
+            "review-github.ref",
+            "${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}",
+        ] {
+            let yaml = REVIEW.replace(
+                "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
+                bad_group,
+            );
+            assert_eq!(
+                run(&[("review.yml", &yaml)]).len(),
+                1,
+                "expected rejection for concurrency group: {bad_group}"
+            );
+        }
+
+        for ok_group in [
+            "${{ github.workflow }}-${{ github.ref }}",
+            "${{ format('{0}-{1}', github.workflow, github.ref) }}",
+            "${{ github.event.pull_request.number }}",
+        ] {
+            let yaml = REVIEW.replace(
+                "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
+                ok_group,
+            );
+            assert!(
+                run(&[("review.yml", &yaml)]).is_empty(),
+                "expected acceptance for concurrency group: {ok_group}"
+            );
+        }
+
+        let inline_concurrency = REVIEW.replace(
+            "concurrency:\n  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}\n  cancel-in-progress: true",
+            "concurrency: { group: '${{ github.workflow }}-${{ github.ref }}', cancel-in-progress: true }",
+        );
+        assert!(run(&[("review.yml", &inline_concurrency)]).is_empty());
+    }
+
+    #[test]
+    fn parses_sibling_and_reordered_keys_in_inline_flow_mappings() {
+        for inline in [
+            "  pull_request: {types: [opened, ready_for_review, reopened, synchronize], branches: ['**']}",
+            "  pull_request: {branches: ['**'], types: [opened, ready_for_review, reopened, synchronize]}",
+            "  pull_request: {branches: ['main, release'], types: ['opened', \"ready_for_review\", reopened, synchronize]}",
+            "  pull_request: {\n    branches: ['**'],\n    types: [opened, ready_for_review, reopened, synchronize]\n  }",
+        ] {
+            let yaml = REVIEW.replace(
+                "  pull_request:\n    types: [opened, ready_for_review, reopened, synchronize]",
+                inline,
+            );
+            assert!(
+                run(&[("review.yml", &yaml)]).is_empty(),
+                "expected acceptance for inline pull_request mapping: {inline}"
+            );
+        }
+
+        for invalid in [
+            "  pull_request: {branches: ['**'], types: [opened, reopened, synchronize]}",
+            "  pull_request: {branches: ['**']}",
+            "  pull_request: {types: [opened, ready_for_review, reopened, synchronize]",
+        ] {
+            let yaml = REVIEW.replace(
+                "  pull_request:\n    types: [opened, ready_for_review, reopened, synchronize]",
+                invalid,
+            );
+            assert_eq!(
+                run(&[("review.yml", &yaml)]).len(),
+                1,
+                "expected rejection for inline pull_request mapping: {invalid}"
+            );
+        }
+
+        let inline_with = REVIEW.replace(
+            "        with:\n          persist-credentials: false",
+            "        with: { fetch-depth: 0, persist-credentials: 'false' }",
+        );
+        assert!(run(&[("review.yml", &inline_with)]).is_empty());
     }
 
     #[test]
