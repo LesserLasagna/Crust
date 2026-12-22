@@ -45,9 +45,15 @@ fn command_row(ui: &mut egui::Ui, entry: &OmniEntry, selected: bool, width: f32)
 
 impl PaintApp {
     /// Runs an Omni Bar command through the same dispatch path as its shortcut or menu entry.
+    ///
+    /// `Paste` follows the `Edit -> Paste` menu path: the keyboard path on `wasm32`
+    /// skips a paste already delivered by the browser `paste` event of that same
+    /// key press, which never applies to a palette command.
     fn run_omni_command(&mut self, command: OmniCommand) {
         match command {
-            OmniCommand::Shortcut(shortcut) => self.dispatch_shortcut(shortcut),
+            OmniCommand::Shortcut(shortcut) if shortcut != ShortcutCommand::Paste => {
+                self.dispatch_shortcut(shortcut);
+            }
             other => self.state.run_omni_command(other),
         }
     }
@@ -69,8 +75,7 @@ impl PaintApp {
             return;
         };
         let mut query = draft.query.clone();
-        let selected = draft.selected;
-        let matches = omni_matches(&query);
+        let mut selected = draft.selected;
         let viewport = ctx.content_rect();
         let width = (viewport.width() - 48.0).clamp(220.0, 420.0);
         let list_height = (viewport.height() - 220.0).clamp(96.0, 300.0);
@@ -95,6 +100,11 @@ impl PaintApp {
                 if !field.has_focus() {
                     field.request_focus();
                 }
+                let edited = field.changed();
+                if edited {
+                    selected = 0;
+                }
+                let matches = omni_matches(&query);
                 ui.add_space(6.0);
                 if matches.is_empty() {
                     ui.label(mono("No matching commands", 11.0, theme::TEXT_SECONDARY));
@@ -105,7 +115,7 @@ impl PaintApp {
                         for (index, entry) in matches.iter().enumerate() {
                             let is_selected = index == selected;
                             let row = command_row(ui, entry, is_selected, width);
-                            if is_selected && (up || down) {
+                            if is_selected && (up || down || edited) {
                                 row.scroll_to_me(None);
                             }
                             if row.clicked() {

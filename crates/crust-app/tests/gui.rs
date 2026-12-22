@@ -890,6 +890,24 @@ fn omni_bar_opens_with_ctrl_k_filters_navigates_and_executes_with_enter() {
 fn omni_bar_dismisses_with_escape_or_outside_click_and_runs_clicked_rows() {
     let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
 
+    // Ctrl+K is ignored while a text input (Place Text) has focus, and Ctrl+Shift+K never opens it.
+    harness.key_press(Key::T);
+    harness.run();
+    click_canvas(&mut harness);
+    harness.event(Event::Text("Hi".to_owned()));
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run();
+    assert!(harness.query_by_label("COMMAND PALETTE").is_none());
+    harness.get_by_label("Place Text");
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.key_press(Key::B);
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::K);
+    harness.run();
+    assert!(harness.query_by_label("COMMAND PALETTE").is_none());
+
     // Escape closes without running the highlighted command.
     harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
     harness.run();

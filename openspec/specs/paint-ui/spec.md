@@ -431,8 +431,8 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 
 #### Scenario: Typing fuzzy-filters commands and Up/Down/Enter execute the highlighted command
 - GIVEN an open Omni Bar
-- WHEN the user types a case-insensitive query whose characters appear in order in a command's category or label (for example `flip h` or `rot`), moves the highlight with `Up` / `Down` (wrapping at both ends), and presses `Enter` or clicks a row
-- THEN only matching commands remain, ranked with contiguous and earlier matches first and the highlight reset to the best match after each query edit, and the highlighted command runs exactly once after the Omni Bar closes (a command that opens another modal such as `Settings` replaces the Omni Bar), while `Enter` with no matches leaves the Omni Bar open and the document unchanged
+- WHEN the user types a case-insensitive query whose characters appear in order in a command's label or its `Category: Label` row title (for example `flip h`, `rot`, or `tool: pen`), moves the highlight with `Up` / `Down` (wrapping at both ends), and presses `Enter` or clicks a row
+- THEN only matching commands remain, ranked with contiguous and earlier label matches first and the highlight reset to the best match after each query edit, and the highlighted command runs exactly once after the Omni Bar closes (a command that opens another modal such as `Settings` replaces the Omni Bar), while `Enter` with no matches leaves the Omni Bar open and the document unchanged
 
 #### Scenario: Escape or clicking outside dismisses the Omni Bar without side effects
 - GIVEN an open Omni Bar with any query and highlight

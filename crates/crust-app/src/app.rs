@@ -337,7 +337,8 @@ impl PaintApp {
             return Some(ShortcutCommand::OpenSettings);
         }
         if !text_edit_focused
-            && (Self::ctrl_key_pressed(i, egui::Key::K)
+            && !i.modifiers.alt
+            && ((!shift && Self::ctrl_key_pressed(i, egui::Key::K))
                 || (shift && Self::ctrl_key_pressed(i, egui::Key::P)))
         {
             return Some(ShortcutCommand::OpenOmniBar);
