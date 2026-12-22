@@ -13,7 +13,7 @@ use crate::preferences::{
 use crate::state::{ActiveModal, SettingsDraft, SettingsSection, tool_label};
 use crate::theme;
 
-const COMMAND_SHORTCUT_REFERENCE: [(&str, &str); 9] = [
+const COMMAND_SHORTCUT_REFERENCE: [(&str, &str); 10] = [
     ("Ctrl+N / Ctrl+O", "New / Open PNG"),
     ("Ctrl+S / Ctrl+Shift+S", "Save / Save As"),
     ("Ctrl+Z", "Undo"),
@@ -22,6 +22,7 @@ const COMMAND_SHORTCUT_REFERENCE: [(&str, &str); 9] = [
     ("Ctrl+= / - / 0", "Zoom In / Out / 100%"),
     ("Ctrl+G", "Toggle Pixel Grid"),
     ("Ctrl+,", "Open Settings"),
+    ("Ctrl+K / Ctrl+Shift+P", "Command Palette"),
     ("[ / ] / Esc", "Brush Size / Close Modal"),
 ];
 

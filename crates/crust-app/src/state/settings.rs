@@ -307,13 +307,7 @@ impl PaintAppState {
         }
         self.pending_after_save = None;
         self.pending_dropped_file = None;
-        self.cancel_canvas_resize();
-        if matches!(
-            self.drag.take(),
-            Some(super::DragState::Shape { .. } | super::DragState::SelectMarquee { .. })
-        ) {
-            self.texture_dirty = true;
-        }
+        self.cancel_drag_previews();
         let draft = SettingsDraft::from_preferences(&self.preferences, SettingsSection::Canvas);
         self.modal = ActiveModal::Settings(draft);
     }

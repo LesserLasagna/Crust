@@ -174,6 +174,11 @@ pub(crate) enum PendingAction {
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
+pub(crate) use omni_bar::{OmniBarDraft, OmniCommand, OmniEntry, omni_matches};
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
 pub(crate) use persistence::WebFileIntent;
 #[expect(
     clippy::redundant_pub_crate,
@@ -253,6 +258,8 @@ pub(crate) enum ActiveModal {
     CheckUpdates,
     /// Application settings and persistent user preferences dialog (`Ctrl+,`).
     Settings(SettingsDraft),
+    /// Omni Bar command palette overlay (`Ctrl+K` / `Ctrl+Shift+P`).
+    OmniBar(OmniBarDraft),
 }
 
 /// Semantic commands triggered by keyboard shortcuts.
@@ -290,6 +297,8 @@ pub(crate) enum ShortcutCommand {
     TogglePixelGrid,
     /// Open the application Settings modal (`Ctrl+,`).
     OpenSettings,
+    /// Open the Omni Bar command palette (`Ctrl+K` / `Ctrl+Shift+P`).
+    OpenOmniBar,
     /// Cut the active selection to the in-app clipboard.
     Cut,
     /// Copy the active selection to the in-app clipboard.
@@ -937,6 +946,19 @@ impl PaintAppState {
         }
     }
 
+    /// Cancels any active canvas-resize or pointer drag (discarding live shape and
+    /// marquee previews) before an overlay opens, leaving open text drafts and
+    /// floating selections untouched.
+    pub(crate) const fn cancel_drag_previews(&mut self) {
+        self.cancel_canvas_resize();
+        if matches!(
+            self.drag.take(),
+            Some(DragState::Shape { .. } | DragState::SelectMarquee { .. })
+        ) {
+            self.texture_dirty = true;
+        }
+    }
+
     /// Cancels an active resize drag, an open text entry, any active drag, or
     /// cancels/restores an active selection on `Escape`.
     pub(crate) fn cancel_selection_or_drag(&mut self) {
@@ -1269,7 +1291,11 @@ impl PaintAppState {
     pub(crate) fn handle_shortcut(&mut self, cmd: ShortcutCommand) {
         if self.modal != ActiveModal::None {
             if matches!(cmd, ShortcutCommand::CancelOrCloseModal) {
-                self.close_modal();
+                if matches!(self.modal, ActiveModal::OmniBar(_)) {
+                    self.close_omni_bar();
+                } else {
+                    self.close_modal();
+                }
             }
             return;
         }
@@ -1299,6 +1325,7 @@ impl PaintAppState {
             ShortcutCommand::ResetZoom => self.reset_zoom(),
             ShortcutCommand::TogglePixelGrid => self.toggle_pixel_grid(),
             ShortcutCommand::OpenSettings => self.open_settings_modal(),
+            ShortcutCommand::OpenOmniBar => self.open_omni_bar(),
             ShortcutCommand::Cut => self.cut_selection(),
             ShortcutCommand::Copy => self.copy_selection(),
             ShortcutCommand::Paste => self.paste_selection(),
@@ -1315,6 +1342,7 @@ impl PaintAppState {
 mod clipboard;
 mod constrain;
 mod formatting;
+mod omni_bar;
 mod persistence;
 mod pixel_grid;
 mod resize;
