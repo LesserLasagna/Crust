@@ -20,6 +20,7 @@ use crate::web_io::{WebIoBridge, WebIoEvent};
 
 mod chrome;
 mod help;
+mod omni_bar;
 mod pixel_grid;
 mod pixel_icons;
 mod resize_handles;
@@ -60,6 +61,7 @@ enum OpenModalKind {
     About,
     CheckUpdates,
     Settings,
+    OmniBar,
 }
 
 const fn modal_kind(modal: &ActiveModal) -> OpenModalKind {
@@ -73,6 +75,7 @@ const fn modal_kind(modal: &ActiveModal) -> OpenModalKind {
         ActiveModal::About => OpenModalKind::About,
         ActiveModal::CheckUpdates => OpenModalKind::CheckUpdates,
         ActiveModal::Settings(_) => OpenModalKind::Settings,
+        ActiveModal::OmniBar(_) => OpenModalKind::OmniBar,
     }
 }
 
@@ -333,6 +336,12 @@ impl PaintApp {
         if !text_edit_focused && Self::ctrl_key_pressed(i, egui::Key::Comma) {
             return Some(ShortcutCommand::OpenSettings);
         }
+        if !text_edit_focused
+            && (Self::ctrl_key_pressed(i, egui::Key::K)
+                || (shift && Self::ctrl_key_pressed(i, egui::Key::P)))
+        {
+            return Some(ShortcutCommand::OpenOmniBar);
+        }
         if text_focus {
             if self.state.text_entry.is_some() && ctrl && i.key_pressed(egui::Key::S) {
                 return Some(if shift {
@@ -410,23 +419,29 @@ impl PaintApp {
         let cmd = ctx.input(|i| self.shortcut_from_input(i, text_focus, text_edit_focused));
 
         if let Some(command) = cmd {
-            #[cfg(not(target_arch = "wasm32"))]
-            self.state.handle_shortcut(command);
-            #[cfg(target_arch = "wasm32")]
-            if self.state.modal == ActiveModal::None {
-                match command {
-                    ShortcutCommand::Save => self.trigger_save(),
-                    ShortcutCommand::SaveAs => self.trigger_save_as(),
-                    ShortcutCommand::Paste => {
-                        if !self.web_clipboard.take_shortcut_paste_handled() {
-                            self.state.handle_shortcut(command);
-                        }
+            self.dispatch_shortcut(command);
+        }
+    }
+
+    /// Runs `command` through the platform dispatch path shared by keyboard
+    /// shortcuts and the Omni Bar (browser save and paste bridges on `wasm32`).
+    fn dispatch_shortcut(&mut self, command: ShortcutCommand) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.state.handle_shortcut(command);
+        #[cfg(target_arch = "wasm32")]
+        if self.state.modal == ActiveModal::None {
+            match command {
+                ShortcutCommand::Save => self.trigger_save(),
+                ShortcutCommand::SaveAs => self.trigger_save_as(),
+                ShortcutCommand::Paste => {
+                    if !self.web_clipboard.take_shortcut_paste_handled() {
+                        self.state.handle_shortcut(command);
                     }
-                    _ => self.state.handle_shortcut(command),
                 }
-            } else {
-                self.state.handle_shortcut(command);
+                _ => self.state.handle_shortcut(command),
             }
+        } else {
+            self.state.handle_shortcut(command);
         }
     }
 
@@ -729,6 +744,11 @@ impl PaintApp {
             let mut show_grid = self.state.show_pixel_grid;
             if ui.checkbox(&mut show_grid, "Pixel Grid (Ctrl+G)").changed() {
                 self.state.toggle_pixel_grid();
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Command Palette... (Ctrl+K)").clicked() {
+                self.state.open_omni_bar();
                 ui.close();
             }
         });
@@ -1105,7 +1125,7 @@ impl PaintApp {
             ActiveModal::Settings(_) => {
                 return self.ui_settings_modal_body(ui, just_opened);
             }
-            ActiveModal::None => {}
+            ActiveModal::None | ActiveModal::OmniBar(_) => {}
         }
         false
     }
@@ -1196,7 +1216,7 @@ impl PaintApp {
                 }
                 ActiveModal::Settings(_) => self.state.confirm_settings(),
                 ActiveModal::About | ActiveModal::CheckUpdates => self.state.close_modal(),
-                ActiveModal::None => {}
+                ActiveModal::None | ActiveModal::OmniBar(_) => {}
             },
         }
     }
@@ -1209,12 +1229,16 @@ impl PaintApp {
         }
         let just_opened = self.last_modal_kind != kind;
         self.last_modal_kind = kind;
+        if kind == OpenModalKind::OmniBar {
+            self.ui_omni_bar(ctx, just_opened);
+            return;
+        }
 
         let enter_pressed = !just_opened && ctx.input(|i| i.key_pressed(egui::Key::Enter));
         let mut outcome = ModalOutcome::None;
 
         let title = match &self.state.modal {
-            ActiveModal::None => return,
+            ActiveModal::None | ActiveModal::OmniBar(_) => return,
             ActiveModal::ConfirmUnsaved { .. } => "Unsaved Changes",
             ActiveModal::NewCanvas { .. } => "New Canvas",
             ActiveModal::ResizeCanvas { .. } => "Resize Canvas",

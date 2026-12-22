@@ -293,6 +293,19 @@ impl PaintAppState {
         self.preferences = clean;
     }
 
+    /// Cancels any active canvas-resize or pointer drag (discarding live shape and
+    /// marquee previews) before an overlay opens, leaving open text drafts and
+    /// floating selections untouched.
+    pub(super) const fn cancel_drag_previews(&mut self) {
+        self.cancel_canvas_resize();
+        if matches!(
+            self.drag.take(),
+            Some(super::DragState::Shape { .. } | super::DragState::SelectMarquee { .. })
+        ) {
+            self.texture_dirty = true;
+        }
+    }
+
     /// Opens the `Settings...` modal dialog when no document modal is active,
     /// cancelling any active resize or stroke drag cleanly without disturbing
     /// open text drafts or floating selections.
@@ -307,13 +320,7 @@ impl PaintAppState {
         }
         self.pending_after_save = None;
         self.pending_dropped_file = None;
-        self.cancel_canvas_resize();
-        if matches!(
-            self.drag.take(),
-            Some(super::DragState::Shape { .. } | super::DragState::SelectMarquee { .. })
-        ) {
-            self.texture_dirty = true;
-        }
+        self.cancel_drag_previews();
         let draft = SettingsDraft::from_preferences(&self.preferences, SettingsSection::Canvas);
         self.modal = ActiveModal::Settings(draft);
     }

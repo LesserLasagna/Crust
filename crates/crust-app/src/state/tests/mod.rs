@@ -5,6 +5,7 @@ use crust_core::{Canvas, Color, Point, Tool};
 
 mod clipboard;
 mod constrain;
+mod omni_bar;
 mod pixel_grid;
 mod resize;
 mod settings;

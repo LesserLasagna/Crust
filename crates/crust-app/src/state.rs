@@ -174,6 +174,11 @@ pub(crate) enum PendingAction {
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
+pub(crate) use omni_bar::{OmniBarDraft, OmniCommand, OmniEntry, omni_matches};
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
 pub(crate) use persistence::WebFileIntent;
 #[expect(
     clippy::redundant_pub_crate,
@@ -253,6 +258,8 @@ pub(crate) enum ActiveModal {
     CheckUpdates,
     /// Application settings and persistent user preferences dialog (`Ctrl+,`).
     Settings(SettingsDraft),
+    /// Omni Bar command palette overlay (`Ctrl+K` / `Ctrl+Shift+P`).
+    OmniBar(OmniBarDraft),
 }
 
 /// Semantic commands triggered by keyboard shortcuts.
@@ -290,6 +297,8 @@ pub(crate) enum ShortcutCommand {
     TogglePixelGrid,
     /// Open the application Settings modal (`Ctrl+,`).
     OpenSettings,
+    /// Open the Omni Bar command palette (`Ctrl+K` / `Ctrl+Shift+P`).
+    OpenOmniBar,
     /// Cut the active selection to the in-app clipboard.
     Cut,
     /// Copy the active selection to the in-app clipboard.
@@ -1299,6 +1308,7 @@ impl PaintAppState {
             ShortcutCommand::ResetZoom => self.reset_zoom(),
             ShortcutCommand::TogglePixelGrid => self.toggle_pixel_grid(),
             ShortcutCommand::OpenSettings => self.open_settings_modal(),
+            ShortcutCommand::OpenOmniBar => self.open_omni_bar(),
             ShortcutCommand::Cut => self.cut_selection(),
             ShortcutCommand::Copy => self.copy_selection(),
             ShortcutCommand::Paste => self.paste_selection(),
@@ -1315,6 +1325,7 @@ impl PaintAppState {
 mod clipboard;
 mod constrain;
 mod formatting;
+mod omni_bar;
 mod persistence;
 mod pixel_grid;
 mod resize;

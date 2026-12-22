@@ -836,3 +836,97 @@ fn settings_modal_blocks_background_sidebar_tool_clicks() {
     harness.run();
     harness.get_by_label_contains("Pencil (1 px)");
 }
+
+#[test]
+fn omni_bar_opens_with_ctrl_k_filters_navigates_and_executes_with_enter() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run();
+    // The search input owns keyboard focus and every command is listed.
+    assert!(harness.get_by_label("COMMAND PALETTE").is_focused());
+    harness.get_by_label("Tool: Pencil");
+    harness.get_by_label("App: Settings...");
+
+    // Canvas shortcuts are suppressed: typing "e" filters instead of selecting Eraser.
+    harness.get_by_label("COMMAND PALETTE").type_text("eraser");
+    harness.run();
+    harness.get_by_label("Tool: Eraser");
+    assert!(harness.query_by_label("Tool: Pencil").is_none());
+    harness.get_by_label_contains("Pencil (1 px)");
+
+    // Enter runs the highlighted command once and closes the palette.
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(harness.query_by_label("COMMAND PALETTE").is_none());
+    harness.get_by_label_contains("Eraser (1 px)");
+
+    // Ctrl+Shift+P opens it too; Down moves to the second "zoom" match (Zoom Out).
+    harness.key_press_modifiers(Modifiers::COMMAND | Modifiers::SHIFT, Key::P);
+    harness.run();
+    harness.get_by_label("COMMAND PALETTE").type_text("zoom");
+    harness.run();
+    harness.key_press(Key::ArrowDown);
+    harness.run();
+    assert!(harness.get_by_label("COMMAND PALETTE").is_focused());
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(harness.query_by_label("COMMAND PALETTE").is_none());
+    harness.get_by_label_contains("· 50% ·");
+
+    // A command that opens another modal replaces the palette.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run();
+    harness
+        .get_by_label("COMMAND PALETTE")
+        .type_text("settings");
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    assert!(harness.query_by_label("COMMAND PALETTE").is_none());
+    harness.get_by_label("Settings");
+}
+
+#[test]
+fn omni_bar_dismisses_with_escape_or_outside_click_and_runs_clicked_rows() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    // Escape closes without running the highlighted command.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run();
+    harness.get_by_label("COMMAND PALETTE").type_text("fill");
+    harness.run();
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("COMMAND PALETTE").is_none());
+    harness.get_by_label_contains("Pencil (1 px)");
+
+    // Enter with no matches keeps the palette open and the document untouched.
+    harness.get_by_label("View").click();
+    harness.run();
+    harness.get_by_label("Command Palette... (Ctrl+K)").click();
+    harness.run();
+    harness.get_by_label("COMMAND PALETTE").type_text("zzzz");
+    harness.run();
+    harness.get_by_label("No matching commands");
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_label("No matching commands");
+    assert!(harness.get_by_label("COMMAND PALETTE").is_focused());
+
+    // Background sidebar tools are disabled; clicking outside only dismisses.
+    harness.get_by_label("Fill").click();
+    harness.run();
+    assert!(harness.query_by_label("COMMAND PALETTE").is_none());
+    harness.get_by_label_contains("Pencil (1 px)");
+    harness.get_by_label("Saved");
+
+    // Clicking a row executes it.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run();
+    harness.get_by_label("COMMAND PALETTE").type_text("clear");
+    harness.run();
+    harness.get_by_label("Edit: Clear Canvas").click();
+    harness.run();
+    assert!(harness.query_by_label("COMMAND PALETTE").is_none());
+    harness.get_by_label("◆ modified");
+}
