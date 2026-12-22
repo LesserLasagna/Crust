@@ -1086,3 +1086,22 @@ fn headless_retry_activation_with_enter_keeps_check_updates_open() {
         app.update_rx = None;
     }
 }
+
+#[test]
+fn headless_window_title_syncs_version_dirty_state_and_filename() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    let version = crust_core::version::release_version();
+    assert_eq!(app.last_title, format!("Untitled - Crust v{version}"));
+    assert_eq!(crate::default_window_title(), app.last_title);
+
+    app.state
+        .begin_stroke(Point::new(2, 2), PointerButton::Primary);
+    app.state.end_stroke();
+    let _ = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
+    assert_eq!(app.last_title, format!("Untitled* - Crust v{version}"));
+
+    app.state.active_path = Some(std::path::PathBuf::from("hero.png"));
+    let _ = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
+    assert_eq!(app.last_title, format!("hero.png* - Crust v{version}"));
+}

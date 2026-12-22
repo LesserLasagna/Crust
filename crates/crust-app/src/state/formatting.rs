@@ -61,11 +61,10 @@ impl PaintAppState {
         )
     }
 
-    /// Formats the native window title including document name and dirty marker.
+    /// Formats the window and page title including document name, dirty marker, and version.
     #[must_use]
     pub(crate) fn window_title(&self) -> String {
         let doc = self.document_name();
-        let dirty = if self.canvas.is_dirty() { "*" } else { "" };
-        format!("{doc}{dirty} - Crust")
+        crust_core::version::format_window_title(&doc, self.canvas.is_dirty())
     }
 }

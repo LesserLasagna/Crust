@@ -218,9 +218,14 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - THEN the buffer equals the clone's pixels while the original canvas pixels and `is_dirty()` remain unchanged
 
 ### Requirement: Shared Release Version Resolution
-`crust-core` SHALL export `crust_core::version::release_version()` returning build-time `CRUST_RELEASE_TAG` (trimmed, stripped of one leading `v`/`V`) or falling back to `CARGO_PKG_VERSION`, with a `build.rs` `rerun-if-env-changed=CRUST_RELEASE_TAG` directive so release builds never reuse a stale cached version.
+`crust-core` SHALL export `crust_core::version::release_version()` returning build-time `CRUST_RELEASE_TAG` (trimmed, stripped of one leading `v`/`V`) or falling back to `CARGO_PKG_VERSION` (with `build.rs` `rerun-if-env-changed=CRUST_RELEASE_TAG`), plus canonical title formatting helpers `format_window_title(document_name, is_dirty)` and `format_window_title_with_version(document_name, is_dirty, version)` producing `<doc>[*] - Crust v<version>`.
 
 #### Scenario: Release tag normalization and fallback
 - GIVEN raw release tag strings with leading `v`, leading `V`, surrounding whitespace, empty strings, or unset `CRUST_RELEASE_TAG`
 - WHEN `crust_core::version` resolves the version string
 - THEN a single leading `v`/`V` is stripped after trimming, and blank or unset values fall back to `CARGO_PKG_VERSION`
+
+#### Scenario: Canonical versioned window title formatting
+- GIVEN a document name (`Untitled` or `sprite.png`), a clean or dirty flag, and a canonical or `v`-prefixed version string
+- WHEN `format_window_title` or `format_window_title_with_version` formats the title
+- THEN it returns `<document_name> - Crust v<normalized_version>` when clean and `<document_name>* - Crust v<normalized_version>` when dirty, never duplicating the `v` prefix

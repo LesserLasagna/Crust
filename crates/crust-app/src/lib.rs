@@ -22,3 +22,9 @@ mod web_clipboard;
 mod web_io;
 
 pub use app::PaintApp;
+
+/// Returns the default initial window and browser page title (`"Untitled - Crust v<version>"`).
+#[must_use]
+pub fn default_window_title() -> String {
+    crust_core::version::format_window_title("Untitled", false)
+}

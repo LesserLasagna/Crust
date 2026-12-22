@@ -120,12 +120,17 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 - THEN resting inner controls and panel dividers draw `1px` hairlines in `#3a415c` while hover, focus, active selection, canvas, and modal borders highlight clearly
 
 ### Requirement: Terse Middle-Dot Status Bar and Glyph-With-Word State
-`PaintAppState::status_bar_summary` SHALL format factual status segments separated by ` · ` and pair a glyph with a word (`◆ modified` when dirty, `✔ clean` when unmodified) while `window_title()` retains the `*` dirty indicator.
+`PaintAppState::status_bar_summary` SHALL format factual status segments separated by ` · ` and pair a glyph with a word (`◆ modified` when dirty, `✔ clean` when unmodified) while `window_title()` formats `<document>[*] - Crust v<release_version>` using `crust_core::version`. Both the native desktop viewport title and the WebAssembly browser page `<title>` (`document.title`) SHALL stay synchronized with `window_title()`.
 
-#### Scenario: Clean and dirty status bar formatting
-- GIVEN a `PaintAppState` with a clean canvas and after a brush edit
+#### Scenario: Clean and dirty status bar and versioned window title formatting
+- GIVEN a `PaintAppState` with a clean canvas and after a brush edit or file rename
 - WHEN `status_bar_summary()` and `window_title()` are evaluated
-- THEN `status_bar_summary()` joins cursor, size, tool, zoom, path, and `✔ clean` (or `◆ modified` when dirty) with ` · `, and `window_title()` appends `*` only when dirty
+- THEN `status_bar_summary()` joins cursor, size, tool, zoom, path, and `✔ clean` (or `◆ modified` when dirty) with ` · `, and `window_title()` returns `<document> - Crust v<release_version>` when clean and `<document>* - Crust v<release_version>` when dirty
+
+#### Scenario: Native desktop initial title and WebAssembly document title stay synchronized
+- GIVEN a desktop launch (`native_options()`) or WebAssembly startup (`start_crust`) and subsequent canvas edits or document renames
+- WHEN the application initializes and `PaintApp` updates its viewport title
+- THEN the initial desktop window title, staged `index.html` `<title>`, and live WebAssembly `document.title` all display `Untitled - Crust v<release_version>` on boot and update immediately when the document name or dirty `*` state changes, matching `crust-cli --version`, `GET /v1/meta`, and `crust-mcp`
 
 ### Requirement: Unsaved Changes Confirmation Guard
 `crust-app` SHALL protect unsaved canvas edits when triggering `New` (`File -> New...`, `Ctrl+N`), `Open` (`File -> Open...`, `Ctrl+O`), or `Quit` (`File -> Quit` or window close request) while `canvas.is_dirty()` is `true`, opening `ActiveModal::ConfirmUnsaved` with **Save**, **Discard**, and **Cancel** actions.

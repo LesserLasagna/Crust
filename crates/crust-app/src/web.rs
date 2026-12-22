@@ -28,6 +28,7 @@ pub async fn start_crust(canvas_id: &str) -> Result<(), wasm_bindgen::JsValue> {
     let canvas: web_sys::HtmlCanvasElement = element.dyn_into().map_err(|_| {
         wasm_bindgen::JsValue::from_str("canvas_id element is not an HTML <canvas>")
     })?;
+    document.set_title(&crate::default_window_title());
 
     eframe::WebRunner::new()
         .start(
