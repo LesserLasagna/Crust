@@ -21,8 +21,7 @@ pub const MIN_PIXEL_GRID_ZOOM: f32 = 2.0;
 pub const MAX_PIXEL_GRID_ZOOM: f32 = 16.0;
 /// Default pixel-grid zoom visibility threshold (`400%`).
 pub const DEFAULT_PIXEL_GRID_ZOOM: f32 = 4.0;
-/// Maximum preferences payload size read from disk (`64 KiB`).
-#[cfg(not(target_arch = "wasm32"))]
+/// Maximum preferences payload size read from storage (`64 KiB`).
 const MAX_PREFERENCES_BYTES: u64 = 64 * 1024;
 
 /// Density mode for workspace chrome controls and tool tiles.
@@ -204,7 +203,7 @@ impl UserPreferences {
                 );
                 #[expect(
                     clippy::cast_possible_truncation,
-                    reason = "clamped strictly inside [2.0, 16.0] where f32 precision is exact"
+                    reason = "clamped strictly inside [2.0, 16.0] so narrowing f64 to f32 stays finite and in range"
                 )]
                 let zoom_f32 = clamped as f32;
                 prefs.pixel_grid_min_zoom = zoom_f32;
@@ -434,6 +433,7 @@ pub fn load_user_preferences() -> UserPreferences {
     #[cfg(target_arch = "wasm32")]
     {
         web_storage::read_preferences_json()
+            .filter(|raw| raw.len() as u64 <= MAX_PREFERENCES_BYTES)
             .as_deref()
             .map_or_else(UserPreferences::default, UserPreferences::from_json_str)
     }

@@ -327,15 +327,33 @@ mod tests {
         assert!(budgeted.retained_bytes() <= 32);
 
         // Oversized pre-edit snapshot breaks the history chain instead of letting
-        // undo jump over unrecorded edits to an older small canvas.
+        // undo/redo jump over unrecorded edits to an older small canvas.
         let mut chain = History::with_byte_budget(10, 32);
         let mut doc = Canvas::new(2, 2, Color::WHITE).unwrap(); // 16 bytes
         chain.push(&doc);
         doc.resize(4, 4, Color::RED).unwrap(); // 64 bytes (> 32 budget)
         assert_eq!(chain.undo_len(), 1);
-        chain.push(&doc); // pre-stroke 64-byte snapshot cannot be retained
+        // Undo when current doc exceeds budget clears redo_stack instead of keeping stale redo.
+        assert!(chain.undo(&mut doc));
+        assert_eq!(chain.redo_len(), 0);
+        assert_eq!((doc.width(), doc.height()), (2, 2));
+
+        // Push when pre-edit doc exceeds budget clears undo_stack.
+        chain.push(&doc);
+        doc.resize(4, 4, Color::BLUE).unwrap();
+        chain.push(&doc);
         assert_eq!(chain.undo_len(), 0);
         assert!(!chain.undo(&mut doc));
+
+        // Redo when current doc exceeds budget clears undo_stack.
+        let mut redo_chain = History::with_byte_budget(10, 32);
+        let mut small_doc = Canvas::new(2, 2, Color::WHITE).unwrap();
+        history_push_color(&mut redo_chain, &mut small_doc, Color::RED);
+        assert!(redo_chain.undo(&mut small_doc));
+        assert_eq!(redo_chain.redo_len(), 1);
+        small_doc.resize(4, 4, Color::GREEN).unwrap(); // 64 bytes (> 32 budget)
+        assert!(redo_chain.redo(&mut small_doc));
+        assert_eq!(redo_chain.undo_len(), 0);
     }
 
     fn history_push_color(history: &mut History, canvas: &mut Canvas, color: Color) {

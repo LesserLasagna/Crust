@@ -1,7 +1,9 @@
 # Sentry project runbook
 
-Crust reports errors to Sentry only from a process that opted in: one whose
-environment sets `CRUST_TELEMETRY=1` and a valid `CRUST_SENTRY_DSN`. This
+Crust reports errors to Sentry only from a desktop process that opted in: one
+with `CRUST_TELEMETRY=1` (or persisted Settings `Privacy & Telemetry` opt-in
+when `CRUST_TELEMETRY` is unset) and a valid `CRUST_SENTRY_DSN`. Explicit
+`CRUST_TELEMETRY=0` always overrides saved consent. This
 runbook creates the project, hands out the DSN, and proves with one test event
 that the project matches [privacy](../../PRIVACY.md). Creating the project
 needs Sentry organization access; nothing in this repository does it for you.
@@ -80,9 +82,9 @@ In Sentry, open the new issue **application failure** and check the event:
 
 Then check **Releases > crust@<version>**: one session, ended, with one error.
 
-Finally confirm the default stays off: start Crust again without
-`CRUST_TELEMETRY` (or with `CRUST_TELEMETRY=0`) and the DSN still set, repeat
-the failed open, and check that no new event arrives.
+Finally confirm the default stays off: start Crust again with `CRUST_TELEMETRY=0`
+(or with `CRUST_TELEMETRY` unset and Settings `Privacy & Telemetry` opt-in off)
+and the DSN still set, repeat the failed open, and check that no new event arrives.
 
 `opted_in_failure_reaches_sentry_with_release_and_operation_only` in
 `crates/crust-app/tests/telemetry.rs` makes the same checks against a local

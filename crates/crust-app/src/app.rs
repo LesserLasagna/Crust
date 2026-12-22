@@ -1248,6 +1248,8 @@ impl PaintApp {
             theme::apply_forge_theme(&ctx);
             self.theme_applied = true;
         }
+        self.state
+            .set_max_texture_side(ctx.input(|i| u32::try_from(i.max_texture_side).ok()));
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref bridge) = self.api_bridge {
             bridge.drain(&mut self.state);
@@ -1268,8 +1270,6 @@ impl PaintApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.pump_update_check();
-        self.state
-            .set_max_texture_side(ctx.input(|i| u32::try_from(i.max_texture_side).ok()));
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
         self.ui_menu_bar(ui);

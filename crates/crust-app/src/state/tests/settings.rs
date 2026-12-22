@@ -52,6 +52,10 @@ fn settings_validation_rejects_bad_fields_and_reset_defaults_restores_draft() {
             as fn(&mut super::super::SettingsDraft),
         |d| d.height_text = "20000".to_owned(),
         |d| d.width_text = "16384".to_owned(),
+        |d| {
+            d.width_text = "8000".to_owned();
+            d.height_text = "8000".to_owned();
+        },
         |d| d.background_hex_text = "not-a-color".to_owned(),
         |d| d.brush_size_text = "0".to_owned(),
         |d| d.brush_size_text = "65".to_owned(),

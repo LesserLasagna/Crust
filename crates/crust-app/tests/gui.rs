@@ -763,15 +763,26 @@ fn settings_modal_opens_with_ctrl_comma_validates_switches_tabs_and_saves() {
     harness.get_by_label_contains("Pencil (4 px)");
     harness.get_by_label("Saved settings");
 
-    // Open via Edit -> Settings... and close with Escape without mutating state.
+    // Open via Edit -> Settings... and close with Cancel button without mutating state.
     harness.get_by_label("Edit").click();
     harness.run();
     harness.get_by_label("Settings... (Ctrl+,)").click();
     harness.run();
     harness.get_by_label("Settings");
-    harness.key_press(Key::Escape);
+    harness.get_by_label("Cancel").click();
     harness.run();
     assert!(harness.query_by_label("Settings").is_none());
+
+    // Ctrl+, is ignored while a text field has focus (Place Text overlay).
+    harness.get_by_label("Text").click();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    harness.run();
+    harness.get_by_label("Settings");
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.get_by_label("Pencil").click();
+    harness.run();
 
     // Ctrl+, works even when the top-bar Saved button has keyboard focus.
     harness.get_by_label("Saved").focus();

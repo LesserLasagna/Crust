@@ -136,8 +136,11 @@ fn render_history_section(
         ));
     });
     ui.add_space(4.0);
+    let total = undo_len.saturating_add(redo_len);
     ui.label(mono(
-        format!("Current session: Undo {undo_len}/{max_snapshots} · Redo {redo_len}"),
+        format!(
+            "Current session: Undo {undo_len} · Redo {redo_len} · Total {total}/{max_snapshots}"
+        ),
         11.0,
         theme::TEXT_SECONDARY,
     ));

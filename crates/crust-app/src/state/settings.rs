@@ -7,6 +7,7 @@ use crust_core::Canvas;
 
 use super::resize::parse_bounded_dimensions;
 use super::{ActiveModal, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, PaintAppState};
+use crate::clipboard::MAX_CANVAS_RGBA_BYTES;
 use crate::preferences::{
     ChromeDensity, MAX_HISTORY_LIMIT, MAX_PIXEL_GRID_ZOOM, MIN_HISTORY_LIMIT, MIN_PIXEL_GRID_ZOOM,
     UserPreferences, format_hex_rgb, parse_hex_rgb,
@@ -122,6 +123,14 @@ impl SettingsDraft {
                 "Default canvas dimensions exceed this renderer's {limit} px texture limit"
             ));
         }
+        let rgba_bytes = u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(4);
+        if rgba_bytes > MAX_CANVAS_RGBA_BYTES as u64 {
+            return Err(
+                "Default canvas dimensions exceed the 64 MiB startup memory budget".to_owned(),
+            );
+        }
 
         let background_color = parse_hex_rgb(&self.background_hex_text)
             .ok_or_else(|| "Background color must be a valid #RRGGBB hex value".to_owned())?;
@@ -191,9 +200,6 @@ pub(crate) enum PreferencesStorage {
     File(PathBuf),
 }
 
-/// Maximum RGBA8 bytes allocated for a persisted startup default canvas (`64 MiB`).
-const MAX_STARTUP_CANVAS_RGBA_BYTES: u64 = 64 * 1024 * 1024;
-
 impl PaintAppState {
     /// Creates a [`PaintAppState`] initialized from persisted [`UserPreferences`]
     /// backed by the platform default persistence store, bounding startup memory
@@ -204,7 +210,7 @@ impl PaintAppState {
         let startup_bytes = u64::from(clean.default_canvas_width)
             .saturating_mul(u64::from(clean.default_canvas_height))
             .saturating_mul(4);
-        let (init_w, init_h, clamped_mem) = if startup_bytes > MAX_STARTUP_CANVAS_RGBA_BYTES {
+        let (init_w, init_h, clamped_mem) = if startup_bytes > MAX_CANVAS_RGBA_BYTES as u64 {
             (
                 super::DEFAULT_CANVAS_WIDTH,
                 super::DEFAULT_CANVAS_HEIGHT,
