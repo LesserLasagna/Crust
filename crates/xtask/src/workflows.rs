@@ -22,8 +22,9 @@ use std::path::{Path, PathBuf};
 
 use self::grammar::{
     FlowSeqScanner, REQUIRED_REVIEW_ACTIONS, decode_yaml_scalar, flow_items,
-    group_references_property, normalize_condition, parse_flow_mapping, skips_pull_request,
-    skips_review_action, strip_yaml_comment as strip_comment, unquote,
+    group_references_property, normalize_condition, parse_flow_mapping,
+    parse_flow_mapping_with_lines, skips_pull_request, skips_review_action,
+    strip_yaml_comment as strip_comment, unquote,
 };
 use crate::Finding;
 use crate::files::has_extension;
@@ -78,19 +79,26 @@ fn collect_flow_map_triggers<'a>(
     rest: impl Iterator<Item = (usize, &'a &'a str)>,
 ) -> Vec<(String, usize)> {
     let mut flow = first_chunk.trim().to_owned();
-    if let Some(parsed) = parse_flow_mapping(&flow) {
-        return parsed.into_iter().map(|(k, _)| (k, first_line)).collect();
+    if let Some(parsed) = parse_flow_mapping_with_lines(&flow) {
+        return parsed
+            .into_iter()
+            .map(|(k, offset, _)| (k, first_line + offset))
+            .collect();
     }
     for (_, line) in rest {
-        if !line.trim().is_empty() && indent(line) == 0 && !line.trim_start().starts_with('}') {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && indent(line) == 0 && !trimmed.starts_with('}') {
             break;
         }
-        flow.push(' ');
-        flow.push_str(line.trim());
-        if flow.ends_with('}')
-            && let Some(parsed) = parse_flow_mapping(&flow)
+        flow.push('\n');
+        flow.push_str(trimmed);
+        if trimmed.ends_with('}')
+            && let Some(parsed) = parse_flow_mapping_with_lines(&flow)
         {
-            return parsed.into_iter().map(|(k, _)| (k, first_line)).collect();
+            return parsed
+                .into_iter()
+                .map(|(k, offset, _)| (k, first_line + offset))
+                .collect();
         }
     }
     Vec::new()
@@ -288,27 +296,40 @@ fn jobs(lines: &[&str]) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// Joins indented continuation lines of an `if:` scalar (including double-quoted
-/// `\` line continuations and trailing comments after a closing quote) before
-/// YAML scalar decoding.
+/// Joins indented continuation lines of an `if:` scalar (preserving YAML 1.2
+/// blank-line folding, double-quoted `\` line continuations, and trailing
+/// comments after a closing quote) before YAML scalar decoding.
 fn decode_if_continuations(head_val: &str, rest: &[&str], key_indent: usize) -> Option<String> {
     let mut raw = head_val.to_owned();
-    let double_quoted = raw.trim_start().starts_with('"');
+    let trimmed_head = raw.trim_start();
+    let double_quoted = trimmed_head.starts_with('"');
+    let quoted = double_quoted || trimmed_head.starts_with('\'');
+    let mut blank_lines: usize = 0;
     for line in rest {
-        if !line.trim().is_empty() && indent(line) <= key_indent {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            blank_lines += 1;
+            continue;
+        }
+        if indent(line) <= key_indent {
             break;
         }
         let trailing_backslashes = raw.bytes().rev().take_while(|&b| b == b'\\').count();
-        if double_quoted && trailing_backslashes % 2 == 1 {
+        if double_quoted && blank_lines == 0 && trailing_backslashes % 2 == 1 {
             raw.pop();
             raw.push_str(line.trim_start());
+        } else if quoted && blank_lines > 0 {
+            for _ in 0..blank_lines {
+                raw.push('\n');
+            }
+            raw.push_str(trimmed);
         } else {
             raw.push(' ');
-            raw.push_str(line.trim());
+            raw.push_str(trimmed);
         }
+        blank_lines = 0;
     }
-    let trimmed = raw.trim_start();
-    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+    if quoted {
         decode_yaml_scalar(strip_comment(&raw))
     } else {
         decode_yaml_scalar(&raw)
@@ -407,7 +428,7 @@ fn collect_inline_pr_types<'a>(
             if !trimmed.is_empty() && indent(next) <= pr_indent && !trimmed.starts_with('}') {
                 break;
             }
-            buf.push(' ');
+            buf.push('\n');
             buf.push_str(trimmed);
             if trimmed.ends_with('}') {
                 break;
@@ -1404,6 +1425,61 @@ jobs:
             "  review:\n    if: \"github.event_name == 'pull_request' && \\\n      github.event.action != 'synchronize'\" # trailing\n    steps:",
         );
         assert_eq!(run(&[("review.yml", &wrapped_comment_cont)]).len(), 1);
+    }
+
+    #[test]
+    fn enforces_coercion_signed_radix_blank_line_folding_padded_types_and_exact_map_lines() {
+        // Mixed-type coercion, known action fallback, and signed 32-bit radix wrap disqualify reviewers.
+        for guard in [
+            "${{ (false || '1') != true }}",
+            "${{ (github.event.action || 'opened') != 'synchronize' }}",
+            "${{ 0o37777777777 != -1 }}",
+            "${{ 0xffffffff != -1 }}",
+            "${{ 0o40000000000 }}",
+            "${{ -0x1 }}",
+        ] {
+            let yaml = REVIEW.replace(
+                "  review:\n    steps:",
+                &format!("  review:\n    if: {guard}\n    steps:"),
+            );
+            assert_eq!(
+                run(&[("review.yml", &yaml)]).len(),
+                1,
+                "expected reviewer disqualification for guard: {guard}"
+            );
+        }
+
+        // Blank-line folding inside double-quoted step `if:` preserves `\n` so checkout is flagged.
+        let blank_line_checkout = "on: [pull_request]\njobs:\n  build:\n    steps:\n      - if: \"'a\\nb' == 'a\n\n          b'\"\n        uses: actions/checkout@abc\n";
+        assert_eq!(
+            run(&[("review.yml", REVIEW), ("blank.yml", blank_line_checkout)]),
+            vec![
+                "workflows: .github/workflows/blank.yml:8: checkout in a pull_request workflow must set persist-credentials: false"
+            ]
+        );
+
+        // Inline vs block `pull_request` activity list with `\` line continuation both qualify.
+        let inline_escaped = REVIEW.replace(
+            "  pull_request:\n    types: [opened, ready_for_review, reopened, synchronize]",
+            "  pull_request: { types: [opened, \"ready_for_\\\n    review\", reopened, synchronize] }",
+        );
+        assert!(run(&[("review.yml", &inline_escaped)]).is_empty());
+
+        // Quoted trailing whitespace inside activity list is preserved and fails exact match.
+        let padded_activity = REVIEW.replace(
+            "  pull_request:\n    types: [opened, ready_for_review, reopened, synchronize]",
+            "  pull_request: { types: [opened, ready_for_review, reopened, \"synchronize \"] }",
+        );
+        assert_eq!(run(&[("review.yml", &padded_activity)]).len(), 1);
+
+        // Wrapped flow mapping reports the trigger's exact line (line 3), not the header (line 1).
+        let wrapped_map = "on: {\n  push,\n  pull_request_target: {}\n}\njobs: {}\n";
+        assert_eq!(
+            run(&[("review.yml", REVIEW), ("wrap-line.yml", wrapped_map)]),
+            vec![
+                "workflows: .github/workflows/wrap-line.yml:3: pull_request_target runs with a write token and secrets beside pull-request code; use pull_request"
+            ]
+        );
     }
 
     #[test]

@@ -132,7 +132,11 @@ fn decode_double_quoted_escapes(inner: &str) -> Option<String> {
 /// the same stateful scanner and YAML escape handling as wrapped sequences.
 pub(super) fn flow_items(chunk: &str) -> Vec<String> {
     let mut scanner = FlowSeqScanner::new();
-    let _ = scanner.feed_line(1, chunk);
+    for (idx, line) in chunk.lines().enumerate() {
+        if scanner.feed_line(idx + 1, line) {
+            break;
+        }
+    }
     scanner.finish().into_iter().map(|(item, _)| item).collect()
 }
 
@@ -143,13 +147,21 @@ enum QuoteState {
     Double,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalarState {
+    Start,
+    Plain,
+    Quoted,
+    ClosedQuoted,
+}
+
 /// Incremental, quote-stateful YAML flow-sequence scanner preserving 1-based
 /// item starting line numbers across wrapped lines and YAML escapes.
 pub(super) struct FlowSeqScanner {
     out: Vec<(String, usize)>,
     quote: QuoteState,
+    scalar: ScalarState,
     started: bool,
-    at_scalar_start: bool,
     line_continued: bool,
     buf: String,
     item_line: Option<usize>,
@@ -161,8 +173,8 @@ impl FlowSeqScanner {
         Self {
             out: Vec::new(),
             quote: QuoteState::None,
+            scalar: ScalarState::Start,
             started: false,
-            at_scalar_start: true,
             line_continued: false,
             buf: String::new(),
             item_line: None,
@@ -176,15 +188,18 @@ impl FlowSeqScanner {
     }
 
     fn flush(&mut self) {
-        let trimmed = self.buf.trim();
-        if !trimmed.is_empty()
+        let value = match self.scalar {
+            ScalarState::Quoted | ScalarState::ClosedQuoted => self.buf.as_str(),
+            ScalarState::Start | ScalarState::Plain => self.buf.trim(),
+        };
+        if !value.is_empty()
             && let Some(line_no) = self.item_line
         {
-            self.out.push((trimmed.to_owned(), line_no));
+            self.out.push((value.to_owned(), line_no));
         }
         self.buf.clear();
         self.item_line = None;
-        self.at_scalar_start = true;
+        self.scalar = ScalarState::Start;
     }
 
     fn push_next_char(&mut self, line: &str, i: &mut usize) {
@@ -210,6 +225,7 @@ impl FlowSeqScanner {
                         *i += 2;
                     } else {
                         self.quote = QuoteState::None;
+                        self.scalar = ScalarState::ClosedQuoted;
                         *i += 1;
                     }
                 } else {
@@ -237,6 +253,7 @@ impl FlowSeqScanner {
                     }
                 } else if b == b'"' {
                     self.quote = QuoteState::None;
+                    self.scalar = ScalarState::ClosedQuoted;
                     *i += 1;
                 } else {
                     self.push_next_char(line, i);
@@ -268,7 +285,7 @@ impl FlowSeqScanner {
                 }
                 self.started = true;
                 if b == b'[' {
-                    self.at_scalar_start = true;
+                    self.scalar = ScalarState::Start;
                     i += 1;
                     continue;
                 }
@@ -284,20 +301,20 @@ impl FlowSeqScanner {
                     }
                     i += 1;
                 }
-                b'\'' if self.at_scalar_start => {
+                b'\'' if self.scalar == ScalarState::Start => {
                     self.quote = QuoteState::Single;
-                    self.at_scalar_start = false;
+                    self.scalar = ScalarState::Quoted;
                     self.item_line.get_or_insert(line_no);
                     i += 1;
                 }
-                b'"' if self.at_scalar_start => {
+                b'"' if self.scalar == ScalarState::Start => {
                     self.quote = QuoteState::Double;
-                    self.at_scalar_start = false;
+                    self.scalar = ScalarState::Quoted;
                     self.item_line.get_or_insert(line_no);
                     i += 1;
                 }
                 c if c.is_ascii_whitespace() => {
-                    if !self.at_scalar_start {
+                    if self.scalar == ScalarState::Plain {
                         self.buf.push(' ');
                     }
                     i += 1;
@@ -306,7 +323,7 @@ impl FlowSeqScanner {
                     let Some(ch) = line.get(i..).and_then(|s| s.chars().next()) else {
                         break;
                     };
-                    self.at_scalar_start = false;
+                    self.scalar = ScalarState::Plain;
                     self.item_line.get_or_insert(line_no);
                     self.buf.push(ch);
                     i += ch.len_utf8();
@@ -429,10 +446,11 @@ fn advance_in_quotes(
 }
 
 /// Splits a YAML flow fragment on top-level commas outside quotes and nested
-/// `[]` / `{}` delimiters. Only treats quotes at valid scalar starts as
-/// quoted-string openers so apostrophes inside plain scalars (such as
-/// `feature/team's-work` or `don't`) remain plain text.
-fn split_flow_top_level(input: &str) -> Option<Vec<&str>> {
+/// `[]` / `{}` delimiters, returning `(byte_offset, trimmed_entry)` pairs.
+/// Only treats quotes at valid scalar starts as quoted-string openers so
+/// apostrophes inside plain scalars (such as `feature/team's-work` or `don't`)
+/// remain plain text.
+fn split_flow_top_level(input: &str) -> Option<Vec<(usize, &str)>> {
     let bytes = input.as_bytes();
     let mut parts = Vec::new();
     let mut start = 0;
@@ -465,7 +483,9 @@ fn split_flow_top_level(input: &str) -> Option<Vec<&str>> {
                     at_scalar_start = false;
                 }
                 b',' if bracket_depth == 0 && brace_depth == 0 => {
-                    parts.push(input.get(start..i)?.trim());
+                    let slice = input.get(start..i)?;
+                    let leading = slice.len() - slice.trim_start().len();
+                    parts.push((start + leading, slice.trim()));
                     start = i + 1;
                     at_scalar_start = true;
                 }
@@ -479,7 +499,9 @@ fn split_flow_top_level(input: &str) -> Option<Vec<&str>> {
     if in_single || in_double || bracket_depth != 0 || brace_depth != 0 {
         return None;
     }
-    parts.push(input.get(start..)?.trim());
+    let slice = input.get(start..)?;
+    let leading = slice.len() - slice.trim_start().len();
+    parts.push((start + leading, slice.trim()));
     Some(parts)
 }
 
@@ -516,18 +538,32 @@ fn split_flow_entry(entry: &str) -> Option<(String, &str)> {
     (!key.is_empty()).then_some((key, ""))
 }
 
-/// Parses a YAML inline flow mapping (`{k1: v1, k2: [a, b]}`) into decoded
-/// keys and raw trimmed value slices.
-pub(super) fn parse_flow_mapping(text: &str) -> Option<Vec<(String, &str)>> {
+/// Parses a YAML inline or multi-line flow mapping (`{k1: v1, k2: [a, b]}`)
+/// into `(decoded_key, line_offset, raw_value)` tuples, where `line_offset` is
+/// the number of `'\n'` bytes preceding the key inside `text`.
+pub(super) fn parse_flow_mapping_with_lines(text: &str) -> Option<Vec<(String, usize, &str)>> {
     let inner = text.trim().strip_prefix('{')?.strip_suffix('}')?;
     let mut pairs = Vec::new();
-    for entry in split_flow_top_level(inner)? {
+    for (offset, entry) in split_flow_top_level(inner)? {
         if entry.is_empty() {
             continue;
         }
-        pairs.push(split_flow_entry(entry)?);
+        let line_offset = inner.get(..offset)?.bytes().filter(|&b| b == b'\n').count();
+        let (key, value) = split_flow_entry(entry)?;
+        pairs.push((key, line_offset, value));
     }
     Some(pairs)
+}
+
+/// Parses a YAML inline flow mapping (`{k1: v1, k2: [a, b]}`) into decoded
+/// keys and raw trimmed value slices.
+pub(super) fn parse_flow_mapping(text: &str) -> Option<Vec<(String, &str)>> {
+    Some(
+        parse_flow_mapping_with_lines(text)?
+            .into_iter()
+            .map(|(key, _, value)| (key, value))
+            .collect(),
+    )
 }
 
 /// Finds the byte offset of the matching `}}` terminating an Actions
@@ -716,34 +752,27 @@ fn lex_number(input: &str, start: usize) -> Option<(String, usize)> {
     Some((input.get(start..i)?.to_owned(), i))
 }
 
-fn parse_radix_f64(digits: &str, radix: u32) -> Option<f64> {
+/// Parses a 32-bit unsigned radix literal (`0x` / `0o`) using Actions runner
+/// signed 32-bit two's-complement semantics (`0o37777777777` -> `-1.0`).
+fn parse_radix_i32_as_f64(digits: &str, radix: u32) -> Option<f64> {
     if digits.is_empty() {
         return None;
     }
-    let base = f64::from(radix);
-    let mut val = 0.0_f64;
-    for ch in digits.chars() {
-        let digit = ch.to_digit(radix)?;
-        val = val.mul_add(base, f64::from(digit));
-    }
-    Some(val)
+    let bits = u32::from_str_radix(digits, radix).ok()?;
+    Some(f64::from(i32::from_ne_bytes(bits.to_ne_bytes())))
 }
 
 fn parse_actions_number(raw: &str) -> Option<f64> {
-    let (neg, unsigned) = raw.strip_prefix('-').map_or_else(
-        || (false, raw.strip_prefix('+').unwrap_or(raw)),
-        |rest| (true, rest),
-    );
-    if let Some(hex) = unsigned
-        .strip_prefix("0x")
-        .or_else(|| unsigned.strip_prefix("0X"))
-    {
-        let val = parse_radix_f64(hex, 16)?;
-        return Some(if neg { -val } else { val });
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        return parse_radix_i32_as_f64(hex, 16);
     }
-    if let Some(oct) = unsigned.strip_prefix("0o") {
-        let val = parse_radix_f64(oct, 8)?;
-        return Some(if neg { -val } else { val });
+    if let Some(oct) = raw.strip_prefix("0o") {
+        return parse_radix_i32_as_f64(oct, 8);
+    }
+    if let Some(unsigned) = raw.strip_prefix('-').or_else(|| raw.strip_prefix('+'))
+        && (unsigned.starts_with("0x") || unsigned.starts_with("0X") || unsigned.starts_with("0o"))
+    {
+        return None;
     }
     raw.parse::<f64>().ok()
 }
@@ -845,6 +874,7 @@ enum CmpOp {
 #[derive(Debug, Clone)]
 enum Expr {
     Bool(bool),
+    Null,
     Num(f64),
     Str(String),
     Prop(String),
@@ -1004,8 +1034,10 @@ impl<'a> ExprParser<'a> {
             Token::Ident(word) => {
                 if word.eq_ignore_ascii_case("true") {
                     Expr::Bool(true)
-                } else if word.eq_ignore_ascii_case("false") || word.eq_ignore_ascii_case("null") {
+                } else if word.eq_ignore_ascii_case("false") {
                     Expr::Bool(false)
+                } else if word.eq_ignore_ascii_case("null") {
+                    Expr::Null
                 } else if word.eq_ignore_ascii_case("nan") {
                     Expr::Num(f64::NAN)
                 } else {
@@ -1075,74 +1107,130 @@ enum EvalVal<'a> {
     Str(&'a str),
     Bool(bool),
     Num(f64),
+    Null,
+    Unknown(TriBool),
 }
 
-fn resolve_val<'a>(expr: &'a Expr, ctx: EvalCtx<'a>) -> Option<EvalVal<'a>> {
-    match expr {
-        Expr::Str(s) => Some(EvalVal::Str(s.as_str())),
-        Expr::Bool(b) => Some(EvalVal::Bool(*b)),
-        Expr::Num(n) => Some(EvalVal::Num(*n)),
-        Expr::Prop(prop) if prop.eq_ignore_ascii_case("github.event_name") => {
-            Some(EvalVal::Str("pull_request"))
+impl EvalVal<'_> {
+    fn truthiness(&self) -> TriBool {
+        match self {
+            Self::Bool(b) => TriBool::from_bool(*b),
+            Self::Null => TriBool::False,
+            Self::Num(n) => TriBool::from_bool(*n != 0.0 && !n.is_nan()),
+            Self::Str(s) => TriBool::from_bool(!s.is_empty()),
+            Self::Unknown(tb) => *tb,
         }
-        Expr::Prop(prop) if prop.eq_ignore_ascii_case("github.event.action") => {
-            ctx.action.map(EvalVal::Str)
+    }
+
+    fn to_actions_number(&self) -> Option<f64> {
+        match self {
+            Self::Null => Some(0.0),
+            Self::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+            Self::Num(n) => Some(*n),
+            Self::Str(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    Some(0.0)
+                } else {
+                    Some(parse_actions_number(trimmed).unwrap_or(f64::NAN))
+                }
+            }
+            Self::Unknown(_) => None,
         }
-        // GitHub Actions `&&` and `||` return one of their operands rather than
-        // coercing to bool; preserve exact short-circuit operand values.
-        Expr::And(lhs, rhs) => match eval_expr(lhs, ctx) {
-            TriBool::False => resolve_val(lhs, ctx),
-            TriBool::True => resolve_val(rhs, ctx),
-            TriBool::Unknown => None,
-        },
-        Expr::Or(lhs, rhs) => match eval_expr(lhs, ctx) {
-            TriBool::True => resolve_val(lhs, ctx),
-            TriBool::False => resolve_val(rhs, ctx),
-            TriBool::Unknown => None,
-        },
-        Expr::Not(_) | Expr::Cmp { .. } => match eval_expr(expr, ctx) {
-            TriBool::True => Some(EvalVal::Bool(true)),
-            TriBool::False => Some(EvalVal::Bool(false)),
-            TriBool::Unknown => None,
-        },
-        Expr::Prop(_) | Expr::Unknown => None,
     }
 }
 
-fn actions_str_equal(a: &str, b: &str) -> bool {
+/// Ordinal case-insensitive string equality matching Actions for ASCII and
+/// unambiguous Unicode pairs; returns `None` when lowercase and uppercase
+/// folding disagree (e.g. multi-char mappings like `ß`/`SS`) so callers stay
+/// conservative.
+fn actions_str_equal(a: &str, b: &str) -> Option<bool> {
+    if a == b {
+        return Some(true);
+    }
     if a.is_ascii() && b.is_ascii() {
-        a.eq_ignore_ascii_case(b)
-    } else {
-        a.to_lowercase() == b.to_lowercase()
+        return Some(a.eq_ignore_ascii_case(b));
+    }
+    let lower_eq = a.to_lowercase() == b.to_lowercase();
+    let upper_eq = a.to_uppercase() == b.to_uppercase();
+    (lower_eq == upper_eq).then_some(lower_eq)
+}
+
+fn actions_loose_equal(left: &EvalVal<'_>, right: &EvalVal<'_>) -> Option<bool> {
+    match (left, right) {
+        (EvalVal::Unknown(_), _) | (_, EvalVal::Unknown(_)) => None,
+        (EvalVal::Str(a), EvalVal::Str(b)) => actions_str_equal(a, b),
+        (EvalVal::Bool(a), EvalVal::Bool(b)) => Some(a == b),
+        (EvalVal::Num(a), EvalVal::Num(b)) => Some(f64_equal(*a, *b)),
+        (EvalVal::Null, EvalVal::Null) => Some(true),
+        _ => Some(f64_equal(
+            left.to_actions_number()?,
+            right.to_actions_number()?,
+        )),
     }
 }
 
-fn eval_expr(expr: &Expr, ctx: EvalCtx<'_>) -> TriBool {
+/// Evaluates an expression to its runtime value (or `Unknown(truthiness)`) in
+/// a single linear-time pass over the AST, visiting each node at most once.
+fn eval_value<'a>(expr: &'a Expr, ctx: EvalCtx<'a>, visits: &mut usize) -> EvalVal<'a> {
+    *visits += 1;
     match expr {
-        Expr::Bool(b) => TriBool::from_bool(*b),
-        Expr::Num(n) => TriBool::from_bool(*n != 0.0 && !n.is_nan()),
-        Expr::Str(s) => TriBool::from_bool(!s.is_empty()),
-        Expr::Prop(_) | Expr::Unknown => TriBool::Unknown,
-        Expr::Not(inner) => eval_expr(inner, ctx).not(),
-        Expr::And(lhs, rhs) => eval_expr(lhs, ctx).and(eval_expr(rhs, ctx)),
-        Expr::Or(lhs, rhs) => eval_expr(lhs, ctx).or(eval_expr(rhs, ctx)),
+        Expr::Bool(b) => EvalVal::Bool(*b),
+        Expr::Null => EvalVal::Null,
+        Expr::Num(n) => EvalVal::Num(*n),
+        Expr::Str(s) => EvalVal::Str(s.as_str()),
+        Expr::Prop(prop) if prop.eq_ignore_ascii_case("github.event_name") => {
+            EvalVal::Str("pull_request")
+        }
+        Expr::Prop(prop) if prop.eq_ignore_ascii_case("github.event.action") => ctx
+            .action
+            .map_or(EvalVal::Unknown(TriBool::Unknown), EvalVal::Str),
+        Expr::Prop(_) | Expr::Unknown => EvalVal::Unknown(TriBool::Unknown),
+        Expr::Not(inner) => match eval_value(inner, ctx, visits).truthiness().not() {
+            TriBool::True => EvalVal::Bool(true),
+            TriBool::False => EvalVal::Bool(false),
+            TriBool::Unknown => EvalVal::Unknown(TriBool::Unknown),
+        },
+        Expr::And(lhs, rhs) => {
+            let left = eval_value(lhs, ctx, visits);
+            match left.truthiness() {
+                TriBool::False => left,
+                TriBool::True => eval_value(rhs, ctx, visits),
+                TriBool::Unknown => {
+                    let right_tb = eval_value(rhs, ctx, visits).truthiness();
+                    EvalVal::Unknown(TriBool::Unknown.and(right_tb))
+                }
+            }
+        }
+        Expr::Or(lhs, rhs) => {
+            let left = eval_value(lhs, ctx, visits);
+            match left.truthiness() {
+                TriBool::True => left,
+                TriBool::False => eval_value(rhs, ctx, visits),
+                TriBool::Unknown => {
+                    let right_tb = eval_value(rhs, ctx, visits).truthiness();
+                    EvalVal::Unknown(TriBool::Unknown.or(right_tb))
+                }
+            }
+        }
         Expr::Cmp { lhs, op, rhs } => {
-            let (Some(left), Some(right)) = (resolve_val(lhs, ctx), resolve_val(rhs, ctx)) else {
-                return TriBool::Unknown;
-            };
-            let equal = match (left, right) {
-                (EvalVal::Str(a), EvalVal::Str(b)) => actions_str_equal(a, b),
-                (EvalVal::Bool(a), EvalVal::Bool(b)) => a == b,
-                (EvalVal::Num(a), EvalVal::Num(b)) => f64_equal(a, b),
-                _ => return TriBool::Unknown,
+            let left = eval_value(lhs, ctx, visits);
+            let right = eval_value(rhs, ctx, visits);
+            let Some(equal) = actions_loose_equal(&left, &right) else {
+                return EvalVal::Unknown(TriBool::Unknown);
             };
             let result = match op {
                 CmpOp::Eq => equal,
                 CmpOp::Ne => !equal,
             };
-            TriBool::from_bool(result)
+            EvalVal::Bool(result)
         }
     }
+}
+
+fn eval_expr(expr: &Expr, ctx: EvalCtx<'_>) -> TriBool {
+    let mut visits = 0;
+    eval_value(expr, ctx, &mut visits).truthiness()
 }
 
 /// Normalizes an Actions expression by removing `${{ ... }}` wrappers and
@@ -1219,8 +1307,9 @@ pub(super) fn group_references_property(group: &str, target: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_yaml_scalar, flow_items, group_references_property, parse_flow_mapping,
-        parse_flow_sequence_lines, skips_pull_request, skips_review_action,
+        EvalCtx, TriBool, decode_yaml_scalar, eval_value, flow_items, group_references_property,
+        parse_expr, parse_flow_mapping, parse_flow_sequence_lines, skips_pull_request,
+        skips_review_action,
     };
 
     #[test]
@@ -1332,5 +1421,23 @@ mod tests {
             "github.ref"
         ));
         assert!(!group_references_property("${{ github.ref", "github.ref"));
+
+        // Nested logical comparisons visit each AST node once (linear, never 2^N).
+        let mut nested = String::from("true == true");
+        for _ in 0..50 {
+            nested = format!("({nested} || true) == true");
+        }
+        let expr = parse_expr(&nested).expect("50-level nested guard parses within depth bound");
+        let mut visits = 0;
+        let result = eval_value(&expr, EvalCtx::default(), &mut visits).truthiness();
+        assert_eq!(result, TriBool::True);
+        assert!(
+            visits <= 250,
+            "expected linear AST traversal (<= 250 visits), got {visits}"
+        );
+
+        // Ambiguous non-ASCII case folding stays conservative Unknown (never falsely skips PRs).
+        assert!(!skips_pull_request(Some("'ß' == 'SS'")));
+        assert!(!skips_pull_request(Some("'ß' != 'SS'")));
     }
 }
