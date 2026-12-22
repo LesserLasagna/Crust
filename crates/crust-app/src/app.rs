@@ -297,18 +297,18 @@ impl PaintApp {
         }
     }
 
-    fn ctrl_g_pressed(i: &egui::InputState) -> bool {
-        (i.modifiers.command && i.key_pressed(egui::Key::G))
+    fn ctrl_key_pressed(i: &egui::InputState, key: egui::Key) -> bool {
+        (i.modifiers.command && i.key_pressed(key))
             || i.events.iter().any(|event| {
                 matches!(
                     event,
                     egui::Event::Key {
-                        key: egui::Key::G,
+                        key: event_key,
                         pressed: true,
                         repeat: false,
                         modifiers,
                         ..
-                    } if modifiers.command
+                    } if *event_key == key && modifiers.command
                 )
             })
     }
@@ -327,10 +327,10 @@ impl PaintApp {
         }
         let ctrl = i.modifiers.command;
         let shift = i.modifiers.shift;
-        if !text_edit_focused && Self::ctrl_g_pressed(i) {
+        if !text_edit_focused && Self::ctrl_key_pressed(i, egui::Key::G) {
             return Some(ShortcutCommand::TogglePixelGrid);
         }
-        if !text_edit_focused && ctrl && i.key_pressed(egui::Key::Comma) {
+        if !text_edit_focused && Self::ctrl_key_pressed(i, egui::Key::Comma) {
             return Some(ShortcutCommand::OpenSettings);
         }
         if text_focus {

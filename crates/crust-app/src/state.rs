@@ -448,6 +448,9 @@ pub(crate) struct PaintAppState {
     pub(crate) preferences: UserPreferences,
     /// Persistence backend for saving settings changes.
     pub(crate) preferences_storage: PreferencesStorage,
+    /// Whether the current canvas is the untouched preference-created startup
+    /// canvas still awaiting its one-time renderer texture-limit check.
+    pub(crate) startup_canvas_pending_limit_check: bool,
     /// Reusable scratch buffer for live shape previews.
     preview_buf: Vec<u8>,
 }
@@ -510,6 +513,7 @@ impl PaintAppState {
             show_pixel_grid: false,
             preferences: UserPreferences::default(),
             preferences_storage: PreferencesStorage::MemoryOnly,
+            startup_canvas_pending_limit_check: false,
             preview_buf: Vec::new(),
         }
     }

@@ -4,6 +4,10 @@
 
 Opt-in, content-free error tracking in `crust-app`: Sentry stays off unless the process consents and has a valid DSN, opted-in events carry only release, environment, and operation context, the DSN never enters the repository, and the Sentry project is provisioned by a documented, verifiable runbook.
 
+## Surface Parity
+
+- `desktop-only:` outbound Sentry error tracking and PostHog product analytics run exclusively in the native desktop `crust-app` process when explicitly consented via `CRUST_TELEMETRY=1` or persisted desktop `telemetry_opt_in: true` (with `CRUST_TELEMETRY` always taking precedence). WebAssembly (`wasm32`) builds compile telemetry recording to a no-op with zero outbound network calls (`connect-src 'self'`), and `crust-cli` / `openapi/crust-api.yaml` / `crust-mcp` emit no outbound telemetry.
+
 ## Requirements
 
 ### Requirement: Sentry Requires Explicit Consent and a Valid DSN

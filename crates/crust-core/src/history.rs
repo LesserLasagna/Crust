@@ -116,11 +116,16 @@ impl History {
     }
 
     /// Records a pre-edit snapshot and clears the redo stack.
-    /// If `max_snapshots == 0` or the snapshot exceeds the byte budget, it is not retained.
-    /// When at capacity or byte budget, drops the oldest undo snapshots first.
+    /// If `max_snapshots == 0`, no snapshot is retained. If `snapshot` exceeds
+    /// the byte budget, clears `undo_stack` so undo cannot skip over the
+    /// unrecorded edit. When at capacity or byte budget, drops oldest undo snapshots.
     pub fn push(&mut self, snapshot: &Canvas) {
         self.redo_stack.clear();
-        if self.max_snapshots == 0 || snapshot.as_rgba().len() > self.max_bytes {
+        if self.max_snapshots == 0 {
+            return;
+        }
+        if snapshot.as_rgba().len() > self.max_bytes {
+            self.undo_stack.clear();
             return;
         }
         self.undo_stack.push_back(snapshot.clone());
@@ -128,14 +133,17 @@ impl History {
     }
 
     /// Restores the most recent undo snapshot into `current`, pushing `current`
-    /// onto the redo stack within configured count and byte bounds.
+    /// onto the redo stack within configured count and byte bounds (clearing
+    /// `redo_stack` if `current` exceeds the byte budget).
     /// Returns `false` if the undo stack is empty.
     pub fn undo(&mut self, current: &mut Canvas) -> bool {
         let Some(prev) = self.undo_stack.pop_back() else {
             return false;
         };
         let next_redo = std::mem::replace(current, prev);
-        if self.max_snapshots > 0 && next_redo.as_rgba().len() <= self.max_bytes {
+        if self.max_snapshots == 0 || next_redo.as_rgba().len() > self.max_bytes {
+            self.redo_stack.clear();
+        } else {
             self.redo_stack.push_back(next_redo);
             self.trim_to_bounds(false);
         }
@@ -143,14 +151,17 @@ impl History {
     }
 
     /// Re-applies the most recent redo snapshot into `current`, pushing `current`
-    /// onto the undo stack within configured count and byte bounds.
+    /// onto the undo stack within configured count and byte bounds (clearing
+    /// `undo_stack` if `current` exceeds the byte budget).
     /// Returns `false` if the redo stack is empty.
     pub fn redo(&mut self, current: &mut Canvas) -> bool {
         let Some(next) = self.redo_stack.pop_back() else {
             return false;
         };
         let next_undo = std::mem::replace(current, next);
-        if self.max_snapshots > 0 && next_undo.as_rgba().len() <= self.max_bytes {
+        if self.max_snapshots == 0 || next_undo.as_rgba().len() > self.max_bytes {
+            self.undo_stack.clear();
+        } else {
             self.undo_stack.push_back(next_undo);
             self.trim_to_bounds(true);
         }
@@ -302,7 +313,10 @@ mod tests {
         assert_eq!(mixed.undo_len() + mixed.redo_len(), 1);
         assert!(mixed.undo(&mut c));
         assert_eq!(mixed.undo_len() + mixed.redo_len(), 1);
+    }
 
+    #[test]
+    fn byte_budget_evicts_and_breaks_chain_on_oversized_snapshot() {
         // Byte-budget eviction caps retained bytes even when count limit is large.
         let mut budgeted = History::with_byte_budget(512, 32);
         let mut small = Canvas::new(2, 2, Color::WHITE).unwrap(); // 16 bytes each
@@ -311,6 +325,17 @@ mod tests {
         }
         assert_eq!(budgeted.undo_len(), 2);
         assert!(budgeted.retained_bytes() <= 32);
+
+        // Oversized pre-edit snapshot breaks the history chain instead of letting
+        // undo jump over unrecorded edits to an older small canvas.
+        let mut chain = History::with_byte_budget(10, 32);
+        let mut doc = Canvas::new(2, 2, Color::WHITE).unwrap(); // 16 bytes
+        chain.push(&doc);
+        doc.resize(4, 4, Color::RED).unwrap(); // 64 bytes (> 32 budget)
+        assert_eq!(chain.undo_len(), 1);
+        chain.push(&doc); // pre-stroke 64-byte snapshot cannot be retained
+        assert_eq!(chain.undo_len(), 0);
+        assert!(!chain.undo(&mut doc));
     }
 
     fn history_push_color(history: &mut History, canvas: &mut Canvas, color: Color) {

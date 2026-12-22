@@ -191,20 +191,46 @@ pub(crate) enum PreferencesStorage {
     File(PathBuf),
 }
 
+/// Maximum RGBA8 bytes allocated for a persisted startup default canvas (`64 MiB`).
+const MAX_STARTUP_CANVAS_RGBA_BYTES: u64 = 64 * 1024 * 1024;
+
 impl PaintAppState {
     /// Creates a [`PaintAppState`] initialized from persisted [`UserPreferences`]
-    /// backed by the platform default persistence store.
+    /// backed by the platform default persistence store, bounding startup memory
+    /// before allocating the initial canvas.
     #[must_use]
     pub(crate) fn with_preferences(prefs: UserPreferences) -> Self {
-        let clean = prefs.sanitized();
-        let mut state = Canvas::new(
-            clean.default_canvas_width,
-            clean.default_canvas_height,
-            clean.default_background_color,
-        )
-        .map_or_else(|_| Self::new(), Self::with_canvas);
+        let mut clean = prefs.sanitized();
+        let startup_bytes = u64::from(clean.default_canvas_width)
+            .saturating_mul(u64::from(clean.default_canvas_height))
+            .saturating_mul(4);
+        let (init_w, init_h, clamped_mem) = if startup_bytes > MAX_STARTUP_CANVAS_RGBA_BYTES {
+            (
+                super::DEFAULT_CANVAS_WIDTH,
+                super::DEFAULT_CANVAS_HEIGHT,
+                true,
+            )
+        } else {
+            (
+                clean.default_canvas_width,
+                clean.default_canvas_height,
+                false,
+            )
+        };
+        if clamped_mem {
+            clean.default_canvas_width = init_w;
+            clean.default_canvas_height = init_h;
+        }
+        let mut state = Canvas::new(init_w, init_h, clean.default_background_color)
+            .map_or_else(|_| Self::new(), Self::with_canvas);
         state.preferences_storage = PreferencesStorage::PlatformDefault;
+        state.startup_canvas_pending_limit_check = true;
         state.apply_preferences(clean);
+        if clamped_mem {
+            state.status_message = format!(
+                "Adjusted startup canvas to {init_w}x{init_h} (exceeded 64 MiB startup budget)"
+            );
+        }
         state
     }
 
@@ -214,14 +240,22 @@ impl PaintAppState {
         self.preferences_storage = storage;
     }
 
-    /// Ensures an untouched startup canvas whose persisted default dimensions
-    /// exceed the active renderer's maximum texture side recovers cleanly before
-    /// GPU texture upload.
+    /// Ensures the untouched preference-created startup canvas recovers cleanly
+    /// if its dimensions exceed the active renderer's maximum texture side.
+    /// Never overwrites later GUI or API documents.
     pub(crate) fn recover_initial_canvas_for_texture_limit(&mut self) {
         let Some(limit) = self.max_texture_side.filter(|&side| side >= 1) else {
             return;
         };
-        if self.canvas.is_dirty() || self.history.can_undo() || self.active_path.is_some() {
+        if !self.startup_canvas_pending_limit_check {
+            return;
+        }
+        self.startup_canvas_pending_limit_check = false;
+        if self.document_generation != 0
+            || self.canvas.is_dirty()
+            || self.history.can_undo()
+            || self.active_path.is_some()
+        {
             return;
         }
         let cur_w = self.canvas.width();
@@ -235,6 +269,8 @@ impl PaintAppState {
             Canvas::new(next_w, next_h, self.preferences.default_background_color)
         {
             self.canvas = recovered;
+            self.preferences.default_canvas_width = next_w;
+            self.preferences.default_canvas_height = next_h;
             self.texture_dirty = true;
             self.status_message = format!(
                 "Adjusted startup canvas to {next_w}x{next_h} (renderer texture limit {limit} px)"

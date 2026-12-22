@@ -198,11 +198,15 @@ impl UserPreferences {
                 .get("pixel_grid_min_zoom")
                 .and_then(serde_json::Value::as_f64)
             {
+                let clamped = zoom.clamp(
+                    f64::from(MIN_PIXEL_GRID_ZOOM),
+                    f64::from(MAX_PIXEL_GRID_ZOOM),
+                );
                 #[expect(
                     clippy::cast_possible_truncation,
-                    reason = "zoom threshold is sanitized into [2.0, 16.0] where f32 precision is exact"
+                    reason = "clamped strictly inside [2.0, 16.0] where f32 precision is exact"
                 )]
-                let zoom_f32 = zoom as f32;
+                let zoom_f32 = clamped as f32;
                 prefs.pixel_grid_min_zoom = zoom_f32;
             }
         }
@@ -262,8 +266,9 @@ pub fn format_hex_rgb(color: Color) -> String {
 /// Parses an `#RRGGBB` (or `RRGGBB`) hex string into an opaque [`Color`].
 #[must_use]
 pub fn parse_hex_rgb(raw: &str) -> Option<Color> {
-    let hex = raw.trim().strip_prefix('#').unwrap_or_else(|| raw.trim());
-    if hex.len() != 6 || !hex.is_ascii() {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(hex.get(0..2)?, 16).ok()?;
@@ -280,8 +285,12 @@ pub fn default_preferences_path_from(
     mut lookup: impl FnMut(&str) -> Option<String>,
 ) -> Option<PathBuf> {
     let absolute_dir = |val: Option<String>| -> Option<PathBuf> {
-        let dir = PathBuf::from(val?.trim());
-        (!dir.as_os_str().is_empty() && dir.is_absolute()).then_some(dir)
+        let raw = val?;
+        if raw.is_empty() {
+            return None;
+        }
+        let dir = PathBuf::from(raw);
+        dir.is_absolute().then_some(dir)
     };
     #[cfg(windows)]
     {
@@ -347,21 +356,22 @@ pub(crate) fn write_private_atomic_file(
 ) -> std::io::Result<()> {
     use std::io::Write;
 
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "target path has no parent",
-            )
-        })?;
-    std::fs::create_dir_all(parent)?;
-    if restrict_dir {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    let (parent, has_explicit_parent) = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => (dir, true),
+        _ => (Path::new("."), false),
+    };
+    if has_explicit_parent {
+        std::fs::create_dir_all(parent)?;
+        if restrict_dir {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(err) =
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                {
+                    tracing::warn!("could not set private permissions on directory: {err}");
+                }
+            }
         }
     }
 
@@ -408,7 +418,7 @@ pub(crate) fn write_private_atomic_file(
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_to_path(path: &Path, prefs: &UserPreferences) -> Result<(), String> {
     let payload = prefs.to_json_string();
-    write_private_atomic_file(path, payload.as_bytes(), "preferences", true, true)
+    write_private_atomic_file(path, payload.as_bytes(), "preferences", true, false)
         .map_err(|err| format!("Could not save preferences file: {err}"))
 }
 
@@ -576,7 +586,14 @@ mod tests {
         assert_eq!(parse_hex_rgb("FC6183"), Some(color));
         assert_eq!(parse_hex_rgb("#12345"), None);
         assert_eq!(parse_hex_rgb("#ZZZZZZ"), None);
+        assert_eq!(parse_hex_rgb("#+F0000"), None);
+        assert_eq!(parse_hex_rgb("#00+F00"), None);
         assert_eq!(parse_hex_rgb("#ééé"), None);
+
+        let huge_zoom = UserPreferences::from_json_str(
+            r#"{"version":1,"canvas":{"pixel_grid_min_zoom":1e300}}"#,
+        );
+        assert!((huge_zoom.pixel_grid_min_zoom - 16.0).abs() < f32::EPSILON);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -584,38 +601,36 @@ mod tests {
     fn desktop_path_resolution_and_file_persistence_round_trip() {
         use super::{default_preferences_path_from, load_from_path, save_to_path};
 
-        let xdg = default_preferences_path_from(|key| {
-            (key == "XDG_CONFIG_HOME").then(|| "/tmp/xdg-cfg".to_owned())
-        });
         #[cfg(not(windows))]
-        assert_eq!(
-            xdg.as_deref(),
-            Some(std::path::Path::new("/tmp/xdg-cfg/crust/preferences.json"))
-        );
-        #[cfg(not(windows))]
-        let home = default_preferences_path_from(|key| {
-            (key == "HOME").then(|| "/tmp/home-user".to_owned())
-        });
-        #[cfg(not(windows))]
-        assert_eq!(
-            home.as_deref(),
-            Some(std::path::Path::new(
-                "/tmp/home-user/.config/crust/preferences.json"
-            ))
-        );
-        #[cfg(not(windows))]
-        let rel_xdg = default_preferences_path_from(|key| match key {
-            "XDG_CONFIG_HOME" => Some(".config".to_owned()),
-            "HOME" => Some("/tmp/home-user".to_owned()),
-            _ => None,
-        });
-        #[cfg(not(windows))]
-        assert_eq!(
-            rel_xdg.as_deref(),
-            Some(std::path::Path::new(
-                "/tmp/home-user/.config/crust/preferences.json"
-            ))
-        );
+        {
+            let xdg = default_preferences_path_from(|key| {
+                (key == "XDG_CONFIG_HOME").then(|| "/tmp/xdg-cfg".to_owned())
+            });
+            assert_eq!(
+                xdg.as_deref(),
+                Some(std::path::Path::new("/tmp/xdg-cfg/crust/preferences.json"))
+            );
+            let home = default_preferences_path_from(|key| {
+                (key == "HOME").then(|| "/tmp/home-user".to_owned())
+            });
+            assert_eq!(
+                home.as_deref(),
+                Some(std::path::Path::new(
+                    "/tmp/home-user/.config/crust/preferences.json"
+                ))
+            );
+            let rel_xdg = default_preferences_path_from(|key| match key {
+                "XDG_CONFIG_HOME" => Some(".config".to_owned()),
+                "HOME" => Some("/tmp/home-user".to_owned()),
+                _ => None,
+            });
+            assert_eq!(
+                rel_xdg.as_deref(),
+                Some(std::path::Path::new(
+                    "/tmp/home-user/.config/crust/preferences.json"
+                ))
+            );
+        }
         assert!(default_preferences_path_from(|_| None).is_none());
 
         let base = std::env::temp_dir().join(format!("crust-prefs-test-{}", std::process::id()));

@@ -461,19 +461,22 @@ impl PaintApp {
     pub(super) fn render_left_sidebar(&mut self, ui: &mut egui::Ui) {
         let compact = self.state.preferences.chrome_density == ChromeDensity::Compact;
         let section_gap = if compact { 3.0 } else { 6.0 };
+        let modal_open = self.state.modal != ActiveModal::None;
         let resp = egui::Panel::left("tool_panel")
             .show_separator_line(false)
             .resizable(false)
             .exact_size(176.0)
             .frame(theme::side_panel_frame())
             .show(ui, |ui| {
-                self.render_tools_grid(ui);
-                ui.add_space(section_gap);
-                ui.separator();
-                self.render_brush_section(ui);
-                ui.add_space(section_gap);
-                ui.separator();
-                self.render_palette_section(ui);
+                ui.add_enabled_ui(!modal_open, |ui| {
+                    self.render_tools_grid(ui);
+                    ui.add_space(section_gap);
+                    ui.separator();
+                    self.render_brush_section(ui);
+                    ui.add_space(section_gap);
+                    ui.separator();
+                    self.render_palette_section(ui);
+                });
             })
             .response;
         draw_panel_divider(

@@ -810,3 +810,18 @@ fn settings_modal_footer_stays_reachable_on_narrow_viewport() {
     harness.run();
     assert!(harness.query_by_label("Settings").is_none());
 }
+
+#[test]
+fn settings_modal_blocks_background_sidebar_tool_clicks() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    harness.run();
+    harness.get_by_label("Settings");
+    // Sidebar tool button is disabled behind Settings, so clicking does not switch from Pencil.
+    harness.get_by_label("Fill").click();
+    harness.run();
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.get_by_label_contains("Pencil (1 px)");
+}

@@ -85,6 +85,18 @@ fn settings_validation_rejects_bad_fields_and_reset_defaults_restores_draft() {
 
 #[test]
 fn startup_recovers_persisted_canvas_exceeding_renderer_texture_limit() {
+    // Huge 16384x16384 default is bounded before allocation (never allocates 1 GiB).
+    let huge = UserPreferences {
+        default_canvas_width: 16_384,
+        default_canvas_height: 16_384,
+        ..UserPreferences::default()
+    };
+    let bounded = PaintAppState::with_preferences(huge);
+    assert_eq!(
+        (bounded.canvas.width(), bounded.canvas.height()),
+        (800, 600)
+    );
+
     let oversized = UserPreferences {
         default_canvas_width: 16_384,
         default_canvas_height: 1,
@@ -94,10 +106,33 @@ fn startup_recovers_persisted_canvas_exceeding_renderer_texture_limit() {
     state.set_preferences_storage(PreferencesStorage::MemoryOnly);
     assert_eq!((state.canvas.width(), state.canvas.height()), (16_384, 1));
 
-    // Renderer reports 8192 max texture side before first upload: canvas recovers cleanly.
+    // Renderer reports 8192 max texture side before first upload: canvas and stored defaults recover.
     state.set_max_texture_side(Some(8192));
     assert_eq!((state.canvas.width(), state.canvas.height()), (8192, 1));
     assert!(state.status_message.contains("8192"));
+
+    // Saving an unrelated Privacy edit immediately after recovery succeeds cleanly.
+    state.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        draft.telemetry_opt_in = false;
+    }
+    state.confirm_settings();
+    assert_eq!(state.modal, ActiveModal::None);
+
+    // A later GUI New document is NEVER overwritten by startup recovery.
+    state.open_new_modal();
+    if let ActiveModal::NewCanvas {
+        width_text,
+        height_text,
+        ..
+    } = &mut state.modal
+    {
+        *width_text = "10000".to_owned();
+        *height_text = "1".to_owned();
+    }
+    state.confirm_new_canvas();
+    state.set_max_texture_side(Some(8192));
+    assert_eq!((state.canvas.width(), state.canvas.height()), (10_000, 1));
 }
 
 #[test]
@@ -153,8 +188,9 @@ fn settings_preserves_exact_grid_threshold_and_cancels_active_gestures() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn settings_save_applies_live_state_persists_and_respects_revoked_consent() {
-    let path = unique_temp_path("settings-prefs.json");
-    let _ = std::fs::remove_file(&path);
+    let dir = unique_temp_path("settings-prefs-dir");
+    let path = dir.join("preferences.json");
+    let _ = std::fs::remove_dir_all(&dir);
 
     let mut state = PaintAppState::with_preferences(UserPreferences::default());
     state.set_preferences_storage(PreferencesStorage::File(path.clone()));
@@ -228,7 +264,7 @@ fn settings_save_applies_live_state_persists_and_respects_revoked_consent() {
     assert_eq!(after_b.default_brush_size, 10);
     assert!(!after_b.telemetry_opt_in);
 
-    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
