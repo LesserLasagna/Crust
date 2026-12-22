@@ -1,9 +1,11 @@
-//! Structured YAML flow-mapping and GitHub Actions expression grammar helpers
-//! for `xtask::workflows`.
+//! Structured YAML flow-mapping, flow-sequence, and GitHub Actions expression
+//! grammar helpers for `xtask::workflows`.
 
 /// Required `pull_request` activity types for automated code review.
 pub(super) const REQUIRED_REVIEW_ACTIONS: [&str; 4] =
     ["opened", "ready_for_review", "reopened", "synchronize"];
+
+const MAX_PARSE_DEPTH: usize = 64;
 
 fn has_unescaped_single_quote(inner: &str) -> bool {
     let bytes = inner.as_bytes();
@@ -54,8 +56,47 @@ pub(super) fn unquote(name: &str) -> &str {
     trimmed
 }
 
+/// Decodes a YAML scalar value, unescaping doubled apostrophes (`''` -> `'`)
+/// inside single-quoted scalars and backslash escapes inside double-quoted
+/// scalars. Plain scalars are returned trimmed without modification.
+pub(super) fn decode_yaml_scalar(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        && !has_unescaped_single_quote(inner)
+    {
+        return inner.replace("''", "'");
+    }
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        && !has_unescaped_double_quote(inner)
+    {
+        return decode_double_quoted_escapes(inner);
+    }
+    trimmed.to_owned()
+}
+
+fn decode_double_quoted_escapes(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Splits a YAML flow sequence (`[a, b]`) into unquoted, non-empty items while
-/// respecting single- and double-quoted strings.
+/// respecting single- and double-quoted strings and plain-scalar apostrophes.
 pub(super) fn flow_items(chunk: &str) -> Vec<&str> {
     let trimmed = chunk.trim();
     let without_open = trimmed.strip_prefix('[').unwrap_or(trimmed);
@@ -66,6 +107,231 @@ pub(super) fn flow_items(chunk: &str) -> Vec<&str> {
         .map(unquote)
         .filter(|item| !item.is_empty())
         .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuoteState {
+    None,
+    Single,
+    Double,
+}
+
+struct FlowSeqScanner {
+    out: Vec<(String, usize)>,
+    quote: QuoteState,
+    started: bool,
+    at_scalar_start: bool,
+    line_continued: bool,
+    buf: String,
+    item_line: Option<usize>,
+}
+
+impl FlowSeqScanner {
+    const fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            quote: QuoteState::None,
+            started: false,
+            at_scalar_start: true,
+            line_continued: false,
+            buf: String::new(),
+            item_line: None,
+        }
+    }
+
+    fn flush(&mut self, fallback_line: usize) {
+        let trimmed = self.buf.trim();
+        if !trimmed.is_empty() {
+            self.out
+                .push((trimmed.to_owned(), self.item_line.unwrap_or(fallback_line)));
+        }
+        self.buf.clear();
+        self.item_line = None;
+        self.at_scalar_start = true;
+    }
+
+    fn push_next_char(&mut self, line: &str, i: &mut usize) {
+        if let Some(ch) = line.get(*i..).and_then(|s| s.chars().next()) {
+            self.buf.push(ch);
+            *i += ch.len_utf8();
+        } else {
+            *i = line.len();
+        }
+    }
+
+    fn step_quoted(&mut self, line: &str, i: &mut usize) -> bool {
+        let bytes = line.as_bytes();
+        let Some(&b) = bytes.get(*i) else {
+            return false;
+        };
+        match self.quote {
+            QuoteState::None => false,
+            QuoteState::Single => {
+                if b == b'\'' {
+                    if bytes.get(*i + 1) == Some(&b'\'') {
+                        self.buf.push('\'');
+                        *i += 2;
+                    } else {
+                        self.quote = QuoteState::None;
+                        *i += 1;
+                    }
+                } else {
+                    self.push_next_char(line, i);
+                }
+                true
+            }
+            QuoteState::Double => {
+                if b == b'\\' {
+                    if *i + 1 >= bytes.len() {
+                        self.line_continued = true;
+                        *i = bytes.len();
+                    } else {
+                        *i += 1;
+                        self.push_next_char(line, i);
+                    }
+                } else if b == b'"' {
+                    self.quote = QuoteState::None;
+                    *i += 1;
+                } else {
+                    self.push_next_char(line, i);
+                }
+                true
+            }
+        }
+    }
+
+    fn feed_line(&mut self, line_no: usize, raw_line: &str) -> bool {
+        let line = if self.line_continued {
+            self.line_continued = false;
+            raw_line.trim_start()
+        } else {
+            if self.quote != QuoteState::None && !self.buf.is_empty() && !self.buf.ends_with(' ') {
+                self.buf.push(' ');
+            }
+            raw_line
+        };
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while let Some(&b) = bytes.get(i) {
+            if !self.started {
+                if b.is_ascii_whitespace() {
+                    i += 1;
+                    continue;
+                }
+                self.started = true;
+                if b == b'[' {
+                    self.at_scalar_start = true;
+                    i += 1;
+                    continue;
+                }
+            }
+            if self.step_quoted(line, &mut i) {
+                continue;
+            }
+            match b {
+                b',' | b']' => {
+                    self.flush(line_no);
+                    if b == b']' {
+                        return true;
+                    }
+                    i += 1;
+                }
+                b'\'' if self.at_scalar_start => {
+                    self.quote = QuoteState::Single;
+                    self.at_scalar_start = false;
+                    self.item_line.get_or_insert(line_no);
+                    i += 1;
+                }
+                b'"' if self.at_scalar_start => {
+                    self.quote = QuoteState::Double;
+                    self.at_scalar_start = false;
+                    self.item_line.get_or_insert(line_no);
+                    i += 1;
+                }
+                c if c.is_ascii_whitespace() => {
+                    if !self.at_scalar_start {
+                        self.buf.push(' ');
+                    }
+                    i += 1;
+                }
+                _ => {
+                    let Some(ch) = line.get(i..).and_then(|s| s.chars().next()) else {
+                        break;
+                    };
+                    self.at_scalar_start = false;
+                    self.item_line.get_or_insert(line_no);
+                    self.buf.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Parses a (possibly multi-line) YAML flow sequence `[...]` while preserving
+/// single- and double-quoted state across line wraps (including YAML `\` line
+/// continuations) and retaining the 1-based starting line of each item.
+pub(super) fn parse_flow_sequence_lines(chunks: &[(usize, &str)]) -> Vec<(String, usize)> {
+    let mut scanner = FlowSeqScanner::new();
+    for &(line_no, raw_line) in chunks {
+        if scanner.feed_line(line_no, raw_line) {
+            return scanner.out;
+        }
+    }
+    let last_line = chunks.last().map_or(1, |&(l, _)| l);
+    scanner.flush(last_line);
+    scanner.out
+}
+
+const fn try_open_flow_quote(
+    b: u8,
+    at_scalar_start: &mut bool,
+    in_single: &mut bool,
+    in_double: &mut bool,
+) -> bool {
+    if !*at_scalar_start {
+        return false;
+    }
+    match b {
+        b'\'' => {
+            *in_single = true;
+            *at_scalar_start = false;
+            true
+        }
+        b'"' => {
+            *in_double = true;
+            *at_scalar_start = false;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `chunks` close a flow sequence (`]`) outside quoted strings.
+pub(super) fn flow_sequence_closes(chunks: &[(usize, &str)]) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut at_scalar_start = true;
+    for &(_, line) in chunks {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while let Some(&b) = bytes.get(i) {
+            if advance_in_quotes(bytes, &mut i, &mut in_single, &mut in_double) {
+                continue;
+            }
+            if !try_open_flow_quote(b, &mut at_scalar_start, &mut in_single, &mut in_double) {
+                match b {
+                    b'[' | b',' => at_scalar_start = true,
+                    b']' => return true,
+                    c if c.is_ascii_whitespace() => {}
+                    _ => at_scalar_start = false,
+                }
+            }
+            i += 1;
+        }
+    }
+    false
 }
 
 /// Advances `i` past the current byte when inside a single- or double-quoted
@@ -105,7 +371,9 @@ fn advance_in_quotes(
 }
 
 /// Splits a YAML flow fragment on top-level commas outside quotes and nested
-/// `[]` / `{}` delimiters. Returns `None` on unbalanced quotes or delimiters.
+/// `[]` / `{}` delimiters. Only treats quotes at valid scalar starts as
+/// quoted-string openers so apostrophes inside plain scalars (such as
+/// `feature/team's-work` or `don't`) remain plain text.
 fn split_flow_top_level(input: &str) -> Option<Vec<&str>> {
     let bytes = input.as_bytes();
     let mut parts = Vec::new();
@@ -113,24 +381,40 @@ fn split_flow_top_level(input: &str) -> Option<Vec<&str>> {
     let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
+    let mut at_scalar_start = true;
     let mut bracket_depth: usize = 0;
     let mut brace_depth: usize = 0;
     while let Some(&b) = bytes.get(i) {
         if advance_in_quotes(bytes, &mut i, &mut in_single, &mut in_double) {
             continue;
         }
-        match b {
-            b'\'' => in_single = true,
-            b'"' => in_double = true,
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth = bracket_depth.checked_sub(1)?,
-            b'{' => brace_depth += 1,
-            b'}' => brace_depth = brace_depth.checked_sub(1)?,
-            b',' if bracket_depth == 0 && brace_depth == 0 => {
-                parts.push(input.get(start..i)?.trim());
-                start = i + 1;
+        if !try_open_flow_quote(b, &mut at_scalar_start, &mut in_single, &mut in_double) {
+            match b {
+                b'[' => {
+                    bracket_depth += 1;
+                    at_scalar_start = true;
+                }
+                b']' => {
+                    bracket_depth = bracket_depth.checked_sub(1)?;
+                    at_scalar_start = false;
+                }
+                b'{' => {
+                    brace_depth += 1;
+                    at_scalar_start = true;
+                }
+                b'}' => {
+                    brace_depth = brace_depth.checked_sub(1)?;
+                    at_scalar_start = false;
+                }
+                b',' if bracket_depth == 0 && brace_depth == 0 => {
+                    parts.push(input.get(start..i)?.trim());
+                    start = i + 1;
+                    at_scalar_start = true;
+                }
+                b':' | b',' => at_scalar_start = true,
+                c if c.is_ascii_whitespace() => {}
+                _ => at_scalar_start = false,
             }
-            _ => {}
         }
         i += 1;
     }
@@ -148,19 +432,21 @@ fn split_flow_entry(entry: &str) -> Option<(&str, &str)> {
     let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
+    let mut at_scalar_start = true;
     while let Some(&b) = bytes.get(i) {
         if advance_in_quotes(bytes, &mut i, &mut in_single, &mut in_double) {
             continue;
         }
-        match b {
-            b'\'' => in_single = true,
-            b'"' => in_double = true,
-            b':' => {
-                let key = unquote(entry.get(..i)?);
-                let value = entry.get(i + 1..)?.trim();
-                return (!key.is_empty()).then_some((key, value));
+        if !try_open_flow_quote(b, &mut at_scalar_start, &mut in_single, &mut in_double) {
+            match b {
+                b':' => {
+                    let key = unquote(entry.get(..i)?);
+                    let value = entry.get(i + 1..)?.trim();
+                    return (!key.is_empty()).then_some((key, value));
+                }
+                c if c.is_ascii_whitespace() => {}
+                _ => at_scalar_start = false,
             }
-            _ => {}
         }
         i += 1;
     }
@@ -181,27 +467,60 @@ pub(super) fn parse_flow_mapping(text: &str) -> Option<Vec<(&str, &str)>> {
     Some(pairs)
 }
 
-/// Strips an optional leading YAML block-scalar indicator (`|`, `>`, `|-`, `>-`,
-/// `|+`, `>+`) and an optional single outer `${{ ... }}` wrapper.
+/// Finds the byte offset of the matching `}}` terminating an Actions
+/// `${{ ... }}` interpolation while ignoring `}}` inside single- or
+/// double-quoted string literals.
+fn find_interpolation_end(after_open: &str) -> Option<usize> {
+    let bytes = after_open.as_bytes();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(&b) = bytes.get(i) {
+        if advance_in_quotes(bytes, &mut i, &mut in_single, &mut in_double) {
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'}' if bytes.get(i + 1) == Some(&b'}') => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Strips an optional leading YAML block-scalar indicator (`|`, `>`, with
+/// optional chomping `-`/`+` and indentation digit `1..=9` in either order)
+/// and an optional single outer `${{ ... }}` wrapper (respecting quoted `}}`).
 fn strip_expr_wrappers(condition: &str) -> &str {
     let mut expr = condition.trim();
     if let Some(first) = expr.as_bytes().first()
         && matches!(first, b'|' | b'>')
     {
         let mut idx = 1;
-        while let Some(b) = expr.as_bytes().get(idx)
-            && matches!(b, b'-' | b'+')
-        {
-            idx += 1;
+        let mut saw_chomp = false;
+        let mut saw_indent = false;
+        while let Some(&b) = expr.as_bytes().get(idx) {
+            if matches!(b, b'-' | b'+') && !saw_chomp {
+                saw_chomp = true;
+                idx += 1;
+            } else if matches!(b, b'1'..=b'9') && !saw_indent {
+                saw_indent = true;
+                idx += 1;
+            } else {
+                break;
+            }
         }
         if expr.as_bytes().get(idx).is_none_or(u8::is_ascii_whitespace) {
             expr = expr.get(idx..).unwrap_or("").trim();
         }
     }
-    if let Some(inner) = expr.strip_prefix("${{").and_then(|s| s.strip_suffix("}}"))
-        && !inner.contains("}}")
+    if let Some(after_open) = expr.strip_prefix("${{")
+        && let Some(close) = find_interpolation_end(after_open)
+        && close + 2 == after_open.len()
     {
-        expr = inner.trim();
+        expr = after_open.get(..close).unwrap_or("").trim();
     }
     expr
 }
@@ -217,6 +536,7 @@ enum Token {
     Ne,
     Rel,
     Str(String),
+    Num(String),
     Ident(String),
     Other(char),
 }
@@ -264,6 +584,76 @@ fn lex_double_quoted(input: &str, start: usize) -> Option<(String, usize)> {
         i += ch.len_utf8();
     }
     None
+}
+
+/// Scans a GitHub Actions numeric literal (optional sign, integer/decimal,
+/// optional `e`/`E` exponent with optional `+`/`-`, or `0x` hex) starting at `start`.
+fn lex_number(input: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = input.as_bytes();
+    let mut i = start;
+    if matches!(bytes.get(i), Some(b'+' | b'-')) {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'0') && matches!(bytes.get(i + 1), Some(b'x' | b'X')) {
+        i += 2;
+        let hex_start = i;
+        while bytes.get(i).copied().is_some_and(|c| c.is_ascii_hexdigit()) {
+            i += 1;
+        }
+        return (i > hex_start)
+            .then(|| Some((input.get(start..i)?.to_owned(), i)))
+            .flatten();
+    }
+    let digit_start = i;
+    while bytes.get(i).copied().is_some_and(|c| c.is_ascii_digit()) {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'.')
+        && bytes
+            .get(i + 1)
+            .copied()
+            .is_some_and(|c| c.is_ascii_digit())
+    {
+        i += 1;
+        while bytes.get(i).copied().is_some_and(|c| c.is_ascii_digit()) {
+            i += 1;
+        }
+    }
+    if i == digit_start {
+        return None;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        let mut exp_i = i + 1;
+        if matches!(bytes.get(exp_i), Some(b'+' | b'-')) {
+            exp_i += 1;
+        }
+        let exp_digits = exp_i;
+        while bytes
+            .get(exp_i)
+            .copied()
+            .is_some_and(|c| c.is_ascii_digit())
+        {
+            exp_i += 1;
+        }
+        if exp_i > exp_digits {
+            i = exp_i;
+        }
+    }
+    Some((input.get(start..i)?.to_owned(), i))
+}
+
+fn actions_number_is_truthy(raw: &str) -> Option<bool> {
+    let unsigned = raw
+        .strip_prefix('+')
+        .or_else(|| raw.strip_prefix('-'))
+        .unwrap_or(raw);
+    if let Some(hex) = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))
+    {
+        return u128::from_str_radix(hex, 16).ok().map(|v| v != 0);
+    }
+    raw.parse::<f64>().ok().map(|n| n != 0.0 && !n.is_nan())
 }
 
 fn lex_expr(input: &str) -> Option<Vec<Token>> {
@@ -322,6 +712,17 @@ fn lex_expr(input: &str) -> Option<Vec<Token>> {
                 tokens.push(Token::Str(value));
                 i = next_i;
             }
+            c if c.is_ascii_digit()
+                || (matches!(c, b'+' | b'-')
+                    && bytes
+                        .get(i + 1)
+                        .copied()
+                        .is_some_and(|n| n.is_ascii_digit())) =>
+            {
+                let (num, next_i) = lex_number(input, i)?;
+                tokens.push(Token::Num(num));
+                i = next_i;
+            }
             c if is_ident_byte(c) => {
                 let start = i;
                 while bytes.get(i).copied().is_some_and(is_ident_byte) {
@@ -364,11 +765,16 @@ enum Expr {
 struct ExprParser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> ExprParser<'a> {
     const fn new(tokens: &'a [Token]) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            depth: 0,
+        }
     }
 
     fn peek(&self) -> Option<&'a Token> {
@@ -469,9 +875,14 @@ impl<'a> ExprParser<'a> {
 
     fn parse_unary(&mut self) -> Option<Expr> {
         if self.peek() == Some(&Token::Bang) {
+            if self.depth >= MAX_PARSE_DEPTH {
+                return None;
+            }
+            self.depth += 1;
             self.next();
-            let inner = self.parse_unary()?;
-            return Some(Expr::Not(Box::new(inner)));
+            let inner = self.parse_unary();
+            self.depth -= 1;
+            return Some(Expr::Not(Box::new(inner?)));
         }
         self.parse_primary()
     }
@@ -479,22 +890,26 @@ impl<'a> ExprParser<'a> {
     fn parse_primary(&mut self) -> Option<Expr> {
         let expr = match self.next()? {
             Token::LParen => {
-                let inner = self.parse_or()?;
+                if self.depth >= MAX_PARSE_DEPTH {
+                    return None;
+                }
+                self.depth += 1;
+                let inner = self.parse_or();
+                self.depth -= 1;
+                let inner = inner?;
                 if self.next() != Some(&Token::RParen) {
                     return None;
                 }
                 inner
             }
             Token::Str(value) => Expr::Str(value.clone()),
+            Token::Num(raw) => Expr::Bool(actions_number_is_truthy(raw)?),
             Token::Ident(word) => {
-                if self.peek() == Some(&Token::LParen) {
-                    self.consume_balanced(&Token::LParen, &Token::RParen)?;
-                    Expr::Unknown
-                } else if word.eq_ignore_ascii_case("true") {
+                if word.eq_ignore_ascii_case("true") {
                     Expr::Bool(true)
                 } else if word.eq_ignore_ascii_case("false")
                     || word.eq_ignore_ascii_case("null")
-                    || word == "0"
+                    || word.eq_ignore_ascii_case("nan")
                 {
                     Expr::Bool(false)
                 } else {
@@ -614,16 +1029,6 @@ pub(super) fn normalize_condition(condition: &str) -> String {
         .to_ascii_lowercase()
 }
 
-pub(super) fn is_disabled_condition(condition: &str) -> bool {
-    if strip_expr_wrappers(condition).is_empty() {
-        return false;
-    }
-    let Some(expr) = parse_expr(condition) else {
-        return false;
-    };
-    eval_expr(&expr, EvalCtx::default()) == TriBool::False
-}
-
 pub(super) fn skips_pull_request(condition: &str) -> bool {
     if strip_expr_wrappers(condition).is_empty() {
         return false;
@@ -638,8 +1043,9 @@ pub(super) fn skips_pull_request(condition: &str) -> bool {
     eval_expr(&expr, ctx) == TriBool::False
 }
 
-/// Returns `true` when an `if:` expression excludes any required PR review
-/// action (`opened`, `ready_for_review`, `reopened`, `synchronize`).
+/// Returns `true` when an `if:` expression disables a reviewer, excludes
+/// `pull_request`, excludes any required PR review action (`opened`,
+/// `ready_for_review`, `reopened`, `synchronize`), or cannot be parsed.
 pub(super) fn skips_review_action(condition: &str) -> bool {
     if strip_expr_wrappers(condition).is_empty() {
         return false;
@@ -663,7 +1069,7 @@ pub(super) fn group_references_property(group: &str, target: &str) -> bool {
     let mut rest = group;
     while let Some(open) = rest.find("${{") {
         let after_open = rest.get(open + 3..).unwrap_or("");
-        let Some(close) = after_open.find("}}") else {
+        let Some(close) = find_interpolation_end(after_open) else {
             return false;
         };
         let expr_body = after_open.get(..close).unwrap_or("");
@@ -682,18 +1088,34 @@ pub(super) fn group_references_property(group: &str, target: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        flow_items, group_references_property, is_disabled_condition, parse_flow_mapping,
-        skips_pull_request, skips_review_action,
+        decode_yaml_scalar, flow_items, group_references_property, parse_flow_mapping,
+        parse_flow_sequence_lines, skips_pull_request, skips_review_action,
     };
 
     #[test]
-    fn flow_parsers_handle_escapes_nesting_and_malformed_inputs() {
+    fn flow_parsers_handle_escapes_apostrophes_and_malformed_inputs() {
         let pairs = parse_flow_mapping(
             "{ 'k''1': [a, 'b''c'], \"k\\\"2\": { nested: 1, other: \"x\\\"y\" }, }",
         )
         .expect("valid flow mapping");
         assert_eq!(pairs.len(), 2);
+        let plain_apostrophe =
+            parse_flow_mapping("{ branches: [feature/team's-work], path: don't }")
+                .expect("plain scalar apostrophe");
+        assert_eq!(plain_apostrophe.len(), 2);
         assert_eq!(flow_items("['a, b', \"c\\\"d\"]"), vec!["a, b", "c\\\"d"]);
+        assert_eq!(
+            parse_flow_sequence_lines(&[(1, "[\"pu\\"), (2, "  sh\", pull_request_target]")]),
+            vec![
+                ("push".to_owned(), 1),
+                ("pull_request_target".to_owned(), 2),
+            ]
+        );
+        assert_eq!(
+            decode_yaml_scalar("'github.event_name == ''pull_request'''"),
+            "github.event_name == 'pull_request'"
+        );
+        assert_eq!(decode_yaml_scalar("\"a\\\"b\\\\c\""), "a\"b\\c");
         assert!(parse_flow_mapping("{a: [1, 2}").is_none());
         assert!(parse_flow_mapping("{a: 'unterminated}").is_none());
         assert!(parse_flow_mapping("{a: \"unterminated}").is_none());
@@ -701,17 +1123,42 @@ mod tests {
     }
 
     #[test]
-    fn expr_grammar_handles_quotes_indexing_and_booleans() {
-        assert!(is_disabled_condition("true == false"));
-        assert!(!is_disabled_condition("true == true"));
-        assert!(!is_disabled_condition("'non-empty'"));
-        assert!(is_disabled_condition("''"));
-        assert!(is_disabled_condition("\"\""));
-        assert!(is_disabled_condition("null"));
-        assert!(!is_disabled_condition(
-            "fromJSON(needs.a.outputs.b)[0].flag"
+    fn expr_grammar_handles_numbers_and_block_scalars() {
+        for disabled in [
+            "true == false",
+            "''",
+            "\"\"",
+            "null",
+            "-0",
+            "-0.0",
+            "0x0",
+            "NaN",
+        ] {
+            assert!(
+                skips_review_action(disabled),
+                "expected disabled: {disabled}"
+            );
+        }
+        for enabled in [
+            "true == true",
+            "'non-empty'",
+            "1",
+            "0x1",
+            "github.run_number >= 1e+3",
+            ">2-\n  github.event_name == 'pull_request'",
+            ">-2\n  github.event_name == 'pull_request'",
+        ] {
+            assert!(!skips_review_action(enabled), "expected enabled: {enabled}");
+        }
+    }
+
+    #[test]
+    fn expr_grammar_handles_quoted_braces_indexing_and_depth_bounds() {
+        assert!(!skips_review_action(
+            "${{ github.event_name == 'pull_request' && '}}' != '' }}"
         ));
-        assert!(!is_disabled_condition(
+        assert!(!skips_review_action("fromJSON(needs.a.outputs.b)[0].flag"));
+        assert!(!skips_review_action(
             "github.event.inputs['it''s'] == \"a\\\"b\""
         ));
         assert!(skips_pull_request(
@@ -720,6 +1167,12 @@ mod tests {
         assert!(!skips_pull_request("unterminated 'string"));
         assert!(!skips_pull_request("unterminated \"string"));
         assert!(skips_review_action("unterminated 'string"));
+        let deep = format!("{}true{}", "(".repeat(70), ")".repeat(70));
+        assert!(skips_review_action(&deep));
+        assert!(group_references_property(
+            "${{ format('review-}}-{0}', github.ref) }}",
+            "github.ref"
+        ));
         assert!(!group_references_property("${{ github.ref", "github.ref"));
     }
 }

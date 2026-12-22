@@ -21,8 +21,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use self::grammar::{
-    REQUIRED_REVIEW_ACTIONS, flow_items, group_references_property, is_disabled_condition,
-    normalize_condition, parse_flow_mapping, skips_pull_request, skips_review_action, unquote,
+    REQUIRED_REVIEW_ACTIONS, decode_yaml_scalar, flow_items, flow_sequence_closes,
+    group_references_property, normalize_condition, parse_flow_mapping, parse_flow_sequence_lines,
+    skips_pull_request, skips_review_action, unquote,
 };
 use crate::Finding;
 use crate::files::has_extension;
@@ -51,11 +52,17 @@ fn indent(line: &str) -> usize {
     line.len().saturating_sub(line.trim_start().len())
 }
 
-/// Splits `key: value` (or `- key: value`) into its trimmed key and value.
-fn key_value(line: &str) -> Option<(&str, &str)> {
+/// Splits `key: value` (or `- key: value`) into its unquoted key and raw trimmed value.
+fn raw_key_value(line: &str) -> Option<(&str, &str)> {
     let entry = line.trim().trim_start_matches("- ");
     let (key, value) = entry.split_once(':')?;
-    Some((unquote(key), unquote(value)))
+    Some((unquote(key), value.trim()))
+}
+
+/// Splits `key: value` (or `- key: value`) into its trimmed unquoted key and value.
+fn key_value(line: &str) -> Option<(&str, &str)> {
+    let (key, value) = raw_key_value(line)?;
+    Some((key, unquote(value)))
 }
 
 /// The events a workflow triggers on, each with its 1-based line.
@@ -69,23 +76,28 @@ fn triggers(lines: &[&str]) -> Vec<(String, usize)> {
         return out;
     };
     if !value.is_empty() {
-        let push_flow = |out: &mut Vec<(String, usize)>, chunk: &str, line_no: usize| {
-            out.extend(
-                flow_items(chunk)
-                    .into_iter()
-                    .map(|name| (name.to_owned(), line_no)),
-            );
-        };
-        push_flow(&mut out, value, at + 1);
-        if value.starts_with('[') && !value.contains(']') {
-            for (i, line) in rest {
-                if !line.trim().is_empty() && indent(line) == 0 {
-                    break;
+        if value.starts_with('[') {
+            let mut chunks = vec![(at + 1, value)];
+            if !flow_sequence_closes(&chunks) {
+                for (i, line) in rest {
+                    if !line.trim().is_empty() && indent(line) == 0 {
+                        break;
+                    }
+                    chunks.push((i + 1, line));
+                    if flow_sequence_closes(&chunks) {
+                        break;
+                    }
                 }
-                push_flow(&mut out, line, i + 1);
-                if line.contains(']') {
-                    break;
-                }
+            }
+            out.extend(parse_flow_sequence_lines(&chunks));
+        } else if value.starts_with('{') {
+            if let Some(entries) = parse_flow_mapping(value) {
+                out.extend(entries.into_iter().map(|(k, _)| (k.to_owned(), at + 1)));
+            }
+        } else {
+            let decoded = decode_yaml_scalar(value);
+            if !decoded.is_empty() {
+                out.push((decoded, at + 1));
             }
         }
         return out;
@@ -256,21 +268,21 @@ fn if_condition(lines: &[&str], block: &Range<usize>) -> String {
     let head_trimmed = head.trim_start();
     let key_indent = indent(head) + 2;
     if head_trimmed.starts_with("- ")
-        && let Some((k, v)) = key_value(head)
+        && let Some((k, v)) = raw_key_value(head)
         && k == "if"
     {
-        return v.to_owned();
+        return decode_yaml_scalar(v);
     }
     let body = lines.get(block.start + 1..block.end).unwrap_or_default();
     let Some(at) = body.iter().position(|line| {
-        indent(line) == key_indent && key_value(line).is_some_and(|(key, _)| key == "if")
+        indent(line) == key_indent && raw_key_value(line).is_some_and(|(key, _)| key == "if")
     }) else {
         return String::new();
     };
     let mut condition = body
         .get(at)
-        .and_then(|line| key_value(line))
-        .map_or_else(String::new, |(_, value)| value.to_owned());
+        .and_then(|line| raw_key_value(line))
+        .map_or_else(String::new, |(_, value)| decode_yaml_scalar(value));
     for line in body.iter().skip(at + 1) {
         if !line.trim().is_empty() && indent(line) <= key_indent {
             break;
@@ -297,8 +309,6 @@ fn pinned_local_reviewer(
                 || norm_checkout == step_cond;
             job.contains(&checkout.start)
                 && checkout.end <= step.start
-                && !is_disabled_condition(&checkout_cond)
-                && !skips_pull_request(&checkout_cond)
                 && !skips_review_action(&checkout_cond)
                 && condition_matches
                 && step_uses_line(lines, checkout, "actions/checkout@").is_some()
@@ -553,21 +563,13 @@ fn inspect(rel: &Path, text: &str) -> Workflow {
         && cancels_pr_in_progress(&lines)
         && all_jobs
             .iter()
-            .filter(|job| {
-                let cond = if_condition(&lines, job);
-                !is_disabled_condition(&cond)
-                    && !skips_pull_request(&cond)
-                    && !skips_review_action(&cond)
-            })
+            .filter(|job| !skips_review_action(&if_condition(&lines, job)))
             .any(|job| {
                 all_steps
                     .iter()
                     .filter(|step| job.contains(&step.start))
                     .any(|step| {
-                        let cond = if_condition(&lines, step);
-                        !is_disabled_condition(&cond)
-                            && !skips_pull_request(&cond)
-                            && !skips_review_action(&cond)
+                        !skips_review_action(&if_condition(&lines, step))
                             && (step_uses_line(&lines, step, "Factory-AI/droid-action@").is_some()
                                 || pinned_local_reviewer(&lines, step, job, &all_steps))
                             && step_with_input(&lines, step, "automatic_review") == Some("true")
@@ -1080,6 +1082,86 @@ jobs:
             "        with: { fetch-depth: 0, persist-credentials: 'false' }",
         );
         assert!(run(&[("review.yml", &inline_with)]).is_empty());
+    }
+
+    #[test]
+    fn handles_wrapped_quoted_triggers_yaml_escapes_apostrophes_numbers_and_indents() {
+        // Wrapped double-quoted event followed by forbidden pull_request_target trigger.
+        let wrapped_quoted = "on: [\"pu\\\n  sh\", pull_request_target]\njobs: {}\n";
+        assert_eq!(
+            run(&[("review.yml", REVIEW), ("target.yml", wrapped_quoted)]),
+            vec![
+                "workflows: .github/workflows/target.yml:2: pull_request_target runs with a write token and secrets beside pull-request code; use pull_request"
+            ]
+        );
+
+        // Inline flow-mapping `on:` trigger with pull_request_target.
+        let inline_target = "on: {pull_request_target: {}}\njobs: {}\n";
+        assert_eq!(
+            run(&[("review.yml", REVIEW), ("inline.yml", inline_target)]),
+            vec![
+                "workflows: .github/workflows/inline.yml:1: pull_request_target runs with a write token and secrets beside pull-request code; use pull_request"
+            ]
+        );
+
+        // YAML single-quoted guard with doubled apostrophes.
+        let yaml_quoted_guard = REVIEW.replace(
+            "  review:\n    steps:",
+            "  review:\n    if: 'github.event_name == ''pull_request'''\n    steps:",
+        );
+        assert!(run(&[("review.yml", &yaml_quoted_guard)]).is_empty());
+
+        // Plain-scalar apostrophes in inline flow mappings (branches and checkout with:).
+        let apostrophe_branch = REVIEW
+            .replace(
+                "  pull_request:\n    types: [opened, ready_for_review, reopened, synchronize]",
+                "  pull_request: {branches: [feature/team's-work], types: [opened, ready_for_review, reopened, synchronize]}",
+            )
+            .replace(
+                "        with:\n          persist-credentials: false",
+                "        with: { path: don't, persist-credentials: false }",
+            );
+        assert!(run(&[("review.yml", &apostrophe_branch)]).is_empty());
+
+        // Quoted `}}` inside interpolation strings (concurrency group and if: wrapper).
+        let quoted_braces = REVIEW
+            .replace(
+                "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
+                "${{ format('review-}}-{0}', github.ref) }}",
+            )
+            .replace(
+                "  review:\n    steps:",
+                "  review:\n    if: ${{ github.event_name == 'pull_request' && '}}' != '' }}\n    steps:",
+            );
+        assert!(run(&[("review.yml", &quoted_braces)]).is_empty());
+
+        // Numeric guards: -0 disables reviewer; 1 and 1e+3 remain enabled.
+        let neg_zero = REVIEW.replace("  review:\n    steps:", "  review:\n    if: -0\n    steps:");
+        assert_eq!(run(&[("review.yml", &neg_zero)]).len(), 1);
+        for ok_num in ["1", "github.run_number >= 1e+3"] {
+            let yaml = REVIEW.replace(
+                "  review:\n    steps:",
+                &format!("  review:\n    if: {ok_num}\n    steps:"),
+            );
+            assert!(
+                run(&[("review.yml", &yaml)]).is_empty(),
+                "expected acceptance for numeric guard: {ok_num}"
+            );
+        }
+
+        // Explicit YAML block-scalar indentation indicators in both orders (>2- and >-2).
+        for header in [">2-", ">-2"] {
+            let yaml = REVIEW.replace(
+                "  review:\n    steps:",
+                &format!(
+                    "  review:\n    if: {header}\n      github.event_name == 'pull_request'\n    steps:"
+                ),
+            );
+            assert!(
+                run(&[("review.yml", &yaml)]).is_empty(),
+                "expected acceptance for block-scalar header: {header}"
+            );
+        }
     }
 
     #[test]
