@@ -263,24 +263,24 @@ impl History {
         true
     }
 
-    /// Moves the cursor to timeline state `index` by repeated [`History::undo`]
-    /// or [`History::redo`], leaving `current` holding that state.
+    /// Moves to timeline state `index` by repeated [`History::undo`] or
+    /// [`History::redo`], leaving `current` holding that state.
     ///
-    /// Returns `true` when the cursor ends on `index` (including when it already
-    /// was there). Returns `false` without changing anything when `index` is out
-    /// of range, and `false` at the last state reached when an oversized snapshot
-    /// clears the chain mid-jump.
+    /// Returns `true` when that state was reached (including when it already was
+    /// current). Evicting other states along the way to stay within the count or
+    /// byte bounds shifts indices but does not stop the jump. Returns `false`
+    /// without changing anything when `index` is out of range, and `false` at the
+    /// last state reached when the target itself is evicted mid-jump.
     pub fn jump_to(&mut self, current: &mut Canvas, index: usize) -> bool {
         if index >= self.state_count() {
             return false;
         }
         let backwards = index < self.cursor();
         for _ in 0..self.cursor().abs_diff(index) {
-            let before = self.cursor();
             let moved = if backwards {
-                self.undo(current) && self.cursor() + 1 == before
+                self.undo(current)
             } else {
-                self.redo(current) && self.cursor() == before + 1
+                self.redo(current)
             };
             if !moved {
                 return false;
@@ -575,17 +575,28 @@ mod tests {
         assert_eq!((chain.cursor(), chain.state_count()), (0, 2));
         assert_eq!(doc.get_pixel(0, 0), Some(Color::WHITE));
 
-        // An oversized state in the middle of a forward jump clears the undo chain:
-        // the jump reports failure at the state it actually reached.
+        // Byte-budget eviction of older states shifts indices without stopping
+        // the jump: A, B, C (4 bytes each) plus an 8-byte live D in 12 bytes.
+        let mut tight = History::with_byte_budget(10, 12);
+        let mut sheet = Canvas::new(1, 1, Color::rgb(10, 0, 0)).unwrap();
+        history_push_color(&mut tight, &mut sheet, Color::rgb(20, 0, 0));
+        history_push_color(&mut tight, &mut sheet, Color::rgb(30, 0, 0));
+        tight.push(&sheet);
+        sheet.resize(2, 1, Color::WHITE).unwrap();
+        assert_eq!(tight.cursor(), 3);
+        assert!(tight.jump_to(&mut sheet, 1));
+        assert_eq!(red(&sheet), Some(20));
+
+        // A forward jump whose target is evicted stops at the last state reached.
         let mut forward = History::with_byte_budget(10, 8);
-        let mut page = Canvas::new(1, 1, Color::WHITE).unwrap();
-        history_push_color(&mut forward, &mut page, Color::RED);
-        history_push_color(&mut forward, &mut page, Color::BLUE);
+        let mut page = Canvas::new(1, 1, Color::rgb(1, 0, 0)).unwrap();
+        history_push_color(&mut forward, &mut page, Color::rgb(2, 0, 0));
+        history_push_color(&mut forward, &mut page, Color::rgb(3, 0, 0));
         assert!(forward.jump_to(&mut page, 0));
-        page.resize(2, 2, Color::GREEN).unwrap(); // live canvas now exceeds the budget
+        page.resize(2, 1, Color::rgb(9, 0, 0)).unwrap(); // live canvas is now 8 bytes
         assert!(!forward.jump_to(&mut page, 2));
-        assert_eq!((forward.cursor(), forward.redo_len()), (0, 1));
-        assert_eq!(page.get_pixel(0, 0), Some(Color::RED));
+        assert_eq!(red(&page), Some(2));
+        assert!(!forward.can_redo());
     }
 
     fn history_push_color(history: &mut History, canvas: &mut Canvas, color: Color) {

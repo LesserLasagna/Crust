@@ -62,17 +62,35 @@ impl PaintAppState {
             });
     }
 
+    /// Returns the region that differs between the live canvas and the state it
+    /// just left: the whole canvas when `previous_size` differs, otherwise the
+    /// diff against timeline state `previous` when it is still retained. Skipped
+    /// entirely when transition effects are off.
+    fn history_move_bounds(
+        &self,
+        previous_size: (u32, u32),
+        previous: Option<usize>,
+    ) -> Option<(u32, u32, u32, u32)> {
+        if !self.preferences.history_transition_effects {
+            return None;
+        }
+        let size = (self.canvas.width(), self.canvas.height());
+        if size != previous_size {
+            return Some((0, 0, size.0, size.1));
+        }
+        self.history
+            .state_canvas(previous?, &self.canvas)
+            .and_then(|canvas| self.canvas.diff_bounds(canvas))
+    }
+
     /// Undoes the most recent edit, returning `true` if state changed.
     pub(crate) fn undo(&mut self) -> bool {
         self.prepare_undo();
+        let size = (self.canvas.width(), self.canvas.height());
         if !self.history.undo(&mut self.canvas) {
             return false;
         }
-        let undone = self.history.cursor() + 1;
-        let bounds = self
-            .history
-            .state_canvas(undone, &self.canvas)
-            .and_then(|previous| self.canvas.diff_bounds(previous));
+        let bounds = self.history_move_bounds(size, Some(self.history.cursor() + 1));
         self.finish_history_move(bounds);
         "Undid last edit".clone_into(&mut self.status_message);
         true
@@ -84,15 +102,11 @@ impl PaintAppState {
             return false;
         }
         self.prepare_redo();
+        let size = (self.canvas.width(), self.canvas.height());
         if !self.history.redo(&mut self.canvas) {
             return false;
         }
-        let bounds = self
-            .history
-            .cursor()
-            .checked_sub(1)
-            .and_then(|previous| self.history.state_canvas(previous, &self.canvas))
-            .and_then(|previous| self.canvas.diff_bounds(previous));
+        let bounds = self.history_move_bounds(size, self.history.cursor().checked_sub(1));
         self.finish_history_move(bounds);
         "Redid edit".clone_into(&mut self.status_message);
         true
@@ -119,26 +133,40 @@ impl PaintAppState {
     }
 
     /// Jumps to timeline state `index` through the undo/redo path, returning
-    /// `true` when the cursor ends on it. Ignored while a modal is open, for the
+    /// `true` when that state was reached. Ignored while a modal is open, for the
     /// current state, and for out-of-range indices.
+    ///
+    /// Jumping backwards first commits a floating selection like undo does; the
+    /// target keeps its identity even when that commit evicts older states, and
+    /// the jump is abandoned when the commit evicts the target itself.
     pub(crate) fn jump_to_history_state(&mut self, index: usize) -> bool {
         let cursor = self.history.cursor();
         if self.modal != ActiveModal::None || index == cursor || index >= self.history.state_count()
         {
             return false;
         }
-        if index < cursor {
+        let target = if index < cursor {
+            let before = self.history.revision();
             self.prepare_undo();
+            let committed = usize::from(self.history.revision() != before);
+            self.history
+                .cursor()
+                .checked_sub(cursor - index + committed)
         } else {
             self.prepare_redo();
-        }
+            Some(index)
+        };
+        let Some(target) = target else {
+            "History state is no longer available".clone_into(&mut self.status_message);
+            return false;
+        };
         let before = self
             .preferences
             .history_transition_effects
             .then(|| self.canvas.clone());
-        let from = self.history.cursor();
-        let reached = self.history.jump_to(&mut self.canvas, index);
-        if self.history.cursor() == from {
+        let revision = self.history.revision();
+        let reached = self.history.jump_to(&mut self.canvas, target);
+        if self.history.revision() == revision {
             return false;
         }
         let bounds = before.and_then(|previous| self.canvas.diff_bounds(&previous));

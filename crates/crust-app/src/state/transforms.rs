@@ -30,6 +30,9 @@ impl PaintAppState {
                 return;
             };
             floating.patch.apply_transform(transform);
+            if floating.action != super::clipboard::PASTE_ACTION {
+                floating.action = label;
+            }
             self.update_floating_selection_bounds();
             self.texture_dirty = true;
             self.status_message = format!("{label} (selection)");

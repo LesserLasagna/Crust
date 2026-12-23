@@ -134,6 +134,8 @@ pub(crate) struct FloatingSelection {
     pub(crate) patch: SelectionBuffer,
     /// Current top-left canvas coordinate of `patch`.
     pub(crate) offset: Point,
+    /// History timeline label recorded when the patch is committed.
+    pub(crate) action: &'static str,
 }
 
 /// Active rectangular selection bounds and optional floating pixel payload.
@@ -816,6 +818,7 @@ impl PaintAppState {
             origin_snapshot: Some(origin_snapshot),
             patch,
             offset: Point::new(ox, oy),
+            action: "Move Selection",
         });
     }
 
@@ -1007,11 +1010,7 @@ impl PaintAppState {
             self.texture_dirty = true;
             return;
         };
-        let label = if floating.origin_snapshot.is_some() {
-            "Move Selection"
-        } else {
-            "Paste"
-        };
+        let label = floating.action;
         let snapshot = floating
             .origin_snapshot
             .unwrap_or_else(|| self.canvas.clone());

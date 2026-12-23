@@ -1,6 +1,6 @@
 use crust_core::{Color, ImageTransform, Point, Tool};
 
-use super::small_state;
+use super::{drag_move, select_rect, small_state};
 use crate::preferences::UserPreferences;
 use crate::state::{PaintAppState, PointerButton};
 
@@ -221,4 +221,71 @@ fn timeline_visibility_follows_the_toggle_and_the_settings_preference() {
     assert!(!state.show_history_timeline);
     assert!(!state.preferences.show_history_timeline);
     assert!(!state.preferences.history_transition_effects);
+}
+
+#[test]
+fn backward_jump_keeps_its_target_when_committing_a_floating_move_evicts_states() {
+    let build = || {
+        let mut state = small_state(8, 8);
+        state.history.set_max_snapshots(2);
+        stroke(&mut state, Tool::Pencil, Point::new(0, 0), Point::new(0, 0));
+        let second = state.canvas.clone();
+        stroke(&mut state, Tool::Pencil, Point::new(1, 0), Point::new(1, 0));
+        select_rect(&mut state, Point::new(0, 0), Point::new(1, 1));
+        drag_move(&mut state, Point::new(0, 0), Point::new(4, 4));
+        assert!(
+            state
+                .selection
+                .as_ref()
+                .is_some_and(|s| s.floating.is_some())
+        );
+        (state, second)
+    };
+
+    // Committing the move evicts the oldest state; the clicked state is still reached.
+    let (mut state, second) = build();
+    assert!(state.jump_to_history_state(1));
+    assert_eq!(state.canvas.as_rgba(), second.as_rgba());
+
+    // The oldest state itself is evicted by the commit: the jump is abandoned.
+    let (mut state, _) = build();
+    assert!(!state.jump_to_history_state(0));
+    assert_eq!(state.status_message, "History state is no longer available");
+    assert_eq!(
+        state.history_state_title(state.history.cursor()),
+        "Move Selection"
+    );
+}
+
+#[test]
+fn floating_commits_are_named_after_the_action_that_created_them() {
+    let mut state = small_state(8, 8);
+    stroke(&mut state, Tool::Pencil, Point::new(0, 0), Point::new(1, 1));
+    select_rect(&mut state, Point::new(0, 0), Point::new(2, 2));
+    state.apply_transform(ImageTransform::InvertColors);
+    state.commit_floating_selection();
+    assert_eq!(titles(&state).last(), Some(&"Inverted colors"));
+
+    select_rect(&mut state, Point::new(0, 0), Point::new(2, 2));
+    state.copy_selection();
+    state.paste_selection();
+    state.apply_transform(ImageTransform::FlipHorizontal);
+    state.commit_floating_selection();
+    assert_eq!(titles(&state).last(), Some(&"Paste"));
+}
+
+#[test]
+fn undoing_a_resize_that_history_cannot_keep_for_redo_still_highlights_the_canvas() {
+    let mut state = small_state(4, 4);
+    stroke(&mut state, Tool::Pencil, Point::new(0, 0), Point::new(0, 0));
+    // The live canvas grows without a redo snapshot being retainable.
+    state.history = {
+        let mut history = crust_core::History::with_byte_budget(8, 4 * 4 * 4);
+        history.push_labeled(&small_state(4, 4).canvas, "Resize Canvas");
+        history
+    };
+    state.canvas.resize(8, 8, Color::WHITE).unwrap();
+    assert!(state.undo());
+    assert!(!state.history.can_redo());
+    assert_eq!(state.history_flash_at(0.0).map(|f| f.0), Some((0, 0, 4, 4)));
 }

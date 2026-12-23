@@ -21,8 +21,8 @@ const THUMB_AREA: egui::Vec2 = egui::vec2(56.0, 34.0);
 /// Thumbnail textures of the retained snapshots shown by the timeline strip.
 #[derive(Default)]
 pub(super) struct TimelineThumbs {
-    /// History revision and tile window the textures were built for.
-    key: Option<(u64, Range<usize>)>,
+    /// History revision the textures were built for.
+    revision: Option<u64>,
     /// Timeline state index and its texture (the live state has none).
     tiles: Vec<(usize, egui::TextureHandle)>,
 }
@@ -60,6 +60,8 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
     let (rect, resp) = ui.allocate_exact_size(TILE_SIZE, sense);
     let (fill, border, text) = if tile.current {
         (theme::PANEL, theme::SPARK, theme::TEXT)
+    } else if resp.has_focus() && enabled {
+        (theme::SURFACE_HOVER, theme::ACCENT_LAVENDER, theme::TEXT)
     } else if resp.hovered() && enabled {
         (theme::SURFACE_HOVER, theme::BORDER_VIOLET, theme::TEXT)
     } else {
@@ -121,8 +123,8 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
 impl PaintApp {
     /// Rebuilds the snapshot thumbnails when history or the visible window changed.
     fn sync_timeline_thumbs(&mut self, ctx: &egui::Context, window: Range<usize>) {
-        let key = Some((self.state.history.revision(), window.clone()));
-        if self.timeline_thumbs.key == key {
+        let revision = Some(self.state.history.revision());
+        if self.timeline_thumbs.revision == revision {
             return;
         }
         let cursor = self.state.history.cursor();
@@ -144,7 +146,7 @@ impl PaintApp {
                 ))
             })
             .collect();
-        self.timeline_thumbs.key = key;
+        self.timeline_thumbs.revision = revision;
     }
 
     /// Renders the miniature history timeline strip above the status bar.
@@ -186,7 +188,10 @@ impl PaintApp {
                                     current: index == cursor,
                                     redoable: index > cursor,
                                 };
-                                if paint_tile(ui, &tile, enabled).clicked() {
+                                let resp = paint_tile(ui, &tile, enabled);
+                                if resp.clicked() {
+                                    // Keep Ctrl+Z / Ctrl+Y working right after a jump.
+                                    resp.surrender_focus();
                                     jump = Some(index);
                                 }
                             }

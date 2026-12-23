@@ -7,6 +7,9 @@ use super::ClipboardSync;
 use super::{ActiveSelection, FloatingSelection, PaintAppState};
 use crate::clipboard::{ImageClipboard, validate_canvas_budget};
 
+/// History timeline label of a committed paste.
+pub(super) const PASTE_ACTION: &str = "Paste";
+
 impl PaintAppState {
     /// Installs the system clipboard backend (called for desktop runs and clipboard tests).
     pub(crate) fn set_clipboard_backend(&mut self, backend: Box<dyn ImageClipboard>) {
@@ -138,6 +141,7 @@ impl PaintAppState {
                 origin_snapshot,
                 patch,
                 offset: origin,
+                action: PASTE_ACTION,
             }),
         });
         self.texture_dirty = true;

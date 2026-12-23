@@ -143,7 +143,7 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 #### Scenario: Jumping to a state replays undo or redo and stops at a broken chain
 - GIVEN a `History` with several undo and redo states
 - WHEN `jump_to` targets an earlier, later, current, or out-of-range index
-- THEN the canvas and cursor match the target state for retained indices, the current index is a no-op returning `true`, an out-of-range index changes nothing and returns `false`, and a jump interrupted by a cleared chain returns `false` at the last state actually reached
+- THEN the canvas matches the target state for retained indices even when the count or byte bounds evict other states along the way, the current index is a no-op returning `true`, an out-of-range index changes nothing and returns `false`, and a jump whose target is evicted mid-way returns `false` at the last state actually reached
 
 #### Scenario: Thumbnails and diff bounds summarize snapshots
 - GIVEN canvases of equal or different dimensions

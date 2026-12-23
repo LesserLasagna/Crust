@@ -227,8 +227,12 @@ impl UserPreferences {
                     clamp_u64_to_usize(limit, MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT);
             }
             let flag = |key: &str| history.get(key).and_then(serde_json::Value::as_bool);
-            prefs.show_history_timeline = flag("show_timeline").unwrap_or(true);
-            prefs.history_transition_effects = flag("transition_effects").unwrap_or(true);
+            if let Some(show) = flag("show_timeline") {
+                prefs.show_history_timeline = show;
+            }
+            if let Some(effects) = flag("transition_effects") {
+                prefs.history_transition_effects = effects;
+            }
         }
         if let Some(iface) = root.get("interface").and_then(serde_json::Value::as_object) {
             if let Some(density) = iface
