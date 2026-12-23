@@ -416,6 +416,11 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - WHEN customized preferences are saved and reloaded vs when the file is missing, not a regular file (directory or FIFO), malformed JSON, or contains out-of-range or negative values
 - THEN valid saved preferences reload identically across sessions, while missing, non-regular, or malformed storage falls back cleanly to `UserPreferences::default()` without blocking startup, out-of-range integer fields (negative or beyond `u64`) clamp to safe bounds while fractional values keep the default, without panicking, and a non-UTF-8 config root environment value still selects its own preferences file
 
+#### Scenario: Desktop preferences are stored privately
+- GIVEN a per-user `crust` configuration directory that already exists with group- or world-writable permissions on Unix
+- WHEN preferences are saved to the default platform location
+- THEN the preferences file is written atomically with `0600` permissions and its `crust` directory is restricted to `0700`, so other local users cannot replace the stored telemetry consent
+
 #### Scenario: An opt-out that failed to persist is not reverted by a later save
 - GIVEN a desktop session whose telemetry opt-out was applied in memory but could not be written to the preferences file
 - WHEN a later Settings save that edits only unrelated fields succeeds

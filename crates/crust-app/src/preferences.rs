@@ -452,8 +452,31 @@ pub(crate) fn write_private_atomic_file(
 /// be written or renamed into place.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_to_path(path: &Path, prefs: &UserPreferences) -> Result<(), String> {
+    save_preferences_file(path, prefs, false)
+}
+
+/// Saves `prefs` like [`save_to_path`] and makes the parent directory private
+/// (`0o700` on Unix), so other local users cannot replace the stored telemetry
+/// consent through a group- or world-writable configuration directory. Only for
+/// a directory the application owns, such as the per-user `crust` config directory.
+///
+/// # Errors
+///
+/// Returns an error string if the directory cannot be created or the file cannot
+/// be written or renamed into place.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn save_to_private_dir(path: &Path, prefs: &UserPreferences) -> Result<(), String> {
+    save_preferences_file(path, prefs, true)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_preferences_file(
+    path: &Path,
+    prefs: &UserPreferences,
+    restrict_dir: bool,
+) -> Result<(), String> {
     let payload = prefs.to_json_string();
-    write_private_atomic_file(path, payload.as_bytes(), "preferences", true, false)
+    write_private_atomic_file(path, payload.as_bytes(), "preferences", true, restrict_dir)
         .map_err(|err| format!("Could not save preferences file: {err}"))
 }
 
@@ -485,7 +508,7 @@ pub fn save_user_preferences(prefs: &UserPreferences) -> Result<(), String> {
     {
         let path = default_preferences_path()
             .ok_or_else(|| "Could not determine user config directory".to_owned())?;
-        save_to_path(&path, prefs)
+        save_to_private_dir(&path, prefs)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -797,6 +820,45 @@ mod tests {
             assert!(fifo.exists());
             assert_eq!(load_from_path(&fifo), UserPreferences::default());
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn platform_save_makes_a_group_writable_config_directory_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::{load_from_path, save_to_path, save_to_private_dir};
+
+        let base =
+            std::env::temp_dir().join(format!("crust-prefs-mode-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("crust");
+        std::fs::create_dir_all(&dir).expect("create config directory");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))
+            .expect("loosen directory");
+        let path = dir.join("preferences.json");
+        let mode = |target: &std::path::Path| {
+            std::fs::metadata(target)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        // The generic path writer leaves a caller-chosen directory alone.
+        save_to_path(&path, &UserPreferences::default()).expect("plain save");
+        assert_eq!(mode(&dir), 0o777);
+
+        let prefs = UserPreferences {
+            telemetry_opt_in: true,
+            ..UserPreferences::default()
+        };
+        save_to_private_dir(&path, &prefs).expect("private save");
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(load_from_path(&path), prefs);
 
         let _ = std::fs::remove_dir_all(&base);
     }
