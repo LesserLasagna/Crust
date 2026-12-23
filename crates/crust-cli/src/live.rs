@@ -161,59 +161,89 @@ fn current_uid() -> Option<u32> {
     fs::metadata("/proc/self").ok().map(|meta| meta.uid())
 }
 
-/// Checks that an automatically discovered session file can only have been written
-/// by the current user: its directory must be a plain directory (not a symlink)
-/// that group and others cannot write, and the file a regular file that group and
-/// others cannot access; both must belong to `owner` when it is known.
+/// Prefix of every error that refuses an automatically discovered session file.
+const DISCOVERY_REFUSAL: &str = "Refusing session file";
+
+/// Reads an automatically discovered session file only when it can only have been
+/// written by the current user `owner`: its directory must be a plain directory
+/// (not a symlink) that `owner` owns and group and others cannot write, and the
+/// file a regular file with mode `0600` owned by `owner`. Refuses when `owner`
+/// is unknown.
 ///
-/// A file planted through a shared or symlinked directory would otherwise redirect
+/// The ownership and mode checks run on the opened file handle the bytes are read
+/// from, so replacing the path after the check cannot substitute another file. A
+/// file planted through a shared or symlinked directory would otherwise redirect
 /// live commands, with their payloads, to another user's endpoint.
 #[cfg(unix)]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "crate enforces rustc unreachable_pub"
 )]
-pub(crate) fn verify_discovery_trust(path: &Path, owner: Option<u32>) -> Result<(), RuntimeError> {
+pub(crate) fn read_trusted_discovery(
+    path: &Path,
+    owner: Option<u32>,
+) -> Result<Vec<u8>, RuntimeError> {
+    use std::io::Read;
     use std::os::unix::fs::MetadataExt;
 
     let untrusted = |what: &str| {
         RuntimeError(format!(
-            "Refusing session file {}: {what}; start desktop crust again or pass --session/--url",
+            "{DISCOVERY_REFUSAL} {}: {what}; start desktop crust again or pass --session/--url",
             path.display()
         ))
     };
-    let is_mine = |meta: &fs::Metadata| owner.is_none_or(|uid| meta.uid() == uid);
-    let Some(dir) = path.parent() else {
-        return Err(untrusted("it has no parent directory"));
+    let Some(uid) = owner else {
+        return Err(untrusted("the current user cannot be established"));
     };
-    // A missing directory or file is reported by the read that follows.
-    if let Ok(meta) = fs::symlink_metadata(dir) {
+    // A missing directory or file is reported by the open below.
+    if let Some(meta) = path.parent().and_then(|dir| fs::symlink_metadata(dir).ok()) {
         if !meta.file_type().is_dir() {
             return Err(untrusted("its directory is a symlink or not a directory"));
         }
-        if !is_mine(&meta) || meta.mode() & 0o022 != 0 {
+        if meta.uid() != uid {
+            return Err(untrusted("its directory belongs to another user"));
+        }
+        if meta.mode() & 0o022 != 0 {
             return Err(untrusted("its directory is writable by other users"));
         }
     }
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if !meta.file_type().is_file() {
-            return Err(untrusted("it is a symlink or not a regular file"));
-        }
-        if !is_mine(&meta) || meta.mode() & 0o077 != 0 {
-            return Err(untrusted("it is accessible to other users"));
-        }
+    // Checked before opening so a symlink is never followed and a FIFO never blocks.
+    if fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_file()) {
+        return Err(untrusted("it is a symlink or not a regular file"));
     }
-    Ok(())
+    let file = fs::File::open(path).map_err(|err| unreadable_session(path, &err))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| unreadable_session(path, &err))?;
+    if !meta.file_type().is_file() {
+        return Err(untrusted("it is a symlink or not a regular file"));
+    }
+    if meta.uid() != uid {
+        return Err(untrusted("it belongs to another user"));
+    }
+    if meta.mode() & 0o777 != 0o600 {
+        return Err(untrusted("its permissions are not 0600"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SESSION_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|err| unreadable_session(path, &err))?;
+    Ok(bytes)
 }
 
-fn read_session_file(path: &Path) -> Result<SessionCreds, RuntimeError> {
-    let bytes = fs::read(path).map_err(|err| {
-        RuntimeError(format!(
-            "Cannot read session file {} ({err}); start desktop crust or pass --file/--url",
-            path.display()
-        ))
-    })?;
-    let val: Value = serde_json::from_slice(&bytes).map_err(|err| {
+/// Upper bound on the bytes read from a discovered session file.
+#[cfg(unix)]
+const MAX_SESSION_BYTES: u64 = 64 * 1024;
+
+fn unreadable_session(path: &Path, err: &std::io::Error) -> RuntimeError {
+    RuntimeError(format!(
+        "Cannot read session file {} ({err}); start desktop crust or pass --file/--url",
+        path.display()
+    ))
+}
+
+fn parse_session(path: &Path, bytes: &[u8]) -> Result<SessionCreds, RuntimeError> {
+    let val: Value = serde_json::from_slice(bytes).map_err(|err| {
         RuntimeError(format!(
             "Malformed session.json at {}: {err}",
             path.display()
@@ -251,8 +281,10 @@ fn resolve_session(opts: &GlobalOpts) -> Result<SessionCreds, RuntimeError> {
         });
     }
 
-    let path = if let Some(explicit) = opts.session.clone() {
-        explicit
+    let (path, bytes) = if let Some(explicit) = opts.session.clone() {
+        // `--session` is the user's explicit choice and is read as given.
+        let bytes = fs::read(&explicit).map_err(|err| unreadable_session(&explicit, &err))?;
+        (explicit, bytes)
     } else {
         let discovered = default_session_path().ok_or_else(|| {
             RuntimeError(
@@ -260,12 +292,13 @@ fn resolve_session(opts: &GlobalOpts) -> Result<SessionCreds, RuntimeError> {
                     .to_owned(),
             )
         })?;
-        // Only automatic discovery is checked: `--session` is the user's explicit choice.
         #[cfg(unix)]
-        verify_discovery_trust(&discovered, current_uid())?;
-        discovered
+        let bytes = read_trusted_discovery(&discovered, current_uid())?;
+        #[cfg(not(unix))]
+        let bytes = fs::read(&discovered).map_err(|err| unreadable_session(&discovered, &err))?;
+        (discovered, bytes)
     };
-    let mut creds = read_session_file(&path)?;
+    let mut creds = parse_session(&path, &bytes)?;
     if let Some(tok) = token_override {
         creds.token = tok;
     }
@@ -532,8 +565,16 @@ pub(crate) fn execute_update_check(opts: &GlobalOpts) -> Result<CliOutput, Runti
     if opts.url.is_some() || opts.session.is_some() {
         return execute_live(&Command::UpdateCheck, opts);
     }
-    if opts.file.is_none()
-        && let Ok(creds) = resolve_session(opts)
+    let session = if opts.file.is_none() {
+        match resolve_session(opts) {
+            // An untrusted discovery file is reported, never silently bypassed.
+            Err(err) if err.0.starts_with(DISCOVERY_REFUSAL) => return Err(err),
+            other => other.ok(),
+        }
+    } else {
+        None
+    };
+    if let Some(creds) = session
         && let Ok((200, body)) = send_http(&creds, "GET", "/v1/updates/check", None)
         && let Ok(val) = serde_json::from_slice::<Value>(&body)
     {

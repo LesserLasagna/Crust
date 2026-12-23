@@ -28,9 +28,9 @@ Defines Crust's full-featured CLI (`crust-cli`) providing complete scriptable pa
 - THEN live mode calls `POST /v1/draw/shape` with the Bearer token, and headless `--file` mode loads, mutates, saves the PNG via `crust-core`, and exits `0`
 
 #### Scenario: Automatic discovery refuses a session file other users could have written
-- GIVEN a Unix system where `$XDG_RUNTIME_DIR/crust` is a symbolic link, is writable by group or others, or is not owned by the current user, or where `session.json` is a symbolic link, not a regular file, or accessible to group or others
-- WHEN `crust-cli` (directly or through `crust-mcp`) resolves a live session without `--session`, `--url`, or `--file`
-- THEN it exits with a runtime error naming the refused file and sends no request, never modifies or deletes anything in that directory, and still accepts an explicit `--session <path>` or `--url` with a token
+- GIVEN a Unix system where `$XDG_RUNTIME_DIR/crust` is a symbolic link, is writable by group or others, or is not owned by the current user, or where `session.json` is a symbolic link, not a regular file, not owned by the current user, or has permissions other than `0600`, or where the current user cannot be established
+- WHEN `crust-cli` (directly or through `crust-mcp`) resolves a live session without `--session`, `--url`, or `--file`, including for `update check`
+- THEN it exits with a runtime error naming the refused file and sends no request, checks ownership and permissions on the opened file it reads, never modifies or deletes anything in that directory, and still accepts an explicit `--session <path>` or `--url` with a token
 
 ### Requirement: Version Metadata and Explicit Update Check Commands
 `crust-cli` SHALL expose `-V`/`--version`, `crust-cli version` (matching `Help -> About Crust` / `GET /v1/meta`), and explicit `crust-cli update check` (matching `GET /v1/updates/check`). Version outputs MUST use `crust_core::version::release_version()`, support `--json` on subcommands, and perform zero background network calls on any other command.

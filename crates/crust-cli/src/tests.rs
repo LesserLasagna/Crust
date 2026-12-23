@@ -585,14 +585,17 @@ mod discovery_trust {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
 
-    use crate::live::verify_discovery_trust;
+    use crate::live::read_trusted_discovery;
 
     fn set_mode(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    fn reason(path: &Path, owner: Option<u32>) -> Option<String> {
-        verify_discovery_trust(path, owner).err().map(|err| err.0)
+    fn refusal(path: &Path, owner: Option<u32>) -> String {
+        read_trusted_discovery(path, owner)
+            .err()
+            .map(|err| err.0)
+            .unwrap_or_default()
     }
 
     #[test]
@@ -603,42 +606,48 @@ mod discovery_trust {
         fs::create_dir_all(&dir).unwrap();
         set_mode(&dir, 0o700);
         let file = dir.join("session.json");
-        fs::write(&file, "{}").unwrap();
+        fs::write(&file, "{\"url\":\"u\"}").unwrap();
         set_mode(&file, 0o600);
         let me = fs::metadata(&dir).unwrap().uid();
+        let other = me.wrapping_add(1);
 
-        assert_eq!(reason(&file, Some(me)), None);
-        assert_eq!(reason(&file, None), None);
-        // A missing file or directory is left to the read that follows.
-        assert_eq!(reason(&dir.join("absent.json"), Some(me)), None);
         assert_eq!(
-            reason(&base.join("absent").join("session.json"), Some(me)),
-            None
+            read_trusted_discovery(&file, Some(me)).ok().as_deref(),
+            Some(b"{\"url\":\"u\"}".as_slice())
         );
+        // A missing file is an ordinary read error, not a refusal.
+        assert!(refusal(&dir.join("absent.json"), Some(me)).starts_with("Cannot read"));
 
-        let contains = |path: &Path, owner, needle: &str| {
-            let message = reason(path, owner).unwrap_or_default();
+        let refused = |path: &Path, owner, needle: &str| {
+            let message = refusal(path, owner);
+            assert!(message.starts_with("Refusing session file"), "{message}");
             assert!(message.contains(needle), "{message}");
         };
-        contains(&file, Some(me.wrapping_add(1)), "writable by other users");
+        // No established identity means no trust.
+        refused(&file, None, "current user cannot be established");
+        refused(&file, Some(other), "directory belongs to another user");
         set_mode(&dir, 0o770);
-        contains(&file, Some(me), "writable by other users");
+        refused(&file, Some(me), "directory is writable by other users");
         set_mode(&dir, 0o700);
-        set_mode(&file, 0o640);
-        contains(&file, Some(me), "accessible to other users");
+        for mode in [0o640, 0o400, 0o700] {
+            set_mode(&file, mode);
+            refused(&file, Some(me), "permissions are not 0600");
+        }
         set_mode(&file, 0o600);
 
         // A symlinked directory or file is refused even when its target is private.
         let link = base.join("linked");
         std::os::unix::fs::symlink(&dir, &link).unwrap();
-        contains(
+        refused(
             &link.join("session.json"),
             Some(me),
             "directory is a symlink",
         );
         let file_link = dir.join("alias.json");
         std::os::unix::fs::symlink(&file, &file_link).unwrap();
-        contains(&file_link, Some(me), "not a regular file");
+        refused(&file_link, Some(me), "not a regular file");
+        // Nothing was modified or removed by the checks.
+        assert!(file.exists() && file_link.exists() && link.exists());
 
         let _ = fs::remove_dir_all(&base);
     }

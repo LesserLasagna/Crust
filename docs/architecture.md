@@ -61,7 +61,9 @@ adding browser dependencies to the single Rust devcontainer image.
   UI thread and are gated off `wasm32`.
 - Local files never enter telemetry payloads. See [privacy](../PRIVACY.md).
 - Desktop embeds a loopback-only authenticated OpenAPI 3.1 server (`crust-api`,
-  `$XDG_RUNTIME_DIR/crust/session.json`). The WebAssembly app runs strictly
+  `$XDG_RUNTIME_DIR/crust/session.json`, written `0600` in a `0700` directory;
+  `crust-cli` only auto-discovers it when both are private to the current user).
+  The WebAssembly app runs strictly
   client-side with zero server storage bindings, cookies, or outbound telemetry.
 
 See [QA](qa.md), [operations](runbooks/operations.md), and
