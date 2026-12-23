@@ -39,11 +39,20 @@ fn timeline_names_each_state_after_the_action_that_produced_it() {
         ]
     );
 
+    // Deleting a stationary selection is named too.
+    state.set_tool(Tool::Select);
+    state.begin_stroke(Point::new(1, 1), PointerButton::Primary);
+    state.continue_stroke(Point::new(4, 4));
+    state.end_stroke();
+    state.delete_selection();
+    assert_eq!(titles(&state).last(), Some(&"Delete Selection"));
+    assert!(state.undo());
+
     // Undo keeps the names of redoable states; the cursor moves instead.
     assert!(state.undo());
     assert!(state.undo());
     assert_eq!(state.history.cursor(), 3);
-    assert_eq!(titles(&state).len(), 6);
+    assert_eq!(titles(&state).len(), 7);
     assert_eq!(state.history_state_title(5), "Clear Canvas");
 }
 

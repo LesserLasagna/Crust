@@ -1035,7 +1035,7 @@ impl PaintAppState {
                 self.canvas.mark_dirty();
             }
         } else {
-            self.history.push(&self.canvas);
+            self.history.push_labeled(&self.canvas, "Delete Selection");
             let _ = self
                 .canvas
                 .clear_region(active.bounds, self.secondary_color);

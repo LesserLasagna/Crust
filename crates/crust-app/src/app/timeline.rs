@@ -102,18 +102,20 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
     );
     painter.galley(text_pos, galley, text);
 
-    let name = format!("History {}: {}", tile.number, tile.title);
     resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::Button, enabled, tile.current, name.clone())
+        let name = format!("History {}: {}", tile.number, tile.title);
+        egui::WidgetInfo::selected(egui::Role::Button, enabled, tile.current, name)
     });
-    let hint = if tile.current {
-        format!("{} (current state)", tile.title)
-    } else if tile.redoable {
-        format!("Redo to: {}", tile.title)
-    } else {
-        format!("Undo to: {}", tile.title)
-    };
-    resp.on_hover_text(hint)
+    resp.on_hover_ui(|ui| {
+        let prefix = if tile.current {
+            "Current state"
+        } else if tile.redoable {
+            "Redo to"
+        } else {
+            "Undo to"
+        };
+        ui.label(format!("{prefix}: {}", tile.title));
+    })
 }
 
 impl PaintApp {
