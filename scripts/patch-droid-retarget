@@ -9,9 +9,26 @@ import sys
 
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 WORKFLOW_PATH = Path(__file__).resolve().parents[1] / ".github/workflows/droid-review.yml"
+MARKERS_REL = Path("src/core/review/markers/index.ts")
 LIFECYCLE_REL = Path("src/github/operations/review-lifecycle.ts")
 TAG_REL = Path("src/tag/index.ts")
 ACTION_REL = Path("action.yml")
+MARKERS_TYPE_ANCHOR = "  securityReviewedHead?: string;"
+MARKERS_TYPE_REPLACEMENT = MARKERS_TYPE_ANCHOR + "\n  securityReviewedBase?: string;"
+MARKERS_DECODE_ANCHOR = (
+    '    ...(typeof value.securityReviewedHead === "string" &&\n'
+    "    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value.securityReviewedHead)\n"
+    "      ? { securityReviewedHead: value.securityReviewedHead }\n"
+    "      : {}),"
+)
+MARKERS_DECODE_REPLACEMENT = (
+    MARKERS_DECODE_ANCHOR
+    + "\n"
+    + '    ...(typeof value.securityReviewedBase === "string" &&\n'
+    + "    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value.securityReviewedBase)\n"
+    + "      ? { securityReviewedBase: value.securityReviewedBase }\n"
+    + "      : {}),"
+)
 LIFECYCLE_ANCHOR = "  const plan = planIncrementalReview({"
 LIFECYCLE_REPLACEMENT = (
     "  const targetBase = options.baseSha || process.env.REVIEW_BASE_SHA;\n"
@@ -20,19 +37,43 @@ LIFECYCLE_REPLACEMENT = (
     "  );\n"
     '  if (options.context.eventAction === "edited" || baseChanged) {\n'
     "    delete state.securityReviewedHead;\n"
+    "    delete state.securityReviewedBase;\n"
     "  }\n"
     "  const securityEnabled =\n"
     "    Boolean(options.securityOnly) ||\n"
     '    process.env.SECURITY_REVIEW_ENABLED === "true";\n'
-    "  const securityMissingForHead = Boolean(\n"
-    "    state.head && securityEnabled && state.securityReviewedHead !== state.head,\n"
+    "  const securityMissingForBaseline = Boolean(\n"
+    "    state.head &&\n"
+    "      securityEnabled &&\n"
+    "      (state.securityReviewedHead !== state.head ||\n"
+    "        (targetBase && state.securityReviewedBase !== targetBase)),\n"
     "  );\n"
     "  const full =\n"
     "    options.full ||\n"
     '    options.context.eventAction === "edited" ||\n'
     "    Boolean(state.base && targetBase && state.base !== targetBase) ||\n"
-    "    securityMissingForHead;\n"
+    "    securityMissingForBaseline;\n"
     + LIFECYCLE_ANCHOR
+)
+LIFECYCLE_FINISH_ANCHOR = "    run.state.securityReviewedHead = run.head;"
+LIFECYCLE_FINISH_REPLACEMENT = (
+    "  {\n"
+    "    run.state.securityReviewedHead = run.head;\n"
+    "    if (run.base && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(run.base))\n"
+    "      run.state.securityReviewedBase = run.base;\n"
+    "  }"
+)
+LIFECYCLE_FINISH_GUARD_ANCHOR = "  if (\n    !failed &&\n    !run.superseded &&"
+LIFECYCLE_FINISH_GUARD_REPLACEMENT = (
+    "  if (\n"
+    "    run.base &&\n"
+    "    run.state.securityReviewedBase &&\n"
+    "    run.state.securityReviewedBase !== run.base\n"
+    "  ) {\n"
+    "    delete run.state.securityReviewedHead;\n"
+    "    delete run.state.securityReviewedBase;\n"
+    "  }\n"
+    + LIFECYCLE_FINISH_GUARD_ANCHOR
 )
 TAG_ANCHOR = "): Promise<boolean> {\n  const { owner, repo } = context.repository;"
 TAG_REPLACEMENT = TAG_ANCHOR.replace(
@@ -42,22 +83,19 @@ TAG_REPLACEMENT = TAG_ANCHOR.replace(
 )
 TAG_LIVE_BASE_ANCHOR = "    const comments = await octokit.rest.issues.listComments({"
 TAG_LIVE_BASE_REPLACEMENT = (
-    "    let targetBase: string | undefined;\n"
-    '    if (typeof octokit.rest?.pulls?.get === "function") {\n'
-    "      const { data: livePr } = await octokit.rest.pulls.get({\n"
-    "        owner,\n"
-    "        repo,\n"
-    "        pull_number: context.entityNumber,\n"
-    "      });\n"
-    "      targetBase = livePr.base?.sha;\n"
-    "      if (!targetBase || (livePr.head?.sha && livePr.head.sha !== pr.headRefOid)) return false;\n"
-    "    }\n"
+    "    const { data: livePr } = await octokit.rest.pulls.get({\n"
+    "      owner,\n"
+    "      repo,\n"
+    "      pull_number: context.entityNumber,\n"
+    "    });\n"
+    "    const targetBase = livePr.base?.sha;\n"
+    "    if (!targetBase || (livePr.head?.sha && livePr.head.sha !== pr.headRefOid)) return false;\n"
     + TAG_LIVE_BASE_ANCHOR
 )
 TAG_SECURITY_ANCHOR = "        state.securityReviewedHead === pr.headRefOid\n      );"
 TAG_SECURITY_REPLACEMENT = (
     "        state.securityReviewedHead === pr.headRefOid &&\n"
-    "        (!targetBase || state.base === targetBase)\n"
+    "        state.securityReviewedBase === targetBase\n"
     "      );"
 )
 ACTION_ENV_I_ANCHOR = '          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \\'
@@ -247,17 +285,33 @@ def extract_pinned_ref(workflow_path=WORKFLOW_PATH):
 
 
 def apply_patch(checkout_dir):
-    """Patch review-lifecycle.ts, tag/index.ts, and action.yml in-place; fail closed on drift."""
+    """Patch markers, review-lifecycle, tag/index, and action.yml in-place; fail closed on drift."""
     root = Path(checkout_dir)
+    markers = root / MARKERS_REL
     lifecycle = root / LIFECYCLE_REL
     tag = root / TAG_REL
     action = root / ACTION_REL
-    if not lifecycle.is_file():
-        raise ValueError(f"missing upstream file: {lifecycle}")
-    if not tag.is_file():
-        raise ValueError(f"missing upstream file: {tag}")
-    if not action.is_file():
-        raise ValueError(f"missing upstream file: {action}")
+    for path in (markers, lifecycle, tag, action):
+        if not path.is_file():
+            raise ValueError(f"missing upstream file: {path}")
+
+    markers_text = markers.read_text(encoding="utf-8")
+    if "securityReviewedBase" in markers_text:
+        raise ValueError(f"markers codec already patched: {markers}")
+    markers_type_count = markers_text.count(MARKERS_TYPE_ANCHOR)
+    if markers_type_count != 1:
+        raise ValueError(
+            f"expected 1 securityReviewedHead type anchor in {markers}, found {markers_type_count}"
+        )
+    markers_decode_count = markers_text.count(MARKERS_DECODE_ANCHOR)
+    if markers_decode_count != 1:
+        raise ValueError(
+            f"expected 1 securityReviewedHead decode anchor in {markers}, found {markers_decode_count}"
+        )
+    patched_markers = markers_text.replace(MARKERS_TYPE_ANCHOR, MARKERS_TYPE_REPLACEMENT, 1)
+    patched_markers = patched_markers.replace(
+        MARKERS_DECODE_ANCHOR, MARKERS_DECODE_REPLACEMENT, 1
+    )
 
     lifecycle_text = lifecycle.read_text(encoding="utf-8")
     anchor_count = lifecycle_text.count(LIFECYCLE_ANCHOR)
@@ -270,8 +324,24 @@ def apply_patch(checkout_dir):
         raise ValueError(
             f"expected 2 'full: options.full,' sites in {lifecycle}, found {full_count}"
         )
+    finish_guard_count = lifecycle_text.count(LIFECYCLE_FINISH_GUARD_ANCHOR)
+    if finish_guard_count != 1:
+        raise ValueError(
+            f"expected 1 finishReviewLifecycle guard anchor in {lifecycle}, found {finish_guard_count}"
+        )
+    finish_count = lifecycle_text.count(LIFECYCLE_FINISH_ANCHOR)
+    if finish_count != 1:
+        raise ValueError(
+            f"expected 1 securityReviewedHead write anchor in {lifecycle}, found {finish_count}"
+        )
     patched_lifecycle = lifecycle_text.replace(LIFECYCLE_ANCHOR, LIFECYCLE_REPLACEMENT, 1)
     patched_lifecycle = patched_lifecycle.replace("full: options.full,", "full,")
+    patched_lifecycle = patched_lifecycle.replace(
+        LIFECYCLE_FINISH_GUARD_ANCHOR, LIFECYCLE_FINISH_GUARD_REPLACEMENT, 1
+    )
+    patched_lifecycle = patched_lifecycle.replace(
+        LIFECYCLE_FINISH_ANCHOR, LIFECYCLE_FINISH_REPLACEMENT, 1
+    )
 
     tag_text = tag.read_text(encoding="utf-8")
     tag_count = tag_text.count(TAG_ANCHOR)
@@ -308,6 +378,7 @@ def apply_patch(checkout_dir):
     patched_action = patched_action.replace(ACTION_ENV_MAP_ANCHOR, ACTION_ENV_MAP_REPLACEMENT)
 
     # Validate all files completely before writing any so anchor drift leaves no partial patch.
+    markers.write_text(patched_markers, encoding="utf-8")
     lifecycle.write_text(patched_lifecycle, encoding="utf-8")
     tag.write_text(patched_tag, encoding="utf-8")
     action.write_text(patched_action, encoding="utf-8")

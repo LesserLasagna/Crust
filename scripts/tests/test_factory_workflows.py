@@ -131,6 +131,10 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertRegex(verify, r"(?m)^\s*run: scripts/patch-droid-retarget \.reports/droid-action$")
         self.assertRegex(verify, r"(?m)^\s*run: node scripts/tests/check_droid_retarget\.mjs \.reports/droid-action$")
         self.assertRegex(verify, r"(?m)^\s*uses: oven-sh/setup-bun@[0-9a-fA-F]{40}(?:\s+#.*)?$")
+        self.assertRegex(
+            verify,
+            r"(?m)^\s*run: python3 scripts/tests/adapt_droid_upstream_tests\.py \.reports/droid-action$",
+        )
         self.assertIn("bun install --frozen-lockfile", verify)
         self.assertIn("bun test", verify)
 
@@ -217,18 +221,42 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 patch_mod.extract_pinned_ref(bad_wf)
 
-            # Applying the patch transforms all three files atomically and fails closed on anchor drift.
+            # Applying the patch transforms all four files atomically and fails closed on anchor drift.
+            markers = root / "src/core/review/markers/index.ts"
             lc = root / "src/github/operations/review-lifecycle.ts"
             tag = root / "src/tag/index.ts"
             action = root / "action.yml"
+            markers.parent.mkdir(parents=True)
             lc.parent.mkdir(parents=True)
             tag.parent.mkdir(parents=True)
+            markers_orig = (
+                "export type ReviewState = {\n"
+                "  head: string;\n"
+                "  securityReviewedHead?: string;\n"
+                "};\n"
+                "export function decodeReviewState(value: any) {\n"
+                "  return {\n"
+                '    ...(typeof value.securityReviewedHead === "string" &&\n'
+                "    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value.securityReviewedHead)\n"
+                "      ? { securityReviewedHead: value.securityReviewedHead }\n"
+                "      : {}),\n"
+                "  };\n"
+                "}\n"
+            )
             lc_orig = (
                 "export async function prepareReviewLifecycle(options) {\n"
                 "  const plan = planIncrementalReview({\n"
                 "    full: options.full,\n"
                 "  });\n"
                 "  return { full: options.full, plan };\n"
+                "}\n"
+                "export async function finishReviewLifecycle(run, failed) {\n"
+                "  if (\n"
+                "    !failed &&\n"
+                "    !run.superseded &&\n"
+                "    run.securityOnly\n"
+                "  )\n"
+                "    run.state.securityReviewedHead = run.head;\n"
                 "}\n"
             )
             tag_orig = (
@@ -247,18 +275,24 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 '          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \\\n' * 8
                 + "        REVIEW_SECURITY_ONLY: ${{ steps.prepare.outputs.review_security_only }}\n" * 8
             )
+            markers.write_text(markers_orig)
             lc.write_text(lc_orig)
             tag.write_text(tag_orig)
             action.write_text(action_orig)
             ok = subprocess.run([script, str(root)], capture_output=True, text=True, timeout=15)
             self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn("securityReviewedBase?: string;", markers.read_text())
+            self.assertIn("? { securityReviewedBase: value.securityReviewedBase }", markers.read_text())
             self.assertIn("state.base && targetBase && state.base !== targetBase", lc.read_text())
             self.assertIn("delete state.securityReviewedHead;", lc.read_text())
-            self.assertIn("state.securityReviewedHead !== state.head", lc.read_text())
+            self.assertIn("delete state.securityReviewedBase;", lc.read_text())
+            self.assertIn("state.securityReviewedBase !== targetBase", lc.read_text())
+            self.assertIn("run.state.securityReviewedBase = run.base;", lc.read_text())
             self.assertNotIn("full: options.full,", lc.read_text())
             self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
-            self.assertIn("octokit.rest.pulls.get", tag.read_text())
-            self.assertIn("state.base === targetBase", tag.read_text())
+            self.assertIn("await octokit.rest.pulls.get(", tag.read_text())
+            self.assertNotIn("typeof octokit.rest?.pulls?.get", tag.read_text())
+            self.assertIn("state.securityReviewedBase === targetBase", tag.read_text())
             self.assertEqual(
                 action.read_text().count('SECURITY_REVIEW_ENABLED="${SECURITY_REVIEW_ENABLED:-}" \\'),
                 8,
@@ -273,11 +307,13 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             self.assertEqual(again.returncode, 1)
 
             # Drift in a later file leaves earlier files untouched.
+            markers.write_text(markers_orig)
             lc.write_text(lc_orig)
             tag.write_text(tag_orig)
             action.write_text("runs:\n  steps: []\n")
             drift = subprocess.run([script, str(root)], capture_output=True, text=True, timeout=15)
             self.assertEqual(drift.returncode, 1)
+            self.assertEqual(markers.read_text(), markers_orig)
             self.assertEqual(lc.read_text(), lc_orig)
             self.assertEqual(tag.read_text(), tag_orig)
 
@@ -302,6 +338,17 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             base_helper.parent.mkdir(parents=True)
             base_helper.write_bytes((ROOT / "scripts/patch-droid-retarget").read_bytes())
             base_helper.chmod(0o755)
+            markers = root / ".reports/droid-action/src/core/review/markers/index.ts"
+            markers.parent.mkdir(parents=True)
+            markers.write_text(
+                "export type ReviewState = {\n"
+                "  securityReviewedHead?: string;\n"
+                "};\n"
+                '    ...(typeof value.securityReviewedHead === "string" &&\n'
+                "    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value.securityReviewedHead)\n"
+                "      ? { securityReviewedHead: value.securityReviewedHead }\n"
+                "      : {}),\n"
+            )
             lifecycle = root / ".reports/droid-action/src/github/operations/review-lifecycle.ts"
             lifecycle.parent.mkdir(parents=True)
             lifecycle.write_text(
@@ -310,6 +357,12 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "    full: options.full,\n"
                 "  });\n"
                 "  run({ full: options.full, });\n"
+                "  if (\n"
+                "    !failed &&\n"
+                "    !run.superseded &&\n"
+                "    run.securityOnly\n"
+                "  )\n"
+                "    run.state.securityReviewedHead = run.head;\n"
                 "}\n"
             )
             tag = root / ".reports/droid-action/src/tag/index.ts"
