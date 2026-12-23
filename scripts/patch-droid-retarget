@@ -15,25 +15,46 @@ ACTION_REL = Path("action.yml")
 LIFECYCLE_ANCHOR = "  const plan = planIncrementalReview({"
 LIFECYCLE_REPLACEMENT = (
     "  const targetBase = options.baseSha || process.env.REVIEW_BASE_SHA;\n"
+    "  const baseChanged = Boolean(\n"
+    "    state.head && targetBase && state.base !== targetBase,\n"
+    "  );\n"
+    '  if (options.context.eventAction === "edited" || baseChanged) {\n'
+    "    delete state.securityReviewedHead;\n"
+    "  }\n"
+    "  const securityEnabled =\n"
+    "    Boolean(options.securityOnly) ||\n"
+    '    process.env.SECURITY_REVIEW_ENABLED === "true";\n'
+    "  const securityMissingForHead = Boolean(\n"
+    "    state.head && securityEnabled && state.securityReviewedHead !== state.head,\n"
+    "  );\n"
     "  const full =\n"
     "    options.full ||\n"
     '    options.context.eventAction === "edited" ||\n'
-    "    Boolean(state.base && targetBase && state.base !== targetBase);\n"
+    "    Boolean(state.base && targetBase && state.base !== targetBase) ||\n"
+    "    securityMissingForHead;\n"
     + LIFECYCLE_ANCHOR
 )
 TAG_ANCHOR = "): Promise<boolean> {\n  const { owner, repo } = context.repository;"
 TAG_REPLACEMENT = TAG_ANCHOR.replace(
     "\n",
-    '\n  if (context.eventAction === "edited") return false;\n'
-    '  const targetBase = context.payload && "pull_request" in context.payload\n'
-    "    ? (context.payload.pull_request as { base?: { sha?: string } } | undefined)?.base?.sha\n"
-    "    : undefined;\n",
+    '\n  if (context.eventAction === "edited") return false;\n',
     1,
+)
+TAG_LIVE_BASE_ANCHOR = "    const comments = await octokit.rest.issues.listComments({"
+TAG_LIVE_BASE_REPLACEMENT = (
+    "    const { data: livePr } = await octokit.rest.pulls.get({\n"
+    "      owner,\n"
+    "      repo,\n"
+    "      pull_number: context.entityNumber,\n"
+    "    });\n"
+    "    const targetBase = livePr.base?.sha;\n"
+    "    if (!targetBase || (livePr.head?.sha && livePr.head.sha !== pr.headRefOid)) return false;\n"
+    + TAG_LIVE_BASE_ANCHOR
 )
 TAG_SECURITY_ANCHOR = "        state.securityReviewedHead === pr.headRefOid\n      );"
 TAG_SECURITY_REPLACEMENT = (
     "        state.securityReviewedHead === pr.headRefOid &&\n"
-    "        (!targetBase || state.base === targetBase)\n"
+    "        state.base === targetBase\n"
     "      );"
 )
 ACTION_ENV_I_ANCHOR = '          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \\'
@@ -253,12 +274,18 @@ def apply_patch(checkout_dir):
     tag_count = tag_text.count(TAG_ANCHOR)
     if tag_count != 1:
         raise ValueError(f"expected 1 security-review anchor in {tag}, found {tag_count}")
+    tag_live_count = tag_text.count(TAG_LIVE_BASE_ANCHOR)
+    if tag_live_count != 1:
+        raise ValueError(
+            f"expected 1 security-review live-base anchor in {tag}, found {tag_live_count}"
+        )
     tag_sec_count = tag_text.count(TAG_SECURITY_ANCHOR)
     if tag_sec_count != 1:
         raise ValueError(
             f"expected 1 security-review base anchor in {tag}, found {tag_sec_count}"
         )
     patched_tag = tag_text.replace(TAG_ANCHOR, TAG_REPLACEMENT, 1)
+    patched_tag = patched_tag.replace(TAG_LIVE_BASE_ANCHOR, TAG_LIVE_BASE_REPLACEMENT, 1)
     patched_tag = patched_tag.replace(TAG_SECURITY_ANCHOR, TAG_SECURITY_REPLACEMENT, 1)
 
     action_text = action.read_text(encoding="utf-8")

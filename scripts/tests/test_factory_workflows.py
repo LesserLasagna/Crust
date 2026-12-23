@@ -234,8 +234,11 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             tag_orig = (
                 "export async function hasExistingSecurityReview(octokit, context): Promise<boolean> {\n"
                 "  const { owner, repo } = context.repository;\n"
+                "    const comments = await octokit.rest.issues.listComments({\n"
+                "      owner, repo,\n"
+                "    });\n"
                 "  return (\n"
-                "        Boolean(owner && repo) &&\n"
+                "        Boolean(owner && repo && comments) &&\n"
                 "        state.securityReviewedHead === pr.headRefOid\n"
                 "      );\n"
                 "}\n"
@@ -250,9 +253,12 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             ok = subprocess.run([script, str(root)], capture_output=True, text=True, timeout=15)
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn("state.base && targetBase && state.base !== targetBase", lc.read_text())
+            self.assertIn("delete state.securityReviewedHead;", lc.read_text())
+            self.assertIn("state.securityReviewedHead !== state.head", lc.read_text())
             self.assertNotIn("full: options.full,", lc.read_text())
             self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
-            self.assertIn("(!targetBase || state.base === targetBase)", tag.read_text())
+            self.assertIn("octokit.rest.pulls.get", tag.read_text())
+            self.assertIn("state.base === targetBase", tag.read_text())
             self.assertEqual(
                 action.read_text().count('SECURITY_REVIEW_ENABLED="${SECURITY_REVIEW_ENABLED:-}" \\'),
                 8,
@@ -311,8 +317,11 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             tag.write_text(
                 "async function shouldSkip(context: any): Promise<boolean> {\n"
                 "  const { owner, repo } = context.repository;\n"
+                "    const comments = await octokit.rest.issues.listComments({\n"
+                "      owner, repo,\n"
+                "    });\n"
                 "  return (\n"
-                "        Boolean(owner && repo) &&\n"
+                "        Boolean(owner && repo && comments) &&\n"
                 "        state.securityReviewedHead === pr.headRefOid\n"
                 "      );\n"
                 "}\n"

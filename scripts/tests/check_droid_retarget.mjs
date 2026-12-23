@@ -13,32 +13,37 @@ function load(relative, name, scope) {
 }
 
 const head = "a".repeat(40);
+const nextHead = "d".repeat(40);
+const olderHead = "e".repeat(40);
 const base = "b".repeat(40);
 const oldBase = "c".repeat(40);
 let currentState = { head, base, securityReviewedHead: head, diffHash: "same", findings: [] };
+let liveBase = base;
 const plan = load("core/review/incremental.ts", "planIncrementalReview", {});
 const identical = load("core/review/incremental.ts", "identicalReviewDiffSkipReason", {});
 const noop = async () => {};
-const lifecycle = load("github/operations/review-lifecycle.ts", "prepareReviewLifecycle", {
-  process: { env: {} }, Date, console,
-  validatedRunAttempt: () => "1",
-  findReviewSummary: async () => ({ id: 1, body: JSON.stringify(currentState) }),
-  decodeReviewState: JSON.parse,
-  isManualReviewRequest: () => false,
-  stripReviewSessionMarkers: value => value,
-  planIncrementalReview: plan,
-  lifecycleWarning: () => () => {},
-  GITHUB_SERVER_URL: "https://github.com",
-  createReviewCheck: noop,
-  checkClient: value => value,
-  createEyes: noop,
-  renderReviewSummary: () => "",
-  sessionMarker: () => "",
-  core: { setOutput() {} },
-  saveReviewLifecycle: noop,
-  finishReviewLifecycle: noop,
-  advanceReviewLifecycle: noop,
-});
+function loadLifecycle(env = {}) {
+  return load("github/operations/review-lifecycle.ts", "prepareReviewLifecycle", {
+    process: { env }, Date, console,
+    validatedRunAttempt: () => "1",
+    findReviewSummary: async () => ({ id: 1, body: JSON.stringify(currentState) }),
+    decodeReviewState: JSON.parse,
+    isManualReviewRequest: () => false,
+    stripReviewSessionMarkers: value => value,
+    planIncrementalReview: plan,
+    lifecycleWarning: () => () => {},
+    GITHUB_SERVER_URL: "https://github.com",
+    createReviewCheck: noop,
+    checkClient: value => value,
+    createEyes: noop,
+    renderReviewSummary: () => "",
+    sessionMarker: () => "",
+    core: { setOutput() {} },
+    saveReviewLifecycle: noop,
+    finishReviewLifecycle: noop,
+    advanceReviewLifecycle: noop,
+  });
+}
 const security = load("tag/index.ts", "hasExistingSecurityReview", {
   console,
   fetchPRBranchData: async () => ({ headRefOid: head }),
@@ -47,45 +52,94 @@ const security = load("tag/index.ts", "hasExistingSecurityReview", {
   hasSummaryMarker: () => true,
 });
 const octokit = {
-  rest: { issues: {
-    listComments: async () => ({ data: [{
-      user: { id: 1, type: "Bot" }, body: JSON.stringify(currentState),
-    }] }),
-  } },
+  rest: {
+    pulls: {
+      get: async () => ({ data: { base: { sha: liveBase }, head: { sha: head } } }),
+    },
+    issues: {
+      listComments: async () => ({ data: [{
+        user: { id: 1, type: "Bot" }, body: JSON.stringify(currentState),
+      }] }),
+    },
+  },
   graphql: async () => ({ viewer: { login: "factory-droid[bot]" } }),
 };
-for (const { eventAction, stateBase, expectFull } of [
-  { eventAction: "synchronize", stateBase: base, expectFull: false },
-  { eventAction: "edited", stateBase: base, expectFull: true },
-  { eventAction: "synchronize", stateBase: oldBase, expectFull: true },
+
+// 1. Same-head reuse vs edited retarget vs canceled retarget vs stale-webhook rerun
+const lifecycle = loadLifecycle({ SECURITY_REVIEW_ENABLED: "true" });
+for (const { label, eventAction, stateBase, webhookBase, currentLiveBase, expectFull } of [
+  { label: "same-base sync", eventAction: "synchronize", stateBase: base, webhookBase: base, currentLiveBase: base, expectFull: false },
+  { label: "edited retarget", eventAction: "edited", stateBase: base, webhookBase: base, currentLiveBase: base, expectFull: true },
+  { label: "canceled retarget sync", eventAction: "synchronize", stateBase: oldBase, webhookBase: base, currentLiveBase: base, expectFull: true },
+  { label: "stale-webhook rerun after retarget", eventAction: "synchronize", stateBase: oldBase, webhookBase: oldBase, currentLiveBase: base, expectFull: true },
 ]) {
   currentState = { head, base: stateBase, securityReviewedHead: head, diffHash: "same", findings: [] };
+  liveBase = currentLiveBase;
   const context = {
     repository: { owner: "owner", repo: "repo" },
     entityNumber: 7, runId: "2", eventAction,
-    payload: { pull_request: { base: { sha: base } } },
+    payload: { pull_request: { base: { sha: webhookBase } } },
     inputs: { reviewConfig: {
       review_incremental: true, review_summary: "off", review_max_auto_runs: 0,
     } },
   };
-  const result = await lifecycle({ context, octokit, headSha: head, baseSha: base });
+  const result = await lifecycle({ context, octokit, headSha: head, baseSha: currentLiveBase });
   const skip = identical({
     full: result.run.full, incrementalUsed: false,
     empty: false, hash: "same", previousHash: "same", previousHead: head,
   });
   const reusedSecurity = await security(octokit, context);
   if (expectFull) {
-    assert.equal(result.skipReason, undefined, `${eventAction} (stateBase=${stateBase}) must not skip`);
-    assert.equal(result.incrementalBaseSha, undefined);
-    assert.equal(skip, undefined, `${eventAction} (stateBase=${stateBase}) must not skip identical diff`);
-    assert.equal(reusedSecurity, false, `${eventAction} (stateBase=${stateBase}) must not reuse security`);
+    assert.equal(result.skipReason, undefined, `${label}: must not skip`);
+    assert.equal(result.incrementalBaseSha, undefined, `${label}: must not run incrementally`);
+    assert.equal(skip, undefined, `${label}: must not skip identical diff`);
+    assert.equal(reusedSecurity, false, `${label}: must not reuse security`);
+    assert.equal(result.run.state.securityReviewedHead, undefined, `${label}: must invalidate inherited security receipt`);
   } else {
-    assert.match(result.skipReason, /No new changes/);
-    assert.match(skip, /No new changes/);
-    assert.equal(reusedSecurity, true);
+    assert.match(result.skipReason, /No new changes/, `${label}: expected same-head skip`);
+    assert.match(skip, /No new changes/, `${label}: expected identical-diff skip`);
+    assert.equal(reusedSecurity, true, `${label}: expected security reuse`);
+    assert.equal(result.run.state.securityReviewedHead, head, `${label}: expected security receipt preserved`);
   }
 }
 
+// 2. Code-only prior review (missing or stale securityReviewedHead) cannot be inherited as incremental security baseline
+liveBase = base;
+const syncContext = {
+  repository: { owner: "owner", repo: "repo" },
+  entityNumber: 7, runId: "3", eventAction: "synchronize",
+  payload: { pull_request: { base: { sha: base } } },
+  inputs: { reviewConfig: {
+    review_incremental: true, review_summary: "off", review_max_auto_runs: 0,
+  } },
+};
+for (const { label, priorSecurityHead, expectIncremental } of [
+  { label: "matching security baseline", priorSecurityHead: head, expectIncremental: true },
+  { label: "missing security baseline", priorSecurityHead: undefined, expectIncremental: false },
+  { label: "stale security baseline", priorSecurityHead: olderHead, expectIncremental: false },
+]) {
+  currentState = {
+    head, base, diffHash: "prev", findings: [],
+    ...(priorSecurityHead ? { securityReviewedHead: priorSecurityHead } : {}),
+  };
+  const result = await lifecycle({ context: syncContext, octokit, headSha: nextHead, baseSha: base });
+  if (expectIncremental) {
+    assert.equal(result.incrementalBaseSha, head, `${label}: valid security baseline should allow incremental review`);
+    assert.equal(result.run.full, false, `${label}: should not force full`);
+  } else {
+    assert.equal(result.incrementalBaseSha, undefined, `${label}: must not reuse code-only/stale security baseline`);
+    assert.equal(result.run.full, true, `${label}: must force full combined review`);
+  }
+}
+
+// 3. Code-only review on a changed base must invalidate stale securityReviewedHead so a subsequent push forces full
+const codeOnlyLifecycle = loadLifecycle({});
+currentState = { head, base: oldBase, securityReviewedHead: head, diffHash: "prev", findings: [] };
+const codeOnlyResult = await codeOnlyLifecycle({ context: syncContext, octokit, headSha: head, baseSha: base });
+assert.equal(codeOnlyResult.run.full, true, "code-only review on changed base must force full");
+assert.equal(codeOnlyResult.run.state.securityReviewedHead, undefined, "code-only review on changed base must clear stale security receipt");
+
+// 4. action.yml forwards trusted SECURITY_REVIEW_ENABLED to all 8 frozen review publisher steps
 const actionText = readFileSync(`${root}/action.yml`, "utf8");
 assert.equal(
   actionText.split('SECURITY_REVIEW_ENABLED="${SECURITY_REVIEW_ENABLED:-}" \\').length - 1,
@@ -98,6 +152,7 @@ assert.equal(
   "every frozen review publisher step must bind SECURITY_REVIEW_ENABLED to steps.prepare.outputs.run_security_review",
 );
 
+// 5. finishReviewLifecycle trusts only SECURITY_REVIEW_ENABLED, never untrusted summary metadata
 for (const { envEnabled, summaryEnabled, error, expected } of [
   { envEnabled: "true", summaryEnabled: false, error: undefined, expected: head },
   { envEnabled: "false", summaryEnabled: true, error: undefined, expected: undefined },
@@ -139,4 +194,4 @@ for (const { envEnabled, summaryEnabled, error, expected } of [
     `securityReviewedHead mismatch for envEnabled=${envEnabled} summaryEnabled=${summaryEnabled} error=${error}`,
   );
 }
-console.log("pinned action: same-head, canceled-retarget, identical-diff, security retarget and trusted SECURITY_REVIEW_ENABLED regressions passed");
+console.log("pinned action: retarget, rerun, code-only incremental security, and trusted SECURITY_REVIEW_ENABLED regressions passed");
