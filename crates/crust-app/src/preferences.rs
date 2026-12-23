@@ -174,16 +174,10 @@ impl UserPreferences {
         }
         let mut prefs = Self::default();
         if let Some(canvas) = root.get("canvas").and_then(serde_json::Value::as_object) {
-            if let Some(w) = canvas
-                .get("default_width")
-                .and_then(serde_json::Value::as_u64)
-            {
+            if let Some(w) = canvas.get("default_width").and_then(lenient_u64) {
                 prefs.default_canvas_width = clamp_u64_to_u32(w, 1, MAX_PNG_DIMENSION);
             }
-            if let Some(h) = canvas
-                .get("default_height")
-                .and_then(serde_json::Value::as_u64)
-            {
+            if let Some(h) = canvas.get("default_height").and_then(lenient_u64) {
                 prefs.default_canvas_height = clamp_u64_to_u32(h, 1, MAX_PNG_DIMENSION);
             }
             if let Some(hex) = canvas
@@ -193,10 +187,7 @@ impl UserPreferences {
             {
                 prefs.default_background_color = hex;
             }
-            if let Some(brush) = canvas
-                .get("default_brush_size")
-                .and_then(serde_json::Value::as_u64)
-            {
+            if let Some(brush) = canvas.get("default_brush_size").and_then(lenient_u64) {
                 prefs.default_brush_size = clamp_u64_to_u16(brush, MIN_BRUSH_SIZE, MAX_BRUSH_SIZE);
             }
             if let Some(grid) = canvas
@@ -222,7 +213,7 @@ impl UserPreferences {
             }
         }
         if let Some(history) = root.get("history") {
-            if let Some(limit) = history.get("limit").and_then(serde_json::Value::as_u64) {
+            if let Some(limit) = history.get("limit").and_then(lenient_u64) {
                 prefs.history_limit =
                     clamp_u64_to_usize(limit, MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT);
             }
@@ -257,6 +248,18 @@ impl UserPreferences {
         }
         prefs.sanitized()
     }
+}
+
+/// Reads a stored integer, mapping negative integers to `0` so they clamp to the
+/// field minimum instead of being discarded like a malformed value. Integers too
+/// negative for `i64` and `-0` reach `serde_json` as whole floats and count too;
+/// fractional values stay malformed.
+fn lenient_u64(value: &serde_json::Value) -> Option<u64> {
+    let whole_non_positive = |float: &f64| *float <= 0.0 && float.fract().abs() < f64::EPSILON;
+    value
+        .as_u64()
+        .or_else(|| value.as_i64().map(|_| 0))
+        .or_else(|| value.as_f64().filter(whole_non_positive).map(|_| 0))
 }
 
 fn clamp_u64_to_u32(val: u64, min: u32, max: u32) -> u32 {
@@ -298,11 +301,11 @@ pub fn parse_hex_rgb(raw: &str) -> Option<Color> {
 /// ignoring relative directory roots so preferences never depend on the working directory.
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use]
-pub fn default_preferences_path_from(
-    mut lookup: impl FnMut(&str) -> Option<String>,
+pub fn default_preferences_path_from<S: Into<std::ffi::OsString>>(
+    mut lookup: impl FnMut(&str) -> Option<S>,
 ) -> Option<PathBuf> {
-    let absolute_dir = |val: Option<String>| -> Option<PathBuf> {
-        let raw = val?;
+    let absolute_dir = |val: Option<S>| -> Option<PathBuf> {
+        let raw: std::ffi::OsString = val?.into();
         if raw.is_empty() {
             return None;
         }
@@ -331,14 +334,21 @@ pub fn default_preferences_path_from(
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn default_preferences_path() -> Option<PathBuf> {
-    default_preferences_path_from(|key| std::env::var(key).ok())
+    // `var_os` keeps non-UTF-8 roots instead of silently falling through to another store.
+    default_preferences_path_from(|key| std::env::var_os(key))
 }
 
 /// Loads user preferences from `path`, falling back cleanly to defaults when the
-/// file is missing, oversized, unreadable, or corrupt.
+/// file is missing, not a regular file, oversized, unreadable, or corrupt.
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn load_from_path(path: &Path) -> UserPreferences {
+    // Opening a FIFO with no writer blocks, so only regular files are opened. A file swapped
+    // for a FIFO between this check and the open can still block; that needs write access to
+    // the user's config directory.
+    if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return UserPreferences::default();
+    }
     let Ok(file) = std::fs::File::open(path) else {
         return UserPreferences::default();
     };
@@ -653,7 +663,27 @@ mod tests {
                 ))
             );
         }
-        assert!(default_preferences_path_from(|_| None).is_none());
+        assert!(default_preferences_path_from(|_| None::<String>).is_none());
+
+        // A non-UTF-8 config root is kept instead of falling through to HOME.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let raw = std::ffi::OsString::from_vec(b"/tmp/crust-\xff".to_vec());
+            let resolved = default_preferences_path_from(|key| match key {
+                "XDG_CONFIG_HOME" => Some(raw.clone()),
+                "HOME" => Some("/home/crust".into()),
+                _ => None,
+            });
+            assert_eq!(
+                resolved,
+                Some(
+                    std::path::PathBuf::from(raw)
+                        .join("crust")
+                        .join("preferences.json")
+                )
+            );
+        }
 
         let base = std::env::temp_dir().join(format!("crust-prefs-test-{}", std::process::id()));
         let path = base.join("nested").join("preferences.json");
@@ -684,6 +714,63 @@ mod tests {
         // Oversized file falls back cleanly.
         std::fs::write(&path, vec![b' '; 70 * 1024]).expect("write oversized");
         assert_eq!(load_from_path(&path), UserPreferences::default());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn negative_numbers_clamp_and_non_regular_files_fall_back_without_blocking() {
+        use super::load_from_path;
+
+        let base =
+            std::env::temp_dir().join(format!("crust-prefs-odd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("nested")).expect("create test directory");
+        let path = base.join("nested").join("preferences.json");
+
+        // Negative stored integers clamp to each field minimum instead of resetting.
+        std::fs::write(
+            &path,
+            r#"{"version":1,"canvas":{"default_width":-5,"default_height":-9223372036854775809,"default_brush_size":-0},"history":{"limit":-9}}"#,
+        )
+        .expect("write negatives");
+        let negative = load_from_path(&path);
+        assert_eq!(negative.default_canvas_width, 1);
+        assert_eq!(negative.default_canvas_height, 1);
+        // Fractional values stay malformed and keep the default.
+        let fractional =
+            UserPreferences::from_json_str(r#"{"version":1,"history":{"limit":-2.5}}"#);
+        assert_eq!(
+            fractional.history_limit,
+            UserPreferences::default().history_limit
+        );
+        assert_eq!(negative.default_brush_size, crate::state::MIN_BRUSH_SIZE);
+        assert_eq!(negative.history_limit, MIN_HISTORY_LIMIT);
+
+        // A directory in place of the file is not read.
+        assert_eq!(load_from_path(&base), UserPreferences::default());
+
+        // A FIFO in place of the file must not block startup (no writer ever opens it).
+        #[cfg(unix)]
+        {
+            let fifo = base.join("nested").join("fifo.json");
+            let mut mkfifo = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .spawn()
+                .expect("spawn mkfifo");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while mkfifo.try_wait().expect("poll mkfifo").is_none() {
+                if std::time::Instant::now() >= deadline {
+                    let _ = mkfifo.kill();
+                    let _ = mkfifo.wait();
+                    panic!("mkfifo did not exit");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(fifo.exists());
+            assert_eq!(load_from_path(&fifo), UserPreferences::default());
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

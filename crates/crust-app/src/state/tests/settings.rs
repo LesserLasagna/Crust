@@ -278,3 +278,68 @@ fn settings_does_not_clobber_active_document_modal() {
     state.open_settings_modal();
     assert!(matches!(state.modal, ActiveModal::NewCanvas { .. }));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn opt_out_that_failed_to_persist_survives_the_next_successful_save() {
+    let base = unique_temp_path("crust-consent-retry");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let stored = base.join("preferences.json");
+    let consenting = UserPreferences {
+        telemetry_opt_in: true,
+        ..UserPreferences::default()
+    };
+    crate::preferences::save_to_path(&stored, &consenting).unwrap();
+    // A regular file where the config directory should be makes every save fail.
+    let blocker = base.join("blocker");
+    std::fs::write(&blocker, "x").unwrap();
+
+    let mut state = PaintAppState::with_preferences(load_from_path(&stored));
+    state.set_preferences_storage(PreferencesStorage::File(blocker.join("preferences.json")));
+    state.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        draft.telemetry_opt_in = false;
+    }
+    state.confirm_settings();
+    assert!(state.status_message.contains("not persisted"));
+    assert!(!state.preferences.telemetry_opt_in);
+    assert!(state.telemetry_opt_out_unsaved);
+
+    // Storage works again and still holds the old consent; an unrelated edit must
+    // write the opt-out instead of restoring the stored opt-in.
+    state.set_preferences_storage(PreferencesStorage::File(stored.clone()));
+    state.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        draft.brush_size_text = "7".to_owned();
+    }
+    state.confirm_settings();
+    assert_eq!(state.status_message, "Saved settings");
+    let saved = load_from_path(&stored);
+    assert_eq!(saved.default_brush_size, 7);
+    assert!(!saved.telemetry_opt_in);
+    assert!(!state.telemetry_opt_out_unsaved);
+
+    // A failed opt-in is never replayed: a newer stored revocation wins on the next save.
+    crate::preferences::save_to_path(&stored, &consenting).unwrap();
+    let mut late = PaintAppState::with_preferences(UserPreferences::default());
+    late.set_preferences_storage(PreferencesStorage::File(blocker.join("preferences.json")));
+    late.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut late.modal {
+        draft.telemetry_opt_in = true;
+    }
+    late.confirm_settings();
+    assert!(late.preferences.telemetry_opt_in);
+    assert!(!late.telemetry_opt_out_unsaved);
+    crate::preferences::save_to_path(&stored, &UserPreferences::default()).unwrap();
+    late.set_preferences_storage(PreferencesStorage::File(stored.clone()));
+    late.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut late.modal {
+        draft.brush_size_text = "9".to_owned();
+    }
+    late.confirm_settings();
+    assert!(!load_from_path(&stored).telemetry_opt_in);
+    assert!(!late.preferences.telemetry_opt_in);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

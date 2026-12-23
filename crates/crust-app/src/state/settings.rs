@@ -358,8 +358,10 @@ impl PaintAppState {
         };
 
         // Preserve latest persisted telemetry consent if another instance changed it
-        // while this draft only modified unrelated settings.
-        if !consent_changed {
+        // while this draft only modified unrelated settings. An opt-out of this instance
+        // that failed to persist still wins; a failed opt-in is never replayed, so a
+        // newer stored revocation cannot be overwritten.
+        if !consent_changed && !self.telemetry_opt_out_unsaved {
             let latest_consent = match &self.preferences_storage {
                 PreferencesStorage::MemoryOnly => None,
                 PreferencesStorage::PlatformDefault => {
@@ -384,6 +386,12 @@ impl PaintAppState {
             #[cfg(all(not(target_arch = "wasm32"), test))]
             PreferencesStorage::File(path) => crate::preferences::save_to_path(path, &validated),
         };
+        self.telemetry_opt_out_unsaved = save_result.is_err()
+            && if consent_changed {
+                !validated.telemetry_opt_in
+            } else {
+                self.telemetry_opt_out_unsaved
+            };
         self.modal = ActiveModal::None;
         match save_result {
             Ok(()) => "Saved settings".clone_into(&mut self.status_message),
