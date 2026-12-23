@@ -394,6 +394,8 @@ pub(crate) enum DirPrivacy {
 ///
 /// Returns an [`std::io::Error`] if the parent directory cannot be created or if
 /// creating, writing, flushing/syncing, or renaming the temporary file fails.
+/// With [`DirPrivacy::Required`] on Unix it also fails, before writing anything, when
+/// the parent is not a plain directory or cannot be restricted to `0o700`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_private_atomic_file(
     path: &Path,
@@ -430,6 +432,9 @@ pub(crate) fn write_private_atomic_file(
             } else if let Err(err) =
                 std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
             {
+                if dir_privacy == DirPrivacy::Required {
+                    return Err(err);
+                }
                 tracing::warn!("could not set private permissions on directory: {err}");
             }
         }
