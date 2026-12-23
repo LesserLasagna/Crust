@@ -16,6 +16,13 @@ LIFECYCLE_REPLACEMENT = (
     '  const full = options.full || options.context.eventAction === "edited";\n'
     + LIFECYCLE_ANCHOR
 )
+SECURITY_HEAD_ANCHOR = (
+    '    (run.securityOnly || process.env.SECURITY_REVIEW_ENABLED === "true") &&'
+)
+SECURITY_HEAD_REPLACEMENT = (
+    '    (run.securityOnly || process.env.SECURITY_REVIEW_ENABLED === "true" '
+    '|| input.summary?.security?.enabled === true) &&'
+)
 TAG_ANCHOR = "): Promise<boolean> {\n  const { owner, repo } = context.repository;"
 TAG_REPLACEMENT = TAG_ANCHOR.replace(
     "\n",
@@ -217,8 +224,16 @@ def apply_patch(checkout_dir):
         raise ValueError(
             f"expected 2 'full: options.full,' sites in {lifecycle}, found {full_count}"
         )
+    security_count = lifecycle_text.count(SECURITY_HEAD_ANCHOR)
+    if security_count != 1:
+        raise ValueError(
+            f"expected 1 security-head anchor in {lifecycle}, found {security_count}"
+        )
     patched_lifecycle = lifecycle_text.replace(LIFECYCLE_ANCHOR, LIFECYCLE_REPLACEMENT, 1)
     patched_lifecycle = patched_lifecycle.replace("full: options.full,", "full,")
+    patched_lifecycle = patched_lifecycle.replace(
+        SECURITY_HEAD_ANCHOR, SECURITY_HEAD_REPLACEMENT, 1
+    )
 
     tag_text = tag.read_text(encoding="utf-8")
     tag_count = tag_text.count(TAG_ANCHOR)

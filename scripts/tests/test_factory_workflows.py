@@ -229,6 +229,12 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "  });\n"
                 "  return { full: options.full, plan };\n"
                 "}\n"
+                "export async function finishReviewLifecycle(run, input) {\n"
+                "  if (\n"
+                '    (run.securityOnly || process.env.SECURITY_REVIEW_ENABLED === "true") &&\n'
+                "    run.head\n"
+                "  ) run.state.securityReviewedHead = run.head;\n"
+                "}\n"
             )
             tag_orig = (
                 "export async function hasExistingSecurityReview(octokit, context): Promise<boolean> {\n"
@@ -242,6 +248,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn('const full = options.full || options.context.eventAction === "edited";', lc.read_text())
             self.assertNotIn("full: options.full,", lc.read_text())
+            self.assertIn("input.summary?.security?.enabled === true", lc.read_text())
             self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
 
             # Re-applying against already-patched files fails closed.
@@ -284,6 +291,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "    full: options.full,\n"
                 "  });\n"
                 "  run({ full: options.full, });\n"
+                '  if (\n    (run.securityOnly || process.env.SECURITY_REVIEW_ENABLED === "true") &&\n    run.head\n  ) {}\n'
                 "}\n"
             )
             tag = root / ".reports/droid-action/src/tag/index.ts"

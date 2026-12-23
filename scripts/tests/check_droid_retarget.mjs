@@ -77,4 +77,45 @@ for (const eventAction of ["synchronize", "edited"]) {
     assert.equal(reusedSecurity, true);
   }
 }
-console.log("pinned action: same-head, identical-diff and security retarget regressions passed");
+const finish = load("github/operations/review-lifecycle.ts", "finishReviewLifecycle", {
+  process: { env: {} }, Date,
+  lifecycleWarning: () => () => {},
+  redactCredentials: value => value,
+  renderReviewSummary: () => "",
+  reviewConfigFromEnvironment: () => ({
+    review_summary: "off",
+    review_reactions: false,
+    fail_on_severity: "none",
+    security_block_on_critical: true,
+    security_block_on_high: false,
+  }),
+  reviewCheckConclusion: () => "success",
+  renderCheckRun: () => ({ title: "", summary: "", text: "" }),
+  updateReviewCheck: noop,
+  checkClient: value => value,
+  saveReviewLifecycle: noop,
+});
+for (const { enabled, error, expected } of [
+  { enabled: true, error: undefined, expected: head },
+  { enabled: false, error: undefined, expected: undefined },
+  { enabled: true, error: "failed", expected: undefined },
+]) {
+  const run = {
+    owner: "owner", repo: "repo", head, base: "b".repeat(40),
+    startedAt: new Date().toISOString(), completed: false, superseded: false,
+    securityOnly: false, checkId: 1, commentId: 0, steps: [],
+    state: { head, findings: [] },
+  };
+  await finish({
+    octokit,
+    run,
+    input: { state: "clean", summary: { security: { enabled } } },
+    error,
+  });
+  assert.equal(
+    run.state.securityReviewedHead,
+    expected,
+    `securityReviewedHead mismatch for enabled=${enabled} error=${error}`,
+  );
+}
+console.log("pinned action: same-head, identical-diff, security retarget and securityReviewedHead regressions passed");

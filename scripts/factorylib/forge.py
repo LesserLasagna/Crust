@@ -86,7 +86,17 @@ def resolved_findings(findings):
         if finding is not None:
             if not isinstance(finding, dict):
                 return False
-            identifier, severity = finding.get("id"), finding.get("sev")
+            nested_state = finding.get("state")
+            if nested_state is not None and nested_state != entry.get("state"):
+                return False
+            identifier = finding.get("id")
+            severity = finding.get("severity")
+            if severity is None:
+                severity = finding.get("sev")
+            if entry.get("id") is not None and entry.get("id") != identifier:
+                return False
+            if entry.get("sev") is not None and entry.get("sev") != severity:
+                return False
         else:
             identifier, severity = entry.get("id"), entry.get("sev")
         if not isinstance(identifier, str) or not identifier or severity not in ("P0", "P1", "P2"):

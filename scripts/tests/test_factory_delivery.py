@@ -284,8 +284,11 @@ for pr in state['prs']:
         state['review_pr'] = pr['number']
         summary = {'head':head,'securityReviewedHead':head,'findings':[
             {'id':'resolved-1','sev':'P1','state':'resolved'},
-            {'id':'dismissed-1','sev':'P2','state':'dismissed'}]}
+            {'id':'dismissed-1','sev':'P2','state':'dismissed',
+             'finding':{'id':'dismissed-1','severity':'P2','state':'dismissed'}}]}
         if (root/'open-review-finding').exists(): summary['findings'][0]['state'] = 'open'
+        if (root/'nested-open-review-finding').exists(): summary['findings'][1]['finding']['state'] = 'open'
+        if (root/'mismatched-nested-severity').exists(): summary['findings'][1]['finding']['severity'] = 'P1'
         if (root/'malformed-review-finding').exists(): summary['findings'][0].pop('state')
         if (root/'missing-security-head').exists(): summary.pop('securityReviewedHead')
         body = ('<!-- droid-review-summary:v1 -->\\n'
@@ -452,9 +455,11 @@ os.execv(real,[real,*args])
     def rejects_skipped_ci_missing_security_and_protection_failure(self):
         self.external_wait(1)
         for marker in ("skipped-ci", "missing-security", "missing-security-head",
-                       "open-review-finding", "malformed-review-finding", "skipped-review",
-                       "changed-head", "unresolved-thread", "stale-review", "forged-review",
-                       "forged-workflow", "manual-link", "retargeted-review"):
+                       "open-review-finding", "nested-open-review-finding",
+                       "mismatched-nested-severity", "malformed-review-finding",
+                       "skipped-review", "changed-head", "unresolved-thread",
+                       "stale-review", "forged-review", "forged-workflow",
+                       "manual-link", "retargeted-review"):
             with self.subTest(marker=marker):
                 flag = self.directory / marker
                 flag.touch()

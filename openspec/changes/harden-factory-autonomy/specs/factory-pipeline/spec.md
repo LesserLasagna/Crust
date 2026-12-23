@@ -128,10 +128,15 @@ Before merging a delivery or metadata PR, the controller SHALL require a complet
 - WHEN the PR is retargeted without a new head commit
 - THEN new full code and security review runs without head-only or identical-diff reuse
 
+#### Scenario: Accept resolved nested finding records and persisted securityReviewedHead
+- GIVEN a completed combined code and automatic security review whose state records `securityReviewedHead` for the current head and resolved nested finding objects using `finding.severity`
+- WHEN `completed_review` validates the summary
+- THEN the review passes while conflicting nested states or mismatched severities remain rejected
+
 #### Scenario: CI verifies the shared retarget patch against the pinned review action
 - GIVEN `.github/workflows/droid-review.yml` pins `Factory-AI/droid-action` and applies `scripts/patch-droid-retarget`
 - WHEN CI runs on a push or pull request without secrets
-- THEN `verify-droid-retarget` checks out that exact pinned SHA, applies the same shared patch script, runs `scripts/tests/check_droid_retarget.mjs`, and runs upstream Bun tests so pin or patch drift fails CI
+- THEN `verify-droid-retarget` checks out that exact pinned SHA, applies the same shared patch script (covering retarget invalidation and `securityReviewedHead` persistence), runs `scripts/tests/check_droid_retarget.mjs`, and runs upstream Bun tests so pin or patch drift fails CI
 
 #### Scenario: Invalidate a review after a new push
 - GIVEN a review covers an earlier head
