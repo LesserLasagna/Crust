@@ -1027,17 +1027,23 @@ impl PaintAppState {
     /// Deletes the active selection: fills stationary bounds with `secondary_color` (undoable),
     /// records pre-move history for lifted moves, or discards uncommitted pastes.
     pub(crate) fn delete_selection(&mut self) {
+        self.remove_selection("Delete Selection");
+    }
+
+    /// Removes the active selection like [`Self::delete_selection`], recording `label`
+    /// as the history timeline action.
+    pub(crate) fn remove_selection(&mut self, label: &'static str) {
         self.drag = None;
         let Some(active) = self.selection.take() else {
             return;
         };
         if let Some(floating) = active.floating {
             if let Some(origin) = floating.origin_snapshot {
-                self.history.push_labeled(&origin, "Delete Selection");
+                self.history.push_labeled(&origin, label);
                 self.canvas.mark_dirty();
             }
         } else {
-            self.history.push_labeled(&self.canvas, "Delete Selection");
+            self.history.push_labeled(&self.canvas, label);
             let _ = self
                 .canvas
                 .clear_region(active.bounds, self.secondary_color);

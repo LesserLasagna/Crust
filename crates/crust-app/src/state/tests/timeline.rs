@@ -289,3 +289,73 @@ fn undoing_a_resize_that_history_cannot_keep_for_redo_still_highlights_the_canva
     assert!(!state.history.can_redo());
     assert_eq!(state.history_flash_at(0.0).map(|f| f.0), Some((0, 0, 4, 4)));
 }
+
+#[test]
+fn cut_is_named_in_the_timeline_and_committed_pixels_exclude_a_floating_move() {
+    let mut state = small_state(8, 8);
+    stroke(&mut state, Tool::Pencil, Point::new(0, 0), Point::new(1, 1));
+    select_rect(&mut state, Point::new(0, 0), Point::new(2, 2));
+    state.cut_selection();
+    assert_eq!(titles(&state).last(), Some(&"Cut"));
+
+    stroke(&mut state, Tool::Pencil, Point::new(0, 0), Point::new(1, 1));
+    let committed = state.canvas.clone();
+    assert_eq!(state.committed_canvas().as_rgba(), committed.as_rgba());
+    select_rect(&mut state, Point::new(0, 0), Point::new(2, 2));
+    drag_move(&mut state, Point::new(0, 0), Point::new(4, 4));
+    // The lifted region is cut out of the live canvas, not out of the committed pixels.
+    assert_ne!(state.canvas.as_rgba(), committed.as_rgba());
+    assert_eq!(state.committed_canvas().as_rgba(), committed.as_rgba());
+}
+
+#[test]
+fn interrupted_jump_reports_where_it_stopped_and_a_resize_jump_highlights_the_canvas() {
+    // Byte budget of four 4x1 snapshots; the wider live canvas evicts the oldest on undo.
+    let mut state = small_state(4, 1);
+    state.history = crust_core::History::with_byte_budget(8, 64);
+    for x in 0..3 {
+        stroke(&mut state, Tool::Pencil, Point::new(x, 0), Point::new(x, 0));
+    }
+    state
+        .history
+        .push_labeled(&state.canvas.clone(), "Resize Canvas");
+    state.canvas.resize(8, 1, Color::WHITE).unwrap();
+    assert_eq!(state.history.cursor(), 4);
+
+    assert!(!state.jump_to_history_state(0));
+    assert!(
+        state
+            .status_message
+            .starts_with("History state is no longer available; stopped at: ")
+    );
+    // The canvas shrank back, so the whole restored canvas is highlighted.
+    assert_eq!(state.canvas.width(), 4);
+    assert_eq!(state.history_flash_at(0.0).map(|f| f.0), Some((0, 0, 4, 1)));
+}
+
+#[test]
+fn interrupted_jump_that_stops_at_the_outgoing_size_still_highlights() {
+    // 64-byte budget: Start 1x1, 6x1, painted 6x1, 1x1, then a live 6x1 canvas.
+    let mut state = small_state(1, 1);
+    state.history = crust_core::History::with_byte_budget(8, 64);
+    state
+        .history
+        .push_labeled(&state.canvas.clone(), "Resize Canvas");
+    state.canvas.resize(6, 1, Color::WHITE).unwrap();
+    stroke(&mut state, Tool::Pencil, Point::new(4, 0), Point::new(4, 0));
+    state
+        .history
+        .push_labeled(&state.canvas.clone(), "Resize Canvas");
+    state.canvas.resize(1, 1, Color::WHITE).unwrap();
+    state
+        .history
+        .push_labeled(&state.canvas.clone(), "Resize Canvas");
+    state.canvas.resize(6, 1, Color::WHITE).unwrap();
+    assert_eq!(state.history.cursor(), 4);
+
+    // The 1x1 target is evicted on the way; the jump stops at the painted 6x1 state.
+    assert!(!state.jump_to_history_state(0));
+    assert_eq!(state.canvas.width(), 6);
+    assert_eq!(state.canvas.get_pixel(4, 0), Some(Color::BLACK));
+    assert_eq!(state.history_flash_at(0.0).map(|f| f.0), Some((0, 0, 6, 1)));
+}
