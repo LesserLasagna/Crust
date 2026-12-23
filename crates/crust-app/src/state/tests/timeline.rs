@@ -1,0 +1,291 @@
+use crust_core::{Color, ImageTransform, Point, Tool};
+
+use super::{drag_move, select_rect, small_state};
+use crate::preferences::UserPreferences;
+use crate::state::{PaintAppState, PointerButton};
+
+fn stroke(state: &mut PaintAppState, tool: Tool, from: Point, to: Point) {
+    state.set_tool(tool);
+    state.begin_stroke(from, PointerButton::Primary);
+    state.continue_stroke(to);
+    state.end_stroke();
+}
+
+fn titles(state: &PaintAppState) -> Vec<&'static str> {
+    (0..state.history.state_count())
+        .map(|index| state.history_state_title(index))
+        .collect()
+}
+
+#[test]
+fn timeline_names_each_state_after_the_action_that_produced_it() {
+    let mut state = small_state(12, 12);
+    assert_eq!(titles(&state), ["Start"]);
+
+    stroke(&mut state, Tool::Pencil, Point::new(1, 1), Point::new(3, 1));
+    stroke(&mut state, Tool::Rect, Point::new(5, 5), Point::new(8, 8));
+    stroke(&mut state, Tool::Fill, Point::new(0, 11), Point::new(0, 11));
+    state.apply_transform(ImageTransform::InvertColors);
+    state.clear_canvas();
+    assert_eq!(
+        titles(&state),
+        [
+            "Start",
+            "Pencil",
+            "Rect",
+            "Fill",
+            "Inverted colors",
+            "Clear Canvas"
+        ]
+    );
+
+    // Deleting a stationary selection is named too.
+    state.set_tool(Tool::Select);
+    state.begin_stroke(Point::new(1, 1), PointerButton::Primary);
+    state.continue_stroke(Point::new(4, 4));
+    state.end_stroke();
+    state.delete_selection();
+    assert_eq!(titles(&state).last(), Some(&"Delete Selection"));
+    assert!(state.undo());
+
+    // Undo keeps the names of redoable states; the cursor moves instead.
+    assert!(state.undo());
+    assert!(state.undo());
+    assert_eq!(state.history.cursor(), 3);
+    assert_eq!(titles(&state).len(), 7);
+    assert_eq!(state.history_state_title(5), "Clear Canvas");
+}
+
+#[test]
+fn timeline_window_keeps_the_states_nearest_the_cursor() {
+    let mut state = small_state(4, 4);
+    assert_eq!(state.history_timeline_window(5), 0..1);
+    for step in 0..9 {
+        stroke(
+            &mut state,
+            Tool::Pencil,
+            Point::new(step % 4, 0),
+            Point::new(step % 4, 0),
+        );
+    }
+    // Ten states, cursor on the last one.
+    assert_eq!(state.history_timeline_window(12), 0..10);
+    assert_eq!(state.history_timeline_window(5), 5..10);
+    assert!(state.jump_to_history_state(5));
+    assert_eq!(state.history_timeline_window(5), 3..8);
+    assert!(state.jump_to_history_state(0));
+    assert_eq!(state.history_timeline_window(5), 0..5);
+}
+
+#[test]
+fn jumping_matches_repeated_undo_and_redo_and_is_ignored_behind_a_modal() {
+    let mut state = small_state(8, 8);
+    for x in 0..4 {
+        stroke(&mut state, Tool::Pencil, Point::new(x, 0), Point::new(x, 0));
+    }
+    let mut stepped = small_state(8, 8);
+    for x in 0..4 {
+        stroke(
+            &mut stepped,
+            Tool::Pencil,
+            Point::new(x, 0),
+            Point::new(x, 0),
+        );
+    }
+
+    assert!(state.jump_to_history_state(1));
+    for _ in 0..3 {
+        assert!(stepped.undo());
+    }
+    assert_eq!(state.canvas.as_rgba(), stepped.canvas.as_rgba());
+    assert_eq!(
+        (state.history.undo_len(), state.history.redo_len()),
+        (stepped.history.undo_len(), stepped.history.redo_len())
+    );
+    assert_eq!(state.status_message, "Jumped to history state: Pencil");
+    assert!(state.texture_dirty);
+
+    assert!(state.jump_to_history_state(3));
+    assert!(stepped.redo());
+    assert!(stepped.redo());
+    assert_eq!(state.canvas.as_rgba(), stepped.canvas.as_rgba());
+    assert_eq!(state.history.cursor(), 3);
+
+    // The current state, out-of-range indices, and open modals change nothing.
+    assert!(!state.jump_to_history_state(3));
+    assert!(!state.jump_to_history_state(5));
+    state.open_omni_bar();
+    assert!(!state.jump_to_history_state(0));
+    assert_eq!(state.history.cursor(), 3);
+}
+
+#[test]
+fn jumping_discards_text_drafts_and_shape_previews_like_undo() {
+    let mut state = small_state(8, 8);
+    stroke(&mut state, Tool::Pencil, Point::new(0, 0), Point::new(0, 0));
+    stroke(&mut state, Tool::Pencil, Point::new(1, 0), Point::new(1, 0));
+    state.set_tool(Tool::Text);
+    state.begin_stroke(Point::new(2, 2), PointerButton::Primary);
+    assert!(state.text_entry.is_some());
+
+    assert!(state.jump_to_history_state(0));
+    assert!(state.text_entry.is_none());
+    assert_eq!(state.canvas.get_pixel(0, 0), Some(Color::WHITE));
+
+    state.set_tool(Tool::Line);
+    state.begin_stroke(Point::new(0, 5), PointerButton::Primary);
+    state.continue_stroke(Point::new(5, 5));
+    assert!(state.jump_to_history_state(2));
+    state.end_stroke();
+    assert_eq!(state.canvas.get_pixel(3, 5), Some(Color::WHITE));
+    assert_eq!(state.history.cursor(), 2);
+}
+
+#[test]
+fn history_moves_highlight_the_changed_region_and_fade_out() {
+    let mut state = small_state(10, 10);
+    stroke(&mut state, Tool::Pencil, Point::new(2, 3), Point::new(5, 3));
+    stroke(&mut state, Tool::Pencil, Point::new(7, 7), Point::new(7, 8));
+    assert_eq!(state.history_flash_at(0.0), None);
+
+    assert!(state.undo());
+    let (bounds, opacity) = state.history_flash_at(10.0).unwrap();
+    assert_eq!(bounds, (7, 7, 1, 2));
+    assert!((opacity - 1.0).abs() < f32::EPSILON);
+    let (_, later) = state.history_flash_at(10.2).unwrap();
+    assert!(later > 0.0 && later < 1.0);
+    assert_eq!(state.history_flash_at(10.5), None);
+    assert_eq!(state.history_flash, None);
+
+    assert!(state.redo());
+    assert_eq!(state.history_flash_at(1.0).map(|f| f.0), Some((7, 7, 1, 2)));
+
+    // A jump highlights everything that differs between its two end states.
+    assert!(state.jump_to_history_state(0));
+    assert_eq!(state.history_flash_at(2.0).map(|f| f.0), Some((2, 3, 6, 6)));
+
+    // A new edit invalidates a highlight that is still fading.
+    stroke(&mut state, Tool::Pencil, Point::new(0, 0), Point::new(0, 0));
+    assert_eq!(state.history_flash_at(2.1), None);
+
+    // A dimension change highlights the whole restored canvas.
+    state.apply_transform(ImageTransform::Rotate90Cw);
+    state.canvas.resize(4, 6, Color::WHITE).unwrap();
+    assert!(state.undo());
+    assert_eq!(
+        state.history_flash_at(3.0).map(|f| f.0),
+        Some((0, 0, 10, 10))
+    );
+}
+
+#[test]
+fn history_moves_without_pixel_changes_or_with_effects_disabled_do_not_highlight() {
+    let mut state = small_state(6, 6);
+    // Painting white on white records an edit that changes no pixel.
+    state.set_primary_color(Color::WHITE);
+    stroke(&mut state, Tool::Pencil, Point::new(1, 1), Point::new(1, 1));
+    assert!(state.undo());
+    assert_eq!(state.history_flash, None);
+
+    let mut quiet = PaintAppState::with_canvas(small_state(6, 6).canvas);
+    quiet.apply_preferences(UserPreferences {
+        history_transition_effects: false,
+        ..UserPreferences::default()
+    });
+    stroke(&mut quiet, Tool::Pencil, Point::new(1, 1), Point::new(1, 1));
+    stroke(&mut quiet, Tool::Pencil, Point::new(2, 2), Point::new(2, 2));
+    assert!(quiet.undo());
+    assert!(quiet.redo());
+    assert!(quiet.jump_to_history_state(0));
+    assert_eq!(quiet.history_flash, None);
+    assert_eq!(quiet.history_flash_at(0.0), None);
+}
+
+#[test]
+fn timeline_visibility_follows_the_toggle_and_the_settings_preference() {
+    let mut state = small_state(4, 4);
+    assert!(state.show_history_timeline);
+    state.toggle_history_timeline();
+    assert!(!state.show_history_timeline);
+    assert_eq!(state.status_message, "History timeline hidden");
+    state.toggle_history_timeline();
+    assert_eq!(state.status_message, "History timeline shown");
+
+    state.open_settings_modal();
+    if let crate::state::ActiveModal::Settings(draft) = &mut state.modal {
+        assert!(draft.show_history_timeline && draft.history_transition_effects);
+        draft.show_history_timeline = false;
+        draft.history_transition_effects = false;
+    }
+    state.confirm_settings();
+    assert!(!state.show_history_timeline);
+    assert!(!state.preferences.show_history_timeline);
+    assert!(!state.preferences.history_transition_effects);
+}
+
+#[test]
+fn backward_jump_keeps_its_target_when_committing_a_floating_move_evicts_states() {
+    let build = || {
+        let mut state = small_state(8, 8);
+        state.history.set_max_snapshots(2);
+        stroke(&mut state, Tool::Pencil, Point::new(0, 0), Point::new(0, 0));
+        let second = state.canvas.clone();
+        stroke(&mut state, Tool::Pencil, Point::new(1, 0), Point::new(1, 0));
+        select_rect(&mut state, Point::new(0, 0), Point::new(1, 1));
+        drag_move(&mut state, Point::new(0, 0), Point::new(4, 4));
+        assert!(
+            state
+                .selection
+                .as_ref()
+                .is_some_and(|s| s.floating.is_some())
+        );
+        (state, second)
+    };
+
+    // Committing the move evicts the oldest state; the clicked state is still reached.
+    let (mut state, second) = build();
+    assert!(state.jump_to_history_state(1));
+    assert_eq!(state.canvas.as_rgba(), second.as_rgba());
+
+    // The oldest state itself is evicted by the commit: the jump is abandoned.
+    let (mut state, _) = build();
+    assert!(!state.jump_to_history_state(0));
+    assert_eq!(state.status_message, "History state is no longer available");
+    assert_eq!(
+        state.history_state_title(state.history.cursor()),
+        "Move Selection"
+    );
+}
+
+#[test]
+fn floating_commits_are_named_after_the_action_that_created_them() {
+    let mut state = small_state(8, 8);
+    stroke(&mut state, Tool::Pencil, Point::new(0, 0), Point::new(1, 1));
+    select_rect(&mut state, Point::new(0, 0), Point::new(2, 2));
+    state.apply_transform(ImageTransform::InvertColors);
+    state.commit_floating_selection();
+    assert_eq!(titles(&state).last(), Some(&"Inverted colors"));
+
+    select_rect(&mut state, Point::new(0, 0), Point::new(2, 2));
+    state.copy_selection();
+    state.paste_selection();
+    state.apply_transform(ImageTransform::FlipHorizontal);
+    state.commit_floating_selection();
+    assert_eq!(titles(&state).last(), Some(&"Paste"));
+}
+
+#[test]
+fn undoing_a_resize_that_history_cannot_keep_for_redo_still_highlights_the_canvas() {
+    let mut state = small_state(4, 4);
+    stroke(&mut state, Tool::Pencil, Point::new(0, 0), Point::new(0, 0));
+    // The live canvas grows without a redo snapshot being retainable.
+    state.history = {
+        let mut history = crust_core::History::with_byte_budget(8, 4 * 4 * 4);
+        history.push_labeled(&small_state(4, 4).canvas, "Resize Canvas");
+        history
+    };
+    state.canvas.resize(8, 8, Color::WHITE).unwrap();
+    assert!(state.undo());
+    assert!(!state.history.can_redo());
+    assert_eq!(state.history_flash_at(0.0).map(|f| f.0), Some((0, 0, 4, 4)));
+}

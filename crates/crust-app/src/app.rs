@@ -26,6 +26,7 @@ mod pixel_icons;
 mod resize_handles;
 mod settings;
 mod text_overlay;
+mod timeline;
 
 const TOOLS: [Tool; 9] = [
     Tool::Select,
@@ -111,6 +112,8 @@ pub struct PaintApp {
     state: PaintAppState,
     texture: Option<egui::TextureHandle>,
     checker_texture: Option<egui::TextureHandle>,
+    /// Snapshot thumbnails of the miniature history timeline.
+    timeline_thumbs: timeline::TimelineThumbs,
     last_title: String,
     theme_applied: bool,
     last_modal_kind: OpenModalKind,
@@ -145,6 +148,7 @@ impl Default for PaintApp {
             state,
             texture: None,
             checker_texture: None,
+            timeline_thumbs: timeline::TimelineThumbs::default(),
             last_title,
             theme_applied: false,
             last_modal_kind: OpenModalKind::None,
@@ -769,6 +773,14 @@ impl PaintApp {
                 self.state.toggle_pixel_grid();
                 ui.close();
             }
+            let mut show_timeline = self.state.show_history_timeline;
+            if ui
+                .checkbox(&mut show_timeline, "History Timeline")
+                .changed()
+            {
+                self.state.toggle_history_timeline();
+                ui.close();
+            }
             ui.separator();
             if ui.button("Command Palette... (Ctrl+K)").clicked() {
                 self.state.open_omni_bar();
@@ -1033,6 +1045,7 @@ impl PaintApp {
                     );
 
                     self.paint_selection_outline(&painter, rect);
+                    self.paint_history_flash(&painter, rect);
                     resize_handles::draw_and_handle_resize_handles(ui, rect, &mut self.state);
                     self.handle_viewport_pointer(&response, rect);
                 });
@@ -1323,6 +1336,7 @@ impl PaintApp {
         self.ui_tool_panel(ui);
         self.ui_status_bar(ui);
         self.sync_texture(&ctx);
+        self.ui_history_timeline(ui);
         self.ui_viewport(ui);
         self.ui_text_overlay(&ctx);
         self.ui_modals(&ctx);

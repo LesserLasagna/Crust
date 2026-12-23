@@ -30,13 +30,16 @@ impl PaintAppState {
                 return;
             };
             floating.patch.apply_transform(transform);
+            if floating.action != super::clipboard::PASTE_ACTION {
+                floating.action = label;
+            }
             self.update_floating_selection_bounds();
             self.texture_dirty = true;
             self.status_message = format!("{label} (selection)");
             return;
         }
 
-        self.history.push(&self.canvas);
+        self.history.push_labeled(&self.canvas, label);
         self.canvas.apply_transform(transform);
         self.texture_dirty = true;
         self.status_message = match transform {

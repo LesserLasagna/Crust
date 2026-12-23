@@ -74,6 +74,10 @@ pub(crate) struct SettingsDraft {
     pub(crate) pixel_grid_min_zoom_text: String,
     /// Editable undo/redo stack capacity text.
     pub(crate) history_limit_text: String,
+    /// Whether the miniature history timeline strip is shown.
+    pub(crate) show_history_timeline: bool,
+    /// Whether undo, redo, and timeline jumps highlight the changed region.
+    pub(crate) history_transition_effects: bool,
     /// Editable workspace chrome density mode.
     pub(crate) chrome_density: ChromeDensity,
     /// Whether shortcut badges appear on tool tiles.
@@ -101,6 +105,8 @@ impl SettingsDraft {
             pixel_grid_default: prefs.pixel_grid_default,
             pixel_grid_min_zoom_text: prefs.pixel_grid_min_zoom.to_string(),
             history_limit_text: prefs.history_limit.to_string(),
+            show_history_timeline: prefs.show_history_timeline,
+            history_transition_effects: prefs.history_transition_effects,
             chrome_density: prefs.chrome_density,
             show_shortcut_hints: prefs.show_shortcut_hints,
             telemetry_opt_in: prefs.telemetry_opt_in,
@@ -175,6 +181,8 @@ impl SettingsDraft {
             pixel_grid_default: self.pixel_grid_default,
             pixel_grid_min_zoom,
             history_limit,
+            show_history_timeline: self.show_history_timeline,
+            history_transition_effects: self.history_transition_effects,
             chrome_density: self.chrome_density,
             show_shortcut_hints: self.show_shortcut_hints,
             telemetry_opt_in: self.telemetry_opt_in,
@@ -290,6 +298,7 @@ impl PaintAppState {
         self.style.size = clean.default_brush_size;
         self.show_pixel_grid = clean.pixel_grid_default;
         self.history.set_max_snapshots(clean.history_limit);
+        self.show_history_timeline = clean.show_history_timeline;
         self.preferences = clean;
     }
 

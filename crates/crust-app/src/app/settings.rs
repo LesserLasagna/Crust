@@ -123,7 +123,7 @@ fn render_history_section(
     undo_len: usize,
     redo_len: usize,
     max_snapshots: usize,
-) {
+) -> bool {
     ui.label(mono("HISTORY", 11.0, theme::SPARK).strong());
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
@@ -136,6 +136,15 @@ fn render_history_section(
             theme::TEXT_SECONDARY,
         ));
     });
+    ui.add_space(4.0);
+    let timeline_cb = ui.checkbox(&mut draft.show_history_timeline, "Show history timeline");
+    let effects_cb = ui.checkbox(
+        &mut draft.history_transition_effects,
+        "Highlight changes on undo, redo, and timeline jumps",
+    );
+    let acted = [timeline_cb, effects_cb]
+        .iter()
+        .any(|cb| cb.clicked() || cb.changed());
     ui.add_space(4.0);
     let total = undo_len.saturating_add(redo_len);
     ui.label(mono(
@@ -153,6 +162,7 @@ fn render_history_section(
         .color(theme::TEXT_SECONDARY)
         .size(11.0),
     );
+    acted
 }
 
 fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool {
@@ -296,7 +306,13 @@ impl PaintApp {
                             body_acted |= render_canvas_section(ui, draft, just_opened);
                         }
                         SettingsSection::History => {
-                            render_history_section(ui, draft, undo_len, redo_len, max_snapshots);
+                            body_acted |= render_history_section(
+                                ui,
+                                draft,
+                                undo_len,
+                                redo_len,
+                                max_snapshots,
+                            );
                         }
                         SettingsSection::Interface => {
                             body_acted |= render_interface_section(ui, draft);

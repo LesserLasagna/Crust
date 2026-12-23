@@ -134,6 +134,8 @@ pub(crate) struct FloatingSelection {
     pub(crate) patch: SelectionBuffer,
     /// Current top-left canvas coordinate of `patch`.
     pub(crate) offset: Point,
+    /// History timeline label recorded when the patch is committed.
+    pub(crate) action: &'static str,
 }
 
 /// Active rectangular selection bounds and optional floating pixel payload.
@@ -453,6 +455,10 @@ pub(crate) struct PaintAppState {
     pub(crate) font_size: u32,
     /// Whether the pixel grid overlay is enabled (drawn only at `>= pixel_grid_min_zoom` zoom).
     pub(crate) show_pixel_grid: bool,
+    /// Whether the miniature history timeline strip is shown.
+    pub(crate) show_history_timeline: bool,
+    /// Canvas region changed by the latest undo, redo, or timeline jump.
+    pub(crate) history_flash: Option<timeline::HistoryFlash>,
     /// Active persistent user preferences.
     pub(crate) preferences: UserPreferences,
     /// Persistence backend for saving settings changes.
@@ -520,6 +526,8 @@ impl PaintAppState {
             next_text_entry_id: 1,
             font_size: DEFAULT_FONT_SIZE,
             show_pixel_grid: false,
+            show_history_timeline: true,
+            history_flash: None,
             preferences: UserPreferences::default(),
             preferences_storage: PreferencesStorage::MemoryOnly,
             startup_canvas_pending_limit_check: false,
@@ -659,7 +667,8 @@ impl PaintAppState {
         let color = self.stroke_color(button);
         match self.tool {
             Tool::Pencil | Tool::Eraser => {
-                self.history.push(&self.canvas);
+                self.history
+                    .push_labeled(&self.canvas, tool_label(self.tool));
                 self.canvas
                     .draw_brush_stamp(point, color, self.style.effective_size());
                 self.drag = Some(DragState::Stroke {
@@ -674,7 +683,7 @@ impl PaintAppState {
                     .get_pixel(point.x, point.y)
                     .is_some_and(|c| c != color)
                 {
-                    self.history.push(&self.canvas);
+                    self.history.push_labeled(&self.canvas, "Fill");
                     let _ = self.canvas.flood_fill(point, color);
                     self.texture_dirty = true;
                 }
@@ -809,6 +818,7 @@ impl PaintAppState {
             origin_snapshot: Some(origin_snapshot),
             patch,
             offset: Point::new(ox, oy),
+            action: "Move Selection",
         });
     }
 
@@ -893,7 +903,7 @@ impl PaintAppState {
                 color,
             }) => {
                 let end = self.shape_end(tool, start, current);
-                self.history.push(&self.canvas);
+                self.history.push_labeled(&self.canvas, tool_label(tool));
                 match tool {
                     Tool::Line => self.canvas.draw_line(start, end, color, self.style),
                     Tool::Rect => self.canvas.draw_rect(start, end, color, self.style),
@@ -1000,10 +1010,11 @@ impl PaintAppState {
             self.texture_dirty = true;
             return;
         };
+        let label = floating.action;
         let snapshot = floating
             .origin_snapshot
             .unwrap_or_else(|| self.canvas.clone());
-        self.history.push(&snapshot);
+        self.history.push_labeled(&snapshot, label);
         let _ = self.canvas.blit_region(floating.offset, &floating.patch);
         self.canvas.mark_dirty();
         self.texture_dirty = true;
@@ -1019,11 +1030,11 @@ impl PaintAppState {
         };
         if let Some(floating) = active.floating {
             if let Some(origin) = floating.origin_snapshot {
-                self.history.push(&origin);
+                self.history.push_labeled(&origin, "Delete Selection");
                 self.canvas.mark_dirty();
             }
         } else {
-            self.history.push(&self.canvas);
+            self.history.push_labeled(&self.canvas, "Delete Selection");
             let _ = self
                 .canvas
                 .clear_region(active.bounds, self.secondary_color);
@@ -1065,7 +1076,7 @@ impl PaintAppState {
             if next.crop(clamped).is_ok() {
                 let w = next.width();
                 let h = next.height();
-                self.history.push(&before);
+                self.history.push_labeled(&before, "Crop");
                 self.canvas = next;
                 self.selection = None;
                 self.drag = None;
@@ -1078,7 +1089,7 @@ impl PaintAppState {
         let bounds = active.bounds;
         let before = self.canvas.clone();
         if self.canvas.crop(bounds).is_ok() {
-            self.history.push(&before);
+            self.history.push_labeled(&before, "Crop");
             self.selection = None;
             self.drag = None;
             self.texture_dirty = true;
@@ -1132,50 +1143,6 @@ impl PaintAppState {
         }
     }
 
-    /// Undoes the most recent edit, returning `true` if state changed.
-    pub(crate) fn undo(&mut self) -> bool {
-        self.cancel_stroke();
-        if self
-            .selection
-            .as_ref()
-            .is_some_and(|s| s.floating.is_some())
-        {
-            self.commit_floating_selection();
-        } else {
-            self.selection = None;
-        }
-        if self.history.undo(&mut self.canvas) {
-            self.texture_dirty = true;
-            "Undid last edit".clone_into(&mut self.status_message);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Redoes the most recently undone edit, returning `true` if state changed.
-    pub(crate) fn redo(&mut self) -> bool {
-        if !self.history.can_redo() {
-            return false;
-        }
-        self.cancel_stroke();
-        if let Some(origin) = self
-            .selection
-            .take()
-            .and_then(|s| s.floating)
-            .and_then(|f| f.origin_snapshot)
-        {
-            self.canvas = origin;
-        }
-        if self.history.redo(&mut self.canvas) {
-            self.texture_dirty = true;
-            "Redid edit".clone_into(&mut self.status_message);
-            true
-        } else {
-            false
-        }
-    }
-
     /// Clears the entire canvas with `secondary_color` (undoable).
     pub(crate) fn clear_canvas(&mut self) {
         self.cancel_stroke();
@@ -1187,7 +1154,7 @@ impl PaintAppState {
         {
             self.canvas = origin;
         }
-        self.history.push(&self.canvas);
+        self.history.push_labeled(&self.canvas, "Clear Canvas");
         self.canvas.clear(self.secondary_color);
         self.texture_dirty = true;
         "Cleared canvas".clone_into(&mut self.status_message);
@@ -1350,5 +1317,6 @@ mod settings;
 #[cfg(test)]
 mod tests;
 mod text;
+mod timeline;
 mod transforms;
 mod web_clipboard;
