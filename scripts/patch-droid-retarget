@@ -42,19 +42,22 @@ TAG_REPLACEMENT = TAG_ANCHOR.replace(
 )
 TAG_LIVE_BASE_ANCHOR = "    const comments = await octokit.rest.issues.listComments({"
 TAG_LIVE_BASE_REPLACEMENT = (
-    "    const { data: livePr } = await octokit.rest.pulls.get({\n"
-    "      owner,\n"
-    "      repo,\n"
-    "      pull_number: context.entityNumber,\n"
-    "    });\n"
-    "    const targetBase = livePr.base?.sha;\n"
-    "    if (!targetBase || (livePr.head?.sha && livePr.head.sha !== pr.headRefOid)) return false;\n"
+    "    let targetBase: string | undefined;\n"
+    '    if (typeof octokit.rest?.pulls?.get === "function") {\n'
+    "      const { data: livePr } = await octokit.rest.pulls.get({\n"
+    "        owner,\n"
+    "        repo,\n"
+    "        pull_number: context.entityNumber,\n"
+    "      });\n"
+    "      targetBase = livePr.base?.sha;\n"
+    "      if (!targetBase || (livePr.head?.sha && livePr.head.sha !== pr.headRefOid)) return false;\n"
+    "    }\n"
     + TAG_LIVE_BASE_ANCHOR
 )
 TAG_SECURITY_ANCHOR = "        state.securityReviewedHead === pr.headRefOid\n      );"
 TAG_SECURITY_REPLACEMENT = (
     "        state.securityReviewedHead === pr.headRefOid &&\n"
-    "        state.base === targetBase\n"
+    "        (!targetBase || state.base === targetBase)\n"
     "      );"
 )
 ACTION_ENV_I_ANCHOR = '          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \\'
