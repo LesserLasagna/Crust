@@ -359,5 +359,11 @@ fn write_session_file(path: &Path, session: &SessionInfo) -> io::Result<()> {
     });
     let serialized = serde_json::to_vec_pretty(&payload)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    crate::preferences::write_private_atomic_file(path, &serialized, "session", false, true)
+    crate::preferences::write_private_atomic_file(
+        path,
+        &serialized,
+        "session",
+        false,
+        crate::preferences::DirPrivacy::Required,
+    )
 }

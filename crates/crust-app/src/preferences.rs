@@ -373,6 +373,19 @@ pub fn load_from_path(path: &Path) -> UserPreferences {
     UserPreferences::from_json_str(&raw)
 }
 
+/// How [`write_private_atomic_file`] treats the parent directory on Unix.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirPrivacy {
+    /// Leave the directory permissions alone (caller-chosen locations).
+    Unchanged,
+    /// Restrict a plain directory to `0o700`; leave a symlinked one alone.
+    Preferred,
+    /// Restrict a plain directory to `0o700` and refuse to write through a symlinked
+    /// one, whose target could stay writable by other users.
+    Required,
+}
+
 /// Atomically writes `bytes` to `path` via an exclusively created (`create_new`)
 /// private (`0o600` on Unix) temporary file in `path`'s parent directory, removing
 /// the temporary file on write, sync, or rename failure.
@@ -387,7 +400,7 @@ pub(crate) fn write_private_atomic_file(
     bytes: &[u8],
     prefix: &str,
     sync_file: bool,
-    restrict_dir: bool,
+    dir_privacy: DirPrivacy,
 ) -> std::io::Result<()> {
     use std::io::Write;
 
@@ -397,23 +410,31 @@ pub(crate) fn write_private_atomic_file(
     };
     if has_explicit_parent {
         std::fs::create_dir_all(parent)?;
-        if restrict_dir {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                // `set_permissions` follows symlinks: never re-mode the target of a
-                // symlinked directory, which may be an unrelated shared location.
-                let is_real_dir =
-                    std::fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_dir());
-                if !is_real_dir {
-                    tracing::warn!("directory is a symlink; leaving its permissions unchanged");
-                } else if let Err(err) =
-                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                {
-                    tracing::warn!("could not set private permissions on directory: {err}");
+        #[cfg(unix)]
+        if dir_privacy != DirPrivacy::Unchanged {
+            use std::os::unix::fs::PermissionsExt;
+            // `set_permissions` follows symlinks: never re-mode the target of a
+            // symlinked directory, which may be an unrelated shared location.
+            let is_real_dir =
+                std::fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_dir());
+            if !is_real_dir {
+                if dir_privacy == DirPrivacy::Required {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing to write through a directory that is not a plain private directory",
+                    ));
                 }
+                tracing::warn!(
+                    "directory is not a plain directory (symlink or unreadable); permissions unchanged"
+                );
+            } else if let Err(err) =
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            {
+                tracing::warn!("could not set private permissions on directory: {err}");
             }
         }
+        #[cfg(not(unix))]
+        let _ = dir_privacy;
     }
 
     let tmp_name = format!(
@@ -458,7 +479,7 @@ pub(crate) fn write_private_atomic_file(
 /// be written or renamed into place.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_to_path(path: &Path, prefs: &UserPreferences) -> Result<(), String> {
-    save_preferences_file(path, prefs, false)
+    save_preferences_file(path, prefs, DirPrivacy::Unchanged)
 }
 
 /// Saves `prefs` like [`save_to_path`] and makes the parent directory private
@@ -472,17 +493,17 @@ pub fn save_to_path(path: &Path, prefs: &UserPreferences) -> Result<(), String> 
 /// be written or renamed into place.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn save_to_private_dir(path: &Path, prefs: &UserPreferences) -> Result<(), String> {
-    save_preferences_file(path, prefs, true)
+    save_preferences_file(path, prefs, DirPrivacy::Preferred)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn save_preferences_file(
     path: &Path,
     prefs: &UserPreferences,
-    restrict_dir: bool,
+    dir_privacy: DirPrivacy,
 ) -> Result<(), String> {
     let payload = prefs.to_json_string();
-    write_private_atomic_file(path, payload.as_bytes(), "preferences", true, restrict_dir)
+    write_private_atomic_file(path, payload.as_bytes(), "preferences", true, dir_privacy)
         .map_err(|err| format!("Could not save preferences file: {err}"))
 }
 
@@ -877,6 +898,21 @@ mod tests {
         save_to_private_dir(&linked_path, &prefs).expect("save through symlink");
         assert_eq!(mode(&shared), 0o775);
         assert_eq!(load_from_path(&linked_path), prefs);
+
+        // A writer that requires a private directory refuses the symlink outright.
+        let refused = super::write_private_atomic_file(
+            &link.join("session.json"),
+            b"{}",
+            "session",
+            false,
+            super::DirPrivacy::Required,
+        );
+        assert_eq!(
+            refused.map_err(|err| err.kind()),
+            Err(std::io::ErrorKind::PermissionDenied)
+        );
+        assert!(!shared.join("session.json").exists());
+        assert_eq!(mode(&shared), 0o775);
 
         let _ = std::fs::remove_dir_all(&base);
     }

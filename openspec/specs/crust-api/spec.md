@@ -19,6 +19,11 @@ Defines Crust's embedded loopback OpenAPI 3.1 HTTP/JSON server (`crust-api`) ena
 - WHEN the embedded API server binds cleanly and receives an unauthenticated vs authenticated `GET /v1/health` request
 - THEN `$XDG_RUNTIME_DIR/crust/session.json` exists with `0600` permissions containing `url`, `token`, and `pid`, unauthenticated `/v1/health` returns `401`, and valid `Bearer <token>` returns `200`
 
+#### Scenario: Discovery file is not published through a symlinked directory
+- GIVEN `$XDG_RUNTIME_DIR/crust` is a symbolic link instead of a plain directory
+- WHEN the embedded API server tries to publish `session.json`
+- THEN the write is refused without changing the permissions of the link target and no discovery file is created there, while a plain `crust` directory is restricted to `0700` before the file is written
+
 ### Requirement: Versioned Canvas, Drawing, Selection, Transform, and History Endpoints
 `crust-api` SHALL expose versioned routes for `/v1/state`, `/v1/canvas/png`, `/v1/canvas/{new,open,save,resize,clear}`, `/v1/draw/{stroke,shape,fill,text,eyedropper}`, `/v1/selection/{set,move,commit,cancel,cut,copy,paste,delete,crop}`, `/v1/transform`, `/v1/history/{undo,redo}`, and `/v1/view/zoom` with structured JSON payloads.
 
