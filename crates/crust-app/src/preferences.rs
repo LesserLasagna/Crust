@@ -251,9 +251,15 @@ impl UserPreferences {
 }
 
 /// Reads a stored integer, mapping negative integers to `0` so they clamp to the
-/// field minimum instead of being discarded like a malformed value.
+/// field minimum instead of being discarded like a malformed value. Integers too
+/// negative for `i64` and `-0` reach `serde_json` as whole floats and count too;
+/// fractional values stay malformed.
 fn lenient_u64(value: &serde_json::Value) -> Option<u64> {
-    value.as_u64().or_else(|| value.as_i64().map(|_| 0))
+    let whole_non_positive = |float: &f64| *float <= 0.0 && float.fract().abs() < f64::EPSILON;
+    value
+        .as_u64()
+        .or_else(|| value.as_i64().map(|_| 0))
+        .or_else(|| value.as_f64().filter(whole_non_positive).map(|_| 0))
 }
 
 fn clamp_u64_to_u32(val: u64, min: u32, max: u32) -> u32 {
@@ -337,7 +343,9 @@ pub fn default_preferences_path() -> Option<PathBuf> {
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn load_from_path(path: &Path) -> UserPreferences {
-    // Opening a FIFO or device would block or read unbounded data; only regular files count.
+    // Opening a FIFO with no writer blocks, so only regular files are opened. A file swapped
+    // for a FIFO between this check and the open can still block; that needs write access to
+    // the user's config directory.
     if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
         return UserPreferences::default();
     }
@@ -703,14 +711,40 @@ mod tests {
         std::fs::write(&path, "{{corrupt").expect("write corrupt");
         assert_eq!(load_from_path(&path), UserPreferences::default());
 
+        // Oversized file falls back cleanly.
+        std::fs::write(&path, vec![b' '; 70 * 1024]).expect("write oversized");
+        assert_eq!(load_from_path(&path), UserPreferences::default());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn negative_numbers_clamp_and_non_regular_files_fall_back_without_blocking() {
+        use super::load_from_path;
+
+        let base =
+            std::env::temp_dir().join(format!("crust-prefs-odd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("nested")).expect("create test directory");
+        let path = base.join("nested").join("preferences.json");
+
         // Negative stored integers clamp to each field minimum instead of resetting.
         std::fs::write(
             &path,
-            r#"{"version":1,"canvas":{"default_width":-5,"default_brush_size":-1},"history":{"limit":-9}}"#,
+            r#"{"version":1,"canvas":{"default_width":-5,"default_height":-9223372036854775809,"default_brush_size":-0},"history":{"limit":-9}}"#,
         )
         .expect("write negatives");
         let negative = load_from_path(&path);
         assert_eq!(negative.default_canvas_width, 1);
+        assert_eq!(negative.default_canvas_height, 1);
+        // Fractional values stay malformed and keep the default.
+        let fractional =
+            UserPreferences::from_json_str(r#"{"version":1,"history":{"limit":-2.5}}"#);
+        assert_eq!(
+            fractional.history_limit,
+            UserPreferences::default().history_limit
+        );
         assert_eq!(negative.default_brush_size, crate::state::MIN_BRUSH_SIZE);
         assert_eq!(negative.history_limit, MIN_HISTORY_LIMIT);
 
@@ -727,16 +761,16 @@ mod tests {
                 .expect("spawn mkfifo");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while mkfifo.try_wait().expect("poll mkfifo").is_none() {
-                assert!(std::time::Instant::now() < deadline, "mkfifo did not exit");
+                if std::time::Instant::now() >= deadline {
+                    let _ = mkfifo.kill();
+                    let _ = mkfifo.wait();
+                    panic!("mkfifo did not exit");
+                }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             assert!(fifo.exists());
             assert_eq!(load_from_path(&fifo), UserPreferences::default());
         }
-
-        // Oversized file falls back cleanly.
-        std::fs::write(&path, vec![b' '; 70 * 1024]).expect("write oversized");
-        assert_eq!(load_from_path(&path), UserPreferences::default());
 
         let _ = std::fs::remove_dir_all(&base);
     }

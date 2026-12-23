@@ -463,8 +463,8 @@ pub(crate) struct PaintAppState {
     pub(crate) preferences: UserPreferences,
     /// Persistence backend for saving settings changes.
     pub(crate) preferences_storage: PreferencesStorage,
-    /// Whether a telemetry consent change is applied in memory but failed to persist.
-    pub(crate) telemetry_consent_unsaved: bool,
+    /// Whether a telemetry opt-out is applied in memory but failed to persist.
+    pub(crate) telemetry_opt_out_unsaved: bool,
     /// Whether the current canvas is the untouched preference-created startup
     /// canvas still awaiting its one-time renderer texture-limit check.
     pub(crate) startup_canvas_pending_limit_check: bool,
@@ -532,7 +532,7 @@ impl PaintAppState {
             history_flash: None,
             preferences: UserPreferences::default(),
             preferences_storage: PreferencesStorage::MemoryOnly,
-            telemetry_consent_unsaved: false,
+            telemetry_opt_out_unsaved: false,
             startup_canvas_pending_limit_check: false,
             preview_buf: Vec::new(),
         }

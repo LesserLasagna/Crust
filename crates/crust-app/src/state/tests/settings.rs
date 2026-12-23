@@ -304,7 +304,7 @@ fn opt_out_that_failed_to_persist_survives_the_next_successful_save() {
     state.confirm_settings();
     assert!(state.status_message.contains("not persisted"));
     assert!(!state.preferences.telemetry_opt_in);
-    assert!(state.telemetry_consent_unsaved);
+    assert!(state.telemetry_opt_out_unsaved);
 
     // Storage works again and still holds the old consent; an unrelated edit must
     // write the opt-out instead of restoring the stored opt-in.
@@ -318,7 +318,28 @@ fn opt_out_that_failed_to_persist_survives_the_next_successful_save() {
     let saved = load_from_path(&stored);
     assert_eq!(saved.default_brush_size, 7);
     assert!(!saved.telemetry_opt_in);
-    assert!(!state.telemetry_consent_unsaved);
+    assert!(!state.telemetry_opt_out_unsaved);
+
+    // A failed opt-in is never replayed: a newer stored revocation wins on the next save.
+    crate::preferences::save_to_path(&stored, &consenting).unwrap();
+    let mut late = PaintAppState::with_preferences(UserPreferences::default());
+    late.set_preferences_storage(PreferencesStorage::File(blocker.join("preferences.json")));
+    late.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut late.modal {
+        draft.telemetry_opt_in = true;
+    }
+    late.confirm_settings();
+    assert!(late.preferences.telemetry_opt_in);
+    assert!(!late.telemetry_opt_out_unsaved);
+    crate::preferences::save_to_path(&stored, &UserPreferences::default()).unwrap();
+    late.set_preferences_storage(PreferencesStorage::File(stored.clone()));
+    late.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut late.modal {
+        draft.brush_size_text = "9".to_owned();
+    }
+    late.confirm_settings();
+    assert!(!load_from_path(&stored).telemetry_opt_in);
+    assert!(!late.preferences.telemetry_opt_in);
 
     let _ = std::fs::remove_dir_all(&base);
 }
