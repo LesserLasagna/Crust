@@ -142,7 +142,7 @@ impl PaintAppState {
         let before = self.canvas.clone();
         match self.canvas.resize(new_w, new_h, self.secondary_color) {
             Ok(()) => {
-                self.history.push(&before);
+                self.history.push_labeled(&before, "Resize Canvas");
                 self.texture_dirty = true;
                 self.status_message = format!("Resized canvas to {new_w}x{new_h}");
             }
@@ -275,7 +275,7 @@ impl PaintAppState {
         };
         match result {
             Ok(()) => {
-                self.history.push(&before);
+                self.history.push_labeled(&before, "Resize Canvas");
                 self.drag = None;
                 self.resize_drag = None;
                 self.text_entry = None;

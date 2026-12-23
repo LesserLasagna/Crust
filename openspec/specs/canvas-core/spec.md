@@ -7,6 +7,7 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 ## Cross-Spec Impact
 
 - `paint-ui` consumes `crust_core::version::format_window_title` for native desktop window titles and browser `document.title` updates.
+- `paint-ui` consumes the `History` timeline metadata, `jump_to`, `Canvas::thumbnail`, and `Canvas::diff_bounds` for its miniature history timeline and undo/redo highlight.
 - `release-observability`, `crust-cli`, `crust-api`, and `crust-mcp` continue consuming `crust_core::version::release_version()` unchanged so all shipped surfaces agree on one canonical version string.
 
 ## Surface Parity
@@ -130,6 +131,24 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - GIVEN a `History` with mixed undo/redo entries or a byte budget smaller than an oversized canvas edit
 - WHEN `set_max_snapshots` shrinks capacity or `push`/`undo`/`redo` encounters a snapshot exceeding `max_bytes`
 - THEN `undo_len() + redo_len()` stays within `max_snapshots`, `retained_bytes()` stays within `max_bytes`, and an unretainable snapshot clears the broken chain instead of allowing undo/redo to jump over missing edits
+
+### Requirement: History Timeline Metadata and Jumps
+`History` SHALL expose its retained states as an ordered timeline (`state_count`, `cursor`, `state_label`, `state_canvas`) where each edit carries the action label given to `push_labeled` (`push` records `Edit`), let `jump_to` move the cursor to any retained state by repeated undo/redo, and bump `revision` on every mutation; `Canvas::thumbnail` and `Canvas::diff_bounds` SHALL give a nearest-neighbor downscaled preview and the bounding box of pixels differing from another canvas.
+
+#### Scenario: Labels follow their edits across undo, redo, and eviction
+- GIVEN a `History` with edits pushed through `push_labeled` and `push`
+- WHEN edits are undone, redone, evicted at capacity, or cleared by an oversized snapshot
+- THEN `state_count()` is `undo_len() + redo_len() + 1`, `cursor()` is `undo_len()`, state `0` has no label, every later state reports the label of the edit that produced it, and `state_canvas` returns the retained snapshot or the current canvas at the cursor
+
+#### Scenario: Jumping to a state replays undo or redo and stops at a broken chain
+- GIVEN a `History` with several undo and redo states
+- WHEN `jump_to` targets an earlier, later, current, or out-of-range index
+- THEN the canvas and cursor match the target state for retained indices, the current index is a no-op returning `true`, an out-of-range index changes nothing and returns `false`, and a jump interrupted by a cleared chain returns `false` at the last state actually reached
+
+#### Scenario: Thumbnails and diff bounds summarize snapshots
+- GIVEN canvases of equal or different dimensions
+- WHEN `thumbnail(max_side)` and `diff_bounds(&other)` run
+- THEN the thumbnail keeps the aspect ratio with its longer side at most `max_side` (never upscaled, never zero), and `diff_bounds` returns `None` for identical canvases, the tight bounding rectangle of differing pixels for equal dimensions, and the full canvas rectangle when dimensions differ
 
 ### Requirement: Selection Geometry and Detached Pixel Buffer
 `crust-core` SHALL provide a non-empty `SelectionRect` normalized and clamped to canvas bounds along with a `SelectionBuffer` holding a tightly packed RGBA8 pixel patch.

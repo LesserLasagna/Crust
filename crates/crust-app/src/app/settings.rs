@@ -137,6 +137,12 @@ fn render_history_section(
         ));
     });
     ui.add_space(4.0);
+    ui.checkbox(&mut draft.show_history_timeline, "Show history timeline");
+    ui.checkbox(
+        &mut draft.history_transition_effects,
+        "Highlight changes on undo, redo, and timeline jumps",
+    );
+    ui.add_space(4.0);
     let total = undo_len.saturating_add(redo_len);
     ui.label(mono(
         format!(

@@ -220,6 +220,7 @@ Crust provides a focused classic Paint workspace with nearest-neighbor `0.25x` t
 - **Image Transforms:** `Image -> Rotate 90° CW/CCW / 180°`, `Flip Horizontal / Vertical`, `Invert Colors`.
 - **Zoom & Pixel Grid:** `Ctrl+=` (Zoom In), `Ctrl+-` (Zoom Out), `Ctrl+0` (Reset `100%`), `Ctrl+G` (Toggle Pixel Grid at `>= 400%` zoom).
 - **Command Palette (Omni Bar):** `Ctrl+K` or `Ctrl+Shift+P` (also `View -> Command Palette...`) opens a fuzzy search over tools, file, edit, view, image-transform, and Settings commands; `Up`/`Down` to move, `Enter` to run, `Esc` to close.
+- **History Timeline:** the strip above the status bar shows a thumbnail per retained undo/redo state; click one to jump to it. Undo, redo, and jumps briefly outline the changed region. Toggle the strip with `View -> History Timeline`; both options live in `Settings -> History`.
 
 ## Desktop vs Browser WebAssembly Workflows
 

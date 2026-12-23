@@ -57,6 +57,10 @@ impl ChromeDensity {
 
 /// Persistent application preferences configured via `Settings...` (`Ctrl+,`).
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "pixel grid, timeline, transition effects, shortcut hints, and telemetry consent are independent user toggles"
+)]
 pub struct UserPreferences {
     /// Default width (px) for new canvases (`1..=16384`).
     pub default_canvas_width: u32,
@@ -72,6 +76,10 @@ pub struct UserPreferences {
     pub pixel_grid_min_zoom: f32,
     /// Maximum number of undo/redo snapshots retained (`1..=512`).
     pub history_limit: usize,
+    /// Whether the miniature history timeline strip is shown.
+    pub show_history_timeline: bool,
+    /// Whether undo, redo, and timeline jumps briefly highlight the changed region.
+    pub history_transition_effects: bool,
     /// Workspace chrome spacing mode (`Standard` or `Compact`).
     pub chrome_density: ChromeDensity,
     /// Whether keyboard shortcut badges appear on tool tiles.
@@ -90,6 +98,8 @@ impl Default for UserPreferences {
             pixel_grid_default: false,
             pixel_grid_min_zoom: DEFAULT_PIXEL_GRID_ZOOM,
             history_limit: DEFAULT_MAX_SNAPSHOTS,
+            show_history_timeline: true,
+            history_transition_effects: true,
             chrome_density: ChromeDensity::Standard,
             show_shortcut_hints: true,
             telemetry_opt_in: false,
@@ -135,6 +145,8 @@ impl UserPreferences {
             },
             "history": {
                 "limit": clean.history_limit,
+                "show_timeline": clean.show_history_timeline,
+                "transition_effects": clean.history_transition_effects,
             },
             "interface": {
                 "chrome_density": clean.chrome_density.as_str(),
@@ -209,12 +221,14 @@ impl UserPreferences {
                 prefs.pixel_grid_min_zoom = zoom_f32;
             }
         }
-        if let Some(limit) = root
-            .get("history")
-            .and_then(|h| h.get("limit"))
-            .and_then(serde_json::Value::as_u64)
-        {
-            prefs.history_limit = clamp_u64_to_usize(limit, MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT);
+        if let Some(history) = root.get("history") {
+            if let Some(limit) = history.get("limit").and_then(serde_json::Value::as_u64) {
+                prefs.history_limit =
+                    clamp_u64_to_usize(limit, MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT);
+            }
+            let flag = |key: &str| history.get(key).and_then(serde_json::Value::as_bool);
+            prefs.show_history_timeline = flag("show_timeline").unwrap_or(true);
+            prefs.history_transition_effects = flag("transition_effects").unwrap_or(true);
         }
         if let Some(iface) = root.get("interface").and_then(serde_json::Value::as_object) {
             if let Some(density) = iface
@@ -515,6 +529,8 @@ mod tests {
             pixel_grid_default: true,
             pixel_grid_min_zoom: 8.0,
             history_limit: 120,
+            show_history_timeline: false,
+            history_transition_effects: false,
             chrome_density: ChromeDensity::Compact,
             show_shortcut_hints: false,
             telemetry_opt_in: true,
@@ -571,6 +587,8 @@ mod tests {
         let non_finite = UserPreferences {
             pixel_grid_min_zoom: f32::NAN,
             history_limit: 0,
+            show_history_timeline: false,
+            history_transition_effects: false,
             ..UserPreferences::default()
         }
         .sanitized();
@@ -646,6 +664,8 @@ mod tests {
             default_brush_size: 4,
             pixel_grid_default: true,
             history_limit: 25,
+            show_history_timeline: false,
+            history_transition_effects: false,
             chrome_density: ChromeDensity::Compact,
             show_shortcut_hints: false,
             ..UserPreferences::default()

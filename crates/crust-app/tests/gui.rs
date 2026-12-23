@@ -1006,3 +1006,51 @@ fn omni_bar_held_enter_does_not_confirm_the_dialog_it_opens() {
     assert!(harness.query_by_label("New Canvas").is_none());
     harness.get_by_label("Created 800x600 canvas");
 }
+
+#[test]
+fn history_timeline_lists_states_jumps_on_click_and_hides_from_the_view_menu() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.run();
+    harness.get_by_label("TIMELINE");
+    harness.get_by_label("History 1: Start");
+    assert!(harness.query_by_label("History 2: Fill").is_none());
+
+    harness.key_press(Key::G);
+    harness.run();
+    click_canvas(&mut harness);
+    harness.key_press(Key::B);
+    harness.run();
+    click_canvas(&mut harness);
+    harness.run();
+    harness.get_by_label("History 2: Fill");
+    harness.get_by_label("History 3: Pencil");
+
+    harness.get_by_label("History 1: Start").click();
+    harness.run();
+    harness.get_by_label("Jumped to history state: Start");
+    // Redoable states stay listed and can be jumped to directly.
+    harness.get_by_label("History 3: Pencil").click();
+    harness.run();
+    harness.get_by_label("Jumped to history state: Pencil");
+
+    // Tiles are inert while a modal is open.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run();
+    harness.get_by_label("History 1: Start").click();
+    harness.run();
+    assert!(
+        harness
+            .query_by_label("Jumped to history state: Start")
+            .is_none()
+    );
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    harness.get_by_label("View").click();
+    harness.run();
+    harness.get_by_label("History Timeline").click();
+    harness.run();
+    harness.get_by_label("History timeline hidden");
+    assert!(harness.query_by_label("History 1: Start").is_none());
+    assert!(harness.query_by_label("TIMELINE").is_none());
+}

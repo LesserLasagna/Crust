@@ -10,6 +10,7 @@ mod pixel_grid;
 mod resize;
 mod settings;
 mod text;
+mod timeline;
 mod transforms;
 mod web_clipboard;
 mod web_io;

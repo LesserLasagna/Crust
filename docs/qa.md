@@ -35,6 +35,9 @@ development environment. The isolated gate container has no display.
    Press Ctrl+G (or View -> Pixel Grid): at 400% and above, thin lines
    appear between canvas pixels; at 200% they disappear. Save with the grid
    on and check that the PNG has no grid lines.
+   Check the history timeline above the status bar: each edit adds a named
+   thumbnail, clicking an earlier or later one jumps there, and undo/redo
+   briefly outline the changed region. Hide it with View -> History Timeline.
 6. Save to a temporary PNG, open it, and compare the drawing.
 7. Open a missing or invalid PNG. Check the error and cancel the dialog.
 8. Create a new canvas and resize it. Try zero and nonnumeric dimensions.

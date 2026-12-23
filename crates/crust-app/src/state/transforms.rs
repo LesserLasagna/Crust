@@ -36,7 +36,7 @@ impl PaintAppState {
             return;
         }
 
-        self.history.push(&self.canvas);
+        self.history.push_labeled(&self.canvas, label);
         self.canvas.apply_transform(transform);
         self.texture_dirty = true;
         self.status_message = match transform {

@@ -19,6 +19,8 @@ pub(crate) enum OmniCommand {
     ClearCanvas,
     /// Opens the Resize Canvas modal.
     ResizeCanvas,
+    /// Shows or hides the miniature history timeline.
+    ToggleHistoryTimeline,
     /// Opens the About dialog.
     About,
 }
@@ -90,7 +92,7 @@ impl OmniEntry {
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) const OMNI_COMMANDS: [OmniEntry; 33] = [
+pub(crate) const OMNI_COMMANDS: [OmniEntry; 34] = [
     OmniEntry::tool(Tool::Select),
     OmniEntry::tool(Tool::Pencil),
     OmniEntry::tool(Tool::Eraser),
@@ -140,6 +142,12 @@ pub(crate) const OMNI_COMMANDS: [OmniEntry; 33] = [
         "Toggle Pixel Grid",
         "Ctrl+G",
         ShortcutCommand::TogglePixelGrid,
+    ),
+    OmniEntry::new(
+        "View",
+        "History Timeline",
+        "",
+        OmniCommand::ToggleHistoryTimeline,
     ),
     OmniEntry::transform("Rotate 90° CW", ImageTransform::Rotate90Cw),
     OmniEntry::transform("Rotate 90° CCW", ImageTransform::Rotate90Ccw),
@@ -285,6 +293,7 @@ impl PaintAppState {
             OmniCommand::Transform(transform) => self.apply_transform(transform),
             OmniCommand::ClearCanvas => self.clear_canvas(),
             OmniCommand::ResizeCanvas => self.open_resize_modal(),
+            OmniCommand::ToggleHistoryTimeline => self.toggle_history_timeline(),
             OmniCommand::About => self.open_about_modal(),
         }
     }

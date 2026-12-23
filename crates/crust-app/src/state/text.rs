@@ -76,7 +76,7 @@ impl PaintAppState {
             self.font_size,
         ) && next.as_rgba() != self.canvas.as_rgba()
         {
-            self.history.push(&self.canvas);
+            self.history.push_labeled(&self.canvas, "Text");
             self.canvas = next;
             "Placed text".clone_into(&mut self.status_message);
         } else {

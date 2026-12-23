@@ -1,0 +1,225 @@
+//! Miniature history timeline strip and undo/redo change highlight for [`PaintApp`].
+
+use std::ops::Range;
+
+use eframe::egui;
+
+use super::PaintApp;
+use super::chrome::mono;
+use crate::state::ActiveModal;
+use crate::theme;
+
+/// Maximum number of timeline tiles shown around the cursor.
+const MAX_TILES: usize = 12;
+/// Longer side of a generated thumbnail texture in pixels.
+const THUMB_SIDE: u32 = 48;
+/// Screen size of one timeline tile.
+const TILE_SIZE: egui::Vec2 = egui::vec2(64.0, 54.0);
+/// Screen area reserved for the thumbnail inside a tile.
+const THUMB_AREA: egui::Vec2 = egui::vec2(56.0, 34.0);
+
+/// Thumbnail textures of the retained snapshots shown by the timeline strip.
+#[derive(Default)]
+pub(super) struct TimelineThumbs {
+    /// History revision and tile window the textures were built for.
+    key: Option<(u64, Range<usize>)>,
+    /// Timeline state index and its texture (the live state has none).
+    tiles: Vec<(usize, egui::TextureHandle)>,
+}
+
+impl TimelineThumbs {
+    fn texture(&self, index: usize) -> Option<&egui::TextureHandle> {
+        self.tiles
+            .iter()
+            .find_map(|(tile, texture)| (*tile == index).then_some(texture))
+    }
+}
+
+/// Fits `size` inside `area` around its center, keeping the aspect ratio.
+fn fit_rect(area: egui::Rect, size: egui::Vec2) -> egui::Rect {
+    let scale = (area.width() / size.x.max(1.0)).min(area.height() / size.y.max(1.0));
+    egui::Rect::from_center_size(area.center(), size.max(egui::Vec2::splat(1.0)) * scale)
+}
+
+/// What one timeline tile shows.
+struct Tile<'a> {
+    /// One-based position in the timeline, used for the accessible name.
+    number: usize,
+    title: &'static str,
+    texture: Option<&'a egui::TextureHandle>,
+    current: bool,
+    redoable: bool,
+}
+
+fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Response {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(TILE_SIZE, sense);
+    let (fill, border, text) = if tile.current {
+        (theme::PANEL, theme::SPARK, theme::TEXT)
+    } else if resp.hovered() && enabled {
+        (theme::SURFACE_HOVER, theme::BORDER_VIOLET, theme::TEXT)
+    } else {
+        (theme::VIEWPORT, theme::BORDER_SUBTLE, theme::TEXT_SECONDARY)
+    };
+    let tint = if tile.redoable {
+        egui::Color32::from_white_alpha(96)
+    } else {
+        egui::Color32::WHITE
+    };
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, theme::RADIUS_FRAME, fill);
+    painter.rect_stroke(
+        rect,
+        theme::RADIUS_FRAME,
+        egui::Stroke::new(theme::HAIRLINE_WIDTH, border),
+        egui::StrokeKind::Inside,
+    );
+    if let Some(texture) = tile.texture {
+        let area = egui::Rect::from_center_size(
+            egui::pos2(rect.center().x, rect.min.y + 4.0 + THUMB_AREA.y / 2.0),
+            THUMB_AREA,
+        );
+        painter.image(
+            texture.id(),
+            fit_rect(area, texture.resolution_vec2()),
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            tint,
+        );
+    }
+    let galley = painter.layout(
+        tile.title.to_owned(),
+        egui::FontId::monospace(9.5),
+        text.gamma_multiply(if tile.redoable { 0.6 } else { 1.0 }),
+        f32::INFINITY,
+    );
+    let text_pos = egui::pos2(
+        (rect.center().x - galley.size().x / 2.0).max(rect.min.x + 3.0),
+        rect.max.y - 3.0 - galley.size().y,
+    );
+    painter.galley(text_pos, galley, text);
+
+    let name = format!("History {}: {}", tile.number, tile.title);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, enabled, tile.current, name.clone())
+    });
+    let hint = if tile.current {
+        format!("{} (current state)", tile.title)
+    } else if tile.redoable {
+        format!("Redo to: {}", tile.title)
+    } else {
+        format!("Undo to: {}", tile.title)
+    };
+    resp.on_hover_text(hint)
+}
+
+impl PaintApp {
+    /// Rebuilds the snapshot thumbnails when history or the visible window changed.
+    fn sync_timeline_thumbs(&mut self, ctx: &egui::Context, window: Range<usize>) {
+        let key = Some((self.state.history.revision(), window.clone()));
+        if self.timeline_thumbs.key == key {
+            return;
+        }
+        let cursor = self.state.history.cursor();
+        let history = &self.state.history;
+        let canvas = &self.state.canvas;
+        self.timeline_thumbs.tiles = window
+            .filter(|index| *index != cursor)
+            .filter_map(|index| {
+                let thumb = history.state_canvas(index, canvas)?.thumbnail(THUMB_SIDE);
+                let size = [
+                    usize::try_from(thumb.width()).unwrap_or(1),
+                    usize::try_from(thumb.height()).unwrap_or(1),
+                ];
+                let image = egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_rgba());
+                let name = format!("crust_history_{index}");
+                Some((
+                    index,
+                    ctx.load_texture(name, image, egui::TextureOptions::LINEAR),
+                ))
+            })
+            .collect();
+        self.timeline_thumbs.key = key;
+    }
+
+    /// Renders the miniature history timeline strip above the status bar.
+    pub(super) fn ui_history_timeline(&mut self, ui: &mut egui::Ui) {
+        if !self.state.show_history_timeline {
+            self.timeline_thumbs = TimelineThumbs::default();
+            return;
+        }
+        let window = self.state.history_timeline_window(MAX_TILES);
+        self.sync_timeline_thumbs(ui.ctx(), window.clone());
+        let cursor = self.state.history.cursor();
+        let total = self.state.history.state_count();
+        let enabled = self.state.modal == ActiveModal::None;
+        let mut jump = None;
+        egui::Panel::bottom("history_timeline")
+            .show_separator_line(false)
+            .frame(theme::ground_panel_frame())
+            .show(ui, |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt("history_timeline_scroll")
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(mono("TIMELINE", 10.5, theme::SPARK).strong());
+                            ui.label(mono(
+                                format!("{}/{total}", cursor + 1),
+                                10.5,
+                                theme::TEXT_SECONDARY,
+                            ));
+                            for index in window {
+                                let tile = Tile {
+                                    number: index + 1,
+                                    title: self.state.history_state_title(index),
+                                    texture: if index == cursor {
+                                        self.texture.as_ref()
+                                    } else {
+                                        self.timeline_thumbs.texture(index)
+                                    },
+                                    current: index == cursor,
+                                    redoable: index > cursor,
+                                };
+                                if paint_tile(ui, &tile, enabled).clicked() {
+                                    jump = Some(index);
+                                }
+                            }
+                        });
+                    });
+            });
+        if let Some(index) = jump {
+            let _ = self.state.jump_to_history_state(index);
+        }
+    }
+
+    /// Outlines the canvas region changed by the latest history move while it fades.
+    pub(super) fn paint_history_flash(&mut self, painter: &egui::Painter, rect: egui::Rect) {
+        let now = painter.ctx().input(|i| i.time);
+        let Some(((x, y, width, height), opacity)) = self.state.history_flash_at(now) else {
+            return;
+        };
+        let zoom = self.state.zoom;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "canvas coordinates fit within f32 precision"
+        )]
+        let to_screen =
+            |px: u32, py: u32| rect.min + egui::vec2(px as f32 * zoom, py as f32 * zoom);
+        let area = egui::Rect::from_min_max(
+            to_screen(x, y),
+            to_screen(x.saturating_add(width), y.saturating_add(height)),
+        );
+        painter.rect_filled(area, 0.0, theme::SPARK.gamma_multiply(0.18 * opacity));
+        painter.rect_stroke(
+            area,
+            0.0,
+            egui::Stroke::new(2.0, theme::SPARK.gamma_multiply(opacity)),
+            egui::StrokeKind::Outside,
+        );
+        painter.ctx().request_repaint();
+    }
+}

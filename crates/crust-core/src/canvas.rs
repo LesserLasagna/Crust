@@ -155,6 +155,83 @@ impl Canvas {
         })
     }
 
+    /// Returns a nearest-neighbor downscaled copy whose longer side is at most
+    /// `max_side` pixels (at least `1`), keeping the aspect ratio. A canvas that
+    /// already fits is copied unscaled; thumbnails are never upscaled.
+    #[must_use]
+    pub fn thumbnail(&self, max_side: u32) -> Self {
+        let longer = u64::from(self.width.max(self.height));
+        let limit = u64::from(max_side.max(1));
+        if longer <= limit {
+            let mut copy = self.clone();
+            copy.dirty = false;
+            return copy;
+        }
+        let scale =
+            |side: u32| u32::try_from((u64::from(side) * limit / longer).max(1)).unwrap_or(1);
+        let (width, height) = (scale(self.width), scale(self.height));
+        let mut pixels = Vec::with_capacity((width as usize) * (height as usize) * 4);
+        for row in 0..height {
+            let src_y = u64::from(row) * u64::from(self.height) / u64::from(height);
+            for col in 0..width {
+                let src_x = u64::from(col) * u64::from(self.width) / u64::from(width);
+                let offset = usize::try_from((src_y * u64::from(self.width) + src_x) * 4)
+                    .unwrap_or(usize::MAX);
+                let rgba = self
+                    .pixels
+                    .get(offset..offset.saturating_add(4))
+                    .unwrap_or(&[0, 0, 0, 0]);
+                pixels.extend_from_slice(rgba);
+            }
+        }
+        Self {
+            width,
+            height,
+            pixels,
+            dirty: false,
+        }
+    }
+
+    /// Returns the bounding rectangle `(x, y, width, height)` of the pixels that
+    /// differ from `other`: `None` when both canvases are identical, and the full
+    /// rectangle of `self` when their dimensions differ.
+    #[must_use]
+    pub fn diff_bounds(&self, other: &Self) -> Option<(u32, u32, u32, u32)> {
+        if self.width != other.width || self.height != other.height {
+            return Some((0, 0, self.width, self.height));
+        }
+        let stride = (self.width as usize) * 4;
+        let mut bounds: Option<(u32, u32, u32, u32)> = None;
+        let rows = self
+            .pixels
+            .chunks_exact(stride)
+            .zip(other.pixels.chunks_exact(stride));
+        for (row, (mine, theirs)) in (0_u32..).zip(rows) {
+            if mine == theirs {
+                continue;
+            }
+            let differs = |(a, b): (&[u8; 4], &[u8; 4])| a != b;
+            let pairs = || {
+                let (mine, theirs) = (mine.as_chunks::<4>().0, theirs.as_chunks::<4>().0);
+                mine.iter().zip(theirs.iter())
+            };
+            let Some(first) = pairs().position(differs) else {
+                continue;
+            };
+            let last = pairs().rposition(differs).unwrap_or(first);
+            let first = u32::try_from(first).unwrap_or(0);
+            let last = u32::try_from(last).unwrap_or(first);
+            bounds = Some(
+                bounds.map_or((first, row, last, row), |(min_x, min_y, max_x, _)| {
+                    (min_x.min(first), min_y, max_x.max(last), row)
+                }),
+            );
+        }
+        bounds.map(|(min_x, min_y, max_x, max_y)| {
+            (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1)
+        })
+    }
+
     /// Returns the canvas width in pixels.
     #[must_use]
     pub const fn width(&self) -> u32 {
@@ -726,5 +803,48 @@ mod tests {
         assert_eq!(canvas.get_pixel(0, 0), Some(Color::RED));
         canvas.resize_stretch(3, 2).unwrap();
         assert_eq!(canvas.get_pixel(2, 1), Some(Color::RED));
+    }
+
+    #[test]
+    fn thumbnail_downscales_by_nearest_neighbor_and_never_upscales() {
+        let mut wide = Canvas::new(8, 4, Color::WHITE).unwrap();
+        wide.set_pixel(4, 2, Color::RED);
+        let thumb = wide.thumbnail(4);
+        assert_eq!((thumb.width(), thumb.height()), (4, 2));
+        assert!(!thumb.is_dirty());
+        // Destination (2, 1) samples source (4, 2).
+        assert_eq!(thumb.get_pixel(2, 1), Some(Color::RED));
+        assert_eq!(thumb.get_pixel(0, 0), Some(Color::WHITE));
+
+        // Already small enough: an unscaled clean copy.
+        let same = wide.thumbnail(8);
+        assert_eq!(same.as_rgba(), wide.as_rgba());
+        assert!(!same.is_dirty());
+        assert_eq!(wide.thumbnail(100).width(), 8);
+
+        // Extreme aspect ratios keep at least one pixel per side; zero is treated as one.
+        let strip = Canvas::new(100, 1, Color::BLACK).unwrap();
+        let tiny = strip.thumbnail(10);
+        assert_eq!((tiny.width(), tiny.height()), (10, 1));
+        let dot = strip.thumbnail(0);
+        assert_eq!((dot.width(), dot.height()), (1, 1));
+    }
+
+    #[test]
+    fn diff_bounds_reports_the_tight_changed_rectangle() {
+        let base = Canvas::new(6, 5, Color::WHITE).unwrap();
+        assert_eq!(base.diff_bounds(&base.clone()), None);
+
+        let mut edited = base.clone();
+        edited.set_pixel(4, 1, Color::RED);
+        assert_eq!(edited.diff_bounds(&base), Some((4, 1, 1, 1)));
+        edited.set_pixel(1, 3, Color::BLUE);
+        assert_eq!(edited.diff_bounds(&base), Some((1, 1, 4, 3)));
+        assert_eq!(base.diff_bounds(&edited), Some((1, 1, 4, 3)));
+
+        // Different dimensions: the whole of `self` counts as changed.
+        let bigger = Canvas::new(7, 5, Color::WHITE).unwrap();
+        assert_eq!(bigger.diff_bounds(&base), Some((0, 0, 7, 5)));
+        assert_eq!(base.diff_bounds(&bigger), Some((0, 0, 6, 5)));
     }
 }

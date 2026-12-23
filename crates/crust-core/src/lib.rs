@@ -14,7 +14,7 @@ pub mod version;
 pub use canvas::{Canvas, CanvasError, Point, ResizeMode};
 pub use color::{Color, PALETTE_16};
 pub use constrain::constrain_shape_end;
-pub use history::{DEFAULT_MAX_SNAPSHOTS, History};
+pub use history::{DEFAULT_EDIT_LABEL, DEFAULT_MAX_SNAPSHOTS, History};
 pub use io::{IoError, MAX_PNG_DIMENSION};
 pub use selection::{SelectionBuffer, SelectionRect};
 pub use text::{

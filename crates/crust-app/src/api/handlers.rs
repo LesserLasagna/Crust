@@ -585,7 +585,7 @@ fn exec_canvas_resize(
                 .map_err(|err| ApiError::unprocessable("resize_failed", err.to_string()))?;
         }
     }
-    state.history.push(&before);
+    state.history.push_labeled(&before, "Resize Canvas");
     state.texture_dirty = true;
     state.status_message = format!("Resized canvas to {width}x{height}");
     Ok(mutation_ok(state, state.status_message.clone()))
@@ -602,7 +602,7 @@ fn exec_canvas_clear(state: &mut PaintAppState, fill: Option<Color>) -> HttpResp
         {
             state.canvas = origin;
         }
-        state.history.push(&state.canvas);
+        state.history.push_labeled(&state.canvas, "Clear Canvas");
         state.canvas.clear(color);
         state.texture_dirty = true;
         "Cleared canvas".clone_into(&mut state.status_message);
@@ -630,7 +630,9 @@ fn exec_draw_stroke(
         StrokeKind::Eraser => state.secondary_color,
     });
     let style = StrokeStyle::new(size, false);
-    state.history.push(&state.canvas);
+    state
+        .history
+        .push_labeled(&state.canvas, crate::state::tool_label(target_tool));
     if let Some(&first) = points.first() {
         state
             .canvas
@@ -671,7 +673,9 @@ fn exec_draw_shape(
         FillMode::Both => state.secondary_color,
         FillMode::Outline | FillMode::Filled => outline_color,
     });
-    state.history.push(&state.canvas);
+    state
+        .history
+        .push_labeled(&state.canvas, crate::state::tool_label(target_tool));
     match kind {
         ShapeKind::Line => {
             state
@@ -734,7 +738,7 @@ fn exec_draw_fill(
         .get_pixel(x, y)
         .is_some_and(|c| c != fill_color)
     {
-        state.history.push(&state.canvas);
+        state.history.push_labeled(&state.canvas, "Fill");
         let _ = state.canvas.flood_fill(pt, fill_color);
         state.texture_dirty = true;
     }
@@ -756,7 +760,7 @@ fn exec_draw_text(
     if next.draw_text(Point::new(x, y), text, draw_color, state.font_size)
         && next.as_rgba() != state.canvas.as_rgba()
     {
-        state.history.push(&state.canvas);
+        state.history.push_labeled(&state.canvas, "Text");
         state.canvas = next;
         state.texture_dirty = true;
         "Placed text".clone_into(&mut state.status_message);

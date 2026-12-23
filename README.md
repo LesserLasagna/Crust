@@ -14,7 +14,8 @@ interface modeled after classic Paint:
   zoom/pan, live shape preview (hold Shift for squares, circles, and
   45-degree lines), bitmap text placement (`T`), keyboard shortcuts, classic
   16-color + custom RGB picker, a fuzzy Omni Bar command palette (`Ctrl+K` /
-  `Ctrl+Shift+P`), in-app `Settings...` (`Ctrl+,`) with persistent
+  `Ctrl+Shift+P`), a miniature history timeline with clickable thumbnails and
+  an undo/redo change highlight (`View -> History Timeline`), in-app `Settings...` (`Ctrl+,`) with persistent
   preferences (`preferences.json` on desktop, `localStorage` on `wasm32`), and
   OS/browser image clipboard Copy/Cut/Paste (client-side `paste` events and
   `navigator.clipboard.read()`/`write()` on `wasm32` with bounded PNG validation
