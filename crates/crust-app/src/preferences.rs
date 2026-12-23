@@ -373,6 +373,19 @@ pub fn load_from_path(path: &Path) -> UserPreferences {
     UserPreferences::from_json_str(&raw)
 }
 
+/// How [`write_private_atomic_file`] treats the parent directory on Unix.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirPrivacy {
+    /// Leave the directory permissions alone (caller-chosen locations).
+    Unchanged,
+    /// Restrict a plain directory to `0o700`; leave a symlinked one alone.
+    Preferred,
+    /// Restrict a plain directory to `0o700` and refuse to write through a symlinked
+    /// one, whose target could stay writable by other users.
+    Required,
+}
+
 /// Atomically writes `bytes` to `path` via an exclusively created (`create_new`)
 /// private (`0o600` on Unix) temporary file in `path`'s parent directory, removing
 /// the temporary file on write, sync, or rename failure.
@@ -381,13 +394,15 @@ pub fn load_from_path(path: &Path) -> UserPreferences {
 ///
 /// Returns an [`std::io::Error`] if the parent directory cannot be created or if
 /// creating, writing, flushing/syncing, or renaming the temporary file fails.
+/// With [`DirPrivacy::Required`] on Unix it also fails, before writing anything, when
+/// the parent is not a plain directory or cannot be restricted to `0o700`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_private_atomic_file(
     path: &Path,
     bytes: &[u8],
     prefix: &str,
     sync_file: bool,
-    restrict_dir: bool,
+    dir_privacy: DirPrivacy,
 ) -> std::io::Result<()> {
     use std::io::Write;
 
@@ -397,17 +412,34 @@ pub(crate) fn write_private_atomic_file(
     };
     if has_explicit_parent {
         std::fs::create_dir_all(parent)?;
-        if restrict_dir {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Err(err) =
-                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                {
-                    tracing::warn!("could not set private permissions on directory: {err}");
+        #[cfg(unix)]
+        if dir_privacy != DirPrivacy::Unchanged {
+            use std::os::unix::fs::PermissionsExt;
+            // `set_permissions` follows symlinks: never re-mode the target of a
+            // symlinked directory, which may be an unrelated shared location.
+            let is_real_dir =
+                std::fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_dir());
+            if !is_real_dir {
+                if dir_privacy == DirPrivacy::Required {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing to write through a directory that is not a plain private directory",
+                    ));
                 }
+                tracing::warn!(
+                    "directory is not a plain directory (symlink or unreadable); permissions unchanged"
+                );
+            } else if let Err(err) =
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+            {
+                if dir_privacy == DirPrivacy::Required {
+                    return Err(err);
+                }
+                tracing::warn!("could not set private permissions on directory: {err}");
             }
         }
+        #[cfg(not(unix))]
+        let _ = dir_privacy;
     }
 
     let tmp_name = format!(
@@ -452,8 +484,31 @@ pub(crate) fn write_private_atomic_file(
 /// be written or renamed into place.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_to_path(path: &Path, prefs: &UserPreferences) -> Result<(), String> {
+    save_preferences_file(path, prefs, DirPrivacy::Unchanged)
+}
+
+/// Saves `prefs` like [`save_to_path`] and makes the parent directory private
+/// (`0o700` on Unix), so other local users cannot replace the stored telemetry
+/// consent through a group- or world-writable configuration directory. Only for
+/// a directory the application owns, such as the per-user `crust` config directory.
+///
+/// # Errors
+///
+/// Returns an error string if the directory cannot be created or the file cannot
+/// be written or renamed into place.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn save_to_private_dir(path: &Path, prefs: &UserPreferences) -> Result<(), String> {
+    save_preferences_file(path, prefs, DirPrivacy::Preferred)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_preferences_file(
+    path: &Path,
+    prefs: &UserPreferences,
+    dir_privacy: DirPrivacy,
+) -> Result<(), String> {
     let payload = prefs.to_json_string();
-    write_private_atomic_file(path, payload.as_bytes(), "preferences", true, false)
+    write_private_atomic_file(path, payload.as_bytes(), "preferences", true, dir_privacy)
         .map_err(|err| format!("Could not save preferences file: {err}"))
 }
 
@@ -485,7 +540,7 @@ pub fn save_user_preferences(prefs: &UserPreferences) -> Result<(), String> {
     {
         let path = default_preferences_path()
             .ok_or_else(|| "Could not determine user config directory".to_owned())?;
-        save_to_path(&path, prefs)
+        save_to_private_dir(&path, prefs)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -797,6 +852,72 @@ mod tests {
             assert!(fifo.exists());
             assert_eq!(load_from_path(&fifo), UserPreferences::default());
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn platform_save_makes_a_group_writable_config_directory_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::{load_from_path, save_to_path, save_to_private_dir};
+
+        let base =
+            std::env::temp_dir().join(format!("crust-prefs-mode-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("crust");
+        std::fs::create_dir_all(&dir).expect("create config directory");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777))
+            .expect("loosen directory");
+        let path = dir.join("preferences.json");
+        let mode = |target: &std::path::Path| {
+            std::fs::metadata(target)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+
+        // The generic path writer leaves a caller-chosen directory alone.
+        save_to_path(&path, &UserPreferences::default()).expect("plain save");
+        assert_eq!(mode(&dir), 0o777);
+
+        let prefs = UserPreferences {
+            telemetry_opt_in: true,
+            ..UserPreferences::default()
+        };
+        save_to_private_dir(&path, &prefs).expect("private save");
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(load_from_path(&path), prefs);
+
+        // A symlinked config directory keeps its target's permissions; the save still works.
+        let shared = base.join("shared");
+        std::fs::create_dir_all(&shared).expect("create shared directory");
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o775))
+            .expect("set shared mode");
+        let link = base.join("linked");
+        std::os::unix::fs::symlink(&shared, &link).expect("create symlink");
+        let linked_path = link.join("preferences.json");
+        save_to_private_dir(&linked_path, &prefs).expect("save through symlink");
+        assert_eq!(mode(&shared), 0o775);
+        assert_eq!(load_from_path(&linked_path), prefs);
+
+        // A writer that requires a private directory refuses the symlink outright.
+        let refused = super::write_private_atomic_file(
+            &link.join("session.json"),
+            b"{}",
+            "session",
+            false,
+            super::DirPrivacy::Required,
+        );
+        assert_eq!(
+            refused.map_err(|err| err.kind()),
+            Err(std::io::ErrorKind::PermissionDenied)
+        );
+        assert!(!shared.join("session.json").exists());
+        assert_eq!(mode(&shared), 0o775);
 
         let _ = std::fs::remove_dir_all(&base);
     }
