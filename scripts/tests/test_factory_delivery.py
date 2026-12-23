@@ -30,12 +30,17 @@ class FactoryDeliveryTests(FactoryControllerTests):
                 return result
         return result
 
-    def setUp(self):
-        super().setUp()
+    def external_wait(self, seconds):
         policy = self.tree / "factory/runtime-policy.json"
         settings = json.loads(policy.read_text())
-        settings["external_wait_seconds"] = 1
+        settings["external_wait_seconds"] = seconds
         policy.write_text(json.dumps(settings))
+
+    def setUp(self):
+        super().setUp()
+        # Verification that succeeds must never race this budget on a slow runner; only tests
+        # whose evidence stays pending shorten it, and they expect the exhaustion either way.
+        self.external_wait(30)
         work = self.tree / "factory/work-items/WI-1001-issue-1001.md"
         work.parent.mkdir(parents=True, exist_ok=True)
         # The score-to-handoff correction gives the delivery branch a real commit beyond main.
@@ -445,6 +450,7 @@ os.execv(real,[real,*args])
         self.assertIn("clean checkout", result.stderr)
 
     def rejects_skipped_ci_missing_security_and_protection_failure(self):
+        self.external_wait(1)
         for marker in ("skipped-ci", "missing-security", "missing-security-head",
                        "open-review-finding", "malformed-review-finding", "skipped-review",
                        "changed-head", "unresolved-thread", "stale-review", "forged-review",
@@ -846,6 +852,7 @@ os.execv(real,[real,*args])
         self.assertEqual(main, updates[-1].split(":")[0])
 
     def retarget_race_cannot_merge_into_another_branch(self):
+        self.external_wait(1)
         (self.directory / "retarget-after-final-read").touch()
         result = self.controller()
         self.assertNotEqual(result.returncode, 0)
