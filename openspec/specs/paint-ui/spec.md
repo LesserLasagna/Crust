@@ -455,12 +455,12 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: Timeline lists labelled states and tracks the cursor
 - GIVEN a document with several edits made through different tools and one undo
 - WHEN the timeline strip is visible
-- THEN it shows one tile per retained state in order (the earliest as `Start`, later ones named after their action such as `Pencil`, `Fill`, or `Clear Canvas`), marks the cursor tile as current, shows redoable tiles after it, limits itself to the states nearest the cursor when history is long, and disappears when hidden from the View menu or Settings
+- THEN it shows one tile per retained state in order (the earliest as `Start`, later ones named after their action such as `Pencil`, `Fill`, or `Clear Canvas`), marks the cursor tile as current, shows redoable tiles after it, limits itself to the states nearest the cursor when history is long, scrolls the current tile into view when the cursor moves, draws the current tile from committed pixels (no text draft, shape preview, or floating selection), names a cut `Cut`, and disappears when hidden from the View menu or Settings
 
 #### Scenario: Clicking a tile jumps to that state
 - GIVEN a visible timeline with undo and redo states and no modal open
 - WHEN an earlier or later tile is clicked
-- THEN the canvas, cursor, and Undo/Redo availability match that state exactly as the equivalent number of `Ctrl+Z` / `Ctrl+Y` presses would, open text drafts and drag previews are discarded like undo does, and tiles are disabled while any modal or the Omni Bar is open
+- THEN the canvas, cursor, and Undo/Redo availability match that state exactly as the equivalent number of `Ctrl+Z` / `Ctrl+Y` presses would, open text drafts and drag previews are discarded like undo does, tiles are disabled while any modal or the Omni Bar is open, the restored pixels are shown on the same frame, and a jump whose target was evicted on the way reports the state it stopped at instead of success
 
 ### Requirement: Undo and Redo Change Highlight
 `crust-app` SHALL briefly outline the canvas region that changed whenever `Ctrl+Z`, `Ctrl+Y`, the Undo/Redo controls, or a timeline jump moves through history, fading the highlight out within half a second without modifying canvas pixels, saved PNG files, or history, and SHALL skip it when the `Settings -> History` transition-effects preference is off.

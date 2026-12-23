@@ -43,7 +43,7 @@ impl PaintAppState {
             return;
         }
         let synced = self.copy_to_clipboards();
-        self.delete_selection();
+        self.remove_selection("Cut");
         if synced {
             "Cut selection".clone_into(&mut self.status_message);
         } else {

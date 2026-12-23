@@ -259,9 +259,10 @@ impl PaintApp {
         app
     }
 
-    fn sync_texture(&mut self, ctx: &egui::Context) {
+    /// Uploads the canvas texture when it is stale, returning `true` when it did.
+    fn sync_texture(&mut self, ctx: &egui::Context) -> bool {
         if !self.state.texture_dirty && self.texture.is_some() {
-            return;
+            return false;
         }
         let w = usize::try_from(self.state.canvas.width()).unwrap_or(1);
         let h = usize::try_from(self.state.canvas.height()).unwrap_or(1);
@@ -275,6 +276,7 @@ impl PaintApp {
             }
         }
         self.state.texture_dirty = false;
+        true
     }
 
     fn forward_text_clipboard_events(&mut self, ctx: &egui::Context) {
@@ -1351,8 +1353,8 @@ impl PaintApp {
         self.ui_menu_bar(ui);
         self.ui_tool_panel(ui);
         self.ui_status_bar(ui);
-        self.sync_texture(&ctx);
-        self.ui_history_timeline(ui);
+        let canvas_refreshed = self.sync_texture(&ctx);
+        self.ui_history_timeline(ui, canvas_refreshed);
         self.ui_viewport(ui);
         self.ui_text_overlay(&ctx);
         self.ui_modals(&ctx);

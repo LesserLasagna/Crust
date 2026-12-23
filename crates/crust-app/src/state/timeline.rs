@@ -160,20 +160,43 @@ impl PaintAppState {
             "History state is no longer available".clone_into(&mut self.status_message);
             return false;
         };
-        let before = self
-            .preferences
-            .history_transition_effects
-            .then(|| self.canvas.clone());
+        let size = (self.canvas.width(), self.canvas.height());
+        // The highlight needs the outgoing pixels only when the target has the same
+        // dimensions; a dimension change highlights the whole canvas without a copy.
+        let same_size = self
+            .history
+            .state_canvas(target, &self.canvas)
+            .is_some_and(|state| (state.width(), state.height()) == size);
+        let before =
+            (self.preferences.history_transition_effects && same_size).then(|| self.canvas.clone());
         let revision = self.history.revision();
         let reached = self.history.jump_to(&mut self.canvas, target);
         if self.history.revision() == revision {
             return false;
         }
-        let bounds = before.and_then(|previous| self.canvas.diff_bounds(&previous));
+        let bounds = if (self.canvas.width(), self.canvas.height()) == size {
+            before.and_then(|previous| self.canvas.diff_bounds(&previous))
+        } else {
+            self.history_move_bounds(size, None)
+        };
         self.finish_history_move(bounds);
         let title = self.history_state_title(self.history.cursor());
-        self.status_message = format!("Jumped to history state: {title}");
+        self.status_message = if reached {
+            format!("Jumped to history state: {title}")
+        } else {
+            format!("History state is no longer available; stopped at: {title}")
+        };
         reached
+    }
+
+    /// Returns the committed document pixels: the live canvas, or the pre-lift
+    /// snapshot while a floating selection is being moved or pasted.
+    pub(crate) fn committed_canvas(&self) -> &crust_core::Canvas {
+        self.selection
+            .as_ref()
+            .and_then(|active| active.floating.as_ref())
+            .and_then(|floating| floating.origin_snapshot.as_ref())
+            .unwrap_or(&self.canvas)
     }
 
     /// Toggles the miniature history timeline strip for this session.

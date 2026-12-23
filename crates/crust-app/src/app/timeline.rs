@@ -25,6 +25,10 @@ pub(super) struct TimelineThumbs {
     revision: Option<u64>,
     /// Timeline state index and its texture (the live state has none).
     tiles: Vec<(usize, egui::TextureHandle)>,
+    /// Thumbnail of the committed live canvas, without drafts or drag previews.
+    current: Option<egui::TextureHandle>,
+    /// Cursor the strip last scrolled into view.
+    revealed_cursor: Option<usize>,
 }
 
 impl TimelineThumbs {
@@ -33,6 +37,16 @@ impl TimelineThumbs {
             .iter()
             .find_map(|(tile, texture)| (*tile == index).then_some(texture))
     }
+}
+
+/// Builds the thumbnail image of `canvas` for a timeline tile.
+fn thumbnail_image(canvas: &crust_core::Canvas) -> egui::ColorImage {
+    let thumb = canvas.thumbnail(THUMB_SIDE);
+    let size = [
+        usize::try_from(thumb.width()).unwrap_or(1),
+        usize::try_from(thumb.height()).unwrap_or(1),
+    ];
+    egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_rgba())
 }
 
 /// Fits `size` inside `area` around its center, keeping the aspect ratio.
@@ -133,12 +147,7 @@ impl PaintApp {
         self.timeline_thumbs.tiles = window
             .filter(|index| *index != cursor)
             .filter_map(|index| {
-                let thumb = history.state_canvas(index, canvas)?.thumbnail(THUMB_SIDE);
-                let size = [
-                    usize::try_from(thumb.width()).unwrap_or(1),
-                    usize::try_from(thumb.height()).unwrap_or(1),
-                ];
-                let image = egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_rgba());
+                let image = thumbnail_image(history.state_canvas(index, canvas)?);
                 let name = format!("crust_history_{index}");
                 Some((
                     index,
@@ -147,17 +156,40 @@ impl PaintApp {
             })
             .collect();
         self.timeline_thumbs.revision = revision;
+        self.timeline_thumbs.current = None;
+    }
+
+    /// Rebuilds the current-state thumbnail from committed pixels when the canvas changed.
+    fn sync_current_thumb(&mut self, ctx: &egui::Context, canvas_refreshed: bool) {
+        if !canvas_refreshed && self.timeline_thumbs.current.is_some() {
+            return;
+        }
+        let image = thumbnail_image(self.state.committed_canvas());
+        match &mut self.timeline_thumbs.current {
+            Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
+            None => {
+                self.timeline_thumbs.current = Some(ctx.load_texture(
+                    "crust_history_current",
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
     }
 
     /// Renders the miniature history timeline strip above the status bar.
-    pub(super) fn ui_history_timeline(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn ui_history_timeline(&mut self, ui: &mut egui::Ui, canvas_refreshed: bool) {
         if !self.state.show_history_timeline {
             self.timeline_thumbs = TimelineThumbs::default();
             return;
         }
         let window = self.state.history_timeline_window(MAX_TILES);
         self.sync_timeline_thumbs(ui.ctx(), window.clone());
+        self.sync_current_thumb(ui.ctx(), canvas_refreshed);
         let cursor = self.state.history.cursor();
+        // Follow the cursor when history moves, without fighting manual scrolling.
+        let reveal = self.timeline_thumbs.revealed_cursor != Some(cursor);
+        self.timeline_thumbs.revealed_cursor = Some(cursor);
         let total = self.state.history.state_count();
         let enabled = self.state.modal == ActiveModal::None;
         let mut jump = None;
@@ -181,7 +213,7 @@ impl PaintApp {
                                     number: index + 1,
                                     title: self.state.history_state_title(index),
                                     texture: if index == cursor {
-                                        self.texture.as_ref()
+                                        self.timeline_thumbs.current.as_ref()
                                     } else {
                                         self.timeline_thumbs.texture(index)
                                     },
@@ -189,6 +221,9 @@ impl PaintApp {
                                     redoable: index > cursor,
                                 };
                                 let resp = paint_tile(ui, &tile, enabled);
+                                if reveal && index == cursor {
+                                    resp.scroll_to_me(None);
+                                }
                                 if resp.clicked() {
                                     // Keep Ctrl+Z / Ctrl+Y working right after a jump.
                                     resp.surrender_focus();
@@ -200,6 +235,9 @@ impl PaintApp {
             });
         if let Some(index) = jump {
             let _ = self.state.jump_to_history_state(index);
+            // Upload the restored pixels before the viewport paints this frame.
+            let refreshed = self.sync_texture(ui.ctx());
+            self.sync_current_thumb(ui.ctx(), refreshed);
         }
     }
 
@@ -225,8 +263,74 @@ impl PaintApp {
             area,
             0.0,
             egui::Stroke::new(2.0, theme::SPARK.gamma_multiply(opacity)),
-            egui::StrokeKind::Outside,
+            egui::StrokeKind::Inside,
         );
         painter.ctx().request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crust_core::{Point, Tool};
+    use eframe::egui;
+
+    use crate::app::PaintApp;
+    use crate::state::PointerButton;
+
+    fn frame(ctx: &egui::Context, app: &mut PaintApp) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1024.0, 768.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.render_ui(ui));
+        output.textures_delta.clear();
+    }
+
+    fn dot(app: &mut PaintApp, x: i32) {
+        app.state.set_tool(Tool::Pencil);
+        app.state
+            .begin_stroke(Point::new(x, 0), PointerButton::Primary);
+        app.state.end_stroke();
+    }
+
+    fn cached(app: &PaintApp) -> Vec<usize> {
+        app.timeline_thumbs
+            .tiles
+            .iter()
+            .map(|tile| tile.0)
+            .collect()
+    }
+
+    #[test]
+    fn thumbnail_cache_follows_history_and_is_dropped_when_the_strip_is_hidden() {
+        let ctx = egui::Context::default();
+        let mut app = PaintApp::new();
+        frame(&ctx, &mut app);
+        assert!(cached(&app).is_empty());
+        assert!(app.timeline_thumbs.current.is_some());
+
+        dot(&mut app, 0);
+        dot(&mut app, 1);
+        frame(&ctx, &mut app);
+        // Every state except the live one has a snapshot thumbnail.
+        assert_eq!(cached(&app), [0, 1]);
+        let built = app.timeline_thumbs.revision;
+        frame(&ctx, &mut app);
+        assert_eq!(app.timeline_thumbs.revision, built);
+
+        assert!(app.state.undo());
+        frame(&ctx, &mut app);
+        assert_eq!(cached(&app), [0, 2]);
+        assert_ne!(app.timeline_thumbs.revision, built);
+        assert_eq!(app.timeline_thumbs.revealed_cursor, Some(1));
+
+        app.state.toggle_history_timeline();
+        frame(&ctx, &mut app);
+        assert!(cached(&app).is_empty());
+        assert!(app.timeline_thumbs.current.is_none());
+        assert_eq!(app.timeline_thumbs.revision, None);
     }
 }
