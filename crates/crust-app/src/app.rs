@@ -1265,6 +1265,10 @@ impl PaintApp {
         }
         let just_opened = self.last_modal_kind != kind;
         self.last_modal_kind = kind;
+        if just_opened {
+            // A popup left open behind the modal (color picker, menu) would stay interactive.
+            egui::Popup::close_all(ctx);
+        }
         if kind == OpenModalKind::OmniBar {
             self.ui_omni_bar(ctx, just_opened);
             return;

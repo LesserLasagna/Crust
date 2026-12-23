@@ -250,16 +250,17 @@ impl UserPreferences {
     }
 }
 
-/// Reads a stored integer, mapping negative integers to `0` so they clamp to the
-/// field minimum instead of being discarded like a malformed value. Integers too
-/// negative for `i64` and `-0` reach `serde_json` as whole floats and count too;
-/// fractional values stay malformed.
+/// Reads a stored integer so out-of-range values clamp to the field bounds
+/// instead of being discarded like a malformed value: negative integers map to
+/// `0` and integers above `u64::MAX` to `u64::MAX`. Such integers, and `-0`,
+/// reach `serde_json` as whole floats; fractional values stay malformed.
 fn lenient_u64(value: &serde_json::Value) -> Option<u64> {
-    let whole_non_positive = |float: &f64| *float <= 0.0 && float.fract().abs() < f64::EPSILON;
-    value
-        .as_u64()
-        .or_else(|| value.as_i64().map(|_| 0))
-        .or_else(|| value.as_f64().filter(whole_non_positive).map(|_| 0))
+    if let Some(exact) = value.as_u64() {
+        return Some(exact);
+    }
+    let float = value.as_f64()?;
+    let whole = float.is_finite() && float.fract() == 0.0;
+    whole.then_some(if float <= 0.0 { 0 } else { u64::MAX })
 }
 
 fn clamp_u64_to_u32(val: u64, min: u32, max: u32) -> u32 {
@@ -738,13 +739,24 @@ mod tests {
         let negative = load_from_path(&path);
         assert_eq!(negative.default_canvas_width, 1);
         assert_eq!(negative.default_canvas_height, 1);
-        // Fractional values stay malformed and keep the default.
-        let fractional =
-            UserPreferences::from_json_str(r#"{"version":1,"history":{"limit":-2.5}}"#);
-        assert_eq!(
-            fractional.history_limit,
-            UserPreferences::default().history_limit
-        );
+        // Fractional values, however small, stay malformed and keep the default.
+        for raw in ["-2.5", "-1e-16", "12.5"] {
+            let fractional = UserPreferences::from_json_str(&format!(
+                r#"{{"version":1,"history":{{"limit":{raw}}}}}"#
+            ));
+            assert_eq!(
+                fractional.history_limit,
+                UserPreferences::default().history_limit,
+                "{raw}"
+            );
+        }
+        // Integers beyond `u64` clamp to the field maximum.
+        for raw in ["18446744073709551616", "1e30"] {
+            let huge = UserPreferences::from_json_str(&format!(
+                r#"{{"version":1,"history":{{"limit":{raw}}}}}"#
+            ));
+            assert_eq!(huge.history_limit, MAX_HISTORY_LIMIT, "{raw}");
+        }
         assert_eq!(negative.default_brush_size, crate::state::MIN_BRUSH_SIZE);
         assert_eq!(negative.history_limit, MIN_HISTORY_LIMIT);
 

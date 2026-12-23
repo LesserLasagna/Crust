@@ -405,8 +405,8 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 
 #### Scenario: Settings validation rejects out-of-range fields and Save applies valid changes
 - GIVEN an open `ActiveModal::Settings` dialog
-- WHEN invalid dimensions (`0` or `> 16384`), brush size (`0` or `> 64`), pixel-grid threshold (`< 2.0` or `> 16.0`), or history limit (`0` or `> 512`) are submitted vs valid values
-- THEN invalid inputs keep the modal open with an inline error and unchanged preferences, while valid inputs update live state (brush size, pixel-grid toggle/threshold, history capacity, compact chrome / shortcut-hints flags, and defaults for `New Canvas`), persist preferences, and close the modal
+- WHEN invalid dimensions (`0`, `> 16384`, above the 64 MiB startup memory budget, or edited to exceed the renderer texture limit), brush size (`0` or `> 64`), pixel-grid threshold (`< 2.0` or `> 16.0`), or history limit (`0` or `> 512`) are submitted vs valid values
+- THEN invalid inputs keep the modal open with an inline error and unchanged preferences, while valid inputs update live state (brush size, pixel-grid toggle/threshold, history capacity, compact chrome / shortcut-hints flags, and defaults for `New Canvas`), persist preferences, and close the modal; stored default dimensions already above the renderer texture limit do not block saving unrelated settings until they are edited, and any popup left open behind a newly opened modal (color picker, menu) is closed
 
 ### Requirement: Persistent User Preferences with Graceful Fallback
 `crust-app` SHALL serialize `UserPreferences` (default canvas width/height, background color, brush size, pixel-grid default and threshold, history limit, timeline visibility and transition effects, chrome density/hints, and opt-in telemetry defaulting to `false`) to a local config JSON file on desktop and `localStorage` (`crust.preferences.v1`) on `wasm32`, falling back gracefully to bounded defaults on missing, unreadable, or corrupt data while honoring `CRUST_TELEMETRY` overrides.
@@ -414,7 +414,7 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: Preferences round-trip through JSON storage and survive corrupt files
 - GIVEN a temporary preferences JSON path (desktop) or JSON payload (`wasm32`)
 - WHEN customized preferences are saved and reloaded vs when the file is missing, not a regular file (directory or FIFO), malformed JSON, or contains out-of-range or negative values
-- THEN valid saved preferences reload identically across sessions, while missing, non-regular, or malformed storage falls back cleanly to `UserPreferences::default()` without blocking startup, out-of-range and negative integer fields clamp to safe bounds without panicking, and a non-UTF-8 config root environment value still selects its own preferences file
+- THEN valid saved preferences reload identically across sessions, while missing, non-regular, or malformed storage falls back cleanly to `UserPreferences::default()` without blocking startup, out-of-range integer fields (negative or beyond `u64`) clamp to safe bounds while fractional values keep the default, without panicking, and a non-UTF-8 config root environment value still selects its own preferences file
 
 #### Scenario: An opt-out that failed to persist is not reverted by a later save
 - GIVEN a desktop session whose telemetry opt-out was applied in memory but could not be written to the preferences file
