@@ -401,7 +401,13 @@ pub(crate) fn write_private_atomic_file(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                if let Err(err) =
+                // `set_permissions` follows symlinks: never re-mode the target of a
+                // symlinked directory, which may be an unrelated shared location.
+                let is_real_dir =
+                    std::fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_dir());
+                if !is_real_dir {
+                    tracing::warn!("directory is a symlink; leaving its permissions unchanged");
+                } else if let Err(err) =
                     std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
                 {
                     tracing::warn!("could not set private permissions on directory: {err}");
@@ -859,6 +865,18 @@ mod tests {
         assert_eq!(mode(&dir), 0o700);
         assert_eq!(mode(&path), 0o600);
         assert_eq!(load_from_path(&path), prefs);
+
+        // A symlinked config directory keeps its target's permissions; the save still works.
+        let shared = base.join("shared");
+        std::fs::create_dir_all(&shared).expect("create shared directory");
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o775))
+            .expect("set shared mode");
+        let link = base.join("linked");
+        std::os::unix::fs::symlink(&shared, &link).expect("create symlink");
+        let linked_path = link.join("preferences.json");
+        save_to_private_dir(&linked_path, &prefs).expect("save through symlink");
+        assert_eq!(mode(&shared), 0o775);
+        assert_eq!(load_from_path(&linked_path), prefs);
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -419,7 +419,7 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: Desktop preferences are stored privately
 - GIVEN a per-user `crust` configuration directory that already exists with group- or world-writable permissions on Unix
 - WHEN preferences are saved to the default platform location
-- THEN the preferences file is written atomically with `0600` permissions and its `crust` directory is restricted to `0700`, so other local users cannot replace the stored telemetry consent
+- THEN the preferences file is written atomically with `0600` permissions and its `crust` directory is restricted to `0700`, so other local users cannot replace the stored telemetry consent, while a `crust` directory that is a symbolic link keeps the permissions of its target
 
 #### Scenario: An opt-out that failed to persist is not reverted by a later save
 - GIVEN a desktop session whose telemetry opt-out was applied in memory but could not be written to the preferences file
