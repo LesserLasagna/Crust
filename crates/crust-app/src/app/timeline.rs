@@ -27,8 +27,8 @@ pub(super) struct TimelineThumbs {
     tiles: Vec<(usize, egui::TextureHandle)>,
     /// Thumbnail of the committed live canvas, without drafts or drag previews.
     current: Option<egui::TextureHandle>,
-    /// Cursor the strip last scrolled into view.
-    revealed_cursor: Option<usize>,
+    /// History revision at which the strip last scrolled the current tile into view.
+    revealed_revision: Option<u64>,
 }
 
 impl TimelineThumbs {
@@ -188,8 +188,10 @@ impl PaintApp {
         self.sync_current_thumb(ui.ctx(), canvas_refreshed);
         let cursor = self.state.history.cursor();
         // Follow the cursor when history moves, without fighting manual scrolling.
-        let reveal = self.timeline_thumbs.revealed_cursor != Some(cursor);
-        self.timeline_thumbs.revealed_cursor = Some(cursor);
+        // The revision, not the index: at capacity a new edit keeps the same cursor index.
+        let revision = Some(self.state.history.revision());
+        let reveal = self.timeline_thumbs.revealed_revision != revision;
+        self.timeline_thumbs.revealed_revision = revision;
         let total = self.state.history.state_count();
         let enabled = self.state.modal == ActiveModal::None;
         let mut jump = None;
@@ -235,9 +237,9 @@ impl PaintApp {
             });
         if let Some(index) = jump {
             let _ = self.state.jump_to_history_state(index);
-            // Upload the restored pixels before the viewport paints this frame.
-            let refreshed = self.sync_texture(ui.ctx());
-            self.sync_current_thumb(ui.ctx(), refreshed);
+            // Upload the restored pixels before the viewport paints this frame. The tiles
+            // were already laid out; their thumbnails follow the new revision next frame.
+            let _ = self.sync_texture(ui.ctx());
         }
     }
 
@@ -325,7 +327,10 @@ mod tests {
         frame(&ctx, &mut app);
         assert_eq!(cached(&app), [0, 2]);
         assert_ne!(app.timeline_thumbs.revision, built);
-        assert_eq!(app.timeline_thumbs.revealed_cursor, Some(1));
+        assert_eq!(
+            app.timeline_thumbs.revealed_revision,
+            Some(app.state.history.revision())
+        );
 
         app.state.toggle_history_timeline();
         frame(&ctx, &mut app);

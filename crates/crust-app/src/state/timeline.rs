@@ -174,10 +174,15 @@ impl PaintAppState {
         if self.history.revision() == revision {
             return false;
         }
-        let bounds = if (self.canvas.width(), self.canvas.height()) == size {
-            before.and_then(|previous| self.canvas.diff_bounds(&previous))
-        } else {
-            self.history_move_bounds(size, None)
+        let restored = (self.canvas.width(), self.canvas.height());
+        let bounds = match before {
+            Some(previous) if restored == size => self.canvas.diff_bounds(&previous),
+            // Dimensions changed, or an interrupted jump stopped at the outgoing size
+            // without a copy to compare against: highlight the whole canvas.
+            _ => self
+                .preferences
+                .history_transition_effects
+                .then_some((0, 0, restored.0, restored.1)),
         };
         self.finish_history_move(bounds);
         let title = self.history_state_title(self.history.cursor());
