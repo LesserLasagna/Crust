@@ -38,8 +38,8 @@ class FactoryDeliveryTests(FactoryControllerTests):
 
     def setUp(self):
         super().setUp()
-        # Verification that succeeds must never race this budget on a slow runner; only tests
-        # whose evidence stays pending shorten it, and they expect the exhaustion either way.
+        # Verification that succeeds must never race this budget on a slow runner. Only a test
+        # whose evidence stays pending, and which accepts either exhaustion path, may use 1 s.
         self.external_wait(30)
         work = self.tree / "factory/work-items/WI-1001-issue-1001.md"
         work.parent.mkdir(parents=True, exist_ok=True)
@@ -852,7 +852,9 @@ os.execv(real,[real,*args])
         self.assertEqual(main, updates[-1].split(":")[0])
 
     def retarget_race_cannot_merge_into_another_branch(self):
-        self.external_wait(1)
+        # Verification succeeds here and must not race the budget; the same budget then bounds
+        # the merged readback this test waits out, so keep it short but well above one second.
+        self.external_wait(10)
         (self.directory / "retarget-after-final-read").touch()
         result = self.controller()
         self.assertNotEqual(result.returncode, 0)
