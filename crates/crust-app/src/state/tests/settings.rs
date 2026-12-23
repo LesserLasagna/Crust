@@ -306,6 +306,15 @@ fn opt_out_that_failed_to_persist_survives_the_next_successful_save() {
     assert!(!state.preferences.telemetry_opt_in);
     assert!(state.telemetry_opt_out_unsaved);
 
+    // A second failed save of unrelated edits keeps the opt-out pending.
+    state.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        draft.brush_size_text = "3".to_owned();
+    }
+    state.confirm_settings();
+    assert!(state.telemetry_opt_out_unsaved);
+    assert!(!state.preferences.telemetry_opt_in);
+
     // Storage works again and still holds the old consent; an unrelated edit must
     // write the opt-out instead of restoring the stored opt-in.
     state.set_preferences_storage(PreferencesStorage::File(stored.clone()));
@@ -342,4 +351,50 @@ fn opt_out_that_failed_to_persist_survives_the_next_successful_save() {
     assert!(!late.preferences.telemetry_opt_in);
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn stored_default_dimensions_above_the_texture_limit_do_not_block_unrelated_saves() {
+    let mut state = PaintAppState::new();
+    state.apply_preferences(UserPreferences {
+        default_canvas_width: 4096,
+        default_canvas_height: 600,
+        ..UserPreferences::default()
+    });
+    state.set_max_texture_side(Some(2048));
+
+    // Unrelated edit: the untouched stored dimensions are not re-validated.
+    state.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        draft.brush_size_text = "5".to_owned();
+    }
+    state.confirm_settings();
+    assert_eq!(state.modal, ActiveModal::None);
+    assert_eq!(state.preferences.default_brush_size, 5);
+    assert_eq!(state.preferences.default_canvas_width, 4096);
+
+    // Editing the dimensions applies the renderer limit again.
+    state.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        draft.width_text = "4000".to_owned();
+    }
+    state.confirm_settings();
+    assert!(matches!(
+        &state.modal,
+        ActiveModal::Settings(draft) if draft.error.as_deref().is_some_and(|e| e.contains("texture limit"))
+    ));
+
+    // The startup memory budget is checked even for untouched stored dimensions.
+    let mut huge = PaintAppState::new();
+    huge.apply_preferences(UserPreferences {
+        default_canvas_width: 16384,
+        default_canvas_height: 16384,
+        ..UserPreferences::default()
+    });
+    huge.open_settings_modal();
+    huge.confirm_settings();
+    assert!(matches!(
+        &huge.modal,
+        ActiveModal::Settings(draft) if draft.error.as_deref().is_some_and(|e| e.contains("64 MiB"))
+    ));
 }

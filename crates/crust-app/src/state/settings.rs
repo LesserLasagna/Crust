@@ -342,18 +342,28 @@ impl PaintAppState {
     /// Validates, applies, and persists the open `Settings...` modal draft.
     /// Keeps the modal open with an inline error if validation fails.
     pub(crate) fn confirm_settings(&mut self) {
-        let max_side = self.max_texture_side;
+        let stored = (
+            self.preferences.default_canvas_width.to_string(),
+            self.preferences.default_canvas_height.to_string(),
+        );
         let (mut validated, consent_changed) = match &mut self.modal {
-            ActiveModal::Settings(draft) => match draft.validate(max_side) {
-                Ok(prefs) => {
-                    let changed = draft.telemetry_opt_in != draft.initial_telemetry_opt_in;
-                    (prefs, changed)
+            ActiveModal::Settings(draft) => {
+                // Stored default dimensions the renderer cannot show must not block saving
+                // unrelated settings; the texture limit applies once they are edited.
+                let untouched = (draft.width_text.trim(), draft.height_text.trim())
+                    == (stored.0.as_str(), stored.1.as_str());
+                let max_side = self.max_texture_side.filter(|_| !untouched);
+                match draft.validate(max_side) {
+                    Ok(prefs) => {
+                        let changed = draft.telemetry_opt_in != draft.initial_telemetry_opt_in;
+                        (prefs, changed)
+                    }
+                    Err(msg) => {
+                        draft.error = Some(msg);
+                        return;
+                    }
                 }
-                Err(msg) => {
-                    draft.error = Some(msg);
-                    return;
-                }
-            },
+            }
             _ => return,
         };
 

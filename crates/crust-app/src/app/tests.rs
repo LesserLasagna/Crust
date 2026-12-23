@@ -792,20 +792,25 @@ fn extract_highlights_and_texts(
     (highlight_rects, texts)
 }
 
+/// Lays out one frame and returns the screen position of the `File` menu header.
+fn file_menu_header_pos(ctx: &egui::Context, app: &mut PaintApp) -> egui::Pos2 {
+    let shapes = run_frame_shapes(ctx, app, viewport_input(Vec::new()));
+    let (_, texts) = extract_highlights_and_texts(&shapes);
+    texts
+        .iter()
+        .find(|(label, _)| label == "File")
+        .expect("missing File menu label")
+        .1
+        .center()
+}
+
 #[test]
 fn headless_menu_hover_and_open_header_highlight_painted() {
     let ctx = egui::Context::default();
     let mut app = PaintApp::new();
 
     // Initial frame to lay out top menu bar and locate the "File" header.
-    let shapes = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
-    let (_, texts) = extract_highlights_and_texts(&shapes);
-    let file_pos = texts
-        .iter()
-        .find(|(label, _)| label == "File")
-        .expect("missing File menu label")
-        .1
-        .center();
+    let file_pos = file_menu_header_pos(&ctx, &mut app);
 
     // Hovering "File" highlights the header with SURFACE_HOVER + ACCENT_LAVENDER border.
     let hover_shapes = run_frame_shapes(
@@ -1112,4 +1117,37 @@ fn headless_window_title_syncs_version_dirty_state_and_filename() {
     app.state.active_path = Some(std::path::PathBuf::from("hero.png"));
     let _ = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
     assert_eq!(app.last_title, format!("hero.png* - Crust v{version}"));
+}
+
+#[test]
+fn opening_a_modal_closes_popups_left_open_behind_it() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    let file_pos = file_menu_header_pos(&ctx, &mut app);
+    run_frame(
+        &ctx,
+        &mut app,
+        viewport_input(vec![egui::Event::PointerMoved(file_pos)]),
+    );
+    for pressed in [true, false] {
+        run_frame(
+            &ctx,
+            &mut app,
+            viewport_input(vec![egui::Event::PointerButton {
+                pos: file_pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+        );
+    }
+    run_frame(&ctx, &mut app, viewport_input(Vec::new()));
+    assert!(egui::Popup::is_any_open(&ctx));
+
+    // A modal opened from elsewhere (API bridge, shortcut) must not leave it interactive.
+    app.state.open_settings_modal();
+    run_frame(&ctx, &mut app, viewport_input(Vec::new()));
+    run_frame(&ctx, &mut app, viewport_input(Vec::new()));
+    assert!(matches!(app.state.modal, ActiveModal::Settings(_)));
+    assert!(!egui::Popup::is_any_open(&ctx));
 }
