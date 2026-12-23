@@ -225,9 +225,13 @@ pub(crate) fn read_trusted_discovery(
         return Err(untrusted("its permissions are not 0600"));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_SESSION_BYTES)
+    // One byte past the cap tells an oversized file from one that fits.
+    file.take(MAX_SESSION_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|err| unreadable_session(path, &err))?;
+    if bytes.len() as u64 > MAX_SESSION_BYTES {
+        return Err(untrusted("it is larger than a session file can be"));
+    }
     Ok(bytes)
 }
 
@@ -237,7 +241,7 @@ const MAX_SESSION_BYTES: u64 = 64 * 1024;
 
 fn unreadable_session(path: &Path, err: &std::io::Error) -> RuntimeError {
     RuntimeError(format!(
-        "Cannot read session file {} ({err}); start desktop crust or pass --file/--url",
+        "Cannot read session file {} ({err}); start desktop crust or pass --session/--url",
         path.display()
     ))
 }

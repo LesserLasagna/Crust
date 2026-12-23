@@ -646,6 +646,12 @@ mod discovery_trust {
         let file_link = dir.join("alias.json");
         std::os::unix::fs::symlink(&file, &file_link).unwrap();
         refused(&file_link, Some(me), "not a regular file");
+        // An oversized file is refused instead of being parsed from a truncated prefix.
+        let big = dir.join("big.json");
+        fs::write(&big, vec![b' '; 64 * 1024 + 1]).unwrap();
+        set_mode(&big, 0o600);
+        refused(&big, Some(me), "larger than a session file");
+
         // Nothing was modified or removed by the checks.
         assert!(file.exists() && file_link.exists() && link.exists());
 
