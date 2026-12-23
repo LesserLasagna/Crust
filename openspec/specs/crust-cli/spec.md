@@ -8,6 +8,7 @@ Defines Crust's full-featured CLI (`crust-cli`) providing complete scriptable pa
 
 - Desktop GUI: mirrors every canvas, drawing, selection, transform, history, view, version/metadata (`About Crust`), and explicit on-demand update check (`Check for Updates...`) capability of `crust-app` via either the live `crust-api` loopback server or offline `crust-core` headless execution.
 - CLI/OpenAPI/MCP: exposes the `canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`, `version`, `update`, and `openapi` command tree directly and backs all `crust-mcp` tool execution.
+- WebAssembly: `cli-only:` live session discovery and its trust checks apply to native `crust-cli` / `crust-mcp` only; browser builds publish no `session.json` and run no CLI.
 
 ## Requirements
 
@@ -26,6 +27,11 @@ Defines Crust's full-featured CLI (`crust-cli`) providing complete scriptable pa
 - GIVEN either a live `session.json` pointing to `crust-app` or `--file /tmp/work.png` with no display server
 - WHEN `crust-cli draw rect` runs with coordinates and `--json`
 - THEN live mode calls `POST /v1/draw/shape` with the Bearer token, and headless `--file` mode loads, mutates, saves the PNG via `crust-core`, and exits `0`
+
+#### Scenario: Automatic discovery refuses a session file other users could have written
+- GIVEN a Unix system (the current user is established through `/proc`, so automatic discovery is available on Linux and refused on Unix systems without it) where `$XDG_RUNTIME_DIR/crust` is a symbolic link, is writable by group or others, or is not owned by the current user, or where `session.json` is a symbolic link, not a regular file, not owned by the current user, has permissions other than `0600`, or is larger than 64 KiB, or where the current user cannot be established
+- WHEN `crust-cli` (directly or through `crust-mcp`) resolves a live session without `--session`, `--url`, or `--file`, including for `update check`
+- THEN it exits with a runtime error naming the refused file and sends no request, checks ownership and permissions on the opened file it reads, never modifies or deletes anything in that directory, and still accepts an explicit `--session <path>` or `--url` with a token
 
 ### Requirement: Version Metadata and Explicit Update Check Commands
 `crust-cli` SHALL expose `-V`/`--version`, `crust-cli version` (matching `Help -> About Crust` / `GET /v1/meta`), and explicit `crust-cli update check` (matching `GET /v1/updates/check`). Version outputs MUST use `crust_core::version::release_version()`, support `--json` on subcommands, and perform zero background network calls on any other command.
