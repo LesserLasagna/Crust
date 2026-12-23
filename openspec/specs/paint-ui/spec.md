@@ -413,8 +413,13 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 
 #### Scenario: Preferences round-trip through JSON storage and survive corrupt files
 - GIVEN a temporary preferences JSON path (desktop) or JSON payload (`wasm32`)
-- WHEN customized preferences are saved and reloaded vs when the file is missing, malformed JSON, or contains out-of-range values
-- THEN valid saved preferences reload identically across sessions, while missing or malformed storage falls back cleanly to `UserPreferences::default()` and out-of-range fields clamp to safe bounds without panicking
+- WHEN customized preferences are saved and reloaded vs when the file is missing, not a regular file (directory or FIFO), malformed JSON, or contains out-of-range or negative values
+- THEN valid saved preferences reload identically across sessions, while missing, non-regular, or malformed storage falls back cleanly to `UserPreferences::default()` without blocking startup, out-of-range and negative integer fields clamp to safe bounds without panicking, and a non-UTF-8 `XDG_CONFIG_HOME` / `HOME` / `APPDATA` root still selects its own preferences file
+
+#### Scenario: A consent change that failed to persist is not reverted by a later save
+- GIVEN a desktop session whose telemetry opt-out was applied in memory but could not be written to the preferences file
+- WHEN a later Settings save that edits only unrelated fields succeeds
+- THEN the saved file carries the opt-out instead of the older stored consent, while a session with no unsaved consent change keeps adopting the latest stored consent written by another instance
 
 #### Scenario: Privacy preference defaults off and honors CRUST_TELEMETRY overrides
 - GIVEN `UserPreferences::default()` vs `telemetry_opt_in = true`
