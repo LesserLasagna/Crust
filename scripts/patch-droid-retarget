@@ -11,23 +11,42 @@ SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 WORKFLOW_PATH = Path(__file__).resolve().parents[1] / ".github/workflows/droid-review.yml"
 LIFECYCLE_REL = Path("src/github/operations/review-lifecycle.ts")
 TAG_REL = Path("src/tag/index.ts")
+ACTION_REL = Path("action.yml")
 LIFECYCLE_ANCHOR = "  const plan = planIncrementalReview({"
 LIFECYCLE_REPLACEMENT = (
-    '  const full = options.full || options.context.eventAction === "edited";\n'
+    "  const targetBase = options.baseSha || process.env.REVIEW_BASE_SHA;\n"
+    "  const full =\n"
+    "    options.full ||\n"
+    '    options.context.eventAction === "edited" ||\n'
+    "    Boolean(state.base && targetBase && state.base !== targetBase);\n"
     + LIFECYCLE_ANCHOR
-)
-SECURITY_HEAD_ANCHOR = (
-    '    (run.securityOnly || process.env.SECURITY_REVIEW_ENABLED === "true") &&'
-)
-SECURITY_HEAD_REPLACEMENT = (
-    '    (run.securityOnly || process.env.SECURITY_REVIEW_ENABLED === "true" '
-    '|| input.summary?.security?.enabled === true) &&'
 )
 TAG_ANCHOR = "): Promise<boolean> {\n  const { owner, repo } = context.repository;"
 TAG_REPLACEMENT = TAG_ANCHOR.replace(
     "\n",
-    '\n  if (context.eventAction === "edited") return false;\n',
+    '\n  if (context.eventAction === "edited") return false;\n'
+    '  const targetBase = context.payload && "pull_request" in context.payload\n'
+    "    ? (context.payload.pull_request as { base?: { sha?: string } } | undefined)?.base?.sha\n"
+    "    : undefined;\n",
     1,
+)
+TAG_SECURITY_ANCHOR = "        state.securityReviewedHead === pr.headRefOid\n      );"
+TAG_SECURITY_REPLACEMENT = (
+    "        state.securityReviewedHead === pr.headRefOid &&\n"
+    "        (!targetBase || state.base === targetBase)\n"
+    "      );"
+)
+ACTION_ENV_I_ANCHOR = '          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \\'
+ACTION_ENV_I_REPLACEMENT = (
+    ACTION_ENV_I_ANCHOR
+    + '\n          SECURITY_REVIEW_ENABLED="${SECURITY_REVIEW_ENABLED:-}" \\'
+)
+ACTION_ENV_MAP_ANCHOR = (
+    "        REVIEW_SECURITY_ONLY: ${{ steps.prepare.outputs.review_security_only }}"
+)
+ACTION_ENV_MAP_REPLACEMENT = (
+    ACTION_ENV_MAP_ANCHOR
+    + "\n        SECURITY_REVIEW_ENABLED: ${{ steps.prepare.outputs.run_security_review }}"
 )
 
 
@@ -204,14 +223,17 @@ def extract_pinned_ref(workflow_path=WORKFLOW_PATH):
 
 
 def apply_patch(checkout_dir):
-    """Patch review-lifecycle.ts and tag/index.ts in-place; fail closed on any anchor drift."""
+    """Patch review-lifecycle.ts, tag/index.ts, and action.yml in-place; fail closed on drift."""
     root = Path(checkout_dir)
     lifecycle = root / LIFECYCLE_REL
     tag = root / TAG_REL
+    action = root / ACTION_REL
     if not lifecycle.is_file():
         raise ValueError(f"missing upstream file: {lifecycle}")
     if not tag.is_file():
         raise ValueError(f"missing upstream file: {tag}")
+    if not action.is_file():
+        raise ValueError(f"missing upstream file: {action}")
 
     lifecycle_text = lifecycle.read_text(encoding="utf-8")
     anchor_count = lifecycle_text.count(LIFECYCLE_ANCHOR)
@@ -224,26 +246,41 @@ def apply_patch(checkout_dir):
         raise ValueError(
             f"expected 2 'full: options.full,' sites in {lifecycle}, found {full_count}"
         )
-    security_count = lifecycle_text.count(SECURITY_HEAD_ANCHOR)
-    if security_count != 1:
-        raise ValueError(
-            f"expected 1 security-head anchor in {lifecycle}, found {security_count}"
-        )
     patched_lifecycle = lifecycle_text.replace(LIFECYCLE_ANCHOR, LIFECYCLE_REPLACEMENT, 1)
     patched_lifecycle = patched_lifecycle.replace("full: options.full,", "full,")
-    patched_lifecycle = patched_lifecycle.replace(
-        SECURITY_HEAD_ANCHOR, SECURITY_HEAD_REPLACEMENT, 1
-    )
 
     tag_text = tag.read_text(encoding="utf-8")
     tag_count = tag_text.count(TAG_ANCHOR)
     if tag_count != 1:
         raise ValueError(f"expected 1 security-review anchor in {tag}, found {tag_count}")
+    tag_sec_count = tag_text.count(TAG_SECURITY_ANCHOR)
+    if tag_sec_count != 1:
+        raise ValueError(
+            f"expected 1 security-review base anchor in {tag}, found {tag_sec_count}"
+        )
     patched_tag = tag_text.replace(TAG_ANCHOR, TAG_REPLACEMENT, 1)
+    patched_tag = patched_tag.replace(TAG_SECURITY_ANCHOR, TAG_SECURITY_REPLACEMENT, 1)
 
-    # Validate both files completely before writing either so anchor drift leaves no partial patch.
+    action_text = action.read_text(encoding="utf-8")
+    if ACTION_ENV_I_REPLACEMENT in action_text or ACTION_ENV_MAP_REPLACEMENT in action_text:
+        raise ValueError(f"action manifest already patched: {action}")
+    env_i_count = action_text.count(ACTION_ENV_I_ANCHOR)
+    if env_i_count != 8:
+        raise ValueError(
+            f"expected 8 publisher env -i anchors in {action}, found {env_i_count}"
+        )
+    env_map_count = action_text.count(ACTION_ENV_MAP_ANCHOR)
+    if env_map_count != 8:
+        raise ValueError(
+            f"expected 8 publisher env map anchors in {action}, found {env_map_count}"
+        )
+    patched_action = action_text.replace(ACTION_ENV_I_ANCHOR, ACTION_ENV_I_REPLACEMENT)
+    patched_action = patched_action.replace(ACTION_ENV_MAP_ANCHOR, ACTION_ENV_MAP_REPLACEMENT)
+
+    # Validate all files completely before writing any so anchor drift leaves no partial patch.
     lifecycle.write_text(patched_lifecycle, encoding="utf-8")
     tag.write_text(patched_tag, encoding="utf-8")
+    action.write_text(patched_action, encoding="utf-8")
 
 
 def main():

@@ -289,6 +289,7 @@ for pr in state['prs']:
         if (root/'open-review-finding').exists(): summary['findings'][0]['state'] = 'open'
         if (root/'nested-open-review-finding').exists(): summary['findings'][1]['finding']['state'] = 'open'
         if (root/'mismatched-nested-severity').exists(): summary['findings'][1]['finding']['severity'] = 'P1'
+        if (root/'conflicting-nested-severity-alias').exists(): summary['findings'][1]['finding']['sev'] = 'P1'
         if (root/'malformed-review-finding').exists(): summary['findings'][0].pop('state')
         if (root/'missing-security-head').exists(): summary.pop('securityReviewedHead')
         body = ('<!-- droid-review-summary:v1 -->\\n'
@@ -456,7 +457,8 @@ os.execv(real,[real,*args])
         self.external_wait(1)
         for marker in ("skipped-ci", "missing-security", "missing-security-head",
                        "open-review-finding", "nested-open-review-finding",
-                       "mismatched-nested-severity", "malformed-review-finding",
+                       "mismatched-nested-severity", "conflicting-nested-severity-alias",
+                       "malformed-review-finding",
                        "skipped-review", "changed-head", "unresolved-thread",
                        "stale-review", "forged-review", "forged-workflow",
                        "manual-link", "retargeted-review"):

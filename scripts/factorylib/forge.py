@@ -93,6 +93,8 @@ def resolved_findings(findings):
             severity = finding.get("severity")
             if severity is None:
                 severity = finding.get("sev")
+            if finding.get("sev") is not None and finding.get("sev") != severity:
+                return False
             if entry.get("id") is not None and entry.get("id") != identifier:
                 return False
             if entry.get("sev") is not None and entry.get("sev") != severity:

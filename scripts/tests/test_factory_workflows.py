@@ -217,9 +217,10 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 patch_mod.extract_pinned_ref(bad_wf)
 
-            # Applying the patch transforms both files atomically and fails closed on anchor drift.
+            # Applying the patch transforms all three files atomically and fails closed on anchor drift.
             lc = root / "src/github/operations/review-lifecycle.ts"
             tag = root / "src/tag/index.ts"
+            action = root / "action.yml"
             lc.parent.mkdir(parents=True)
             tag.parent.mkdir(parents=True)
             lc_orig = (
@@ -229,38 +230,50 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "  });\n"
                 "  return { full: options.full, plan };\n"
                 "}\n"
-                "export async function finishReviewLifecycle(run, input) {\n"
-                "  if (\n"
-                '    (run.securityOnly || process.env.SECURITY_REVIEW_ENABLED === "true") &&\n'
-                "    run.head\n"
-                "  ) run.state.securityReviewedHead = run.head;\n"
-                "}\n"
             )
             tag_orig = (
                 "export async function hasExistingSecurityReview(octokit, context): Promise<boolean> {\n"
                 "  const { owner, repo } = context.repository;\n"
-                "  return Boolean(owner && repo);\n"
+                "  return (\n"
+                "        Boolean(owner && repo) &&\n"
+                "        state.securityReviewedHead === pr.headRefOid\n"
+                "      );\n"
                 "}\n"
+            )
+            action_orig = (
+                '          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \\\n' * 8
+                + "        REVIEW_SECURITY_ONLY: ${{ steps.prepare.outputs.review_security_only }}\n" * 8
             )
             lc.write_text(lc_orig)
             tag.write_text(tag_orig)
+            action.write_text(action_orig)
             ok = subprocess.run([script, str(root)], capture_output=True, text=True, timeout=15)
             self.assertEqual(ok.returncode, 0, ok.stderr)
-            self.assertIn('const full = options.full || options.context.eventAction === "edited";', lc.read_text())
+            self.assertIn("state.base && targetBase && state.base !== targetBase", lc.read_text())
             self.assertNotIn("full: options.full,", lc.read_text())
-            self.assertIn("input.summary?.security?.enabled === true", lc.read_text())
             self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
+            self.assertIn("(!targetBase || state.base === targetBase)", tag.read_text())
+            self.assertEqual(
+                action.read_text().count('SECURITY_REVIEW_ENABLED="${SECURITY_REVIEW_ENABLED:-}" \\'),
+                8,
+            )
+            self.assertEqual(
+                action.read_text().count("SECURITY_REVIEW_ENABLED: ${{ steps.prepare.outputs.run_security_review }}"),
+                8,
+            )
 
             # Re-applying against already-patched files fails closed.
             again = subprocess.run([script, str(root)], capture_output=True, text=True, timeout=15)
             self.assertEqual(again.returncode, 1)
 
-            # Drift in the second file leaves the first file untouched.
+            # Drift in a later file leaves earlier files untouched.
             lc.write_text(lc_orig)
-            tag.write_text("export async function hasExistingSecurityReview() { return false; }\n")
+            tag.write_text(tag_orig)
+            action.write_text("runs:\n  steps: []\n")
             drift = subprocess.run([script, str(root)], capture_output=True, text=True, timeout=15)
             self.assertEqual(drift.returncode, 1)
             self.assertEqual(lc.read_text(), lc_orig)
+            self.assertEqual(tag.read_text(), tag_orig)
 
     def isolates_retarget_patch_python_from_pr_working_directory(self):
         review = (WORKFLOWS / "droid-review.yml").read_text()
@@ -291,7 +304,6 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "    full: options.full,\n"
                 "  });\n"
                 "  run({ full: options.full, });\n"
-                '  if (\n    (run.securityOnly || process.env.SECURITY_REVIEW_ENABLED === "true") &&\n    run.head\n  ) {}\n'
                 "}\n"
             )
             tag = root / ".reports/droid-action/src/tag/index.ts"
@@ -299,8 +311,16 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             tag.write_text(
                 "async function shouldSkip(context: any): Promise<boolean> {\n"
                 "  const { owner, repo } = context.repository;\n"
-                "  return Boolean(owner && repo);\n"
+                "  return (\n"
+                "        Boolean(owner && repo) &&\n"
+                "        state.securityReviewedHead === pr.headRefOid\n"
+                "      );\n"
                 "}\n"
+            )
+            action = root / ".reports/droid-action/action.yml"
+            action.write_text(
+                '          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \\\n' * 8
+                + "        REVIEW_SECURITY_ONLY: ${{ steps.prepare.outputs.review_security_only }}\n" * 8
             )
             result = subprocess.run(
                 ["bash", "-euo", "pipefail", "-c", script],
@@ -313,6 +333,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             self.assertFalse(marker.exists(), "PR-controlled pathlib.py executed during workflow patch")
             self.assertIn('options.context.eventAction === "edited"', lifecycle.read_text())
             self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
+            self.assertIn("SECURITY_REVIEW_ENABLED: ${{ steps.prepare.outputs.run_security_review }}", action.read_text())
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(
