@@ -153,6 +153,59 @@ fn default_session_path() -> Option<PathBuf> {
     Some(PathBuf::from(dir).join("crust").join("session.json"))
 }
 
+/// Returns the effective user id when the platform exposes it without `unsafe`
+/// (the owner of `/proc/self` on Linux).
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+}
+
+/// Checks that an automatically discovered session file can only have been written
+/// by the current user: its directory must be a plain directory (not a symlink)
+/// that group and others cannot write, and the file a regular file that group and
+/// others cannot access; both must belong to `owner` when it is known.
+///
+/// A file planted through a shared or symlinked directory would otherwise redirect
+/// live commands, with their payloads, to another user's endpoint.
+#[cfg(unix)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn verify_discovery_trust(path: &Path, owner: Option<u32>) -> Result<(), RuntimeError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let untrusted = |what: &str| {
+        RuntimeError(format!(
+            "Refusing session file {}: {what}; start desktop crust again or pass --session/--url",
+            path.display()
+        ))
+    };
+    let is_mine = |meta: &fs::Metadata| owner.is_none_or(|uid| meta.uid() == uid);
+    let Some(dir) = path.parent() else {
+        return Err(untrusted("it has no parent directory"));
+    };
+    // A missing directory or file is reported by the read that follows.
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if !meta.file_type().is_dir() {
+            return Err(untrusted("its directory is a symlink or not a directory"));
+        }
+        if !is_mine(&meta) || meta.mode() & 0o022 != 0 {
+            return Err(untrusted("its directory is writable by other users"));
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_file() {
+            return Err(untrusted("it is a symlink or not a regular file"));
+        }
+        if !is_mine(&meta) || meta.mode() & 0o077 != 0 {
+            return Err(untrusted("it is accessible to other users"));
+        }
+    }
+    Ok(())
+}
+
 fn read_session_file(path: &Path) -> Result<SessionCreds, RuntimeError> {
     let bytes = fs::read(path).map_err(|err| {
         RuntimeError(format!(
@@ -198,16 +251,20 @@ fn resolve_session(opts: &GlobalOpts) -> Result<SessionCreds, RuntimeError> {
         });
     }
 
-    let path = opts
-        .session
-        .clone()
-        .or_else(default_session_path)
-        .ok_or_else(|| {
+    let path = if let Some(explicit) = opts.session.clone() {
+        explicit
+    } else {
+        let discovered = default_session_path().ok_or_else(|| {
             RuntimeError(
                 "XDG_RUNTIME_DIR is unset and neither --session nor --url/--file was supplied"
                     .to_owned(),
             )
         })?;
+        // Only automatic discovery is checked: `--session` is the user's explicit choice.
+        #[cfg(unix)]
+        verify_discovery_trust(&discovered, current_uid())?;
+        discovered
+    };
     let mut creds = read_session_file(&path)?;
     if let Some(tok) = token_override {
         creds.token = tok;

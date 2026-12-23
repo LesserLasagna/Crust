@@ -578,3 +578,68 @@ fn version_flag_reports_stdout_write_failure() {
         String::from_utf8_lossy(&err)
     );
 }
+
+#[cfg(unix)]
+mod discovery_trust {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::Path;
+
+    use crate::live::verify_discovery_trust;
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn reason(path: &Path, owner: Option<u32>) -> Option<String> {
+        verify_discovery_trust(path, owner).err().map(|err| err.0)
+    }
+
+    #[test]
+    fn automatic_discovery_only_trusts_a_private_directory_and_file() {
+        let base = std::env::temp_dir().join(format!("crust-cli-trust-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("crust");
+        fs::create_dir_all(&dir).unwrap();
+        set_mode(&dir, 0o700);
+        let file = dir.join("session.json");
+        fs::write(&file, "{}").unwrap();
+        set_mode(&file, 0o600);
+        let me = fs::metadata(&dir).unwrap().uid();
+
+        assert_eq!(reason(&file, Some(me)), None);
+        assert_eq!(reason(&file, None), None);
+        // A missing file or directory is left to the read that follows.
+        assert_eq!(reason(&dir.join("absent.json"), Some(me)), None);
+        assert_eq!(
+            reason(&base.join("absent").join("session.json"), Some(me)),
+            None
+        );
+
+        let contains = |path: &Path, owner, needle: &str| {
+            let message = reason(path, owner).unwrap_or_default();
+            assert!(message.contains(needle), "{message}");
+        };
+        contains(&file, Some(me.wrapping_add(1)), "writable by other users");
+        set_mode(&dir, 0o770);
+        contains(&file, Some(me), "writable by other users");
+        set_mode(&dir, 0o700);
+        set_mode(&file, 0o640);
+        contains(&file, Some(me), "accessible to other users");
+        set_mode(&file, 0o600);
+
+        // A symlinked directory or file is refused even when its target is private.
+        let link = base.join("linked");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        contains(
+            &link.join("session.json"),
+            Some(me),
+            "directory is a symlink",
+        );
+        let file_link = dir.join("alias.json");
+        std::os::unix::fs::symlink(&file, &file_link).unwrap();
+        contains(&file_link, Some(me), "not a regular file");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
