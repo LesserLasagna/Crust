@@ -1257,6 +1257,17 @@ impl PaintApp {
         }
     }
 
+    /// Closes popups (color picker, menus) before they render when a shortcut, the API
+    /// bridge, or a dropped file opened a modal this frame: a popup is its own egui
+    /// area, so it would stay interactive behind the modal and could act on this
+    /// frame's input.
+    fn close_popups_behind_new_modal(&self, ctx: &egui::Context) {
+        let kind = modal_kind(&self.state.modal);
+        if kind != OpenModalKind::None && kind != self.last_modal_kind {
+            egui::Popup::close_all(ctx);
+        }
+    }
+
     fn ui_modals(&mut self, ctx: &egui::Context) {
         let kind = modal_kind(&self.state.modal);
         if kind == OpenModalKind::None {
@@ -1266,7 +1277,7 @@ impl PaintApp {
         let just_opened = self.last_modal_kind != kind;
         self.last_modal_kind = kind;
         if just_opened {
-            // A popup left open behind the modal (color picker, menu) would stay interactive.
+            // Covers modals opened by this frame's menu or sidebar actions.
             egui::Popup::close_all(ctx);
         }
         if kind == OpenModalKind::OmniBar {
@@ -1336,6 +1347,7 @@ impl PaintApp {
         self.pump_update_check();
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
+        self.close_popups_behind_new_modal(&ctx);
         self.ui_menu_bar(ui);
         self.ui_tool_panel(ui);
         self.ui_status_bar(ui);

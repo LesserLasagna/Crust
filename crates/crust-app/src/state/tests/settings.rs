@@ -383,4 +383,18 @@ fn stored_default_dimensions_above_the_texture_limit_do_not_block_unrelated_save
         &state.modal,
         ActiveModal::Settings(draft) if draft.error.as_deref().is_some_and(|e| e.contains("texture limit"))
     ));
+
+    // The startup memory budget is checked even for untouched stored dimensions.
+    let mut huge = PaintAppState::new();
+    huge.apply_preferences(UserPreferences {
+        default_canvas_width: 16384,
+        default_canvas_height: 16384,
+        ..UserPreferences::default()
+    });
+    huge.open_settings_modal();
+    huge.confirm_settings();
+    assert!(matches!(
+        &huge.modal,
+        ActiveModal::Settings(draft) if draft.error.as_deref().is_some_and(|e| e.contains("64 MiB"))
+    ));
 }

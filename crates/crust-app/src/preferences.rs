@@ -252,15 +252,22 @@ impl UserPreferences {
 
 /// Reads a stored integer so out-of-range values clamp to the field bounds
 /// instead of being discarded like a malformed value: negative integers map to
-/// `0` and integers above `u64::MAX` to `u64::MAX`. Such integers, and `-0`,
-/// reach `serde_json` as whole floats; fractional values stay malformed.
+/// `0` and integers above `u64::MAX` to `u64::MAX`. Such integers, `-0`, and
+/// whole numbers written as floats (`120.0`) reach `serde_json` as whole floats
+/// and keep their value; fractional values stay malformed.
 fn lenient_u64(value: &serde_json::Value) -> Option<u64> {
     if let Some(exact) = value.as_u64() {
         return Some(exact);
     }
     let float = value.as_f64()?;
     let whole = float.is_finite() && float.fract() == 0.0;
-    whole.then_some(if float <= 0.0 { 0 } else { u64::MAX })
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "float-to-integer `as` saturates: negatives become 0 and values above u64::MAX become u64::MAX"
+    )]
+    let saturated = float as u64;
+    whole.then_some(saturated)
 }
 
 fn clamp_u64_to_u32(val: u64, min: u32, max: u32) -> u32 {
@@ -749,6 +756,13 @@ mod tests {
                 UserPreferences::default().history_limit,
                 "{raw}"
             );
+        }
+        // Whole numbers written as floats keep their value.
+        for raw in ["120.0", "12e1"] {
+            let whole = UserPreferences::from_json_str(&format!(
+                r#"{{"version":1,"history":{{"limit":{raw}}}}}"#
+            ));
+            assert_eq!(whole.history_limit, 120, "{raw}");
         }
         // Integers beyond `u64` clamp to the field maximum.
         for raw in ["18446744073709551616", "1e30"] {
