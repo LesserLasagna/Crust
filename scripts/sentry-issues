@@ -17,7 +17,8 @@
 # timestamps. Sentry titles, culprits, messages, metadata, tags, users and
 # event payloads are never read into an issue, so no user path or document
 # data can reach GitHub. A hidden `sentry-issue: <id>` marker maps a Sentry
-# group to its issue.
+# group to its issue; only markers on issues authored by OWNER, MEMBER,
+# COLLABORATOR, or github-actions[bot] are trusted.
 #
 # Exit status: 0 synced; 1 a Sentry or GitHub call failed; 2 usage or
 # configuration error.
@@ -142,9 +143,13 @@ jq -rs '
     ] | @tsv end
 ' "$tmp/groups.jsonl" >"$tmp/groups.tsv"
 
-# GitHub issues that already carry a marker, keyed by Sentry group id.
+# GitHub issues that already carry a marker from a trusted author, keyed by Sentry group id.
 "$gh_bin" api --paginate "repos/$repo/issues?state=all&per_page=100" --jq '
   .[] | select(.pull_request == null)
+  | select(
+      (.author_association | IN("OWNER", "MEMBER", "COLLABORATOR"))
+      or ((if (.user | type) == "object" then .user.login else null end) == "github-actions[bot]")
+    )
   | select((.body // "") | test("<!-- sentry-issue: [0-9]+ -->"))
   | {id: ((.body // "") | capture("<!-- sentry-issue: (?<id>[0-9]+) -->").id),
      number, state, closed_at, body}

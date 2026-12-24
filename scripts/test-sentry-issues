@@ -83,7 +83,7 @@ case "$action" in
   create)
     label_json=$(printf '%s\n' "${labels[@]}" | jq -R . | jq -s .)
     jq --arg t "$title" --arg b "$body" --argjson l "$label_json" \
-      '. + [{number: (length + 1), title: $t, body: $b, state: "open", closed_at: null, labels: $l}]' \
+      '. + [{number: (length + 1), title: $t, body: $b, state: "open", closed_at: null, labels: $l, author_association: "NONE", user: {login: "github-actions[bot]"}}]' \
       "$store" >"$tmp"
     ;;
   edit)
@@ -253,6 +253,70 @@ check 'empty next page is not fetched' lacks 'cursor=0:200:0' "$state/curl.log"
 check 'one issue per group across pages, PR ignored' test "$(issue_count)" -eq 3
 check 'group repeated across pages opens once' \
   test "$(jq '[.[] | select(.body | contains("sentry-issue: 201"))] | length' "$state/issues.json")" -eq 1
+
+# --- untrusted author markers are ignored (never edited, reopened, or matched)
+for assoc in NONE FIRST_TIME_CONTRIBUTOR CONTRIBUTOR; do
+  reset
+  jq -n --arg a "$assoc" '[{
+    number: 1, state: "closed", closed_at: "2026-12-16T08:00:00Z",
+    author_association: $a, user: {login: "outsider"},
+    body: "spoofed\n<!-- sentry-issue: 401 -->"
+  }]' >"$state/issues.json"
+  route "$list_url" "[$(group 401 3 2026-12-16T09:00:00Z)]"
+  latest_event 401
+  run_sync
+  check "untrusted $assoc marker exits 0" test "$status" -eq 0
+  check "untrusted $assoc marker opens a new issue" test "$(issue_count)" -eq 2
+  check "untrusted $assoc marker is neither edited nor reopened" test "$(cat "$state/gh.log")" = 'create '
+  check "untrusted $assoc issue stays closed and untouched" test "$(issue_field 1 .state)" = closed
+done
+
+reset
+jq -n '[
+  {number: 1, state: "open", closed_at: null, body: "missing author\n<!-- sentry-issue: 401 -->"},
+  {number: 2, state: "open", closed_at: null, author_association: "NONE", user: null, body: "null user\n<!-- sentry-issue: 401 -->"}
+]' >"$state/issues.json"
+route "$list_url" "[$(group 401 3 2026-12-16T09:00:00Z)]"
+latest_event 401
+run_sync
+check 'missing or null author metadata exits 0' test "$status" -eq 0
+check 'missing or null author metadata opens a new issue' test "$(issue_count)" -eq 3
+check 'missing or null author metadata is never edited' test "$(cat "$state/gh.log")" = 'create '
+
+# --- untrusted lower-numbered marker does not shadow a trusted tracking issue
+reset
+jq -n '[
+  {number: 1, state: "open", closed_at: null, author_association: "NONE", user: {login: "outsider"}, body: "spoof\n<!-- sentry-issue: 402 -->"},
+  {number: 2, state: "open", closed_at: null, author_association: "OWNER", user: {login: "maintainer"}, body: "real\n<!-- sentry-issue: 402 -->"}
+]' >"$state/issues.json"
+route "$list_url" "[$(group 402 4 2026-12-16T09:00:00Z)]"
+latest_event 402
+run_sync
+check 'untrusted lower issue does not shadow trusted exits 0' test "$status" -eq 0
+check 'only trusted issue #2 is updated' test "$(cat "$state/gh.log")" = 'edit 2'
+check 'spoofed issue #1 body is unchanged' grep -qF 'spoof' <(issue_field 1 .body)
+
+# --- trusted author markers continue to match and update in place
+for spec in \
+  'OWNER:owner-user' \
+  'MEMBER:member-user' \
+  'COLLABORATOR:collab-user' \
+  'NONE:github-actions[bot]'; do
+  assoc=${spec%%:*}
+  login=${spec#*:}
+  reset
+  jq -n --arg a "$assoc" --arg u "$login" '[{
+    number: 1, state: "open", closed_at: null,
+    author_association: $a, user: {login: $u},
+    body: "old\n<!-- sentry-issue: 403 -->"
+  }]' >"$state/issues.json"
+  route "$list_url" "[$(group 403 5 2026-12-16T09:00:00Z)]"
+  latest_event 403
+  run_sync
+  check "trusted $assoc/$login marker exits 0" test "$status" -eq 0
+  check "trusted $assoc/$login marker updates issue #1" test "$(cat "$state/gh.log")" = 'edit 1'
+  check "trusted $assoc/$login marker opens no duplicate" test "$(issue_count)" -eq 1
+done
 
 # --- invalid fields are replaced, groups without an id are skipped, a failed
 #     latest-event lookup falls back to the latest-event page
