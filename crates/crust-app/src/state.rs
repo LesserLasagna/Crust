@@ -176,7 +176,15 @@ pub(crate) enum PendingAction {
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) use omni_bar::{OmniBarDraft, OmniCommand, OmniEntry, omni_matches};
+pub(crate) use commands::{
+    COMMANDS, CommandEntry, EXTRA_SHORTCUTS, OmniCommand, chord_command, command_label,
+    global_chord_command, menu_text, tool_hotkey, tool_order,
+};
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) use omni_bar::{OmniBarDraft, omni_matches};
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
@@ -1316,6 +1324,7 @@ impl PaintAppState {
 }
 
 mod clipboard;
+mod commands;
 mod constrain;
 mod formatting;
 mod omni_bar;

@@ -454,6 +454,19 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - WHEN the command list is inspected
 - THEN it lists tool selection (Select, Pencil, Eraser, Fill, Line, Rect, Ellipse, Eyedropper, Text), file operations (New, Open, Save, Save As), edit/history (Undo, Redo, Cut, Copy, Paste, Delete Selection, Clear Canvas, Resize Canvas), view (Zoom In, Zoom Out, Reset Zoom 100%, Toggle Pixel Grid), image transforms (Rotate 90° CW/CCW, Rotate 180°, Flip Horizontal/Vertical, Invert Colors), and application commands (Settings, About), each with its shortcut hint from the canonical bindings where one exists, and browser-reserved chords that never reach the page on `wasm32` stay reachable through the `View` menu entry
 
+### Requirement: Single Command Table
+`crust-app` SHALL define each command's name, menu name, shortcut hint, and triggering keys once, in one table, and derive from it the tool panel order, keyboard shortcut dispatch, the `File` / `Edit` / `Image` / `View` menu item text, the `Settings -> Interface` shortcut overview, and the Omni Bar rows, on desktop and `wasm32`.
+
+#### Scenario: Menus, shortcuts, the Settings overview, and the Omni Bar agree
+- GIVEN the command table entry `Save As...` with hint `Ctrl+Shift+S`
+- WHEN the `File` menu, the `Settings -> Interface` shortcut overview, and the Omni Bar are shown, and `Ctrl+Shift+S` is pressed
+- THEN the menu item reads `Save As... (Ctrl+Shift+S)`, the overview and the Omni Bar row show `Ctrl+Shift+S` beside `Save As...`, and the key press and a click on any of them run the same Save As path
+
+#### Scenario: A Shift-specific chord wins and single keys need no modifier
+- GIVEN no modal and no focused text field
+- WHEN `Ctrl+Shift+Z`, `Ctrl+Z`, `Ctrl+G`, and `G` are pressed in turn
+- THEN they run Redo, Undo, Toggle Pixel Grid, and select the Fill tool respectively, and a single-key command never runs while `Ctrl` is held
+
 ### Requirement: Miniature History Timeline
 `crust-app` SHALL render a compact Nocturne Forge history timeline strip above the status bar on desktop and `wasm32` (toggled by `View -> History Timeline` and the `Settings -> History` preference, default on) showing labelled thumbnail tiles for the retained undo/redo states nearest the cursor, highlighting the current state, dimming redoable states, and jumping to a clicked state through the same undo/redo path as `Ctrl+Z` / `Ctrl+Y`.
 

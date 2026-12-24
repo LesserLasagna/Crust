@@ -3,13 +3,12 @@
 use crust_core::{PALETTE_16, Tool};
 use eframe::egui;
 
-use super::pixel_icons::{
-    ActionGlyph, action_bitmap, paint_bitmap, paint_brand_mark, tool_bitmap, tool_hotkey,
-};
-use super::{PaintApp, TOOLS, from_color32, to_color32};
+use super::pixel_icons::{ActionGlyph, action_bitmap, paint_bitmap, paint_brand_mark, tool_bitmap};
+use super::{PaintApp, from_color32, to_color32};
 use crate::preferences::{ChromeDensity, format_hex_rgb};
 use crate::state::{
-    ActiveModal, BRUSH_PRESETS, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, ShortcutCommand, tool_label,
+    ActiveModal, BRUSH_PRESETS, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, ShortcutCommand, tool_hotkey,
+    tool_label, tool_order,
 };
 use crate::theme;
 
@@ -499,7 +498,7 @@ impl PaintApp {
         egui::Grid::new("pixel_tools_grid")
             .spacing([4.0, if compact { 2.0 } else { 4.0 }])
             .show(ui, |ui| {
-                for (idx, tool) in TOOLS.iter().copied().enumerate() {
+                for (idx, tool) in tool_order().enumerate() {
                     let selected = self.state.tool == tool;
                     if paint_tool_tile(ui, tool, selected, compact, show_hints).clicked() {
                         self.state.set_tool(tool);

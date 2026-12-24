@@ -33,6 +33,12 @@ On `wasm32`, `web_clipboard.rs` bridges DOM `paste` events and async
 in-app fallback (`ClipboardSync::LocalOnly`) when permissions are denied or the
 browser API is unavailable.
 
+User-facing commands are defined once in the command table
+(`crates/crust-app/src/state/commands.rs`): name, menu name, shortcut hint and
+triggering keys. Keyboard dispatch, menu item text, the Settings shortcut
+overview, the tool panel order and the Omni Bar (`Ctrl+K` / `Ctrl+Shift+P`) all
+read it, so add or rebind a command there.
+
 `crust-cli` drives both headless PNG editing (`--file` over `crust-core`) and
 live Desktop sessions (`crust-api` loopback HTTP/JSON). `crust-mcp` exposes
 tools, resources, and prompts over stdio and delegates strictly via direct argv

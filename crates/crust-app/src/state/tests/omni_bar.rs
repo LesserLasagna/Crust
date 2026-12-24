@@ -1,6 +1,7 @@
 use crust_core::{Color, ImageTransform, Tool};
 
-use super::super::omni_bar::{OMNI_COMMANDS, omni_matches};
+use super::super::commands::COMMANDS;
+use super::super::omni_bar::omni_matches;
 use super::super::{ActiveModal, OmniBarDraft, OmniCommand, PaintAppState, ShortcutCommand};
 use super::small_state;
 
@@ -17,7 +18,7 @@ fn draft(state: &PaintAppState) -> &OmniBarDraft {
 
 #[test]
 fn omni_index_covers_every_tool_file_edit_view_transform_and_settings_command() {
-    let commands: Vec<OmniCommand> = OMNI_COMMANDS.iter().map(|e| e.command).collect();
+    let commands: Vec<OmniCommand> = COMMANDS.iter().map(|e| e.command).collect();
     for tool in [
         Tool::Select,
         Tool::Pencil,
@@ -61,19 +62,18 @@ fn omni_index_covers_every_tool_file_edit_view_transform_and_settings_command() 
     assert!(commands.contains(&OmniCommand::ClearCanvas));
 
     // Every entry is distinct, and every non-tool shortcut entry shows its hint.
-    for (index, entry) in OMNI_COMMANDS.iter().enumerate() {
+    for (index, entry) in COMMANDS.iter().enumerate() {
         assert!(
-            OMNI_COMMANDS[index + 1..]
+            COMMANDS[index + 1..]
                 .iter()
                 .all(|other| other.command != entry.command && other.title() != entry.title())
         );
-        if matches!(entry.command, OmniCommand::Shortcut(c) if !matches!(c, ShortcutCommand::SelectTool(_)))
-        {
+        if matches!(entry.command, OmniCommand::Shortcut(_)) {
             assert!(!entry.hint.is_empty(), "{} has no hint", entry.label);
         }
     }
     assert_eq!(
-        OMNI_COMMANDS
+        COMMANDS
             .iter()
             .find(|e| e.label == "Settings...")
             .map(|e| e.hint),
@@ -84,7 +84,7 @@ fn omni_index_covers_every_tool_file_edit_view_transform_and_settings_command() 
 #[test]
 fn omni_matches_filters_case_insensitively_and_ranks_contiguous_matches_first() {
     // Empty and whitespace-only queries list everything in display order.
-    assert_eq!(omni_matches("").len(), OMNI_COMMANDS.len());
+    assert_eq!(omni_matches("").len(), COMMANDS.len());
     assert_eq!(labels("   "), labels(""));
 
     assert_eq!(
@@ -173,7 +173,7 @@ fn omni_selection_wraps_resets_on_query_edit_and_stays_open_without_matches() {
     state.open_omni_bar();
 
     state.move_omni_selection(false);
-    assert_eq!(draft(&state).selected, OMNI_COMMANDS.len() - 1);
+    assert_eq!(draft(&state).selected, COMMANDS.len() - 1);
     state.move_omni_selection(true);
     assert_eq!(draft(&state).selected, 0);
 

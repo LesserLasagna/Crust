@@ -9,7 +9,10 @@ use eframe::egui;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::clipboard::ArboardClipboard;
 use crate::clipboard::ImageClipboard;
-use crate::state::{ActiveModal, PaintAppState, PendingAction, PointerButton, ShortcutCommand};
+use crate::state::{
+    ActiveModal, COMMANDS, OmniCommand, PaintAppState, PendingAction, PointerButton,
+    ShortcutCommand, chord_command, command_label, global_chord_command, menu_text,
+};
 use crate::theme;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::updates::UpdateCheckState;
@@ -27,18 +30,6 @@ mod resize_handles;
 mod settings;
 mod text_overlay;
 mod timeline;
-
-const TOOLS: [Tool; 9] = [
-    Tool::Select,
-    Tool::Pencil,
-    Tool::Eraser,
-    Tool::Fill,
-    Tool::Line,
-    Tool::Rect,
-    Tool::Ellipse,
-    Tool::Eyedropper,
-    Tool::Text,
-];
 
 /// Converts a [`Color`] to [`egui::Color32`].
 fn to_color32(color: Color) -> egui::Color32 {
@@ -359,11 +350,10 @@ impl PaintApp {
         }
         let ctrl = i.modifiers.command;
         let shift = i.modifiers.shift;
-        if !text_edit_focused && Self::ctrl_key_pressed(i, egui::Key::G) {
-            return Some(ShortcutCommand::TogglePixelGrid);
-        }
-        if !text_edit_focused && Self::ctrl_key_pressed(i, egui::Key::Comma) {
-            return Some(ShortcutCommand::OpenSettings);
+        if !text_edit_focused
+            && let Some(command) = global_chord_command(|key| Self::ctrl_key_pressed(i, key))
+        {
+            return Some(command);
         }
         if !text_edit_focused
             && (Self::exact_chord_pressed(i, egui::Key::K, false)
@@ -389,17 +379,11 @@ impl PaintApp {
         }) {
             return Some(clip_cmd);
         }
+        if let Some(command) = chord_command(ctrl, shift, |key| i.key_pressed(key)) {
+            return Some(command);
+        }
         if ctrl {
-            return Self::command_shortcut(i, shift);
-        }
-        if let Some(tool) = pixel_icons::TOOL_BINDINGS
-            .iter()
-            .find_map(|&(tool, key, _)| i.key_pressed(key).then_some(tool))
-        {
-            return Some(ShortcutCommand::SelectTool(tool));
-        }
-        if i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace) {
-            Some(ShortcutCommand::DeleteSelection)
+            None
         } else if i.key_pressed(egui::Key::Enter) {
             Some(ShortcutCommand::ConfirmSelection)
         } else if i.key_pressed(egui::Key::OpenBracket) {
@@ -409,31 +393,6 @@ impl PaintApp {
         } else {
             None
         }
-    }
-
-    fn command_shortcut(i: &egui::InputState, shift: bool) -> Option<ShortcutCommand> {
-        if shift && i.key_pressed(egui::Key::Z) {
-            return Some(ShortcutCommand::Redo);
-        }
-        if shift && i.key_pressed(egui::Key::S) {
-            return Some(ShortcutCommand::SaveAs);
-        }
-        [
-            (egui::Key::Z, ShortcutCommand::Undo),
-            (egui::Key::Y, ShortcutCommand::Redo),
-            (egui::Key::S, ShortcutCommand::Save),
-            (egui::Key::O, ShortcutCommand::Open),
-            (egui::Key::N, ShortcutCommand::New),
-            (egui::Key::X, ShortcutCommand::Cut),
-            (egui::Key::C, ShortcutCommand::Copy),
-            (egui::Key::V, ShortcutCommand::Paste),
-            (egui::Key::Equals, ShortcutCommand::ZoomIn),
-            (egui::Key::Plus, ShortcutCommand::ZoomIn),
-            (egui::Key::Minus, ShortcutCommand::ZoomOut),
-            (egui::Key::Num0, ShortcutCommand::ResetZoom),
-        ]
-        .into_iter()
-        .find_map(|(key, cmd)| i.key_pressed(key).then_some(cmd))
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -484,10 +443,8 @@ impl PaintApp {
         );
     }
 
-    pub(super) fn trigger_save_as(&mut self) {
-        #[cfg(not(target_arch = "wasm32"))]
-        self.state.open_save_as_modal();
-        #[cfg(target_arch = "wasm32")]
+    #[cfg(target_arch = "wasm32")]
+    fn trigger_save_as(&mut self) {
         self.state.queue_web_save_as(WebIoBridge::has_fs_access());
     }
 
@@ -625,23 +582,31 @@ impl PaintApp {
         ui.data_mut(|d| d.insert_temp(popup_key, popup_id));
     }
 
+    /// Adds the menu item of `command`, named from the command table, and runs
+    /// the command through the path shared with its shortcut and the Omni Bar.
+    fn menu_command(&mut self, ui: &mut egui::Ui, command: OmniCommand, enabled: bool) {
+        if ui
+            .add_enabled(enabled, egui::Button::new(menu_text(command)))
+            .clicked()
+        {
+            self.run_omni_command(command);
+            ui.close();
+        }
+    }
+
+    fn menu_shortcut(&mut self, ui: &mut egui::Ui, command: ShortcutCommand, enabled: bool) {
+        self.menu_command(ui, OmniCommand::Shortcut(command), enabled);
+    }
+
     fn ui_file_menu(&mut self, ui: &mut egui::Ui) {
         Self::menu_button(ui, "File", |ui| {
-            if ui.button("New... (Ctrl+N)").clicked() {
-                self.state.request_new_canvas();
-                ui.close();
-            }
-            if ui.button("Open... (Ctrl+O)").clicked() {
-                self.state.request_open_path();
-                ui.close();
-            }
-            if ui.button("Save (Ctrl+S)").clicked() {
-                self.trigger_save();
-                ui.close();
-            }
-            if ui.button("Save As... (Ctrl+Shift+S)").clicked() {
-                self.trigger_save_as();
-                ui.close();
+            for command in [
+                ShortcutCommand::New,
+                ShortcutCommand::Open,
+                ShortcutCommand::Save,
+                ShortcutCommand::SaveAs,
+            ] {
+                self.menu_shortcut(ui, command, true);
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -657,45 +622,15 @@ impl PaintApp {
     fn ui_edit_menu(&mut self, ui: &mut egui::Ui) {
         Self::menu_button(ui, "Edit", |ui| {
             let can_undo = self.state.history.can_undo();
-            if ui
-                .add_enabled(can_undo, egui::Button::new("Undo (Ctrl+Z)"))
-                .clicked()
-            {
-                let _ = self.state.undo();
-                ui.close();
-            }
+            self.menu_shortcut(ui, ShortcutCommand::Undo, can_undo);
             let can_redo = self.state.history.can_redo();
-            if ui
-                .add_enabled(can_redo, egui::Button::new("Redo (Ctrl+Y)"))
-                .clicked()
-            {
-                let _ = self.state.redo();
-                ui.close();
-            }
+            self.menu_shortcut(ui, ShortcutCommand::Redo, can_redo);
             ui.separator();
             let has_selection = self.state.selection.is_some();
-            if ui
-                .add_enabled(has_selection, egui::Button::new("Cut (Ctrl+X)"))
-                .clicked()
-            {
-                self.state.cut_selection();
-                ui.close();
-            }
-            if ui.button("Copy (Ctrl+C)").clicked() {
-                self.state.copy_selection();
-                ui.close();
-            }
-            if ui.button("Paste (Ctrl+V)").clicked() {
-                self.state.paste_selection();
-                ui.close();
-            }
-            if ui
-                .add_enabled(has_selection, egui::Button::new("Delete (Del)"))
-                .clicked()
-            {
-                self.state.delete_selection();
-                ui.close();
-            }
+            self.menu_shortcut(ui, ShortcutCommand::Cut, has_selection);
+            self.menu_shortcut(ui, ShortcutCommand::Copy, true);
+            self.menu_shortcut(ui, ShortcutCommand::Paste, true);
+            self.menu_shortcut(ui, ShortcutCommand::DeleteSelection, has_selection);
             if ui
                 .add_enabled(has_selection, egui::Button::new("Crop to Selection"))
                 .clicked()
@@ -704,51 +639,37 @@ impl PaintApp {
                 ui.close();
             }
             ui.separator();
-            if ui.button("Clear Canvas").clicked() {
-                self.state.clear_canvas();
-                ui.close();
-            }
-            if ui.button("Resize...").clicked() {
-                self.state.open_resize_modal();
-                ui.close();
-            }
+            self.menu_command(ui, OmniCommand::ClearCanvas, true);
+            self.menu_command(ui, OmniCommand::ResizeCanvas, true);
             ui.separator();
-            if ui.button("Settings... (Ctrl+,)").clicked() {
-                self.state.open_settings_modal();
-                ui.close();
-            }
+            self.menu_shortcut(ui, ShortcutCommand::OpenSettings, true);
         });
     }
 
     fn ui_image_menu(&mut self, ui: &mut egui::Ui) {
         Self::menu_button(ui, "Image", |ui| {
-            for (label, transform) in [
-                ("Rotate 90° CW", ImageTransform::Rotate90Cw),
-                ("Rotate 90° CCW", ImageTransform::Rotate90Ccw),
-                ("Rotate 180°", ImageTransform::Rotate180),
-            ] {
-                if ui.button(label).clicked() {
+            for entry in &COMMANDS {
+                let OmniCommand::Transform(transform) = entry.command else {
+                    continue;
+                };
+                if ui.button(entry.label).clicked() {
                     self.state.apply_transform(transform);
                     ui.close();
                 }
-            }
-            ui.separator();
-            for (label, transform) in [
-                ("Flip Horizontal", ImageTransform::FlipHorizontal),
-                ("Flip Vertical", ImageTransform::FlipVertical),
-            ] {
-                if ui.button(label).clicked() {
-                    self.state.apply_transform(transform);
-                    ui.close();
+                // One group each for rotations, flips and color operations.
+                if matches!(
+                    transform,
+                    ImageTransform::Rotate180
+                        | ImageTransform::FlipVertical
+                        | ImageTransform::InvertColors
+                ) {
+                    ui.separator();
                 }
             }
-            ui.separator();
-            if ui.button("Invert Colors").clicked() {
-                self.state.apply_transform(ImageTransform::InvertColors);
-                ui.close();
-            }
-            ui.separator();
-            if ui.button("Resize Canvas...").clicked() {
+            if ui
+                .button(command_label(OmniCommand::ResizeCanvas))
+                .clicked()
+            {
                 self.state.open_resize_modal();
                 ui.close();
             }
@@ -757,29 +678,23 @@ impl PaintApp {
 
     fn ui_view_menu(&mut self, ui: &mut egui::Ui) {
         Self::menu_button(ui, "View", |ui| {
-            if ui.button("Zoom In (Ctrl+=)").clicked() {
-                self.state.zoom_in();
-                ui.close();
-            }
-            if ui.button("Zoom Out (Ctrl+-)").clicked() {
-                self.state.zoom_out();
-                ui.close();
-            }
-            if ui.button("Reset Zoom 100% (Ctrl+0)").clicked() {
-                self.state.reset_zoom();
-                ui.close();
+            for command in [
+                ShortcutCommand::ZoomIn,
+                ShortcutCommand::ZoomOut,
+                ShortcutCommand::ResetZoom,
+            ] {
+                self.menu_shortcut(ui, command, true);
             }
             ui.separator();
             let mut show_grid = self.state.show_pixel_grid;
-            if ui.checkbox(&mut show_grid, "Pixel Grid (Ctrl+G)").changed() {
+            let grid = OmniCommand::Shortcut(ShortcutCommand::TogglePixelGrid);
+            if ui.checkbox(&mut show_grid, menu_text(grid)).changed() {
                 self.state.toggle_pixel_grid();
                 ui.close();
             }
             let mut show_timeline = self.state.show_history_timeline;
-            if ui
-                .checkbox(&mut show_timeline, "History Timeline")
-                .changed()
-            {
+            let timeline = menu_text(OmniCommand::ToggleHistoryTimeline);
+            if ui.checkbox(&mut show_timeline, timeline).changed() {
                 self.state.toggle_history_timeline();
                 ui.close();
             }
