@@ -50,6 +50,19 @@ When a group already has an issue carrying its marker authored by an `OWNER`, `M
 - WHEN the group is last seen at `2026-12-16T12:30:00Z` and the sync runs
 - THEN issue `#1` is reopened once, while a last seen before the close leaves it closed
 
+### Requirement: Supported Creator Identity Before Opening Issues
+Before opening a new GitHub issue in non-dry-run mode, `scripts/sentry-issues` SHALL verify the `GH_TOKEN` creator is `github-actions[bot]` (or the Actions `GITHUB_TOKEN` when `GITHUB_ACTIONS=true` and `GET /user` returns HTTP 403) or a user with `admin`, `maintain`, or `write` permission on the repository, and MUST fail without creating issues for custom GitHub App tokens or lower-privileged users.
+
+#### Scenario: Custom GitHub App token outside Actions is rejected before creation
+- GIVEN `scripts/sentry-issues` runs without `GITHUB_ACTIONS=true` using a token where `GET /user` returns HTTP 403 or a custom bot login
+- WHEN an unresolved Sentry group has no trusted tracking issue yet
+- THEN the sync exits `1` with an error explaining supported credentials and creates no GitHub issue
+
+#### Scenario: User token with write permission is allowed and read-only user is rejected
+- GIVEN `GH_TOKEN` resolves via `GET /user` to a login whose repository permission is `write`, `maintain`, or `admin` versus `triage`, `read`, `none`, or lookup failure
+- WHEN `scripts/sentry-issues` would open a new issue
+- THEN the privileged user opens the issue normally, while the lower-privileged or unverifiable user exits `1` without creating an issue
+
 ## Surface Parity
 
 - `internal-only:` sync script (`scripts/sentry-issues`), GitHub Actions workflow (`.github/workflows/sentry-issues.yml`), and offline test suite (`scripts/test-sentry-issues`); exposes no runtime Desktop GUI (`crust-app`), WebAssembly (`wasm32`), CLI (`crust-cli`), OpenAPI (`openapi/crust-api.yaml`), or MCP (`crust-mcp`) behavior.

@@ -10,7 +10,14 @@
 #   SENTRY_PROJECT     Sentry project slug (required)
 #   SENTRY_BASE_URL    https origin of the Sentry instance (default https://sentry.io)
 #   SENTRY_LOOKBACK    sync groups seen within this period (default 24h)
-#   GH_TOKEN           token gh uses; needs issues: write
+#   GH_TOKEN           token gh uses; must be the GitHub Actions workflow
+#                      GITHUB_TOKEN (github-actions[bot]) or a user token for a
+#                      repository OWNER, MEMBER, or COLLABORATOR with
+#                      admin/maintain/write permission and issues: write (plus
+#                      metadata: read for fine-grained tokens). Custom GitHub
+#                      App installation tokens are unsupported and rejected
+#                      before opening new issues, because they create issues
+#                      with author_association NONE and a non-Actions bot login.
 #   SENTRY_CURL_BIN, SENTRY_GH_BIN  replacement binaries for the offline tests
 #
 # Issues are built only from validated identifiers, counts, levels and
@@ -199,6 +206,41 @@ render_body() {
   printf '<!-- sentry-issue: %s -->\n' "$id"
 }
 
+creator_checked=0
+# Reject unsupported creator identities (such as standalone custom GitHub App
+# tokens or non-write users) before opening an issue whose marker future runs
+# would ignore, preventing duplicate issues on every sync.
+ensure_trusted_creator() {
+  [ "$creator_checked" = 0 ] || return 0
+  local login perm err_text
+  if login=$("$gh_bin" api user --jq '.login // empty' 2>"$tmp/gh-user.err"); then
+    if [ "$login" = "github-actions[bot]" ]; then
+      creator_checked=1
+      return 0
+    fi
+    [[ "$login" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] \
+      || die "unsupported GH_TOKEN creator identity '${login:-<empty>}'; use GitHub Actions GITHUB_TOKEN or a repo OWNER/MEMBER/COLLABORATOR token"
+    perm=$("$gh_bin" api "repos/$repo/collaborators/$login/permission" --jq '.permission // empty' 2>/dev/null) \
+      || die "checking repository permission for GH_TOKEN user '$login' failed"
+    case "$perm" in
+      admin | maintain | write)
+        creator_checked=1
+        return 0
+        ;;
+      *)
+        die "unsupported GH_TOKEN creator identity '$login' (permission '${perm:-unknown}'); requires OWNER/MEMBER/COLLABORATOR with write/maintain/admin permission or github-actions[bot]"
+        ;;
+    esac
+  fi
+  err_text=$(cat "$tmp/gh-user.err" 2>/dev/null || true)
+  if [ "${GITHUB_ACTIONS:-}" = true ] \
+    && grep -qE 'Resource not accessible by integration|HTTP 403' <<<"$err_text"; then
+    creator_checked=1
+    return 0
+  fi
+  die "unsupported GH_TOKEN creator identity: cannot verify authenticated user login (use GitHub Actions GITHUB_TOKEN or a repo OWNER/MEMBER/COLLABORATOR token; custom GitHub App tokens are unsupported)"
+}
+
 created=0 updated=0 reopened=0 unchanged=0 skipped=0
 # The groups arrive on fd 3 so no command in the loop can consume them from stdin.
 while IFS=$'\t' read -r -u 3 id short level count first last; do
@@ -215,6 +257,7 @@ while IFS=$'\t' read -r -u 3 id short level count first last; do
   body=$(render_body "$id" "$short" "$level" "$count" "$first" "$last" "$event")
   known=$(jq -cs --arg id "$id" 'map(select(.id == $id)) | sort_by(.number) | first // empty' "$tmp/known.jsonl")
   if [ -z "$known" ]; then
+    [ "$dry_run" = 1 ] || ensure_trusted_creator
     gh_mutate "would open an issue for Sentry group $id" \
       "opening an issue for Sentry group $id failed" \
       issue create --repo "$repo" --title "bug: Sentry error group $short" \

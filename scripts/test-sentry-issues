@@ -53,12 +53,31 @@ store="$state/issues.json"
 sub=$1 action=$2
 shift 2
 if [ "$sub" = api ]; then
-  [ "$action" = --paginate ] || exit 2
-  shift
-  [ "$1" = --jq ] || exit 2
-  [ ! -f "$state/gh-fail" ] || exit 1
-  jq -c "$2" "$store"
-  exit 0
+  if [ "$action" = --paginate ]; then
+    shift
+    [ "$1" = --jq ] || exit 2
+    [ ! -f "$state/gh-fail" ] || exit 1
+    jq -c "$2" "$store"
+    exit 0
+  fi
+  if [ "$action" = user ]; then
+    [ "$1" = --jq ] || exit 2
+    if [ -f "$state/gh-user-err" ]; then
+      cat "$state/gh-user-err" >&2
+      exit 1
+    fi
+    jq -r "$2" "$state/gh-user.json"
+    exit 0
+  fi
+  case "$action" in
+    repos/*/collaborators/*/permission)
+      [ "$1" = --jq ] || exit 2
+      [ ! -f "$state/gh-perm-fail" ] || exit 1
+      jq -r "$2" "$state/gh-perm.json"
+      exit 0
+      ;;
+  esac
+  exit 2
 fi
 [ "$sub" = issue ] || exit 2
 number="" title="" body="" comment="" labels=()
@@ -112,6 +131,8 @@ state=""
 reset() {
   state=$(mktemp -d "$tmpdir/case.XXXXXX")
   printf '[]\n' >"$state/issues.json"
+  printf '{"login":"github-actions[bot]"}\n' >"$state/gh-user.json"
+  printf '{"permission":"admin"}\n' >"$state/gh-perm.json"
   : >"$state/routes.tsv"
   : >"$state/curl.log"
   : >"$state/auth.log"
@@ -147,6 +168,7 @@ latest_event() {
 run_sync() {
   set +e
   output=$(MOCK_STATE_DIR="$state" PATH="$bin_dir:$PATH" \
+    GITHUB_ACTIONS=${GH_ACTIONS-} \
     SENTRY_AUTH_TOKEN=${TOKEN-test-token} SENTRY_ORG=${ORG-crust-org} SENTRY_PROJECT=crust \
     SENTRY_BASE_URL=${BASE-$base} SENTRY_CURL_BIN="$bin_dir/curl" SENTRY_GH_BIN="$bin_dir/gh" \
     "$sync" --repo LesserLasagna/Crust "$@" 2>&1)
@@ -317,6 +339,71 @@ for spec in \
   check "trusted $assoc/$login marker updates issue #1" test "$(cat "$state/gh.log")" = 'edit 1'
   check "trusted $assoc/$login marker opens no duplicate" test "$(issue_count)" -eq 1
 done
+
+# --- unsupported creator identities are rejected before creating issues
+reset
+route "$list_url" "[$(group 404 1 2026-12-16T09:00:00Z)]"
+latest_event 404
+printf 'gh: Resource not accessible by integration (HTTP 403)\n' >"$state/gh-user-err"
+run_sync
+check 'custom app token outside Actions exits 1' test "$status" -eq 1
+check 'custom app token outside Actions creates no issue' test "$(issue_count)" -eq 0
+check 'custom app token error explains unsupported creator' grep -qF 'unsupported GH_TOKEN creator identity' <<<"$output"
+
+reset
+route "$list_url" "[$(group 404 1 2026-12-16T09:00:00Z)]"
+latest_event 404
+printf '{"login":"my-sentry-app[bot]"}\n' >"$state/gh-user.json"
+run_sync
+check 'custom bot login exits 1' test "$status" -eq 1
+check 'custom bot login creates no issue' test "$(issue_count)" -eq 0
+
+reset
+route "$list_url" "[$(group 404 1 2026-12-16T09:00:00Z)]"
+latest_event 404
+printf 'gh: Internal Server Error (HTTP 500)\n' >"$state/gh-user-err"
+GH_ACTIONS=true run_sync
+check 'transient user lookup HTTP 500 in Actions exits 1' test "$status" -eq 1
+check 'transient user lookup HTTP 500 creates no issue' test "$(issue_count)" -eq 0
+
+reset
+route "$list_url" "[$(group 404 1 2026-12-16T09:00:00Z)]"
+latest_event 404
+printf 'gh: Resource not accessible by integration (HTTP 403)\n' >"$state/gh-user-err"
+GH_ACTIONS=true run_sync
+check 'Actions GITHUB_TOKEN 403 is accepted' test "$status" -eq 0
+check 'Actions GITHUB_TOKEN opens one issue' test "$(issue_count)" -eq 1
+
+for perm in write maintain admin; do
+  reset
+  route "$list_url" "[$(group 405 1 2026-12-16T09:00:00Z)]"
+  latest_event 405
+  printf '{"login":"maintainer"}\n' >"$state/gh-user.json"
+  printf '{"permission":"%s"}\n' "$perm" >"$state/gh-perm.json"
+  run_sync
+  check "user token with $perm permission exits 0" test "$status" -eq 0
+  check "user token with $perm permission opens one issue" test "$(issue_count)" -eq 1
+done
+
+for perm in triage read none; do
+  reset
+  route "$list_url" "[$(group 406 1 2026-12-16T09:00:00Z)]"
+  latest_event 406
+  printf '{"login":"outsider"}\n' >"$state/gh-user.json"
+  printf '{"permission":"%s"}\n' "$perm" >"$state/gh-perm.json"
+  run_sync
+  check "user token with $perm permission exits 1" test "$status" -eq 1
+  check "user token with $perm permission creates no issue" test "$(issue_count)" -eq 0
+done
+
+reset
+route "$list_url" "[$(group 406 1 2026-12-16T09:00:00Z)]"
+latest_event 406
+printf '{"login":"maintainer"}\n' >"$state/gh-user.json"
+touch "$state/gh-perm-fail"
+run_sync
+check 'permission lookup failure exits 1' test "$status" -eq 1
+check 'permission lookup failure creates no issue' test "$(issue_count)" -eq 0
 
 # --- invalid fields are replaced, groups without an id are skipped, a failed
 #     latest-event lookup falls back to the latest-event page
