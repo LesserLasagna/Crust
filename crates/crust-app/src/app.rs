@@ -112,8 +112,6 @@ pub struct PaintApp {
     canvas_rect: Option<egui::Rect>,
     /// Identity of the text entry the `Place Text` overlay showed last frame.
     text_overlay_entry_id: Option<u64>,
-    /// Whether a modal or the Omni Bar covered the `Place Text` overlay last frame.
-    text_overlay_covered: bool,
     /// Measured screen rectangle of the `Place Text` overlay window from the latest frame.
     text_overlay_rect: Option<egui::Rect>,
     /// Receiver for explicit desktop `Help -> Check for Updates...` worker results.
@@ -147,7 +145,6 @@ impl Default for PaintApp {
             last_modal_kind: OpenModalKind::None,
             canvas_rect: None,
             text_overlay_entry_id: None,
-            text_overlay_covered: false,
             text_overlay_rect: None,
             #[cfg(not(target_arch = "wasm32"))]
             update_rx: None,
@@ -323,7 +320,7 @@ impl PaintApp {
 
     /// Whether `Enter` was freshly pressed (not an auto-repeat of a held key), so
     /// the press that confirmed one overlay cannot also confirm the next.
-    pub(super) fn fresh_enter_pressed(i: &egui::InputState) -> bool {
+    fn fresh_enter_pressed(i: &egui::InputState) -> bool {
         Self::key_down_event(i, egui::Key::Enter, |_| true)
     }
 

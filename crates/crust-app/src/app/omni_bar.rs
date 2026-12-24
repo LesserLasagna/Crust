@@ -7,7 +7,7 @@ use super::chrome::mono;
 use crate::state::{ActiveModal, CommandEntry, OmniCommand, ShortcutCommand, omni_matches};
 use crate::theme;
 
-/// Width reserved at the right of each row for its shortcut hint.
+/// Least width reserved at the right of each row for its shortcut hint.
 const HINT_COLUMN_WIDTH: f32 = 96.0;
 /// Space between a row title and the text of its shortcut hint.
 const HINT_PADDING: f32 = 8.0;
@@ -31,20 +31,31 @@ fn command_row(
                 theme::TEXT_SECONDARY,
             )
         };
+        // The hint column grows for a hint wider than the default, so the text
+        // always sits inside the row's click target.
+        let galley = ui.painter().layout_no_wrap(
+            entry.hint.to_owned(),
+            egui::FontId::monospace(10.5),
+            theme::STEEL,
+        );
+        let hint_width = (galley.size().x + HINT_PADDING + HINT_PADDING).max(HINT_COLUMN_WIDTH);
         let button = egui::Button::new(egui::RichText::new(entry.title()).color(text))
             .fill(fill)
             .stroke(egui::Stroke::new(theme::HAIRLINE_WIDTH, stroke))
             .corner_radius(theme::RADIUS_FRAME)
-            .min_size(egui::vec2((width - HINT_COLUMN_WIDTH).max(120.0), 0.0));
+            .min_size(egui::vec2((width - hint_width).max(120.0), 0.0));
         let response = ui.add(button);
-        let hint_size = egui::vec2(ui.available_width(), response.rect.height());
+        let hint_size = egui::vec2(ui.available_width().max(hint_width), response.rect.height());
         let (rect, hint) = ui.allocate_exact_size(hint_size, egui::Sense::click());
-        hint.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, entry.hint));
-        ui.painter().text(
-            rect.left_center() + egui::vec2(HINT_PADDING, 0.0),
-            egui::Align2::LEFT_CENTER,
-            entry.hint,
-            egui::FontId::monospace(10.5),
+        if !entry.hint.is_empty() {
+            hint.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, entry.hint));
+        }
+        ui.painter().galley(
+            egui::pos2(
+                rect.left() + HINT_PADDING,
+                rect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
             theme::STEEL,
         );
         response | hint
