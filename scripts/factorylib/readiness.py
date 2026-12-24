@@ -402,20 +402,52 @@ def online(report, contract):
             raise ValueError("gate PR trigger missing")
         return "Required workflows active and remote main PR/review triggers cover new heads."
 
-    def reviews():
-        prs = forge.read("pr", "list", "--repo", contract["repository"], "--state", "all",
-                         "--limit", "10", "--json", "number,headRefOid,baseRefName,baseRefOid")
-        for pr in prs:
-            comments = forge.api(f"issues/{pr['number']}/comments?per_page=100")
-            if len(comments) >= 100:
-                continue
-            try:
-                run_id = completed_review(forge, comments, pr["headRefOid"], pr["number"],
-                                               pr["baseRefName"], pr["baseRefOid"])
-                return f"Actual trusted code/security review: https://github.com/{contract['repository']}/actions/runs/{run_id}"
-            except ValueError:
-                continue
-        raise ValueError("recent review evidence unavailable")
+    def check_review_evidence():
+        remediation = "Verify a real current-head code/security completion, not a skipped green job."
+        try:
+            prs = forge.read(
+                "pr", "list", "--repo", contract["repository"], "--state", "open",
+                "--limit", "10", "--json",
+                "number,state,isDraft,isCrossRepository,author,headRefOid,baseRefName,baseRefOid",
+            )
+            dependabot = {"app/dependabot", "dependabot", "dependabot[bot]"}
+            open_reviewable = [
+                pr for pr in prs
+                if pr.get("state", "OPEN") == "OPEN"
+                and pr.get("baseRefName") == "main"
+                and pr.get("isDraft") is not True
+                and pr.get("isCrossRepository") is not True
+                and (pr.get("author") or {}).get("login") not in dependabot
+            ]
+            for pr in open_reviewable:
+                try:
+                    comments = forge.api(f"issues/{pr['number']}/comments?per_page=100")
+                    if len(comments) >= 100:
+                        continue
+                    run_id = completed_review(forge, comments, pr["headRefOid"], pr["number"],
+                                              "main", pr["baseRefOid"], require_resolved=False)
+                    report.add(
+                        "review-evidence", "passed",
+                        f"Actual trusted code/security review: https://github.com/{contract['repository']}/actions/runs/{run_id}",
+                    )
+                    return
+                except ValueError:
+                    continue
+            if open_reviewable or len(prs) >= 10:
+                report.add("review-evidence", "blocked", "recent review evidence unavailable", remediation)
+                return
+            # GitHub clears run.pull_requests once a PR closes or merges, so strict run-to-PR
+            # provenance is unavailable when no open same-repo PR targeting main exists.
+            report.add(
+                "review-evidence", "not-run",
+                "No open reviewable PR targeting main has GitHub run.pull_requests provenance "
+                "(GitHub clears run.pull_requests after merge); delivery enforces strict "
+                "current-head review evidence on the open PR before merge.",
+                "Open a non-draft same-repo PR targeting main to verify review-evidence directly.",
+                required=False,
+            )
+        except Exception as exc:
+            report.add("review-evidence", "blocked", str(exc), remediation)
 
     def key_presence():
         secrets = forge.api("actions/secrets")["secrets"]
@@ -430,7 +462,7 @@ def online(report, contract):
     check("atomic-merge-destination", atomic_destination,
           "Grant the controller identity an always-bypass on every active ruleset and classic protection rule restricting main updates.")
     check("workflow-triggers", workflows, "Enable required workflows and ensure review runs on synchronize.")
-    check("review-evidence", reviews, "Verify a real current-head code/security completion, not a skipped green job.")
+    check_review_evidence()
     check("key-presence", key_presence, "Configure the Factory key using the protected secret UI.")
 
 
