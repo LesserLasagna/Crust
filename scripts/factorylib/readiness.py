@@ -16,7 +16,7 @@ from .forge import completed_review, Forge
 from .protection import (NON_BLOCKING_PUSH_RULES, classic_blocks_beyond_push_allowlist,
                          classic_blocks_direct_push, classic_protection_selection,
                          main_classic_rules, required_checks, validated_connection)
-from .quality import (SECRETS, orphaned_factory_volumes,
+from .quality import (SECRETS, local_docker_cmd, local_docker_env, orphaned_factory_volumes,
                       remove_owned_build, remove_owned_containers, volume_names)
 from .worker import ROOT
 
@@ -198,7 +198,7 @@ def inference_isolation(report, contract, budget, env, trusted_image):
 
 
 def sandbox(droid, *extra, name=None):
-    argv = [os.environ.get("FACTORY_DOCKER_BIN", "docker"), "run", "--rm", "--pull", "never"]
+    argv = local_docker_cmd(os.environ.get("FACTORY_DOCKER_BIN", "docker"), "run", "--rm", "--pull", "never")
     if name:
         argv += ["--name", name]
     return argv + [
@@ -215,20 +215,21 @@ def droid_in_image(report, contract, budget, env):
                    "Resolve the manifest and command blockers first.")
         return
     owner = uuid.uuid4().hex
+    clean_env = local_docker_env(env)
     argv = sandbox(droid, "--network", "none", "--env", "HOME=/tmp",
                    "--label", f"crust.factory.run={owner}",
                    name=f"crust-factory-droid-probe-{owner}") + [
         "--entrypoint", "/opt/droid", contract["image"], "--version"]
     passed = False
     try:
-        code, _ = run(argv, timeout=60, budget=budget, env=env)
+        code, _ = run(argv, timeout=60, budget=budget, env=clean_env)
         passed = code == 0
     except (OSError, ValueError, subprocess.TimeoutExpired):
         passed = False
     finally:
         # Killing the Docker client on timeout or cancellation leaves the daemon-owned container running.
         try:
-            remove_owned_containers(os.environ.get("FACTORY_DOCKER_BIN", "docker"), owner, env=env)
+            remove_owned_containers(os.environ.get("FACTORY_DOCKER_BIN", "docker"), owner, env=clean_env)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             passed = False
     report.add("droid-in-image", "passed" if passed else "blocked",
@@ -456,8 +457,9 @@ def key_smoke(report, contract):
         "--entrypoint", "/bin/sh", contract["image"], "-c",
         'mkdir -m 700 "$HOME" && cd "$HOME" && exec /opt/droid exec -o json '
         '"Do not use tools or change anything. Reply exactly FACTORY_KEY_OK."']
+    clean_env = local_docker_env()
     try:
-        code, output = run(argv, timeout=120)
+        code, output = run(argv, env=clean_env, timeout=120)
         lines = [line for line in output.splitlines() if line.startswith("{")]
         result = json.loads(lines[-1]) if lines else {}
         passed = (code == 0 and result.get("is_error") is False
@@ -467,7 +469,7 @@ def key_smoke(report, contract):
     finally:
         # Killing the Docker client on timeout leaves the daemon-owned container running.
         try:
-            cleanup, _ = run([docker, "rm", "--force", container], timeout=15)
+            cleanup, _ = run(local_docker_cmd(docker, "rm", "--force", container), env=clean_env, timeout=15)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             cleanup = 1
     if cleanup:

@@ -403,7 +403,7 @@ class InferenceBroker:
         errors = []
         if self._container_attempted:
             try:
-                remove_owned_containers(self.docker, self.owner, env=self.env)
+                remove_owned_containers(self.docker, self.owner, env=self.env, local=False)
                 self._container_attempted = False
             except (ValueError, OSError, subprocess.TimeoutExpired) as err:
                 errors.append(str(err))

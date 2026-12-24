@@ -3,7 +3,7 @@
 # OpenSpec image (`OPENSPEC_IMAGE`) mounted on the repository root.
 set -euo pipefail
 top=$(cd "$(dirname "$0")/.." && pwd)
-image=${OPENSPEC_IMAGE:-pictcaster-openspec:3645c5561a27}
+image=${OPENSPEC_IMAGE-pictcaster-openspec:3645c5561a27}
 case "$image" in
   -* | "")
     printf 'openspec: invalid OPENSPEC_IMAGE: %s\n' "$image" >&2

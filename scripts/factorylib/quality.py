@@ -34,6 +34,18 @@ OWNER_HEX_PATTERN = r"[0-9a-f]{32}"
 FACTORY_VOLUME_PATTERN = re.compile(
     rf"{re.escape(FACTORY_VOLUME_PREFIX)}-(?:{'|'.join(FACTORY_VOLUME_KINDS)})-({OWNER_HEX_PATTERN})"
 )
+LOCAL_DOCKER_STRIP_ENV = ("DOCKER_HOST", "COMPOSE_FILE", "COMPOSE_PROFILES", "COMPOSE_PROJECT_NAME")
+
+
+def local_docker_cmd(docker, *args):
+    """Build a Docker CLI invocation pinned to the local default context."""
+    return [docker, "--context", "default", *args]
+
+
+def local_docker_env(env=None):
+    """Strip variables that redirect Docker or Compose away from the local default daemon."""
+    source = os.environ if env is None else env
+    return {key: value for key, value in source.items() if key not in LOCAL_DOCKER_STRIP_ENV}
 
 
 def volume_names(owner):
@@ -57,9 +69,10 @@ def validate_volume_selection(owners=None, volumes=None):
 def _discover_orphaned_volumes(docker, budget=None, env=None, owners=None, volumes=None):
     """Return (sorted local orphan names, set of non-local/Swarm volume names)."""
     owner_set, volume_set = validate_volume_selection(owners=owners, volumes=volumes)
+    clean_env = local_docker_env(env)
     code, output = run(
-        [docker, "volume", "ls", "--format", "{{json .}}"],
-        timeout=30, budget=budget, env=env,
+        local_docker_cmd(docker, "volume", "ls", "--format", "{{json .}}"),
+        timeout=30, budget=budget, env=clean_env,
     )
     if code:
         raise ValueError("factory cache volume listing failed")
@@ -90,8 +103,8 @@ def _discover_orphaned_volumes(docker, budget=None, env=None, owners=None, volum
         candidates.add(name)
     orphans = []
     for name in sorted(candidates):
-        code, users = run([docker, "ps", "--all", "--quiet", "--filter", f"volume={name}"],
-                          timeout=30, budget=budget, env=env)
+        code, users = run(local_docker_cmd(docker, "ps", "--all", "--quiet", "--filter", f"volume={name}"),
+                          timeout=30, budget=budget, env=clean_env)
         if code:
             raise ValueError(f"cannot verify usage of factory cache volume {name}")
         if not users.split():
@@ -107,7 +120,8 @@ def orphaned_factory_volumes(docker, budget=None, env=None, owners=None, volumes
 
 def remove_orphaned_volumes(docker, env=None, owners=None, volumes=None):
     """Remove selected unused local per-run factory cache volumes; return (removed, failed)."""
-    orphans, swarm_names = _discover_orphaned_volumes(docker, env=env, owners=owners, volumes=volumes)
+    clean_env = local_docker_env(env)
+    orphans, swarm_names = _discover_orphaned_volumes(docker, env=clean_env, owners=owners, volumes=volumes)
     removed = []
     failed = []
     for name in orphans:
@@ -117,7 +131,7 @@ def remove_orphaned_volumes(docker, env=None, owners=None, volumes=None):
             failed.append(name)
             continue
         # Omit --force so Docker keeps in-use protection.
-        code, _ = run([docker, "volume", "rm", name], timeout=60, env=env)
+        code, _ = run(local_docker_cmd(docker, "volume", "rm", name), timeout=60, env=clean_env)
         if code == 0:
             removed.append(name)
         else:
@@ -130,6 +144,7 @@ def release_abandoned_fetch_leases(docker, owners, env=None):
     owner_set, _ = validate_volume_selection(owners=owners)
     if not owner_set:
         raise ValueError("abandoned fetch-lease recovery requires at least one --owner")
+    clean_env = local_docker_env(env)
     released = []
     failed = []
     for owner in sorted(owner_set):
@@ -137,11 +152,13 @@ def release_abandoned_fetch_leases(docker, owners, env=None):
         seen_ids = set()
         for status in ("exited", "dead"):
             code, output = run(
-                [docker, "ps", "--all", "--no-trunc",
-                 "--filter", f"label=crust.factory.run={owner}",
-                 "--filter", f"status={status}",
-                 "--format", "{{.ID}}\t{{.Names}}"],
-                timeout=30, env=env,
+                local_docker_cmd(
+                    docker, "ps", "--all", "--no-trunc",
+                    "--filter", f"label=crust.factory.run={owner}",
+                    "--filter", f"status={status}",
+                    "--format", "{{.ID}}\t{{.Names}}",
+                ),
+                timeout=30, env=clean_env,
             )
             if code:
                 raise ValueError(f"cannot inspect abandoned fetch leases for owner {owner}")
@@ -162,7 +179,7 @@ def release_abandoned_fetch_leases(docker, owners, env=None):
                     continue
                 seen_ids.add(cid)
                 # Omit --force so Docker never kills a running container.
-                rm_code, _ = run([docker, "rm", cid], timeout=30, env=env)
+                rm_code, _ = run(local_docker_cmd(docker, "rm", cid), timeout=30, env=clean_env)
                 if rm_code == 0:
                     released.append(cname)
                 else:
@@ -189,11 +206,13 @@ def reconcile_owned_resources(owner, list_resources, remove_resources, *,
         raise ValueError(remaining_error)
 
 
-def remove_owned_containers(docker, owner, env=None):
+def remove_owned_containers(docker, owner, env=None, *, local=True):
+    cmd = local_docker_cmd if local else (lambda exe, *args: [exe, *args])
+    clean_env = local_docker_env(env) if local else env
     reconcile_owned_resources(
         owner,
-        lambda label: run([docker, "ps", "--all", "--quiet", "--filter", label], env=env, timeout=15),
-        lambda ids: run([docker, "rm", "--force", *ids], env=env, timeout=15)[0] != 0,
+        lambda label: run(cmd(docker, "ps", "--all", "--quiet", "--filter", label), env=clean_env, timeout=15),
+        lambda ids: run(cmd(docker, "rm", "--force", *ids), env=clean_env, timeout=15)[0] != 0,
         invalid_owner_error="invalid owned-container cleanup identity",
         readback_error="owned build-container cleanup readback failed",
         remove_error="owned build-container cleanup failed",
@@ -202,9 +221,10 @@ def remove_owned_containers(docker, owner, env=None):
 
 
 def remove_owned_build(docker, owner, env=None):
-    remove_owned_containers(docker, owner, env=env)
-    code, _ = run([docker, "volume", "rm", "--force", *volume_names(owner)],
-                  env=env, timeout=60)
+    clean_env = local_docker_env(env)
+    remove_owned_containers(docker, owner, env=clean_env, local=True)
+    code, _ = run(local_docker_cmd(docker, "volume", "rm", "--force", *volume_names(owner)),
+                  env=clean_env, timeout=60)
     if code:
         raise ValueError("per-run build volume cleanup failed")
 

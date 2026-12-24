@@ -120,7 +120,7 @@ def verify_done(tree, repository, issue, slug, execute=None):
         finally:
             if owned and backend.exists() and backend.read_text().strip() == "docker":
                 try:
-                    remove_owned_containers(env.get("FACTORY_DOCKER_BIN", "docker"), owner, env=env)
+                    remove_owned_containers(env.get("FACTORY_DOCKER_BIN", "docker"), owner, env=env, local=False)
                 except (OSError, ValueError, TimeoutExpired) as error:
                     if failure:
                         failure.add_note(f"validation cleanup also failed: {error}")
