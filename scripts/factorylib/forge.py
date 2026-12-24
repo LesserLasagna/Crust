@@ -76,11 +76,12 @@ class Forge:
         return json.loads(body), set(scopes.group(1).strip().split(", ")) if scopes else set()
 
 
-def resolved_findings(findings):
+def valid_findings(findings, *, require_resolved=True):
     if not isinstance(findings, list):
         return False
+    allowed_states = ("resolved", "dismissed") if require_resolved else ("open", "resolved", "dismissed")
     for entry in findings:
-        if not isinstance(entry, dict) or entry.get("state") not in ("resolved", "dismissed"):
+        if not isinstance(entry, dict) or entry.get("state") not in allowed_states:
             return False
         finding = entry.get("finding")
         if finding is not None:
@@ -106,7 +107,13 @@ def resolved_findings(findings):
     return True
 
 
-def completed_review(forge, comments, head, pr_number, base_ref, base_sha):
+def resolved_findings(findings):
+    return valid_findings(findings, require_resolved=True)
+
+
+def completed_review(forge, comments, head, pr_number, base_ref, base_sha, *, require_resolved=True):
+    security_pattern = (r"security review:\s*no findings\." if require_resolved
+                        else r"security review:\s*(?:no findings\.|[1-9][0-9]*\s+(?:open\s+|security\s+)?findings?\b)")
     for comment in comments:
         if comment.get("user", {}).get("login") not in ("github-actions[bot]", "factory-droid[bot]"):
             continue
@@ -119,9 +126,9 @@ def completed_review(forge, comments, head, pr_number, base_ref, base_sha):
         if (not isinstance(value, dict) or value.get("head") != head
                 or value.get("securityReviewedHead") != head
                 or value.get("securityReviewedBase") != base_sha
-                or not resolved_findings(value.get("findings"))):
+                or not valid_findings(value.get("findings"), require_resolved=require_resolved)):
             continue
-        if not re.search(r"security review:\s*no findings\.", body, re.I):
+        if not re.search(security_pattern, body, re.I):
             continue
         run = forge.api(f"actions/runs/{marker[2]}")
         if (run.get("status") == "completed" and run.get("conclusion") == "success"
