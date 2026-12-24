@@ -449,6 +449,21 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - WHEN `Escape` is pressed or the pointer clicks outside the Omni Bar
 - THEN the Omni Bar closes without executing a command and leaves the canvas, history, tool, selection, any open `Place Text` draft (inert behind the Omni Bar), any deferred document action, and preferences unchanged
 
+#### Scenario: A held Enter runs one command and commits nothing else
+- GIVEN an open Omni Bar over an open `Place Text` draft or a floating selection
+- WHEN `Enter` is pressed and held so the key auto-repeats after the highlighted command ran
+- THEN the command runs once, the auto-repeats neither place the text nor commit the floating selection, and a fresh `Enter` press does
+
+#### Scenario: Focus returns to the Place Text draft
+- GIVEN an open `Place Text` draft behind the Omni Bar or a modal
+- WHEN the Omni Bar or modal closes and the draft is still open
+- THEN the `Text:` field has keyboard focus again and typing continues in the draft
+
+#### Scenario: Only unmodified arrows navigate and the whole row is clickable
+- GIVEN an open Omni Bar with several matching commands
+- WHEN `Shift` or `Alt` is held with `Up` / `Down`, several unmodified arrows arrive in one frame, or a row's shortcut hint is clicked
+- THEN modified arrows leave the highlight unchanged, unmodified arrows move it by their net count after any typing of that frame, and a click anywhere across the row from its title to its hint runs that command
+
 #### Scenario: The command index covers tools, file, edit, view, transforms, and Settings
 - GIVEN an open Omni Bar with an empty query
 - WHEN the command list is inspected

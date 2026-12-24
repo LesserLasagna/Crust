@@ -403,7 +403,8 @@ impl PaintApp {
         }
         if ctrl {
             None
-        } else if i.key_pressed(egui::Key::Enter) {
+        } else if Self::fresh_enter_pressed(i) {
+            // A held Enter that ran an Omni Bar command must not also commit.
             Some(ShortcutCommand::ConfirmSelection)
         } else if i.key_pressed(egui::Key::OpenBracket) {
             Some(ShortcutCommand::DecreaseBrushSize)
