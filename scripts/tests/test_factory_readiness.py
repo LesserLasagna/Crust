@@ -1505,6 +1505,47 @@ trap _test_inject_startup_sigterm DEBUG
                 checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(checks["atomic-merge-destination"]["state"], "blocked")
+        # GitHub empties run.pull_requests after a PR merges and its branch is deleted:
+        # readiness accepts merged-to-main PRs when state.base and run.head_branch match,
+        # while still rejecting open PRs, non-main bases, and mismatched receipts or run metadata.
+        merged_state = json.dumps({"head": head, "base": base_sha, "securityReviewedHead": head,
+                                   "securityReviewedBase": base_sha, "findings": []})
+        merged_body = (f"<!-- droid-review-summary:v1 -->\n"
+                       f"<!-- droid-review-state:v1 {merged_state} -->\n"
+                       f"Security review: no findings.\n"
+                       f"<!-- droid-review-completed:v1 head={head} run=7 attempt=1 -->")
+        merged_ok = json.loads(json.dumps(baseline))
+        merged_ok["pulls"] = [{"number": 40, "state": "MERGED", "headRefName": "feat/ok",
+                               "headRefOid": head, "baseRefName": "main", "baseRefOid": base_sha}]
+        merged_ok["repos/LesserLasagna/Crust/issues/40/comments?per_page=100"] = [
+            {"user": {"login": "github-actions[bot]"}, "body": merged_body}]
+        merged_ok["repos/LesserLasagna/Crust/actions/runs/7"] = {
+            **baseline["repos/LesserLasagna/Crust/actions/runs/7"],
+            "head_branch": "feat/ok", "pull_requests": []}
+        response_path.write_text(json.dumps(merged_ok))
+        result = self.readiness("--online")
+        checks = self.assert_ready(result)
+        self.assertEqual(checks["review-evidence"]["state"], "passed")
+        for label, mutate in (
+            ("open-pr-empty-prs", lambda d: d["pulls"][0].__setitem__("state", "OPEN")),
+            ("non-main-merged-empty-prs", lambda d: d["pulls"][0].__setitem__("baseRefName", "release")),
+            ("wrong-head-branch", lambda d: d["repos/LesserLasagna/Crust/actions/runs/7"].__setitem__(
+                "head_branch", "feat/other")),
+            ("missing-state-base", lambda d: d["repos/LesserLasagna/Crust/issues/40/comments?per_page=100"][0].__setitem__(
+                "body", body)),
+            ("wrong-state-base", lambda d: d["repos/LesserLasagna/Crust/issues/40/comments?per_page=100"][0].__setitem__(
+                "body", merged_body.replace(f'"base": "{base_sha}"', '"base": "' + "0" * 40 + '"'))),
+            ("non-empty-mismatched-prs", lambda d: d["repos/LesserLasagna/Crust/actions/runs/7"].__setitem__(
+                "pull_requests", [{"number": 40, "base": {"ref": "release", "sha": base_sha}}])),
+        ):
+            with self.subTest(merged_review=label):
+                case = json.loads(json.dumps(merged_ok))
+                mutate(case)
+                response_path.write_text(json.dumps(case))
+                result = self.readiness("--online")
+                checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(checks["review-evidence"]["state"], "blocked")
 
 
     def blocks_candidate_preflight_launcher_and_scrubs_credentials_after_manifest_failure(self):

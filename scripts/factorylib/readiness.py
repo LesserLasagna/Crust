@@ -404,14 +404,17 @@ def online(report, contract):
 
     def reviews():
         prs = forge.read("pr", "list", "--repo", contract["repository"], "--state", "all",
-                         "--limit", "10", "--json", "number,headRefOid,baseRefName,baseRefOid")
+                         "--limit", "10", "--json", "number,state,headRefName,headRefOid,baseRefName,baseRefOid")
         for pr in prs:
             comments = forge.api(f"issues/{pr['number']}/comments?per_page=100")
             if len(comments) >= 100:
                 continue
             try:
+                allow_merged = pr.get("state") == "MERGED" and pr.get("baseRefName") == "main"
                 run_id = completed_review(forge, comments, pr["headRefOid"], pr["number"],
-                                               pr["baseRefName"], pr["baseRefOid"])
+                                          pr["baseRefName"], pr["baseRefOid"],
+                                          allow_merged_empty_prs=allow_merged,
+                                          head_ref=pr.get("headRefName"))
                 return f"Actual trusted code/security review: https://github.com/{contract['repository']}/actions/runs/{run_id}"
             except ValueError:
                 continue

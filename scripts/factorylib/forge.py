@@ -106,7 +106,8 @@ def resolved_findings(findings):
     return True
 
 
-def completed_review(forge, comments, head, pr_number, base_ref, base_sha):
+def completed_review(forge, comments, head, pr_number, base_ref, base_sha,
+                     *, allow_merged_empty_prs=False, head_ref=None):
     for comment in comments:
         if comment.get("user", {}).get("login") not in ("github-actions[bot]", "factory-droid[bot]"):
             continue
@@ -128,12 +129,21 @@ def completed_review(forge, comments, head, pr_number, base_ref, base_sha):
                 and run.get("event") == "pull_request" and run.get("head_sha") == head
                 and run.get("path") == ".github/workflows/droid-review.yml"
                 and run.get("run_attempt") == int(marker[3])):
-            if (not isinstance(base_ref, str) or not base_ref
-                    or not re.fullmatch(r"[a-f0-9]{40}", base_sha)
-                    or not any(pr.get("number") == pr_number
-                               and pr.get("base", {}).get("ref") == base_ref
-                               and pr.get("base", {}).get("sha") == base_sha
-                               for pr in run.get("pull_requests", []))):
+            if not isinstance(base_ref, str) or not base_ref or not isinstance(base_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", base_sha):
+                continue
+            run_prs = run.get("pull_requests")
+            if isinstance(run_prs, list) and run_prs:
+                if not any(pr.get("number") == pr_number
+                           and pr.get("base", {}).get("ref") == base_ref
+                           and pr.get("base", {}).get("sha") == base_sha
+                           for pr in run_prs):
+                    continue
+            # GitHub empties run.pull_requests after a PR merges and its branch is deleted;
+            # readiness may accept that only for merged-to-main PRs with base and head_branch bound.
+            elif not (allow_merged_empty_prs and isinstance(run_prs, list) and len(run_prs) == 0
+                      and value.get("base") == base_sha
+                      and isinstance(head_ref, str) and head_ref
+                      and run.get("head_branch") == head_ref):
                 continue
             # A head that edits the review workflow could attest to its own review.
             workflow = ".github/workflows/droid-review.yml"

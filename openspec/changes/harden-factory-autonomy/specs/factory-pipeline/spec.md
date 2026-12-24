@@ -133,6 +133,11 @@ Before merging a delivery or metadata PR, the controller SHALL require a complet
 - WHEN `completed_review` validates the summary
 - THEN the review passes while missing/legacy or conflicting `securityReviewedBase`, conflicting nested states, or mismatched/conflicting nested severities (`finding.severity` vs `finding.sev`) remain rejected
 
+#### Scenario: Online readiness accepts merged-to-main PR review receipts after GitHub clears `run.pull_requests`
+- GIVEN a `MERGED` pull request into `main` whose GitHub Actions run has `pull_requests: []` because GitHub emptied the association after merge and branch deletion, while the bot-authored review summary records matching `head`, `base`, `securityReviewedHead`, and `securityReviewedBase` and the completed `droid-review.yml` run matches `head_sha` and `head_branch`
+- WHEN `factory-readiness --online` checks `review-evidence`
+- THEN `review-evidence` passes for that merged PR, whereas open PRs, delivery checks (`allow_merged_empty_prs=False`), merged PRs targeting non-`main`, non-empty mismatched `run.pull_requests`, or receipts with missing/mismatched `base` or `head_branch` remain rejected
+
 #### Scenario: Base-bound security cache reuse and fail-closed live base verification
 - GIVEN a prior review state on a pull request
 - WHEN automatic code/security review evaluates cache reuse (`hasExistingSecurityReview`) or incremental planning (`prepareReviewLifecycle`)
