@@ -38,12 +38,12 @@ Defines pure-Rust PNG encoding, decoding, dimension safety guards, pixel format 
 - THEN it returns `Err(IoError::InvalidDimensions(CanvasError::DimensionsOverflow { .. }))` without allocating a frame buffer
 
 ### Requirement: Bounded File Read on PNG Load
-`Canvas::load_png` SHALL enforce `MAX_PNG_FILE_BYTES` (`64 MiB`) before and during reads by rejecting oversized regular files via metadata and capping reads with `Read::take(limit + 1)` instead of an unbounded `std::fs::read`.
+`Canvas::load_png` SHALL enforce `MAX_PNG_FILE_BYTES` (`64 MiB`) via `read_limited_bytes` (shared with `crust-app` clipboard reads), rejecting oversized regular files via metadata, reserving the regular-file metadata size hint, and probing EOF on a stack sentinel so capacity never doubles past the limit; `Canvas::save_png` SHALL reject encoded outputs exceeding `MAX_PNG_FILE_BYTES` before opening or truncating `path`.
 
 #### Scenario: Reject oversized PNG file before full read
 - GIVEN a PNG file on disk larger than `MAX_PNG_FILE_BYTES` (`64 MiB`) or a stream exceeding the byte cap
-- WHEN `Canvas::load_png(path)` reads the input
-- THEN it returns `Err(IoError::Io(_))` with `ErrorKind::InvalidData` and a descriptive message without reading past the cap
+- WHEN `Canvas::load_png(path)` or `read_limited_bytes` reads the input
+- THEN it returns `Err(IoError::Io(_))` / `Err(ErrorKind::InvalidData)` without reading past `limit + 1` or doubling buffer capacity at the exact limit
 
 #### Scenario: Load valid PNG file within budgets
 - GIVEN a valid PNG file within `MAX_PNG_FILE_BYTES` and `MAX_CANVAS_RGBA_BYTES`

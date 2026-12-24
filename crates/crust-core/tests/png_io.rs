@@ -7,8 +7,10 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crust_core::io::{MAX_CANVAS_RGBA_BYTES, MAX_PNG_FILE_BYTES};
-use crust_core::{Canvas, CanvasError, Color, History, IoError, Point, StrokeStyle};
+use crust_core::{
+    Canvas, CanvasError, Color, History, IoError, MAX_CANVAS_RGBA_BYTES, MAX_PNG_FILE_BYTES, Point,
+    StrokeStyle,
+};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -219,4 +221,54 @@ fn oversized_png_file_and_rgba_budget_are_rejected_cleanly() {
             height: 4096
         })
     ));
+}
+
+#[test]
+fn creation_resize_save_and_reopen_share_the_rgba_budget() {
+    assert!(matches!(
+        Canvas::new(4097, 4096, Color::BLACK),
+        Err(CanvasError::DimensionsOverflow {
+            width: 4097,
+            height: 4096
+        })
+    ));
+    assert!(matches!(
+        Canvas::from_rgba(4097, 4096, Vec::new()),
+        Err(CanvasError::DimensionsOverflow {
+            width: 4097,
+            height: 4096
+        })
+    ));
+
+    let file = TempPng::new("budget-save-reopen");
+    let mut canvas = Canvas::new(4, 3, Color::rgb(12, 34, 56)).expect("canvas");
+    canvas.save_png(&file.0).expect("initial save");
+    let original_png = fs::read(&file.0).expect("read original png");
+
+    // Oversized crop/stretch resizes fail without mutating canvas or saved file.
+    assert!(matches!(
+        canvas.resize(4097, 4096, Color::WHITE),
+        Err(CanvasError::DimensionsOverflow {
+            width: 4097,
+            height: 4096
+        })
+    ));
+    assert!(matches!(
+        canvas.resize_stretch(4097, 4096),
+        Err(CanvasError::DimensionsOverflow {
+            width: 4097,
+            height: 4096
+        })
+    ));
+    assert_eq!((canvas.width(), canvas.height()), (4, 3));
+    assert!(!canvas.is_dirty());
+    assert_eq!(fs::read(&file.0).expect("read untouched"), original_png);
+
+    // Valid resize -> save -> reopen succeeds identically.
+    canvas.resize(8, 6, Color::WHITE).expect("valid resize");
+    canvas.save_png(&file.0).expect("save resized");
+    let reopened = Canvas::load_png(&file.0).expect("reopen resized");
+    assert_eq!((reopened.width(), reopened.height()), (8, 6));
+    assert_eq!(reopened.as_rgba(), canvas.as_rgba());
+    assert!(!reopened.is_dirty());
 }

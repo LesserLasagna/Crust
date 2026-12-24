@@ -6,22 +6,24 @@
 
 ## Decisions
 
-1. **Co-located default limits in `crust_core::io`**:
+1. **Single authority for limits in `crust_core::io`**:
    - `pub const MAX_PNG_FILE_BYTES: u64 = 64 * 1024 * 1024;` (`64 MiB`)
-   - `pub const MAX_CANVAS_RGBA_BYTES: usize = 64 * 1024 * 1024;` (`64 MiB`, matching `4096 x 4096` RGBA8 and `crust-app`'s existing `clipboard::MAX_CANVAS_RGBA_BYTES` and `settings.rs` startup budget).
-   - Using `u64` for `MAX_PNG_FILE_BYTES` avoids `usize`-to-`u64` casts when passing `max_bytes.saturating_add(1)` to `std::io::Read::take` and comparing against `Metadata::len()`.
+   - `pub const MAX_CANVAS_RGBA_BYTES: usize = 64 * 1024 * 1024;` (`64 MiB`, matching `4096 x 4096` RGBA8).
+   - Re-exported from `crust_core` and imported by `crust-app` (`clipboard.rs` re-export, `state/settings.rs`, `web_clipboard.rs`) so there is only one definition across the workspace.
+   - Using `u64` for `MAX_PNG_FILE_BYTES` avoids `usize`-to-`u64` casts when comparing against `Metadata::len()`.
 
-2. **Two-stage bounded read in `Canvas::load_png`**:
-   - Open the file with `File::open(path)?`.
-   - Check `meta = file.metadata()?`; if `meta.is_file() && meta.len() > max_bytes`, return `IoError::Io(ErrorKind::InvalidData, ...)` immediately without allocating or reading payload bytes (handles huge regular and sparse files in O(1)).
-   - Read through `read_limited(file, max_bytes)`, which wraps the reader in `.take(max_bytes.saturating_add(1))` and rejects `bytes.len() > max_bytes` (guards against TOCTOU file growth and non-regular streams such as FIFOs).
+2. **Shared bounded stream reader (`crust_core::read_limited_bytes`)**:
+   - `read_limited_bytes(reader, max_bytes, initial_capacity)` is shared by `read_png_file` and `crust-app/src/clipboard.rs`.
+   - Calls `try_reserve_exact(initial_capacity.min(max_bytes))` upfront so regular-file loads preserve the `metadata().len()` size hint.
+   - Reads in bounded `8 KiB` stack chunks retrying `ErrorKind::Interrupted`, clamping dynamic growth strictly to `remaining` so capacity never exceeds `max_bytes`, and probes one extra byte on the stack at the exact limit so an EOF check never doubles the vector allocation.
+   - Private `read_png_file(path)` binds `MAX_PNG_FILE_BYTES` directly (no test-only limit parameter), rejects oversized regular files via metadata before allocating, and passes `metadata().len()` as `initial_capacity`.
 
-3. **Default RGBA8 budget in `Canvas::from_png_bytes`**:
-   - Change `Canvas::from_png_bytes` to delegate to `Self::from_png_bytes_budgeted(bytes, MAX_CANVAS_RGBA_BYTES)` instead of `usize::MAX`.
-   - Ensures parity between local disk loads (`load_png`), browser WebAssembly file picker / drag-and-drop (`from_png_bytes`), and CLI/OpenAPI/MCP paths (`load_png`).
-   - Preserves `Canvas::from_png_bytes_budgeted` for callers that need an explicit custom budget.
+3. **Aligned creation, resize, save, and decode budget**:
+   - `Canvas::checked_byte_len` enforces `bytes <= MAX_CANVAS_RGBA_BYTES`, so `Canvas::new`, `Canvas::from_rgba`, `Canvas::resize`, `Canvas::resize_stretch`, `io::checked_rgba_len`, `Canvas::to_png_bytes`, `Canvas::from_png_bytes`, and `Canvas::from_png_bytes_budgeted` all share the exact same hard ceiling.
+   - `Canvas::save_png` checks `encoded_len <= MAX_PNG_FILE_BYTES` before calling `std::fs::write`, preventing truncation or overwrite of an existing file with an unloadable PNG.
 
 4. **Non-breaking error variant reuse**:
    - Oversized files return `IoError::Io(std::io::Error::new(ErrorKind::InvalidData, ...))`, preserving the exact documented `IoError` variant set and `Error::source()` semantics.
-   - Oversized decoded RGBA8 buffers continue returning `IoError::InvalidDimensions(CanvasError::DimensionsOverflow { width, height })` from `from_png_bytes_budgeted`.
+   - `crust-app/src/clipboard.rs` maps `ErrorKind::InvalidData` back to its existing `"clipboard image stream exceeds size limit"` message.
+   - Oversized decoded RGBA8 buffers continue returning `IoError::InvalidDimensions(CanvasError::DimensionsOverflow { width, height })`.
    - Existing callers handle these cleanly: `handlers.rs` only special-cases `ErrorKind::NotFound` (404) and maps all other errors to 422 `open_failed`; `persistence.rs` and `crust-cli/src/headless.rs` format `err.to_string()`.

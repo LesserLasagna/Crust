@@ -2,11 +2,12 @@
 
 use std::sync::mpsc::{self, Receiver, Sender};
 
+use crust_core::MAX_CANVAS_RGBA_BYTES;
 use eframe::egui;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::prelude::{Closure, wasm_bindgen};
 
-use crate::clipboard::{MAX_CANVAS_RGBA_BYTES, MAX_CLIPBOARD_DIM, MAX_CLIPBOARD_PNG_BYTES};
+use crate::clipboard::{MAX_CLIPBOARD_DIM, MAX_CLIPBOARD_PNG_BYTES};
 use crate::state::WebClipboardIntent;
 
 #[wasm_bindgen(inline_js = r#"
