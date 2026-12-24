@@ -23,14 +23,13 @@ say() { printf 'check-rust-lsp: %s\n' "$*" >&2; }
 passed=()
 
 copy=$(mktemp -d "${TMPDIR:-/tmp}/rust-lsp-smoke.XXXXXX")
-log=$copy.stderr
+log=$copy/stderr.log
 cleanup() {
   if [ -n "${pid:-}" ]; then kill "$pid" 2>/dev/null || true; fi
-  rm -rf "$copy" "$log"
+  rm -rf "$copy"
 }
 trap cleanup EXIT
-(cd "$top" && tar --exclude=./.git --exclude=./target --exclude=./.local -cf - .) | tar -xf - -C "$copy"
-chmod 755 "$copy"
+(cd "$top" && tar --exclude=./.git --exclude=./target --exclude=./.local -cf - .) | tar --no-overwrite-dir -xf - -C "$copy"
 target=$copy/$file
 [ -f "$target" ] || { say "no such file: $file"; exit 1; }
 

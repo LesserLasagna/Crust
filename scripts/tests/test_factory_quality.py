@@ -223,7 +223,10 @@ esac
             "    stream.write(json.dumps({'argv':sys.argv[1:], 'tree':tree, 'snapshot':os.environ.get('GATE_SNAPSHOT'),\n"
             "                             'justfile':bool(tree) and os.path.isfile(os.path.join(tree, 'justfile'))})+'\\n')\n"
             "args = sys.argv[1:]\n"
+            "if args[:2] == ['--context', 'default']:\n"
+            "    args = args[2:]\n"
             "if args[0] == 'compose':\n"
+            "    if '--env-file' not in args or args[args.index('--env-file') + 1] != '/dev/null': sys.exit(98)\n"
             "    if 'config' in args: print('fixture:trusted-image')\n"
             "    elif 'gate' in args: print('gate: PASSED, every step ran')\n"
             "    sys.exit(0)\n"
@@ -233,7 +236,7 @@ esac
         result = self.quality("gate")
         self.assertEqual(result.returncode, 0, result.stderr)
         invocations = list(map(json.loads, calls.read_text().splitlines()))
-        compose_calls = [call for call in invocations if call["argv"][0] == "compose"]
+        compose_calls = [call for call in invocations if call["argv"][:3] == ["--context", "default", "compose"]]
         self.assertTrue(compose_calls)
         self.assertTrue(all(call["argv"][call["argv"].index("-f") + 1]
                             == str(ROOT / ".devcontainer/compose.yaml") for call in compose_calls))

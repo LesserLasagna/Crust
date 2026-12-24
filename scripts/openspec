@@ -4,6 +4,12 @@
 set -euo pipefail
 top=$(cd "$(dirname "$0")/.." && pwd)
 image=${OPENSPEC_IMAGE:-pictcaster-openspec:3645c5561a27}
+case "$image" in
+  -* | "")
+    printf 'openspec: invalid OPENSPEC_IMAGE: %s\n' "$image" >&2
+    exit 2
+    ;;
+esac
 if [ "${1:-}" = --print-image ]; then
   printf "%s\\n" "$image"
   exit 0
@@ -44,7 +50,7 @@ command -v "$docker" >/dev/null 2>&1 || {
   exit 1
 }
 
-run_args=(--rm --pull never)
+run_args=(--rm --pull never --network=none --cap-drop=ALL --security-opt no-new-privileges:true)
 if [ -n "${RDC_OWNER:-}" ]; then
   [[ "$RDC_OWNER" =~ ^[a-f0-9]{32}$ ]] || {
     printf 'openspec: invalid run owner\n' >&2

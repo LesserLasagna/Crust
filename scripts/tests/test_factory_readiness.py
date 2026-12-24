@@ -401,9 +401,16 @@ sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
 import fake_broker_docker as fb
 root = pathlib.Path({str(self.bin)!r})
 args = sys.argv[1:]
+has_context = args[:2] == ['--context', 'default']
+if has_context:
+    args = args[2:]
 if args[:2] == ['image', 'inspect']:
+    if not has_context:
+        sys.exit(98)
     sys.exit(0)
 if args[:1] == ['compose']:
+    if not has_context or '--env-file' not in args or args[args.index('--env-file') + 1] != '/dev/null':
+        sys.exit(98)
     if 'config' in args and '--images' in args:
         print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
         sys.exit(0)
@@ -510,9 +517,16 @@ sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
 import fake_broker_docker as fb
 root = pathlib.Path({str(self.bin)!r})
 args = sys.argv[1:]
+has_context = args[:2] == ['--context', 'default']
+if has_context:
+    args = args[2:]
 if args[:2] == ['image', 'inspect']:
+    if not has_context:
+        sys.exit(98)
     sys.exit(0)
 if args[:1] == ['compose']:
+    if not has_context or '--env-file' not in args or args[args.index('--env-file') + 1] != '/dev/null':
+        sys.exit(98)
     if 'config' in args and '--images' in args:
         print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
         sys.exit(0)
@@ -731,9 +745,16 @@ sys.exit(99)
 import os, pathlib, sys, time
 root = pathlib.Path({str(self.bin)!r})
 args = sys.argv[1:]
+has_context = args[:2] == ['--context', 'default']
+if has_context:
+    args = args[2:]
 if args[:2] == ['image', 'inspect']:
+    if not has_context:
+        sys.exit(98)
     sys.exit(0)
 if args[:1] == ['compose']:
+    if not has_context or '--env-file' not in args or args[args.index('--env-file') + 1] != '/dev/null':
+        sys.exit(98)
     if 'config' in args and '--images' in args:
         print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
         sys.exit(0)
@@ -806,10 +827,16 @@ sys.exit(99)
 import os, pathlib, sys, time
 root = pathlib.Path({str(self.bin)!r})
 args = sys.argv[1:]
+if args[:2] == ['--context', 'default']:
+    args = args[2:]
+else:
+    sys.exit(98)
 mode = (root / 'rm-mode').read_text().strip() if (root / 'rm-mode').exists() else ''
 if args[:2] == ['image', 'inspect']:
     sys.exit(0)
 if args[:1] == ['compose']:
+    if '--env-file' not in args or args[args.index('--env-file') + 1] != '/dev/null':
+        sys.exit(98)
     if 'config' in args and '--images' in args:
         print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
         sys.exit(0)
@@ -926,9 +953,16 @@ sys.exit(99)
 import os, pathlib, signal, sys, time
 root = pathlib.Path({str(self.bin)!r})
 args = sys.argv[1:]
+has_context = args[:2] == ['--context', 'default']
+if has_context:
+    args = args[2:]
 if args[:2] == ['image', 'inspect']:
+    if not has_context:
+        sys.exit(98)
     sys.exit(0)
 if args[:1] == ['compose']:
+    if not has_context or '--env-file' not in args or args[args.index('--env-file') + 1] != '/dev/null':
+        sys.exit(98)
     if 'config' in args and '--images' in args:
         print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
         sys.exit(0)
@@ -1525,8 +1559,8 @@ trap _test_inject_startup_sigterm DEBUG
             "    stream.write(json.dumps({'argv':sys.argv[1:], 'credentials':sorted("
             "set(os.environ) & {'GH_TOKEN','GITHUB_TOKEN','PIPELINE_GH_TOKEN','FACTORY_API_KEY'})})+'\\n')\n"
             "args=sys.argv[1:]\n"
-            "if args[:1] == ['compose'] and 'config' in args: print('fixture-image')\n"
-            "elif args[:1] == ['compose'] and 'run' in args: print('preflight: ready')\n"
+            "if args[:3] == ['--context', 'default', 'compose'] and '--env-file' in args and 'config' in args: print('fixture-image')\n"
+            "elif args[:3] == ['--context', 'default', 'compose'] and '--env-file' in args and 'run' in args: print('preflight: ready')\n"
             "sys.exit(0)\n")
         docker.chmod(0o755)
         self.env.pop("FACTORY_PREFLIGHT_CMD")
@@ -1559,15 +1593,15 @@ trap _test_inject_startup_sigterm DEBUG
             f"with open({str(calls)!r}, 'a') as stream:\n"
             "    stream.write(json.dumps({'argv':sys.argv[1:], 'env':dict(os.environ)})+'\\n')\n"
             "args=sys.argv[1:]\n"
-            "if args[0] == 'compose' and 'config' in args: print('fixture-image')\n"
-            "elif args[0] == 'compose' and 'run' in args: print('preflight: ready')\n")
+            "if args[:3] == ['--context', 'default', 'compose'] and '--env-file' in args and 'config' in args: print('fixture-image')\n"
+            "elif args[:3] == ['--context', 'default', 'compose'] and '--env-file' in args and 'run' in args: print('preflight: ready')\n")
         self.env.pop("FACTORY_PREFLIGHT_CMD")
         for _ in range(2):
             result = self.readiness("--offline")
             checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
             self.assertEqual(checks["preflight"]["state"], "passed", result.stdout)
         values = list(map(json.loads, calls.read_text().splitlines()))
-        gates = [v for v in values if v["argv"][0] == "compose" and "preflight" in v["argv"]]
+        gates = [v for v in values if v["argv"][:3] == ["--context", "default", "compose"] and "preflight" in v["argv"]]
         self.assertEqual(len(gates), 2)
         owners = []
         for gate in gates:
@@ -1594,8 +1628,8 @@ trap _test_inject_startup_sigterm DEBUG
             f"with open({str(calls)!r}, 'a') as stream:\n"
             "    stream.write(json.dumps({'argv':sys.argv[1:], 'env':dict(os.environ)})+'\\n')\n"
             "args=sys.argv[1:]\n"
-            "if args[0] == 'compose' and 'config' in args: print('fixture-image')\n"
-            "elif args[0] == 'compose' and 'run' in args and 'preflight' in args:\n"
+            "if args[:3] == ['--context', 'default', 'compose'] and '--env-file' in args and 'config' in args: print('fixture-image')\n"
+            "elif args[:3] == ['--context', 'default', 'compose'] and '--env-file' in args and 'run' in args and 'preflight' in args:\n"
             f"    open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
             "    time.sleep(30)\n")
         self.env.pop("FACTORY_PREFLIGHT_CMD")
@@ -1623,7 +1657,7 @@ trap _test_inject_startup_sigterm DEBUG
         self.assertEqual(probe[probe.index("--name") + 1], "crust-factory-droid-probe-" + owner)
         self.assertIn(["ps", "--all", "--quiet", "--filter", "label=crust.factory.run=" + owner],
                       [v["argv"] for v in values])
-        gate = next(v for v in values if v["argv"][0] == "compose" and "preflight" in v["argv"])
+        gate = next(v for v in values if v["argv"][:3] == ["--context", "default", "compose"] and "preflight" in v["argv"])
         self.assertNotIn("RDC_IMAGE", gate["env"])
         owner = gate["env"]["RDC_OWNER"]
         self.assertIn(["volume", "rm", "--force", "crust-factory-cargo-" + owner,
@@ -1711,6 +1745,38 @@ trap _test_inject_startup_sigterm DEBUG
             capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 1)
         self.assertEqual(backend.read_text().strip(), "docker")
+
+    def uses_hardened_docker_flags_and_validates_openspec_image(self):
+        (self.bin / "openspec").unlink()
+        calls = Path(self.temp.name) / "openspec-docker-calls.jsonl"
+        docker = self.bin / "docker"
+        docker.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            f"with open({str(calls)!r}, 'a') as stream:\n"
+            "    stream.write(json.dumps(sys.argv[1:]) + '\\n')\n")
+        docker.chmod(0o755)
+        result = subprocess.run(
+            [str(ROOT / "scripts/openspec"), "--tree", str(self.tree),
+             "validate", "--all", "--strict"],
+            env={**self.env, "FACTORY_OPENSPEC_BIN": "", "FACTORY_DOCKER_BIN": str(docker),
+                 "OPENSPEC_IMAGE": "factory-openspec:explicit-test-pin",
+                 "PATH": f"{self.bin}:/usr/bin:/bin"},
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = json.loads(calls.read_text().strip())
+        self.assertEqual(argv[:2], ["run", "--rm"])
+        self.assertIn("--pull", argv)
+        self.assertIn("--network=none", argv)
+        self.assertIn("--cap-drop=ALL", argv)
+        self.assertIn("--security-opt", argv)
+        self.assertEqual(argv[argv.index("--security-opt") + 1], "no-new-privileges:true")
+        self.assertIn("factory-openspec:explicit-test-pin", argv)
+        bad = subprocess.run(
+            [str(ROOT / "scripts/openspec"), "--print-image"],
+            env={**self.env, "OPENSPEC_IMAGE": "--privileged"},
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("invalid OPENSPEC_IMAGE", bad.stderr)
 
 
 def load_tests(loader, tests, pattern):

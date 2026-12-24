@@ -54,13 +54,17 @@ command -v "$docker" >/dev/null 2>&1 || {
   printf 'in-container: docker not found; run inside the devcontainer instead.\n' >&2
   exit 1
 }
+# A local bind mount needs the local daemon, not an inherited remote context
+# or compose settings meant for another project.
+unset DOCKER_HOST COMPOSE_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME
 export HOST_UID=${HOST_UID:-$(id -u)} HOST_GID=${HOST_GID:-$(id -g)}
 export RDC_TREE=$tree
 # The gate service writes its reports here; created now so it belongs to the
 # host user rather than to the Docker daemon.
 export RDC_REPORTS=${RDC_REPORTS:-$top/.reports}
 mkdir -p "$RDC_REPORTS"
-compose=("$docker" compose --ansi never -f "$top/.devcontainer/compose.yaml")
+docker_cmd=("$docker" --context default)
+compose=("${docker_cmd[@]}" compose --ansi never --env-file /dev/null -f "$top/.devcontainer/compose.yaml")
 common_run_args=(-T)
 if [ -n "${RDC_OWNER:-}" ]; then
   [[ "$RDC_OWNER" =~ ^[a-f0-9]{32}$ ]] || {
@@ -72,7 +76,7 @@ fi
 run_args=(--rm "${common_run_args[@]}")
 
 image=$("${compose[@]}" config --images dev | head -n1)
-if ! "$docker" image inspect "$image" >/dev/null 2>&1; then
+if ! "${docker_cmd[@]}" image inspect "$image" >/dev/null 2>&1; then
   printf 'in-container: pulling %s (first run; a private image needs docker login ghcr.io)...\n' "$image" >&2
   "${compose[@]}" pull dev >&2
 fi
@@ -131,9 +135,9 @@ cleanup_fetch_lease() {
   local rm_err_file
   rm_err_file=$(mktemp "${TMPDIR:-/tmp}/crust-lease-rm.XXXXXX" 2>/dev/null || true)
   if [ -n "$rm_err_file" ]; then
-    "$docker" rm --force "$lease" </dev/null >/dev/null 2>"$rm_err_file" &
+    "${docker_cmd[@]}" rm --force "$lease" </dev/null >/dev/null 2>"$rm_err_file" &
   else
-    "$docker" rm --force "$lease" </dev/null >/dev/null 2>&1 &
+    "${docker_cmd[@]}" rm --force "$lease" </dev/null >/dev/null 2>&1 &
   fi
   active_child=$!
   if [ "$escalated" = 1 ]; then
