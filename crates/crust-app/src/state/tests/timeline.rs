@@ -381,3 +381,50 @@ fn interrupted_jump_that_stops_at_the_outgoing_size_highlights_only_the_differen
     assert_eq!(state.canvas, outgoing);
     assert_eq!(state.history_flash_at(0.0), None);
 }
+
+#[test]
+fn stroke_that_never_reaches_the_canvas_leaves_history_untouched() {
+    // Two small edits, then a canvas too large for the 64-byte history budget:
+    // recording any edit on it drops the undo history.
+    let mut state = small_state(4, 1);
+    state.history = crust_core::History::with_byte_budget(8, 64);
+    stroke(&mut state, Tool::Pencil, Point::new(0, 0), Point::new(0, 0));
+    stroke(&mut state, Tool::Pencil, Point::new(1, 0), Point::new(1, 0));
+    state
+        .history
+        .push_labeled(&state.canvas.clone(), "Resize Canvas");
+    state.canvas.resize(8, 4, Color::WHITE).unwrap();
+    assert_eq!(state.history.undo_len(), 3);
+    let revision = state.history.revision();
+    let before = state.canvas.clone();
+
+    // A stroke entirely outside the canvas changes nothing and records nothing.
+    stroke(
+        &mut state,
+        Tool::Pencil,
+        Point::new(-50, -50),
+        Point::new(-40, -50),
+    );
+    assert_eq!(state.canvas, before);
+    assert_eq!(state.history.revision(), revision);
+    assert_eq!(state.history.undo_len(), 3);
+
+    // A stroke that starts outside and enters records one state, taken before
+    // its first pixel, so a single undo removes the whole stroke.
+    let mut state = small_state(8, 4);
+    let before = state.canvas.clone();
+    let revision = state.history.revision();
+    state.set_tool(Tool::Pencil);
+    state.begin_stroke(Point::new(-50, 0), PointerButton::Primary);
+    state.continue_stroke(Point::new(-40, 0));
+    assert_eq!(state.history.revision(), revision);
+    assert!(!state.history.can_undo());
+    state.continue_stroke(Point::new(2, 0));
+    state.continue_stroke(Point::new(3, 0));
+    state.end_stroke();
+    assert_ne!(state.canvas, before);
+    assert_eq!(state.history.undo_len(), 1);
+    assert_eq!(state.history_state_title(state.history.cursor()), "Pencil");
+    assert!(state.undo());
+    assert_eq!(state.canvas, before);
+}

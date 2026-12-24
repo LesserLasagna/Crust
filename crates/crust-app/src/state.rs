@@ -93,6 +93,10 @@ pub(crate) enum DragState {
         last_point: Point,
         /// Color applied by this stroke.
         color: Color,
+        /// History label still to record: the pre-stroke snapshot is taken when
+        /// the stroke first reaches the canvas, so one that stays outside it
+        /// leaves history untouched.
+        pending_label: Option<&'static str>,
     },
     /// Deferred shape preview (`Line`, `Rect`, `Ellipse`) committed on release.
     Shape {
@@ -353,6 +357,19 @@ fn parse_dimensions(width_text: &str, height_text: &str) -> Result<(u32, u32), S
         return Err("Width and height must be greater than zero".to_owned());
     }
     Ok((w, h))
+}
+
+/// Whether a brush segment from `from` to `to` can touch `canvas`: its bounding
+/// box, grown by the brush size, overlaps the canvas. Conservative: a diagonal
+/// segment passing just outside a corner still counts.
+fn stroke_reaches_canvas(canvas: &Canvas, style: StrokeStyle, from: Point, to: Point) -> bool {
+    let reach = i64::from(style.effective_size());
+    let (min_x, max_x) = (i64::from(from.x.min(to.x)), i64::from(from.x.max(to.x)));
+    let (min_y, max_y) = (i64::from(from.y.min(to.y)), i64::from(from.y.max(to.y)));
+    max_x + reach >= 0
+        && max_y + reach >= 0
+        && min_x - reach < i64::from(canvas.width())
+        && min_y - reach < i64::from(canvas.height())
 }
 
 /// Returns a human-readable label for a [`Tool`].
@@ -678,13 +695,17 @@ impl PaintAppState {
         let color = self.stroke_color(button);
         match self.tool {
             Tool::Pencil | Tool::Eraser => {
-                self.history
-                    .push_labeled(&self.canvas, tool_label(self.tool));
+                let label = tool_label(self.tool);
+                let reaches = stroke_reaches_canvas(&self.canvas, self.style, point, point);
+                if reaches {
+                    self.history.push_labeled(&self.canvas, label);
+                }
                 self.canvas
                     .draw_brush_stamp(point, color, self.style.effective_size());
                 self.drag = Some(DragState::Stroke {
                     last_point: point,
                     color,
+                    pending_label: (!reaches).then_some(label),
                 });
                 self.texture_dirty = true;
             }
@@ -877,11 +898,19 @@ impl PaintAppState {
     /// Continues an active drag interaction to `point`.
     pub(crate) fn continue_stroke(&mut self, point: Point) {
         match &mut self.drag {
-            Some(DragState::Stroke { last_point, color }) => {
+            Some(DragState::Stroke {
+                last_point,
+                color,
+                pending_label,
+            }) => {
                 if *last_point != point {
-                    self.canvas
-                        .draw_line(*last_point, point, *color, self.style);
-                    *last_point = point;
+                    let from = std::mem::replace(last_point, point);
+                    if stroke_reaches_canvas(&self.canvas, self.style, from, point)
+                        && let Some(label) = pending_label.take()
+                    {
+                        self.history.push_labeled(&self.canvas, label);
+                    }
+                    self.canvas.draw_line(from, point, *color, self.style);
                     self.texture_dirty = true;
                 }
             }
