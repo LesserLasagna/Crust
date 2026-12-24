@@ -585,17 +585,10 @@ mod discovery_trust {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::Path;
 
-    use crate::live::read_trusted_discovery;
+    use crate::live::{DiscoveryError, read_trusted_discovery};
 
     fn set_mode(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-    }
-
-    fn refusal(path: &Path, owner: Option<u32>) -> String {
-        read_trusted_discovery(path, owner)
-            .err()
-            .map(|err| err.0)
-            .unwrap_or_default()
     }
 
     #[test]
@@ -616,12 +609,19 @@ mod discovery_trust {
             Some(b"{\"url\":\"u\"}".as_slice())
         );
         // A missing file is an ordinary read error, not a refusal.
-        assert!(refusal(&dir.join("absent.json"), Some(me)).starts_with("Cannot read"));
+        assert!(matches!(
+            read_trusted_discovery(&dir.join("absent.json"), Some(me)),
+            Err(DiscoveryError::Unreadable(err)) if err.0.starts_with("Cannot read")
+        ));
 
-        let refused = |path: &Path, owner, needle: &str| {
-            let message = refusal(path, owner);
-            assert!(message.starts_with("Refusing session file"), "{message}");
-            assert!(message.contains(needle), "{message}");
+        let refused = |path: &Path, owner, needle: &str| match read_trusted_discovery(path, owner) {
+            Err(DiscoveryError::Refused(err)) => {
+                assert!(err.0.starts_with("Refusing session file"), "{}", err.0);
+                assert!(err.0.contains(needle), "{}", err.0);
+            }
+            other => {
+                panic!("expected DiscoveryError::Refused containing {needle:?}, got {other:?}")
+            }
         };
         // No established identity means no trust.
         refused(&file, None, "current user cannot be established");
