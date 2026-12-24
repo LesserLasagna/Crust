@@ -1301,16 +1301,19 @@ fn omni_bar_resolves_batched_input_and_leaves_modified_arrows_to_the_field() {
 }
 
 #[test]
-fn texture_upload_error_validates_renderer_and_core_limits() {
-    use super::texture_upload_error;
+fn validate_texture_dimensions_checks_renderer_and_core_limits() {
+    use super::validate_texture_dimensions;
 
-    assert!(texture_upload_error(0, 10, 2048).is_some());
-    assert!(texture_upload_error(10, 0, 2048).is_some());
-    assert!(texture_upload_error(10, 10, 0).is_some());
-    assert!(texture_upload_error(2049, 10, 2048).is_some());
-    assert!(texture_upload_error(10, 2049, 2048).is_some());
-    assert!(texture_upload_error(crust_core::MAX_PNG_DIMENSION + 1, 1, usize::MAX).is_some());
-    assert_eq!(texture_upload_error(2048, 2048, 2048), None);
+    assert!(validate_texture_dimensions(0, 10, 2048).is_err());
+    assert!(validate_texture_dimensions(10, 0, 2048).is_err());
+    assert!(validate_texture_dimensions(10, 10, 0).is_err());
+    assert!(validate_texture_dimensions(2049, 10, 2048).is_err());
+    assert!(validate_texture_dimensions(10, 2049, 2048).is_err());
+    assert!(validate_texture_dimensions(crust_core::MAX_PNG_DIMENSION + 1, 1, usize::MAX).is_err());
+    assert_eq!(
+        validate_texture_dimensions(2048, 2048, 2048),
+        Ok((2048, 2048))
+    );
 }
 
 #[test]
@@ -1326,31 +1329,91 @@ fn sync_texture_skips_oversized_canvas_and_recovers() {
     let render_with_limit = |app: &mut PaintApp, width: u32, height: u32| {
         app.state.canvas = Canvas::new(width, height, Color::WHITE).unwrap();
         app.state.texture_dirty = true;
-        run_frame(
-            &ctx,
-            app,
+        let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: screen,
                 max_texture_side: Some(1024),
                 ..Default::default()
             },
+            |ui| app.render_ui(ui),
         );
+        output.textures_delta.clear();
+        output.shapes
+    };
+    let find_texture_error_shape = |shapes: &[egui::epaint::ClippedShape], needle: &str| {
+        shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text)
+                if text.galley.text().contains(needle) && clipped.clip_rect.height() > 60.0 =>
+            {
+                Some((clipped.clip_rect, text.galley.size()))
+            }
+            _ => None,
+        })
     };
 
     // Initial oversized canvas skips upload safely without panicking.
-    render_with_limit(&mut app, 2048, 16);
+    let shapes = render_with_limit(&mut app, 2048, 16);
     assert!(app.texture.is_none());
     let err = app.texture_error.clone().expect("texture_error recorded");
     assert!(err.contains("exceeds renderer texture limit (1024 px)"));
     assert_eq!(app.state.status_message, err);
+    assert!(find_texture_error_shape(&shapes, &err).is_some());
 
-    // Resizing back within limits uploads cleanly and clears the error.
-    render_with_limit(&mut app, 32, 16);
+    // Resizing back within limits uploads cleanly and clears both notices.
+    let shapes = render_with_limit(&mut app, 32, 16);
     assert!(app.texture.is_some());
     assert!(app.texture_error.is_none());
+    assert_eq!(app.state.status_message, "Ready");
+    assert!(find_texture_error_shape(&shapes, "exceeds renderer texture limit").is_none());
 
-    // Overflowing after a valid texture exists clears the stale handle safely.
-    render_with_limit(&mut app, 16, 2048);
+    // Overflowing with a narrow 16x2048 canvas clears the stale handle and keeps
+    // the error readable within the viewport (not clipped to the 16pt canvas rect).
+    let shapes = render_with_limit(&mut app, 16, 2048);
     assert!(app.texture.is_none());
-    assert!(app.texture_error.is_some());
+    let narrow_err = app.texture_error.clone().expect("texture_error recorded");
+    let (clip, galley_size) =
+        find_texture_error_shape(&shapes, &narrow_err).expect("narrow canvas error rendered");
+    assert!(
+        clip.width() > 100.0,
+        "expected viewport clip rect, got width {}",
+        clip.width()
+    );
+    assert!(
+        clip.width() >= galley_size.x,
+        "expected notice galley ({}) to fit within clip width ({})",
+        galley_size.x,
+        clip.width()
+    );
+
+    // Toggling the history timeline off and back on keeps the notice visible
+    // and centered within the updated viewport rect.
+    assert!(app.state.show_history_timeline);
+    app.state.toggle_history_timeline();
+    assert!(!app.state.show_history_timeline);
+    let mut timeline_output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: screen,
+            max_texture_side: Some(1024),
+            ..Default::default()
+        },
+        |ui| app.render_ui(ui),
+    );
+    timeline_output.textures_delta.clear();
+    let (hidden_clip, _) = find_texture_error_shape(&timeline_output.shapes, &narrow_err)
+        .expect("error notice stays visible with history timeline hidden");
+    assert!(hidden_clip.width() > 100.0);
+    assert!(hidden_clip.height() > clip.height());
+
+    app.state.toggle_history_timeline();
+    assert!(app.state.show_history_timeline);
+    let mut restored_output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: screen,
+            max_texture_side: Some(1024),
+            ..Default::default()
+        },
+        |ui| app.render_ui(ui),
+    );
+    restored_output.textures_delta.clear();
+    assert!(find_texture_error_shape(&restored_output.shapes, &narrow_err).is_some());
 }

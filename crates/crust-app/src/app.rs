@@ -99,24 +99,31 @@ fn forge_secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 }
 
 /// Validates canvas dimensions against the active renderer's `max_texture_side`
-/// limit and [`crust_core::MAX_PNG_DIMENSION`].
-fn texture_upload_error(width: u32, height: u32, max_texture_side: usize) -> Option<String> {
+/// limit and [`crust_core::MAX_PNG_DIMENSION`], returning `(width, height)` as `usize`.
+fn validate_texture_dimensions(
+    width: u32,
+    height: u32,
+    max_texture_side: usize,
+) -> Result<(usize, usize), String> {
     if width == 0 || height == 0 {
-        return Some("Cannot upload empty canvas texture".to_owned());
+        return Err("Cannot upload empty canvas texture".to_owned());
     }
     let max_dim = usize::try_from(crust_core::MAX_PNG_DIMENSION).unwrap_or(16_384);
     let limit = max_dim.min(max_texture_side);
     if limit == 0 {
-        return Some("Renderer reports an invalid zero texture limit".to_owned());
+        return Err("Renderer reports an invalid zero texture limit".to_owned());
     }
-    let w = usize::try_from(width).ok();
-    let h = usize::try_from(height).ok();
-    if w.is_none_or(|val| val > limit) || h.is_none_or(|val| val > limit) {
-        return Some(format!(
+    let (Ok(w), Ok(h)) = (usize::try_from(width), usize::try_from(height)) else {
+        return Err(format!(
+            "Canvas {width}x{height} exceeds addressable texture dimensions"
+        ));
+    };
+    if w > limit || h > limit {
+        return Err(format!(
             "Canvas {width}x{height} exceeds renderer texture limit ({limit} px)"
         ));
     }
-    None
+    Ok((w, h))
 }
 
 /// Top-level `eframe` application wrapper holding document state and GPU textures.
@@ -299,18 +306,12 @@ impl PaintApp {
         let cw = self.state.canvas.width();
         let ch = self.state.canvas.height();
         let max_texture_side = ctx.input(|i| i.max_texture_side);
-        if let Some(err) = texture_upload_error(cw, ch, max_texture_side) {
-            self.record_texture_error(cw, ch, max_texture_side, err);
-            return false;
-        }
-        let (Ok(w), Ok(h)) = (usize::try_from(cw), usize::try_from(ch)) else {
-            self.record_texture_error(
-                cw,
-                ch,
-                max_texture_side,
-                format!("Canvas {cw}x{ch} exceeds addressable texture dimensions"),
-            );
-            return false;
+        let (w, h) = match validate_texture_dimensions(cw, ch, max_texture_side) {
+            Ok(dims) => dims,
+            Err(err) => {
+                self.record_texture_error(cw, ch, max_texture_side, err);
+                return false;
+            }
         };
         let rgba = self.state.display_rgba();
         let expected_len = w.checked_mul(h).and_then(|px| px.checked_mul(4));
@@ -331,7 +332,11 @@ impl PaintApp {
                     Some(ctx.load_texture("crust_canvas", image, egui::TextureOptions::NEAREST));
             }
         }
-        self.texture_error = None;
+        if let Some(prev_err) = self.texture_error.take()
+            && self.state.status_message == prev_err
+        {
+            "Ready".clone_into(&mut self.state.status_message);
+        }
         self.state.texture_dirty = false;
         true
     }
@@ -990,6 +995,7 @@ impl PaintApp {
         egui::CentralPanel::default()
             .frame(theme::viewport_panel_frame())
             .show(ui, |ui| {
+                let viewport_rect = ui.max_rect();
                 egui::ScrollArea::both().show(ui, |ui| {
                     #[expect(
                         clippy::cast_precision_loss,
@@ -1029,20 +1035,6 @@ impl PaintApp {
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                             egui::Color32::WHITE,
                         );
-                    } else if let Some(err) = &self.texture_error {
-                        let visible = painter.clip_rect().intersect(rect);
-                        let pos = if visible.width() > 0.0 && visible.height() > 0.0 {
-                            visible.center()
-                        } else {
-                            rect.center()
-                        };
-                        painter.text(
-                            pos,
-                            egui::Align2::CENTER_CENTER,
-                            err,
-                            egui::FontId::proportional(14.0),
-                            theme::STATUS_ERROR,
-                        );
                     }
                     if self.state.pixel_grid_visible() {
                         pixel_grid::paint_pixel_grid(
@@ -1065,6 +1057,31 @@ impl PaintApp {
                     resize_handles::draw_and_handle_resize_handles(ui, rect, &mut self.state);
                     self.handle_viewport_pointer(&response, rect);
                 });
+                if self.texture.is_none()
+                    && let Some(err) = &self.texture_error
+                {
+                    let wrap_width = (viewport_rect.width() - 24.0).max(1.0);
+                    let galley = ui.painter().layout(
+                        err.clone(),
+                        egui::FontId::proportional(14.0),
+                        theme::STATUS_ERROR,
+                        wrap_width,
+                    );
+                    let pos = egui::pos2(
+                        galley.size().x.mul_add(-0.5, viewport_rect.center().x),
+                        galley.size().y.mul_add(-0.5, viewport_rect.center().y),
+                    );
+                    let bg_rect = egui::Rect::from_min_size(pos, galley.size()).expand(8.0);
+                    let vp_painter = ui.painter_at(viewport_rect);
+                    vp_painter.rect_filled(bg_rect, theme::RADIUS_FRAME, theme::PANEL);
+                    vp_painter.rect_stroke(
+                        bg_rect,
+                        theme::RADIUS_FRAME,
+                        theme::hairline_stroke(),
+                        egui::StrokeKind::Outside,
+                    );
+                    vp_painter.galley(pos, galley, theme::STATUS_ERROR);
+                }
             });
     }
 

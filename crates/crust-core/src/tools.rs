@@ -12,13 +12,14 @@ const ZINGL_MAX_SPAN: i64 = 100_000;
 const MAX_FLOOD_FILL_STACK: usize = 16_384;
 
 /// Deduplicated 1-bit-per-pixel pending seed set used only when a pathological
-/// fill exceeds [`MAX_FLOOD_FILL_STACK`].
+/// fill exceeds [`MAX_FLOOD_FILL_STACK`]. Tracks nonempty bitmap words in
+/// `active_words` so refills stay `O(1)` amortized even for sparse overflow patterns.
 struct SeedBitset {
     bits: Vec<u64>,
+    active_words: Vec<usize>,
     width: usize,
     height: usize,
     remaining: usize,
-    cursor: usize,
 }
 
 impl SeedBitset {
@@ -26,10 +27,10 @@ impl SeedBitset {
         let words = width.saturating_mul(height).div_ceil(64);
         Self {
             bits: vec![0; words],
+            active_words: Vec::new(),
             width,
             height,
             remaining: 0,
-            cursor: 0,
         }
     }
 
@@ -46,36 +47,31 @@ impl SeedBitset {
         else {
             return;
         };
+        let word_idx = index / 64;
         let mask = 1_u64 << (index % 64);
-        if let Some(word) = self.bits.get_mut(index / 64)
+        if let Some(word) = self.bits.get_mut(word_idx)
             && (*word & mask) == 0
         {
+            if *word == 0 {
+                self.active_words.push(word_idx);
+            }
             *word |= mask;
             self.remaining += 1;
         }
     }
 
-    fn drain_into<F>(&mut self, stack: &mut Vec<(i32, i32)>, limit: usize, mut keep: F)
+    fn drain_into<F>(&mut self, stack: &mut Vec<(i32, i32)>, mut keep: F)
     where
         F: FnMut(i32, i32) -> bool,
     {
-        if self.remaining == 0 || self.bits.is_empty() {
-            return;
-        }
-        let word_count = self.bits.len();
-        let mut scanned = 0;
-        while self.remaining > 0 && stack.len() < limit && scanned < word_count {
-            let word_idx = self.cursor;
+        while stack.len() < MAX_FLOOD_FILL_STACK
+            && let Some(word_idx) = self.active_words.pop()
+        {
             let Some(slot) = self.bits.get_mut(word_idx) else {
-                break;
+                continue;
             };
             let mut word = *slot;
-            if word == 0 {
-                self.cursor = (word_idx + 1) % word_count;
-                scanned += 1;
-                continue;
-            }
-            while word != 0 && stack.len() < limit {
+            while word != 0 && stack.len() < MAX_FLOOD_FILL_STACK {
                 let bit = word.trailing_zeros();
                 word &= !(1_u64 << bit);
                 self.remaining -= 1;
@@ -91,9 +87,8 @@ impl SeedBitset {
                 }
             }
             *slot = word;
-            if word == 0 {
-                self.cursor = (word_idx + 1) % word_count;
-                scanned += 1;
+            if word != 0 {
+                self.active_words.push(word_idx);
             }
         }
     }
@@ -119,14 +114,13 @@ impl SeedQueue {
     }
 
     fn push(&mut self, x: i32, y: i32) {
-        if let Some(pending) = &mut self.pending {
-            pending.set(x, y);
-        } else if self.stack.len() < MAX_FLOOD_FILL_STACK {
+        if self.stack.len() < MAX_FLOOD_FILL_STACK {
             self.stack.push((x, y));
         } else {
-            let mut pending = SeedBitset::new(self.width, self.height);
+            let pending = self
+                .pending
+                .get_or_insert_with(|| SeedBitset::new(self.width, self.height));
             pending.set(x, y);
-            self.pending = Some(pending);
         }
     }
 
@@ -137,7 +131,7 @@ impl SeedQueue {
         if self.stack.is_empty()
             && let Some(pending) = &mut self.pending
         {
-            pending.drain_into(&mut self.stack, MAX_FLOOD_FILL_STACK, keep);
+            pending.drain_into(&mut self.stack, keep);
         }
         self.stack.pop()
     }
@@ -1276,11 +1270,11 @@ mod tests {
 
     #[test]
     fn seed_bitset_handles_bounds_and_deduplication() {
-        use super::SeedBitset;
+        use super::{MAX_FLOOD_FILL_STACK, SeedBitset};
 
         let mut bs = SeedBitset::new(8, 4);
         let mut out = Vec::new();
-        bs.drain_into(&mut out, 8, |_, _| true);
+        bs.drain_into(&mut out, |_, _| true);
         assert!(out.is_empty());
 
         bs.set(-1, 0);
@@ -1288,19 +1282,64 @@ mod tests {
         bs.set(8, 0);
         bs.set(0, 4);
         assert_eq!(bs.remaining, 0);
+        assert!(bs.active_words.is_empty());
 
         bs.set(3, 2);
         bs.set(3, 2);
         bs.set(7, 3);
         assert_eq!(bs.remaining, 2);
+        assert_eq!(bs.active_words.len(), 1);
 
-        bs.drain_into(&mut out, 1, |_, _| true);
-        assert_eq!(out, vec![(3, 2)]);
+        // Pre-populate stack to MAX_FLOOD_FILL_STACK - 1 to exercise partial word drain.
+        out.resize(MAX_FLOOD_FILL_STACK - 1, (0, 0));
+        bs.drain_into(&mut out, |_, _| true);
+        assert_eq!(out.len(), MAX_FLOOD_FILL_STACK);
+        assert_eq!(out.last().copied(), Some((3, 2)));
         assert_eq!(bs.remaining, 1);
+        assert_eq!(bs.active_words.len(), 1);
 
-        bs.drain_into(&mut out, 4, |_, _| true);
-        assert_eq!(out, vec![(3, 2), (7, 3)]);
+        out.clear();
+        bs.drain_into(&mut out, |_, _| true);
+        assert_eq!(out, vec![(7, 3)]);
         assert_eq!(bs.remaining, 0);
+        assert!(bs.active_words.is_empty());
+    }
+
+    #[test]
+    fn flood_fill_sparse_overflow_comb_and_stem_completes_exact() {
+        // 512x512 alternating solid/perforated comb in the top of a 520x1024 canvas,
+        // connected downward at x=510 and across the bottom to an upward stem at x=513.
+        let mut canvas = Canvas::new(520, 1024, Color::BLACK).unwrap();
+        let mut expected = 0;
+        for y in 0..512 {
+            for x in 0..512 {
+                if !(y % 2 == 1 && x % 2 == 1) {
+                    canvas.set_pixel(x, y, Color::WHITE);
+                    expected += 1;
+                }
+            }
+        }
+        // Downward connector from bottom of comb at x=510.
+        for y in 512..=1020 {
+            canvas.set_pixel(510, y, Color::WHITE);
+            expected += 1;
+        }
+        // Bottom bridge from x=510 to x=513.
+        for x in 511..=513 {
+            canvas.set_pixel(x, 1020, Color::WHITE);
+            expected += 1;
+        }
+        // Upward stem at x=513 (sparse continuation across otherwise empty rows).
+        for y in 0..1020 {
+            canvas.set_pixel(513, y, Color::WHITE);
+            expected += 1;
+        }
+
+        assert!(canvas.flood_fill(Point::new(0, 0), Color::CYAN));
+        assert_eq!(count_color(&canvas, Color::CYAN), expected);
+        assert_eq!(canvas.get_pixel(513, 0), Some(Color::CYAN));
+        assert_eq!(canvas.get_pixel(512, 0), Some(Color::BLACK));
+        assert_eq!(canvas.get_pixel(1, 1), Some(Color::BLACK));
     }
 
     #[test]

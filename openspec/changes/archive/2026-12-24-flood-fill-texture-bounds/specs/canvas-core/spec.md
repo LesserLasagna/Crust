@@ -11,9 +11,9 @@
 - THEN only the connected component matching the origin color changes to `replacement` and `is_dirty()` becomes `true`
 
 #### Scenario: Pathological pattern stays bounded and exact
-- GIVEN a canvas with a dense comb, checkerboard, or spiral pattern exceeding the live seed-stack cap alongside a pre-existing `replacement`-colored island
+- GIVEN a canvas with a dense comb, checkerboard, or spiral pattern exceeding the live seed-stack cap alongside a disconnected target region separated by pre-existing `replacement` pixels
 - WHEN `flood_fill(origin, replacement)` runs
-- THEN the live seed stack stays bounded, overflow seeds are deduplicated, every connected `target` pixel is filled, and disconnected or pre-existing `replacement`-adjacent regions remain untouched
+- THEN the live seed stack stays bounded, overflow seeds are deduplicated, every connected `target` pixel is filled, pre-existing `replacement` pixels act as traversal barriers, and disconnected `target` regions remain untouched
 
 #### Scenario: Same-color flood fill is a clean no-op
 - GIVEN a clean canvas where `origin` already has `replacement` color
