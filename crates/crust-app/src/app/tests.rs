@@ -1151,3 +1151,27 @@ fn opening_a_modal_closes_popups_left_open_behind_it() {
     assert!(matches!(app.state.modal, ActiveModal::Settings(_)));
     assert!(!egui::Popup::is_any_open(&ctx));
 }
+
+#[test]
+fn batched_ctrl_presses_run_the_earliest_chord() {
+    let batched = |first, second| {
+        let mut input = key_press(first, true, false);
+        input.events.extend(key_press(second, true, false).events);
+        input
+    };
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+    app.state.clear_canvas();
+    assert!(app.state.history.can_undo());
+
+    // Undo typed before Save: only Undo runs, whatever the table order.
+    run_frame(&ctx, &mut app, batched(egui::Key::Z, egui::Key::S));
+    assert!(!app.state.history.can_undo());
+    assert_eq!(app.state.modal, ActiveModal::None);
+
+    // Save typed before Redo: only Save runs (Save As for an untitled canvas).
+    run_frame(&ctx, &mut app, batched(egui::Key::S, egui::Key::Y));
+    assert!(matches!(app.state.modal, ActiveModal::SaveAsPath { .. }));
+    assert!(app.state.history.can_redo());
+}

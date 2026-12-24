@@ -10,8 +10,8 @@ use eframe::egui;
 use crate::clipboard::ArboardClipboard;
 use crate::clipboard::ImageClipboard;
 use crate::state::{
-    ActiveModal, COMMANDS, OmniCommand, PaintAppState, PendingAction, PointerButton,
-    ShortcutCommand, chord_command, command_label, global_chord_command, menu_text,
+    ActiveModal, COMMANDS, CommandEntry, OmniCommand, PaintAppState, PendingAction, PointerButton,
+    ShortcutCommand, chord_command, global_chord_command, menu_text,
 };
 use crate::theme;
 #[cfg(not(target_arch = "wasm32"))]
@@ -336,6 +336,23 @@ impl PaintApp {
         Self::key_down_event(i, key, |m| m.command && m.shift == shift && !m.alt)
     }
 
+    /// Returns the command of the earliest key press of this frame whose table
+    /// chord matches the held modifiers and that `accept` allows, so several
+    /// presses batched into one frame resolve in the order they were typed.
+    fn pressed_chord(
+        i: &egui::InputState,
+        ctrl: bool,
+        shift: bool,
+        accept: impl Fn(ShortcutCommand) -> bool,
+    ) -> Option<ShortcutCommand> {
+        i.events.iter().find_map(|event| match event {
+            egui::Event::Key {
+                key, pressed: true, ..
+            } => chord_command(ctrl, shift, *key).filter(|&command| accept(command)),
+            _ => None,
+        })
+    }
+
     fn shortcut_from_input(
         &self,
         i: &egui::InputState,
@@ -362,14 +379,11 @@ impl PaintApp {
             return Some(ShortcutCommand::OpenOmniBar);
         }
         if text_focus {
-            if self.state.text_entry.is_some() && ctrl && i.key_pressed(egui::Key::S) {
-                return Some(if shift {
-                    ShortcutCommand::SaveAs
-                } else {
-                    ShortcutCommand::Save
-                });
-            }
-            return None;
+            // Only the Save chords reach the canvas while its text draft is edited.
+            let save = |command| matches!(command, ShortcutCommand::Save | ShortcutCommand::SaveAs);
+            return (self.state.text_entry.is_some() && ctrl)
+                .then(|| Self::pressed_chord(i, ctrl, shift, save))
+                .flatten();
         }
         if let Some(clip_cmd) = i.events.iter().find_map(|event| match event {
             egui::Event::Cut => Some(ShortcutCommand::Cut),
@@ -379,7 +393,7 @@ impl PaintApp {
         }) {
             return Some(clip_cmd);
         }
-        if let Some(command) = chord_command(ctrl, shift, |key| i.key_pressed(key)) {
+        if let Some(command) = Self::pressed_chord(i, ctrl, shift, |_| true) {
             return Some(command);
         }
         if ctrl {
@@ -648,30 +662,29 @@ impl PaintApp {
 
     fn ui_image_menu(&mut self, ui: &mut egui::Ui) {
         Self::menu_button(ui, "Image", |ui| {
-            for entry in &COMMANDS {
-                let OmniCommand::Transform(transform) = entry.command else {
-                    continue;
-                };
+            let resize = |entry: &&CommandEntry| entry.command == OmniCommand::ResizeCanvas;
+            let transforms =
+                |entry: &&CommandEntry| matches!(entry.command, OmniCommand::Transform(_));
+            for entry in COMMANDS
+                .iter()
+                .filter(transforms)
+                .chain(COMMANDS.iter().filter(resize))
+            {
                 if ui.button(entry.label).clicked() {
-                    self.state.apply_transform(transform);
+                    self.run_omni_command(entry.command);
                     ui.close();
                 }
                 // One group each for rotations, flips and color operations.
                 if matches!(
-                    transform,
-                    ImageTransform::Rotate180
-                        | ImageTransform::FlipVertical
-                        | ImageTransform::InvertColors
+                    entry.command,
+                    OmniCommand::Transform(
+                        ImageTransform::Rotate180
+                            | ImageTransform::FlipVertical
+                            | ImageTransform::InvertColors
+                    )
                 ) {
                     ui.separator();
                 }
-            }
-            if ui
-                .button(command_label(OmniCommand::ResizeCanvas))
-                .clicked()
-            {
-                self.state.open_resize_modal();
-                ui.close();
             }
         });
     }

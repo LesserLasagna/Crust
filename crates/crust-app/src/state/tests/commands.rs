@@ -4,10 +4,17 @@ use crust_core::{ImageTransform, Tool};
 use eframe::egui::Key;
 
 use super::super::commands::{
-    COMMANDS, EXTRA_SHORTCUTS, OmniCommand, chord_command, command_label, global_chord_command,
-    menu_text, tool_hotkey, tool_order,
+    COMMANDS, EXTRA_SHORTCUTS, OmniCommand, chord_command, global_chord_command, menu_text,
+    tool_hotkey, tool_order,
 };
 use super::super::{ShortcutCommand, tool_label};
+
+fn command_label(command: OmniCommand) -> &'static str {
+    COMMANDS
+        .iter()
+        .find(|entry| entry.command == command)
+        .map_or("", |entry| entry.label)
+}
 
 fn shortcut(command: ShortcutCommand) -> String {
     menu_text(OmniCommand::Shortcut(command))
@@ -127,73 +134,72 @@ fn menu_text_comes_from_the_table_with_the_first_shortcut_hint() {
 
 #[test]
 fn chord_command_resolves_keys_through_the_table() {
-    let only = |key: Key| move |pressed: Key| pressed == key;
-
     // Ctrl chords: Shift picks the Shift-specific chord, and is otherwise ignored.
     assert_eq!(
-        chord_command(true, false, only(Key::Z)),
+        chord_command(true, false, Key::Z),
         Some(ShortcutCommand::Undo)
     );
     assert_eq!(
-        chord_command(true, true, only(Key::Z)),
+        chord_command(true, true, Key::Z),
         Some(ShortcutCommand::Redo)
     );
     assert_eq!(
-        chord_command(true, false, only(Key::Y)),
+        chord_command(true, false, Key::Y),
         Some(ShortcutCommand::Redo)
     );
     assert_eq!(
-        chord_command(true, false, only(Key::S)),
+        chord_command(true, false, Key::S),
         Some(ShortcutCommand::Save)
     );
     assert_eq!(
-        chord_command(true, true, only(Key::S)),
+        chord_command(true, true, Key::S),
         Some(ShortcutCommand::SaveAs)
     );
     assert_eq!(
-        chord_command(true, true, only(Key::O)),
+        chord_command(true, true, Key::O),
         Some(ShortcutCommand::Open)
     );
     for key in [Key::Equals, Key::Plus] {
         assert_eq!(
-            chord_command(true, false, only(key)),
+            chord_command(true, false, key),
             Some(ShortcutCommand::ZoomIn)
         );
     }
     assert_eq!(
-        chord_command(true, false, only(Key::G)),
+        chord_command(true, false, Key::G),
         Some(ShortcutCommand::TogglePixelGrid)
     );
     assert_eq!(
-        chord_command(true, false, only(Key::Comma)),
+        chord_command(true, false, Key::Comma),
         Some(ShortcutCommand::OpenSettings)
     );
     // Single keys never fire with Ctrl held, and Ctrl chords never fire without it.
-    assert_eq!(chord_command(true, false, only(Key::B)), None);
-    assert_eq!(chord_command(true, false, only(Key::Delete)), None);
-    assert_eq!(chord_command(false, false, only(Key::Z)), None);
-    assert_eq!(chord_command(false, false, only(Key::N)), None);
+    assert_eq!(chord_command(true, false, Key::B), None);
+    assert_eq!(chord_command(true, false, Key::Delete), None);
+    assert_eq!(chord_command(false, false, Key::Z), None);
+    assert_eq!(chord_command(false, false, Key::N), None);
 
     assert_eq!(
-        chord_command(false, false, only(Key::G)),
+        chord_command(false, false, Key::G),
         Some(ShortcutCommand::SelectTool(Tool::Fill))
     );
     assert_eq!(
-        chord_command(false, true, only(Key::S)),
+        chord_command(false, true, Key::S),
         Some(ShortcutCommand::SelectTool(Tool::Select))
     );
     assert_eq!(
-        chord_command(false, false, only(Key::O)),
+        chord_command(false, false, Key::O),
         Some(ShortcutCommand::SelectTool(Tool::Ellipse))
     );
     for key in [Key::Delete, Key::Backspace] {
         assert_eq!(
-            chord_command(false, false, only(key)),
+            chord_command(false, false, key),
             Some(ShortcutCommand::DeleteSelection)
         );
     }
-    assert_eq!(chord_command(false, false, |_| false), None);
+    assert_eq!(chord_command(false, false, Key::Enter), None);
 
+    let only = |key: Key| move |pressed: Key| pressed == key;
     // Only the pixel grid and Settings chords fire from a focused non-text widget.
     assert_eq!(
         global_chord_command(only(Key::G)),

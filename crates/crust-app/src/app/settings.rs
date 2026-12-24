@@ -183,7 +183,7 @@ fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> boo
             let (tools, commands): (Vec<&CommandEntry>, Vec<&CommandEntry>) = COMMANDS
                 .iter()
                 .filter(|entry| !entry.hint.is_empty())
-                .partition(|entry| entry.category == "Tool");
+                .partition(|entry| entry.selected_tool().is_some());
             let rows = commands
                 .iter()
                 .map(|entry| (entry.hint, entry.label.to_owned()))

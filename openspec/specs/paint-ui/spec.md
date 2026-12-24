@@ -455,12 +455,17 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - THEN it lists tool selection (Select, Pencil, Eraser, Fill, Line, Rect, Ellipse, Eyedropper, Text), file operations (New, Open, Save, Save As), edit/history (Undo, Redo, Cut, Copy, Paste, Delete Selection, Clear Canvas, Resize Canvas), view (Zoom In, Zoom Out, Reset Zoom 100%, Toggle Pixel Grid), image transforms (Rotate 90° CW/CCW, Rotate 180°, Flip Horizontal/Vertical, Invert Colors), and application commands (Settings, About), each with its shortcut hint from the canonical bindings where one exists, and browser-reserved chords that never reach the page on `wasm32` stay reachable through the `View` menu entry
 
 ### Requirement: Single Command Table
-`crust-app` SHALL define each command's name, menu name, shortcut hint, and triggering keys once, in one table, and derive from it the tool panel order, keyboard shortcut dispatch, the `File` / `Edit` / `Image` / `View` menu item text, the `Settings -> Interface` shortcut overview, and the Omni Bar rows, on desktop and `wasm32`.
+`crust-app` SHALL define the name, menu name, shortcut hint, and triggering keys of every Omni Bar command once, in one table, and derive from it the tool panel order, keyboard shortcut dispatch, the menu item text of those commands, the `Settings -> Interface` shortcut overview, and the Omni Bar rows, on desktop and `wasm32`. `Quit`, `Crop to Selection`, the `Help` menu, the Omni Bar launcher, `Enter`, `Esc`, and `[` / `]` stay outside the table.
 
 #### Scenario: Menus, shortcuts, the Settings overview, and the Omni Bar agree
 - GIVEN the command table entry `Save As...` with hint `Ctrl+Shift+S`
-- WHEN the `File` menu, the `Settings -> Interface` shortcut overview, and the Omni Bar are shown, and `Ctrl+Shift+S` is pressed
-- THEN the menu item reads `Save As... (Ctrl+Shift+S)`, the overview and the Omni Bar row show `Ctrl+Shift+S` beside `Save As...`, and the key press and a click on any of them run the same Save As path
+- WHEN each surface is inspected separately, and `Ctrl+Shift+S` is pressed with no modal open
+- THEN the menu item reads `Save As... (Ctrl+Shift+S)`, the overview and the Omni Bar row show `Ctrl+Shift+S` beside `Save As...`, and the key press, the menu item, and the Omni Bar row run the same Save As path
+
+#### Scenario: Presses batched into one frame run the earliest one
+- GIVEN no modal and no focused text field, with `Ctrl` held
+- WHEN `Z` and then `S` are pressed within one frame
+- THEN only Undo runs, and while a `Place Text` draft is being edited only the Save and Save As keys of the table reach the canvas
 
 #### Scenario: A Shift-specific chord wins and single keys need no modifier
 - GIVEN no modal and no focused text field

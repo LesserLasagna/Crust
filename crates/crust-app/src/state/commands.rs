@@ -155,7 +155,7 @@ impl CommandEntry {
     }
 
     /// The tool this entry selects, if it is a tool command.
-    const fn selected_tool(&self) -> Option<Tool> {
+    pub(crate) const fn selected_tool(&self) -> Option<Tool> {
         match self.command {
             OmniCommand::Shortcut(ShortcutCommand::SelectTool(tool)) => Some(tool),
             _ => None,
@@ -257,16 +257,6 @@ fn command_entry(command: OmniCommand) -> Option<&'static CommandEntry> {
     COMMANDS.iter().find(|entry| entry.command == command)
 }
 
-/// Returns the full name of `command` (empty when it is not in the table).
-#[must_use]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) fn command_label(command: OmniCommand) -> &'static str {
-    command_entry(command).map_or("", |entry| entry.label)
-}
-
 /// Returns the menu item text of `command` (empty when it is not in the table).
 #[must_use]
 #[expect(
@@ -297,7 +287,7 @@ pub(crate) fn tool_hotkey(tool: Tool) -> &'static str {
         .map_or("", |entry| entry.hint)
 }
 
-/// Returns the shortcut command whose chord is down according to `pressed`.
+/// Returns the shortcut command that a press of `key` triggers.
 ///
 /// Only chords whose `Ctrl` requirement equals `ctrl` are considered. A chord
 /// that requires `Shift` wins over one on the same key that does not.
@@ -306,15 +296,10 @@ pub(crate) fn tool_hotkey(tool: Tool) -> &'static str {
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) fn chord_command(
-    ctrl: bool,
-    shift: bool,
-    pressed: impl Fn(Key) -> bool,
-) -> Option<ShortcutCommand> {
+pub(crate) fn chord_command(ctrl: bool, shift: bool, key: Key) -> Option<ShortcutCommand> {
     let find = |want_shift: bool| {
         shortcut_chords().find_map(|(chord, command)| {
-            (chord.ctrl == ctrl && chord.shift == want_shift && pressed(chord.key))
-                .then_some(command)
+            (chord.ctrl == ctrl && chord.shift == want_shift && chord.key == key).then_some(command)
         })
     };
     shift.then(|| find(true)).flatten().or_else(|| find(false))
