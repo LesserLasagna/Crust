@@ -6,8 +6,8 @@ Defines pure-Rust PNG encoding, decoding, dimension safety guards, pixel format 
 
 ## Surface Parity
 
-- Desktop/Web GUI: `crust-app` uses `Canvas::from_png_bytes` and `Canvas::to_png_bytes` across both native desktop and browser WebAssembly (`wasm32`) so dimension bounds (`MAX_PNG_DIMENSION`), RGBA8 normalization, and error semantics are identical regardless of whether bytes come from local disk, browser file pickers, Blob downloads, or canvas drag-and-drop. For OS/browser clipboard PNG payloads on both targets, `crust-app` additionally shares `decode_bounded_clipboard_png` (`Canvas::from_png_bytes_budgeted`) and `encode_clipboard_png` with stricter clipboard limits (`MAX_CLIPBOARD_DIM` `16_384`, `MAX_CLIPBOARD_PNG_BYTES` `32 MiB`, `MAX_CANVAS_RGBA_BYTES` `64 MiB`) without changing ordinary file I/O decoding semantics.
-- CLI/OpenAPI/MCP: `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` operate on local filesystem paths using the same `crust-core` `load_png` / `save_png` guarantees without browser picker dependencies.
+- Desktop/Web GUI: `crust-app` uses `Canvas::from_png_bytes` and `Canvas::to_png_bytes` across both native desktop and browser WebAssembly (`wasm32`) so dimension bounds (`MAX_PNG_DIMENSION`), decoded RGBA8 memory budget (`MAX_CANVAS_RGBA_BYTES` `64 MiB`), RGBA8 normalization, and error semantics are identical regardless of whether bytes come from local disk, browser file pickers, Blob downloads, or canvas drag-and-drop. For OS/browser clipboard PNG payloads on both targets, `crust-app` additionally shares `decode_bounded_clipboard_png` (`Canvas::from_png_bytes_budgeted`) and `encode_clipboard_png` with stricter encoded-stream limits (`MAX_CLIPBOARD_DIM` `16_384`, `MAX_CLIPBOARD_PNG_BYTES` `32 MiB`, `MAX_CANVAS_RGBA_BYTES` `64 MiB`).
+- CLI/OpenAPI/MCP: `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` operate on local filesystem paths using the same `crust-core` `load_png` (`MAX_PNG_FILE_BYTES` `64 MiB` bounded read and `MAX_CANVAS_RGBA_BYTES` `64 MiB` decode budget) / `save_png` guarantees without browser picker dependencies.
 
 ## Requirements
 
@@ -25,12 +25,30 @@ Defines pure-Rust PNG encoding, decoding, dimension safety guards, pixel format 
 - THEN it returns `Err(IoError::Io(_))`
 
 ### Requirement: Pre-Allocation Dimension Guard on PNG Decode
-`Canvas::from_png_bytes` SHALL validate PNG header dimensions before allocating frame buffers, rejecting zero dimensions, arithmetic overflows, and widths or heights exceeding `MAX_PNG_DIMENSION` (`16_384`).
+`Canvas::from_png_bytes` and `Canvas::load_png` SHALL validate PNG header dimensions before allocating frame buffers, rejecting zero dimensions, arithmetic overflows, widths or heights exceeding `MAX_PNG_DIMENSION` (`16_384`), and decoded RGBA8 buffers exceeding `MAX_CANVAS_RGBA_BYTES` (`64 MiB`).
 
 #### Scenario: Reject oversized PNG header before frame allocation
 - GIVEN PNG bytes whose IHDR specifies a width or height greater than `MAX_PNG_DIMENSION`
 - WHEN `Canvas::from_png_bytes` decodes the header
 - THEN it returns `Err(IoError::InvalidDimensions(_))` without allocating a full pixel buffer
+
+#### Scenario: Reject PNG dimensions exceeding RGBA memory budget
+- GIVEN PNG bytes whose IHDR dimensions are at most `MAX_PNG_DIMENSION` per side but produce more than `MAX_CANVAS_RGBA_BYTES` (`64 MiB`) of RGBA8 data (such as `4097x4096`)
+- WHEN `Canvas::from_png_bytes` or `Canvas::load_png` decodes the header
+- THEN it returns `Err(IoError::InvalidDimensions(CanvasError::DimensionsOverflow { .. }))` without allocating a frame buffer
+
+### Requirement: Bounded File Read on PNG Load
+`Canvas::load_png` SHALL enforce `MAX_PNG_FILE_BYTES` (`64 MiB`) before and during reads by rejecting oversized regular files via metadata and capping reads with `Read::take(limit + 1)` instead of an unbounded `std::fs::read`.
+
+#### Scenario: Reject oversized PNG file before full read
+- GIVEN a PNG file on disk larger than `MAX_PNG_FILE_BYTES` (`64 MiB`) or a stream exceeding the byte cap
+- WHEN `Canvas::load_png(path)` reads the input
+- THEN it returns `Err(IoError::Io(_))` with `ErrorKind::InvalidData` and a descriptive message without reading past the cap
+
+#### Scenario: Load valid PNG file within budgets
+- GIVEN a valid PNG file within `MAX_PNG_FILE_BYTES` and `MAX_CANVAS_RGBA_BYTES`
+- WHEN `Canvas::load_png(path)` is called
+- THEN it returns `Ok(canvas)` with normalized RGBA8 pixels and `is_dirty() == false`
 
 ### Requirement: PNG Pixel Format Normalization
 `Canvas::from_png_bytes` and `Canvas::load_png` SHALL expand and strip supported PNG color formats (RGBA, RGB, Grayscale, Grayscale+Alpha, Indexed with optional `tRNS`, and 16-bit depth) into tightly packed RGBA8 `Canvas` values with `is_dirty() == false`.

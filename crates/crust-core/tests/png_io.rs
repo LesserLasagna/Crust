@@ -1,10 +1,13 @@
 //! End-to-end PNG workflows through the public `crust-core` API: draw with
 //! the tools, save to a real file, load it back, keep editing.
 
-use std::fs;
+use std::error::Error;
+use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crust_core::io::{MAX_CANVAS_RGBA_BYTES, MAX_PNG_FILE_BYTES};
 use crust_core::{Canvas, CanvasError, Color, History, IoError, Point, StrokeStyle};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -131,4 +134,89 @@ fn file_errors_are_reported_not_panicked() {
         .join("out.png");
     let canvas = Canvas::new(2, 2, Color::BLACK).expect("canvas");
     assert!(matches!(canvas.save_png(&bad_dir), Err(IoError::Io(_))));
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn patch_ihdr_dimensions(png_bytes: &mut [u8], width: u32, height: u32) -> bool {
+    let Some(w) = png_bytes.get_mut(16..20) else {
+        return false;
+    };
+    w.copy_from_slice(&width.to_be_bytes());
+    let Some(h) = png_bytes.get_mut(20..24) else {
+        return false;
+    };
+    h.copy_from_slice(&height.to_be_bytes());
+    let Some(payload) = png_bytes.get(12..29) else {
+        return false;
+    };
+    let crc = crc32(payload);
+    let Some(crc_slot) = png_bytes.get_mut(29..33) else {
+        return false;
+    };
+    crc_slot.copy_from_slice(&crc.to_be_bytes());
+    true
+}
+
+#[test]
+fn oversized_png_file_and_rgba_budget_are_rejected_cleanly() {
+    let oversized = TempPng::new("oversized-file");
+    let file = File::create(&oversized.0).expect("create sparse file");
+    file.set_len(MAX_PNG_FILE_BYTES + 1).expect("set len");
+    drop(file);
+
+    let file_err = Canvas::load_png(&oversized.0).expect_err("oversized file must fail");
+    assert!(matches!(
+        file_err,
+        IoError::Io(ref err) if err.kind() == ErrorKind::InvalidData
+    ));
+    assert!(file_err.source().is_some());
+    assert!(
+        file_err
+            .to_string()
+            .contains(&format!("{MAX_PNG_FILE_BYTES} bytes")),
+        "unexpected error: {file_err}"
+    );
+
+    assert_eq!(MAX_CANVAS_RGBA_BYTES, 64 * 1024 * 1024);
+    let over_rgba = TempPng::new("oversized-rgba");
+    let mut crafted = Canvas::new(2, 2, Color::RED)
+        .expect("canvas")
+        .to_png_bytes()
+        .expect("encode");
+    assert!(patch_ihdr_dimensions(&mut crafted, 4097, 4096));
+    fs::write(&over_rgba.0, &crafted).expect("write crafted png");
+
+    let dim_err = Canvas::load_png(&over_rgba.0).expect_err("RGBA over budget must fail");
+    assert!(matches!(
+        dim_err,
+        IoError::InvalidDimensions(CanvasError::DimensionsOverflow {
+            width: 4097,
+            height: 4096
+        })
+    ));
+    assert!(dim_err.source().is_some());
+    assert!(
+        dim_err.to_string().contains("4097x4096"),
+        "unexpected error: {dim_err}"
+    );
+
+    let bytes_err = Canvas::from_png_bytes(&crafted).expect_err("from_png_bytes must enforce cap");
+    assert!(matches!(
+        bytes_err,
+        IoError::InvalidDimensions(CanvasError::DimensionsOverflow {
+            width: 4097,
+            height: 4096
+        })
+    ));
 }

@@ -1,7 +1,8 @@
 //! Pure-Rust PNG encoding and decoding for [`Canvas`].
 
 use std::fmt;
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{Cursor, ErrorKind, Read};
 use std::path::Path;
 
 use crate::canvas::{Canvas, CanvasError};
@@ -9,6 +10,13 @@ use crate::canvas::{Canvas, CanvasError};
 /// Maximum width or height accepted when decoding external PNG files,
 /// guarding against crafted headers causing unbounded pre-decode allocations.
 pub const MAX_PNG_DIMENSION: u32 = 16_384;
+
+/// Maximum encoded PNG file size (`64 MiB`) read from disk by [`Canvas::load_png`].
+pub const MAX_PNG_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum decoded RGBA8 buffer size (`64 MiB`, matching `4096 x 4096` pixels)
+/// enforced by default in [`Canvas::from_png_bytes`] and [`Canvas::load_png`].
+pub const MAX_CANVAS_RGBA_BYTES: usize = 64 * 1024 * 1024;
 
 /// Errors returned when encoding, decoding, reading, or writing PNG images.
 #[derive(Debug)]
@@ -178,6 +186,39 @@ fn normalize_to_rgba8(
     Ok(rgba)
 }
 
+/// Builds an [`IoError::Io`] (`InvalidData`) for PNG inputs exceeding `max_bytes`.
+fn oversized_png_file_error(max_bytes: u64) -> IoError {
+    IoError::Io(std::io::Error::new(
+        ErrorKind::InvalidData,
+        format!("PNG file exceeds maximum supported size of {max_bytes} bytes"),
+    ))
+}
+
+/// Reads at most `max_bytes` from `reader`, returning [`IoError::Io`] with
+/// [`ErrorKind::InvalidData`] if more than `max_bytes` are available.
+fn read_limited(reader: impl Read, max_bytes: u64) -> Result<Vec<u8>, IoError> {
+    let mut bytes = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    let actual = u64::try_from(bytes.len()).map_err(|_| oversized_png_file_error(max_bytes))?;
+    if actual > max_bytes {
+        return Err(oversized_png_file_error(max_bytes));
+    }
+    Ok(bytes)
+}
+
+/// Opens `path` and reads at most `max_bytes`, rejecting oversized regular files
+/// from metadata before allocating and guarding growing/streaming inputs via `.take()`.
+fn read_file_limited(path: &Path, max_bytes: u64) -> Result<Vec<u8>, IoError> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.is_file() && meta.len() > max_bytes {
+        return Err(oversized_png_file_error(max_bytes));
+    }
+    read_limited(file, max_bytes)
+}
+
 impl Canvas {
     /// Encodes the canvas as an 8-bit RGBA PNG byte vector.
     ///
@@ -230,19 +271,22 @@ impl Canvas {
     }
 
     /// Decodes a PNG byte slice and normalizes it into an RGBA8 [`Canvas`]
-    /// with `is_dirty() == false`.
+    /// with `is_dirty() == false`, enforcing [`MAX_CANVAS_RGBA_BYTES`] (`64 MiB`).
     ///
     /// Supports 8-bit and 16-bit (stripped to 8-bit) Grayscale, Grayscale+Alpha,
     /// RGB, RGBA, and Indexed/Palette PNG images (including `tRNS` transparency).
+    /// Use [`Self::from_png_bytes_budgeted`] when an explicit custom RGBA byte
+    /// budget is required.
     ///
     /// # Errors
     /// Returns [`IoError::Decode`] for empty or malformed PNG data,
-    /// [`IoError::InvalidDimensions`] for zero, overflowing, or oversized
-    /// (`> MAX_PNG_DIMENSION`) dimensions, [`IoError::UnsupportedFormat`] for
-    /// un-normalizable color formats, or [`IoError::InvalidBufferSize`] if the
-    /// decoded frame buffer size does not match expected pixels.
+    /// [`IoError::InvalidDimensions`] for zero, overflowing, oversized
+    /// (`> MAX_PNG_DIMENSION`), or over-budget (`> MAX_CANVAS_RGBA_BYTES`)
+    /// dimensions, [`IoError::UnsupportedFormat`] for un-normalizable color
+    /// formats, or [`IoError::InvalidBufferSize`] if the decoded frame buffer
+    /// size does not match expected pixels.
     pub fn from_png_bytes(bytes: &[u8]) -> Result<Self, IoError> {
-        Self::from_png_bytes_budgeted(bytes, usize::MAX)
+        Self::from_png_bytes_budgeted(bytes, MAX_CANVAS_RGBA_BYTES)
     }
 
     /// Decodes a PNG byte slice into a [`Canvas`], rejecting images whose RGBA byte size
@@ -317,13 +361,16 @@ impl Canvas {
         Self::from_rgba(info.width, info.height, rgba).map_err(IoError::from)
     }
 
-    /// Reads a PNG file from `path` and decodes it via [`Self::from_png_bytes`].
+    /// Reads a PNG file from `path` with a bounded [`MAX_PNG_FILE_BYTES`] (`64 MiB`)
+    /// limit and decodes it via [`Self::from_png_bytes`] (enforcing
+    /// [`MAX_CANVAS_RGBA_BYTES`] `64 MiB`).
     ///
     /// # Errors
-    /// Returns [`IoError::Io`] if reading `path` fails, or any error returned
-    /// by [`Self::from_png_bytes`].
+    /// Returns [`IoError::Io`] if opening or reading `path` fails or if the file
+    /// exceeds [`MAX_PNG_FILE_BYTES`] ([`ErrorKind::InvalidData`]), or any error
+    /// returned by [`Self::from_png_bytes`].
     pub fn load_png(path: impl AsRef<Path>) -> Result<Self, IoError> {
-        let bytes = std::fs::read(path)?;
+        let bytes = read_file_limited(path.as_ref(), MAX_PNG_FILE_BYTES)?;
         Self::from_png_bytes(&bytes)
     }
 }
@@ -331,10 +378,15 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::fs::File;
+    use std::io::{Cursor, ErrorKind, Read};
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{IoError, MAX_PNG_DIMENSION, normalize_to_rgba8};
+    use super::{
+        IoError, MAX_CANVAS_RGBA_BYTES, MAX_PNG_DIMENSION, MAX_PNG_FILE_BYTES, normalize_to_rgba8,
+        read_file_limited, read_limited,
+    };
     use crate::canvas::{Canvas, CanvasError};
     use crate::color::Color;
 
@@ -635,6 +687,109 @@ mod tests {
             Err(IoError::InvalidBufferSize {
                 expected: 6,
                 actual: 3
+            })
+        ));
+    }
+
+    struct CountingRepeat {
+        remaining: usize,
+        read_calls_bytes: usize,
+    }
+
+    impl Read for CountingRepeat {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.remaining);
+            buf[..n].fill(0xAB);
+            self.remaining -= n;
+            self.read_calls_bytes += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_limited_accepts_exact_limit_and_stops_at_limit_plus_one() {
+        let exact = vec![0x42_u8; 16];
+        let got = read_limited(Cursor::new(&exact), 16).unwrap();
+        assert_eq!(got, exact);
+
+        let mut reader = CountingRepeat {
+            remaining: 1024,
+            read_calls_bytes: 0,
+        };
+        let err = read_limited(&mut reader, 16).unwrap_err();
+        assert!(reader.read_calls_bytes <= 17);
+        assert!(matches!(
+            err,
+            IoError::Io(ref io_err) if io_err.kind() == ErrorKind::InvalidData
+        ));
+        assert!(err.to_string().contains("16 bytes"));
+        assert!(err.source().is_some());
+    }
+
+    #[test]
+    fn load_png_rejects_oversized_file_and_rgba_budget_before_allocation() {
+        let oversized_path = unique_temp_path("oversized_file");
+        let file = File::create(&oversized_path).unwrap();
+        file.set_len(MAX_PNG_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        let err = Canvas::load_png(&oversized_path).unwrap_err();
+        std::fs::remove_file(&oversized_path).unwrap();
+        assert!(matches!(
+            err,
+            IoError::Io(ref io_err) if io_err.kind() == ErrorKind::InvalidData
+        ));
+        assert!(
+            err.to_string()
+                .contains(&format!("{MAX_PNG_FILE_BYTES} bytes"))
+        );
+
+        let small_path = unique_temp_path("small_file");
+        std::fs::write(&small_path, [0_u8; 17]).unwrap();
+        let small_err = read_file_limited(&small_path, 16).unwrap_err();
+        std::fs::remove_file(&small_path).unwrap();
+        assert!(matches!(
+            small_err,
+            IoError::Io(ref io_err) if io_err.kind() == ErrorKind::InvalidData
+        ));
+
+        // Dimensions <= MAX_PNG_DIMENSION per side but > MAX_CANVAS_RGBA_BYTES (64 MiB).
+        assert_eq!(MAX_CANVAS_RGBA_BYTES, 4096 * 4096 * 4);
+        let valid = Canvas::new(2, 2, Color::RED)
+            .unwrap()
+            .to_png_bytes()
+            .unwrap();
+        let mut over_rgba = valid.clone();
+        patch_ihdr_dimensions(&mut over_rgba, 4097, 4096);
+        assert!(matches!(
+            Canvas::from_png_bytes(&over_rgba),
+            Err(IoError::InvalidDimensions(
+                CanvasError::DimensionsOverflow {
+                    width: 4097,
+                    height: 4096
+                }
+            ))
+        ));
+
+        let mut max_square = valid;
+        patch_ihdr_dimensions(&mut max_square, MAX_PNG_DIMENSION, MAX_PNG_DIMENSION);
+        assert!(matches!(
+            Canvas::from_png_bytes(&max_square),
+            Err(IoError::InvalidDimensions(CanvasError::DimensionsOverflow {
+                width,
+                height
+            })) if width == MAX_PNG_DIMENSION && height == MAX_PNG_DIMENSION
+        ));
+
+        let budget_path = unique_temp_path("over_rgba_budget");
+        std::fs::write(&budget_path, &over_rgba).unwrap();
+        let load_err = Canvas::load_png(&budget_path).unwrap_err();
+        std::fs::remove_file(&budget_path).unwrap();
+        assert!(matches!(
+            load_err,
+            IoError::InvalidDimensions(CanvasError::DimensionsOverflow {
+                width: 4097,
+                height: 4096
             })
         ));
     }
