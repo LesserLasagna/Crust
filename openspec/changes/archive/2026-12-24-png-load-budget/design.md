@@ -18,9 +18,10 @@
    - Reads in bounded `8 KiB` stack chunks retrying `ErrorKind::Interrupted`, clamping dynamic growth strictly to `remaining` so capacity never exceeds `max_bytes`, and probes one extra byte on the stack at the exact limit so an EOF check never doubles the vector allocation.
    - Private `read_png_file(path)` binds `MAX_PNG_FILE_BYTES` directly (no test-only limit parameter), rejects oversized regular files via metadata before allocating, and passes `metadata().len()` as `initial_capacity`.
 
-3. **Aligned creation, resize, save, and decode budget**:
-   - `Canvas::checked_byte_len` enforces `bytes <= MAX_CANVAS_RGBA_BYTES`, so `Canvas::new`, `Canvas::from_rgba`, `Canvas::resize`, `Canvas::resize_stretch`, `io::checked_rgba_len`, `Canvas::to_png_bytes`, `Canvas::from_png_bytes`, and `Canvas::from_png_bytes_budgeted` all share the exact same hard ceiling.
-   - `Canvas::save_png` checks `encoded_len <= MAX_PNG_FILE_BYTES` before calling `std::fs::write`, preventing truncation or overwrite of an existing file with an unloadable PNG.
+3. **Aligned creation, resize, save, export, and decode budget**:
+   - `Canvas::validate_dimensions` (public wrapper over `Canvas::checked_byte_len`) enforces `bytes <= MAX_CANVAS_RGBA_BYTES`, so `Canvas::new`, `Canvas::from_rgba`, `Canvas::resize`, `Canvas::resize_stretch`, `io::checked_rgba_len`, `Canvas::to_png_bytes`, `Canvas::from_png_bytes`, and `Canvas::from_png_bytes_budgeted` all share the exact same hard ceiling.
+   - `commit_canvas_resize`, `confirm_resize_canvas`, and `exec_canvas_resize` call `Canvas::validate_dimensions` before committing pending text entries, cancelling strokes, committing floating selections, or clearing selection/dirty/history.
+   - Path-based saves and exports (`Canvas::save_png` and `crust-cli` `format_png_output` when `out_path.is_some()`) check `encoded_len <= MAX_PNG_FILE_BYTES` before creating parent directories or opening/truncating destination files. Byte-based browser imports/downloads enforce `MAX_CANVAS_RGBA_BYTES` without the path-only encoded-file cap.
 
 4. **Non-breaking error variant reuse**:
    - Oversized files return `IoError::Io(std::io::Error::new(ErrorKind::InvalidData, ...))`, preserving the exact documented `IoError` variant set and `Error::source()` semantics.

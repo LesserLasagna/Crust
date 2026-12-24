@@ -95,6 +95,17 @@ pub struct Canvas {
 }
 
 impl Canvas {
+    /// Validates that `width x height` is non-zero, does not overflow, and fits
+    /// within [`MAX_CANVAS_RGBA_BYTES`], returning the exact RGBA byte length.
+    ///
+    /// # Errors
+    /// Returns [`CanvasError::ZeroDimension`] if `width == 0` or `height == 0`,
+    /// or [`CanvasError::DimensionsOverflow`] if `width * height * 4` overflows
+    /// or exceeds [`MAX_CANVAS_RGBA_BYTES`].
+    pub fn validate_dimensions(width: u32, height: u32) -> Result<usize, CanvasError> {
+        Self::checked_byte_len(width, height)
+    }
+
     /// Computes the exact RGBA byte count for `width x height`, rejecting zero,
     /// overflowing, or over-budget (`> MAX_CANVAS_RGBA_BYTES`) sizes.
     pub(crate) fn checked_byte_len(width: u32, height: u32) -> Result<usize, CanvasError> {

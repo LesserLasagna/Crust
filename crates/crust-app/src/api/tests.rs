@@ -667,3 +667,56 @@ fn openapi_spec_contract_parity_covers_all_routes() {
         "OPENAPI_ROUTES must stay 1:1 with openapi/crust-api.yaml"
     );
 }
+
+#[test]
+fn api_resize_budget_rejection_preserves_pending_edits() {
+    use crust_core::{Color, Point, SelectionBuffer, SelectionRect, Tool};
+
+    use super::schema::{ApiCommand, ResizeMode};
+    use crate::state::{ActiveSelection, FloatingSelection, PointerButton};
+
+    let mut state = PaintAppState::with_canvas(Canvas::new(16, 16, Color::WHITE).unwrap());
+    state.set_tool(Tool::Text);
+    state.begin_stroke(Point::new(1, 1), PointerButton::Primary);
+    state.set_text_entry_text("pending");
+    let bounds = SelectionRect::new(2, 2, 4, 4).unwrap();
+    let patch = SelectionBuffer::from_rgba(4, 4, [255, 0, 0, 255].repeat(16)).unwrap();
+    state.selection = Some(ActiveSelection {
+        bounds,
+        floating: Some(FloatingSelection {
+            origin_snapshot: None,
+            patch,
+            offset: Point::new(2, 2),
+            action: "Paste",
+        }),
+    });
+    let before_rgba = state.canvas.as_rgba().to_vec();
+    let before_dirty = state.canvas.is_dirty();
+    let before_undo = state.history.undo_len();
+
+    for mode in [ResizeMode::Crop, ResizeMode::Stretch] {
+        let resp = super::handlers::execute_command(
+            &mut state,
+            ApiCommand::CanvasResize {
+                width: 4097,
+                height: 4096,
+                mode,
+                fill: None,
+            },
+        );
+        assert_eq!(resp.status, 422);
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["code"], "resize_failed");
+        assert!(state.text_entry.is_some());
+        assert!(
+            state
+                .selection
+                .as_ref()
+                .is_some_and(|s| s.bounds == bounds && s.floating.is_some())
+        );
+        assert_eq!((state.canvas.width(), state.canvas.height()), (16, 16));
+        assert_eq!(state.canvas.as_rgba(), before_rgba.as_slice());
+        assert_eq!(state.canvas.is_dirty(), before_dirty);
+        assert_eq!(state.history.undo_len(), before_undo);
+    }
+}

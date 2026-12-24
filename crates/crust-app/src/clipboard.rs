@@ -554,7 +554,10 @@ mod tests {
             .copy_from_slice(&(!crc).to_be_bytes());
         let budget_err =
             decode_bounded_clipboard_png(&budget_png).expect_err("RGBA8 > 64 MiB must fail");
-        assert!(!budget_err.is_empty());
+        assert!(
+            budget_err.contains("invalid PNG dimensions") && budget_err.contains("4097x4096"),
+            "expected invalid PNG dimensions error for 4097x4096, got: {budget_err}"
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

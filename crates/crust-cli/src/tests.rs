@@ -657,4 +657,35 @@ mod discovery_trust {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn format_png_output_rejects_oversized_file_without_touching_destination() {
+        let base = std::env::temp_dir().join(format!(
+            "crust-cli-png-cap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let existing = base.join("existing.png");
+        fs::write(&existing, b"keep-me").unwrap();
+        let nested = base.join("never-created").join("out.png");
+        let oversized_len = usize::try_from(crust_core::MAX_PNG_FILE_BYTES).unwrap() + 1;
+        let oversized = vec![0_u8; oversized_len];
+
+        let err =
+            crate::live::format_png_output(oversized.clone(), Some(&existing), false).unwrap_err();
+        assert!(err.0.contains("maximum supported size"), "got: {}", err.0);
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+
+        let nested_err =
+            crate::live::format_png_output(oversized, Some(&nested), false).unwrap_err();
+        assert!(nested_err.0.contains("maximum supported size"));
+        assert!(!base.join("never-created").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

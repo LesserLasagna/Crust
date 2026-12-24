@@ -566,6 +566,8 @@ fn exec_canvas_resize(
     if width == state.canvas.width() && height == state.canvas.height() {
         return Ok(mutation_ok(state, "Canvas already at requested size"));
     }
+    Canvas::validate_dimensions(width, height)
+        .map_err(|err| ApiError::unprocessable("resize_failed", err.to_string()))?;
     state.confirm_text_entry();
     state.cancel_stroke();
     state.commit_floating_selection();
