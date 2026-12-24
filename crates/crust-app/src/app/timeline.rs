@@ -29,6 +29,9 @@ pub(super) struct TimelineThumbs {
     current: Option<egui::TextureHandle>,
     /// Whether the canvas changed since `current` was built.
     current_stale: bool,
+    /// How many times `current` was built, so tests can tell a rebuild from a wait.
+    #[cfg(test)]
+    current_builds: usize,
 }
 
 impl TimelineThumbs {
@@ -156,7 +159,9 @@ impl PaintApp {
             })
             .collect();
         self.timeline_thumbs.revision = revision;
-        self.timeline_thumbs.current = None;
+        // The previous current thumbnail stays until the canvas settles: a stroke
+        // adds its history state when it starts, not when it ends.
+        self.timeline_thumbs.current_stale = true;
         true
     }
 
@@ -171,6 +176,10 @@ impl PaintApp {
             return;
         }
         self.timeline_thumbs.current_stale = !settled;
+        #[cfg(test)]
+        {
+            self.timeline_thumbs.current_builds += 1;
+        }
         let image = thumbnail_image(self.state.committed_canvas());
         match &mut self.timeline_thumbs.current {
             Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
@@ -348,26 +357,34 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = PaintApp::new();
         frame(&ctx, &mut app);
-        assert!(!app.timeline_thumbs.current_stale);
+        frame(&ctx, &mut app);
+        let built = app.timeline_thumbs.current_builds;
+        assert_eq!(built, 1);
 
-        // Every frame of a stroke in progress repaints the canvas, but the
-        // thumbnail is only marked stale, not rebuilt.
+        // A stroke adds its history state when it starts and repaints the canvas
+        // on every frame, yet the previous thumbnail is kept until it ends.
         app.state.set_tool(Tool::Pencil);
         app.state
             .begin_stroke(Point::new(0, 0), PointerButton::Primary);
         for x in 1..4 {
             app.state.continue_stroke(Point::new(x, 0));
             frame(&ctx, &mut app);
+            assert_eq!(app.timeline_thumbs.current_builds, built);
             assert!(app.timeline_thumbs.current_stale);
-            assert!(app.timeline_thumbs.current.is_some());
         }
+        assert_eq!(cached(&app), [0]);
 
-        // Ending the stroke adds a history state; the thumbnail is rebuilt once.
+        // Ending the stroke rebuilds it once, and idle frames do not rebuild it.
         app.state.end_stroke();
         frame(&ctx, &mut app);
+        assert_eq!(app.timeline_thumbs.current_builds, built + 1);
         assert!(!app.timeline_thumbs.current_stale);
-        assert_eq!(cached(&app), [0]);
         frame(&ctx, &mut app);
-        assert!(!app.timeline_thumbs.current_stale);
+        assert_eq!(app.timeline_thumbs.current_builds, built + 1);
+
+        // Undo is not a drag: the thumbnail follows on the next frame.
+        assert!(app.state.undo());
+        frame(&ctx, &mut app);
+        assert_eq!(app.timeline_thumbs.current_builds, built + 2);
     }
 }
