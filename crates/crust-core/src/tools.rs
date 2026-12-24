@@ -19,7 +19,6 @@ struct SeedBitset {
     active_words: Vec<usize>,
     width: usize,
     height: usize,
-    remaining: usize,
 }
 
 impl SeedBitset {
@@ -30,7 +29,6 @@ impl SeedBitset {
             active_words: Vec::new(),
             width,
             height,
-            remaining: 0,
         }
     }
 
@@ -56,7 +54,6 @@ impl SeedBitset {
                 self.active_words.push(word_idx);
             }
             *word |= mask;
-            self.remaining += 1;
         }
     }
 
@@ -74,7 +71,6 @@ impl SeedBitset {
             while word != 0 && stack.len() < MAX_FLOOD_FILL_STACK {
                 let bit = word.trailing_zeros();
                 word &= !(1_u64 << bit);
-                self.remaining -= 1;
                 if let Ok(bit_usize) = usize::try_from(bit) {
                     let index = word_idx * 64 + bit_usize;
                     let ux = index % self.width;
@@ -1281,13 +1277,11 @@ mod tests {
         bs.set(0, -1);
         bs.set(8, 0);
         bs.set(0, 4);
-        assert_eq!(bs.remaining, 0);
         assert!(bs.active_words.is_empty());
 
         bs.set(3, 2);
         bs.set(3, 2);
         bs.set(7, 3);
-        assert_eq!(bs.remaining, 2);
         assert_eq!(bs.active_words.len(), 1);
 
         // Pre-populate stack to MAX_FLOOD_FILL_STACK - 1 to exercise partial word drain.
@@ -1295,13 +1289,11 @@ mod tests {
         bs.drain_into(&mut out, |_, _| true);
         assert_eq!(out.len(), MAX_FLOOD_FILL_STACK);
         assert_eq!(out.last().copied(), Some((3, 2)));
-        assert_eq!(bs.remaining, 1);
         assert_eq!(bs.active_words.len(), 1);
 
         out.clear();
         bs.drain_into(&mut out, |_, _| true);
         assert_eq!(out, vec![(7, 3)]);
-        assert_eq!(bs.remaining, 0);
         assert!(bs.active_words.is_empty());
     }
 

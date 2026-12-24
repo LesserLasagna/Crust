@@ -1417,3 +1417,62 @@ fn sync_texture_skips_oversized_canvas_and_recovers() {
     restored_output.textures_delta.clear();
     assert!(find_texture_error_shape(&restored_output.shapes, &narrow_err).is_some());
 }
+
+#[test]
+fn clicking_texture_error_notice_leaves_hidden_canvas_untouched() {
+    use crust_core::Canvas;
+
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    app.state.set_tool(Tool::Pencil);
+    app.state.primary_color = Color::BLACK;
+    app.state.canvas = Canvas::new(2048, 16, Color::WHITE).unwrap();
+    app.state.texture_dirty = true;
+    let screen = Some(egui::Rect::from_min_size(
+        egui::pos2(0.0, 0.0),
+        egui::vec2(800.0, 600.0),
+    ));
+    let frame = |app: &mut PaintApp, events: Vec<egui::Event>| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: screen,
+                max_texture_side: Some(1024),
+                events,
+                ..Default::default()
+            },
+            |ui| app.render_ui(ui),
+        );
+        output.textures_delta.clear();
+    };
+
+    frame(&mut app, Vec::new());
+    assert!(app.texture_error.is_some());
+    let rect = app.canvas_rect.expect("canvas_rect recorded");
+    let target = rect.min + egui::vec2(4.0, 4.0);
+    let drag_end = target + egui::vec2(8.0, 4.0);
+
+    frame(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(target),
+            egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerMoved(drag_end),
+            egui::Event::PointerButton {
+                pos: drag_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+
+    assert!(!app.state.canvas.is_dirty());
+    assert!(!app.state.history.can_undo());
+    assert_eq!(app.state.canvas.get_pixel(4, 4), Some(Color::WHITE));
+    assert_eq!(app.state.canvas.get_pixel(12, 8), Some(Color::WHITE));
+}

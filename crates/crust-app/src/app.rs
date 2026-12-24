@@ -1055,7 +1055,9 @@ impl PaintApp {
                     self.paint_selection_outline(&painter, rect);
                     self.paint_history_flash(&painter, rect);
                     resize_handles::draw_and_handle_resize_handles(ui, rect, &mut self.state);
-                    self.handle_viewport_pointer(&response, rect);
+                    if self.texture_error.is_none() {
+                        self.handle_viewport_pointer(&response, rect);
+                    }
                 });
                 if self.texture.is_none()
                     && let Some(err) = &self.texture_error
