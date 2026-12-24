@@ -1657,7 +1657,7 @@ trap _test_inject_startup_sigterm DEBUG
         probe = next(v["argv"] for v in values if "/opt/droid" in v["argv"])
         owner = probe[probe.index("--label") + 1].removeprefix("crust.factory.run=")
         self.assertEqual(probe[probe.index("--name") + 1], "crust-factory-droid-probe-" + owner)
-        self.assertIn(["--context", "default", "ps", "--all", "--quiet", "--filter", "label=crust.factory.run=" + owner],
+        self.assertIn(["ps", "--all", "--quiet", "--filter", "label=crust.factory.run=" + owner],
                       [v["argv"] for v in values])
         gate = next(v for v in values if v["argv"][:3] == ["--context", "default", "compose"] and "preflight" in v["argv"])
         self.assertNotIn("RDC_IMAGE", gate["env"])
@@ -1676,10 +1676,6 @@ trap _test_inject_startup_sigterm DEBUG
             f"with open({str(calls)!r}, 'a') as stream:\n"
             "    stream.write(json.dumps(sys.argv[1:])+'\\n')\n"
             "args=sys.argv[1:]\n"
-            "if args[:2] == ['--context', 'default']:\n"
-            "    args = args[2:]\n"
-            "else:\n"
-            "    sys.exit(98)\n"
             "if '/opt/droid' in args:\n"
             f"    open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
             "    time.sleep(30)\n"
@@ -1706,9 +1702,9 @@ trap _test_inject_startup_sigterm DEBUG
         values = list(map(json.loads, calls.read_text().splitlines()))
         probe = next(argv for argv in values if "/opt/droid" in argv)
         owner = probe[probe.index("--label") + 1].removeprefix("crust.factory.run=")
-        listing = ["--context", "default", "ps", "--all", "--quiet", "--filter", "label=crust.factory.run=" + owner]
+        listing = ["ps", "--all", "--quiet", "--filter", "label=crust.factory.run=" + owner]
         self.assertEqual(values[values.index(probe) + 1:],
-                         [listing, ["--context", "default", "rm", "--force", "abcdef123456"], listing])
+                         [listing, ["rm", "--force", "abcdef123456"], listing])
 
     def uses_private_reports_for_hook_gates(self):
         repo = Path(self.temp.name) / "hook-repo"
@@ -1801,7 +1797,9 @@ trap _test_inject_startup_sigterm DEBUG
         self.assertFalse(calls.exists())
 
     def uses_same_local_daemon_for_in_container_cleanup_and_orphan_recovery(self):
+        from factorylib.contract import read_contract
         from factorylib.quality import remove_owned_build
+        from factorylib.readiness import Report, droid_in_image
         owner = "9" * 32
         cargo_vol = f"crust-factory-cargo-{owner}"
         target_vol = f"crust-factory-target-{owner}"
@@ -1810,6 +1808,7 @@ trap _test_inject_startup_sigterm DEBUG
         remote_target = f"crust-factory-target-{remote_owner}"
         lease_cid = "c" * 64
         remote_cid = "d" * 64
+        remote_owned_cid = "e" * 64
         state_path = Path(self.temp.name) / "endpoints.json"
         state_path.write_text(json.dumps({
             "default": {"containers": {}, "volumes": {}},
@@ -1834,13 +1833,13 @@ log_file = pathlib.Path({str(log_path)!r})
 args = sys.argv[1:]
 has_ctx = args[:2] == ['--context', 'default']
 sub = args[2:] if has_ctx else args
-if has_ctx and os.environ.get('DOCKER_HOST'):
-    sys.stderr.write('DOCKER_HOST cannot be set with --context\\n')
+if has_ctx and any(os.environ.get(k) for k in ('DOCKER_HOST', 'DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH')):
+    sys.stderr.write('DOCKER_HOST/TLS cannot be set with --context default\\n')
     sys.exit(97)
 endpoint = 'default' if (has_ctx and not os.environ.get('DOCKER_HOST')) else 'remote'
 with log_file.open('a') as s:
     s.write(json.dumps({{'endpoint': endpoint, 'argv': args,
-                        'stripped': {{k: os.environ.get(k) for k in ('DOCKER_HOST', 'COMPOSE_FILE', 'COMPOSE_PROFILES', 'COMPOSE_PROJECT_NAME')}}}}) + '\\n')
+                        'stripped': {{k: os.environ.get(k) for k in ('DOCKER_HOST', 'DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH', 'COMPOSE_FILE', 'COMPOSE_PROFILES', 'COMPOSE_PROJECT_NAME')}}}}) + '\\n')
 state = json.loads(state_file.read_text())
 db = state[endpoint]
 def save():
@@ -1853,21 +1852,11 @@ if sub[:1] == ['compose']:
     if 'config' in sub and '--images' in sub:
         print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
         sys.exit(0)
-    if 'run' in sub and 'fetch' in sub:
-        c = os.environ['RDC_CARGO_HOME_VOLUME']
-        t = os.environ['RDC_GATE_TARGET_VOLUME']
-        db['volumes'][c] = {{'Scope': 'local'}}
-        db['volumes'][t] = {{'Scope': 'local'}}
-        db['containers'][{lease_cid!r}] = {{
-            'name': sub[sub.index('--name') + 1],
-            'label': f"crust.factory.run={{os.environ['RDC_OWNER']}}",
-            'status': 'exited',
-            'volumes': [c],
-        }}
-        save()
-        sys.exit(0)
     if 'run' in sub:
         sys.exit(0)
+if sub[:1] == ['run'] and '/opt/droid' in sub:
+    print('droid 0.0.0-fixture')
+    sys.exit(0)
 if sub[:2] == ['volume', 'ls']:
     for name, info in db['volumes'].items():
         print(json.dumps({{'Name': name, 'Scope': info.get('Scope', 'local')}}))
@@ -1909,6 +1898,8 @@ sys.exit(99)
             **self.env,
             "FACTORY_DOCKER_BIN": str(docker),
             "DOCKER_HOST": "tcp://remote.example:2375",
+            "DOCKER_TLS_VERIFY": "1",
+            "DOCKER_CERT_PATH": "/nonexistent/certs",
             "COMPOSE_FILE": "/tmp/wrong-compose.yaml",
             "COMPOSE_PROFILES": "wrong",
             "COMPOSE_PROJECT_NAME": "wrong",
@@ -1918,8 +1909,7 @@ sys.exit(99)
             "RDC_REPORTS": str(self.tree / "reports"),
         }
         hostile.pop("RUST_DEVCONTAINER", None)
-        # 1. Simulate in-container creating volumes and an exited lease (before rm) on default.
-        #    Keep the lease directly in default state as if in-container was killed mid-run.
+        # 1. Orphan listing & lease recovery stay strictly on default with TLS/HOST/COMPOSE_* stripped.
         state = json.loads(state_path.read_text())
         state["default"]["volumes"] = {cargo_vol: {"Scope": "local"}, target_vol: {"Scope": "local"}}
         state["default"]["containers"] = {
@@ -1944,7 +1934,9 @@ sys.exit(99)
         self.assertIn(f"released crust-fetch-lease-{owner}-222", recovery.stdout)
         self.assertIn(f"removed {cargo_vol}", recovery.stdout)
         self.assertIn(f"removed {target_vol}", recovery.stdout)
-        # 2. Seed another run on default and confirm remove_owned_build targets default only.
+        # 2. remove_owned_build cleans default build containers+volumes AND reconciles
+        #    owner-labeled fallback validator containers on the inherited remote endpoint,
+        #    leaving unrelated remote containers and all remote volumes intact.
         state = json.loads(state_path.read_text())
         state["default"]["volumes"] = {cargo_vol: {"Scope": "local"}, target_vol: {"Scope": "local"}}
         state["default"]["containers"] = {
@@ -1955,19 +1947,52 @@ sys.exit(99)
                 "volumes": [cargo_vol],
             }
         }
+        state["remote"]["containers"][remote_owned_cid] = {
+            "name": f"openspec-fallback-{owner}",
+            "label": f"crust.factory.run={owner}",
+            "status": "running",
+            "volumes": [],
+        }
         state_path.write_text(json.dumps(state))
         remove_owned_build(str(docker), owner, env=hostile)
         final_state = json.loads(state_path.read_text())
         self.assertEqual(final_state["default"], {"containers": {}, "volumes": {}})
+        self.assertNotIn(remote_owned_cid, final_state["remote"]["containers"])
         self.assertIn(remote_cid, final_state["remote"]["containers"])
         self.assertEqual(set(final_state["remote"]["volumes"]), {remote_cargo, remote_target})
-        # 3. Every recorded call targeted default with DOCKER_HOST and COMPOSE_* stripped.
         recorded = [json.loads(line) for line in log_path.read_text().splitlines()]
-        self.assertTrue(recorded)
-        for entry in recorded:
-            self.assertEqual(entry["endpoint"], "default", entry)
+        local_calls = [e for e in recorded if e["endpoint"] == "default"]
+        remote_calls = [e for e in recorded if e["endpoint"] == "remote"]
+        self.assertTrue(local_calls)
+        self.assertTrue(remote_calls)
+        for entry in local_calls:
             self.assertEqual(entry["argv"][:2], ["--context", "default"], entry)
             self.assertTrue(all(v is None for v in entry["stripped"].values()), entry)
+        self.assertTrue(all(e["argv"][:2] != ["--context", "default"] for e in remote_calls))
+        self.assertFalse(any("volume" in e["argv"] for e in remote_calls))
+        # 3. Droid compatibility probe routes to the worker endpoint (remote), not local default.
+        probe_log_start = len(recorded)
+        report = Report("offline")
+        previous_docker = os.environ.get("FACTORY_DOCKER_BIN")
+        previous_droid = os.environ.get("FACTORY_DROID_BIN")
+        os.environ["FACTORY_DOCKER_BIN"] = str(docker)
+        os.environ["FACTORY_DROID_BIN"] = str(self.bin / "droid")
+        try:
+            droid_in_image(report, read_contract(self.tree), None, hostile)
+        finally:
+            if previous_docker is None:
+                os.environ.pop("FACTORY_DOCKER_BIN", None)
+            else:
+                os.environ["FACTORY_DOCKER_BIN"] = previous_docker
+            if previous_droid is None:
+                os.environ.pop("FACTORY_DROID_BIN", None)
+            else:
+                os.environ["FACTORY_DROID_BIN"] = previous_droid
+        self.assertEqual(report.checks[0]["state"], "passed", report.checks)
+        probe_calls = [json.loads(line) for line in log_path.read_text().splitlines()][probe_log_start:]
+        self.assertTrue(probe_calls)
+        self.assertTrue(all(e["endpoint"] == "remote" for e in probe_calls), probe_calls)
+        self.assertTrue(all(e["stripped"]["DOCKER_HOST"] == "tcp://remote.example:2375" for e in probe_calls))
 
     def uses_isolated_scratch_dir_for_check_rust_lsp_stderr(self):
         tmp_base = Path(self.temp.name) / "lsp-tmp"

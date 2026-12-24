@@ -34,7 +34,14 @@ OWNER_HEX_PATTERN = r"[0-9a-f]{32}"
 FACTORY_VOLUME_PATTERN = re.compile(
     rf"{re.escape(FACTORY_VOLUME_PREFIX)}-(?:{'|'.join(FACTORY_VOLUME_KINDS)})-({OWNER_HEX_PATTERN})"
 )
-LOCAL_DOCKER_STRIP_ENV = ("DOCKER_HOST", "COMPOSE_FILE", "COMPOSE_PROFILES", "COMPOSE_PROJECT_NAME")
+LOCAL_DOCKER_STRIP_ENV = (
+    "DOCKER_HOST",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_CERT_PATH",
+    "COMPOSE_FILE",
+    "COMPOSE_PROFILES",
+    "COMPOSE_PROJECT_NAME",
+)
 
 
 def local_docker_cmd(docker, *args):
@@ -46,6 +53,15 @@ def local_docker_env(env=None):
     """Strip variables that redirect Docker or Compose away from the local default daemon."""
     source = os.environ if env is None else env
     return {key: value for key, value in source.items() if key not in LOCAL_DOCKER_STRIP_ENV}
+
+
+def _uses_non_local_docker_endpoint(env):
+    """Return True when env selects a Docker endpoint or TLS setting outside local default."""
+    source = os.environ if env is None else env
+    if any(source.get(key) for key in ("DOCKER_HOST", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH")):
+        return True
+    context = source.get("DOCKER_CONTEXT")
+    return bool(context and context != "default")
 
 
 def volume_names(owner):
@@ -222,11 +238,31 @@ def remove_owned_containers(docker, owner, env=None, *, local=True):
 
 def remove_owned_build(docker, owner, env=None):
     clean_env = local_docker_env(env)
-    remove_owned_containers(docker, owner, env=clean_env, local=True)
-    code, _ = run(local_docker_cmd(docker, "volume", "rm", "--force", *volume_names(owner)),
-                  env=clean_env, timeout=60)
-    if code:
-        raise ValueError("per-run build volume cleanup failed")
+    local_error = None
+    try:
+        remove_owned_containers(docker, owner, env=clean_env, local=True)
+        code, _ = run(local_docker_cmd(docker, "volume", "rm", "--force", *volume_names(owner)),
+                      env=clean_env, timeout=60)
+        if code:
+            raise ValueError("per-run build volume cleanup failed")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        local_error = error
+    remote_error = None
+    if _uses_non_local_docker_endpoint(env):
+        # Controller-owned fallback validators (scripts/openspec) run on the inherited
+        # endpoint; reconcile owned containers there too without touching remote volumes.
+        try:
+            remove_owned_containers(docker, owner, env=env, local=False)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            remote_error = error
+    if local_error and remote_error:
+        raise ValueError(
+            f"{local_error}; inherited-endpoint container cleanup also failed: {remote_error}"
+        ) from local_error
+    if local_error:
+        raise local_error
+    if remote_error:
+        raise remote_error
 
 
 def evidence_root():

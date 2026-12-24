@@ -544,8 +544,9 @@ set -euo pipefail
 log=$(dirname "$0")/../docker-args
 printf '%s\n' "$*" >>"$log"
 env_log=$(dirname "$0")/../docker-env
-printf 'HOST_UID=%s HOST_GID=%s RDC_TREE=%s RDC_REPORTS=%s RDC_TARGET_VOLUME=%s\n' \
-  "${HOST_UID:-}" "${HOST_GID:-}" "${RDC_TREE:-}" "${RDC_REPORTS:-}" "${RDC_TARGET_VOLUME:-}" >>"$env_log"
+printf 'HOST_UID=%s HOST_GID=%s RDC_TREE=%s RDC_REPORTS=%s RDC_TARGET_VOLUME=%s DOCKER_HOST=%s DOCKER_TLS_VERIFY=%s DOCKER_CERT_PATH=%s COMPOSE_PROJECT_NAME=%s\n' \
+  "${HOST_UID:-}" "${HOST_GID:-}" "${RDC_TREE:-}" "${RDC_REPORTS:-}" "${RDC_TARGET_VOLUME:-}" \
+  "${DOCKER_HOST:-}" "${DOCKER_TLS_VERIFY:-}" "${DOCKER_CERT_PATH:-}" "${COMPOSE_PROJECT_NAME:-}" >>"$env_log"
 if [ "${1:-}" = --context ] && [ "${2:-}" = default ]; then
   shift 2
 else
@@ -562,14 +563,15 @@ chmod +x "$tmp/bin/fake-docker"
 : >"$tmp/docker-env"
 env -u RUST_DEVCONTAINER FACTORY_DOCKER_BIN="$tmp/bin/fake-docker" RDC_REPORTS="$tmp/reports" \
   RDC_TARGET_VOLUME="crust-test-target" HOST_UID=1234 HOST_GID=5678 \
-  DOCKER_HOST="tcp://untrusted.example:2375" COMPOSE_PROJECT_NAME="wrong-project" \
+  DOCKER_HOST="tcp://untrusted.example:2375" DOCKER_TLS_VERIFY=1 DOCKER_CERT_PATH="/nonexistent/certs" \
+  COMPOSE_PROJECT_NAME="wrong-project" \
   "$top/scripts/in-container" --no-fetch --tree "$tmp/tree" cargo build
 grep -q '^--context default compose --ansi never --env-file /dev/null .* gate flock -w 1800 /cache/target env GATE_LOCKED=/cache/target cargo build$' "$tmp/docker-args" \
   || fail 'in-container did not pin --context default, --env-file /dev/null, and /cache/target lock for gate service'
 grep -q '^--context default image inspect ghcr.io/lesserlasagna/rust-devcontainer@sha256:test$' "$tmp/docker-args" \
   || fail 'in-container did not pin --context default for image inspect'
-grep -q 'HOST_UID=1234 HOST_GID=5678 .* RDC_REPORTS='"$tmp/reports"' RDC_TARGET_VOLUME=crust-test-target' "$tmp/docker-env" \
-  || fail 'in-container did not preserve HOST_UID/HOST_GID/RDC_* env vars with --env-file /dev/null'
+grep -q 'HOST_UID=1234 HOST_GID=5678 .* RDC_REPORTS='"$tmp/reports"' RDC_TARGET_VOLUME=crust-test-target DOCKER_HOST= DOCKER_TLS_VERIFY= DOCKER_CERT_PATH= COMPOSE_PROJECT_NAME=$' "$tmp/docker-env" \
+  || fail 'in-container did not preserve HOST_UID/HOST_GID/RDC_* or strip DOCKER_HOST/TLS/COMPOSE_* env vars'
 for valid_wait in 0 0.5 .5 1. 12.25; do
   : >"$tmp/docker-args"
   env -u RUST_DEVCONTAINER FACTORY_DOCKER_BIN="$tmp/bin/fake-docker" RDC_REPORTS="$tmp/reports" \

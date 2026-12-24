@@ -56,7 +56,7 @@ command -v "$docker" >/dev/null 2>&1 || {
 }
 # A local bind mount needs the local daemon, not an inherited remote context
 # or compose settings meant for another project.
-unset DOCKER_HOST COMPOSE_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME
+unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH COMPOSE_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME
 export HOST_UID=${HOST_UID:-$(id -u)} HOST_GID=${HOST_GID:-$(id -g)}
 export RDC_TREE=$tree
 # The gate service writes its reports here; created now so it belongs to the
