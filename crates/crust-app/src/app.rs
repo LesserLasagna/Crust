@@ -98,10 +98,33 @@ fn forge_secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(btn)
 }
 
+/// Validates canvas dimensions against the active renderer's `max_texture_side`
+/// limit and [`crust_core::MAX_PNG_DIMENSION`].
+fn texture_upload_error(width: u32, height: u32, max_texture_side: usize) -> Option<String> {
+    if width == 0 || height == 0 {
+        return Some("Cannot upload empty canvas texture".to_owned());
+    }
+    let max_dim = usize::try_from(crust_core::MAX_PNG_DIMENSION).unwrap_or(16_384);
+    let limit = max_dim.min(max_texture_side);
+    if limit == 0 {
+        return Some("Renderer reports an invalid zero texture limit".to_owned());
+    }
+    let w = usize::try_from(width).ok();
+    let h = usize::try_from(height).ok();
+    if w.is_none_or(|val| val > limit) || h.is_none_or(|val| val > limit) {
+        return Some(format!(
+            "Canvas {width}x{height} exceeds renderer texture limit ({limit} px)"
+        ));
+    }
+    None
+}
+
 /// Top-level `eframe` application wrapper holding document state and GPU textures.
 pub struct PaintApp {
     state: PaintAppState,
     texture: Option<egui::TextureHandle>,
+    /// Error recorded when the active canvas exceeds GPU texture upload bounds.
+    texture_error: Option<String>,
     checker_texture: Option<egui::TextureHandle>,
     /// Snapshot thumbnails of the miniature history timeline.
     timeline_thumbs: timeline::TimelineThumbs,
@@ -138,6 +161,7 @@ impl Default for PaintApp {
         Self {
             state,
             texture: None,
+            texture_error: None,
             checker_texture: None,
             timeline_thumbs: timeline::TimelineThumbs::default(),
             last_title,
@@ -250,14 +274,55 @@ impl PaintApp {
         app
     }
 
+    /// Records a texture upload failure once per distinct error and drops any stale handle.
+    fn record_texture_error(
+        &mut self,
+        width: u32,
+        height: u32,
+        max_texture_side: usize,
+        err: String,
+    ) {
+        if self.texture_error.as_deref() != Some(err.as_str()) {
+            tracing::warn!(width, height, max_texture_side, "{err}");
+            self.state.status_message.clone_from(&err);
+            self.texture_error = Some(err);
+        }
+        self.texture = None;
+        self.state.texture_dirty = false;
+    }
+
     /// Uploads the canvas texture when it is stale, returning `true` when it did.
     fn sync_texture(&mut self, ctx: &egui::Context) -> bool {
         if !self.state.texture_dirty && self.texture.is_some() {
             return false;
         }
-        let w = usize::try_from(self.state.canvas.width()).unwrap_or(1);
-        let h = usize::try_from(self.state.canvas.height()).unwrap_or(1);
+        let cw = self.state.canvas.width();
+        let ch = self.state.canvas.height();
+        let max_texture_side = ctx.input(|i| i.max_texture_side);
+        if let Some(err) = texture_upload_error(cw, ch, max_texture_side) {
+            self.record_texture_error(cw, ch, max_texture_side, err);
+            return false;
+        }
+        let (Ok(w), Ok(h)) = (usize::try_from(cw), usize::try_from(ch)) else {
+            self.record_texture_error(
+                cw,
+                ch,
+                max_texture_side,
+                format!("Canvas {cw}x{ch} exceeds addressable texture dimensions"),
+            );
+            return false;
+        };
         let rgba = self.state.display_rgba();
+        let expected_len = w.checked_mul(h).and_then(|px| px.checked_mul(4));
+        if expected_len != Some(rgba.len()) {
+            self.record_texture_error(
+                cw,
+                ch,
+                max_texture_side,
+                format!("Canvas {cw}x{ch} RGBA buffer length mismatch"),
+            );
+            return false;
+        }
         let image = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba);
         match &mut self.texture {
             Some(handle) => handle.set(image, egui::TextureOptions::NEAREST),
@@ -266,6 +331,7 @@ impl PaintApp {
                     Some(ctx.load_texture("crust_canvas", image, egui::TextureOptions::NEAREST));
             }
         }
+        self.texture_error = None;
         self.state.texture_dirty = false;
         true
     }
@@ -962,6 +1028,20 @@ impl PaintApp {
                             rect,
                             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                             egui::Color32::WHITE,
+                        );
+                    } else if let Some(err) = &self.texture_error {
+                        let visible = painter.clip_rect().intersect(rect);
+                        let pos = if visible.width() > 0.0 && visible.height() > 0.0 {
+                            visible.center()
+                        } else {
+                            rect.center()
+                        };
+                        painter.text(
+                            pos,
+                            egui::Align2::CENTER_CENTER,
+                            err,
+                            egui::FontId::proportional(14.0),
+                            theme::STATUS_ERROR,
                         );
                     }
                     if self.state.pixel_grid_visible() {

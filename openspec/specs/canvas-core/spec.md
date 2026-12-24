@@ -89,12 +89,17 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - THEN the resulting raster matches the normalized `(min_x..=max_x, min_y..=max_y)` bounding box
 
 ### Requirement: Iterative Flood Fill and Color Picking
-`Canvas` SHALL provide an iterative scanline `flood_fill` that avoids recursion stack overflow and returns `false` without dirtying when `origin` is out of bounds or already equals the replacement color, alongside `pick_color`.
+`Canvas` SHALL provide an iterative scanline `flood_fill` with a bounded seed stack and deduplicated overflow tracking that avoids unbounded stack growth, preserves exact connected-component filling without leaking across pre-existing replacement pixels, and returns `false` without dirtying when `origin` is out of bounds or already equals the replacement color, alongside `pick_color`.
 
 #### Scenario: Flood fill stops at enclosing boundary
 - GIVEN an enclosed region on a canvas
 - WHEN `flood_fill(origin, replacement)` runs inside the region
 - THEN only the connected component matching the origin color changes to `replacement` and `is_dirty()` becomes `true`
+
+#### Scenario: Pathological pattern stays bounded and exact
+- GIVEN a canvas with a dense comb, checkerboard, or spiral pattern exceeding the live seed-stack cap alongside a pre-existing `replacement`-colored island
+- WHEN `flood_fill(origin, replacement)` runs
+- THEN the live seed stack stays bounded, overflow seeds are deduplicated, every connected `target` pixel is filled, and disconnected or pre-existing `replacement`-adjacent regions remain untouched
 
 #### Scenario: Same-color flood fill is a clean no-op
 - GIVEN a clean canvas where `origin` already has `replacement` color

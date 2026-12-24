@@ -1299,3 +1299,58 @@ fn omni_bar_resolves_batched_input_and_leaves_modified_arrows_to_the_field() {
     assert_eq!(selected(&app), None);
     assert!((app.state.zoom - 0.5).abs() < f32::EPSILON);
 }
+
+#[test]
+fn texture_upload_error_validates_renderer_and_core_limits() {
+    use super::texture_upload_error;
+
+    assert!(texture_upload_error(0, 10, 2048).is_some());
+    assert!(texture_upload_error(10, 0, 2048).is_some());
+    assert!(texture_upload_error(10, 10, 0).is_some());
+    assert!(texture_upload_error(2049, 10, 2048).is_some());
+    assert!(texture_upload_error(10, 2049, 2048).is_some());
+    assert!(texture_upload_error(crust_core::MAX_PNG_DIMENSION + 1, 1, usize::MAX).is_some());
+    assert_eq!(texture_upload_error(2048, 2048, 2048), None);
+}
+
+#[test]
+fn sync_texture_skips_oversized_canvas_and_recovers() {
+    use crust_core::Canvas;
+
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    let screen = Some(egui::Rect::from_min_size(
+        egui::pos2(0.0, 0.0),
+        egui::vec2(800.0, 600.0),
+    ));
+    let render_with_limit = |app: &mut PaintApp, width: u32, height: u32| {
+        app.state.canvas = Canvas::new(width, height, Color::WHITE).unwrap();
+        app.state.texture_dirty = true;
+        run_frame(
+            &ctx,
+            app,
+            egui::RawInput {
+                screen_rect: screen,
+                max_texture_side: Some(1024),
+                ..Default::default()
+            },
+        );
+    };
+
+    // Initial oversized canvas skips upload safely without panicking.
+    render_with_limit(&mut app, 2048, 16);
+    assert!(app.texture.is_none());
+    let err = app.texture_error.clone().expect("texture_error recorded");
+    assert!(err.contains("exceeds renderer texture limit (1024 px)"));
+    assert_eq!(app.state.status_message, err);
+
+    // Resizing back within limits uploads cleanly and clears the error.
+    render_with_limit(&mut app, 32, 16);
+    assert!(app.texture.is_some());
+    assert!(app.texture_error.is_none());
+
+    // Overflowing after a valid texture exists clears the stale handle safely.
+    render_with_limit(&mut app, 16, 2048);
+    assert!(app.texture.is_none());
+    assert!(app.texture_error.is_some());
+}
