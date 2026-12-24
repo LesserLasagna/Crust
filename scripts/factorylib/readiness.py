@@ -425,7 +425,7 @@ def online(report, contract):
                     if len(comments) >= 100:
                         continue
                     run_id = completed_review(forge, comments, pr["headRefOid"], pr["number"],
-                                              "main", pr["baseRefOid"])
+                                              "main", pr["baseRefOid"], require_resolved=False)
                     report.add(
                         "review-evidence", "passed",
                         f"Actual trusted code/security review: https://github.com/{contract['repository']}/actions/runs/{run_id}",

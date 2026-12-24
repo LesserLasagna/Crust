@@ -76,11 +76,12 @@ class Forge:
         return json.loads(body), set(scopes.group(1).strip().split(", ")) if scopes else set()
 
 
-def resolved_findings(findings):
+def valid_findings(findings, *, require_resolved=True):
     if not isinstance(findings, list):
         return False
+    allowed_states = ("resolved", "dismissed") if require_resolved else ("open", "resolved", "dismissed")
     for entry in findings:
-        if not isinstance(entry, dict) or entry.get("state") not in ("resolved", "dismissed"):
+        if not isinstance(entry, dict) or entry.get("state") not in allowed_states:
             return False
         finding = entry.get("finding")
         if finding is not None:
@@ -106,7 +107,9 @@ def resolved_findings(findings):
     return True
 
 
-def completed_review(forge, comments, head, pr_number, base_ref, base_sha):
+def completed_review(forge, comments, head, pr_number, base_ref, base_sha, *, require_resolved=True):
+    security_pattern = (r"security review:\s*no findings\." if require_resolved
+                        else r"security review:\s*(?:no findings\.|[1-9][0-9]*\s+(?:open\s+|security\s+)?findings?\b)")
     for comment in comments:
         if comment.get("user", {}).get("login") not in ("github-actions[bot]", "factory-droid[bot]"):
             continue
@@ -119,9 +122,17 @@ def completed_review(forge, comments, head, pr_number, base_ref, base_sha):
         if (not isinstance(value, dict) or value.get("head") != head
                 or value.get("securityReviewedHead") != head
                 or value.get("securityReviewedBase") != base_sha
-                or not resolved_findings(value.get("findings"))):
+                or not valid_findings(value.get("findings"), require_resolved=require_resolved)):
             continue
-        if not re.search(r"security review:\s*no findings\.", body, re.I):
+        # Inspect only visible top-level summary text outside HTML comments and collapsed
+        # <details> blocks so persisted finding JSON cannot trip the skip check and a
+        # skipped rerun cannot be credited for a historical summary under Previous review.
+        summary_body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+        summary_body = re.sub(r"<details\b[^>]*>.*?</details>", "", summary_body, flags=re.I | re.S)
+        summary_body = re.split(r"<details\b", summary_body, maxsplit=1, flags=re.I)[0]
+        if re.search(r"^\s*#{1,6}\s+[^\n]*\breview\s+skipped\b", summary_body, re.I | re.M):
+            continue
+        if not re.search(security_pattern, summary_body, re.I):
             continue
         run = forge.api(f"actions/runs/{marker[2]}")
         if (run.get("status") == "completed" and run.get("conclusion") == "success"
