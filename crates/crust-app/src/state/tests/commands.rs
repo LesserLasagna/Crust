@@ -72,6 +72,8 @@ fn command_table_keeps_tool_order_hints_and_chords_consistent() {
                 "{}",
                 entry.label
             );
+            // Global chords are matched on Ctrl alone, so none may require Shift.
+            assert!(!(chord.global && chord.shift), "{}", entry.label);
         }
     }
     for tool in tool_order() {

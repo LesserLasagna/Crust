@@ -1170,6 +1170,16 @@ fn batched_ctrl_presses_run_the_earliest_chord() {
     assert!(!app.state.history.can_undo());
     assert_eq!(app.state.modal, ActiveModal::None);
 
+    // A tool key typed before Ctrl+S keeps its own modifiers: Ellipse, not Open.
+    let mut input = key_press(egui::Key::O, false, false);
+    input
+        .events
+        .extend(key_press(egui::Key::Minus, true, false).events);
+    run_frame(&ctx, &mut app, input);
+    assert_eq!(app.state.tool, Tool::Ellipse);
+    assert_eq!(app.state.modal, ActiveModal::None);
+    assert!((app.state.zoom - 1.0).abs() < f32::EPSILON);
+
     // Save typed before Redo: only Save runs (Save As for an untitled canvas).
     run_frame(&ctx, &mut app, batched(egui::Key::S, egui::Key::Y));
     assert!(matches!(app.state.modal, ActiveModal::SaveAsPath { .. }));

@@ -465,7 +465,7 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: Presses batched into one frame run the earliest one
 - GIVEN no modal and no focused text field, with `Ctrl` held
 - WHEN `Z` and then `S` are pressed within one frame
-- THEN only Undo runs, and while a `Place Text` draft is being edited only the Save and Save As keys of the table reach the canvas
+- THEN only Undo runs, each press is matched with the modifiers held when it was typed, and while a `Place Text` draft is being edited only the Save and Save As keys of the table reach the canvas
 
 #### Scenario: A Shift-specific chord wins and single keys need no modifier
 - GIVEN no modal and no focused text field

@@ -337,18 +337,21 @@ impl PaintApp {
     }
 
     /// Returns the command of the earliest key press of this frame whose table
-    /// chord matches the held modifiers and that `accept` allows, so several
-    /// presses batched into one frame resolve in the order they were typed.
+    /// chord matches the modifiers recorded on that press and that `accept`
+    /// allows, so presses batched into one frame resolve in the order they were
+    /// typed and a modifier pressed later cannot turn an earlier key into a chord.
     fn pressed_chord(
         i: &egui::InputState,
-        ctrl: bool,
-        shift: bool,
         accept: impl Fn(ShortcutCommand) -> bool,
     ) -> Option<ShortcutCommand> {
         i.events.iter().find_map(|event| match event {
             egui::Event::Key {
-                key, pressed: true, ..
-            } => chord_command(ctrl, shift, *key).filter(|&command| accept(command)),
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => chord_command(modifiers.command, modifiers.shift, *key)
+                .filter(|&command| accept(command)),
             _ => None,
         })
     }
@@ -366,7 +369,6 @@ impl PaintApp {
             return None;
         }
         let ctrl = i.modifiers.command;
-        let shift = i.modifiers.shift;
         if !text_edit_focused
             && let Some(command) = global_chord_command(|key| Self::ctrl_key_pressed(i, key))
         {
@@ -381,8 +383,11 @@ impl PaintApp {
         if text_focus {
             // Only the Save chords reach the canvas while its text draft is edited.
             let save = |command| matches!(command, ShortcutCommand::Save | ShortcutCommand::SaveAs);
-            return (self.state.text_entry.is_some() && ctrl)
-                .then(|| Self::pressed_chord(i, ctrl, shift, save))
+            return self
+                .state
+                .text_entry
+                .is_some()
+                .then(|| Self::pressed_chord(i, save))
                 .flatten();
         }
         if let Some(clip_cmd) = i.events.iter().find_map(|event| match event {
@@ -393,7 +398,7 @@ impl PaintApp {
         }) {
             return Some(clip_cmd);
         }
-        if let Some(command) = Self::pressed_chord(i, ctrl, shift, |_| true) {
+        if let Some(command) = Self::pressed_chord(i, |_| true) {
             return Some(command);
         }
         if ctrl {
