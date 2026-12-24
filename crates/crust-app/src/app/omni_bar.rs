@@ -4,23 +4,19 @@ use eframe::egui;
 
 use super::PaintApp;
 use super::chrome::mono;
-use super::pixel_icons::tool_hotkey;
-use crate::state::{ActiveModal, OmniCommand, OmniEntry, ShortcutCommand, omni_matches};
+use crate::state::{ActiveModal, CommandEntry, OmniCommand, ShortcutCommand, omni_matches};
 use crate::theme;
 
 /// Width reserved at the right of each row for its shortcut hint.
 const HINT_COLUMN_WIDTH: f32 = 96.0;
 
-/// Returns the shortcut hint for `entry`, resolving tools from the canonical bindings.
-fn entry_hint(entry: &OmniEntry) -> &'static str {
-    match entry.command {
-        OmniCommand::Shortcut(ShortcutCommand::SelectTool(tool)) => tool_hotkey(tool),
-        _ => entry.hint,
-    }
-}
-
 /// Renders one command row; the title button and its shortcut hint form one click target.
-fn command_row(ui: &mut egui::Ui, entry: &OmniEntry, selected: bool, width: f32) -> egui::Response {
+fn command_row(
+    ui: &mut egui::Ui,
+    entry: &CommandEntry,
+    selected: bool,
+    width: f32,
+) -> egui::Response {
     ui.horizontal(|ui| {
         let (fill, stroke, text) = if selected {
             (theme::SURFACE_HOVER, theme::ACCENT_LAVENDER, theme::TEXT)
@@ -37,7 +33,7 @@ fn command_row(ui: &mut egui::Ui, entry: &OmniEntry, selected: bool, width: f32)
             .corner_radius(theme::RADIUS_FRAME)
             .min_size(egui::vec2((width - HINT_COLUMN_WIDTH).max(120.0), 0.0));
         let response = ui.add(button);
-        let hint = egui::Label::new(mono(entry_hint(entry), 10.5, theme::STEEL))
+        let hint = egui::Label::new(mono(entry.hint, 10.5, theme::STEEL))
             .selectable(false)
             .sense(egui::Sense::click());
         response | ui.add(hint)
@@ -46,12 +42,12 @@ fn command_row(ui: &mut egui::Ui, entry: &OmniEntry, selected: bool, width: f32)
 }
 
 impl PaintApp {
-    /// Runs an Omni Bar command through the same dispatch path as its shortcut or menu entry.
+    /// Runs a command chosen from the Omni Bar or a menu through the same dispatch path as its shortcut.
     ///
     /// `Paste` follows the `Edit -> Paste` menu path: the keyboard path on `wasm32`
     /// skips a paste already delivered by the browser `paste` event of that same
     /// key press, which never applies to a palette command.
-    fn run_omni_command(&mut self, command: OmniCommand) {
+    pub(super) fn run_omni_command(&mut self, command: OmniCommand) {
         match command {
             OmniCommand::Shortcut(shortcut) if shortcut != ShortcutCommand::Paste => {
                 self.dispatch_shortcut(shortcut);

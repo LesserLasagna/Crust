@@ -746,6 +746,10 @@ fn settings_modal_opens_with_ctrl_comma_validates_switches_tabs_and_saves() {
     harness.get_by_label("Interface").click();
     harness.run();
     harness.get_by_label("KEYBOARD SHORTCUTS");
+    // The overview lists the command table: commands, extra keys, then tools.
+    harness.get_by_label("Ctrl+Y / Ctrl+Shift+Z");
+    harness.get_by_label("Ctrl+K / Ctrl+Shift+P");
+    harness.get_by_label("Pencil tool");
     harness.get_by_label("Compact").click();
     harness.run();
     harness

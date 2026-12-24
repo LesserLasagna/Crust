@@ -1,168 +1,7 @@
 //! Omni Bar command palette index, fuzzy filtering, and dispatch on [`PaintAppState`].
 
-use crust_core::{ImageTransform, Tool};
-
-use super::{ActiveModal, PaintAppState, ShortcutCommand, tool_label};
-
-/// Action executed when an Omni Bar entry is chosen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) enum OmniCommand {
-    /// Runs the same dispatch path as a keyboard shortcut.
-    Shortcut(ShortcutCommand),
-    /// Applies an image transform to the selection or whole canvas.
-    Transform(ImageTransform),
-    /// Clears the canvas with the secondary color.
-    ClearCanvas,
-    /// Opens the Resize Canvas modal.
-    ResizeCanvas,
-    /// Shows or hides the miniature history timeline.
-    ToggleHistoryTimeline,
-    /// Opens the About dialog.
-    About,
-}
-
-/// One searchable Omni Bar command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) struct OmniEntry {
-    /// Command group shown before the label (`Tool`, `File`, ...).
-    pub(crate) category: &'static str,
-    /// Human-readable command name.
-    pub(crate) label: &'static str,
-    /// Keyboard shortcut hint; empty for tools (resolved from the canonical tool
-    /// bindings by the view) and for commands without a shortcut.
-    pub(crate) hint: &'static str,
-    /// Action to execute.
-    pub(crate) command: OmniCommand,
-}
-
-impl OmniEntry {
-    const fn new(
-        category: &'static str,
-        label: &'static str,
-        hint: &'static str,
-        command: OmniCommand,
-    ) -> Self {
-        Self {
-            category,
-            label,
-            hint,
-            command,
-        }
-    }
-
-    const fn tool(tool: Tool) -> Self {
-        Self::new(
-            "Tool",
-            tool_label(tool),
-            "",
-            OmniCommand::Shortcut(ShortcutCommand::SelectTool(tool)),
-        )
-    }
-
-    const fn shortcut(
-        category: &'static str,
-        label: &'static str,
-        hint: &'static str,
-        command: ShortcutCommand,
-    ) -> Self {
-        Self::new(category, label, hint, OmniCommand::Shortcut(command))
-    }
-
-    const fn transform(label: &'static str, transform: ImageTransform) -> Self {
-        Self::new("Image", label, "", OmniCommand::Transform(transform))
-    }
-
-    /// Text shown (and exposed to accessibility) for this entry's row.
-    #[must_use]
-    pub(crate) fn title(&self) -> String {
-        format!("{}: {}", self.category, self.label)
-    }
-}
-
-/// Every command the Omni Bar can search and run, in display order.
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) const OMNI_COMMANDS: [OmniEntry; 34] = [
-    OmniEntry::tool(Tool::Select),
-    OmniEntry::tool(Tool::Pencil),
-    OmniEntry::tool(Tool::Eraser),
-    OmniEntry::tool(Tool::Fill),
-    OmniEntry::tool(Tool::Line),
-    OmniEntry::tool(Tool::Rect),
-    OmniEntry::tool(Tool::Ellipse),
-    OmniEntry::tool(Tool::Eyedropper),
-    OmniEntry::tool(Tool::Text),
-    OmniEntry::shortcut("File", "New Canvas...", "Ctrl+N", ShortcutCommand::New),
-    OmniEntry::shortcut("File", "Open PNG...", "Ctrl+O", ShortcutCommand::Open),
-    OmniEntry::shortcut("File", "Save", "Ctrl+S", ShortcutCommand::Save),
-    OmniEntry::shortcut(
-        "File",
-        "Save As...",
-        "Ctrl+Shift+S",
-        ShortcutCommand::SaveAs,
-    ),
-    OmniEntry::shortcut("Edit", "Undo", "Ctrl+Z", ShortcutCommand::Undo),
-    OmniEntry::shortcut(
-        "Edit",
-        "Redo",
-        "Ctrl+Y / Ctrl+Shift+Z",
-        ShortcutCommand::Redo,
-    ),
-    OmniEntry::shortcut("Edit", "Cut", "Ctrl+X", ShortcutCommand::Cut),
-    OmniEntry::shortcut("Edit", "Copy", "Ctrl+C", ShortcutCommand::Copy),
-    OmniEntry::shortcut("Edit", "Paste", "Ctrl+V", ShortcutCommand::Paste),
-    OmniEntry::shortcut(
-        "Edit",
-        "Delete Selection",
-        "Del",
-        ShortcutCommand::DeleteSelection,
-    ),
-    OmniEntry::new("Edit", "Clear Canvas", "", OmniCommand::ClearCanvas),
-    OmniEntry::new("Edit", "Resize Canvas...", "", OmniCommand::ResizeCanvas),
-    OmniEntry::shortcut("View", "Zoom In", "Ctrl+=", ShortcutCommand::ZoomIn),
-    OmniEntry::shortcut("View", "Zoom Out", "Ctrl+-", ShortcutCommand::ZoomOut),
-    OmniEntry::shortcut(
-        "View",
-        "Reset Zoom 100%",
-        "Ctrl+0",
-        ShortcutCommand::ResetZoom,
-    ),
-    OmniEntry::shortcut(
-        "View",
-        "Toggle Pixel Grid",
-        "Ctrl+G",
-        ShortcutCommand::TogglePixelGrid,
-    ),
-    OmniEntry::new(
-        "View",
-        "History Timeline",
-        "",
-        OmniCommand::ToggleHistoryTimeline,
-    ),
-    OmniEntry::transform("Rotate 90° CW", ImageTransform::Rotate90Cw),
-    OmniEntry::transform("Rotate 90° CCW", ImageTransform::Rotate90Ccw),
-    OmniEntry::transform("Rotate 180°", ImageTransform::Rotate180),
-    OmniEntry::transform("Flip Horizontal", ImageTransform::FlipHorizontal),
-    OmniEntry::transform("Flip Vertical", ImageTransform::FlipVertical),
-    OmniEntry::transform("Invert Colors", ImageTransform::InvertColors),
-    OmniEntry::shortcut(
-        "App",
-        "Settings...",
-        "Ctrl+,",
-        ShortcutCommand::OpenSettings,
-    ),
-    OmniEntry::new("App", "About Crust", "", OmniCommand::About),
-];
+use super::commands::{COMMANDS, CommandEntry, OmniCommand};
+use super::{ActiveModal, PaintAppState};
 
 /// Rank added when the query only matches as a scattered subsequence.
 const SUBSEQUENCE_PENALTY: usize = 1_000;
@@ -195,12 +34,12 @@ fn fuzzy_rank(needle: &str, haystack: &str) -> Option<usize> {
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) fn omni_matches(query: &str) -> Vec<&'static OmniEntry> {
+pub(crate) fn omni_matches(query: &str) -> Vec<&'static CommandEntry> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
-        return OMNI_COMMANDS.iter().collect();
+        return COMMANDS.iter().collect();
     }
-    let mut ranked: Vec<(usize, usize, &'static OmniEntry)> = OMNI_COMMANDS
+    let mut ranked: Vec<(usize, usize, &'static CommandEntry)> = COMMANDS
         .iter()
         .enumerate()
         .filter_map(|(order, entry)| {

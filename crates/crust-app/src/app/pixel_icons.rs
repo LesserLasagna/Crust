@@ -7,28 +7,6 @@ use crate::theme;
 
 const BASE_CELL_POINTS: f32 = 2.0;
 
-/// Canonical single-key shortcut table shared by keyboard dispatch and tool badges.
-pub(super) const TOOL_BINDINGS: [(Tool, egui::Key, &str); 9] = [
-    (Tool::Pencil, egui::Key::B, "B"),
-    (Tool::Eraser, egui::Key::E, "E"),
-    (Tool::Fill, egui::Key::G, "G"),
-    (Tool::Line, egui::Key::L, "L"),
-    (Tool::Rect, egui::Key::R, "R"),
-    (Tool::Ellipse, egui::Key::O, "O"),
-    (Tool::Eyedropper, egui::Key::I, "I"),
-    (Tool::Select, egui::Key::S, "S"),
-    (Tool::Text, egui::Key::T, "T"),
-];
-
-/// Returns the single-key shortcut label displayed in tool tiles and tooltips.
-#[must_use]
-pub(super) fn tool_hotkey(tool: Tool) -> &'static str {
-    TOOL_BINDINGS
-        .iter()
-        .find_map(|&(t, _, key)| (t == tool).then_some(key))
-        .unwrap_or("")
-}
-
 const SELECT_BMP: [&str; 10] = [
     "##.##.##..",
     "#........#",
@@ -253,33 +231,15 @@ mod tests {
     use crust_core::Tool;
     use eframe::egui;
 
-    use super::{
-        ActionGlyph, TOOL_BINDINGS, action_bitmap, paint_bitmap, paint_brand_mark, tool_bitmap,
-        tool_hotkey,
-    };
-
-    const ALL_TOOLS: [Tool; 9] = [
-        Tool::Select,
-        Tool::Pencil,
-        Tool::Eraser,
-        Tool::Fill,
-        Tool::Line,
-        Tool::Rect,
-        Tool::Ellipse,
-        Tool::Eyedropper,
-        Tool::Text,
-    ];
+    use super::{ActionGlyph, action_bitmap, paint_bitmap, paint_brand_mark, tool_bitmap};
+    use crate::state::{tool_hotkey, tool_order};
 
     #[test]
     fn tool_bitmaps_and_hotkeys_are_distinct_and_uniform() {
         let mut seen_keys = HashSet::new();
-        let mut seen_egui_keys = HashSet::new();
         let mut seen_maps = HashSet::new();
-        for (tool, egui_key, label) in TOOL_BINDINGS {
-            assert_eq!(tool_hotkey(tool), label);
-            assert!(seen_egui_keys.insert(egui_key));
-        }
-        for tool in ALL_TOOLS {
+        assert_eq!(tool_order().count(), 9);
+        for tool in tool_order() {
             let key = tool_hotkey(tool);
             assert!(!key.is_empty());
             assert!(seen_keys.insert(key));
