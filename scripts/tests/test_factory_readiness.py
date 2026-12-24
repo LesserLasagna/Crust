@@ -1519,6 +1519,10 @@ trap _test_inject_startup_sigterm DEBUG
                                "headRefOid": head, "baseRefName": "main", "baseRefOid": base_sha}]
         merged_ok["repos/LesserLasagna/Crust/issues/40/comments?per_page=100"] = [
             {"user": {"login": "github-actions[bot]"}, "body": merged_body}]
+        merged_ok["repos/LesserLasagna/Crust/issues/40/events?per_page=100"] = [
+            {"event": "merged"}, {"event": "closed"}, {"event": "head_ref_deleted"}]
+        merged_ok[f"repos/LesserLasagna/Crust/contents/.github/workflows/droid-review.yml?ref={base_sha}"] = (
+            baseline["repos/LesserLasagna/Crust/contents/.github/workflows/droid-review.yml?ref=main"])
         merged_ok["repos/LesserLasagna/Crust/actions/runs/7"] = {
             **baseline["repos/LesserLasagna/Crust/actions/runs/7"],
             "head_branch": "feat/ok", "pull_requests": []}
@@ -1526,6 +1530,11 @@ trap _test_inject_startup_sigterm DEBUG
         result = self.readiness("--online")
         checks = self.assert_ready(result)
         self.assertEqual(checks["review-evidence"]["state"], "passed")
+        modified_workflow = {"encoding": "base64", "content": base64.b64encode(
+            ((self.tree / ".github/workflows/droid-review.yml").read_text() + "\n# modified\n").encode()).decode()}
+        def mutate_self_attested_workflow(d):
+            d["repos/LesserLasagna/Crust/contents/.github/workflows/droid-review.yml?ref=main"] = modified_workflow
+            d[f"repos/LesserLasagna/Crust/contents/.github/workflows/droid-review.yml?ref={head}"] = modified_workflow
         for label, mutate in (
             ("open-pr-empty-prs", lambda d: d["pulls"][0].__setitem__("state", "OPEN")),
             ("non-main-merged-empty-prs", lambda d: d["pulls"][0].__setitem__("baseRefName", "release")),
@@ -1537,6 +1546,12 @@ trap _test_inject_startup_sigterm DEBUG
                 "body", merged_body.replace(f'"base": "{base_sha}"', '"base": "' + "0" * 40 + '"'))),
             ("non-empty-mismatched-prs", lambda d: d["repos/LesserLasagna/Crust/actions/runs/7"].__setitem__(
                 "pull_requests", [{"number": 40, "base": {"ref": "release", "sha": base_sha}}])),
+            ("workflow-changed-from-base", mutate_self_attested_workflow),
+            ("retargeted-before-merge", lambda d: d["repos/LesserLasagna/Crust/issues/40/events?per_page=100"].insert(
+                0, {"event": "base_ref_changed"})),
+            ("truncated-issue-events", lambda d: d.__setitem__(
+                "repos/LesserLasagna/Crust/issues/40/events?per_page=100",
+                [{"event": "labeled"} for _ in range(100)])),
         ):
             with self.subTest(merged_review=label):
                 case = json.loads(json.dumps(merged_ok))
