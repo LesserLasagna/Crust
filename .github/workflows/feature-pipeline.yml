@@ -79,7 +79,11 @@ jobs:
             rm -rf .reports/droid-action-base
             cp -a .reports/droid-action .reports/droid-action-base
             .reports/review-base/scripts/patch-droid-retarget .reports/droid-action-base
-            node scripts/tests/check_droid_retarget.mjs .reports/droid-action-base
+            if [ -f .reports/review-base/scripts/tests/check_droid_retarget.mjs ]; then
+              node .reports/review-base/scripts/tests/check_droid_retarget.mjs .reports/droid-action-base
+            else
+              node scripts/tests/check_droid_retarget.mjs .reports/droid-action-base
+            fi
             rm -rf .reports/droid-action-base
           fi
       - name: Apply shared retarget compatibility patch
@@ -90,6 +94,8 @@ jobs:
         uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2.0.2
         with:
           bun-version: 1.2.11
+      - name: Adapt upstream droid-action test fixtures for base-bound security contract
+        run: python3 scripts/tests/adapt_droid_upstream_tests.py .reports/droid-action
       - name: Run upstream droid-action Bun tests against patched checkout
         working-directory: .reports/droid-action
         run: |

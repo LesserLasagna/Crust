@@ -282,12 +282,20 @@ for pr in state['prs']:
         head = pr['headRefOid']
         state['review_head'] = head
         state['review_pr'] = pr['number']
-        summary = {'head':head,'securityReviewedHead':head,'findings':[
+        base_oid = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),
+                                            'rev-parse','main'],text=True).strip()
+        summary = {'head':head,'securityReviewedHead':head,'securityReviewedBase':base_oid,'findings':[
             {'id':'resolved-1','sev':'P1','state':'resolved'},
-            {'id':'dismissed-1','sev':'P2','state':'dismissed'}]}
+            {'id':'dismissed-1','sev':'P2','state':'dismissed',
+             'finding':{'id':'dismissed-1','severity':'P2','state':'dismissed'}}]}
         if (root/'open-review-finding').exists(): summary['findings'][0]['state'] = 'open'
+        if (root/'nested-open-review-finding').exists(): summary['findings'][1]['finding']['state'] = 'open'
+        if (root/'mismatched-nested-severity').exists(): summary['findings'][1]['finding']['severity'] = 'P1'
+        if (root/'conflicting-nested-severity-alias').exists(): summary['findings'][1]['finding']['sev'] = 'P1'
         if (root/'malformed-review-finding').exists(): summary['findings'][0].pop('state')
         if (root/'missing-security-head').exists(): summary.pop('securityReviewedHead')
+        if (root/'missing-security-base').exists(): summary.pop('securityReviewedBase')
+        if (root/'mismatched-security-base').exists(): summary['securityReviewedBase'] = '0' * 40
         body = ('<!-- droid-review-summary:v1 -->\\n'
                 '<!-- droid-review-state:v1 '+json.dumps(summary)+' -->\\n'
                 'Code review: no findings.\\nSecurity review: no findings.\\n'
@@ -452,9 +460,13 @@ os.execv(real,[real,*args])
     def rejects_skipped_ci_missing_security_and_protection_failure(self):
         self.external_wait(1)
         for marker in ("skipped-ci", "missing-security", "missing-security-head",
-                       "open-review-finding", "malformed-review-finding", "skipped-review",
-                       "changed-head", "unresolved-thread", "stale-review", "forged-review",
-                       "forged-workflow", "manual-link", "retargeted-review"):
+                       "missing-security-base", "mismatched-security-base",
+                       "open-review-finding", "nested-open-review-finding",
+                       "mismatched-nested-severity", "conflicting-nested-severity-alias",
+                       "malformed-review-finding",
+                       "skipped-review", "changed-head", "unresolved-thread",
+                       "stale-review", "forged-review", "forged-workflow",
+                       "manual-link", "retargeted-review"):
             with self.subTest(marker=marker):
                 flag = self.directory / marker
                 flag.touch()

@@ -1185,7 +1185,8 @@ trap _test_inject_startup_sigterm DEBUG
         shutil.copytree(ROOT / ".github", self.tree / ".github")
         head = "a" * 40
         base_sha = "c" * 40
-        state = json.dumps({"head": head, "securityReviewedHead": head, "findings": []})
+        state = json.dumps({"head": head, "securityReviewedHead": head,
+                            "securityReviewedBase": base_sha, "findings": []})
         body = (f"<!-- droid-review-summary:v1 -->\n"
                 f"<!-- droid-review-state:v1 {state} -->\n"
                 f"Security review: no findings.\n"
@@ -1311,6 +1312,14 @@ trap _test_inject_startup_sigterm DEBUG
             ("repos/LesserLasagna/Crust/issues/40/comments?per_page=100",
              [{"user": {"login": "github-actions[bot]"},
                "body": body.replace("Security review: no findings.", "")}], "review-evidence"),
+            ("repos/LesserLasagna/Crust/issues/40/comments?per_page=100",
+             [{"user": {"login": "github-actions[bot]"},
+               "body": body.replace(f'"securityReviewedBase": "{base_sha}"', '"securityReviewedBase": "' + "0" * 40 + '"')}],
+             "review-evidence"),
+            ("repos/LesserLasagna/Crust/issues/40/comments?per_page=100",
+             [{"user": {"login": "github-actions[bot]"},
+               "body": body.replace(f', "securityReviewedBase": "{base_sha}"', "")}],
+             "review-evidence"),
             ("repos/LesserLasagna/Crust/rules/branches/main?per_page=100&page=1", [], "branch-protection"),
             ("repos/LesserLasagna/Crust/collaborators/maintainer/permission",
              {"permission": "read", "role_name": "read"}, "atomic-merge-destination"),

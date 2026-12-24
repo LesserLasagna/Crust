@@ -20,7 +20,8 @@ final head. Each new head invalidates old factory delivery evidence. Edited
 events also force fresh full code and security review, including same-head base
 retargets. The workflow checks out the pinned upstream action and applies a
 bounded compatibility patch because that release otherwise remembers only the
-head and can reuse an identical diff. The shared patch script
+head, can reuse an identical diff, and omits `securityReviewedHead` on combined
+automatic security reviews. The shared patch script
 (`scripts/patch-droid-retarget`) checks its source anchors and fails closed if
 they change. In `droid-review.yml`, the credentialed review job runs the helper
 from the trusted base checkout with `python3 -I`
