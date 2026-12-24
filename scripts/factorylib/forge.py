@@ -107,10 +107,6 @@ def valid_findings(findings, *, require_resolved=True):
     return True
 
 
-def resolved_findings(findings):
-    return valid_findings(findings, require_resolved=True)
-
-
 def completed_review(forge, comments, head, pr_number, base_ref, base_sha, *, require_resolved=True):
     security_pattern = (r"security review:\s*no findings\." if require_resolved
                         else r"security review:\s*(?:no findings\.|[1-9][0-9]*\s+(?:open\s+|security\s+)?findings?\b)")
@@ -128,7 +124,13 @@ def completed_review(forge, comments, head, pr_number, base_ref, base_sha, *, re
                 or value.get("securityReviewedBase") != base_sha
                 or not valid_findings(value.get("findings"), require_resolved=require_resolved)):
             continue
-        if not re.search(security_pattern, body, re.I):
+        # Inspect only top-level summary text outside collapsed <details> blocks so a
+        # skipped rerun cannot be credited for a historical summary under Previous review.
+        summary_body = re.sub(r"<details\b[^>]*>.*?</details>", "", body, flags=re.I | re.S)
+        summary_body = re.split(r"<details\b", summary_body, maxsplit=1, flags=re.I)[0]
+        if re.search(r"^\s*(?:#{1,6}\s+)?[^\n]*\breview\s+skipped\b", summary_body, re.I | re.M):
+            continue
+        if not re.search(security_pattern, summary_body, re.I):
             continue
         run = forge.api(f"actions/runs/{marker[2]}")
         if (run.get("status") == "completed" and run.get("conclusion") == "success"

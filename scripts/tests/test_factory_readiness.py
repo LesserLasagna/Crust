@@ -1613,6 +1613,15 @@ trap _test_inject_startup_sigterm DEBUG
             ("skipped-security-line",
              f"<!-- droid-review-summary:v1 -->\n<!-- droid-review-state:v1 {open_finding_state} -->\n"
              f"Security review: skipped.\n<!-- droid-review-completed:v1 head={head} run=7 attempt=1 -->"),
+            ("skipped-rerun-with-historical-security-summary",
+             f"<!-- droid-review-summary:v1 -->\n<!-- droid-review-state:v1 {open_finding_state} -->\n"
+             f"### ⏭️ Review skipped\n\n"
+             f"<details><summary>Previous review</summary>\nSecurity review: 1 finding.\n</details>\n"
+             f"<!-- droid-review-completed:v1 head={head} run=7 attempt=1 -->"),
+            ("skipped-banner-with-top-level-security-summary",
+             f"<!-- droid-review-summary:v1 -->\n<!-- droid-review-state:v1 {open_finding_state} -->\n"
+             f"### Review skipped\nSecurity review: 1 finding.\n"
+             f"<!-- droid-review-completed:v1 head={head} run=7 attempt=1 -->"),
         ):
             with self.subTest(malformed_open_review=label):
                 case = json.loads(json.dumps(baseline))
