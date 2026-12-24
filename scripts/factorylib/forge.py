@@ -129,7 +129,7 @@ def completed_review(forge, comments, head, pr_number, base_ref, base_sha):
                 and run.get("path") == ".github/workflows/droid-review.yml"
                 and run.get("run_attempt") == int(marker[3])):
             if (not isinstance(base_ref, str) or not base_ref
-                    or not re.fullmatch(r"[a-f0-9]{40}", base_sha)
+                    or not isinstance(base_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", base_sha)
                     or not any(pr.get("number") == pr_number
                                and pr.get("base", {}).get("ref") == base_ref
                                and pr.get("base", {}).get("sha") == base_sha
