@@ -24,12 +24,17 @@
 # timestamps. Sentry titles, culprits, messages, metadata, tags, users and
 # event payloads are never read into an issue, so no user path or document
 # data can reach GitHub. A hidden `sentry-issue: <id>` marker maps a Sentry
-# group to its issue; only markers on issues authored by OWNER, MEMBER,
-# COLLABORATOR, or github-actions[bot] are trusted.
+# group to its issue; only markers on issues authored by github-actions[bot]
+# or by OWNER/MEMBER/COLLABORATOR with effective admin/maintain/write
+# repository permission are trusted.
 #
 # Exit status: 0 synced; 1 a Sentry or GitHub call failed; 2 usage or
 # configuration error.
 set -euo pipefail
+
+top=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=scripts/lib/github-trust.sh
+source "$top/scripts/lib/github-trust.sh"
 
 curl_bin=${SENTRY_CURL_BIN:-curl}
 gh_bin=${SENTRY_GH_BIN:-gh}
@@ -150,17 +155,54 @@ jq -rs '
     ] | @tsv end
 ' "$tmp/groups.jsonl" >"$tmp/groups.tsv"
 
+declare -A repo_write_rc=()
+declare -A repo_write_perm=()
+check_repo_write_cached() {
+  local actor=$1 perm rc=0
+  [[ "$actor" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || {
+    printf 'invalid\n'
+    return 1
+  }
+  if [ -n "${repo_write_rc[$actor]+x}" ]; then
+    printf '%s\n' "${repo_write_perm[$actor]}"
+    return "${repo_write_rc[$actor]}"
+  fi
+  perm=$(gh_check_repo_write "$gh_bin" "$repo" "$actor") || rc=$?
+  repo_write_rc[$actor]=$rc
+  repo_write_perm[$actor]=$perm
+  printf '%s\n' "$perm"
+  return "$rc"
+}
+
 # GitHub issues that already carry a marker from a trusted author, keyed by Sentry group id.
-"$gh_bin" api --paginate "repos/$repo/issues?state=all&per_page=100" --jq '
+"$gh_bin" api --paginate "repos/$repo/issues?state=all&per_page=100" --jq "
   .[] | select(.pull_request == null)
-  | select(
-      (.author_association | IN("OWNER", "MEMBER", "COLLABORATOR"))
-      or ((if (.user | type) == "object" then .user.login else null end) == "github-actions[bot]")
-    )
-  | select((.body // "") | test("<!-- sentry-issue: [0-9]+ -->"))
-  | {id: ((.body // "") | capture("<!-- sentry-issue: (?<id>[0-9]+) -->").id),
+  | select(${gh_trusted_marker_author_jq})
+  | select((.body // \"\") | test(\"<!-- sentry-issue: [0-9]+ -->\"))
+  | {id: ((.body // \"\") | capture(\"<!-- sentry-issue: (?<id>[0-9]+) -->\").id),
+     author: (if (.user | type) == \"object\" then .user.login // \"\" else \"\" end),
      number, state, closed_at, body}
-' >"$tmp/known.jsonl" || die 'listing GitHub issues failed'
+" >"$tmp/known-candidates.jsonl" || die 'listing GitHub issues failed'
+
+# MEMBER does not guarantee repository write access on org repos, so verify
+# effective admin/maintain/write permission for every non-Actions marker author.
+# Fail closed on unavailable lookups so a transient error cannot open duplicates.
+: >"$tmp/known.jsonl"
+while IFS= read -r -u 4 candidate; do
+  [ -n "$candidate" ] || continue
+  author=$(jq -r '.author // empty' <<<"$candidate")
+  if [ "$author" = "github-actions[bot]" ]; then
+    printf '%s\n' "$candidate" >>"$tmp/known.jsonl"
+    continue
+  fi
+  rc=0
+  check_repo_write_cached "$author" >/dev/null || rc=$?
+  case "$rc" in
+    0) printf '%s\n' "$candidate" >>"$tmp/known.jsonl" ;;
+    1) ;;
+    *) die "checking repository permission for marker author '$author' failed" ;;
+  esac
+done 4<"$tmp/known-candidates.jsonl"
 
 ts_gt() {
   jq -en --arg a "$1" --arg b "$2" '
@@ -212,7 +254,7 @@ creator_checked=0
 # would ignore, preventing duplicate issues on every sync.
 ensure_trusted_creator() {
   [ "$creator_checked" = 0 ] || return 0
-  local login perm err_text
+  local login perm err_text rc=0
   if login=$("$gh_bin" api user --jq '.login // empty' 2>"$tmp/gh-user.err"); then
     if [ "$login" = "github-actions[bot]" ]; then
       creator_checked=1
@@ -220,12 +262,14 @@ ensure_trusted_creator() {
     fi
     [[ "$login" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] \
       || die "unsupported GH_TOKEN creator identity '${login:-<empty>}'; use GitHub Actions GITHUB_TOKEN or a repo OWNER/MEMBER/COLLABORATOR token"
-    perm=$("$gh_bin" api "repos/$repo/collaborators/$login/permission" --jq '.permission // empty' 2>/dev/null) \
-      || die "checking repository permission for GH_TOKEN user '$login' failed"
-    case "$perm" in
-      admin | maintain | write)
+    perm=$(check_repo_write_cached "$login") || rc=$?
+    case "$rc" in
+      0)
         creator_checked=1
         return 0
+        ;;
+      3)
+        die "checking repository permission for GH_TOKEN user '$login' failed"
         ;;
       *)
         die "unsupported GH_TOKEN creator identity '$login' (permission '${perm:-unknown}'); requires OWNER/MEMBER/COLLABORATOR with write/maintain/admin permission or github-actions[bot]"

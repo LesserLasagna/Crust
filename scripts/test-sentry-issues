@@ -73,7 +73,14 @@ if [ "$sub" = api ]; then
     repos/*/collaborators/*/permission)
       [ "$1" = --jq ] || exit 2
       [ ! -f "$state/gh-perm-fail" ] || exit 1
-      jq -r "$2" "$state/gh-perm.json"
+      actor=${action#*/collaborators/}
+      actor=${actor%/permission}
+      printf '%s\n' "$actor" >>"$state/gh-perm.log"
+      if [ -f "$state/gh-perm-$actor.json" ]; then
+        jq -r "$2" "$state/gh-perm-$actor.json"
+      else
+        jq -r "$2" "$state/gh-perm.json"
+      fi
       exit 0
       ;;
   esac
@@ -137,6 +144,7 @@ reset() {
   : >"$state/curl.log"
   : >"$state/auth.log"
   : >"$state/gh.log"
+  : >"$state/gh-perm.log"
   : >"$state/gh-text.log"
 }
 
@@ -339,6 +347,67 @@ for spec in \
   check "trusted $assoc/$login marker updates issue #1" test "$(cat "$state/gh.log")" = 'edit 1'
   check "trusted $assoc/$login marker opens no duplicate" test "$(issue_count)" -eq 1
 done
+
+# --- read-only org MEMBER markers are ignored; lookup failures fail closed
+for perm in read triage none; do
+  reset
+  jq -n '[{
+    number: 1, state: "closed", closed_at: "2026-12-16T08:00:00Z",
+    author_association: "MEMBER", user: {login: "reader"},
+    body: "forged\n<!-- sentry-issue: 407 -->"
+  }, {
+    number: 2, state: "open", closed_at: null,
+    author_association: "OWNER", user: {login: "maintainer"},
+    body: "real\n<!-- sentry-issue: 407 -->"
+  }]' >"$state/issues.json"
+  printf '{"permission":"%s"}\n' "$perm" >"$state/gh-perm-reader.json"
+  printf '{"permission":"write"}\n' >"$state/gh-perm-maintainer.json"
+  route "$list_url" "[$(group 407 4 2026-12-16T09:00:00Z)]"
+  latest_event 407
+  run_sync
+  check "MEMBER with $perm permission cannot shadow trusted issue (exit 0)" test "$status" -eq 0
+  check "MEMBER with $perm permission leaves #1 untouched and edits #2" test "$(cat "$state/gh.log")" = 'edit 2'
+  check "MEMBER with $perm issue stays closed" test "$(issue_field 1 .state)" = closed
+done
+
+reset
+jq -n '[{
+  number: 1, state: "open", closed_at: null,
+  author_association: "OWNER", user: {login: "maintainer"},
+  body: "real\n<!-- sentry-issue: 407 -->"
+}]' >"$state/issues.json"
+route "$list_url" "[$(group 407 4 2026-12-16T09:00:00Z)]"
+latest_event 407
+touch "$state/gh-perm-fail"
+run_sync
+check 'marker permission lookup failure exits 1' test "$status" -eq 1
+check 'marker permission lookup failure opens no duplicate' test "$(issue_count)" -eq 1
+
+reset
+jq -n '[{
+  number: 1, state: "open", closed_at: null,
+  author_association: "OWNER", user: null,
+  body: "missing login\n<!-- sentry-issue: 407 -->"
+}]' >"$state/issues.json"
+route "$list_url" "[$(group 407 4 2026-12-16T09:00:00Z)]"
+latest_event 407
+run_sync
+check 'OWNER marker with null user is ignored (exits 0)' test "$status" -eq 0
+check 'OWNER marker with null user opens a new issue' test "$(issue_count)" -eq 2
+
+reset
+jq -n '[{
+  number: 1, state: "open", closed_at: null,
+  author_association: "NONE", user: {login: "github-actions[bot]"},
+  body: "bot\n<!-- sentry-issue: 407 -->"
+}]' >"$state/issues.json"
+route "$list_url" "[$(group 407 4 2026-12-16T09:00:00Z)]"
+latest_event 407
+touch "$state/gh-perm-fail"
+run_sync
+check 'github-actions[bot] marker bypasses collaborator lookup (exit 0)' test "$status" -eq 0
+check 'github-actions[bot] marker updates #1 without lookup' test "$(cat "$state/gh.log")" = 'edit 1'
+check 'github-actions[bot] marker triggers no permission lookup' test ! -s "$state/gh-perm.log"
 
 # --- unsupported creator identities are rejected before creating issues
 reset
