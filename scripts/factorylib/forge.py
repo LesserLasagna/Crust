@@ -124,11 +124,13 @@ def completed_review(forge, comments, head, pr_number, base_ref, base_sha, *, re
                 or value.get("securityReviewedBase") != base_sha
                 or not valid_findings(value.get("findings"), require_resolved=require_resolved)):
             continue
-        # Inspect only top-level summary text outside collapsed <details> blocks so a
+        # Inspect only visible top-level summary text outside HTML comments and collapsed
+        # <details> blocks so persisted finding JSON cannot trip the skip check and a
         # skipped rerun cannot be credited for a historical summary under Previous review.
-        summary_body = re.sub(r"<details\b[^>]*>.*?</details>", "", body, flags=re.I | re.S)
+        summary_body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
+        summary_body = re.sub(r"<details\b[^>]*>.*?</details>", "", summary_body, flags=re.I | re.S)
         summary_body = re.split(r"<details\b", summary_body, maxsplit=1, flags=re.I)[0]
-        if re.search(r"^\s*(?:#{1,6}\s+)?[^\n]*\breview\s+skipped\b", summary_body, re.I | re.M):
+        if re.search(r"^\s*#{1,6}\s+[^\n]*\breview\s+skipped\b", summary_body, re.I | re.M):
             continue
         if not re.search(security_pattern, summary_body, re.I):
             continue

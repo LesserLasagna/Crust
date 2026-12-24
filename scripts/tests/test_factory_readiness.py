@@ -1581,9 +1581,27 @@ trap _test_inject_startup_sigterm DEBUG
                 "finding": {"id": "f-real-bug", "severity": "P2", "state": "open"},
             }],
         })
-        for label, summary_line in (
-            ("open-code-finding", "Security review: no findings."),
-            ("open-security-finding", "Security review: 1 finding."),
+        quoted_skip_state = json.dumps({
+            "head": head,
+            "securityReviewedHead": head,
+            "securityReviewedBase": base_sha,
+            "findings": [{
+                "id": "f-skip-quote",
+                "sev": "P2",
+                "state": "resolved",
+                "finding": {
+                    "id": "f-skip-quote",
+                    "severity": "P2",
+                    "state": "resolved",
+                    "body": "Handles Review skipped banner in summary text.",
+                },
+            }],
+        })
+        for label, state_json, summary_line in (
+            ("open-code-finding", open_finding_state, "Security review: no findings."),
+            ("open-security-finding", open_finding_state, "Security review: 1 finding."),
+            ("quoted-skip-phrase", quoted_skip_state,
+             "### ✅ Looks good to merge\nVerified Review skipped handling in prose.\nSecurity review: no findings."),
         ):
             with self.subTest(open_finding_review=label):
                 case = json.loads(json.dumps(baseline))
@@ -1591,7 +1609,7 @@ trap _test_inject_startup_sigterm DEBUG
                     "user": {"login": "github-actions[bot]"},
                     "body": (
                         "<!-- droid-review-summary:v1 -->\n"
-                        f"<!-- droid-review-state:v1 {open_finding_state} -->\n"
+                        f"<!-- droid-review-state:v1 {state_json} -->\n"
                         f"{summary_line}\n"
                         f"<!-- droid-review-completed:v1 head={head} run=7 attempt=1 -->"
                     ),
