@@ -410,22 +410,6 @@ def online(report, contract):
                 "--limit", "10", "--json",
                 "number,state,isDraft,isCrossRepository,author,headRefOid,baseRefName,baseRefOid",
             )
-            for pr in prs:
-                if pr.get("baseRefName") != "main":
-                    continue
-                comments = forge.api(f"issues/{pr['number']}/comments?per_page=100")
-                if len(comments) >= 100:
-                    continue
-                try:
-                    run_id = completed_review(forge, comments, pr["headRefOid"], pr["number"],
-                                              "main", pr["baseRefOid"])
-                    report.add(
-                        "review-evidence", "passed",
-                        f"Actual trusted code/security review: https://github.com/{contract['repository']}/actions/runs/{run_id}",
-                    )
-                    return
-                except ValueError:
-                    continue
             dependabot = {"app/dependabot", "dependabot", "dependabot[bot]"}
             open_reviewable = [
                 pr for pr in prs
@@ -435,6 +419,20 @@ def online(report, contract):
                 and pr.get("isCrossRepository") is not True
                 and (pr.get("author") or {}).get("login") not in dependabot
             ]
+            for pr in open_reviewable:
+                try:
+                    comments = forge.api(f"issues/{pr['number']}/comments?per_page=100")
+                    if len(comments) >= 100:
+                        continue
+                    run_id = completed_review(forge, comments, pr["headRefOid"], pr["number"],
+                                              "main", pr["baseRefOid"])
+                    report.add(
+                        "review-evidence", "passed",
+                        f"Actual trusted code/security review: https://github.com/{contract['repository']}/actions/runs/{run_id}",
+                    )
+                    return
+                except ValueError:
+                    continue
             if open_reviewable or len(prs) >= 10:
                 report.add("review-evidence", "blocked", "recent review evidence unavailable", remediation)
                 return

@@ -1532,10 +1532,25 @@ trap _test_inject_startup_sigterm DEBUG
                 checks = self.assert_ready(result)
                 self.assertEqual(checks["review-evidence"]["state"], "not-run")
                 self.assertFalse(checks["review-evidence"]["required"])
-        # Open reviewable PRs with empty run.pull_requests or truncated open PR pages remain blocked.
+        # Oversized (>1 MiB) comments on an excluded draft PR must still yield optional not-run,
+        # while oversized comments on a reviewable PR or a full open-PR page remain blocked.
+        oversized_comments = [{"user": {"login": "maintainer"}, "body": "x" * 60000} for _ in range(20)]
+        draft_oversized = json.loads(json.dumps(baseline))
+        draft_oversized["pulls"] = [{"number": 41, "state": "OPEN", "isDraft": True,
+                                     "isCrossRepository": False, "author": {"login": "maintainer"},
+                                     "headRefOid": head, "baseRefName": "main", "baseRefOid": base_sha}]
+        draft_oversized["repos/LesserLasagna/Crust/issues/41/comments?per_page=100"] = oversized_comments
+        response_path.write_text(json.dumps(draft_oversized))
+        result = self.readiness("--online")
+        checks = self.assert_ready(result)
+        self.assertEqual(checks["review-evidence"]["state"], "not-run")
+        self.assertFalse(checks["review-evidence"]["required"])
+        # Open reviewable PRs with empty run.pull_requests, oversized comments, or truncated open PR pages remain blocked.
         for label, mutate in (
             ("open-pr-empty-run-prs", lambda d: d["repos/LesserLasagna/Crust/actions/runs/7"].__setitem__(
                 "pull_requests", [])),
+            ("reviewable-oversized-comments", lambda d: d.__setitem__(
+                "repos/LesserLasagna/Crust/issues/40/comments?per_page=100", oversized_comments)),
             ("truncated-open-pr-page", lambda d: d.__setitem__(
                 "pulls", [{"number": 41, "state": "OPEN", "isDraft": True,
                            "isCrossRepository": False, "author": {"login": "maintainer"},
