@@ -4,27 +4,15 @@ use crust_core::Color;
 use eframe::egui;
 
 use super::chrome::mono;
-use super::pixel_icons::TOOL_BINDINGS;
 use super::{PaintApp, forge_primary_button, forge_secondary_button, to_color32};
 use crate::preferences::{
     ChromeDensity, MAX_HISTORY_LIMIT, MAX_PIXEL_GRID_ZOOM, MIN_HISTORY_LIMIT, MIN_PIXEL_GRID_ZOOM,
     format_hex_rgb, parse_hex_rgb,
 };
-use crate::state::{ActiveModal, SettingsDraft, SettingsSection, tool_label};
+use crate::state::{
+    ActiveModal, COMMANDS, CommandEntry, EXTRA_SHORTCUTS, SettingsDraft, SettingsSection,
+};
 use crate::theme;
-
-const COMMAND_SHORTCUT_REFERENCE: [(&str, &str); 10] = [
-    ("Ctrl+N / Ctrl+O", "New / Open PNG"),
-    ("Ctrl+S / Ctrl+Shift+S", "Save / Save As"),
-    ("Ctrl+Z", "Undo"),
-    ("Ctrl+Y / Ctrl+Shift+Z", "Redo"),
-    ("Ctrl+X / C / V", "Cut / Copy / Paste"),
-    ("Ctrl+= / - / 0", "Zoom In / Out / 100%"),
-    ("Ctrl+G", "Toggle Pixel Grid"),
-    ("Ctrl+,", "Open Settings"),
-    ("Ctrl+K / Ctrl+Shift+P", "Command Palette"),
-    ("[ / ] / Esc", "Brush Size / Close Modal"),
-];
 
 const BG_PRESETS: [(&str, Color); 3] = [
     ("White", Color::WHITE),
@@ -191,18 +179,23 @@ fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> boo
         .num_columns(2)
         .spacing([12.0, 3.0])
         .show(ui, |ui| {
-            for (keys, desc) in COMMAND_SHORTCUT_REFERENCE {
+            // Commands first, then the keys that are not commands, then the tools.
+            let (tools, commands): (Vec<&CommandEntry>, Vec<&CommandEntry>) = COMMANDS
+                .iter()
+                .filter(|entry| !entry.hint.is_empty())
+                .partition(|entry| entry.selected_tool().is_some());
+            let rows = commands
+                .iter()
+                .map(|entry| (entry.hint, entry.label.to_owned()))
+                .chain(EXTRA_SHORTCUTS.iter().map(|&(k, d)| (k, d.to_owned())))
+                .chain(
+                    tools
+                        .iter()
+                        .map(|entry| (entry.hint, format!("{} tool", entry.label))),
+                );
+            for (keys, desc) in rows {
                 ui.label(mono(keys, 10.5, theme::STEEL));
                 ui.label(mono(desc, 10.5, theme::TEXT_SECONDARY));
-                ui.end_row();
-            }
-            for &(tool, _, hotkey) in &TOOL_BINDINGS {
-                ui.label(mono(hotkey, 10.5, theme::STEEL));
-                ui.label(mono(
-                    format!("{} tool", tool_label(tool)),
-                    10.5,
-                    theme::TEXT_SECONDARY,
-                ));
                 ui.end_row();
             }
         });

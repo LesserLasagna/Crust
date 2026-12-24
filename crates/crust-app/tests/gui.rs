@@ -746,6 +746,10 @@ fn settings_modal_opens_with_ctrl_comma_validates_switches_tabs_and_saves() {
     harness.get_by_label("Interface").click();
     harness.run();
     harness.get_by_label("KEYBOARD SHORTCUTS");
+    // The overview lists the command table: commands, extra keys, then tools.
+    harness.get_by_label("Ctrl+Y / Ctrl+Shift+Z");
+    harness.get_by_label("Ctrl+K / Ctrl+Shift+P");
+    harness.get_by_label("Pencil tool");
     harness.get_by_label("Compact").click();
     harness.run();
     harness
@@ -978,6 +982,20 @@ fn omni_bar_dismisses_with_escape_or_outside_click_and_runs_clicked_rows() {
     harness.run();
     assert!(harness.query_by_label("COMMAND PALETTE").is_none());
     harness.get_by_label("◆ modified");
+}
+
+#[test]
+fn omni_bar_row_runs_when_its_shortcut_hint_is_clicked() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run();
+    harness.get_by_label("COMMAND PALETTE").type_text("zoom in");
+    harness.run();
+    // The hint column is part of the row's click target.
+    harness.get_by_label("Ctrl+=").click();
+    harness.run();
+    assert!(harness.query_by_label("COMMAND PALETTE").is_none());
+    harness.get_by_label_contains("· 200% ·");
 }
 
 #[test]

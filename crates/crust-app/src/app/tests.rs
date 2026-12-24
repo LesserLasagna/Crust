@@ -1151,3 +1151,151 @@ fn opening_a_modal_closes_popups_left_open_behind_it() {
     assert!(matches!(app.state.modal, ActiveModal::Settings(_)));
     assert!(!egui::Popup::is_any_open(&ctx));
 }
+
+#[test]
+fn batched_ctrl_presses_run_the_earliest_chord() {
+    let batched = |first, second| {
+        let mut input = key_press(first, true, false);
+        input.events.extend(key_press(second, true, false).events);
+        input
+    };
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+    app.state.clear_canvas();
+    assert!(app.state.history.can_undo());
+
+    // Undo typed before Save: only Undo runs, whatever the table order.
+    run_frame(&ctx, &mut app, batched(egui::Key::Z, egui::Key::S));
+    assert!(!app.state.history.can_undo());
+    assert_eq!(app.state.modal, ActiveModal::None);
+
+    // A tool key typed before Ctrl+S keeps its own modifiers: Ellipse, not Open.
+    let mut input = key_press(egui::Key::O, false, false);
+    input
+        .events
+        .extend(key_press(egui::Key::Minus, true, false).events);
+    run_frame(&ctx, &mut app, input);
+    assert_eq!(app.state.tool, Tool::Ellipse);
+    assert_eq!(app.state.modal, ActiveModal::None);
+    assert!((app.state.zoom - 1.0).abs() < f32::EPSILON);
+
+    // Save typed before Redo: only Save runs (Save As for an untitled canvas).
+    run_frame(&ctx, &mut app, batched(egui::Key::S, egui::Key::Y));
+    assert!(matches!(app.state.modal, ActiveModal::SaveAsPath { .. }));
+    assert!(app.state.history.can_redo());
+}
+
+fn raw_key(key: egui::Key, modifiers: egui::Modifiers, repeat: bool) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat,
+        modifiers,
+    }
+}
+
+fn events_frame(ctx: &egui::Context, app: &mut PaintApp, events: Vec<egui::Event>) {
+    let input = egui::RawInput {
+        events,
+        ..Default::default()
+    };
+    run_frame(ctx, app, input);
+}
+
+#[test]
+fn held_enter_auto_repeat_does_not_commit_a_floating_selection() {
+    let none = egui::Modifiers::NONE;
+    let enter = |pressed| egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: none,
+    };
+    let floating = |app: &PaintApp| {
+        app.state
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.floating.is_some())
+    };
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    run_frame(&ctx, &mut app, key_press(egui::Key::S, false, false));
+    app.state
+        .begin_stroke(Point::new(2, 2), PointerButton::Primary);
+    app.state.continue_stroke(Point::new(3, 3));
+    app.state.end_stroke();
+    run_frame(&ctx, &mut app, key_press(egui::Key::C, true, false));
+
+    // Enter goes down before the paste; egui reports later presses as repeats
+    // until the key is released.
+    events_frame(&ctx, &mut app, vec![enter(true)]);
+    run_frame(&ctx, &mut app, key_press(egui::Key::V, true, false));
+    assert!(floating(&app));
+    events_frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::ModifiersChanged(none), enter(true)],
+    );
+    assert!(floating(&app));
+
+    events_frame(&ctx, &mut app, vec![enter(false)]);
+    events_frame(&ctx, &mut app, vec![enter(true)]);
+    assert!(!floating(&app));
+}
+
+#[test]
+fn omni_bar_resolves_batched_input_and_leaves_modified_arrows_to_the_field() {
+    let selected = |app: &PaintApp| match &app.state.modal {
+        ActiveModal::OmniBar(draft) => Some((draft.query.clone(), draft.selected)),
+        _ => None,
+    };
+    let none = egui::Modifiers::NONE;
+    let down = || raw_key(egui::Key::ArrowDown, none, false);
+    let up = || raw_key(egui::Key::ArrowUp, none, false);
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+
+    // Ctrl+K whose modifier is already released by the end of the frame still opens.
+    events_frame(
+        &ctx,
+        &mut app,
+        vec![
+            raw_key(egui::Key::K, egui::Modifiers::COMMAND, false),
+            egui::Event::ModifiersChanged(none),
+        ],
+    );
+    assert_eq!(selected(&app), Some((String::new(), 0)));
+    events_frame(&ctx, &mut app, vec![]);
+
+    // Typing and an arrow in one frame: the arrow moves within the new results.
+    events_frame(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Text("zoom".to_owned()), down()],
+    );
+    assert_eq!(selected(&app), Some(("zoom".to_owned(), 1)));
+    // Several arrows in one frame apply their net movement.
+    events_frame(&ctx, &mut app, vec![down(), down(), up()]);
+    assert_eq!(selected(&app), Some(("zoom".to_owned(), 2)));
+    events_frame(&ctx, &mut app, vec![up()]);
+    assert_eq!(selected(&app), Some(("zoom".to_owned(), 1)));
+
+    // Shift or Alt with an arrow is text editing, not navigation.
+    for modifiers in [egui::Modifiers::SHIFT, egui::Modifiers::ALT] {
+        events_frame(
+            &ctx,
+            &mut app,
+            vec![raw_key(egui::Key::ArrowDown, modifiers, false)],
+        );
+        assert_eq!(selected(&app), Some(("zoom".to_owned(), 1)));
+    }
+
+    // Enter runs the highlighted row: the second "zoom" match is Zoom Out.
+    events_frame(&ctx, &mut app, vec![raw_key(egui::Key::Enter, none, false)]);
+    assert_eq!(selected(&app), None);
+    assert!((app.state.zoom - 0.5).abs() < f32::EPSILON);
+}

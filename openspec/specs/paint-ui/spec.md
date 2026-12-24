@@ -449,10 +449,43 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - WHEN `Escape` is pressed or the pointer clicks outside the Omni Bar
 - THEN the Omni Bar closes without executing a command and leaves the canvas, history, tool, selection, any open `Place Text` draft (inert behind the Omni Bar), any deferred document action, and preferences unchanged
 
+#### Scenario: A held Enter runs one command and commits nothing else
+- GIVEN an open Omni Bar over an open `Place Text` draft or a floating selection
+- WHEN `Enter` is pressed and held so the key auto-repeats after the highlighted command ran
+- THEN the command runs once, the auto-repeats neither place the text nor commit the floating selection, and a fresh `Enter` press does
+
+#### Scenario: Focus returns to the Place Text draft
+- GIVEN an open `Place Text` draft behind the Omni Bar or a modal
+- WHEN the Omni Bar or modal closes and the draft is still open
+- THEN the `Text:` field has keyboard focus again and typing continues in the draft
+
+#### Scenario: Only unmodified arrows navigate and the whole row is clickable
+- GIVEN an open Omni Bar with several matching commands
+- WHEN `Shift` or `Alt` is held with `Up` / `Down`, several unmodified arrows arrive in one frame, or a row's shortcut hint is clicked
+- THEN modified arrows leave the highlight unchanged, unmodified arrows move it by their net count after any typing of that frame, and a click anywhere across the row from its title to its hint runs that command
+
 #### Scenario: The command index covers tools, file, edit, view, transforms, and Settings
 - GIVEN an open Omni Bar with an empty query
 - WHEN the command list is inspected
 - THEN it lists tool selection (Select, Pencil, Eraser, Fill, Line, Rect, Ellipse, Eyedropper, Text), file operations (New, Open, Save, Save As), edit/history (Undo, Redo, Cut, Copy, Paste, Delete Selection, Clear Canvas, Resize Canvas), view (Zoom In, Zoom Out, Reset Zoom 100%, Toggle Pixel Grid), image transforms (Rotate 90° CW/CCW, Rotate 180°, Flip Horizontal/Vertical, Invert Colors), and application commands (Settings, About), each with its shortcut hint from the canonical bindings where one exists, and browser-reserved chords that never reach the page on `wasm32` stay reachable through the `View` menu entry
+
+### Requirement: Single Command Table
+`crust-app` SHALL define the name, menu name, shortcut hint, and triggering keys of every Omni Bar command once, in one table, and derive from it the tool panel order, keyboard shortcut dispatch, the menu item text of those commands, the `Settings -> Interface` shortcut overview, and the Omni Bar rows, on desktop and `wasm32`. `Quit`, `Crop to Selection`, the `Help` menu, the Omni Bar launcher, `Enter`, `Esc`, and `[` / `]` stay outside the table.
+
+#### Scenario: Menus, shortcuts, the Settings overview, and the Omni Bar agree
+- GIVEN the command table entry `Save As...` with hint `Ctrl+Shift+S`
+- WHEN each surface is inspected separately, and `Ctrl+Shift+S` is pressed with no modal open
+- THEN the menu item reads `Save As... (Ctrl+Shift+S)`, the overview and the Omni Bar row show `Ctrl+Shift+S` beside `Save As...`, and the key press, the menu item, and the Omni Bar row run the same Save As path
+
+#### Scenario: Presses batched into one frame run the earliest one
+- GIVEN no modal and no focused text field, with `Ctrl` held
+- WHEN `Z` and then `S` are pressed within one frame
+- THEN only Undo runs, each press is matched with the modifiers held when it was typed, and while a `Place Text` draft is being edited only the Save and Save As keys of the table reach the canvas
+
+#### Scenario: A Shift-specific chord wins and single keys need no modifier
+- GIVEN no modal and no focused text field
+- WHEN `Ctrl+Shift+Z`, `Ctrl+Z`, `Ctrl+G`, and `G` are pressed in turn
+- THEN they run Redo, Undo, Toggle Pixel Grid, and select the Fill tool respectively, and a single-key command never runs while `Ctrl` is held
 
 ### Requirement: Miniature History Timeline
 `crust-app` SHALL render a compact Nocturne Forge history timeline strip above the status bar on desktop and `wasm32` (toggled by `View -> History Timeline` and the `Settings -> History` preference, default on) showing labelled thumbnail tiles for the retained undo/redo states nearest the cursor, highlighting the current state, dimming redoable states, and jumping to a clicked state through the same undo/redo path as `Ctrl+Z` / `Ctrl+Y`.
@@ -467,6 +500,11 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - WHEN an earlier or later tile is clicked
 - THEN the canvas, cursor, and Undo/Redo availability match that state exactly as the equivalent number of `Ctrl+Z` / `Ctrl+Y` presses would, open text drafts and drag previews are discarded like undo does, tiles are disabled while any modal or the Omni Bar is open, the restored pixels are shown on the same frame, and a jump whose target was evicted on the way reports the state it stopped at instead of success
 
+#### Scenario: The current tile waits for the end of a stroke
+- GIVEN a visible timeline and a stroke or drag in progress
+- WHEN the pointer keeps moving and is then released
+- THEN the current tile keeps its previous thumbnail while the stroke is in progress and shows the committed pixels once it ends
+
 ### Requirement: Undo and Redo Change Highlight
 `crust-app` SHALL briefly outline the canvas region that changed whenever `Ctrl+Z`, `Ctrl+Y`, the Undo/Redo controls, or a timeline jump moves through history, fading the highlight out within half a second without modifying canvas pixels, saved PNG files, or history, and SHALL skip it when the `Settings -> History` transition-effects preference is off.
 
@@ -474,3 +512,8 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - GIVEN a canvas where an edit touched a bounded region
 - WHEN that edit is undone, redone, or reached by a timeline jump
 - THEN the highlight covers the bounding rectangle of the pixels that differ between the previous and restored states (the whole canvas when dimensions changed), is cleared by the next edit or document replacement, and never appears when nothing changed or the preference is disabled
+
+#### Scenario: An interrupted jump highlights only what differs
+- GIVEN a timeline jump whose target is evicted on the way, so the jump stops at another state of the same dimensions as the outgoing canvas
+- WHEN the jump ends
+- THEN the highlight covers only the pixels that differ from the outgoing canvas, and nothing is highlighted when they are identical

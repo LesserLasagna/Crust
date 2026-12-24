@@ -4,24 +4,24 @@ use eframe::egui;
 
 use super::PaintApp;
 use super::chrome::mono;
-use super::pixel_icons::tool_hotkey;
-use crate::state::{ActiveModal, OmniCommand, OmniEntry, ShortcutCommand, omni_matches};
+use crate::state::{ActiveModal, CommandEntry, OmniCommand, ShortcutCommand, omni_matches};
 use crate::theme;
 
-/// Width reserved at the right of each row for its shortcut hint.
+/// Least width reserved at the right of each row for its shortcut hint.
 const HINT_COLUMN_WIDTH: f32 = 96.0;
+/// Space between a row title and the text of its shortcut hint.
+const HINT_PADDING: f32 = 8.0;
 
-/// Returns the shortcut hint for `entry`, resolving tools from the canonical bindings.
-fn entry_hint(entry: &OmniEntry) -> &'static str {
-    match entry.command {
-        OmniCommand::Shortcut(ShortcutCommand::SelectTool(tool)) => tool_hotkey(tool),
-        _ => entry.hint,
-    }
-}
-
-/// Renders one command row; the title button and its shortcut hint form one click target.
-fn command_row(ui: &mut egui::Ui, entry: &OmniEntry, selected: bool, width: f32) -> egui::Response {
+/// Renders one command row: the title button and its shortcut hint touch, so the
+/// whole row width is one click target.
+fn command_row(
+    ui: &mut egui::Ui,
+    entry: &CommandEntry,
+    selected: bool,
+    width: f32,
+) -> egui::Response {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
         let (fill, stroke, text) = if selected {
             (theme::SURFACE_HOVER, theme::ACCENT_LAVENDER, theme::TEXT)
         } else {
@@ -31,27 +31,63 @@ fn command_row(ui: &mut egui::Ui, entry: &OmniEntry, selected: bool, width: f32)
                 theme::TEXT_SECONDARY,
             )
         };
+        // The hint column grows for a hint wider than the default, so the text
+        // always sits inside the row's click target.
+        let galley = ui.painter().layout_no_wrap(
+            entry.hint.to_owned(),
+            egui::FontId::monospace(10.5),
+            theme::STEEL,
+        );
+        let hint_width = (galley.size().x + HINT_PADDING + HINT_PADDING).max(HINT_COLUMN_WIDTH);
         let button = egui::Button::new(egui::RichText::new(entry.title()).color(text))
             .fill(fill)
             .stroke(egui::Stroke::new(theme::HAIRLINE_WIDTH, stroke))
             .corner_radius(theme::RADIUS_FRAME)
-            .min_size(egui::vec2((width - HINT_COLUMN_WIDTH).max(120.0), 0.0));
+            .min_size(egui::vec2((width - hint_width).max(120.0), 0.0));
         let response = ui.add(button);
-        let hint = egui::Label::new(mono(entry_hint(entry), 10.5, theme::STEEL))
-            .selectable(false)
-            .sense(egui::Sense::click());
-        response | ui.add(hint)
+        let hint_size = egui::vec2(ui.available_width().max(hint_width), response.rect.height());
+        let (rect, hint) = ui.allocate_exact_size(hint_size, egui::Sense::click());
+        if !entry.hint.is_empty() {
+            hint.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, entry.hint));
+        }
+        ui.painter().galley(
+            egui::pos2(
+                rect.left() + HINT_PADDING,
+                rect.center().y - galley.size().y / 2.0,
+            ),
+            galley,
+            theme::STEEL,
+        );
+        response | hint
     })
     .inner
 }
 
+/// Removes this frame's presses of `key` made without any modifier and returns
+/// how many there were. Presses with a modifier stay for the search field.
+fn take_plain_presses(input: &mut egui::InputState, key: egui::Key) -> usize {
+    let before = input.events.len();
+    input.events.retain(|event| {
+        !matches!(
+            event,
+            egui::Event::Key {
+                key: pressed_key,
+                pressed: true,
+                modifiers,
+                ..
+            } if *pressed_key == key && modifiers.is_none()
+        )
+    });
+    before - input.events.len()
+}
+
 impl PaintApp {
-    /// Runs an Omni Bar command through the same dispatch path as its shortcut or menu entry.
+    /// Runs a command chosen from the Omni Bar or a menu through the same dispatch path as its shortcut.
     ///
     /// `Paste` follows the `Edit -> Paste` menu path: the keyboard path on `wasm32`
     /// skips a paste already delivered by the browser `paste` event of that same
     /// key press, which never applies to a palette command.
-    fn run_omni_command(&mut self, command: OmniCommand) {
+    pub(super) fn run_omni_command(&mut self, command: OmniCommand) {
         match command {
             OmniCommand::Shortcut(shortcut) if shortcut != ShortcutCommand::Paste => {
                 self.dispatch_shortcut(shortcut);
@@ -73,8 +109,8 @@ impl PaintApp {
     pub(super) fn ui_omni_bar(&mut self, ctx: &egui::Context, just_opened: bool) {
         let (ups, downs) = ctx.input_mut(|i| {
             (
-                i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                take_plain_presses(i, egui::Key::ArrowUp),
+                take_plain_presses(i, egui::Key::ArrowDown),
             )
         });
         let enter = !just_opened && ctx.input(Self::fresh_enter_pressed);
@@ -131,7 +167,7 @@ impl PaintApp {
                             // Key rows by command so a click pending across a
                             // query edit cannot land on whichever row took its place.
                             let row = ui
-                                .push_id(entry.title(), |ui| {
+                                .push_id((entry.category, entry.label), |ui| {
                                     command_row(ui, entry, is_selected, width)
                                 })
                                 .inner;

@@ -161,29 +161,25 @@ impl PaintAppState {
             return false;
         };
         let size = (self.canvas.width(), self.canvas.height());
-        // The highlight needs the outgoing pixels only when the target has the same
-        // dimensions; a dimension change highlights the whole canvas without a copy.
-        let same_size = self
-            .history
-            .state_canvas(target, &self.canvas)
-            .is_some_and(|state| (state.width(), state.height()) == size);
-        let before =
-            (self.preferences.history_transition_effects && same_size).then(|| self.canvas.clone());
+        // The outgoing pixels are kept even when the target has other dimensions:
+        // an interrupted jump can stop at a state of the outgoing size.
+        let before = self
+            .preferences
+            .history_transition_effects
+            .then(|| self.canvas.clone());
         let revision = self.history.revision();
         let reached = self.history.jump_to(&mut self.canvas, target);
         if self.history.revision() == revision {
             return false;
         }
         let restored = (self.canvas.width(), self.canvas.height());
-        let bounds = match before {
-            Some(previous) if restored == size => self.canvas.diff_bounds(&previous),
-            // Dimensions changed, or an interrupted jump stopped at the outgoing size
-            // without a copy to compare against: highlight the whole canvas.
-            _ => self
-                .preferences
-                .history_transition_effects
-                .then_some((0, 0, restored.0, restored.1)),
-        };
+        let bounds = before.and_then(|previous| {
+            if restored == size {
+                self.canvas.diff_bounds(&previous)
+            } else {
+                Some((0, 0, restored.0, restored.1))
+            }
+        });
         self.finish_history_move(bounds);
         let title = self.history_state_title(self.history.cursor());
         self.status_message = if reached {

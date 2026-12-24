@@ -38,6 +38,11 @@ development environment. The isolated gate container has no display.
    Check the history timeline above the status bar: each edit adds a named
    thumbnail, clicking an earlier or later one jumps there, and undo/redo
    briefly outline the changed region. Hide it with View -> History Timeline.
+   Press Ctrl+K (or Ctrl+Shift+P, or View -> Command Palette...): type part
+   of a command name, move with Up/Down, and run it with Enter or a click
+   anywhere on its row. Hold Enter: the command runs once. With a text draft
+   open, close the palette with Escape and check that typing continues in
+   the draft.
 6. Save to a temporary PNG, open it, and compare the drawing.
 7. Open a missing or invalid PNG. Check the error and cancel the dialog.
 8. Create a new canvas and resize it. Try zero and nonnumeric dimensions.
