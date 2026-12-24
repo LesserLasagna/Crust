@@ -106,8 +106,7 @@ def resolved_findings(findings):
     return True
 
 
-def completed_review(forge, comments, head, pr_number, base_ref, base_sha,
-                     *, allow_merged_empty_prs=False, head_ref=None):
+def completed_review(forge, comments, head, pr_number, base_ref, base_sha):
     for comment in comments:
         if comment.get("user", {}).get("login") not in ("github-actions[bot]", "factory-droid[bot]"):
             continue
@@ -129,38 +128,16 @@ def completed_review(forge, comments, head, pr_number, base_ref, base_sha,
                 and run.get("event") == "pull_request" and run.get("head_sha") == head
                 and run.get("path") == ".github/workflows/droid-review.yml"
                 and run.get("run_attempt") == int(marker[3])):
-            if not isinstance(base_ref, str) or not base_ref or not isinstance(base_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", base_sha):
+            if (not isinstance(base_ref, str) or not base_ref
+                    or not isinstance(base_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", base_sha)
+                    or not any(pr.get("number") == pr_number
+                               and pr.get("base", {}).get("ref") == base_ref
+                               and pr.get("base", {}).get("sha") == base_sha
+                               for pr in run.get("pull_requests", []))):
                 continue
-            run_prs = run.get("pull_requests")
-            used_empty_merged_fallback = False
-            if isinstance(run_prs, list) and run_prs:
-                if not any(pr.get("number") == pr_number
-                           and pr.get("base", {}).get("ref") == base_ref
-                           and pr.get("base", {}).get("sha") == base_sha
-                           for pr in run_prs):
-                    continue
-            # GitHub empties run.pull_requests after a PR merges and its branch is deleted;
-            # readiness may accept that only for never-retargeted merged-to-main PRs whose
-            # base, head_branch, and immutable reviewed-base workflow all match.
-            elif (allow_merged_empty_prs and isinstance(run_prs, list) and len(run_prs) == 0
-                  and value.get("base") == base_sha
-                  and isinstance(head_ref, str) and head_ref
-                  and run.get("head_branch") == head_ref):
-                events = forge.api(f"issues/{pr_number}/events?per_page=100")
-                if (not isinstance(events, list) or len(events) >= 100
-                        or any(not isinstance(event, dict) or event.get("event") == "base_ref_changed"
-                               for event in events)):
-                    continue
-                used_empty_merged_fallback = True
-            else:
-                continue
-            # A head that edits the review workflow could attest to its own review; for merged
-            # PRs current main may already include the PR's edits, so also check base_sha.
+            # A head that edits the review workflow could attest to its own review.
             workflow = ".github/workflows/droid-review.yml"
-            main_workflow = forge.file(workflow)
-            if forge.file(workflow, ref=head) != main_workflow:
-                continue
-            if used_empty_merged_fallback and forge.file(workflow, ref=base_sha) != main_workflow:
+            if forge.file(workflow, ref=head) != forge.file(workflow):
                 continue
             jobs = forge.api(f"actions/runs/{marker[2]}/jobs?per_page=100")["jobs"]
             if len(jobs) >= 100:
