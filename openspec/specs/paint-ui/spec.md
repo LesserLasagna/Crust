@@ -500,6 +500,11 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - WHEN an earlier or later tile is clicked
 - THEN the canvas, cursor, and Undo/Redo availability match that state exactly as the equivalent number of `Ctrl+Z` / `Ctrl+Y` presses would, open text drafts and drag previews are discarded like undo does, tiles are disabled while any modal or the Omni Bar is open, the restored pixels are shown on the same frame, and a jump whose target was evicted on the way reports the state it stopped at instead of success
 
+#### Scenario: The current tile waits for the end of a stroke
+- GIVEN a visible timeline and a stroke or drag in progress
+- WHEN the pointer keeps moving and is then released
+- THEN the current tile keeps its previous thumbnail while the stroke is in progress and shows the committed pixels once it ends
+
 ### Requirement: Undo and Redo Change Highlight
 `crust-app` SHALL briefly outline the canvas region that changed whenever `Ctrl+Z`, `Ctrl+Y`, the Undo/Redo controls, or a timeline jump moves through history, fading the highlight out within half a second without modifying canvas pixels, saved PNG files, or history, and SHALL skip it when the `Settings -> History` transition-effects preference is off.
 
@@ -507,3 +512,8 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - GIVEN a canvas where an edit touched a bounded region
 - WHEN that edit is undone, redone, or reached by a timeline jump
 - THEN the highlight covers the bounding rectangle of the pixels that differ between the previous and restored states (the whole canvas when dimensions changed), is cleared by the next edit or document replacement, and never appears when nothing changed or the preference is disabled
+
+#### Scenario: An interrupted jump highlights only what differs
+- GIVEN a timeline jump whose target is evicted on the way, so the jump stops at another state of the same dimensions as the outgoing canvas
+- WHEN the jump ends
+- THEN the highlight covers only the pixels that differ from the outgoing canvas, and nothing is highlighted when they are identical

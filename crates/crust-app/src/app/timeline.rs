@@ -27,8 +27,11 @@ pub(super) struct TimelineThumbs {
     tiles: Vec<(usize, egui::TextureHandle)>,
     /// Thumbnail of the committed live canvas, without drafts or drag previews.
     current: Option<egui::TextureHandle>,
-    /// History revision at which the strip last scrolled the current tile into view.
-    revealed_revision: Option<u64>,
+    /// Whether the canvas changed since `current` was built.
+    current_stale: bool,
+    /// How many times `current` was built, so tests can tell a rebuild from a wait.
+    #[cfg(test)]
+    current_builds: usize,
 }
 
 impl TimelineThumbs {
@@ -135,11 +138,11 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
 }
 
 impl PaintApp {
-    /// Rebuilds the snapshot thumbnails when history or the visible window changed.
-    fn sync_timeline_thumbs(&mut self, ctx: &egui::Context, window: Range<usize>) {
+    /// Rebuilds the snapshot thumbnails when history changed, returning whether it did.
+    fn sync_timeline_thumbs(&mut self, ctx: &egui::Context, window: Range<usize>) -> bool {
         let revision = Some(self.state.history.revision());
         if self.timeline_thumbs.revision == revision {
-            return;
+            return false;
         }
         let cursor = self.state.history.cursor();
         let history = &self.state.history;
@@ -156,13 +159,26 @@ impl PaintApp {
             })
             .collect();
         self.timeline_thumbs.revision = revision;
-        self.timeline_thumbs.current = None;
+        // The previous current thumbnail stays until the canvas settles: a stroke
+        // adds its history state when it starts, not when it ends.
+        self.timeline_thumbs.current_stale = true;
+        true
     }
 
-    /// Rebuilds the current-state thumbnail from committed pixels when the canvas changed.
+    /// Rebuilds the current-state thumbnail from committed pixels when the canvas
+    /// changed. While a stroke or drag is in progress the rebuild waits for its
+    /// end instead of running on every frame.
     fn sync_current_thumb(&mut self, ctx: &egui::Context, canvas_refreshed: bool) {
-        if !canvas_refreshed && self.timeline_thumbs.current.is_some() {
+        self.timeline_thumbs.current_stale |= canvas_refreshed;
+        let missing = self.timeline_thumbs.current.is_none();
+        let settled = self.state.drag.is_none();
+        if !(missing || self.timeline_thumbs.current_stale && settled) {
             return;
+        }
+        self.timeline_thumbs.current_stale = !settled;
+        #[cfg(test)]
+        {
+            self.timeline_thumbs.current_builds += 1;
         }
         let image = thumbnail_image(self.state.committed_canvas());
         match &mut self.timeline_thumbs.current {
@@ -184,14 +200,11 @@ impl PaintApp {
             return;
         }
         let window = self.state.history_timeline_window(MAX_TILES);
-        self.sync_timeline_thumbs(ui.ctx(), window.clone());
-        self.sync_current_thumb(ui.ctx(), canvas_refreshed);
-        let cursor = self.state.history.cursor();
         // Follow the cursor when history moves, without fighting manual scrolling.
         // The revision, not the index: at capacity a new edit keeps the same cursor index.
-        let revision = Some(self.state.history.revision());
-        let reveal = self.timeline_thumbs.revealed_revision != revision;
-        self.timeline_thumbs.revealed_revision = revision;
+        let reveal = self.sync_timeline_thumbs(ui.ctx(), window.clone());
+        self.sync_current_thumb(ui.ctx(), canvas_refreshed);
+        let cursor = self.state.history.cursor();
         let total = self.state.history.state_count();
         let enabled = self.state.modal == ActiveModal::None;
         let mut jump = None;
@@ -328,7 +341,7 @@ mod tests {
         assert_eq!(cached(&app), [0, 2]);
         assert_ne!(app.timeline_thumbs.revision, built);
         assert_eq!(
-            app.timeline_thumbs.revealed_revision,
+            app.timeline_thumbs.revision,
             Some(app.state.history.revision())
         );
 
@@ -337,5 +350,41 @@ mod tests {
         assert!(cached(&app).is_empty());
         assert!(app.timeline_thumbs.current.is_none());
         assert_eq!(app.timeline_thumbs.revision, None);
+    }
+
+    #[test]
+    fn current_thumbnail_waits_for_the_end_of_a_stroke() {
+        let ctx = egui::Context::default();
+        let mut app = PaintApp::new();
+        frame(&ctx, &mut app);
+        frame(&ctx, &mut app);
+        let built = app.timeline_thumbs.current_builds;
+        assert_eq!(built, 1);
+
+        // A stroke adds its history state when it starts and repaints the canvas
+        // on every frame, yet the previous thumbnail is kept until it ends.
+        app.state.set_tool(Tool::Pencil);
+        app.state
+            .begin_stroke(Point::new(0, 0), PointerButton::Primary);
+        for x in 1..4 {
+            app.state.continue_stroke(Point::new(x, 0));
+            frame(&ctx, &mut app);
+            assert_eq!(app.timeline_thumbs.current_builds, built);
+            assert!(app.timeline_thumbs.current_stale);
+        }
+        assert_eq!(cached(&app), [0]);
+
+        // Ending the stroke rebuilds it once, and idle frames do not rebuild it.
+        app.state.end_stroke();
+        frame(&ctx, &mut app);
+        assert_eq!(app.timeline_thumbs.current_builds, built + 1);
+        assert!(!app.timeline_thumbs.current_stale);
+        frame(&ctx, &mut app);
+        assert_eq!(app.timeline_thumbs.current_builds, built + 1);
+
+        // Undo is not a drag: the thumbnail follows on the next frame.
+        assert!(app.state.undo());
+        frame(&ctx, &mut app);
+        assert_eq!(app.timeline_thumbs.current_builds, built + 2);
     }
 }

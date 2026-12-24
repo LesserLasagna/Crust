@@ -333,16 +333,21 @@ fn interrupted_jump_reports_where_it_stopped_and_a_resize_jump_highlights_the_ca
     assert_eq!(state.history_flash_at(0.0).map(|f| f.0), Some((0, 0, 4, 1)));
 }
 
-#[test]
-fn interrupted_jump_that_stops_at_the_outgoing_size_still_highlights() {
-    // 64-byte budget: Start 1x1, 6x1, painted 6x1, 1x1, then a live 6x1 canvas.
+/// Builds Start 1x1, 6x1 (optionally painted), 1x1, then a live blank 6x1 canvas
+/// under a 64-byte budget, so jumping to the start evicts it on the way.
+fn resized_back_and_forth(paint: bool) -> PaintAppState {
     let mut state = small_state(1, 1);
     state.history = crust_core::History::with_byte_budget(8, 64);
     state
         .history
         .push_labeled(&state.canvas.clone(), "Resize Canvas");
     state.canvas.resize(6, 1, Color::WHITE).unwrap();
-    stroke(&mut state, Tool::Pencil, Point::new(4, 0), Point::new(4, 0));
+    if paint {
+        stroke(&mut state, Tool::Pencil, Point::new(4, 0), Point::new(4, 0));
+    } else {
+        // An edit that changed no pixel still adds a state.
+        state.history.push_labeled(&state.canvas.clone(), "Pencil");
+    }
     state
         .history
         .push_labeled(&state.canvas.clone(), "Resize Canvas");
@@ -351,11 +356,28 @@ fn interrupted_jump_that_stops_at_the_outgoing_size_still_highlights() {
         .history
         .push_labeled(&state.canvas.clone(), "Resize Canvas");
     state.canvas.resize(6, 1, Color::WHITE).unwrap();
-    assert_eq!(state.history.cursor(), 4);
+    state
+}
 
+#[test]
+fn interrupted_jump_that_stops_at_the_outgoing_size_highlights_only_the_difference() {
     // The 1x1 target is evicted on the way; the jump stops at the painted 6x1 state.
+    let mut state = resized_back_and_forth(true);
+    assert_eq!(state.history.cursor(), 4);
     assert!(!state.jump_to_history_state(0));
     assert_eq!(state.canvas.width(), 6);
     assert_eq!(state.canvas.get_pixel(4, 0), Some(Color::BLACK));
-    assert_eq!(state.history_flash_at(0.0).map(|f| f.0), Some((0, 0, 6, 1)));
+    assert_eq!(state.history_flash_at(0.0).map(|f| f.0), Some((4, 0, 1, 1)));
+
+    // Stopping on pixels identical to the outgoing canvas highlights nothing.
+    let mut state = resized_back_and_forth(false);
+    let outgoing = state.canvas.clone();
+    assert!(!state.jump_to_history_state(0));
+    assert!(
+        state
+            .status_message
+            .starts_with("History state is no longer available; stopped at: ")
+    );
+    assert_eq!(state.canvas, outgoing);
+    assert_eq!(state.history_flash_at(0.0), None);
 }
