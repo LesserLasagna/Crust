@@ -66,6 +66,7 @@ impl PaintApp {
         let Some(entry) = &self.state.text_entry else {
             self.text_overlay_entry_id = None;
             self.text_overlay_rect = None;
+            self.text_overlay_covered = false;
             return;
         };
         let entry_id = entry.id;
@@ -77,6 +78,9 @@ impl PaintApp {
         let mut cancel = false;
         let pos = self.text_overlay_pos(ctx.content_rect());
         let inert = self.state.modal != ActiveModal::None;
+        // Typing resumes in the draft once whatever covered it is dismissed.
+        let uncovered = self.text_overlay_covered && !inert;
+        self.text_overlay_covered = inert;
 
         let window = egui::Window::new("Place Text")
             .frame(theme::modal_frame())
@@ -93,10 +97,15 @@ impl PaintApp {
                     ui.horizontal(|ui| {
                         let label = ui.label("Text:");
                         let field = ui.text_edit_singleline(&mut text).labelled_by(label.id);
-                        if just_opened {
+                        let entered =
+                            field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        // Only a fresh press places the text; an auto-repeat of a
+                        // held Enter (such as the one that ran an Omni Bar command)
+                        // keeps the draft open and focused.
+                        place = entered && ui.input(Self::fresh_enter_pressed);
+                        if just_opened || uncovered || (entered && !place) {
                             field.request_focus();
                         }
-                        place = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     });
                 });
                 ui.horizontal(|ui| {
@@ -243,6 +252,60 @@ mod tests {
         );
         frame(&ctx, &mut app, vec![]);
         assert_eq!(app.text_overlay_entry_id, None);
+    }
+
+    #[test]
+    fn held_enter_from_the_omni_bar_keeps_the_draft_open_and_focused() {
+        let (ctx, mut app, _) = open_entry_with_text("Hi");
+        app.state.open_omni_bar();
+        frame(&ctx, &mut app, vec![]);
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Text("zoom in".to_owned())],
+        );
+        assert_eq!(app.state.text_entry.as_ref().unwrap().text, "Hi");
+
+        // Enter runs the command; the key stays down, so egui reports the next
+        // presses as auto-repeats, which must not place the text.
+        frame(&ctx, &mut app, vec![key(egui::Key::Enter)]);
+        assert_eq!(app.state.modal, ActiveModal::None);
+        assert!((app.state.zoom - 2.0).abs() < f32::EPSILON);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![key(egui::Key::Enter)]);
+            assert!(app.state.text_entry.is_some());
+        }
+        let release = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&ctx, &mut app, vec![release]);
+
+        // The draft has keyboard focus again, so typing continues in it.
+        frame(&ctx, &mut app, vec![egui::Event::Text("!".to_owned())]);
+        assert_eq!(app.state.text_entry.as_ref().unwrap().text, "Hi!");
+        // A fresh press places the text.
+        frame(&ctx, &mut app, vec![key(egui::Key::Enter)]);
+        assert!(app.state.text_entry.is_none());
+        assert!(app.state.canvas.is_dirty());
+    }
+
+    #[test]
+    fn dismissing_the_omni_bar_returns_focus_to_the_open_draft() {
+        let (ctx, mut app, _) = open_entry_with_text("Hi");
+        app.state.open_omni_bar();
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![egui::Event::Text("fill".to_owned())]);
+        assert_eq!(app.state.text_entry.as_ref().unwrap().text, "Hi");
+        frame(&ctx, &mut app, vec![key(egui::Key::Escape)]);
+        assert_eq!(app.state.modal, ActiveModal::None);
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![egui::Event::Text("!".to_owned())]);
+        assert_eq!(app.state.text_entry.as_ref().unwrap().text, "Hi!");
+        assert_eq!(app.state.tool, Tool::Text);
     }
 
     #[test]

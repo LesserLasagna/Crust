@@ -9,8 +9,11 @@ use crate::theme;
 
 /// Width reserved at the right of each row for its shortcut hint.
 const HINT_COLUMN_WIDTH: f32 = 96.0;
+/// Space between a row title and the text of its shortcut hint.
+const HINT_PADDING: f32 = 8.0;
 
-/// Renders one command row; the title button and its shortcut hint form one click target.
+/// Renders one command row: the title button and its shortcut hint touch, so the
+/// whole row width is one click target.
 fn command_row(
     ui: &mut egui::Ui,
     entry: &CommandEntry,
@@ -18,6 +21,7 @@ fn command_row(
     width: f32,
 ) -> egui::Response {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
         let (fill, stroke, text) = if selected {
             (theme::SURFACE_HOVER, theme::ACCENT_LAVENDER, theme::TEXT)
         } else {
@@ -33,12 +37,37 @@ fn command_row(
             .corner_radius(theme::RADIUS_FRAME)
             .min_size(egui::vec2((width - HINT_COLUMN_WIDTH).max(120.0), 0.0));
         let response = ui.add(button);
-        let hint = egui::Label::new(mono(entry.hint, 10.5, theme::STEEL))
-            .selectable(false)
-            .sense(egui::Sense::click());
-        response | ui.add(hint)
+        let hint_size = egui::vec2(ui.available_width(), response.rect.height());
+        let (rect, hint) = ui.allocate_exact_size(hint_size, egui::Sense::click());
+        hint.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, entry.hint));
+        ui.painter().text(
+            rect.left_center() + egui::vec2(HINT_PADDING, 0.0),
+            egui::Align2::LEFT_CENTER,
+            entry.hint,
+            egui::FontId::monospace(10.5),
+            theme::STEEL,
+        );
+        response | hint
     })
     .inner
+}
+
+/// Removes this frame's presses of `key` made without any modifier and returns
+/// how many there were. Presses with a modifier stay for the search field.
+fn take_plain_presses(input: &mut egui::InputState, key: egui::Key) -> usize {
+    let before = input.events.len();
+    input.events.retain(|event| {
+        !matches!(
+            event,
+            egui::Event::Key {
+                key: pressed_key,
+                pressed: true,
+                modifiers,
+                ..
+            } if *pressed_key == key && modifiers.is_none()
+        )
+    });
+    before - input.events.len()
 }
 
 impl PaintApp {
@@ -69,8 +98,8 @@ impl PaintApp {
     pub(super) fn ui_omni_bar(&mut self, ctx: &egui::Context, just_opened: bool) {
         let (ups, downs) = ctx.input_mut(|i| {
             (
-                i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                take_plain_presses(i, egui::Key::ArrowUp),
+                take_plain_presses(i, egui::Key::ArrowDown),
             )
         });
         let enter = !just_opened && ctx.input(Self::fresh_enter_pressed);
@@ -127,7 +156,7 @@ impl PaintApp {
                             // Key rows by command so a click pending across a
                             // query edit cannot land on whichever row took its place.
                             let row = ui
-                                .push_id(entry.title(), |ui| {
+                                .push_id((entry.category, entry.label), |ui| {
                                     command_row(ui, entry, is_selected, width)
                                 })
                                 .inner;

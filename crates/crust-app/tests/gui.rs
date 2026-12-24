@@ -985,6 +985,20 @@ fn omni_bar_dismisses_with_escape_or_outside_click_and_runs_clicked_rows() {
 }
 
 #[test]
+fn omni_bar_row_runs_when_its_shortcut_hint_is_clicked() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run();
+    harness.get_by_label("COMMAND PALETTE").type_text("zoom in");
+    harness.run();
+    // The hint column is part of the row's click target.
+    harness.get_by_label("Ctrl+=").click();
+    harness.run();
+    assert!(harness.query_by_label("COMMAND PALETTE").is_none());
+    harness.get_by_label_contains("· 200% ·");
+}
+
+#[test]
 fn omni_bar_held_enter_does_not_confirm_the_dialog_it_opens() {
     let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
     harness.key_press_modifiers(Modifiers::COMMAND, Key::K);

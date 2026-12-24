@@ -154,6 +154,15 @@ fn omni_bar_opens_only_without_modal_and_blocks_canvas_shortcuts() {
     assert_eq!(draft(&state).query, "fill");
     state.close_omni_bar();
 
+    // A save that a deferred action was waiting for still continues with that
+    // action, which takes over from the palette.
+    state.open_omni_bar();
+    state.pending_after_save = Some(super::super::PendingAction::NewCanvas);
+    state.finish_external_save("draft.png", Ok(()));
+    assert!(matches!(state.modal, ActiveModal::NewCanvas { .. }));
+    assert_eq!(state.pending_after_save, None);
+    state.close_modal();
+
     // It never replaces another open modal.
     state.open_settings_modal();
     state.open_omni_bar();
