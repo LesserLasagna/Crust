@@ -163,6 +163,10 @@
   OpenSpec validation (14 items), and the full pinned-container gate
   (`gate: PASSED, every step ran`, 95.28% line coverage) passed on the pushed
   tip.
+- Review evidence and base-bound security receipts (#151): merged into `main`
+  at `1764a32` with `finding.severity` / alias validation, `securityReviewedBase`
+  enforcement in `completed_review` and `scripts/patch-droid-retarget`, and
+  green `verify-droid-retarget` (2,583 upstream Bun tests) and `just gate`.
 
 ## 12. Atomic merge destination (#85)
 
