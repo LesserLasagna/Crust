@@ -118,6 +118,7 @@ def completed_review(forge, comments, head, pr_number, base_ref, base_sha):
         value = json.loads(state[1])
         if (not isinstance(value, dict) or value.get("head") != head
                 or value.get("securityReviewedHead") != head
+                or value.get("securityReviewedBase") != base_sha
                 or not resolved_findings(value.get("findings"))):
             continue
         if not re.search(r"security review:\s*no findings\.", body, re.I):

@@ -217,31 +217,38 @@ assert.equal(
   "every frozen review publisher step must bind SECURITY_REVIEW_ENABLED to steps.prepare.outputs.run_security_review",
 );
 
-// 6. finishReviewLifecycle trusts only SECURITY_REVIEW_ENABLED, binds both head and base, and clears stale base receipts
+// 6. finishReviewLifecycle trusts only SECURITY_REVIEW_ENABLED, binds both head and base, and guards base drift
 for (const {
-  label, envEnabled, summaryEnabled, error, initialSecurityHead, initialSecurityBase, expectedHead, expectedBase,
+  label, envEnabled, summaryEnabled, error, pullRequestBase, initialSecurityHead, initialSecurityBase,
+  expectedHead, expectedBase,
 } of [
   {
     label: "trusted dual review stamps head and base",
-    envEnabled: "true", summaryEnabled: false, error: undefined,
+    envEnabled: "true", summaryEnabled: false, error: undefined, pullRequestBase: base,
     initialSecurityHead: undefined, initialSecurityBase: undefined,
     expectedHead: head, expectedBase: base,
   },
   {
+    label: "mid-run base drift withholds securityReviewedBase",
+    envEnabled: "true", summaryEnabled: true, error: undefined, pullRequestBase: oldBase,
+    initialSecurityHead: undefined, initialSecurityBase: undefined,
+    expectedHead: head, expectedBase: undefined,
+  },
+  {
     label: "untrusted summary.security.enabled cannot stamp receipt",
-    envEnabled: "false", summaryEnabled: true, error: undefined,
+    envEnabled: "false", summaryEnabled: true, error: undefined, pullRequestBase: base,
     initialSecurityHead: undefined, initialSecurityBase: undefined,
     expectedHead: undefined, expectedBase: undefined,
   },
   {
     label: "failed dual review does not stamp receipt",
-    envEnabled: "true", summaryEnabled: true, error: "failed",
+    envEnabled: "true", summaryEnabled: true, error: "failed", pullRequestBase: base,
     initialSecurityHead: undefined, initialSecurityBase: undefined,
     expectedHead: undefined, expectedBase: undefined,
   },
   {
     label: "code-only finish on new base clears stale securityReviewedBase",
-    envEnabled: "false", summaryEnabled: false, error: undefined,
+    envEnabled: "false", summaryEnabled: false, error: undefined, pullRequestBase: base,
     initialSecurityHead: head, initialSecurityBase: oldBase,
     expectedHead: undefined, expectedBase: undefined,
   },
@@ -266,6 +273,7 @@ for (const {
   });
   const run = {
     owner: "owner", repo: "repo", head, base,
+    pullRequest: { title: "t", body: "", baseSha: pullRequestBase },
     startedAt: new Date().toISOString(), completed: false, superseded: false,
     securityOnly: false, checkId: 1, commentId: 0, steps: [],
     state: {

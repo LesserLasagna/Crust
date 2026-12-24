@@ -282,7 +282,9 @@ for pr in state['prs']:
         head = pr['headRefOid']
         state['review_head'] = head
         state['review_pr'] = pr['number']
-        summary = {'head':head,'securityReviewedHead':head,'findings':[
+        base_oid = subprocess.check_output(['git','--git-dir',str(root/'remote.git'),
+                                            'rev-parse','main'],text=True).strip()
+        summary = {'head':head,'securityReviewedHead':head,'securityReviewedBase':base_oid,'findings':[
             {'id':'resolved-1','sev':'P1','state':'resolved'},
             {'id':'dismissed-1','sev':'P2','state':'dismissed',
              'finding':{'id':'dismissed-1','severity':'P2','state':'dismissed'}}]}
@@ -292,6 +294,8 @@ for pr in state['prs']:
         if (root/'conflicting-nested-severity-alias').exists(): summary['findings'][1]['finding']['sev'] = 'P1'
         if (root/'malformed-review-finding').exists(): summary['findings'][0].pop('state')
         if (root/'missing-security-head').exists(): summary.pop('securityReviewedHead')
+        if (root/'missing-security-base').exists(): summary.pop('securityReviewedBase')
+        if (root/'mismatched-security-base').exists(): summary['securityReviewedBase'] = '0' * 40
         body = ('<!-- droid-review-summary:v1 -->\\n'
                 '<!-- droid-review-state:v1 '+json.dumps(summary)+' -->\\n'
                 'Code review: no findings.\\nSecurity review: no findings.\\n'
@@ -456,6 +460,7 @@ os.execv(real,[real,*args])
     def rejects_skipped_ci_missing_security_and_protection_failure(self):
         self.external_wait(1)
         for marker in ("skipped-ci", "missing-security", "missing-security-head",
+                       "missing-security-base", "mismatched-security-base",
                        "open-review-finding", "nested-open-review-finding",
                        "mismatched-nested-severity", "conflicting-nested-severity-alias",
                        "malformed-review-finding",

@@ -19,20 +19,15 @@ DISPATCH_KIT_REPLACEMENT = (
     "      issues: { listComments: async () => ({ data: [] }) },\n"
     "    },"
 )
+SECURITY_RECEIPT_REPLACEMENT = (
+    f"`${{SUMMARY_MARKER}}\\n${{encodeReviewState({{ head, base: {TEST_BASE}, findings: [], "
+    f"securityReviewedHead: head, securityReviewedBase: {TEST_BASE} }} as any)}}`;"
+)
 DISPATCH_RECEIPT_ANCHOR = (
     "`${SUMMARY_MARKER}\\n${encodeReviewState({ head, findings: [], securityReviewedHead: head } as any)}`;"
 )
-DISPATCH_RECEIPT_REPLACEMENT = (
-    f"`${{SUMMARY_MARKER}}\\n${{encodeReviewState({{ head, base: {TEST_BASE}, findings: [], "
-    f"securityReviewedHead: head, securityReviewedBase: {TEST_BASE} }} as any)}}`;"
-)
-
 REVIEW_FLOW_RECEIPT_ANCHOR = (
     "`${SUMMARY_MARKER}\\n${encodeReviewState({ head, findings: [], securityReviewedHead: head })}`;"
-)
-REVIEW_FLOW_RECEIPT_REPLACEMENT = (
-    f"`${{SUMMARY_MARKER}}\\n${{encodeReviewState({{ head, base: {TEST_BASE}, findings: [], "
-    f"securityReviewedHead: head, securityReviewedBase: {TEST_BASE} }} as any)}}`;"
 )
 REVIEW_FLOW_REST_ANCHOR = (
     "    const octokit = {\n"
@@ -76,7 +71,7 @@ def adapt_tests(checkout_dir):
         dispatch,
         dispatch_text,
         DISPATCH_RECEIPT_ANCHOR,
-        DISPATCH_RECEIPT_REPLACEMENT,
+        SECURITY_RECEIPT_REPLACEMENT,
         "dispatch security receipt",
     )
 
@@ -85,7 +80,7 @@ def adapt_tests(checkout_dir):
         review_flow,
         review_flow_text,
         REVIEW_FLOW_RECEIPT_ANCHOR,
-        REVIEW_FLOW_RECEIPT_REPLACEMENT,
+        SECURITY_RECEIPT_REPLACEMENT,
         "review-flow security receipt",
     )
     review_flow_text = _replace_once(
