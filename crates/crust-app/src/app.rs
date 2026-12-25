@@ -428,6 +428,8 @@ impl PaintApp {
         }
         if text_focus {
             let save = |command| matches!(command, ShortcutCommand::Save | ShortcutCommand::SaveAs);
+            let undo_redo =
+                |command| matches!(command, ShortcutCommand::Undo | ShortcutCommand::Redo);
             return i.events.iter().find_map(|event| match event {
                 egui::Event::Key {
                     key,
@@ -440,7 +442,11 @@ impl PaintApp {
                         .then(|| global_chord_command(modifiers.command, modifiers.shift, *key))
                         .flatten()
                         .filter(|&cmd| !(*repeat && cmd == ShortcutCommand::OpenOmniBar));
-                    global.or_else(|| {
+                    let non_text_undo_redo = (!text_edit_focused)
+                        .then(|| chord_command(modifiers.command, modifiers.shift, *key))
+                        .flatten()
+                        .filter(|&cmd| undo_redo(cmd));
+                    global.or(non_text_undo_redo).or_else(|| {
                         self.state
                             .text_entry
                             .is_some()
