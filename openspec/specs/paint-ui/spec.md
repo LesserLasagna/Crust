@@ -503,12 +503,17 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - THEN they run Redo, Undo, Toggle Pixel Grid, nothing, nothing, and select the Fill tool respectively, and a single-key command never runs while `Ctrl` is held
 
 ### Requirement: Miniature History Timeline
-`crust-app` SHALL render a compact Nocturne Forge history timeline strip above the status bar on desktop and `wasm32` (toggled by `View -> History Timeline` and the `Settings -> History` preference, default on) showing labelled thumbnail tiles for the retained undo/redo states nearest the cursor, highlighting the current state, dimming redoable states, and jumping to a clicked state through the same undo/redo path as `Ctrl+Z` / `Ctrl+Y`.
+`crust-app` SHALL render a compact history timeline strip above the status bar on desktop and `wasm32` (default on; toggled via `View -> History Timeline`, Omni Bar, `Settings -> History`, a strip `Collapse History Timeline` button outside horizontal scrolling, and a status bar `Toggle History Timeline` chip beside `Quick Redo`), showing labelled thumbnail tiles for retained states near the cursor and jumping through the `Ctrl+Z` / `Ctrl+Y` path.
 
 #### Scenario: Timeline lists labelled states and tracks the cursor
 - GIVEN a document with several edits made through different tools and one undo
 - WHEN the timeline strip is visible
-- THEN it shows one tile per retained state in order (the earliest as `Start`, later ones named after their action such as `Pencil`, `Fill`, or `Clear Canvas`), marks the cursor tile as current, shows redoable tiles after it, limits itself to the states nearest the cursor when history is long, scrolls the current tile into view when the cursor moves, draws the current tile from committed pixels (no text draft, shape preview, or floating selection), names a cut `Cut`, and disappears when hidden from the View menu or Settings
+- THEN it shows one tile per retained state in order (the earliest as `Start`, later ones named after their action such as `Pencil`, `Fill`, or `Clear Canvas`), marks the cursor tile as current, dims the redoable tiles after it, limits itself to the states nearest the cursor when history is long, scrolls the current tile into view when the cursor moves, draws the current tile from committed pixels (no text draft, shape preview, or floating selection), names a cut `Cut`, and disappears when hidden from the View menu, Settings, the strip collapse button, or the status bar toggle
+
+#### Scenario: Direct collapse and status bar toggle show and hide the timeline
+- GIVEN `PaintApp` rendered with the history timeline visible
+- WHEN the user clicks `Collapse History Timeline` on the strip (even when history overflows horizontally), then clicks `Toggle History Timeline` (`Timeline ▴`) in the bottom-right status bar to re-expand, clicks `Toggle History Timeline` (`Timeline ▾`) again to hide, or clicks either control while a modal or the Omni Bar is open
+- THEN the strip collapse button stays visible outside horizontal scrolling, collapsing hides the strip and drops cached thumbnail textures, both controls stay synchronized with `View -> History Timeline` and the Omni Bar, clicks stay inert while a modal or the Omni Bar is open, and `Toggle History Timeline` sits to the right of `Quick Redo` without overlapping status text at `640px` width
 
 #### Scenario: Clicking a tile jumps to that state
 - GIVEN a visible timeline with undo and redo states and no modal open

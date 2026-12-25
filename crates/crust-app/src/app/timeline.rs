@@ -5,7 +5,7 @@ use std::ops::Range;
 use eframe::egui;
 
 use super::PaintApp;
-use super::chrome::mono;
+use super::chrome::{compact_labeled_chip_button, mono};
 use crate::state::ActiveModal;
 use crate::theme;
 
@@ -208,47 +208,79 @@ impl PaintApp {
         let total = self.state.history.state_count();
         let enabled = self.state.modal == ActiveModal::None;
         let mut jump = None;
+        let mut collapse = false;
         egui::Panel::bottom("history_timeline")
             .show_separator_line(false)
             .frame(theme::ground_panel_frame())
             .show(ui, |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt("history_timeline_scroll")
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.label(mono("TIMELINE", 10.5, theme::SPARK).strong());
-                            ui.label(mono(
-                                format!("{}/{total}", cursor + 1),
-                                10.5,
-                                theme::TEXT_SECONDARY,
-                            ));
-                            for index in window {
-                                let tile = Tile {
-                                    number: index + 1,
-                                    title: self.state.history_state_title(index),
-                                    texture: if index == cursor {
-                                        self.timeline_thumbs.current.as_ref()
-                                    } else {
-                                        self.timeline_thumbs.texture(index)
-                                    },
-                                    current: index == cursor,
-                                    redoable: index > cursor,
-                                };
-                                let resp = paint_tile(ui, &tile, enabled);
-                                if reveal && index == cursor {
-                                    resp.scroll_to_me(None);
-                                }
-                                if resp.clicked() {
-                                    // Keep Ctrl+Z / Ctrl+Y working right after a jump.
-                                    resp.surrender_focus();
-                                    jump = Some(index);
-                                }
-                            }
-                        });
+                // Keep the collapse control pinned outside the horizontal scroll area
+                // while keeping the scroll area top-aligned so tile Y positions stay stable.
+                let collapse_reserve = 22.0 + ui.spacing().item_spacing.x;
+                let scroll_width = (ui.available_width() - collapse_reserve).max(0.0);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(scroll_width, TILE_SIZE.y),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            egui::ScrollArea::horizontal()
+                                .id_salt("history_timeline_scroll")
+                                .max_width(scroll_width)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.label(mono("TIMELINE", 10.5, theme::SPARK).strong());
+                                        ui.label(mono(
+                                            format!("{}/{total}", cursor + 1),
+                                            10.5,
+                                            theme::TEXT_SECONDARY,
+                                        ));
+                                        for index in window {
+                                            let tile = Tile {
+                                                number: index + 1,
+                                                title: self.state.history_state_title(index),
+                                                texture: if index == cursor {
+                                                    self.timeline_thumbs.current.as_ref()
+                                                } else {
+                                                    self.timeline_thumbs.texture(index)
+                                                },
+                                                current: index == cursor,
+                                                redoable: index > cursor,
+                                            };
+                                            let resp = paint_tile(ui, &tile, enabled);
+                                            if reveal && index == cursor {
+                                                resp.scroll_to_me(None);
+                                            }
+                                            if resp.clicked() {
+                                                // Keep Ctrl+Z / Ctrl+Y working right after a jump.
+                                                resp.surrender_focus();
+                                                jump = Some(index);
+                                            }
+                                        }
+                                    });
+                                });
+                        },
+                    );
+                    ui.vertical(|ui| {
+                        ui.add_space((TILE_SIZE.y - 22.0) * 0.5);
+                        let collapse_resp = compact_labeled_chip_button(
+                            ui,
+                            egui::vec2(22.0, 22.0),
+                            enabled,
+                            None,
+                            "▾",
+                            "Collapse History Timeline",
+                            "Hide history timeline",
+                        );
+                        if collapse_resp.clicked() {
+                            collapse_resp.surrender_focus();
+                            collapse = true;
+                        }
                     });
+                });
             });
-        if let Some(index) = jump {
+        if collapse {
+            self.state.toggle_history_timeline();
+        } else if let Some(index) = jump {
             let _ = self.state.jump_to_history_state(index);
             // Upload the restored pixels before the viewport paints this frame. The tiles
             // were already laid out; their thumbnails follow the new revision next frame.
@@ -592,5 +624,49 @@ mod tests {
             uploaded_color_image(&up, canvas_id).expect("canvas texture uploaded same frame");
         assert_eq!(uploaded.pixels()[0], egui::Color32::WHITE);
         up.textures_delta.clear();
+    }
+
+    #[test]
+    fn collapse_button_stays_visible_when_timeline_overflows_and_hides_strip() {
+        let ctx = egui::Context::default();
+        let size = egui::vec2(320.0, 600.0);
+        let mut app = PaintApp::new();
+        for x in 0..10 {
+            dot(&mut app, x);
+        }
+        let mut initial = frame_sized(&ctx, &mut app, size, vec![]);
+        initial.textures_delta.clear();
+        let (btn_pos, btn_clip) =
+            find_text_pos_and_clip(&initial.shapes, "▾").expect("strip collapse button visible");
+        assert!(
+            btn_pos.x >= btn_clip.left()
+                && btn_pos.x <= btn_clip.right()
+                && btn_pos.y >= btn_clip.top()
+                && btn_pos.y <= btn_clip.bottom(),
+            "collapse button {btn_pos:?} must stay inside clip {btn_clip:?}"
+        );
+
+        let button = |pressed| egui::Event::PointerButton {
+            pos: btn_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut down = frame_sized(
+            &ctx,
+            &mut app,
+            size,
+            vec![egui::Event::PointerMoved(btn_pos), button(true)],
+        );
+        down.textures_delta.clear();
+        let mut up = frame_sized(&ctx, &mut app, size, vec![button(false)]);
+        up.textures_delta.clear();
+        assert!(!app.state.show_history_timeline);
+
+        let mut after = frame_sized(&ctx, &mut app, size, vec![]);
+        after.textures_delta.clear();
+        assert!(cached(&app).is_empty());
+        assert!(app.timeline_thumbs.current.is_none());
+        assert_eq!(app.timeline_thumbs.revision, None);
     }
 }
