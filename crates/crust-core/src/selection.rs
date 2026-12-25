@@ -211,6 +211,43 @@ impl SelectionBuffer {
         let bytes: [u8; 4] = self.pixels.get(idx..end)?.try_into().ok()?;
         Some(Color::from_rgba_bytes(bytes))
     }
+
+    /// Returns `true` if any pixel in the patch has alpha `< 255`.
+    #[must_use]
+    pub fn has_transparency(&self) -> bool {
+        self.pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|&[_, _, _, a]| a < 255)
+    }
+
+    /// Returns a new [`SelectionBuffer`] resampled to `new_width x new_height` using
+    /// nearest-neighbor integer floor mapping (`src = dst * old / new`).
+    ///
+    /// # Errors
+    /// Returns [`CanvasError::ZeroDimension`] or [`CanvasError::DimensionsOverflow`]
+    /// if `new_width` or `new_height` is zero or exceeds the RGBA8 canvas budget.
+    pub fn resize_stretch(&self, new_width: u32, new_height: u32) -> Result<Self, CanvasError> {
+        Canvas::validate_dimensions(new_width, new_height)?;
+        if new_width > crate::io::MAX_PNG_DIMENSION || new_height > crate::io::MAX_PNG_DIMENSION {
+            return Err(CanvasError::DimensionsOverflow {
+                width: new_width,
+                height: new_height,
+            });
+        }
+        if new_width == self.width && new_height == self.height {
+            return Ok(self.clone());
+        }
+        let pixels = Canvas::stretch_rgba_pixels(
+            &self.pixels,
+            self.width,
+            self.height,
+            new_width,
+            new_height,
+        )?;
+        Self::from_rgba(new_width, new_height, pixels)
+    }
 }
 
 /// Iterates clipped row slices `(dst_slice, src_slice)` for `patch` at `top_left` inside
@@ -839,5 +876,49 @@ mod tests {
         assert_eq!(no_expand.bounds, SelectionRect::new(2, 2, 4, 4).unwrap());
 
         assert!(super::compute_placement_geometry(4, 4, 8, 8, Point::new(20, 20)).is_err());
+    }
+
+    #[test]
+    fn selection_buffer_resize_stretch_and_has_transparency() {
+        let pixels = [
+            Color::RED.to_rgba_bytes(),
+            Color::rgba(0, 255, 0, 128).to_rgba_bytes(),
+            Color::BLUE.to_rgba_bytes(),
+            Color::TRANSPARENT.to_rgba_bytes(),
+        ]
+        .concat();
+        let buf = SelectionBuffer::from_rgba(2, 2, pixels).unwrap();
+        assert!(buf.has_transparency());
+
+        let opaque = SelectionBuffer::from_rgba(1, 1, Color::RED.to_rgba_bytes().to_vec()).unwrap();
+        assert!(!opaque.has_transparency());
+
+        // Same dimensions -> clone
+        assert_eq!(buf.resize_stretch(2, 2).unwrap(), buf);
+
+        // Upscale 2x2 -> 4x4 nearest neighbor
+        let up = buf.resize_stretch(4, 4).unwrap();
+        assert_eq!((up.width(), up.height()), (4, 4));
+        assert_eq!(up.get_pixel(0, 0), Some(Color::RED));
+        assert_eq!(up.get_pixel(1, 1), Some(Color::RED));
+        assert_eq!(up.get_pixel(2, 0), Some(Color::rgba(0, 255, 0, 128)));
+        assert_eq!(up.get_pixel(3, 3), Some(Color::TRANSPARENT));
+
+        // Downscale 4x4 -> 2x2 and 1x1
+        let down = up.resize_stretch(2, 2).unwrap();
+        assert_eq!(down, buf);
+        let one = buf.resize_stretch(1, 1).unwrap();
+        assert_eq!(one.get_pixel(0, 0), Some(Color::RED));
+
+        // Zero and over-budget rejections
+        assert_eq!(
+            buf.resize_stretch(0, 2),
+            Err(CanvasError::ZeroDimension {
+                width: 0,
+                height: 2
+            })
+        );
+        assert!(buf.resize_stretch(16_385, 1).is_err());
+        assert!(buf.resize_stretch(4097, 4096).is_err());
     }
 }

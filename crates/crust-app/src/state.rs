@@ -485,6 +485,8 @@ pub(crate) struct PaintAppState {
     pub(crate) drag: Option<DragState>,
     /// Active interactive canvas edge/corner resize drag preview, if any.
     pub(crate) resize_drag: Option<CanvasResizeDrag>,
+    /// Active interactive selection edge/corner resize drag preview, if any.
+    pub(crate) selection_resize_drag: Option<selection_resize::SelectionResizeDrag>,
     /// Active rectangular selection (and optional floating payload), if any.
     pub(crate) selection: Option<ActiveSelection>,
     /// In-app RGBA8 clipboard buffer populated by `Copy` / `Cut`.
@@ -571,6 +573,7 @@ impl PaintAppState {
             clipboard_copy_seq: 0,
             drag: None,
             resize_drag: None,
+            selection_resize_drag: None,
             selection: None,
             clipboard: None,
             clipboard_sync: ClipboardSync::Synced,
@@ -819,6 +822,14 @@ impl PaintAppState {
     /// for rendering the dashed overlay during marquee drag or active selection.
     #[must_use]
     pub(crate) fn selection_outline_rect(&self) -> Option<(i64, i64, u32, u32)> {
+        if let Some(drag) = &self.selection_resize_drag {
+            return Some((
+                i64::from(drag.preview_offset.x),
+                i64::from(drag.preview_offset.y),
+                drag.preview_width,
+                drag.preview_height,
+            ));
+        }
         if let Some(DragState::SelectMarquee { start, current, .. }) = self.drag {
             let rect = SelectionRect::from_points_clamped(
                 start,
@@ -1030,8 +1041,11 @@ impl PaintAppState {
     /// Cancels any active canvas-resize or pointer drag (discarding live shape and
     /// marquee previews) before an overlay opens, leaving open text drafts and
     /// floating selections untouched.
-    pub(crate) const fn cancel_drag_previews(&mut self) {
+    pub(crate) fn cancel_drag_previews(&mut self) {
         self.cancel_canvas_resize();
+        if self.selection_resize_drag.take().is_some() {
+            self.texture_dirty = true;
+        }
         if matches!(
             self.drag.take(),
             Some(DragState::Shape { .. } | DragState::SelectMarquee { .. })
@@ -1045,6 +1059,11 @@ impl PaintAppState {
     pub(crate) fn cancel_selection_or_drag(&mut self) {
         if self.resize_drag.is_some() {
             self.cancel_canvas_resize();
+            return;
+        }
+        if self.selection_resize_drag.take().is_some() {
+            self.texture_dirty = true;
+            "Canceled selection resize".clone_into(&mut self.status_message);
             return;
         }
         if self.text_entry.is_some() {
@@ -1074,6 +1093,7 @@ impl PaintAppState {
     /// and clears `self.selection`.
     pub(crate) fn commit_floating_selection(&mut self) {
         self.drag = None;
+        self.selection_resize_drag = None;
         let Some(active) = self.selection.take() else {
             return;
         };
@@ -1218,18 +1238,18 @@ impl PaintAppState {
             );
             &self.preview_buf
         } else if let Some(floating) = self.selection.as_ref().and_then(|s| s.floating.as_ref()) {
+            let (offset, patch) = self
+                .selection_resize_drag
+                .as_ref()
+                .map_or((floating.offset, &floating.patch), |drag| {
+                    (drag.preview_offset, &drag.preview_patch)
+                });
             if floating.composite_alpha {
-                self.canvas.copy_rgba_with_composite_preview(
-                    &mut self.preview_buf,
-                    floating.offset,
-                    &floating.patch,
-                );
+                self.canvas
+                    .copy_rgba_with_composite_preview(&mut self.preview_buf, offset, patch);
             } else {
-                self.canvas.copy_rgba_with_selection_preview(
-                    &mut self.preview_buf,
-                    floating.offset,
-                    &floating.patch,
-                );
+                self.canvas
+                    .copy_rgba_with_selection_preview(&mut self.preview_buf, offset, patch);
             }
             &self.preview_buf
         } else {
@@ -1407,6 +1427,7 @@ mod omni_bar;
 mod persistence;
 mod pixel_grid;
 mod resize;
+mod selection_resize;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -1414,3 +1435,9 @@ mod text;
 mod timeline;
 mod transforms;
 mod web_clipboard;
+
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) use selection_resize::SelectionResizeHandle;

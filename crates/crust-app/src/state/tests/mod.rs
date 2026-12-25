@@ -9,6 +9,7 @@ mod constrain;
 mod omni_bar;
 mod pixel_grid;
 mod resize;
+mod selection_resize;
 mod settings;
 mod text;
 mod timeline;

@@ -302,11 +302,37 @@ fn selection_tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "selection_paste",
             description: "Paste clipboard image into floating selection.",
-            properties: Value::Object(object_props(&[(
-                "at",
-                prop_point("Optional destination {x,y}"),
-            )])),
+            properties: Value::Object(object_props(&[
+                ("at", prop_point("Optional destination {x,y}")),
+                (
+                    "width",
+                    prop_int("Optional scaled width (1..=16384)", Some(1), Some(16384)),
+                ),
+                (
+                    "height",
+                    prop_int("Optional scaled height (1..=16384)", Some(1), Some(16384)),
+                ),
+                (
+                    "alpha",
+                    json!({"type": "boolean", "description": "Use Porter-Duff source-over alpha compositing"}),
+                ),
+            ])),
             required: &[],
+        },
+        ToolSpec {
+            name: "selection_resize",
+            description: "Resize active or floating selection using nearest-neighbor resampling.",
+            properties: Value::Object(object_props(&[
+                (
+                    "width",
+                    prop_int("Target width in pixels (1..=16384)", Some(1), Some(16384)),
+                ),
+                (
+                    "height",
+                    prop_int("Target height in pixels (1..=16384)", Some(1), Some(16384)),
+                ),
+            ])),
+            required: &["width", "height"],
         },
         ToolSpec {
             name: "selection_delete",
@@ -440,8 +466,8 @@ pub(crate) fn tool_call_to_argv_with_target(
             build_draw_argv(name, &map)?
         }
         "selection_set" | "selection_move" | "selection_commit" | "selection_cancel"
-        | "selection_cut" | "selection_copy" | "selection_paste" | "selection_delete"
-        | "selection_crop" => build_selection_argv(name, &map)?,
+        | "selection_cut" | "selection_copy" | "selection_paste" | "selection_resize"
+        | "selection_delete" | "selection_crop" => build_selection_argv(name, &map)?,
         "transform_apply" | "history_undo" | "history_redo" | "view_zoom" => {
             build_misc_argv(name, &map)?
         }
@@ -577,6 +603,30 @@ fn build_selection_argv(name: &str, map: &Map<String, Value>) -> Result<Vec<Stri
             if let Some(val) = map.get("at") {
                 argv.push("--at".to_owned());
                 argv.push(format_point(val, "at")?);
+            }
+            if map.contains_key("width") != map.contains_key("height") {
+                return Err("Fields 'width' and 'height' must be provided together".to_owned());
+            }
+            push_opt_int(&mut argv, map, "width", "--width")?;
+            push_opt_int(&mut argv, map, "height", "--height")?;
+            if let Some(val) = map.get("alpha") {
+                let alpha = val
+                    .as_bool()
+                    .ok_or_else(|| "Field 'alpha' must be a boolean".to_owned())?;
+                if alpha {
+                    argv.push("--alpha".to_owned());
+                }
+            }
+        }
+        "selection_resize" => {
+            for (key, flag) in [("width", "--width"), ("height", "--height")] {
+                let dim = map
+                    .get(key)
+                    .and_then(Value::as_i64)
+                    .filter(|v| (1..=16_384).contains(v))
+                    .ok_or_else(|| format!("Field '{key}' must be an integer in 1..=16384"))?;
+                argv.push(flag.to_owned());
+                argv.push(dim.to_string());
             }
         }
         _ => {}

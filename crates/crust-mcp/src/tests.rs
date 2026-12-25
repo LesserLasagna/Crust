@@ -199,7 +199,7 @@ fn tools_list_and_primary_cli_argv_mappings_delegate_cleanly() {
     );
     assert_eq!(replies.len(), 7);
     let listed = replies[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(listed.len(), 29);
+    assert_eq!(listed.len(), 30);
     assert_eq!(calls[0], vec!["version", "--json"]);
     assert_eq!(calls[1], vec!["update", "check", "--json"]);
     assert_eq!(
@@ -625,4 +625,32 @@ fn canvas_place_rejects_commit_false_with_default_file_without_modifying_target(
     assert_eq!(fs::read(&target).unwrap(), b"untouched-png-bytes");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn selection_resize_and_paste_options_delegate_to_crust_cli() {
+    let ok = Ok(MockRunner::ok_json(&json!({"ok": true})));
+    let requests = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"selection_resize","arguments":{"width":40,"height":30}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"selection_paste","arguments":{"at":{"x":5,"y":6},"width":20,"height":15,"alpha":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"selection_resize","arguments":{"width":0,"height":10}}}),
+    ];
+    let (out, calls) = roundtrip_lines(&requests, vec![ok.clone(), ok]);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0],
+        vec![
+            "select", "resize", "--width", "40", "--height", "30", "--json"
+        ]
+    );
+    assert_eq!(
+        calls[1],
+        vec![
+            "select", "paste", "--at", "5,6", "--width", "20", "--height", "15", "--alpha",
+            "--json"
+        ]
+    );
+    assert_eq!(out[0]["result"]["isError"], false);
+    assert_eq!(out[1]["result"]["isError"], false);
+    assert_eq!(out[2]["error"]["code"], -32602);
 }

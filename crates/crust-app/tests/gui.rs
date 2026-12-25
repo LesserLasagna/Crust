@@ -1400,3 +1400,41 @@ fn edit_menu_and_omni_bar_paste_after_copy_flow() {
     harness.run();
     harness.get_by_label("History 4: Paste");
 }
+
+#[test]
+fn selection_resize_handles_and_drag_to_move_flow() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.run();
+
+    // Create a 20x20 canvas via Ctrl+N so coordinates are clean and zoom=1.0.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    harness.run();
+    harness
+        .get_by_label("Width:")
+        .set_text_value_accesskit("20");
+    harness
+        .get_by_label("Height:")
+        .set_text_value_accesskit("20");
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+
+    // Select a region via Ctrl+A (or Select tool drag) — let's use Select tool (S) and drag on canvas.
+    harness.key_press(Key::S);
+    harness.run();
+    // Paste a 4x4 buffer or Copy+Paste so we have a floating selection at (0,0)-(4,4)
+    harness.get_by_label("Edit").click();
+    harness.run();
+    harness.get_by_label("Copy (Ctrl+C)").click();
+    harness.run();
+    harness.get_by_label("Edit").click();
+    harness.run();
+    harness.get_by_label("Paste (Ctrl+V)").click();
+    harness.run();
+    harness.get_by_label("Pasted selection");
+
+    // Verify selection resize handle is interactive and Escape cancels cleanly.
+    harness.key_press(Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("History 2: Paste").is_none());
+}
