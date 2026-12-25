@@ -569,6 +569,7 @@ fn canvas_place_tool_delegates_to_crust_cli() {
     let requests = vec![
         json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"canvas_place","arguments":{"path":"sticker.png","at":{"x":4,"y":5},"commit":true,"file":"target.png"}}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"canvas_place","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"canvas_place","arguments":{"path":"sticker.png","commit":false,"file":"target.png"}}}),
     ];
     let (out, calls) = roundtrip_lines(&requests, vec![ok]);
     assert_eq!(calls.len(), 1);
@@ -589,4 +590,5 @@ fn canvas_place_tool_delegates_to_crust_cli() {
     );
     assert_eq!(out[0]["result"]["isError"], false);
     assert_eq!(out[1]["error"]["code"], -32602);
+    assert_eq!(out[2]["error"]["code"], -32602);
 }

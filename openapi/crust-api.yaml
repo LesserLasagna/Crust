@@ -926,22 +926,23 @@ components:
           $ref: "#/components/schemas/CanvasDimension"
         fill:
           $ref: "#/components/schemas/RgbaHex"
+    NonEmptyPath:
+      type: string
+      minLength: 1
     FilePathRequest:
       type: object
       additionalProperties: false
       required: [path]
       properties:
         path:
-          type: string
-          minLength: 1
+          $ref: "#/components/schemas/NonEmptyPath"
     CanvasPlaceRequest:
       type: object
       additionalProperties: false
       required: [path]
       properties:
         path:
-          type: string
-          minLength: 1
+          $ref: "#/components/schemas/NonEmptyPath"
         at:
           $ref: "#/components/schemas/Point"
         commit:

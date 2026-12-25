@@ -579,14 +579,13 @@ fn version_flag_reports_stdout_write_failure() {
     );
 }
 
-#[test]
-fn canvas_place_parses_and_executes_headless_with_alpha_compositing() {
-    use crust_core::{Canvas, Color, Point};
-
-    use crate::cli::{Command, parse_args};
-
+fn create_place_fixtures(
+    tag: &str,
+    target: &crust_core::Canvas,
+    overlay: &crust_core::Canvas,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!(
-        "crust-cli-place-{}-{}",
+        "crust-cli-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -595,16 +594,48 @@ fn canvas_place_parses_and_executes_headless_with_alpha_compositing() {
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-
     let target_path = dir.join("target.png");
     let overlay_path = dir.join("overlay.png");
+    target.save_png(&target_path).unwrap();
+    overlay.save_png(&overlay_path).unwrap();
+    (dir, target_path, overlay_path)
+}
+
+fn run_headless_place_cmd(
+    target_path: &std::path::Path,
+    overlay_path: &std::path::Path,
+    at: &str,
+) -> (u8, Vec<u8>, Vec<u8>) {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run(
+        &[
+            "--file".to_owned(),
+            target_path.to_string_lossy().into_owned(),
+            "--json".to_owned(),
+            "canvas".to_owned(),
+            "place".to_owned(),
+            "--path".to_owned(),
+            overlay_path.to_string_lossy().into_owned(),
+            "--at".to_owned(),
+            at.to_owned(),
+        ],
+        &mut out,
+        &mut err,
+    );
+    (code, out, err)
+}
+
+#[test]
+fn canvas_place_parses_and_executes_headless_with_alpha_compositing() {
+    use crust_core::{Canvas, Color, Point};
+
+    use crate::cli::{Command, parse_args};
 
     let target = Canvas::new(4, 4, Color::WHITE).unwrap();
-    target.save_png(&target_path).unwrap();
-
     let mut overlay = Canvas::new(2, 2, Color::TRANSPARENT).unwrap();
     assert!(overlay.set_pixel(0, 0, Color::RED));
-    overlay.save_png(&overlay_path).unwrap();
+    let (dir, target_path, overlay_path) = create_place_fixtures("place", &target, &overlay);
 
     // Parse check with --at and --commit
     let parsed = parse_args(&[
@@ -628,24 +659,7 @@ fn canvas_place_parses_and_executes_headless_with_alpha_compositing() {
         }
     ));
 
-    // Execute headless
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let code = run(
-        &[
-            "--file".to_owned(),
-            target_path.to_string_lossy().into_owned(),
-            "--json".to_owned(),
-            "canvas".to_owned(),
-            "place".to_owned(),
-            "--path".to_owned(),
-            overlay_path.to_string_lossy().into_owned(),
-            "--at".to_owned(),
-            "1,2".to_owned(),
-        ],
-        &mut out,
-        &mut err,
-    );
+    let (code, out, err) = run_headless_place_cmd(&target_path, &overlay_path, "1,2");
     assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
     let val: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(val["ok"], true);
@@ -653,6 +667,22 @@ fn canvas_place_parses_and_executes_headless_with_alpha_compositing() {
     let updated = Canvas::load_png(&target_path).unwrap();
     assert_eq!(updated.get_pixel(1, 2), Some(Color::RED));
     assert_eq!(updated.get_pixel(2, 2), Some(Color::WHITE));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn canvas_place_off_canvas_returns_nonzero_and_leaves_target_unchanged() {
+    use crust_core::{Canvas, Color};
+
+    let target = Canvas::new(4, 4, Color::WHITE).unwrap();
+    let overlay = Canvas::new(8, 8, Color::RED).unwrap();
+    let (dir, target_path, overlay_path) = create_place_fixtures("place-oob", &target, &overlay);
+    let before_bytes = fs::read(&target_path).unwrap();
+
+    let (code, _out, _err) = run_headless_place_cmd(&target_path, &overlay_path, "20,20");
+    assert_ne!(code, 0, "expected nonzero exit for off-canvas placement");
+    assert_eq!(fs::read(&target_path).unwrap(), before_bytes);
 
     let _ = fs::remove_dir_all(&dir);
 }

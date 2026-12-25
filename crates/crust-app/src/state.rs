@@ -1150,7 +1150,11 @@ impl PaintAppState {
                 .clone()
                 .unwrap_or_else(|| self.canvas.clone());
             let mut next = self.canvas.clone();
-            let _ = next.blit_region(floating.offset, &floating.patch);
+            let _ = if floating.composite_alpha {
+                next.composite_region(floating.offset, &floating.patch)
+            } else {
+                next.blit_region(floating.offset, &floating.patch)
+            };
             if next.crop(clamped).is_ok() {
                 let w = next.width();
                 let h = next.height();

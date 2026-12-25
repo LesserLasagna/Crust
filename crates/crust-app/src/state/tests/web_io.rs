@@ -261,9 +261,15 @@ fn web_place_picker_and_place_png_bytes_preserve_canvas_and_handle_errors() {
     assert!(state.canvas.set_pixel(0, 0, Color::RED));
     state.canvas.mark_clean();
 
-    // Queueing web place emits PlacePicker without ConfirmUnsaved.
+    // Queueing web place emits PlacePicker with current doc_gen without ConfirmUnsaved.
+    let expected_gen = state.document_generation;
     state.queue_web_place();
-    assert_eq!(state.take_web_intent(), Some(WebFileIntent::PlacePicker));
+    assert_eq!(
+        state.take_web_intent(),
+        Some(WebFileIntent::PlacePicker {
+            doc_gen: expected_gen
+        })
+    );
     assert_eq!(state.modal, ActiveModal::None);
 
     // Invalid PNG bytes surface error in status_message without mutating canvas or history.
@@ -299,4 +305,55 @@ fn web_place_picker_and_place_png_bytes_preserve_canvas_and_handle_errors() {
     assert_eq!(state.canvas.height(), 10);
     assert_eq!(state.canvas.get_pixel(0, 0), Some(Color::RED));
     assert!(!state.history.can_undo());
+}
+
+#[test]
+fn web_place_preserves_pending_save_continuation_and_rejects_stale_doc_gen() {
+    use crust_core::{Canvas, Color};
+
+    let mut state = dirty_state();
+    state.request_new_canvas();
+    state.confirm_unsaved_save_web(true, true);
+    assert_eq!(state.pending_after_save, Some(PendingAction::NewCanvas));
+
+    // Starting and canceling a web place does not discard pending_after_save.
+    let gen_before = state.document_generation;
+    state.queue_web_place();
+    assert_eq!(
+        state.take_web_intent(),
+        Some(WebFileIntent::PlacePicker {
+            doc_gen: gen_before
+        })
+    );
+    state.cancel_external_place_op(gen_before);
+    assert_eq!(state.pending_after_save, Some(PendingAction::NewCanvas));
+
+    // Completing the in-flight save still opens NewCanvas.
+    state.finish_external_save("saved.png", Ok(()));
+    assert!(matches!(state.modal, ActiveModal::NewCanvas { .. }));
+    state.close_modal();
+
+    // Delivering a stale PlacePicker completion after New/Open is ignored.
+    let mut overlay = Canvas::new(12, 10, Color::BLUE).unwrap();
+    let png_bytes = overlay.to_png_bytes().unwrap();
+    let replacement = Canvas::new(6, 6, Color::WHITE)
+        .unwrap()
+        .to_png_bytes()
+        .unwrap();
+    state
+        .open_png_bytes("replacement.png", &replacement)
+        .unwrap();
+    assert_ne!(state.document_generation, gen_before);
+    let _ = overlay.set_pixel(0, 0, Color::RED);
+
+    state.place_png_bytes_for_generation(gen_before, &png_bytes);
+    assert_eq!(state.canvas.width(), 6);
+    assert_eq!(state.canvas.height(), 6);
+    assert!(state.selection.is_none());
+
+    state.fail_external_place_op(gen_before, "stale error".to_owned());
+    assert_ne!(state.status_message, "stale error");
+    let current_gen = state.document_generation;
+    state.fail_external_place_op(current_gen, "current error".to_owned());
+    assert_eq!(state.status_message, "current error");
 }

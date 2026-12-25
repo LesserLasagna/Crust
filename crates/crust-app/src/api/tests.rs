@@ -789,27 +789,23 @@ fn canvas_place_floating_and_cancel_with_alpha() {
         PaintAppState::with_canvas(Canvas::new(2, 2, crust_core::Color::WHITE).unwrap());
 
     // Missing file returns 404 without mutating state
-    let missing_cmd = parse_route(
-        "POST",
-        "/v1/canvas/place",
-        format!(r#"{{"path":"{}"}}"#, dir.join("missing.png").display()).as_bytes(),
-    )
+    let missing_body = serde_json::to_vec(&serde_json::json!({
+        "path": dir.join("missing.png").display().to_string(),
+    }))
     .unwrap();
+    let missing_cmd = parse_route("POST", "/v1/canvas/place", &missing_body).unwrap();
     assert_eq!(execute_command(&mut state, missing_cmd).status, 404);
     assert_eq!((state.canvas.width(), state.canvas.height()), (2, 2));
     assert!(state.selection.is_none());
 
     // Floating placement auto-expands canvas and previews alpha over white
-    let place_cmd = parse_route(
-        "POST",
-        "/v1/canvas/place",
-        format!(
-            r#"{{"path":"{}","at":{{"x":0,"y":0}},"commit":false}}"#,
-            overlay_path.display()
-        )
-        .as_bytes(),
-    )
+    let place_body = serde_json::to_vec(&serde_json::json!({
+        "path": overlay_path.display().to_string(),
+        "at": {"x": 0, "y": 0},
+        "commit": false,
+    }))
     .unwrap();
+    let place_cmd = parse_route("POST", "/v1/canvas/place", &place_body).unwrap();
     assert_eq!(execute_command(&mut state, place_cmd).status, 200);
     assert_eq!((state.canvas.width(), state.canvas.height()), (3, 2));
     assert!(state.selection.is_some());
@@ -845,16 +841,13 @@ fn canvas_place_commit_single_undo_with_alpha() {
     let mut state =
         PaintAppState::with_canvas(Canvas::new(2, 2, crust_core::Color::WHITE).unwrap());
 
-    let commit_cmd = parse_route(
-        "POST",
-        "/v1/canvas/place",
-        format!(
-            r#"{{"path":"{}","at":{{"x":0,"y":0}},"commit":true}}"#,
-            overlay_path.display()
-        )
-        .as_bytes(),
-    )
+    let commit_body = serde_json::to_vec(&serde_json::json!({
+        "path": overlay_path.display().to_string(),
+        "at": {"x": 0, "y": 0},
+        "commit": true,
+    }))
     .unwrap();
+    let commit_cmd = parse_route("POST", "/v1/canvas/place", &commit_body).unwrap();
     assert_eq!(execute_command(&mut state, commit_cmd).status, 200);
     assert!(state.selection.is_none());
     assert_eq!(state.history.undo_len(), 1);

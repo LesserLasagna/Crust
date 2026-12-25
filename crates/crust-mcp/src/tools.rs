@@ -124,7 +124,7 @@ fn canvas_tools() -> Vec<ToolSpec> {
                 ),
                 (
                     "commit",
-                    json!({"type": "boolean", "description": "Commit immediately instead of leaving a floating selection (default false)"}),
+                    json!({"type": "boolean", "description": "Live sessions only: commit immediately instead of leaving a floating selection (default false). When file is supplied, placement is always saved immediately and commit=false is rejected."}),
                 ),
             ])),
             required: &["path"],
@@ -481,6 +481,11 @@ fn build_canvas_argv(name: &str, map: &Map<String, Value>) -> Result<Vec<String>
                     .ok_or_else(|| "Field 'commit' must be a boolean".to_owned())?;
                 if commit {
                     argv.push("--commit".to_owned());
+                } else if map.contains_key("file") {
+                    return Err(
+                        "Cannot use commit=false with 'file' (headless placement always saves immediately)"
+                            .to_owned(),
+                    );
                 }
             }
         }

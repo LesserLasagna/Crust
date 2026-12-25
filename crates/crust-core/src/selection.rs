@@ -299,7 +299,7 @@ fn blend_source_over(dst: &mut [u8; 4], src: [u8; 4]) -> bool {
 
     let inv_a = 255 - src_a;
     let out_a = src_a + (dst_a * inv_a + 127) / 255;
-    let denom = out_a * 255;
+    let denom = src_a * 255 + dst_a * inv_a;
     if denom == 0 {
         *dst = [0, 0, 0, 0];
         return true;
@@ -758,5 +758,18 @@ mod tests {
         let preview_canvas = Canvas::from_rgba(4, 4, preview).unwrap();
         assert_eq!(preview_canvas.get_pixel(0, 0), Some(Color::BLUE));
         assert_eq!(preview_canvas.get_pixel(1, 0), Some(Color::WHITE));
+    }
+
+    #[test]
+    fn composite_region_preserves_exact_same_color_low_alpha() {
+        let mut canvas = Canvas::new(1, 1, Color::rgba(255, 255, 255, 8)).unwrap();
+        let patch = SelectionBuffer::from_rgba(
+            1,
+            1,
+            Color::rgba(255, 255, 255, 8).to_rgba_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(canvas.composite_region(Point::new(0, 0), &patch));
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::rgba(255, 255, 255, 16)));
     }
 }

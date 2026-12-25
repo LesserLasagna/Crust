@@ -96,12 +96,7 @@ function openWithInputElement() {
           finish({ kind: 1 });
           return;
         }
-        const buffer = await file.arrayBuffer();
-        finish({
-          kind: 0,
-          name: file.name || "image.png",
-          bytes: new Uint8Array(buffer),
-        });
+        finish(await readBoundedPngFile(file));
       } catch (err) {
         finish({ kind: 2, error: errorMessage(err) });
       }
@@ -112,6 +107,23 @@ function openWithInputElement() {
     document.body.appendChild(input);
     input.click();
   });
+}
+
+const MAX_PNG_FILE_BYTES = 64 * 1024 * 1024;
+
+async function readBoundedPngFile(file) {
+  if (typeof file.size === "number" && file.size > MAX_PNG_FILE_BYTES) {
+    return {
+      kind: 2,
+      error: `PNG file exceeds maximum supported size of ${MAX_PNG_FILE_BYTES} bytes`,
+    };
+  }
+  const buffer = await file.arrayBuffer();
+  return {
+    kind: 0,
+    name: file.name || "image.png",
+    bytes: new Uint8Array(buffer),
+  };
 }
 
 export async function pick_open_png() {
@@ -134,12 +146,7 @@ export async function pick_open_png() {
         return { kind: 1 };
       }
       const file = await handle.getFile();
-      const buffer = await file.arrayBuffer();
-      return {
-        kind: 0,
-        name: file.name || "image.png",
-        bytes: new Uint8Array(buffer),
-      };
+      return await readBoundedPngFile(file);
     } catch (err) {
       if (isAbortError(err)) {
         return { kind: 1 };
@@ -297,8 +304,22 @@ pub(crate) enum WebIoEvent {
     },
     /// Browser picker returned a PNG file payload to place onto the active canvas.
     Placed {
+        /// Document generation active when the picker was requested.
+        doc_gen: u64,
         /// Raw PNG bytes.
         bytes: Vec<u8>,
+    },
+    /// Browser placement picker failed.
+    PlaceFailed {
+        /// Document generation active when the picker was requested.
+        doc_gen: u64,
+        /// Human-readable error message.
+        message: String,
+    },
+    /// User cancelled a browser placement picker dialog.
+    PlaceCancelled {
+        /// Document generation active when the picker was requested.
+        doc_gen: u64,
     },
     /// Dragged browser file finished reading asynchronously.
     DroppedOpened {
@@ -370,44 +391,41 @@ impl WebIoBridge {
         events
     }
 
+    fn dispatch_open_picker<F>(&self, ctx: &egui::Context, map_result: F)
+    where
+        F: FnOnce(Result<(String, Vec<u8>), Option<String>>) -> WebIoEvent + 'static,
+    {
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let outcome = match js_pick_open_png().await {
+                Ok(res) => match js_result_kind(&res) {
+                    RESULT_OK => Ok((js_result_name(&res), js_result_bytes(&res))),
+                    RESULT_CANCELLED => Err(None),
+                    _ => Err(Some(js_result_error(&res))),
+                },
+                Err(err) => Err(Some(format_js_error(&err))),
+            };
+            let _ = tx.send(map_result(outcome));
+            ctx.request_repaint();
+        });
+    }
+
     /// Dispatches a queued [`WebFileIntent`] using non-blocking browser APIs.
     pub(crate) fn dispatch(&self, intent: WebFileIntent, ctx: &egui::Context) {
         match intent {
             WebFileIntent::OpenPicker => {
-                let tx = self.tx.clone();
-                let ctx = ctx.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let event = match js_pick_open_png().await {
-                        Ok(res) => match js_result_kind(&res) {
-                            RESULT_OK => WebIoEvent::Opened {
-                                name: js_result_name(&res),
-                                bytes: js_result_bytes(&res),
-                            },
-                            RESULT_CANCELLED => WebIoEvent::Cancelled,
-                            _ => WebIoEvent::OpenFailed(js_result_error(&res)),
-                        },
-                        Err(err) => WebIoEvent::OpenFailed(format_js_error(&err)),
-                    };
-                    let _ = tx.send(event);
-                    ctx.request_repaint();
+                self.dispatch_open_picker(ctx, |outcome| match outcome {
+                    Ok((name, bytes)) => WebIoEvent::Opened { name, bytes },
+                    Err(None) => WebIoEvent::Cancelled,
+                    Err(Some(msg)) => WebIoEvent::OpenFailed(msg),
                 });
             }
-            WebFileIntent::PlacePicker => {
-                let tx = self.tx.clone();
-                let ctx = ctx.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let event = match js_pick_open_png().await {
-                        Ok(res) => match js_result_kind(&res) {
-                            RESULT_OK => WebIoEvent::Placed {
-                                bytes: js_result_bytes(&res),
-                            },
-                            RESULT_CANCELLED => WebIoEvent::Cancelled,
-                            _ => WebIoEvent::OpenFailed(js_result_error(&res)),
-                        },
-                        Err(err) => WebIoEvent::OpenFailed(format_js_error(&err)),
-                    };
-                    let _ = tx.send(event);
-                    ctx.request_repaint();
+            WebFileIntent::PlacePicker { doc_gen } => {
+                self.dispatch_open_picker(ctx, move |outcome| match outcome {
+                    Ok((_, bytes)) => WebIoEvent::Placed { doc_gen, bytes },
+                    Err(None) => WebIoEvent::PlaceCancelled { doc_gen },
+                    Err(Some(message)) => WebIoEvent::PlaceFailed { doc_gen, message },
                 });
             }
             WebFileIntent::SaveInPlace { bytes } => {

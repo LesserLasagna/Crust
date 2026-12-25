@@ -203,6 +203,45 @@ pub(crate) fn execute_headless(
     }
 }
 
+fn execute_headless_canvas_place(
+    path: &str,
+    at: Option<Point>,
+    file: &Path,
+) -> Result<CliOutput, RuntimeError> {
+    let mut canvas = load_headless_canvas(file)?;
+    let overlay = load_headless_canvas(Path::new(path))?;
+    let full = crust_core::SelectionRect::new(0, 0, overlay.width(), overlay.height())
+        .ok_or_else(|| RuntimeError("Placed image has zero dimensions".to_owned()))?;
+    let region = overlay
+        .copy_region(full)
+        .ok_or_else(|| RuntimeError("Placed image exceeds buffer limits".to_owned()))?;
+    let origin = at.unwrap_or_else(|| Point::new(0, 0));
+    let projected_w = canvas.width().max(region.width());
+    let projected_h = canvas.height().max(region.height());
+    let pw = i32::try_from(region.width())
+        .map_err(|_| RuntimeError("Placed image width overflows coordinates".to_owned()))?;
+    let ph = i32::try_from(region.height())
+        .map_err(|_| RuntimeError("Placed image height overflows coordinates".to_owned()))?;
+    let _bounds = crust_core::SelectionRect::from_points_clamped(
+        origin,
+        Point::new(
+            origin.x.saturating_add(pw.saturating_sub(1)),
+            origin.y.saturating_add(ph.saturating_sub(1)),
+        ),
+        projected_w,
+        projected_h,
+    )
+    .ok_or_else(|| RuntimeError("Placed image does not intersect the canvas".to_owned()))?;
+    if projected_w > canvas.width() || projected_h > canvas.height() {
+        canvas
+            .resize(projected_w, projected_h, Color::WHITE)
+            .map_err(|err| RuntimeError(err.to_string()))?;
+    }
+    let _ = canvas.composite_region(origin, &region);
+    save_headless_canvas(&mut canvas, file)?;
+    Ok(mutation_json(&canvas, file, &format!("Placed {path}")))
+}
+
 fn execute_headless_canvas(
     cmd: &Command,
     file: &Path,
@@ -227,27 +266,7 @@ fn execute_headless_canvas(
             }
             Ok(mutation_json(&canvas, file, &format!("Opened {path}")))
         }
-        Command::CanvasPlace { path, at, .. } => {
-            let mut canvas = load_headless_canvas(file)?;
-            let overlay = load_headless_canvas(Path::new(path))?;
-            let patch = crust_core::SelectionBuffer::from_rgba(
-                overlay.width(),
-                overlay.height(),
-                overlay.as_rgba().to_vec(),
-            )
-            .map_err(|err| RuntimeError(err.to_string()))?;
-            let projected_w = canvas.width().max(patch.width());
-            let projected_h = canvas.height().max(patch.height());
-            if projected_w > canvas.width() || projected_h > canvas.height() {
-                canvas
-                    .resize(projected_w, projected_h, Color::WHITE)
-                    .map_err(|err| RuntimeError(err.to_string()))?;
-            }
-            let origin = at.unwrap_or_else(|| Point::new(0, 0));
-            let _ = canvas.composite_region(origin, &patch);
-            save_headless_canvas(&mut canvas, file)?;
-            Ok(mutation_json(&canvas, file, &format!("Placed {path}")))
-        }
+        Command::CanvasPlace { path, at, .. } => execute_headless_canvas_place(path, *at, file),
         Command::CanvasSave(path) => {
             let mut canvas = load_headless_canvas(file)?;
             let dest = path.as_deref().map_or(file, Path::new);

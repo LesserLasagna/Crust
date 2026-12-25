@@ -9,6 +9,7 @@ use crate::clipboard::{ImageClipboard, validate_canvas_budget};
 
 /// History timeline label of a committed paste.
 pub(super) const PASTE_ACTION: &str = "Paste";
+pub(super) const PLACE_ACTION: &str = "Place Image";
 
 impl PaintAppState {
     /// Installs the system clipboard backend (called for desktop runs and clipboard tests).
@@ -112,12 +113,24 @@ impl PaintAppState {
     ) -> Result<(), String> {
         let img_w = imported.width();
         let img_h = imported.height();
-        let patch = SelectionBuffer::from_rgba(img_w, img_h, imported.as_rgba().to_vec())
-            .map_err(|err| format!("Place image failed: {err}"))?;
+        let max_x = i32::try_from(img_w.saturating_sub(1))
+            .map_err(|_| "Place image width overflows coordinate bounds".to_owned())?;
+        let max_y = i32::try_from(img_h.saturating_sub(1))
+            .map_err(|_| "Place image height overflows coordinate bounds".to_owned())?;
+        let full = SelectionRect::from_points_clamped(
+            Point::new(0, 0),
+            Point::new(max_x, max_y),
+            img_w,
+            img_h,
+        )
+        .ok_or_else(|| "Place image failed: imported canvas is empty".to_owned())?;
+        let patch = imported
+            .copy_region(full)
+            .ok_or_else(|| "Place image failed: unable to copy imported pixels".to_owned())?;
         self.place_floating_patch(
             patch,
             at,
-            "Place Image",
+            PLACE_ACTION,
             true,
             format!("Placed {img_w}x{img_h} image"),
             "Place image",

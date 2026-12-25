@@ -580,8 +580,14 @@ impl PaintApp {
                 WebIoEvent::Opened { name, bytes } => {
                     let _ = self.state.open_png_bytes(&name, &bytes);
                 }
-                WebIoEvent::Placed { bytes } => {
-                    let _ = self.state.place_png_bytes(&bytes);
+                WebIoEvent::Placed { doc_gen, bytes } => {
+                    self.state.place_png_bytes_for_generation(doc_gen, &bytes);
+                }
+                WebIoEvent::PlaceFailed { doc_gen, message } => {
+                    self.state.fail_external_place_op(doc_gen, message);
+                }
+                WebIoEvent::PlaceCancelled { doc_gen } => {
+                    self.state.cancel_external_place_op(doc_gen);
                 }
                 WebIoEvent::DroppedOpened { name, bytes } => {
                     self.state.request_open_dropped_png(name, bytes);
@@ -993,11 +999,40 @@ impl PaintApp {
         }
     }
 
+    fn commit_floating_on_surrounding_click(
+        &mut self,
+        ui: &egui::Ui,
+        viewport_rect: egui::Rect,
+        canvas_rect: Option<egui::Rect>,
+    ) {
+        if self.state.modal == ActiveModal::None
+            && self
+                .state
+                .selection
+                .as_ref()
+                .is_some_and(|s| s.floating.is_some())
+            && self.state.drag.is_none()
+            && let Some(rect) = canvas_rect
+            && let Some(pos) = ui.input(|i| {
+                i.pointer
+                    .button_clicked(egui::PointerButton::Primary)
+                    .then(|| i.pointer.interact_pos())
+                    .flatten()
+            })
+            && viewport_rect.contains(pos)
+            && !rect.contains(pos)
+            && !resize_handles::hits_any_handle(rect, pos)
+        {
+            self.state.commit_floating_selection();
+        }
+    }
+
     fn ui_viewport(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default()
             .frame(theme::viewport_panel_frame())
             .show(ui, |ui| {
                 let viewport_rect = ui.max_rect();
+                let mut canvas_rect = None;
                 egui::ScrollArea::both().show(ui, |ui| {
                     #[expect(
                         clippy::cast_precision_loss,
@@ -1020,6 +1055,7 @@ impl PaintApp {
                         egui::Sense::click_and_drag(),
                     );
                     self.canvas_rect = Some(rect);
+                    canvas_rect = Some(rect);
 
                     let painter = ui.painter_at(rect);
                     let ctx = ui.ctx().clone();
@@ -1061,6 +1097,7 @@ impl PaintApp {
                         self.handle_viewport_pointer(&response, rect);
                     }
                 });
+                self.commit_floating_on_surrounding_click(ui, viewport_rect, canvas_rect);
                 if self.texture.is_none()
                     && let Some(err) = &self.texture_error
                 {

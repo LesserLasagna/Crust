@@ -69,3 +69,138 @@ fn headless_place_image_modal_preview_cancel_commit_and_undo() {
 
     let _ = std::fs::remove_file(&overlay_path);
 }
+
+#[test]
+fn crop_to_selection_on_placed_image_composites_alpha_with_single_undo() {
+    let mut app = PaintApp::new();
+    app.state.canvas = crust_core::Canvas::new(6, 6, Color::WHITE).unwrap();
+    assert!(app.state.canvas.set_pixel(0, 0, Color::RED));
+    assert!(app.state.canvas.set_pixel(1, 0, Color::BLACK));
+
+    let mut overlay = crust_core::Canvas::new(4, 4, Color::TRANSPARENT).unwrap();
+    assert!(overlay.set_pixel(1, 0, Color::rgba(0, 0, 255, 128)));
+    assert!(overlay.set_pixel(2, 0, Color::GREEN));
+
+    app.state.place_imported_canvas(&overlay, None).unwrap();
+    app.state.crop_to_selection();
+
+    assert!(app.state.selection.is_none());
+    assert_eq!(app.state.canvas.width(), 4);
+    assert_eq!(app.state.canvas.height(), 4);
+    // Transparent overlay pixel preserves underlying RED.
+    assert_eq!(app.state.canvas.get_pixel(0, 0), Some(Color::RED));
+    // Semi-transparent BLUE over BLACK blends rather than raw-blitting.
+    let blended = app.state.canvas.get_pixel(1, 0).unwrap();
+    assert_eq!(blended.a, 255);
+    assert!(blended.b > 100 && blended.b < 200);
+    // Opaque GREEN overwrites.
+    assert_eq!(app.state.canvas.get_pixel(2, 0), Some(Color::GREEN));
+
+    // Single Undo restores original 6x6 canvas.
+    assert!(app.state.undo());
+    assert_eq!(app.state.canvas.width(), 6);
+    assert_eq!(app.state.canvas.height(), 6);
+    assert_eq!(app.state.canvas.get_pixel(0, 0), Some(Color::RED));
+    assert!(!app.state.history.can_undo());
+}
+
+#[test]
+fn transforming_placed_image_preserves_place_image_history_label() {
+    let mut app = PaintApp::new();
+    app.state.canvas = crust_core::Canvas::new(6, 6, Color::WHITE).unwrap();
+    let mut overlay = crust_core::Canvas::new(4, 4, Color::TRANSPARENT).unwrap();
+    assert!(overlay.set_pixel(0, 0, Color::BLUE));
+
+    app.state.place_imported_canvas(&overlay, None).unwrap();
+    app.state
+        .apply_transform(crust_core::ImageTransform::FlipHorizontal);
+    app.state.commit_floating_selection();
+
+    assert_eq!(app.state.canvas.get_pixel(3, 0), Some(Color::BLUE));
+    assert_eq!(app.state.history.undo_len(), 1);
+    assert_eq!(
+        app.state.history_state_title(app.state.history.cursor()),
+        "Place Image"
+    );
+}
+
+#[test]
+fn place_image_modal_preserves_text_draft_on_open_cancel_and_error() {
+    use crust_core::Point;
+
+    let mut app = PaintApp::new();
+    app.state.canvas = crust_core::Canvas::new(16, 16, Color::WHITE).unwrap();
+    app.state.set_tool(crust_core::Tool::Text);
+    app.state
+        .begin_stroke(Point::new(2, 2), crate::state::PointerButton::Primary);
+    if let Some(entry) = &mut app.state.text_entry {
+        entry.text.push_str("hello");
+    }
+    assert!(app.state.text_entry.is_some());
+
+    // Opening Place Image modal keeps text draft alive.
+    app.state.open_place_modal();
+    assert!(app.state.text_entry.is_some());
+
+    // Canceling modal keeps text draft alive.
+    app.state.close_modal();
+    assert!(app.state.text_entry.is_some());
+
+    // Validation error keeps text draft alive.
+    app.state.open_place_modal();
+    if let ActiveModal::PlaceImagePath { path_text, .. } = &mut app.state.modal {
+        "/nonexistent_place_text_draft.png".clone_into(path_text);
+    }
+    app.state.confirm_place_image_path();
+    assert!(app.state.text_entry.is_some());
+}
+
+#[test]
+fn full_canvas_placed_image_commits_on_surrounding_viewport_click_with_single_undo() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    app.state.canvas = crust_core::Canvas::new(10, 10, Color::WHITE).unwrap();
+    assert!(app.state.canvas.set_pixel(0, 0, Color::RED));
+
+    let mut overlay = crust_core::Canvas::new(20, 15, Color::TRANSPARENT).unwrap();
+    assert!(overlay.set_pixel(1, 0, Color::BLUE));
+    app.state.place_imported_canvas(&overlay, None).unwrap();
+
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+    let rect = app.canvas_rect.expect("canvas_rect recorded");
+    // Click well outside canvas_rect and outside resize handles, in the surrounding viewport.
+    let outside = rect.max + egui::vec2(40.0, 40.0);
+    run_frame(
+        &ctx,
+        &mut app,
+        egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(outside),
+                egui::Event::PointerButton {
+                    pos: outside,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: outside,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+    );
+
+    assert!(app.state.selection.is_none());
+    assert_eq!(app.state.canvas.get_pixel(0, 0), Some(Color::RED));
+    assert_eq!(app.state.canvas.get_pixel(1, 0), Some(Color::BLUE));
+    assert_eq!(
+        app.state.history_state_title(app.state.history.cursor()),
+        "Place Image"
+    );
+    assert!(app.state.undo());
+    assert_eq!(app.state.canvas.width(), 10);
+    assert_eq!(app.state.canvas.height(), 10);
+}
