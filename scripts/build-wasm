@@ -45,6 +45,7 @@ fi
 
 wasm-bindgen --out-dir "$stage_dir" --target web --no-typescript "$wasm_path"
 cp web/boot.js "$stage_dir/boot.js"
+cp web/favicon.ico "$stage_dir/favicon.ico"
 cp web/_headers "$stage_dir/_headers"
 
 pkg_version=$(awk '
@@ -115,7 +116,7 @@ TITLE_TEXT="$page_title" awk '
   exit 1
 }
 
-for required in _headers index.html boot.js crust_app.js crust_app_bg.wasm version.json; do
+for required in _headers index.html favicon.ico boot.js crust_app.js crust_app_bg.wasm version.json; do
   if [ ! -s "$stage_dir/$required" ]; then
     printf 'build-wasm: missing or empty output %s/%s\n' "$stage_dir" "$required" >&2
     exit 1
@@ -127,6 +128,7 @@ rm -rf "$out_dir/snippets"
 cp \
   "$stage_dir/_headers" \
   "$stage_dir/index.html" \
+  "$stage_dir/favicon.ico" \
   "$stage_dir/boot.js" \
   "$stage_dir/crust_app.js" \
   "$stage_dir/crust_app_bg.wasm" \

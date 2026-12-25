@@ -119,6 +119,7 @@ sample_sha=60664330123456789abcdef0123456789abcdef0
 sample_bundle="$tmpdir/sample_bundle"
 mkdir -p "$sample_bundle"
 cp "$top/web/index.html" "$sample_bundle/index.html"
+cp "$top/web/favicon.ico" "$sample_bundle/favicon.ico"
 cp "$top/web/boot.js" "$sample_bundle/boot.js"
 printf 'export default async function init() {}\n' >"$sample_bundle/crust_app.js"
 printf '\000asm\001\000\000\000' >"$sample_bundle/crust_app_bg.wasm"
@@ -136,7 +137,7 @@ reset_stubs() {
   cp "$sample_bundle/version.json" "$bin/mock_version.json"
 }
 
-# 1. Verify _headers security/cache rules, external boot.js, and zero-knowledge config.
+# 1. Verify _headers security/cache rules, external boot.js, favicon, and zero-knowledge config.
 grep -q '^/\*' "$top/web/_headers"
 grep -q 'Strict-Transport-Security:' "$top/web/_headers"
 grep -q "Content-Security-Policy: default-src 'self'" "$top/web/_headers"
@@ -144,9 +145,12 @@ grep -q 'Referrer-Policy: no-referrer' "$top/web/_headers"
 grep -q 'X-Content-Type-Options: nosniff' "$top/web/_headers"
 grep -q 'Permissions-Policy:' "$top/web/_headers"
 grep -q '^/index\.html' "$top/web/_headers"
+grep -q '^/favicon\.ico' "$top/web/_headers"
 grep -q '^/version\.json' "$top/web/_headers"
 grep -q 'Content-Type: application/json; charset=utf-8' "$top/web/_headers"
 grep -q 'Content-Type: application/wasm' "$top/web/_headers"
+[ -s "$top/web/favicon.ico" ]
+grep -q '<link rel="icon" href="/favicon.ico"' "$top/web/index.html"
 grep -q '<script type="module" src="./boot.js"></script>' "$top/web/index.html"
 if grep -qiE 'https?://' "$top/web/index.html" "$top/web/boot.js"; then
   printf 'unexpected external URL in web/index.html or web/boot.js\n' >&2
