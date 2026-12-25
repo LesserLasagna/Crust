@@ -55,7 +55,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Factory-AI/droid-action
-          ref: 035954f0d86a72304d87a75a8625aa34699e1274 # v14
+          ref: 57bb2e3bbbd607ce18816537b8c00f40ed024b4e # v15.0.1
           path: .reports/droid-action
           persist-credentials: false
       - name: Verify action checkout matches droid-review.yml pin
