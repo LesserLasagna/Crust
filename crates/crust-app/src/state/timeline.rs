@@ -132,17 +132,10 @@ impl PaintAppState {
         start..start + max_tiles
     }
 
-    /// Whether jumping through history could evict the outgoing canvas before
-    /// the jump finishes (only possible when snapshots plus the live canvas
-    /// exceed the history budget).
-    pub(crate) fn jump_may_evict_outgoing(&self) -> bool {
-        self.history.max_snapshots() == 0
-            || self.history.undo_len() + self.history.redo_len() > self.history.max_snapshots()
-            || self
-                .history
-                .retained_bytes()
-                .saturating_add(self.canvas.as_rgba().len())
-                > self.history.max_bytes()
+    /// Whether jumping to `target` could evict the outgoing canvas before the
+    /// jump finishes.
+    pub(crate) fn jump_may_evict_outgoing(&self, target: usize) -> bool {
+        !self.history.jump_retains_outgoing(&self.canvas, target)
     }
 
     /// Jumps to timeline state `index` through the undo/redo path, returning
@@ -178,7 +171,7 @@ impl PaintAppState {
         // Only clone the outgoing canvas when the history budget could evict it
         // during the jump; otherwise diff against the retained snapshot directly.
         let before = (self.preferences.history_transition_effects
-            && self.jump_may_evict_outgoing())
+            && self.jump_may_evict_outgoing(target))
         .then(|| self.canvas.clone());
         let revision = self.history.revision();
         let reached = self.history.jump_to(&mut self.canvas, target);

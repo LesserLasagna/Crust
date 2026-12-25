@@ -33,14 +33,8 @@ fn key_label(key: Key) -> &'static str {
     match key {
         Key::Delete => "Del",
         Key::Escape => "Esc",
-        Key::Equals => "=",
-        Key::Plus => "+",
         Key::Minus => "-",
-        Key::Num0 => "0",
-        Key::Comma => ",",
-        Key::OpenBracket => "[",
-        Key::CloseBracket => "]",
-        other => other.name(),
+        other => other.symbol_or_name(),
     }
 }
 
@@ -110,25 +104,19 @@ impl Chord {
     }
 
     const fn global(key: Key) -> Self {
-        Self {
-            global: true,
-            ..Self::ctrl(key)
-        }
+        Self::ctrl(key).as_global()
     }
 
-    const fn global_exact(key: Key) -> Self {
-        Self {
-            shift_match: ShiftMatch::Exact,
-            ..Self::global(key)
-        }
+    /// Marks this chord as active while a non-text widget has keyboard focus.
+    const fn as_global(mut self) -> Self {
+        self.global = true;
+        self
     }
 
-    const fn global_shift(key: Key) -> Self {
-        Self {
-            shift: true,
-            shift_match: ShiftMatch::Exact,
-            ..Self::global(key)
-        }
+    /// Requires `Shift` to match `self.shift` strictly.
+    const fn exact_shift(mut self) -> Self {
+        self.shift_match = ShiftMatch::Exact;
+        self
     }
 
     /// Marks an alias chord as active for dispatch but omitted from hint strings.
@@ -342,8 +330,60 @@ pub(crate) const COMMANDS: [CommandEntry; 34] = [
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) const OMNI_BAR_CHORDS: [Chord; 2] =
-    [Chord::global_exact(Key::K), Chord::global_shift(Key::P)];
+pub(crate) const OMNI_BAR_CHORDS: [Chord; 2] = [
+    Chord::global(Key::K).exact_shift(),
+    Chord::ctrl_shift(Key::P).as_global(),
+];
+
+/// Canonical chord that decreases brush size.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) const DECREASE_BRUSH_CHORD: Chord = Chord::bare(Key::OpenBracket);
+
+/// Canonical chord that increases brush size.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) const INCREASE_BRUSH_CHORD: Chord = Chord::bare(Key::CloseBracket);
+
+/// Canonical chord that confirms selections and overlays.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) const CONFIRM_CHORD: Chord = Chord::bare(Key::Enter);
+
+/// Canonical chord that cancels active operations or closes modals.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) const CANCEL_CHORD: Chord = Chord::bare(Key::Escape);
+
+const BRUSH_SIZE_CHORDS: [Chord; 2] = [DECREASE_BRUSH_CHORD, INCREASE_BRUSH_CHORD];
+const CONFIRM_CANCEL_CHORDS: [Chord; 2] = [CONFIRM_CHORD, CANCEL_CHORD];
+
+/// Returns the `View` menu label for the Command Palette derived from
+/// [`OMNI_BAR_CHORDS`].
+#[must_use]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn omni_bar_menu_text() -> String {
+    OMNI_BAR_CHORDS
+        .iter()
+        .copied()
+        .find(|chord| chord.is_shown())
+        .map(Chord::label)
+        .map_or_else(
+            || "Command Palette...".to_owned(),
+            |hint| format!("Command Palette... ({hint})"),
+        )
+}
 
 /// Shortcut listed in the Settings overview that is not an entry in [`COMMANDS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,14 +418,11 @@ pub(crate) const EXTRA_SHORTCUTS: [ExtraShortcut; 3] = [
         label: "Command Palette",
     },
     ExtraShortcut {
-        chords: &[
-            Chord::bare(Key::OpenBracket),
-            Chord::bare(Key::CloseBracket),
-        ],
+        chords: &BRUSH_SIZE_CHORDS,
         label: "Brush Size",
     },
     ExtraShortcut {
-        chords: &[Chord::bare(Key::Enter), Chord::bare(Key::Escape)],
+        chords: &CONFIRM_CANCEL_CHORDS,
         label: "Confirm / Cancel or Close",
     },
 ];

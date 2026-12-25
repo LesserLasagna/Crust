@@ -529,4 +529,55 @@ mod tests {
         );
         out.textures_delta.clear();
     }
+
+    #[test]
+    fn bracket_brush_shortcuts_follow_event_modifiers_and_preserve_repeat() {
+        let ctx = egui::Context::default();
+        let size = egui::vec2(800.0, 600.0);
+        let mut app = PaintApp::new();
+        let initial = app.state.style.size;
+
+        // Alt+] followed by Alt release in one frame must NOT change brush size.
+        frame_with(
+            &ctx,
+            &mut app,
+            size,
+            vec![
+                key_event(egui::Key::CloseBracket, false, false, true),
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            ],
+        );
+        assert_eq!(app.state.style.size, initial);
+
+        // Bare ] followed by Alt activation in one frame DOES increase brush size.
+        frame_with(
+            &ctx,
+            &mut app,
+            size,
+            vec![release_key(egui::Key::CloseBracket)],
+        );
+        frame_with(
+            &ctx,
+            &mut app,
+            size,
+            vec![
+                key_event(egui::Key::CloseBracket, false, false, false),
+                egui::Event::ModifiersChanged(egui::Modifiers::ALT),
+            ],
+        );
+        assert!(app.state.style.size > initial);
+        let after_one = app.state.style.size;
+
+        // Auto-repeat ] continues increasing brush size.
+        frame_with(
+            &ctx,
+            &mut app,
+            size,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                key_event(egui::Key::CloseBracket, false, false, false),
+            ],
+        );
+        assert!(app.state.style.size > after_one);
+    }
 }

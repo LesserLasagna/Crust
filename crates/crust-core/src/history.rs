@@ -82,6 +82,49 @@ impl History {
         self.max_bytes
     }
 
+    /// Returns `true` when jumping from the current cursor to `index` with
+    /// `current` guarantees the outgoing canvas stays retained (no eviction
+    /// happens along the jump path).
+    #[must_use]
+    pub fn jump_retains_outgoing(&self, current: &Canvas, index: usize) -> bool {
+        let cursor = self.cursor();
+        if self.max_snapshots == 0 || index >= self.state_count() || index == cursor {
+            return false;
+        }
+        if self.undo_stack.len() + self.redo_stack.len() > self.max_snapshots {
+            return false;
+        }
+        let mut live_bytes = current.as_rgba().len();
+        if live_bytes > self.max_bytes {
+            return false;
+        }
+        let mut total_bytes = self.retained_bytes();
+        // Simulate the exact snapshot swaps along the jump path; no eviction
+        // occurs as long as retained bytes stay within `max_bytes` at every step.
+        for step in 0..cursor.abs_diff(index) {
+            let next_bytes = if index < cursor {
+                self.undo_stack.get(cursor - 1 - step).map(Snapshot::bytes)
+            } else {
+                self.redo_stack
+                    .len()
+                    .checked_sub(step + 1)
+                    .and_then(|pos| self.redo_stack.get(pos))
+                    .map(Snapshot::bytes)
+            };
+            let Some(next_bytes) = next_bytes else {
+                return false;
+            };
+            total_bytes = total_bytes
+                .saturating_sub(next_bytes)
+                .saturating_add(live_bytes);
+            if total_bytes > self.max_bytes {
+                return false;
+            }
+            live_bytes = next_bytes;
+        }
+        true
+    }
+
     /// Returns a counter that changes whenever the retained states or the cursor
     /// change, so callers can cache data derived from the timeline.
     #[must_use]
@@ -617,5 +660,33 @@ mod tests {
             super::DEFAULT_MAX_HISTORY_BYTES
         );
         assert_eq!(History::with_byte_budget(4, 128).max_bytes(), 128);
+    }
+
+    #[test]
+    fn jump_retains_outgoing_handles_byte_saturated_same_size_and_mixed_size_histories() {
+        // Four 2x2 snapshots (16 bytes each) saturate the 64-byte budget.
+        let mut history = History::with_byte_budget(10, 64);
+        let mut canvas = Canvas::new(2, 2, Color::rgb(1, 0, 0)).unwrap();
+        for shade in 2..=5 {
+            history_push_color(&mut history, &mut canvas, Color::rgb(shade, 0, 0));
+        }
+        assert_eq!(history.retained_bytes(), 64);
+        assert_eq!(history.cursor(), 4);
+        assert!(history.jump_retains_outgoing(&canvas, 0));
+        assert!(history.jump_retains_outgoing(&canvas, 2));
+        assert!(history.jump_to(&mut canvas, 0));
+        assert_eq!(history.retained_bytes(), 64);
+        assert!(history.jump_retains_outgoing(&canvas, 4));
+        assert!(history.jump_retains_outgoing(&canvas, 1));
+
+        // Growing the live canvas past the budget can evict on the first step.
+        canvas.resize(4, 2, Color::WHITE).unwrap();
+        assert!(!history.jump_retains_outgoing(&canvas, 4));
+
+        // A zero-capacity or out-of-range/current jump does not retain outgoing.
+        assert!(!history.jump_retains_outgoing(&canvas, 0));
+        assert!(!history.jump_retains_outgoing(&canvas, 99));
+        let empty = History::with_byte_budget(0, 64);
+        assert!(!empty.jump_retains_outgoing(&canvas, 0));
     }
 }

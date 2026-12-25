@@ -554,6 +554,23 @@ mod tests {
     }
 
     #[test]
+    fn enter_before_escape_in_same_frame_keeps_covered_draft_open() {
+        let (ctx, mut app, _) = open_entry_with_text("Hi");
+        app.state.open_omni_bar();
+        app.state.set_omni_query("zzzz");
+        frame(&ctx, &mut app, vec![]);
+        frame(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::Enter), key(egui::Key::Escape)],
+        );
+        assert_eq!(app.state.modal, ActiveModal::None);
+        assert_eq!(app.state.text_entry.as_ref().unwrap().text, "Hi");
+        assert!(!app.state.canvas.is_dirty());
+        assert!(!app.state.history.can_undo());
+    }
+
+    #[test]
     fn document_dialogs_ignore_background_canvas_clicks() {
         let ctx = egui::Context::default();
         let mut app = PaintApp::new();

@@ -5,7 +5,7 @@ use eframe::egui::Key;
 
 use super::super::commands::{
     COMMANDS, EXTRA_SHORTCUTS, OmniCommand, chord_command, global_chord_command, menu_text,
-    tool_hotkey, tool_order,
+    omni_bar_menu_text, tool_hotkey, tool_order,
 };
 use super::super::{ShortcutCommand, tool_label};
 
@@ -143,6 +143,7 @@ fn menu_text_comes_from_the_table_with_the_first_shortcut_hint() {
     );
     // A command that is not in the table has no text rather than a wrong one.
     assert_eq!(shortcut(ShortcutCommand::OpenOmniBar), "");
+    assert_eq!(omni_bar_menu_text(), "Command Palette... (Ctrl+K)");
 }
 
 #[test]

@@ -10,8 +10,9 @@ use eframe::egui;
 use crate::clipboard::ArboardClipboard;
 use crate::clipboard::ImageClipboard;
 use crate::state::{
-    ActiveModal, COMMANDS, CommandEntry, OmniCommand, PaintAppState, PendingAction, PointerButton,
-    ShortcutCommand, chord_command, global_chord_command, menu_text,
+    ActiveModal, CANCEL_CHORD, COMMANDS, CONFIRM_CHORD, CommandEntry, DECREASE_BRUSH_CHORD,
+    INCREASE_BRUSH_CHORD, OmniCommand, PaintAppState, PendingAction, PointerButton,
+    ShortcutCommand, chord_command, global_chord_command, menu_text, omni_bar_menu_text,
 };
 use crate::theme;
 #[cfg(not(target_arch = "wasm32"))]
@@ -392,7 +393,7 @@ impl PaintApp {
     /// Whether `Enter` was freshly pressed (not an auto-repeat of a held key), so
     /// the press that confirmed one overlay cannot also confirm the next.
     fn fresh_enter_pressed(i: &egui::InputState) -> bool {
-        Self::key_down_event(i, egui::Key::Enter, |_| true)
+        Self::key_down_event(i, CONFIRM_CHORD.key, |_| true)
     }
 
     fn shortcut_from_input(
@@ -401,7 +402,7 @@ impl PaintApp {
         text_focus: bool,
         text_edit_focused: bool,
     ) -> Option<ShortcutCommand> {
-        if Self::key_down_event(i, egui::Key::Escape, |_| true) {
+        if Self::key_down_event(i, CANCEL_CHORD.key, |_| true) {
             return Some(ShortcutCommand::CancelOrCloseModal);
         }
         if self.state.modal != ActiveModal::None {
@@ -433,7 +434,7 @@ impl PaintApp {
                 _ => None,
             });
         }
-        if let Some(command) = i.events.iter().find_map(|event| match event {
+        i.events.iter().find_map(|event| match event {
             egui::Event::Cut => Some(ShortcutCommand::Cut),
             egui::Event::Copy => Some(ShortcutCommand::Copy),
             egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some(ShortcutCommand::Paste),
@@ -443,24 +444,28 @@ impl PaintApp {
                 repeat,
                 modifiers,
                 ..
-            } if !modifiers.alt => chord_command(modifiers.command, modifiers.shift, *key)
-                .filter(|&cmd| !(*repeat && cmd == ShortcutCommand::OpenOmniBar)),
+            } if !modifiers.alt => {
+                if let Some(command) = chord_command(modifiers.command, modifiers.shift, *key)
+                    .filter(|&cmd| !(*repeat && cmd == ShortcutCommand::OpenOmniBar))
+                {
+                    return Some(command);
+                }
+                if !modifiers.command {
+                    if *key == CONFIRM_CHORD.key && !*repeat {
+                        // A held Enter that ran an Omni Bar command must not also commit.
+                        return Some(ShortcutCommand::ConfirmSelection);
+                    }
+                    if *key == DECREASE_BRUSH_CHORD.key {
+                        return Some(ShortcutCommand::DecreaseBrushSize);
+                    }
+                    if *key == INCREASE_BRUSH_CHORD.key {
+                        return Some(ShortcutCommand::IncreaseBrushSize);
+                    }
+                }
+                None
+            }
             _ => None,
-        }) {
-            return Some(command);
-        }
-        if i.modifiers.command || i.modifiers.alt {
-            None
-        } else if Self::fresh_enter_pressed(i) {
-            // A held Enter that ran an Omni Bar command must not also commit.
-            Some(ShortcutCommand::ConfirmSelection)
-        } else if i.key_pressed(egui::Key::OpenBracket) {
-            Some(ShortcutCommand::DecreaseBrushSize)
-        } else if i.key_pressed(egui::Key::CloseBracket) {
-            Some(ShortcutCommand::IncreaseBrushSize)
-        } else {
-            None
-        }
+        })
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -477,23 +482,43 @@ impl PaintApp {
         if let Some(command) = cmd {
             let modal_was_open = self.state.modal != ActiveModal::None;
             self.dispatch_shortcut(command);
-            // Strip the Escape that dismissed a modal so uncovered widgets (such
-            // as Place Text) do not see the already-consumed key press.
+            // Discard keyboard input up through the Escape that dismissed a modal
+            // so earlier events (and Escape itself) never reach uncovered widgets.
             if modal_was_open
                 && command == ShortcutCommand::CancelOrCloseModal
                 && self.state.modal == ActiveModal::None
             {
                 ctx.input_mut(|i| {
-                    i.events.retain(|event| {
-                        !matches!(
+                    let cancel_pos = i.events.iter().position(|event| {
+                        matches!(
                             event,
                             egui::Event::Key {
-                                key: egui::Key::Escape,
+                                key,
                                 pressed: true,
+                                repeat: false,
                                 ..
-                            }
+                            } if *key == CANCEL_CHORD.key
                         )
                     });
+                    if let Some(pos) = cancel_pos {
+                        let mut idx = 0;
+                        i.events.retain(|event| {
+                            let cur = idx;
+                            idx += 1;
+                            if cur > pos {
+                                return true;
+                            }
+                            !matches!(
+                                event,
+                                egui::Event::Key { pressed: true, .. }
+                                    | egui::Event::Text(_)
+                                    | egui::Event::Copy
+                                    | egui::Event::Cut
+                                    | egui::Event::Paste(_)
+                                    | egui::Event::PasteImage(_)
+                            )
+                        });
+                    }
                 });
             }
         }
@@ -786,7 +811,7 @@ impl PaintApp {
                 ui.close();
             }
             ui.separator();
-            if ui.button("Command Palette... (Ctrl+K)").clicked() {
+            if ui.button(omni_bar_menu_text()).clicked() {
                 self.state.open_omni_bar();
                 ui.close();
             }
