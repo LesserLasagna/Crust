@@ -687,6 +687,83 @@ fn canvas_place_off_canvas_returns_nonzero_and_leaves_target_unchanged() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn select_copy_and_paste_dispatch_live_routes_and_reject_headless() {
+    let ok_body = serde_json::to_vec(&serde_json::json!({
+        "ok": true,
+        "message": "ok",
+        "state": {}
+    }))
+    .unwrap();
+    let (url, log, handle) = spawn_mock_api(2, "200 OK", "application/json", ok_body);
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let copy_code = run(
+        &[
+            "--url".to_owned(),
+            url.clone(),
+            "--token".to_owned(),
+            "tok-189".to_owned(),
+            "--json".to_owned(),
+            "select".to_owned(),
+            "copy".to_owned(),
+        ],
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(copy_code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+
+    out.clear();
+    err.clear();
+    let paste_code = run(
+        &[
+            "--url".to_owned(),
+            url,
+            "--token".to_owned(),
+            "tok-189".to_owned(),
+            "--json".to_owned(),
+            "select".to_owned(),
+            "paste".to_owned(),
+            "--at".to_owned(),
+            "4,5".to_owned(),
+        ],
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(paste_code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    handle.join().unwrap();
+
+    let calls = log.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].method, "POST");
+    assert_eq!(calls[0].path, "/v1/selection/copy");
+    assert_eq!(calls[0].auth.as_deref(), Some("Bearer tok-189"));
+    assert_eq!(calls[1].method, "POST");
+    assert_eq!(calls[1].path, "/v1/selection/paste");
+    assert_eq!(calls[1].auth.as_deref(), Some("Bearer tok-189"));
+    let paste_body: Value = serde_json::from_str(&calls[1].body).unwrap();
+    drop(calls);
+    assert_eq!(paste_body, serde_json::json!({"at": {"x": 4, "y": 5}}));
+
+    // Headless mode refuses clipboard-dependent select copy / select paste cleanly
+    for sub in ["copy", "paste"] {
+        out.clear();
+        err.clear();
+        let code = run(
+            &[
+                "--file".to_owned(),
+                "unused.png".to_owned(),
+                "select".to_owned(),
+                sub.to_owned(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+    }
+}
+
 #[cfg(unix)]
 mod discovery_trust {
     use std::fs;

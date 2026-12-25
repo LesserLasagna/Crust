@@ -1358,3 +1358,45 @@ fn view_menu_click_over_empty_viewport_does_not_commit_floating_placed_image() {
 
     let _ = std::fs::remove_file(&overlay_path);
 }
+
+#[test]
+fn edit_menu_and_omni_bar_paste_after_copy_flow() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.run();
+
+    // Paint a pixel on the canvas so Copy has non-blank content and canvas is dirty.
+    harness.key_press(Key::B);
+    harness.run();
+    click_canvas(&mut harness);
+
+    // Copy via Edit -> Copy.
+    harness.get_by_label("Edit").click();
+    harness.run();
+    harness.get_by_label("Copy (Ctrl+C)").click();
+    harness.run();
+    harness.get_by_label("Copied canvas");
+
+    // Paste via Edit -> Paste.
+    harness.get_by_label("Edit").click();
+    harness.run();
+    harness.get_by_label("Paste (Ctrl+V)").click();
+    harness.run();
+    harness.get_by_label("Pasted selection");
+
+    // Commit with Enter -> single "Paste" history entry.
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_label("History 3: Paste");
+
+    // Paste via Omni Bar (Ctrl+K -> "Paste" -> Enter).
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run();
+    harness.event(Event::Text("Edit: Paste".to_owned()));
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_label("Pasted selection");
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_label("History 4: Paste");
+}
