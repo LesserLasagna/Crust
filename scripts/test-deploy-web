@@ -101,7 +101,9 @@ case "$url" in
           "content-security-policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' blob: data:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; upgrade-insecure-requests" \
           'referrer-policy: no-referrer' \
           'x-content-type-options: nosniff' \
-          'permissions-policy: camera=(), microphone=(), geolocation=()' \
+          'cross-origin-opener-policy: same-origin' \
+          'cross-origin-resource-policy: same-origin' \
+          'permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()' \
           '' >"$hdr_file"
       fi
     fi
@@ -113,6 +115,7 @@ chmod +x "$bin/cf" "$bin/gh" "$bin/curl"
 
 cp "$top/web/index.html" "$bin/mock_index.html"
 
+sample_sha=60664330123456789abcdef0123456789abcdef0
 sample_bundle="$tmpdir/sample_bundle"
 mkdir -p "$sample_bundle"
 cp "$top/web/index.html" "$sample_bundle/index.html"
@@ -120,7 +123,7 @@ cp "$top/web/favicon.ico" "$sample_bundle/favicon.ico"
 cp "$top/web/boot.js" "$sample_bundle/boot.js"
 printf 'export default async function init() {}\n' >"$sample_bundle/crust_app.js"
 printf '\000asm\001\000\000\000' >"$sample_bundle/crust_app_bg.wasm"
-printf '{"tag":"v0.1.0-main.4.g6066433","version":"0.1.0-main.4.g6066433","sha":"6066433"}\n' >"$sample_bundle/version.json"
+printf '{"tag":"v0.1.0-main.4.g6066433","version":"0.1.0-main.4.g6066433","sha":"%s"}\n' "$sample_sha" >"$sample_bundle/version.json"
 cp "$sample_bundle/version.json" "$bin/mock_version.json"
 
 mkdir -p "$bin/release_assets"
@@ -153,11 +156,53 @@ if grep -qiE 'https?://' "$top/web/index.html" "$top/web/boot.js"; then
   printf 'unexpected external URL in web/index.html or web/boot.js\n' >&2
   exit 1
 fi
+grep -q 'crust-web-staging' "$top/web/cloudflare.config.ts"
+grep -q 'crust-web' "$top/web/cloudflare.config.ts"
 grep -q 'crust.run' "$top/web/cloudflare.config.ts"
 grep -q 'crust.lesserlasagna.com' "$top/web/cloudflare.config.ts"
 if grep -qE '\b(entrypoint|kv_namespaces|r2_buckets|d1_databases)\b' "$top/web/cloudflare.config.ts"; then
   printf 'unexpected server persistence binding in web/cloudflare.config.ts\n' >&2
   exit 1
+fi
+if command -v node >/dev/null 2>&1; then
+  node_major=$(node -p 'Number(process.versions.node.split(".")[0])')
+  node_minor=$(node -p 'Number(process.versions.node.split(".")[1])')
+  if [ "$node_major" -gt 22 ] || { [ "$node_major" -eq 22 ] && [ "$node_minor" -ge 18 ]; }; then
+    node --input-type=module - "$top/web/cloudflare.config.ts" <<'NODE'
+import { pathToFileURL } from "node:url";
+
+const configUrl = pathToFileURL(process.argv[2]).href;
+const { default: loadConfig } = await import(configUrl);
+if (typeof loadConfig !== "function") {
+  throw new Error("cloudflare.config.ts default export must be a function");
+}
+const staging = loadConfig({ mode: "staging" });
+if (
+  staging?.worker?.name !== "crust-web-staging" ||
+  JSON.stringify(staging?.worker?.domains) !== JSON.stringify(["crust.lesserlasagna.com"])
+) {
+  throw new Error(`Unexpected staging config: ${JSON.stringify(staging)}`);
+}
+const prod = loadConfig({ mode: "production" });
+if (
+  prod?.worker?.name !== "crust-web" ||
+  JSON.stringify(prod?.worker?.domains) !== JSON.stringify(["crust.run"])
+) {
+  throw new Error(`Unexpected production config: ${JSON.stringify(prod)}`);
+}
+let threw = false;
+try {
+  loadConfig({ mode: "bogus" });
+} catch {
+  threw = true;
+}
+if (!threw) {
+  throw new Error("Expected cloudflare.config.ts to reject unknown mode");
+}
+NODE
+  else
+    printf 'skip: cloudflare.config.ts runtime import requires Node >= 22.18 (got %s.%s)\n' "$node_major" "$node_minor"
+  fi
 fi
 grep -qF "[target.'cfg(not(target_arch = \"wasm32\"))'.dependencies]" "$top/crates/crust-app/Cargo.toml"
 printf 'ok: config, security headers, and zero-knowledge invariants\n'
@@ -193,6 +238,8 @@ CLOUDFLARE_API_TOKEN=secret-token-value \
 [ "$(cat "$bin/cf.count")" = 1 ]
 [ "$(cat "$bin/cf.1.cwd")" = "$top/web" ]
 grep -qx 'deploy' "$bin/cf.1.args"
+grep -qx -- '--mode' "$bin/cf.1.args"
+grep -qx 'production' "$bin/cf.1.args"
 grep -qx -- '--tag' "$bin/cf.1.args"
 grep -qx 'v0.1.0-main.4.g6066433' "$bin/cf.1.args"
 grep -qx '_headers' "$bin/cf.1.bundle"
@@ -396,5 +443,280 @@ if grep -qx 'https://crust.run/version.json' "$bin/curl.urls"; then
   exit 1
 fi
 printf 'ok: legacy rollback archive requires and honors --allow-legacy-manifest\n'
+
+# 17. --env staging targets crust-web-staging mode and crust.lesserlasagna.com smoke URL; --env rejects unknown values.
+reset_stubs
+tar -C "$sample_bundle" -czf "$bin/release_assets/crust-web-wasm.tar.gz" .
+(cd "$bin/release_assets" && sha256sum crust-web-wasm.tar.gz >SHA256SUMS)
+CLOUDFLARE_API_TOKEN=secret-token-value \
+  SMOKE_RETRY_DELAY=0 \
+  PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --env staging --release v0.1.0-main.4.g6066433
+[ "$(cat "$bin/cf.count")" = 1 ]
+grep -qx -- '--mode' "$bin/cf.1.args"
+grep -qx 'staging' "$bin/cf.1.args"
+grep -qx 'http://crust.lesserlasagna.com/' "$bin/curl.urls"
+grep -qx 'https://crust.lesserlasagna.com/version.json' "$bin/curl.urls"
+
+reset_stubs
+if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --env bogus --dir "$sample_bundle" 2>/dev/null; then
+  printf 'expected rejection for unknown --env value\n' >&2
+  exit 1
+fi
+[ ! -f "$bin/cf.count" ]
+printf 'ok: --env staging/prod mode selection and validation\n'
+
+# 18. scripts/e2e-wasm-smoke.mjs and scripts/lib/web-edge-policy.mjs checks (when node is available).
+if command -v node >/dev/null 2>&1; then
+  node --check "$top/scripts/e2e-wasm-smoke.mjs"
+  node --check "$top/scripts/lib/web-edge-policy.mjs"
+  node "$top/scripts/e2e-wasm-smoke.mjs" --help >/dev/null
+  if node "$top/scripts/e2e-wasm-smoke.mjs" --url http://crust.lesserlasagna.com 2>/dev/null; then
+    printf 'expected e2e-wasm-smoke.mjs to reject non-HTTPS --url\n' >&2
+    exit 1
+  fi
+  if node "$top/scripts/e2e-wasm-smoke.mjs" --url https://crust.lesserlasagna.com "$sample_bundle" 2>/dev/null; then
+    printf 'expected e2e-wasm-smoke.mjs to reject --url combined with BUNDLE_DIR\n' >&2
+    exit 1
+  fi
+
+  # 19. --write-archive-sha256, --write-asset-digests, --write-smoke-url, --expect-archive-sha256, and --expect-sha.
+  if EXPECTED_RELEASE_SHA=6066433 node "$top/scripts/e2e-wasm-smoke.mjs" --url https://crust.lesserlasagna.com 2>/dev/null; then
+    printf 'expected e2e-wasm-smoke.mjs to reject abbreviated EXPECTED_RELEASE_SHA\n' >&2
+    exit 1
+  fi
+
+  reset_stubs
+  archive_sha_out="$tmpdir/archive.sha256"
+  asset_digests_out="$tmpdir/asset.digests.json"
+  smoke_url_out="$tmpdir/smoke.url"
+  CLOUDFLARE_API_TOKEN=secret-token-value \
+    SMOKE_RETRY_DELAY=0 \
+    PATH="$bin:$PATH" \
+    "$top/scripts/deploy-web" --env staging --release v0.1.0-main.4.g6066433 \
+    --expect-sha "$sample_sha" \
+    --write-archive-sha256 "$archive_sha_out" \
+    --write-asset-digests "$asset_digests_out" \
+    --write-smoke-url "$smoke_url_out"
+  pinned_digest=$(cat "$archive_sha_out")
+  [ "$(cat "$smoke_url_out")" = "https://crust.lesserlasagna.com" ]
+  [ -n "$pinned_digest" ]
+  jq -e 'keys | sort == ["/", "/boot.js", "/crust_app.js", "/crust_app_bg.wasm", "/version.json"]' "$asset_digests_out" >/dev/null
+  jq -e 'all(.[]; type == "string" and test("^[0-9a-f]{64}$"))' "$asset_digests_out" >/dev/null
+
+  # Matching archive digest and full SHA succeed on promotion.
+  reset_stubs
+  CLOUDFLARE_API_TOKEN=secret-token-value \
+    SMOKE_RETRY_DELAY=0 \
+    PATH="$bin:$PATH" \
+    "$top/scripts/deploy-web" --env prod --release v0.1.0-main.4.g6066433 \
+    --expect-sha "$sample_sha" \
+    --expect-archive-sha256 "$pinned_digest"
+
+  # Abbreviated --expect-sha is rejected even when version.json matches the abbreviation.
+  reset_stubs
+  short_bundle="$tmpdir/short_bundle"
+  cp -R "$sample_bundle" "$short_bundle"
+  printf '{"tag":"v0.1.0-main.4.g6066433","version":"0.1.0-main.4.g6066433","sha":"6066433"}\n' >"$short_bundle/version.json"
+  if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
+    "$top/scripts/deploy-web" --env staging --dir "$short_bundle" --expect-sha 6066433 2>/dev/null; then
+    printf 'expected rejection for abbreviated --expect-sha 6066433\n' >&2
+    exit 1
+  fi
+  [ ! -f "$bin/cf.count" ]
+
+  # Empty --expect-sha or --expect-archive-sha256 is rejected before calling cf.
+  reset_stubs
+  for bad_flag in --expect-sha --expect-archive-sha256; do
+    if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
+      "$top/scripts/deploy-web" --env staging --release v0.1.0-main.4.g6066433 "$bad_flag" "" 2>/dev/null; then
+      printf 'expected rejection for empty %s value\n' "$bad_flag" >&2
+      exit 1
+    fi
+    [ ! -f "$bin/cf.count" ]
+  done
+
+  # Prefix-only or wrong --expect-sha is rejected before calling cf.
+  reset_stubs
+  for bad_sha in 6066 0000000 0000000000000000000000000000000000000000; do
+    if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
+      "$top/scripts/deploy-web" --env staging --release v0.1.0-main.4.g6066433 --expect-sha "$bad_sha" 2>/dev/null; then
+      printf 'expected rejection for mismatched/prefix --expect-sha: %s\n' "$bad_sha" >&2
+      exit 1
+    fi
+    [ ! -f "$bin/cf.count" ]
+  done
+
+  # Clobbered archive + matching updated SHA256SUMS is still rejected by --expect-archive-sha256.
+  reset_stubs
+  clobbered_bundle="$tmpdir/clobbered_bundle"
+  cp -R "$sample_bundle" "$clobbered_bundle"
+  printf 'export default async function init() { /* tampered */ }\n' >"$clobbered_bundle/crust_app.js"
+  tar -C "$clobbered_bundle" -czf "$bin/release_assets/crust-web-wasm.tar.gz" .
+  (cd "$bin/release_assets" && sha256sum crust-web-wasm.tar.gz >SHA256SUMS)
+  if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
+    "$top/scripts/deploy-web" --env prod --release v0.1.0-main.4.g6066433 \
+    --expect-archive-sha256 "$pinned_digest" 2>/dev/null; then
+    printf 'expected rejection when release archive digest differs from staging digest\n' >&2
+    exit 1
+  fi
+  [ ! -f "$bin/cf.count" ]
+  printf 'ok: archive digest pinning and exact commit SHA checks\n'
+
+  # 20. Strict edge policy validator rejects weakened headers, Set-Cookie, and application/wasmfoo.
+  node --input-type=module - "$top/scripts/lib/web-edge-policy.mjs" <<'NODE'
+import http from "node:http";
+import { pathToFileURL } from "node:url";
+
+const { probeHttpRedirect, validateRedirect, validateSecurityHeaders, validateWasmMime } =
+  await import(pathToFileURL(process.argv[2]).href);
+
+const validHeaders = {
+  "strict-transport-security": "max-age=15552000; includeSubDomains",
+  "content-security-policy":
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' blob: data:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; upgrade-insecure-requests",
+  "referrer-policy": "no-referrer",
+  "x-content-type-options": "nosniff",
+  "cross-origin-opener-policy": "same-origin",
+  "cross-origin-resource-policy": "same-origin",
+  "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()",
+};
+
+validateRedirect(301, "https://crust.run/", "https://crust.run");
+validateRedirect(301, "https://crust.run/releases/stable,web/", "https://crust.run");
+validateSecurityHeaders(validHeaders);
+validateWasmMime("application/wasm");
+validateWasmMime("application/wasm; charset=utf-8");
+
+const mustFail = [
+  () => validateRedirect(301, "https://[invalid/", "https://crust.run"),
+  () => validateRedirect(301, ["https://crust.run/", "https://crust.run/other"], "https://crust.run"),
+  () => validateRedirect(301, "https://crust.run/, https://crust.run/other", "https://crust.run"),
+  () => validateRedirect(301, "https://crust.run/", "https://crust.lesserlasagna.com"),
+  () => validateWasmMime("application/wasmfoo"),
+  () => validateSecurityHeaders({ ...validHeaders, "strict-transport-security": "max-age=0; includeSubDomains" }),
+  () =>
+    validateSecurityHeaders({
+      ...validHeaders,
+      "strict-transport-security": "max-age=31536000; includeSubDomains=disabled",
+    }),
+  () =>
+    validateSecurityHeaders({
+      ...validHeaders,
+      "strict-transport-security": "max-age=31536000; max-age=0; includeSubDomains",
+    }),
+  () => validateSecurityHeaders({ ...validHeaders, "cross-origin-opener-policy": "same-origin-allow-popups" }),
+  () => validateSecurityHeaders({ ...validHeaders, "set-cookie": "a=b" }),
+  () => validateSecurityHeaders({ ...validHeaders, "set-cookie": "" }),
+  () =>
+    validateSecurityHeaders({
+      ...validHeaders,
+      "strict-transport-security": ["preload", "preload; max-age=15552000; includeSubDomains"],
+    }),
+  () =>
+    validateSecurityHeaders({
+      ...validHeaders,
+      "strict-transport-security": "preload, preload; max-age=15552000; includeSubDomains",
+    }),
+  () =>
+    validateSecurityHeaders({
+      ...validHeaders,
+      "content-security-policy": validHeaders["content-security-policy"].replace(
+        "connect-src 'self'",
+        "connect-src 'self' https://evil.example",
+      ),
+    }),
+  () => validateSecurityHeaders({ ...validHeaders, "permissions-policy": "camera=()" }),
+];
+for (const fn of mustFail) {
+  let threw = false;
+  try {
+    fn();
+  } catch {
+    threw = true;
+  }
+  if (!threw) {
+    throw new Error("Expected strict edge policy validator to reject weakened input");
+  }
+}
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/dup-empty") {
+    res.writeHead(301, [
+      ["Location", "https://crust.run/"],
+      ["Location", ""],
+    ]);
+  } else if (req.url === "/comma") {
+    res.writeHead(301, [["Location", "https://crust.run/releases/stable,web/"]]);
+  } else if (req.url === "/empty-cookie") {
+    res.writeHead(301, [
+      ["Location", "https://crust.run/"],
+      ["Set-Cookie", ""],
+    ]);
+  }
+  res.end();
+});
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+try {
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const dup = await probeHttpRedirect(`${base}/dup-empty`, 5000);
+  if (dup.locations.length !== 2) {
+    throw new Error(`Expected 2 Location headers, got ${dup.locations.length}`);
+  }
+  let dupThrew = false;
+  try {
+    validateRedirect(dup.status, dup.locations, "https://crust.run");
+  } catch {
+    dupThrew = true;
+  }
+  if (!dupThrew) {
+    throw new Error("Expected duplicate Location (valid + empty) to be rejected");
+  }
+  const comma = await probeHttpRedirect(`${base}/comma`, 5000);
+  validateRedirect(comma.status, comma.locations, "https://crust.run");
+  const cookie = await probeHttpRedirect(`${base}/empty-cookie`, 5000);
+  if (!cookie.hasSetCookie) {
+    throw new Error("Expected empty Set-Cookie header to be detected");
+  }
+} finally {
+  server.close();
+}
+NODE
+  printf 'ok: e2e-wasm-smoke.mjs syntax, CLI, and strict edge policy validation\n'
+fi
+
+# 21. resolve-release-sha peels nested annotated tags and rejects non-commit targets.
+cat >"$tmpdir/gh-tag-stub" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$2" in
+  */git/ref/tags/v-nested)
+    printf '{"object":{"type":"tag","sha":"1111111111111111111111111111111111111111"}}\n'
+    ;;
+  */git/tags/1111111111111111111111111111111111111111)
+    printf '{"object":{"type":"tag","sha":"2222222222222222222222222222222222222222"}}\n'
+    ;;
+  */git/tags/2222222222222222222222222222222222222222)
+    printf '{"object":{"type":"commit","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}\n'
+    ;;
+  */git/ref/tags/v-tree)
+    printf '{"object":{"type":"tree","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}\n'
+    ;;
+  *)
+    printf 'unexpected gh api path: %s\n' "$2" >&2
+    exit 1
+    ;;
+esac
+STUB
+chmod +x "$tmpdir/gh-tag-stub"
+resolved=$(GH_BIN="$tmpdir/gh-tag-stub" "$top/scripts/resolve-release-sha" v-nested)
+[ "$resolved" = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ]
+if GH_BIN="$tmpdir/gh-tag-stub" "$top/scripts/resolve-release-sha" v-tree 2>/dev/null; then
+  printf 'expected resolve-release-sha to reject non-commit tag target\n' >&2
+  exit 1
+fi
+printf 'ok: resolve-release-sha peels nested annotated tags and rejects non-commit targets\n'
 
 printf 'test-deploy-web: all passed\n'

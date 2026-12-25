@@ -362,7 +362,7 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: WebAssembly update check honors strict zero-network privacy
 - GIVEN `crust-app` compiled for `wasm32-unknown-unknown`
 - WHEN the user selects `Help -> Check for Updates...`
-- THEN zero HTTP requests are initiated (`UpdateCheckState::WebManaged`), preserving `connect-src 'self'` and any deferred document action (`pending_after_save` / `pending_dropped_file`) on open and close (matching `About` and `OmniBar`), and the modal informs the user that `https://crust.lesserlasagna.com` updates automatically on reload with a link to GitHub Releases
+- THEN zero HTTP requests are initiated (`UpdateCheckState::WebManaged`), preserving `connect-src 'self'` and any deferred document action (`pending_after_save` / `pending_dropped_file`) on open and close (matching `About` and `OmniBar`), and the modal informs the user that Crust Web updates automatically on reload with a link to GitHub Releases
 
 ### Requirement: Interactive Canvas Resize Handles and Preview
 `crust-app` SHALL render right, bottom, and bottom-right resize handles outside the canvas border (inert behind modals) with directional cursors, a non-mutating dashed outline preview, and live `WxH → PWxPH` status-bar dimensions while dragging, clamping to `1..=16384`. Releasing commits a single undoable `Crop / Extend` resize within `width * height * 4 <= 64 MiB` (ignoring no-ops and rejecting over-budget sizes); `Escape` cancels cleanly.
