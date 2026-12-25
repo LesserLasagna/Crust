@@ -180,7 +180,14 @@ pub(super) fn compact_labeled_chip_button(
     a11y_label: &str,
     tooltip: &str,
 ) -> egui::Response {
-    let (rect, resp, fg) = allocate_styled_tile(ui, size, tile_mode_from_enabled(enabled));
+    let mode = if !enabled {
+        TileMode::Disabled
+    } else if selected == Some(true) {
+        TileMode::Selected
+    } else {
+        TileMode::Normal
+    };
+    let (rect, resp, fg) = allocate_styled_tile(ui, size, mode);
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -538,17 +545,27 @@ impl PaintApp {
 
     fn render_brush_section(&mut self, ui: &mut egui::Ui) {
         let size_badge = format!("{} px", self.state.style.size);
-        let label = section_header_row(ui, "BRUSH", &size_badge);
+        let label = section_header_row(ui, "STROKE", &size_badge);
         ui.add_space(3.0);
 
         let mut size = self.state.style.size;
-        if ui
-            .add(egui::Slider::new(&mut size, MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE).suffix(" px"))
-            .labelled_by(label)
-            .changed()
-        {
-            self.state.set_brush_size(size);
-        }
+        ui.scope(|ui| {
+            let visuals = &mut ui.style_mut().visuals;
+            visuals.widgets.inactive.bg_fill = theme::VIEWPORT;
+            visuals.widgets.inactive.weak_bg_fill = theme::VIEWPORT;
+            visuals.slider_trailing_fill = true;
+            if ui
+                .add(
+                    egui::Slider::new(&mut size, MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE)
+                        .suffix(" px")
+                        .trailing_fill(true),
+                )
+                .labelled_by(label)
+                .changed()
+            {
+                self.state.set_brush_size(size);
+            }
+        });
 
         ui.add_space(2.0);
         ui.horizontal(|ui| {
@@ -635,6 +652,8 @@ impl PaintApp {
 
         ui.add_space(4.0);
         egui::Grid::new("palette_16")
+            .min_col_width(0.0)
+            .min_row_height(0.0)
             .spacing([2.0, 2.0])
             .show(ui, |ui| {
                 for (idx, color) in PALETTE_16.iter().copied().enumerate() {
@@ -774,5 +793,194 @@ impl PaintApp {
                 .truncate(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crust_core::{PALETTE_16, Tool};
+    use eframe::egui;
+
+    use crate::app::{PaintApp, to_color32};
+    use crate::state::{ActiveModal, tool_label};
+    use crate::theme;
+
+    fn render(ctx: &egui::Context, app: &mut PaintApp) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1024.0, 768.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.render_ui(ui));
+        out.textures_delta.clear();
+        out
+    }
+
+    fn find_text(
+        shapes: &[egui::epaint::ClippedShape],
+        label: &str,
+    ) -> (egui::Pos2, egui::Color32) {
+        shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some((
+                    egui::Rect::from_min_size(text.pos, text.galley.size()).center(),
+                    text.fallback_color,
+                )),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected text '{label}'"))
+    }
+
+    #[test]
+    fn palette_16_renders_all_swatches_in_8x2_grid_inside_sidebar() {
+        let ctx = egui::Context::default();
+        theme::apply_forge_theme(&ctx);
+        let mut app = PaintApp::new();
+        let out = render(&ctx, &mut app);
+
+        let swatches: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if (rect.rect.width() - 18.0).abs() < 0.01
+                        && (rect.rect.height() - 18.0).abs() < 0.01
+                        && rect.fill != egui::Color32::TRANSPARENT =>
+                {
+                    Some((rect.rect, rect.fill, clipped.clip_rect))
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(swatches.len(), PALETTE_16.len());
+        for (rect, _, clip) in &swatches {
+            assert!(
+                rect.left() >= 0.0 && rect.right() <= 176.0,
+                "swatch {rect:?} escaped 176pt sidebar"
+            );
+            assert!(
+                clip.contains_rect(*rect),
+                "swatch {rect:?} clipped by {clip:?}"
+            );
+        }
+
+        let unique_coords = |get: fn(&egui::Rect) -> f32| {
+            let mut vals: Vec<f32> = swatches.iter().map(|(r, _, _)| get(r)).collect();
+            vals.sort_by(f32::total_cmp);
+            vals.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+            vals
+        };
+        assert_eq!(unique_coords(egui::Rect::left).len(), 8);
+        assert_eq!(unique_coords(egui::Rect::top).len(), 2);
+
+        for color in PALETTE_16 {
+            let expected = to_color32(color);
+            assert!(
+                swatches.iter().any(|(_, fill, _)| *fill == expected),
+                "missing palette color {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stroke_slider_rail_contrasts_with_panel_and_header_uses_stroke() {
+        let ctx = egui::Context::default();
+        theme::apply_forge_theme(&ctx);
+        let mut app = PaintApp::new();
+        app.state.set_brush_size(32);
+        let out = render(&ctx, &mut app);
+
+        let has_stroke_header = out
+            .shapes
+            .iter()
+            .any(|c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text() == "STROKE"));
+        let has_brush_header = out
+            .shapes
+            .iter()
+            .any(|c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text() == "BRUSH"));
+        assert!(has_stroke_header);
+        assert!(!has_brush_header);
+        assert_eq!(tool_label(Tool::Pencil), "Pencil");
+        assert!(app.state.status_bar_summary().contains("Pencil"));
+
+        let sidebar_bars: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.rect.right() <= 176.0
+                        && rect.rect.height() > 2.0
+                        && rect.rect.height() < 12.0
+                        && rect.fill != egui::Color32::TRANSPARENT =>
+                {
+                    Some((rect.rect, rect.fill))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            sidebar_bars.iter().any(|(r, fill)| r.width() > 40.0
+                && *fill == theme::VIEWPORT
+                && *fill != theme::PANEL),
+            "expected recessed VIEWPORT slider rail in sidebar bars: {sidebar_bars:?}"
+        );
+        assert!(
+            sidebar_bars
+                .iter()
+                .any(|(r, fill)| r.width() > 10.0 && *fill == theme::ACCENT_CORAL),
+            "expected ACCENT_CORAL trailing fill in sidebar bars: {sidebar_bars:?}"
+        );
+    }
+
+    #[test]
+    fn timeline_toggle_chip_shows_selected_state_when_open_and_normal_when_closed() {
+        let ctx = egui::Context::default();
+        theme::apply_forge_theme(&ctx);
+        let mut app = PaintApp::new();
+        assert!(app.state.show_history_timeline);
+
+        let chip_fill = |shapes: &[egui::epaint::ClippedShape], center: egui::Pos2| {
+            shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect)
+                        if (rect.rect.width() - 82.0).abs() < 0.01
+                            && (rect.rect.height() - 22.0).abs() < 0.01
+                            && rect.rect.contains(center) =>
+                    {
+                        Some(rect.fill)
+                    }
+                    _ => None,
+                })
+                .expect("timeline toggle chip rect")
+        };
+
+        let open_out = render(&ctx, &mut app);
+        let (open_center, open_fg) = find_text(&open_out.shapes, "Timeline ▾");
+        assert_eq!(
+            chip_fill(&open_out.shapes, open_center),
+            theme::ACCENT_CORAL
+        );
+        assert_eq!(open_fg, theme::VIEWPORT);
+
+        app.state.toggle_history_timeline();
+        let closed_out = render(&ctx, &mut app);
+        let (closed_center, closed_fg) = find_text(&closed_out.shapes, "Timeline ▴");
+        assert_eq!(chip_fill(&closed_out.shapes, closed_center), theme::GROUND);
+        assert_eq!(closed_fg, theme::TEXT);
+
+        app.state.toggle_history_timeline();
+        app.state.modal = ActiveModal::About;
+        let disabled_out = render(&ctx, &mut app);
+        let (disabled_center, disabled_fg) = find_text(&disabled_out.shapes, "Timeline ▾");
+        assert_eq!(
+            chip_fill(&disabled_out.shapes, disabled_center),
+            theme::GROUND
+        );
+        assert_eq!(disabled_fg, theme::BORDER_SUBTLE);
     }
 }
