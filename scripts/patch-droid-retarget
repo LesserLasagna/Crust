@@ -87,7 +87,10 @@ TAG_REPLACEMENT = TAG_ANCHOR.replace(
     1,
 )
 TAG_LIVE_BASE_ANCHOR = "    const comments = await octokit.rest.issues.listComments({"
-TAG_LIVE_BASE_REPLACEMENT = (
+TAG_LIVE_BASE_V15_ANCHOR = (
+    "    for await (const comments of iterateCommentPages((pagination) =>"
+)
+TAG_LIVE_BASE_PREFIX = (
     "    const { data: livePr } = await octokit.rest.pulls.get({\n"
     "      owner,\n"
     "      repo,\n"
@@ -95,13 +98,20 @@ TAG_LIVE_BASE_REPLACEMENT = (
     "    });\n"
     "    const targetBase = livePr.base?.sha;\n"
     "    if (!targetBase || (livePr.head?.sha && livePr.head.sha !== pr.headRefOid)) return false;\n"
-    + TAG_LIVE_BASE_ANCHOR
 )
 TAG_SECURITY_ANCHOR = "        state.securityReviewedHead === pr.headRefOid\n      );"
 TAG_SECURITY_REPLACEMENT = (
     "        state.securityReviewedHead === pr.headRefOid &&\n"
     "        state.securityReviewedBase === targetBase\n"
     "      );"
+)
+TAG_SECURITY_V15_ANCHOR = (
+    "          state.securityReviewedHead === pr.headRefOid\n        );"
+)
+TAG_SECURITY_V15_REPLACEMENT = (
+    "          state.securityReviewedHead === pr.headRefOid &&\n"
+    "          state.securityReviewedBase === targetBase\n"
+    "        );"
 )
 ACTION_ENV_I_ANCHOR = '          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \\'
 ACTION_ENV_I_REPLACEMENT = (
@@ -352,19 +362,33 @@ def apply_patch(checkout_dir):
     tag_count = tag_text.count(TAG_ANCHOR)
     if tag_count != 1:
         raise ValueError(f"expected 1 security-review anchor in {tag}, found {tag_count}")
-    tag_live_count = tag_text.count(TAG_LIVE_BASE_ANCHOR)
-    if tag_live_count != 1:
+    tag_live_v14_count = tag_text.count(TAG_LIVE_BASE_ANCHOR)
+    tag_live_v15_count = tag_text.count(TAG_LIVE_BASE_V15_ANCHOR)
+    if tag_live_v14_count + tag_live_v15_count != 1:
         raise ValueError(
-            f"expected 1 security-review live-base anchor in {tag}, found {tag_live_count}"
+            f"expected 1 security-review live-base anchor in {tag}, found {tag_live_v14_count + tag_live_v15_count}"
         )
-    tag_sec_count = tag_text.count(TAG_SECURITY_ANCHOR)
-    if tag_sec_count != 1:
+    tag_live_anchor = (
+        TAG_LIVE_BASE_ANCHOR if tag_live_v14_count == 1 else TAG_LIVE_BASE_V15_ANCHOR
+    )
+    tag_sec_v14_count = tag_text.count(TAG_SECURITY_ANCHOR)
+    tag_sec_v15_count = tag_text.count(TAG_SECURITY_V15_ANCHOR)
+    if tag_sec_v14_count + tag_sec_v15_count != 1:
         raise ValueError(
-            f"expected 1 security-review base anchor in {tag}, found {tag_sec_count}"
+            f"expected 1 security-review base anchor in {tag}, found {tag_sec_v14_count + tag_sec_v15_count}"
         )
     patched_tag = tag_text.replace(TAG_ANCHOR, TAG_REPLACEMENT, 1)
-    patched_tag = patched_tag.replace(TAG_LIVE_BASE_ANCHOR, TAG_LIVE_BASE_REPLACEMENT, 1)
-    patched_tag = patched_tag.replace(TAG_SECURITY_ANCHOR, TAG_SECURITY_REPLACEMENT, 1)
+    patched_tag = patched_tag.replace(
+        tag_live_anchor, TAG_LIVE_BASE_PREFIX + tag_live_anchor, 1
+    )
+    if tag_sec_v14_count == 1:
+        patched_tag = patched_tag.replace(
+            TAG_SECURITY_ANCHOR, TAG_SECURITY_REPLACEMENT, 1
+        )
+    else:
+        patched_tag = patched_tag.replace(
+            TAG_SECURITY_V15_ANCHOR, TAG_SECURITY_V15_REPLACEMENT, 1
+        )
 
     action_text = action.read_text(encoding="utf-8")
     if ACTION_ENV_I_REPLACEMENT in action_text or ACTION_ENV_MAP_REPLACEMENT in action_text:

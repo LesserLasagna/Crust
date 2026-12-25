@@ -35,3 +35,7 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+    # All Factory-AI/droid-action pins must move together (see docs/code-review.md)
+    # so the retarget compatibility patch and upstream checks stay in sync.
+    ignore:
+      - dependency-name: "Factory-AI/droid-action"

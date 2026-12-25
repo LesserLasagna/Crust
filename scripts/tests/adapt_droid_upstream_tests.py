@@ -46,6 +46,15 @@ REVIEW_FLOW_REST_REPLACEMENT = (
     "          listComments: () =>\n"
     "            Promise.resolve({"
 )
+REVIEW_FLOW_PULLS_V15_ANCHOR = (
+    "        pulls: { listReviews: async () => ({ data: [] }) },"
+)
+REVIEW_FLOW_PULLS_V15_REPLACEMENT = (
+    "        pulls: {\n"
+    "          listReviews: async () => ({ data: [] }),\n"
+    f"          get: async () => ({{ data: {{ base: {{ sha: {TEST_BASE} }}, head: {{ sha: HEAD }} }} }}),\n"
+    "        },"
+)
 
 
 def _replace_once(path, text, anchor, replacement, label):
@@ -83,13 +92,20 @@ def adapt_tests(checkout_dir):
         SECURITY_RECEIPT_REPLACEMENT,
         "review-flow security receipt",
     )
-    review_flow_text = _replace_once(
-        review_flow,
-        review_flow_text,
-        REVIEW_FLOW_REST_ANCHOR,
-        REVIEW_FLOW_REST_REPLACEMENT,
-        "review-flow octokit rest",
-    )
+    v14_count = review_flow_text.count(REVIEW_FLOW_REST_ANCHOR)
+    v15_count = review_flow_text.count(REVIEW_FLOW_PULLS_V15_ANCHOR)
+    if v14_count + v15_count != 1:
+        raise ValueError(
+            f"expected 1 review-flow octokit rest anchor in {review_flow}, found {v14_count + v15_count}"
+        )
+    if v14_count == 1:
+        review_flow_text = review_flow_text.replace(
+            REVIEW_FLOW_REST_ANCHOR, REVIEW_FLOW_REST_REPLACEMENT, 1
+        )
+    else:
+        review_flow_text = review_flow_text.replace(
+            REVIEW_FLOW_PULLS_V15_ANCHOR, REVIEW_FLOW_PULLS_V15_REPLACEMENT, 1
+        )
 
     dispatch.write_text(dispatch_text, encoding="utf-8")
     review_flow.write_text(review_flow_text, encoding="utf-8")

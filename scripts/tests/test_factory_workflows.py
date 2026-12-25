@@ -397,6 +397,88 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
             self.assertIn("SECURITY_REVIEW_ENABLED: ${{ steps.prepare.outputs.run_security_review }}", action.read_text())
 
+    def requires_retarget_patch_to_support_v14_and_v15_anchors(self):
+        script = str(ROOT / "scripts/patch-droid-retarget")
+        loader = SourceFileLoader("patch_droid_retarget_versions", script)
+        spec = spec_from_loader(loader.name, loader)
+        module = module_from_spec(spec)
+        loader.exec_module(module)
+
+        def write_fixture(root, tag_snippet, security_indent="        "):
+            markers = root / "src/core/review/markers/index.ts"
+            markers.parent.mkdir(parents=True, exist_ok=True)
+            markers.write_text(
+                "type ReviewState = {\n"
+                "  securityReviewedHead?: string;\n"
+                "};\n"
+                '    ...(typeof value.securityReviewedHead === "string" &&\n'
+                "    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value.securityReviewedHead)\n"
+                "      ? { securityReviewedHead: value.securityReviewedHead }\n"
+                "      : {}),\n"
+            )
+            lifecycle = root / "src/github/operations/review-lifecycle.ts"
+            lifecycle.parent.mkdir(parents=True, exist_ok=True)
+            lifecycle.write_text(
+                "function review() {\n"
+                "  const plan = planIncrementalReview({\n"
+                "    full: options.full,\n"
+                "  });\n"
+                "  run({ full: options.full, });\n"
+                "  if (\n"
+                "    !failed &&\n"
+                "    !run.superseded &&\n"
+                "    run.securityOnly\n"
+                "  )\n"
+                "    run.state.securityReviewedHead = run.head;\n"
+                "}\n"
+            )
+            close_indent = security_indent[:-2]
+            tag = root / "src/tag/index.ts"
+            tag.parent.mkdir(parents=True, exist_ok=True)
+            tag.write_text(
+                "async function shouldSkip(context: any): Promise<boolean> {\n"
+                "  const { owner, repo } = context.repository;\n"
+                f"{tag_snippet}"
+                "  return (\n"
+                "        Boolean(owner && repo && comments) &&\n"
+                f"{security_indent}state.securityReviewedHead === pr.headRefOid\n"
+                f"{close_indent});\n"
+                "}\n"
+            )
+            (root / "action.yml").write_text(
+                '          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \\\n' * 8
+                + "        REVIEW_SECURITY_ONLY: ${{ steps.prepare.outputs.review_security_only }}\n" * 8
+            )
+            return tag
+
+        v14_line = "    const comments = await octokit.rest.issues.listComments({\n"
+        v15_line = "    for await (const comments of iterateCommentPages((pagination) =>\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            v14_dir = Path(tmp) / "v14"
+            v14_tag = write_fixture(v14_dir, v14_line, "        ")
+            module.apply_patch(v14_dir)
+            self.assertIn("octokit.rest.pulls.get", v14_tag.read_text())
+
+            v15_dir = Path(tmp) / "v15"
+            v15_tag = write_fixture(v15_dir, v15_line, "          ")
+            module.apply_patch(v15_dir)
+            self.assertIn("octokit.rest.pulls.get", v15_tag.read_text())
+            self.assertIn("iterateCommentPages", v15_tag.read_text())
+
+            neither_dir = Path(tmp) / "neither"
+            write_fixture(neither_dir, "    const comments = [];\n")
+            with self.assertRaisesRegex(ValueError, "found 0"):
+                module.apply_patch(neither_dir)
+
+            both_dir = Path(tmp) / "both"
+            write_fixture(both_dir, v14_line + v15_line)
+            with self.assertRaisesRegex(ValueError, "found 2"):
+                module.apply_patch(both_dir)
+
+    def requires_dependabot_to_ignore_droid_action(self):
+        dependabot = (ROOT / ".github/dependabot.yml").read_text()
+        self.assertIn('dependency-name: "Factory-AI/droid-action"', dependabot)
+
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(
         FeaturePipelineWorkflowTests(name) for name in dir(FeaturePipelineWorkflowTests)
