@@ -54,6 +54,8 @@ calls = {str(calls_path) if calls_path else ''!r}
 if calls:
     with open(calls, 'a') as stream:
         stream.write('\\n'.join(args) + '\\n--\\n')
+if args[:2] == ['--context', 'default']:
+    args = args[2:]
 mode = (root/'broker-mode').read_text().strip() if (root/'broker-mode').exists() else ''
 if args[:2] == ['image', 'inspect'] and {bool(allow_image_inspect)!r}:
     sys.exit(0)
@@ -401,9 +403,16 @@ sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
 import fake_broker_docker as fb
 root = pathlib.Path({str(self.bin)!r})
 args = sys.argv[1:]
+has_context = args[:2] == ['--context', 'default']
+if has_context:
+    args = args[2:]
 if args[:2] == ['image', 'inspect']:
+    if not has_context:
+        sys.exit(98)
     sys.exit(0)
 if args[:1] == ['compose']:
+    if not has_context or '--env-file' not in args or args[args.index('--env-file') + 1] != '/dev/null':
+        sys.exit(98)
     if 'config' in args and '--images' in args:
         print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
         sys.exit(0)
@@ -510,9 +519,16 @@ sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
 import fake_broker_docker as fb
 root = pathlib.Path({str(self.bin)!r})
 args = sys.argv[1:]
+has_context = args[:2] == ['--context', 'default']
+if has_context:
+    args = args[2:]
 if args[:2] == ['image', 'inspect']:
+    if not has_context:
+        sys.exit(98)
     sys.exit(0)
 if args[:1] == ['compose']:
+    if not has_context or '--env-file' not in args or args[args.index('--env-file') + 1] != '/dev/null':
+        sys.exit(98)
     if 'config' in args and '--images' in args:
         print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
         sys.exit(0)
@@ -731,9 +747,16 @@ sys.exit(99)
 import os, pathlib, sys, time
 root = pathlib.Path({str(self.bin)!r})
 args = sys.argv[1:]
+has_context = args[:2] == ['--context', 'default']
+if has_context:
+    args = args[2:]
 if args[:2] == ['image', 'inspect']:
+    if not has_context:
+        sys.exit(98)
     sys.exit(0)
 if args[:1] == ['compose']:
+    if not has_context or '--env-file' not in args or args[args.index('--env-file') + 1] != '/dev/null':
+        sys.exit(98)
     if 'config' in args and '--images' in args:
         print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
         sys.exit(0)
@@ -806,10 +829,16 @@ sys.exit(99)
 import os, pathlib, sys, time
 root = pathlib.Path({str(self.bin)!r})
 args = sys.argv[1:]
+if args[:2] == ['--context', 'default']:
+    args = args[2:]
+else:
+    sys.exit(98)
 mode = (root / 'rm-mode').read_text().strip() if (root / 'rm-mode').exists() else ''
 if args[:2] == ['image', 'inspect']:
     sys.exit(0)
 if args[:1] == ['compose']:
+    if '--env-file' not in args or args[args.index('--env-file') + 1] != '/dev/null':
+        sys.exit(98)
     if 'config' in args and '--images' in args:
         print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
         sys.exit(0)
@@ -926,9 +955,16 @@ sys.exit(99)
 import os, pathlib, signal, sys, time
 root = pathlib.Path({str(self.bin)!r})
 args = sys.argv[1:]
+has_context = args[:2] == ['--context', 'default']
+if has_context:
+    args = args[2:]
 if args[:2] == ['image', 'inspect']:
+    if not has_context:
+        sys.exit(98)
     sys.exit(0)
 if args[:1] == ['compose']:
+    if not has_context or '--env-file' not in args or args[args.index('--env-file') + 1] != '/dev/null':
+        sys.exit(98)
     if 'config' in args and '--images' in args:
         print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
         sys.exit(0)
@@ -1672,8 +1708,8 @@ trap _test_inject_startup_sigterm DEBUG
             "    stream.write(json.dumps({'argv':sys.argv[1:], 'credentials':sorted("
             "set(os.environ) & {'GH_TOKEN','GITHUB_TOKEN','PIPELINE_GH_TOKEN','FACTORY_API_KEY'})})+'\\n')\n"
             "args=sys.argv[1:]\n"
-            "if args[:1] == ['compose'] and 'config' in args: print('fixture-image')\n"
-            "elif args[:1] == ['compose'] and 'run' in args: print('preflight: ready')\n"
+            "if args[:3] == ['--context', 'default', 'compose'] and '--env-file' in args and 'config' in args: print('fixture-image')\n"
+            "elif args[:3] == ['--context', 'default', 'compose'] and '--env-file' in args and 'run' in args: print('preflight: ready')\n"
             "sys.exit(0)\n")
         docker.chmod(0o755)
         self.env.pop("FACTORY_PREFLIGHT_CMD")
@@ -1706,15 +1742,15 @@ trap _test_inject_startup_sigterm DEBUG
             f"with open({str(calls)!r}, 'a') as stream:\n"
             "    stream.write(json.dumps({'argv':sys.argv[1:], 'env':dict(os.environ)})+'\\n')\n"
             "args=sys.argv[1:]\n"
-            "if args[0] == 'compose' and 'config' in args: print('fixture-image')\n"
-            "elif args[0] == 'compose' and 'run' in args: print('preflight: ready')\n")
+            "if args[:3] == ['--context', 'default', 'compose'] and '--env-file' in args and 'config' in args: print('fixture-image')\n"
+            "elif args[:3] == ['--context', 'default', 'compose'] and '--env-file' in args and 'run' in args: print('preflight: ready')\n")
         self.env.pop("FACTORY_PREFLIGHT_CMD")
         for _ in range(2):
             result = self.readiness("--offline")
             checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
             self.assertEqual(checks["preflight"]["state"], "passed", result.stdout)
         values = list(map(json.loads, calls.read_text().splitlines()))
-        gates = [v for v in values if v["argv"][0] == "compose" and "preflight" in v["argv"]]
+        gates = [v for v in values if v["argv"][:3] == ["--context", "default", "compose"] and "preflight" in v["argv"]]
         self.assertEqual(len(gates), 2)
         owners = []
         for gate in gates:
@@ -1725,7 +1761,7 @@ trap _test_inject_startup_sigterm DEBUG
             self.assertEqual(env["RDC_GATE_TARGET_VOLUME"], "crust-factory-target-" + owner)
             self.assertEqual(env["COMPOSE_DISABLE_ENV_FILE"], "1")
             self.assertFalse(Path(env["RDC_REPORTS"]).exists())
-            self.assertTrue(any(v["argv"] == ["volume", "rm", "--force",
+            self.assertTrue(any(v["argv"] == ["--context", "default", "volume", "rm", "--force",
                                              "crust-factory-cargo-" + owner,
                                              "crust-factory-target-" + owner] for v in values))
         self.assertNotEqual(*owners)
@@ -1741,8 +1777,8 @@ trap _test_inject_startup_sigterm DEBUG
             f"with open({str(calls)!r}, 'a') as stream:\n"
             "    stream.write(json.dumps({'argv':sys.argv[1:], 'env':dict(os.environ)})+'\\n')\n"
             "args=sys.argv[1:]\n"
-            "if args[0] == 'compose' and 'config' in args: print('fixture-image')\n"
-            "elif args[0] == 'compose' and 'run' in args and 'preflight' in args:\n"
+            "if args[:3] == ['--context', 'default', 'compose'] and '--env-file' in args and 'config' in args: print('fixture-image')\n"
+            "elif args[:3] == ['--context', 'default', 'compose'] and '--env-file' in args and 'run' in args and 'preflight' in args:\n"
             f"    open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
             "    time.sleep(30)\n")
         self.env.pop("FACTORY_PREFLIGHT_CMD")
@@ -1770,10 +1806,10 @@ trap _test_inject_startup_sigterm DEBUG
         self.assertEqual(probe[probe.index("--name") + 1], "crust-factory-droid-probe-" + owner)
         self.assertIn(["ps", "--all", "--quiet", "--filter", "label=crust.factory.run=" + owner],
                       [v["argv"] for v in values])
-        gate = next(v for v in values if v["argv"][0] == "compose" and "preflight" in v["argv"])
+        gate = next(v for v in values if v["argv"][:3] == ["--context", "default", "compose"] and "preflight" in v["argv"])
         self.assertNotIn("RDC_IMAGE", gate["env"])
         owner = gate["env"]["RDC_OWNER"]
-        self.assertIn(["volume", "rm", "--force", "crust-factory-cargo-" + owner,
+        self.assertIn(["--context", "default", "volume", "rm", "--force", "crust-factory-cargo-" + owner,
                        "crust-factory-target-" + owner], [v["argv"] for v in values])
         self.assertFalse(Path(gate["env"]["RDC_REPORTS"]).exists())
 
@@ -1858,6 +1894,290 @@ trap _test_inject_startup_sigterm DEBUG
             capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 1)
         self.assertEqual(backend.read_text().strip(), "docker")
+
+    def uses_hardened_docker_flags_and_validates_openspec_image(self):
+        (self.bin / "openspec").unlink()
+        calls = Path(self.temp.name) / "openspec-docker-calls.jsonl"
+        docker = self.bin / "docker"
+        docker.write_text(
+            "#!/usr/bin/env python3\nimport json, sys\n"
+            f"with open({str(calls)!r}, 'a') as stream:\n"
+            "    stream.write(json.dumps(sys.argv[1:]) + '\\n')\n")
+        docker.chmod(0o755)
+        result = subprocess.run(
+            [str(ROOT / "scripts/openspec"), "--tree", str(self.tree),
+             "validate", "--all", "--strict"],
+            env={**self.env, "FACTORY_OPENSPEC_BIN": "", "FACTORY_DOCKER_BIN": str(docker),
+                 "OPENSPEC_IMAGE": "factory-openspec:explicit-test-pin",
+                 "PATH": f"{self.bin}:/usr/bin:/bin"},
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = json.loads(calls.read_text().strip())
+        self.assertEqual(argv[:2], ["run", "--rm"])
+        self.assertIn("--pull", argv)
+        self.assertIn("--network=none", argv)
+        self.assertIn("--cap-drop=ALL", argv)
+        self.assertIn("--security-opt", argv)
+        self.assertEqual(argv[argv.index("--security-opt") + 1], "no-new-privileges:true")
+        self.assertIn("factory-openspec:explicit-test-pin", argv)
+        bad = subprocess.run(
+            [str(ROOT / "scripts/openspec"), "--print-image"],
+            env={**self.env, "OPENSPEC_IMAGE": "--privileged"},
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("invalid OPENSPEC_IMAGE", bad.stderr)
+        empty_print = subprocess.run(
+            [str(ROOT / "scripts/openspec"), "--print-image"],
+            env={**self.env, "OPENSPEC_IMAGE": ""},
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(empty_print.returncode, 2)
+        self.assertIn("invalid OPENSPEC_IMAGE", empty_print.stderr)
+        calls.unlink()
+        empty_run = subprocess.run(
+            [str(ROOT / "scripts/openspec"), "--tree", str(self.tree),
+             "validate", "--all", "--strict"],
+            env={**self.env, "FACTORY_OPENSPEC_BIN": "", "FACTORY_DOCKER_BIN": str(docker),
+                 "OPENSPEC_IMAGE": "", "PATH": f"{self.bin}:/usr/bin:/bin"},
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(empty_run.returncode, 2)
+        self.assertIn("invalid OPENSPEC_IMAGE", empty_run.stderr)
+        self.assertFalse(calls.exists())
+
+    def uses_same_local_daemon_for_in_container_cleanup_and_orphan_recovery(self):
+        from factorylib.contract import read_contract
+        from factorylib.quality import remove_owned_build
+        from factorylib.readiness import Report, droid_in_image
+        owner = "9" * 32
+        cargo_vol = f"crust-factory-cargo-{owner}"
+        target_vol = f"crust-factory-target-{owner}"
+        remote_owner = "a" * 32
+        remote_cargo = f"crust-factory-cargo-{remote_owner}"
+        remote_target = f"crust-factory-target-{remote_owner}"
+        lease_cid = "c" * 64
+        remote_cid = "d" * 64
+        remote_owned_cid = "e" * 64
+        state_path = Path(self.temp.name) / "endpoints.json"
+        state_path.write_text(json.dumps({
+            "default": {"containers": {}, "volumes": {}},
+            "remote": {
+                "containers": {
+                    remote_cid: {
+                        "name": f"crust-fetch-lease-{remote_owner}-111",
+                        "label": f"crust.factory.run={remote_owner}",
+                        "status": "exited",
+                        "volumes": [],
+                    }
+                },
+                "volumes": {remote_cargo: {"Scope": "local"}, remote_target: {"Scope": "local"}},
+            },
+        }))
+        log_path = Path(self.temp.name) / "endpoint-calls.jsonl"
+        docker = self.bin / "docker"
+        docker.write_text(f"""#!/usr/bin/env python3
+import json, os, pathlib, sys
+state_file = pathlib.Path({str(state_path)!r})
+log_file = pathlib.Path({str(log_path)!r})
+args = sys.argv[1:]
+has_ctx = args[:2] == ['--context', 'default']
+sub = args[2:] if has_ctx else args
+if has_ctx and any(os.environ.get(k) for k in ('DOCKER_HOST', 'DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH')):
+    sys.stderr.write('DOCKER_HOST/TLS cannot be set with --context default\\n')
+    sys.exit(97)
+endpoint = 'default' if (has_ctx and not os.environ.get('DOCKER_HOST')) else 'remote'
+with log_file.open('a') as s:
+    s.write(json.dumps({{'endpoint': endpoint, 'argv': args,
+                        'stripped': {{k: os.environ.get(k) for k in ('DOCKER_HOST', 'DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH', 'COMPOSE_FILE', 'COMPOSE_PROFILES', 'COMPOSE_PROJECT_NAME')}}}}) + '\\n')
+state = json.loads(state_file.read_text())
+db = state[endpoint]
+def save():
+    state_file.write_text(json.dumps(state))
+if sub[:2] == ['image', 'inspect']:
+    sys.exit(0)
+if sub[:1] == ['compose']:
+    if '--env-file' not in sub or sub[sub.index('--env-file') + 1] != '/dev/null':
+        sys.exit(98)
+    if 'config' in sub and '--images' in sub:
+        print('ghcr.io/lesserlasagna/rust-devcontainer@sha256:test')
+        sys.exit(0)
+    if 'run' in sub:
+        sys.exit(0)
+if sub[:1] == ['run'] and '/opt/droid' in sub:
+    print('droid 0.0.0-fixture')
+    sys.exit(0)
+if sub[:2] == ['volume', 'ls']:
+    for name, info in db['volumes'].items():
+        print(json.dumps({{'Name': name, 'Scope': info.get('Scope', 'local')}}))
+    sys.exit(0)
+if sub[:2] == ['volume', 'rm']:
+    targets = [a for a in sub[2:] if not a.startswith('-')]
+    for name in targets:
+        db['volumes'].pop(name, None)
+    save()
+    sys.exit(0)
+if sub[:1] == ['ps']:
+    vol_filter = next((sub[i + 1][7:] for i, a in enumerate(sub) if a == '--filter' and sub[i + 1].startswith('volume=')), None)
+    lbl_filter = next((sub[i + 1][6:] for i, a in enumerate(sub) if a == '--filter' and sub[i + 1].startswith('label=')), None)
+    status_filter = next((sub[i + 1][7:] for i, a in enumerate(sub) if a == '--filter' and sub[i + 1].startswith('status=')), None)
+    for cid, info in db['containers'].items():
+        if vol_filter and vol_filter not in info.get('volumes', []):
+            continue
+        if lbl_filter and info.get('label') != lbl_filter:
+            continue
+        if status_filter and info.get('status') != status_filter:
+            continue
+        if '--format' in sub:
+            print(f"{{cid}}\\t{{info['name']}}")
+        else:
+            print(cid)
+    sys.exit(0)
+if sub[:1] == ['rm']:
+    targets = [a for a in sub[1:] if not a.startswith('-')]
+    for t in targets:
+        for cid, info in list(db['containers'].items()):
+            if cid == t or info['name'] == t:
+                del db['containers'][cid]
+    save()
+    sys.exit(0)
+sys.exit(99)
+""")
+        docker.chmod(0o755)
+        hostile = {
+            **self.env,
+            "FACTORY_DOCKER_BIN": str(docker),
+            "DOCKER_HOST": "tcp://remote.example:2375",
+            "DOCKER_TLS_VERIFY": "1",
+            "DOCKER_CERT_PATH": "/nonexistent/certs",
+            "COMPOSE_FILE": "/tmp/wrong-compose.yaml",
+            "COMPOSE_PROFILES": "wrong",
+            "COMPOSE_PROJECT_NAME": "wrong",
+            "RDC_OWNER": owner,
+            "RDC_CARGO_HOME_VOLUME": cargo_vol,
+            "RDC_GATE_TARGET_VOLUME": target_vol,
+            "RDC_REPORTS": str(self.tree / "reports"),
+        }
+        hostile.pop("RUST_DEVCONTAINER", None)
+        # 1. Orphan listing & lease recovery stay strictly on default with TLS/HOST/COMPOSE_* stripped.
+        state = json.loads(state_path.read_text())
+        state["default"]["volumes"] = {cargo_vol: {"Scope": "local"}, target_vol: {"Scope": "local"}}
+        state["default"]["containers"] = {
+            lease_cid: {
+                "name": f"crust-fetch-lease-{owner}-222",
+                "label": f"crust.factory.run={owner}",
+                "status": "exited",
+                "volumes": [cargo_vol],
+            }
+        }
+        state_path.write_text(json.dumps(state))
+        listing = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts/factory-volumes"), "list"],
+            env=hostile, capture_output=True, text=True, timeout=15)
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertEqual(listing.stdout.splitlines(), [target_vol])
+        recovery = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts/factory-volumes"),
+             "cleanup", "--owner", owner, "--release-abandoned-lease"],
+            env=hostile, capture_output=True, text=True, timeout=15)
+        self.assertEqual(recovery.returncode, 0, recovery.stderr)
+        self.assertIn(f"released crust-fetch-lease-{owner}-222", recovery.stdout)
+        self.assertIn(f"removed {cargo_vol}", recovery.stdout)
+        self.assertIn(f"removed {target_vol}", recovery.stdout)
+        # 2. remove_owned_build cleans default build containers+volumes AND reconciles
+        #    owner-labeled fallback validator containers on the inherited remote endpoint,
+        #    leaving unrelated remote containers and all remote volumes intact.
+        state = json.loads(state_path.read_text())
+        state["default"]["volumes"] = {cargo_vol: {"Scope": "local"}, target_vol: {"Scope": "local"}}
+        state["default"]["containers"] = {
+            lease_cid: {
+                "name": f"crust-fetch-lease-{owner}-333",
+                "label": f"crust.factory.run={owner}",
+                "status": "running",
+                "volumes": [cargo_vol],
+            }
+        }
+        state["remote"]["containers"][remote_owned_cid] = {
+            "name": f"openspec-fallback-{owner}",
+            "label": f"crust.factory.run={owner}",
+            "status": "running",
+            "volumes": [],
+        }
+        state_path.write_text(json.dumps(state))
+        remove_owned_build(str(docker), owner, env=hostile)
+        final_state = json.loads(state_path.read_text())
+        self.assertEqual(final_state["default"], {"containers": {}, "volumes": {}})
+        self.assertNotIn(remote_owned_cid, final_state["remote"]["containers"])
+        self.assertIn(remote_cid, final_state["remote"]["containers"])
+        self.assertEqual(set(final_state["remote"]["volumes"]), {remote_cargo, remote_target})
+        recorded = [json.loads(line) for line in log_path.read_text().splitlines()]
+        local_calls = [e for e in recorded if e["endpoint"] == "default"]
+        remote_calls = [e for e in recorded if e["endpoint"] == "remote"]
+        self.assertTrue(local_calls)
+        self.assertTrue(remote_calls)
+        for entry in local_calls:
+            self.assertEqual(entry["argv"][:2], ["--context", "default"], entry)
+            self.assertTrue(all(v is None for v in entry["stripped"].values()), entry)
+        self.assertTrue(all(e["argv"][:2] != ["--context", "default"] for e in remote_calls))
+        self.assertFalse(any("volume" in e["argv"] for e in remote_calls))
+        # 3. Droid compatibility probe routes to the worker endpoint (remote), not local default.
+        probe_log_start = len(recorded)
+        report = Report("offline")
+        previous_docker = os.environ.get("FACTORY_DOCKER_BIN")
+        previous_droid = os.environ.get("FACTORY_DROID_BIN")
+        os.environ["FACTORY_DOCKER_BIN"] = str(docker)
+        os.environ["FACTORY_DROID_BIN"] = str(self.bin / "droid")
+        try:
+            droid_in_image(report, read_contract(self.tree), None, hostile)
+        finally:
+            if previous_docker is None:
+                os.environ.pop("FACTORY_DOCKER_BIN", None)
+            else:
+                os.environ["FACTORY_DOCKER_BIN"] = previous_docker
+            if previous_droid is None:
+                os.environ.pop("FACTORY_DROID_BIN", None)
+            else:
+                os.environ["FACTORY_DROID_BIN"] = previous_droid
+        self.assertEqual(report.checks[0]["state"], "passed", report.checks)
+        probe_calls = [json.loads(line) for line in log_path.read_text().splitlines()][probe_log_start:]
+        self.assertTrue(probe_calls)
+        self.assertTrue(all(e["endpoint"] == "remote" for e in probe_calls), probe_calls)
+        self.assertTrue(all(e["stripped"]["DOCKER_HOST"] == "tcp://remote.example:2375" for e in probe_calls))
+
+    def uses_isolated_scratch_dir_for_check_rust_lsp_stderr(self):
+        tmp_base = Path(self.temp.name) / "lsp-tmp"
+        tmp_base.mkdir(mode=0o700)
+        victim = Path(self.temp.name) / "outside-victim.txt"
+        victim.write_text("KEEP-ME\n")
+        for case in ("dir", "symlink"):
+            proj = Path(self.temp.name) / f"lsp-proj-{case}"
+            (proj / "scripts").mkdir(parents=True)
+            shutil.copy2(ROOT / "scripts/check-rust-lsp", proj / "scripts/check-rust-lsp")
+            (proj / "lib.rs").write_text("pub fn demo() {}\n")
+            if case == "dir":
+                (proj / "stderr.log").mkdir()
+                (proj / "stderr.log" / "sentinel").write_text("inside-dir\n")
+            else:
+                (proj / "stderr.log").symlink_to(victim)
+            obs = Path(self.temp.name) / f"lsp-obs-{case}.txt"
+            fake = proj / "scripts/rust-lsp"
+            fake.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "here=$(cd \"$(dirname \"$0\")/..\" && pwd)\n"
+                "scratch=$(dirname \"$here\")\n"
+                f"printf 'scratch_mode=%s copy_mode=%s\\n' \"$(stat -c %a \"$scratch\")\" \"$(stat -c %a \"$here\")\" > '{obs}'\n"
+                "printf 'isolated-stderr-line\\n' >&2\n"
+                "exit 1\n"
+            )
+            fake.chmod(0o755)
+            proj.chmod(0o755)
+            res = subprocess.run(
+                [str(proj / "scripts/check-rust-lsp"), "demo", "lib.rs"],
+                env={**self.env, "TMPDIR": str(tmp_base)},
+                capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("isolated-stderr-line", res.stderr)
+            self.assertEqual(obs.read_text().strip(), "scratch_mode=700 copy_mode=700")
+            self.assertEqual(victim.read_text(), "KEEP-ME\n")
+            self.assertEqual(list(tmp_base.iterdir()), [])
 
 
 def load_tests(loader, tests, pattern):

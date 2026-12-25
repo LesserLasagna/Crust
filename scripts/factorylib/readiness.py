@@ -228,7 +228,7 @@ def droid_in_image(report, contract, budget, env):
     finally:
         # Killing the Docker client on timeout or cancellation leaves the daemon-owned container running.
         try:
-            remove_owned_containers(os.environ.get("FACTORY_DOCKER_BIN", "docker"), owner, env=env)
+            remove_owned_containers(os.environ.get("FACTORY_DOCKER_BIN", "docker"), owner, env=env, local=False)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             passed = False
     report.add("droid-in-image", "passed" if passed else "blocked",
