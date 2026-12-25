@@ -290,6 +290,16 @@ pub(crate) enum ActiveModal {
     OmniBar(OmniBarDraft),
 }
 
+impl ActiveModal {
+    /// Returns `true` for auxiliary overlays unrelated to in-flight document saves/prompts.
+    pub(crate) const fn is_non_document(&self) -> bool {
+        matches!(
+            self,
+            Self::Settings(_) | Self::About | Self::CheckUpdates | Self::OmniBar(_)
+        )
+    }
+}
+
 /// Semantic commands triggered by keyboard shortcuts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
@@ -373,10 +383,8 @@ fn parse_dimensions(width_text: &str, height_text: &str) -> Result<(u32, u32), S
     Ok((w, h))
 }
 
-/// Whether a brush segment from `from` to `to` can touch `canvas`: its bounding
-/// box, grown by the extent of a brush stamp on each side, overlaps the canvas.
-/// Never misses a segment that paints; a diagonal one passing just outside a
-/// corner still counts.
+/// Returns whether a circular brush stroke from `from` to `to` with `style`
+/// paints at least one pixel on `canvas`.
 #[must_use]
 #[expect(
     clippy::redundant_pub_crate,
@@ -388,15 +396,7 @@ pub(crate) fn stroke_reaches_canvas(
     from: Point,
     to: Point,
 ) -> bool {
-    // A stamp of diameter `d` covers offsets `-(d - 1) / 2 ..= d / 2` around its center.
-    let diameter = i64::from(style.effective_size());
-    let (before, after) = ((diameter - 1) / 2, diameter / 2);
-    let (min_x, max_x) = (i64::from(from.x.min(to.x)), i64::from(from.x.max(to.x)));
-    let (min_y, max_y) = (i64::from(from.y.min(to.y)), i64::from(from.y.max(to.y)));
-    max_x + after >= 0
-        && max_y + after >= 0
-        && min_x - before < i64::from(canvas.width())
-        && min_y - before < i64::from(canvas.height())
+    canvas.stroke_reaches_canvas(from, to, style)
 }
 
 /// Returns a human-readable label for a [`Tool`].
@@ -1311,9 +1311,12 @@ impl PaintAppState {
     }
 
     /// Closes any active modal without applying changes.
+    /// Auxiliary non-document overlays keep deferred document continuations intact.
     pub(crate) fn close_modal(&mut self) {
-        self.pending_after_save = None;
-        self.pending_dropped_file = None;
+        if !self.modal.is_non_document() {
+            self.pending_after_save = None;
+            self.pending_dropped_file = None;
+        }
         self.modal = ActiveModal::None;
     }
 
@@ -1324,8 +1327,6 @@ impl PaintAppState {
         {
             return;
         }
-        self.pending_after_save = None;
-        self.pending_dropped_file = None;
         self.drag = None;
         self.modal = ActiveModal::About;
     }
@@ -1337,8 +1338,6 @@ impl PaintAppState {
         {
             return;
         }
-        self.pending_after_save = None;
-        self.pending_dropped_file = None;
         self.drag = None;
         #[cfg(target_arch = "wasm32")]
         {

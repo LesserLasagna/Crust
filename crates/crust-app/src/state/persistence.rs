@@ -693,13 +693,13 @@ impl PaintAppState {
                 let clean_name = normalize_web_filename(display_name);
                 self.canvas.mark_clean();
                 self.active_path = Some(PathBuf::from(&clean_name));
-                // A palette opened while the write was in flight is unrelated to it.
-                if !matches!(self.modal, ActiveModal::OmniBar(_)) {
-                    self.modal = ActiveModal::None;
-                }
                 self.status_message = format!("Saved {clean_name}");
                 if let Some(action) = self.pending_after_save.take() {
+                    self.modal = ActiveModal::None;
                     self.execute_pending_action(action);
+                } else if !self.modal.is_non_document() {
+                    // Unrelated background saves leave auxiliary overlays open.
+                    self.modal = ActiveModal::None;
                 }
             }
             Err(msg) => {
