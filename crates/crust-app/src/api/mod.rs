@@ -339,19 +339,88 @@ fn dispatch_request(
     })
 }
 
-fn default_session_path() -> Option<PathBuf> {
-    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")?;
-    if runtime_dir.is_empty() {
-        return None;
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+}
+
+#[cfg(not(unix))]
+const fn current_uid() -> Option<u32> {
+    None
+}
+
+pub(super) fn resolve_session_path(
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    uid: Option<u32>,
+) -> Option<PathBuf> {
+    if let Some(runtime_dir) = xdg_runtime_dir
+        && !runtime_dir.is_empty()
+    {
+        return Some(
+            PathBuf::from(runtime_dir)
+                .join("crust")
+                .join("session.json"),
+        );
     }
+    let resolved_uid = uid?;
     Some(
-        PathBuf::from(runtime_dir)
+        PathBuf::from(format!("/tmp/crust-runtime-{resolved_uid}"))
             .join("crust")
             .join("session.json"),
     )
 }
 
+fn default_session_path() -> Option<PathBuf> {
+    resolve_session_path(
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        current_uid(),
+    )
+}
+
+#[cfg(unix)]
+fn ensure_private_fallback_base(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let Some(crust_dir) = path.parent() else {
+        return Ok(());
+    };
+    let Some(base) = crust_dir.parent() else {
+        return Ok(());
+    };
+    if !base
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("crust-runtime-"))
+    {
+        return Ok(());
+    }
+    let Some(uid) = current_uid() else {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot establish current user id for fallback runtime directory",
+        ));
+    };
+    match std::fs::symlink_metadata(base) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() || meta.uid() != uid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing untrusted fallback runtime directory",
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir(base)?;
+        }
+        Err(err) => return Err(err),
+    }
+    std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700))
+}
+
 fn write_session_file(path: &Path, session: &SessionInfo) -> io::Result<()> {
+    #[cfg(unix)]
+    ensure_private_fallback_base(path)?;
     let payload = json!({
         "url": session.url,
         "token": session.token,
