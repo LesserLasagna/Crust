@@ -1541,6 +1541,153 @@ trap _test_inject_startup_sigterm DEBUG
                 checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(checks["atomic-merge-destination"]["state"], "blocked")
+        # When no open reviewable same-repo PR targeting main exists (GitHub clears
+        # run.pull_requests on closed/merged PRs), review-evidence is honestly reported
+        # as not-run (required=False) rather than falsely passed or blocking startup.
+        for label, pulls in (
+            ("no-open-prs", []),
+            ("only-dependabot-open", [{"number": 41, "state": "OPEN", "isDraft": False,
+                                       "isCrossRepository": False, "author": {"login": "app/dependabot"},
+                                       "headRefOid": head, "baseRefName": "main", "baseRefOid": base_sha}]),
+            ("only-draft-open", [{"number": 41, "state": "OPEN", "isDraft": True,
+                                  "isCrossRepository": False, "author": {"login": "maintainer"},
+                                  "headRefOid": head, "baseRefName": "main", "baseRefOid": base_sha}]),
+            ("only-fork-open", [{"number": 41, "state": "OPEN", "isDraft": False,
+                                 "isCrossRepository": True, "author": {"login": "contrib"},
+                                 "headRefOid": head, "baseRefName": "main", "baseRefOid": base_sha}]),
+            ("only-non-main-open", [{"number": 40, "state": "OPEN", "isDraft": False,
+                                     "isCrossRepository": False, "author": {"login": "maintainer"},
+                                     "headRefOid": head, "baseRefName": "release", "baseRefOid": base_sha}]),
+        ):
+            with self.subTest(unavailable_review=label):
+                case = json.loads(json.dumps(baseline))
+                case["pulls"] = pulls
+                case["repos/LesserLasagna/Crust/issues/41/comments?per_page=100"] = []
+                response_path.write_text(json.dumps(case))
+                result = self.readiness("--online")
+                checks = self.assert_ready(result)
+                self.assertEqual(checks["review-evidence"]["state"], "not-run")
+                self.assertFalse(checks["review-evidence"]["required"])
+        # Oversized (>1 MiB) comments on an excluded draft PR must still yield optional not-run,
+        # while oversized comments on a reviewable PR or a full open-PR page remain blocked.
+        oversized_comments = [{"user": {"login": "maintainer"}, "body": "x" * 60000} for _ in range(20)]
+        draft_oversized = json.loads(json.dumps(baseline))
+        draft_oversized["pulls"] = [{"number": 41, "state": "OPEN", "isDraft": True,
+                                     "isCrossRepository": False, "author": {"login": "maintainer"},
+                                     "headRefOid": head, "baseRefName": "main", "baseRefOid": base_sha}]
+        draft_oversized["repos/LesserLasagna/Crust/issues/41/comments?per_page=100"] = oversized_comments
+        response_path.write_text(json.dumps(draft_oversized))
+        result = self.readiness("--online")
+        checks = self.assert_ready(result)
+        self.assertEqual(checks["review-evidence"]["state"], "not-run")
+        self.assertFalse(checks["review-evidence"]["required"])
+        # Open reviewable PRs with empty run.pull_requests, oversized comments, or truncated open PR pages remain blocked.
+        for label, mutate in (
+            ("open-pr-empty-run-prs", lambda d: d["repos/LesserLasagna/Crust/actions/runs/7"].__setitem__(
+                "pull_requests", [])),
+            ("reviewable-oversized-comments", lambda d: d.__setitem__(
+                "repos/LesserLasagna/Crust/issues/40/comments?per_page=100", oversized_comments)),
+            ("truncated-open-pr-page", lambda d: d.__setitem__(
+                "pulls", [{"number": 41, "state": "OPEN", "isDraft": True,
+                           "isCrossRepository": False, "author": {"login": "maintainer"},
+                           "headRefOid": head, "baseRefName": "main", "baseRefOid": base_sha}
+                          for _ in range(10)])),
+        ):
+            with self.subTest(blocked_review=label):
+                case = json.loads(json.dumps(baseline))
+                case["repos/LesserLasagna/Crust/issues/41/comments?per_page=100"] = []
+                mutate(case)
+                response_path.write_text(json.dumps(case))
+                result = self.readiness("--online")
+                checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(checks["review-evidence"]["state"], "blocked")
+                self.assertTrue(checks["review-evidence"]["required"])
+        # An open reviewable PR with a completed current-head review that reported open
+        # findings still proves the automatic review pipeline executed; malformed finding
+        # states remain blocked.
+        open_finding_state = json.dumps({
+            "head": head,
+            "securityReviewedHead": head,
+            "securityReviewedBase": base_sha,
+            "findings": [{
+                "id": "f-real-bug",
+                "sev": "P2",
+                "state": "open",
+                "finding": {"id": "f-real-bug", "severity": "P2", "state": "open"},
+            }],
+        })
+        quoted_skip_state = json.dumps({
+            "head": head,
+            "securityReviewedHead": head,
+            "securityReviewedBase": base_sha,
+            "findings": [{
+                "id": "f-skip-quote",
+                "sev": "P2",
+                "state": "resolved",
+                "finding": {
+                    "id": "f-skip-quote",
+                    "severity": "P2",
+                    "state": "resolved",
+                    "body": "Handles Review skipped banner in summary text.",
+                },
+            }],
+        })
+        for label, state_json, summary_line in (
+            ("open-code-finding", open_finding_state, "Security review: no findings."),
+            ("open-security-finding", open_finding_state, "Security review: 1 finding."),
+            ("quoted-skip-phrase", quoted_skip_state,
+             "### ✅ Looks good to merge\nVerified Review skipped handling in prose.\nSecurity review: no findings."),
+        ):
+            with self.subTest(open_finding_review=label):
+                case = json.loads(json.dumps(baseline))
+                case["repos/LesserLasagna/Crust/issues/40/comments?per_page=100"] = [{
+                    "user": {"login": "github-actions[bot]"},
+                    "body": (
+                        "<!-- droid-review-summary:v1 -->\n"
+                        f"<!-- droid-review-state:v1 {state_json} -->\n"
+                        f"{summary_line}\n"
+                        f"<!-- droid-review-completed:v1 head={head} run=7 attempt=1 -->"
+                    ),
+                }]
+                response_path.write_text(json.dumps(case))
+                result = self.readiness("--online")
+                checks = self.assert_ready(result)
+                self.assertEqual(checks["review-evidence"]["state"], "passed")
+        bad_finding_state = json.dumps({
+            "head": head,
+            "securityReviewedHead": head,
+            "securityReviewedBase": base_sha,
+            "findings": [{"id": "f-bad", "sev": "P2", "state": "bogus"}],
+        })
+        for label, bad_body in (
+            ("invalid-finding-state",
+             f"<!-- droid-review-summary:v1 -->\n<!-- droid-review-state:v1 {bad_finding_state} -->\n"
+             f"Security review: no findings.\n<!-- droid-review-completed:v1 head={head} run=7 attempt=1 -->"),
+            ("skipped-security-line",
+             f"<!-- droid-review-summary:v1 -->\n<!-- droid-review-state:v1 {open_finding_state} -->\n"
+             f"Security review: skipped.\n<!-- droid-review-completed:v1 head={head} run=7 attempt=1 -->"),
+            ("skipped-rerun-with-historical-security-summary",
+             f"<!-- droid-review-summary:v1 -->\n<!-- droid-review-state:v1 {open_finding_state} -->\n"
+             f"### ⏭️ Review skipped\n\n"
+             f"<details><summary>Previous review</summary>\nSecurity review: 1 finding.\n</details>\n"
+             f"<!-- droid-review-completed:v1 head={head} run=7 attempt=1 -->"),
+            ("skipped-banner-with-top-level-security-summary",
+             f"<!-- droid-review-summary:v1 -->\n<!-- droid-review-state:v1 {open_finding_state} -->\n"
+             f"### Review skipped\nSecurity review: 1 finding.\n"
+             f"<!-- droid-review-completed:v1 head={head} run=7 attempt=1 -->"),
+        ):
+            with self.subTest(malformed_open_review=label):
+                case = json.loads(json.dumps(baseline))
+                case["repos/LesserLasagna/Crust/issues/40/comments?per_page=100"] = [{
+                    "user": {"login": "github-actions[bot]"},
+                    "body": bad_body,
+                }]
+                response_path.write_text(json.dumps(case))
+                result = self.readiness("--online")
+                checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(checks["review-evidence"]["state"], "blocked")
 
 
     def blocks_candidate_preflight_launcher_and_scrubs_credentials_after_manifest_failure(self):

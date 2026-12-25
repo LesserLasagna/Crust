@@ -53,12 +53,38 @@ store="$state/issues.json"
 sub=$1 action=$2
 shift 2
 if [ "$sub" = api ]; then
-  [ "$action" = --paginate ] || exit 2
-  shift
-  [ "$1" = --jq ] || exit 2
-  [ ! -f "$state/gh-fail" ] || exit 1
-  jq -c "$2" "$store"
-  exit 0
+  if [ "$action" = --paginate ]; then
+    shift
+    [ "$1" = --jq ] || exit 2
+    [ ! -f "$state/gh-fail" ] || exit 1
+    jq -c "$2" "$store"
+    exit 0
+  fi
+  if [ "$action" = user ]; then
+    [ "$1" = --jq ] || exit 2
+    if [ -f "$state/gh-user-err" ]; then
+      cat "$state/gh-user-err" >&2
+      exit 1
+    fi
+    jq -r "$2" "$state/gh-user.json"
+    exit 0
+  fi
+  case "$action" in
+    repos/*/collaborators/*/permission)
+      [ "$1" = --jq ] || exit 2
+      [ ! -f "$state/gh-perm-fail" ] || exit 1
+      actor=${action#*/collaborators/}
+      actor=${actor%/permission}
+      printf '%s\n' "$actor" >>"$state/gh-perm.log"
+      if [ -f "$state/gh-perm-$actor.json" ]; then
+        jq -r "$2" "$state/gh-perm-$actor.json"
+      else
+        jq -r "$2" "$state/gh-perm.json"
+      fi
+      exit 0
+      ;;
+  esac
+  exit 2
 fi
 [ "$sub" = issue ] || exit 2
 number="" title="" body="" comment="" labels=()
@@ -83,7 +109,7 @@ case "$action" in
   create)
     label_json=$(printf '%s\n' "${labels[@]}" | jq -R . | jq -s .)
     jq --arg t "$title" --arg b "$body" --argjson l "$label_json" \
-      '. + [{number: (length + 1), title: $t, body: $b, state: "open", closed_at: null, labels: $l}]' \
+      '. + [{number: (length + 1), title: $t, body: $b, state: "open", closed_at: null, labels: $l, author_association: "NONE", user: {login: "github-actions[bot]"}}]' \
       "$store" >"$tmp"
     ;;
   edit)
@@ -112,10 +138,13 @@ state=""
 reset() {
   state=$(mktemp -d "$tmpdir/case.XXXXXX")
   printf '[]\n' >"$state/issues.json"
+  printf '{"login":"github-actions[bot]"}\n' >"$state/gh-user.json"
+  printf '{"permission":"admin"}\n' >"$state/gh-perm.json"
   : >"$state/routes.tsv"
   : >"$state/curl.log"
   : >"$state/auth.log"
   : >"$state/gh.log"
+  : >"$state/gh-perm.log"
   : >"$state/gh-text.log"
 }
 
@@ -147,6 +176,7 @@ latest_event() {
 run_sync() {
   set +e
   output=$(MOCK_STATE_DIR="$state" PATH="$bin_dir:$PATH" \
+    GITHUB_ACTIONS=${GH_ACTIONS-} \
     SENTRY_AUTH_TOKEN=${TOKEN-test-token} SENTRY_ORG=${ORG-crust-org} SENTRY_PROJECT=crust \
     SENTRY_BASE_URL=${BASE-$base} SENTRY_CURL_BIN="$bin_dir/curl" SENTRY_GH_BIN="$bin_dir/gh" \
     "$sync" --repo LesserLasagna/Crust "$@" 2>&1)
@@ -253,6 +283,196 @@ check 'empty next page is not fetched' lacks 'cursor=0:200:0' "$state/curl.log"
 check 'one issue per group across pages, PR ignored' test "$(issue_count)" -eq 3
 check 'group repeated across pages opens once' \
   test "$(jq '[.[] | select(.body | contains("sentry-issue: 201"))] | length' "$state/issues.json")" -eq 1
+
+# --- untrusted author markers are ignored (never edited, reopened, or matched)
+for assoc in NONE FIRST_TIME_CONTRIBUTOR CONTRIBUTOR; do
+  reset
+  jq -n --arg a "$assoc" '[{
+    number: 1, state: "closed", closed_at: "2026-12-16T08:00:00Z",
+    author_association: $a, user: {login: "outsider"},
+    body: "spoofed\n<!-- sentry-issue: 401 -->"
+  }]' >"$state/issues.json"
+  route "$list_url" "[$(group 401 3 2026-12-16T09:00:00Z)]"
+  latest_event 401
+  run_sync
+  check "untrusted $assoc marker exits 0" test "$status" -eq 0
+  check "untrusted $assoc marker opens a new issue" test "$(issue_count)" -eq 2
+  check "untrusted $assoc marker is neither edited nor reopened" test "$(cat "$state/gh.log")" = 'create '
+  check "untrusted $assoc issue stays closed and untouched" test "$(issue_field 1 .state)" = closed
+done
+
+reset
+jq -n '[
+  {number: 1, state: "open", closed_at: null, body: "missing author\n<!-- sentry-issue: 401 -->"},
+  {number: 2, state: "open", closed_at: null, author_association: "NONE", user: null, body: "null user\n<!-- sentry-issue: 401 -->"}
+]' >"$state/issues.json"
+route "$list_url" "[$(group 401 3 2026-12-16T09:00:00Z)]"
+latest_event 401
+run_sync
+check 'missing or null author metadata exits 0' test "$status" -eq 0
+check 'missing or null author metadata opens a new issue' test "$(issue_count)" -eq 3
+check 'missing or null author metadata is never edited' test "$(cat "$state/gh.log")" = 'create '
+
+# --- untrusted lower-numbered marker does not shadow a trusted tracking issue
+reset
+jq -n '[
+  {number: 1, state: "open", closed_at: null, author_association: "NONE", user: {login: "outsider"}, body: "spoof\n<!-- sentry-issue: 402 -->"},
+  {number: 2, state: "open", closed_at: null, author_association: "OWNER", user: {login: "maintainer"}, body: "real\n<!-- sentry-issue: 402 -->"}
+]' >"$state/issues.json"
+route "$list_url" "[$(group 402 4 2026-12-16T09:00:00Z)]"
+latest_event 402
+run_sync
+check 'untrusted lower issue does not shadow trusted exits 0' test "$status" -eq 0
+check 'only trusted issue #2 is updated' test "$(cat "$state/gh.log")" = 'edit 2'
+check 'spoofed issue #1 body is unchanged' grep -qF 'spoof' <(issue_field 1 .body)
+
+# --- trusted author markers continue to match and update in place
+for spec in \
+  'OWNER:owner-user' \
+  'MEMBER:member-user' \
+  'COLLABORATOR:collab-user' \
+  'NONE:github-actions[bot]'; do
+  assoc=${spec%%:*}
+  login=${spec#*:}
+  reset
+  jq -n --arg a "$assoc" --arg u "$login" '[{
+    number: 1, state: "open", closed_at: null,
+    author_association: $a, user: {login: $u},
+    body: "old\n<!-- sentry-issue: 403 -->"
+  }]' >"$state/issues.json"
+  route "$list_url" "[$(group 403 5 2026-12-16T09:00:00Z)]"
+  latest_event 403
+  run_sync
+  check "trusted $assoc/$login marker exits 0" test "$status" -eq 0
+  check "trusted $assoc/$login marker updates issue #1" test "$(cat "$state/gh.log")" = 'edit 1'
+  check "trusted $assoc/$login marker opens no duplicate" test "$(issue_count)" -eq 1
+done
+
+# --- read-only org MEMBER markers are ignored; lookup failures fail closed
+for perm in read triage none; do
+  reset
+  jq -n '[{
+    number: 1, state: "closed", closed_at: "2026-12-16T08:00:00Z",
+    author_association: "MEMBER", user: {login: "reader"},
+    body: "forged\n<!-- sentry-issue: 407 -->"
+  }, {
+    number: 2, state: "open", closed_at: null,
+    author_association: "OWNER", user: {login: "maintainer"},
+    body: "real\n<!-- sentry-issue: 407 -->"
+  }]' >"$state/issues.json"
+  printf '{"permission":"%s"}\n' "$perm" >"$state/gh-perm-reader.json"
+  printf '{"permission":"write"}\n' >"$state/gh-perm-maintainer.json"
+  route "$list_url" "[$(group 407 4 2026-12-16T09:00:00Z)]"
+  latest_event 407
+  run_sync
+  check "MEMBER with $perm permission cannot shadow trusted issue (exit 0)" test "$status" -eq 0
+  check "MEMBER with $perm permission leaves #1 untouched and edits #2" test "$(cat "$state/gh.log")" = 'edit 2'
+  check "MEMBER with $perm issue stays closed" test "$(issue_field 1 .state)" = closed
+done
+
+reset
+jq -n '[{
+  number: 1, state: "open", closed_at: null,
+  author_association: "OWNER", user: {login: "maintainer"},
+  body: "real\n<!-- sentry-issue: 407 -->"
+}]' >"$state/issues.json"
+route "$list_url" "[$(group 407 4 2026-12-16T09:00:00Z)]"
+latest_event 407
+touch "$state/gh-perm-fail"
+run_sync
+check 'marker permission lookup failure exits 1' test "$status" -eq 1
+check 'marker permission lookup failure opens no duplicate' test "$(issue_count)" -eq 1
+
+reset
+jq -n '[{
+  number: 1, state: "open", closed_at: null,
+  author_association: "OWNER", user: null,
+  body: "missing login\n<!-- sentry-issue: 407 -->"
+}]' >"$state/issues.json"
+route "$list_url" "[$(group 407 4 2026-12-16T09:00:00Z)]"
+latest_event 407
+run_sync
+check 'OWNER marker with null user is ignored (exits 0)' test "$status" -eq 0
+check 'OWNER marker with null user opens a new issue' test "$(issue_count)" -eq 2
+
+reset
+jq -n '[{
+  number: 1, state: "open", closed_at: null,
+  author_association: "NONE", user: {login: "github-actions[bot]"},
+  body: "bot\n<!-- sentry-issue: 407 -->"
+}]' >"$state/issues.json"
+route "$list_url" "[$(group 407 4 2026-12-16T09:00:00Z)]"
+latest_event 407
+touch "$state/gh-perm-fail"
+run_sync
+check 'github-actions[bot] marker bypasses collaborator lookup (exit 0)' test "$status" -eq 0
+check 'github-actions[bot] marker updates #1 without lookup' test "$(cat "$state/gh.log")" = 'edit 1'
+check 'github-actions[bot] marker triggers no permission lookup' test ! -s "$state/gh-perm.log"
+
+# --- unsupported creator identities are rejected before creating issues
+reset
+route "$list_url" "[$(group 404 1 2026-12-16T09:00:00Z)]"
+latest_event 404
+printf 'gh: Resource not accessible by integration (HTTP 403)\n' >"$state/gh-user-err"
+run_sync
+check 'custom app token outside Actions exits 1' test "$status" -eq 1
+check 'custom app token outside Actions creates no issue' test "$(issue_count)" -eq 0
+check 'custom app token error explains unsupported creator' grep -qF 'unsupported GH_TOKEN creator identity' <<<"$output"
+
+reset
+route "$list_url" "[$(group 404 1 2026-12-16T09:00:00Z)]"
+latest_event 404
+printf '{"login":"my-sentry-app[bot]"}\n' >"$state/gh-user.json"
+run_sync
+check 'custom bot login exits 1' test "$status" -eq 1
+check 'custom bot login creates no issue' test "$(issue_count)" -eq 0
+
+reset
+route "$list_url" "[$(group 404 1 2026-12-16T09:00:00Z)]"
+latest_event 404
+printf 'gh: Internal Server Error (HTTP 500)\n' >"$state/gh-user-err"
+GH_ACTIONS=true run_sync
+check 'transient user lookup HTTP 500 in Actions exits 1' test "$status" -eq 1
+check 'transient user lookup HTTP 500 creates no issue' test "$(issue_count)" -eq 0
+
+reset
+route "$list_url" "[$(group 404 1 2026-12-16T09:00:00Z)]"
+latest_event 404
+printf 'gh: Resource not accessible by integration (HTTP 403)\n' >"$state/gh-user-err"
+GH_ACTIONS=true run_sync
+check 'Actions GITHUB_TOKEN 403 is accepted' test "$status" -eq 0
+check 'Actions GITHUB_TOKEN opens one issue' test "$(issue_count)" -eq 1
+
+for perm in write maintain admin; do
+  reset
+  route "$list_url" "[$(group 405 1 2026-12-16T09:00:00Z)]"
+  latest_event 405
+  printf '{"login":"maintainer"}\n' >"$state/gh-user.json"
+  printf '{"permission":"%s"}\n' "$perm" >"$state/gh-perm.json"
+  run_sync
+  check "user token with $perm permission exits 0" test "$status" -eq 0
+  check "user token with $perm permission opens one issue" test "$(issue_count)" -eq 1
+done
+
+for perm in triage read none; do
+  reset
+  route "$list_url" "[$(group 406 1 2026-12-16T09:00:00Z)]"
+  latest_event 406
+  printf '{"login":"outsider"}\n' >"$state/gh-user.json"
+  printf '{"permission":"%s"}\n' "$perm" >"$state/gh-perm.json"
+  run_sync
+  check "user token with $perm permission exits 1" test "$status" -eq 1
+  check "user token with $perm permission creates no issue" test "$(issue_count)" -eq 0
+done
+
+reset
+route "$list_url" "[$(group 406 1 2026-12-16T09:00:00Z)]"
+latest_event 406
+printf '{"login":"maintainer"}\n' >"$state/gh-user.json"
+touch "$state/gh-perm-fail"
+run_sync
+check 'permission lookup failure exits 1' test "$status" -eq 1
+check 'permission lookup failure creates no issue' test "$(issue_count)" -eq 0
 
 # --- invalid fields are replaced, groups without an id are skipped, a failed
 #     latest-event lookup falls back to the latest-event page

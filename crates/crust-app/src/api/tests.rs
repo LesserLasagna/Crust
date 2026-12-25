@@ -14,7 +14,7 @@ use crust_core::Canvas;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::handlers::{OPENAPI_ROUTES, OPENAPI_YAML};
+use super::handlers::{OPENAPI_ROUTES, OPENAPI_YAML, execute_command, parse_route};
 use super::{ApiConfig, ApiServerHandle};
 use crate::app::PaintApp;
 use crate::state::PaintAppState;
@@ -666,4 +666,133 @@ fn openapi_spec_contract_parity_covers_all_routes() {
         spec_routes, impl_routes,
         "OPENAPI_ROUTES must stay 1:1 with openapi/crust-api.yaml"
     );
+}
+
+#[test]
+fn startup_texture_recovery_never_replaces_an_api_created_document() {
+    let prefs = crate::preferences::UserPreferences {
+        default_canvas_width: 3000,
+        default_canvas_height: 10,
+        ..Default::default()
+    };
+
+    // Control: the untouched startup canvas shrinks to the renderer limit.
+    let mut untouched = PaintAppState::with_preferences(prefs.clone());
+    assert_eq!(untouched.canvas.width(), 3000);
+    untouched.set_max_texture_side(Some(1024));
+    assert_eq!(
+        (untouched.canvas.width(), untouched.canvas.height()),
+        (1024, 10)
+    );
+
+    // A document created through the API before the limit is known is kept as is.
+    let mut state = PaintAppState::with_preferences(prefs);
+    let command =
+        parse_route("POST", "/v1/canvas/new", br#"{"width": 2000, "height": 8}"#).unwrap();
+    assert_eq!(execute_command(&mut state, command).status, 200);
+    state.set_max_texture_side(Some(1024));
+    assert_eq!((state.canvas.width(), state.canvas.height()), (2000, 8));
+}
+
+#[test]
+fn api_stroke_that_never_reaches_the_canvas_records_no_history() {
+    let mut state =
+        PaintAppState::with_canvas(Canvas::new(8, 8, crust_core::Color::WHITE).unwrap());
+    let stroke = |state: &mut PaintAppState, body: &[u8]| {
+        let command = parse_route("POST", "/v1/draw/stroke", body).unwrap();
+        execute_command(state, command).status
+    };
+    let inside =
+        br##"{"tool": "pencil", "color": "#FF0000", "size": 1, "points": [{"x": 1, "y": 1}]}"##;
+    let outside = br##"{"tool": "pencil", "color": "#FF0000", "size": 1, "points": [{"x": -50, "y": -50}, {"x": -40, "y": -50}]}"##;
+
+    assert_eq!(stroke(&mut state, inside), 200);
+    assert!(state.undo());
+    assert_eq!((state.history.undo_len(), state.history.redo_len()), (0, 1));
+
+    // Nothing is painted, so the redo state survives and no undo state appears.
+    assert_eq!(stroke(&mut state, outside), 200);
+    assert_eq!((state.history.undo_len(), state.history.redo_len()), (0, 1));
+
+    // A stroke entering the canvas is recorded once.
+    let entering = br##"{"tool": "pencil", "color": "#FF0000", "size": 1, "points": [{"x": -5, "y": 2}, {"x": 3, "y": 2}]}"##;
+    assert_eq!(stroke(&mut state, entering), 200);
+    assert_eq!((state.history.undo_len(), state.history.redo_len()), (1, 0));
+}
+
+#[cfg(unix)]
+mod session_dir_privacy {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::{ApiConfig, ApiServerHandle, temp_dir};
+
+    #[test]
+    fn server_start_refuses_symlinked_session_directory() {
+        let base = temp_dir("symlink-session");
+        let real_dir = base.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let link_dir = base.join("crust");
+        symlink(&real_dir, &link_dir).unwrap();
+
+        let res = ApiServerHandle::start(ApiConfig {
+            session_path: Some(link_dir.join("session.json")),
+            write_session_file: true,
+            repaint_waker: None,
+        });
+        assert!(
+            res.is_err(),
+            "expected server start to refuse symlinked directory"
+        );
+        assert!(!real_dir.join("session.json").exists());
+        assert_eq!(
+            fs::symlink_metadata(&real_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn server_start_restricts_plain_session_directory_to_0700() {
+        let base = temp_dir("plain-session");
+        let session_dir = base.join("crust");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let session_path = session_dir.join("session.json");
+
+        let (server, _bridge) = ApiServerHandle::start(ApiConfig {
+            session_path: Some(session_path.clone()),
+            write_session_file: true,
+            repaint_waker: None,
+        })
+        .unwrap();
+
+        assert_eq!(
+            fs::symlink_metadata(&session_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(&session_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        drop(server);
+        assert!(!session_path.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
 }

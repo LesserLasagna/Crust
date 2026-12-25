@@ -66,7 +66,7 @@ jobs:
           npx --yes @fission-ai/openspec@2.1.1 validate --all --strict --no-interactive
       - name: Preserve prepare reports
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-prepare-reports
           path: .reports/
@@ -116,7 +116,7 @@ jobs:
               tar -C /cache/target/release -czf /reports/release/crust-linux-x86_64.tar.gz crust crust-cli crust-mcp
             '
       - name: Upload native release artifact
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-native
           path: .reports/release/crust-linux-x86_64.tar.gz
@@ -171,7 +171,7 @@ jobs:
           mkdir -p .reports/release
           tar -C .reports/wasm-dist -czf .reports/release/crust-web-wasm.tar.gz .
       - name: Upload WebAssembly release artifact
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-wasm
           path: .reports/release/crust-web-wasm.tar.gz
@@ -192,12 +192,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Download native release artifact
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-native
           path: .reports/release
       - name: Download WebAssembly release artifact
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-wasm
           path: .reports/release
@@ -262,7 +262,7 @@ jobs:
           printf 'url=%s\n' "$url" >>"$GITHUB_OUTPUT"
       - name: Preserve reports
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-reports
           path: .reports/

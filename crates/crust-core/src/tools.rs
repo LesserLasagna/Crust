@@ -7,6 +7,132 @@ use crate::color::Color;
 /// use per-visible-row/column intersection sampling so execution stays bounded.
 const ZINGL_MAX_SPAN: i64 = 100_000;
 
+/// Maximum number of `(x, y)` seeds kept on the live scanline flood-fill stack
+/// before overflowing into a deduplicated 1-bit-per-pixel pending bitset.
+const MAX_FLOOD_FILL_STACK: usize = 16_384;
+
+/// Deduplicated 1-bit-per-pixel pending seed set used only when a pathological
+/// fill exceeds [`MAX_FLOOD_FILL_STACK`]. Tracks nonempty bitmap words in
+/// `active_words` so refills stay `O(1)` amortized even for sparse overflow patterns.
+struct SeedBitset {
+    bits: Vec<u64>,
+    active_words: Vec<usize>,
+    width: usize,
+    height: usize,
+}
+
+impl SeedBitset {
+    fn new(width: usize, height: usize) -> Self {
+        let words = width.saturating_mul(height).div_ceil(64);
+        Self {
+            bits: vec![0; words],
+            active_words: Vec::new(),
+            width,
+            height,
+        }
+    }
+
+    fn set(&mut self, x: i32, y: i32) {
+        let (Ok(ux), Ok(uy)) = (usize::try_from(x), usize::try_from(y)) else {
+            return;
+        };
+        if ux >= self.width || uy >= self.height {
+            return;
+        }
+        let Some(index) = uy
+            .checked_mul(self.width)
+            .and_then(|row| row.checked_add(ux))
+        else {
+            return;
+        };
+        let word_idx = index / 64;
+        let mask = 1_u64 << (index % 64);
+        if let Some(word) = self.bits.get_mut(word_idx)
+            && (*word & mask) == 0
+        {
+            if *word == 0 {
+                self.active_words.push(word_idx);
+            }
+            *word |= mask;
+        }
+    }
+
+    fn drain_into<F>(&mut self, stack: &mut Vec<(i32, i32)>, mut keep: F)
+    where
+        F: FnMut(i32, i32) -> bool,
+    {
+        while stack.len() < MAX_FLOOD_FILL_STACK
+            && let Some(word_idx) = self.active_words.pop()
+        {
+            let Some(slot) = self.bits.get_mut(word_idx) else {
+                continue;
+            };
+            let mut word = *slot;
+            while word != 0 && stack.len() < MAX_FLOOD_FILL_STACK {
+                let bit = word.trailing_zeros();
+                word &= !(1_u64 << bit);
+                if let Ok(bit_usize) = usize::try_from(bit) {
+                    let index = word_idx * 64 + bit_usize;
+                    let ux = index % self.width;
+                    let uy = index / self.width;
+                    if let (Ok(x), Ok(y)) = (i32::try_from(ux), i32::try_from(uy))
+                        && keep(x, y)
+                    {
+                        stack.push((x, y));
+                    }
+                }
+            }
+            *slot = word;
+            if word != 0 {
+                self.active_words.push(word_idx);
+            }
+        }
+    }
+}
+
+/// Bounded scanline flood-fill seed container capping live stack growth at
+/// [`MAX_FLOOD_FILL_STACK`] entries and deduplicating overflow seeds in a lazy bitset.
+struct SeedQueue {
+    stack: Vec<(i32, i32)>,
+    pending: Option<SeedBitset>,
+    width: usize,
+    height: usize,
+}
+
+impl SeedQueue {
+    fn new(origin: (i32, i32), width: usize, height: usize) -> Self {
+        Self {
+            stack: vec![origin],
+            pending: None,
+            width,
+            height,
+        }
+    }
+
+    fn push(&mut self, x: i32, y: i32) {
+        if self.stack.len() < MAX_FLOOD_FILL_STACK {
+            self.stack.push((x, y));
+        } else {
+            let pending = self
+                .pending
+                .get_or_insert_with(|| SeedBitset::new(self.width, self.height));
+            pending.set(x, y);
+        }
+    }
+
+    fn pop<F>(&mut self, keep: F) -> Option<(i32, i32)>
+    where
+        F: FnMut(i32, i32) -> bool,
+    {
+        if self.stack.is_empty()
+            && let Some(pending) = &mut self.pending
+        {
+            pending.drain_into(&mut self.stack, keep);
+        }
+        self.stack.pop()
+    }
+}
+
 /// Available painting tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Tool {
@@ -529,6 +655,7 @@ impl Canvas {
     }
 
     /// Iterative scanline flood fill starting at `origin`.
+    /// Bounds live seed stack growth and deduplicates overflow seeds cleanly.
     /// Returns `true` if any pixels were changed (marks `dirty`), or `false` if
     /// `origin` is out of bounds or already equals `replacement`.
     pub fn flood_fill(&mut self, origin: Point, replacement: Color) -> bool {
@@ -544,11 +671,17 @@ impl Canvas {
         let Ok(h) = i32::try_from(self.height()) else {
             return false;
         };
+        let (Ok(uw), Ok(uh)) = (
+            usize::try_from(self.width()),
+            usize::try_from(self.height()),
+        ) else {
+            return false;
+        };
 
-        let mut stack = vec![(origin.x, origin.y)];
+        let mut queue = SeedQueue::new((origin.x, origin.y), uw, uh);
         let mut modified = false;
 
-        while let Some((sx, sy)) = stack.pop() {
+        while let Some((sx, sy)) = queue.pop(|x, y| self.get_pixel(x, y) == Some(target)) {
             if self.get_pixel(sx, sy) != Some(target) {
                 continue;
             }
@@ -570,10 +703,10 @@ impl Canvas {
             }
 
             if sy > 0 {
-                self.push_span_seeds(&mut stack, lx, rx, sy - 1, target);
+                self.push_span_seeds(&mut queue, lx, rx, sy - 1, target);
             }
             if sy + 1 < h {
-                self.push_span_seeds(&mut stack, lx, rx, sy + 1, target);
+                self.push_span_seeds(&mut queue, lx, rx, sy + 1, target);
             }
         }
 
@@ -581,19 +714,12 @@ impl Canvas {
     }
 
     /// Pushes one seed per contiguous `target` run across `lx..=rx` on row `y`.
-    fn push_span_seeds(
-        &self,
-        stack: &mut Vec<(i32, i32)>,
-        lx: i32,
-        rx: i32,
-        y: i32,
-        target: Color,
-    ) {
+    fn push_span_seeds(&self, queue: &mut SeedQueue, lx: i32, rx: i32, y: i32, target: Color) {
         let mut in_span = false;
         for x in lx..=rx {
             let matches = self.get_pixel(x, y) == Some(target);
             if matches && !in_span {
-                stack.push((x, y));
+                queue.push(x, y);
                 in_span = true;
             } else if !matches {
                 in_span = false;
@@ -1079,6 +1205,133 @@ mod tests {
         let mut large = Canvas::new(256, 256, Color::WHITE).unwrap();
         assert!(large.flood_fill(Point::new(128, 128), Color::CYAN));
         assert_eq!(count_color(&large, Color::CYAN), 256 * 256);
+    }
+
+    #[test]
+    fn flood_fill_checkerboard_and_comb_stay_bounded_and_exact() {
+        // Checkerboard: only origin matches as a 4-connected component
+        let mut checker = Canvas::new(64, 64, Color::WHITE).unwrap();
+        for y in 0..64 {
+            for x in 0..64 {
+                if (x + y) % 2 == 1 {
+                    checker.set_pixel(x, y, Color::BLACK);
+                }
+            }
+        }
+        assert!(checker.flood_fill(Point::new(0, 0), Color::RED));
+        assert_eq!(count_color(&checker, Color::RED), 1);
+        assert_eq!(checker.get_pixel(1, 0), Some(Color::BLACK));
+        assert_eq!(checker.get_pixel(2, 0), Some(Color::WHITE));
+
+        // 512x512 alternating solid/perforated comb overflows MAX_FLOOD_FILL_STACK (16,384)
+        // and exercises SeedBitset deduplication and batch draining.
+        let mut comb = Canvas::new(512, 512, Color::WHITE).unwrap();
+        for y in 0..512 {
+            for x in 0..512 {
+                if y % 2 == 1 && x % 2 == 1 {
+                    comb.set_pixel(x, y, Color::BLACK);
+                }
+            }
+        }
+        // Carve an isolated white pocket in the bottom-right corner adjacent to a
+        // pre-existing replacement-colored (RED) pixel to ensure no leaking occurs.
+        for x in 508..512 {
+            comb.set_pixel(x, 508, Color::BLACK);
+        }
+        for y in 508..512 {
+            comb.set_pixel(508, y, Color::BLACK);
+        }
+        comb.set_pixel(510, 510, Color::RED);
+        comb.set_pixel(511, 510, Color::WHITE);
+        comb.set_pixel(510, 511, Color::WHITE);
+        comb.set_pixel(511, 511, Color::WHITE);
+        let mut expected_filled = 0;
+        for y in 0..512 {
+            for x in 0..512 {
+                if (x >= 508 && y >= 508) || comb.get_pixel(x, y) == Some(Color::BLACK) {
+                    continue;
+                }
+                expected_filled += 1;
+            }
+        }
+
+        assert!(comb.flood_fill(Point::new(0, 0), Color::RED));
+        // Pre-existing RED pixel in the isolated pocket is +1; interior white stays untouched.
+        assert_eq!(count_color(&comb, Color::RED), expected_filled + 1);
+        assert_eq!(comb.get_pixel(511, 511), Some(Color::WHITE));
+        assert_eq!(comb.get_pixel(510, 511), Some(Color::WHITE));
+        assert_eq!(comb.get_pixel(511, 510), Some(Color::WHITE));
+        assert_eq!(comb.get_pixel(1, 1), Some(Color::BLACK));
+    }
+
+    #[test]
+    fn seed_bitset_handles_bounds_and_deduplication() {
+        use super::{MAX_FLOOD_FILL_STACK, SeedBitset};
+
+        let mut bs = SeedBitset::new(8, 4);
+        let mut out = Vec::new();
+        bs.drain_into(&mut out, |_, _| true);
+        assert!(out.is_empty());
+
+        bs.set(-1, 0);
+        bs.set(0, -1);
+        bs.set(8, 0);
+        bs.set(0, 4);
+        assert!(bs.active_words.is_empty());
+
+        bs.set(3, 2);
+        bs.set(3, 2);
+        bs.set(7, 3);
+        assert_eq!(bs.active_words.len(), 1);
+
+        // Pre-populate stack to MAX_FLOOD_FILL_STACK - 1 to exercise partial word drain.
+        out.resize(MAX_FLOOD_FILL_STACK - 1, (0, 0));
+        bs.drain_into(&mut out, |_, _| true);
+        assert_eq!(out.len(), MAX_FLOOD_FILL_STACK);
+        assert_eq!(out.last().copied(), Some((3, 2)));
+        assert_eq!(bs.active_words.len(), 1);
+
+        out.clear();
+        bs.drain_into(&mut out, |_, _| true);
+        assert_eq!(out, vec![(7, 3)]);
+        assert!(bs.active_words.is_empty());
+    }
+
+    #[test]
+    fn flood_fill_sparse_overflow_comb_and_stem_completes_exact() {
+        // 512x512 alternating solid/perforated comb in the top of a 520x1024 canvas,
+        // connected downward at x=510 and across the bottom to an upward stem at x=513.
+        let mut canvas = Canvas::new(520, 1024, Color::BLACK).unwrap();
+        let mut expected = 0;
+        for y in 0..512 {
+            for x in 0..512 {
+                if !(y % 2 == 1 && x % 2 == 1) {
+                    canvas.set_pixel(x, y, Color::WHITE);
+                    expected += 1;
+                }
+            }
+        }
+        // Downward connector from bottom of comb at x=510.
+        for y in 512..=1020 {
+            canvas.set_pixel(510, y, Color::WHITE);
+            expected += 1;
+        }
+        // Bottom bridge from x=510 to x=513.
+        for x in 511..=513 {
+            canvas.set_pixel(x, 1020, Color::WHITE);
+            expected += 1;
+        }
+        // Upward stem at x=513 (sparse continuation across otherwise empty rows).
+        for y in 0..1020 {
+            canvas.set_pixel(513, y, Color::WHITE);
+            expected += 1;
+        }
+
+        assert!(canvas.flood_fill(Point::new(0, 0), Color::CYAN));
+        assert_eq!(count_color(&canvas, Color::CYAN), expected);
+        assert_eq!(canvas.get_pixel(513, 0), Some(Color::CYAN));
+        assert_eq!(canvas.get_pixel(512, 0), Some(Color::BLACK));
+        assert_eq!(canvas.get_pixel(1, 1), Some(Color::BLACK));
     }
 
     #[test]

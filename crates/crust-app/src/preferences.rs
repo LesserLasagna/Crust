@@ -346,20 +346,52 @@ pub fn default_preferences_path() -> Option<PathBuf> {
     default_preferences_path_from(|key| std::env::var_os(key))
 }
 
+/// Opens `path` for reading without waiting for a writer when it is a FIFO.
+///
+/// On Linux targets that use the generic `O_NONBLOCK` value (all but MIPS and
+/// SPARC) the open is non-blocking, so a preferences file swapped for a FIFO
+/// after the caller's regular-file check cannot stall startup. Elsewhere this is
+/// a plain open and only the caller's checks apply.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_without_blocking(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips32r6",
+            target_arch = "mips64",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+        ))
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        /// Generic Linux `O_NONBLOCK`; reads of a regular file are unaffected by it.
+        const O_NONBLOCK: i32 = 0o4000;
+        options.custom_flags(O_NONBLOCK);
+    }
+    options.open(path)
+}
+
 /// Loads user preferences from `path`, falling back cleanly to defaults when the
 /// file is missing, not a regular file, oversized, unreadable, or corrupt.
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn load_from_path(path: &Path) -> UserPreferences {
-    // Opening a FIFO with no writer blocks, so only regular files are opened. A file swapped
-    // for a FIFO between this check and the open can still block; that needs write access to
-    // the user's config directory.
+    // Opening a FIFO with no writer blocks, so only regular files are read. The
+    // check on the opened handle covers a file swapped after the path check.
     if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
         return UserPreferences::default();
     }
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = open_without_blocking(path) else {
         return UserPreferences::default();
     };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return UserPreferences::default();
+    }
     let mut raw = String::new();
     let Ok(read) = file
         .take(MAX_PREFERENCES_BYTES + 1)
@@ -851,6 +883,25 @@ mod tests {
             }
             assert!(fifo.exists());
             assert_eq!(load_from_path(&fifo), UserPreferences::default());
+
+            // The open itself returns at once on Linux, which covers a FIFO
+            // swapped in after the regular-file check; the handle check then
+            // rejects it. A worker thread bounds the wait if it ever blocks.
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            {
+                let (done, opened) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let is_file = super::open_without_blocking(&fifo)
+                        .and_then(|file| file.metadata())
+                        .map(|meta| meta.is_file());
+                    let _ = done.send(is_file.ok());
+                });
+                let result = opened.recv_timeout(std::time::Duration::from_secs(10));
+                assert_eq!(result, Ok(Some(false)), "open blocked or failed");
+            }
         }
 
         let _ = std::fs::remove_dir_all(&base);

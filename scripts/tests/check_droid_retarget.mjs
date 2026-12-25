@@ -35,6 +35,7 @@ function loadLifecycle(env = {}) {
     planIncrementalReview: plan,
     lifecycleWarning: () => () => {},
     GITHUB_SERVER_URL: "https://github.com",
+    reviewJobUrl: () => "",
     createReviewCheck: noop,
     checkClient: value => value,
     createEyes: noop,
@@ -52,6 +53,9 @@ const security = load("tag/index.ts", "hasExistingSecurityReview", {
   DROID_APP_BOT_ID: 1,
   decodeReviewState: JSON.parse,
   hasSummaryMarker: () => true,
+  iterateCommentPages: async function* (fetch) {
+    yield (await fetch({ per_page: 100, page: 1 })).data;
+  },
 });
 let pullsGetCalls = 0;
 const octokit = {
@@ -256,6 +260,7 @@ for (const {
   const finish = load("github/operations/review-lifecycle.ts", "finishReviewLifecycle", {
     process: { env: { SECURITY_REVIEW_ENABLED: envEnabled } }, Date,
     lifecycleWarning: () => () => {},
+    reviewJobUrl: () => "",
     redactCredentials: value => value,
     renderReviewSummary: () => "",
     reviewConfigFromEnvironment: () => ({
@@ -267,6 +272,7 @@ for (const {
     }),
     reviewCheckConclusion: () => "success",
     renderCheckRun: () => ({ title: "", summary: "", text: "" }),
+    unlistedFindingCount: () => 0,
     updateReviewCheck: noop,
     checkClient: value => value,
     saveReviewLifecycle: noop,
