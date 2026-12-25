@@ -423,3 +423,91 @@ fn shift_enter_commits_floating_selection_when_no_text_draft_is_open() {
     assert_eq!(app.state.canvas.get_pixel(0, 0), Some(Color::BLUE));
     assert_eq!(app.state.history.undo_len(), 1);
 }
+
+#[test]
+fn delete_selection_followed_by_ctrl_z_and_ctrl_y_with_button_focus() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    app.state.canvas = crust_core::Canvas::new(10, 10, Color::WHITE).unwrap();
+    app.state.set_primary_color(Color::RED);
+    app.state.begin_stroke(
+        crust_core::Point::new(2, 2),
+        crate::state::PointerButton::Primary,
+    );
+    app.state.end_stroke();
+    assert_eq!(app.state.canvas.get_pixel(2, 2), Some(Color::RED));
+
+    app.state.set_tool(crust_core::Tool::Select);
+    app.state.begin_stroke(
+        crust_core::Point::new(1, 1),
+        crate::state::PointerButton::Primary,
+    );
+    app.state.continue_stroke(crust_core::Point::new(3, 3));
+    app.state.end_stroke();
+    app.state.delete_selection();
+    assert_eq!(app.state.canvas.get_pixel(2, 2), Some(Color::WHITE));
+    assert_eq!(app.state.history.undo_len(), 2);
+
+    // Non-text widget focus (text_focus=true, text_edit_focused=false) must not swallow Ctrl+Z/Y.
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+    let key_cmd = |key, shift| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers {
+            command: true,
+            ctrl: true,
+            shift,
+            ..Default::default()
+        },
+    };
+    ctx.input(|i| {
+        let mut input = i.clone();
+        input.events = vec![key_cmd(egui::Key::Z, false)];
+        assert_eq!(
+            app.shortcut_from_input(&input, true, false),
+            Some(crate::state::ShortcutCommand::Undo)
+        );
+    });
+
+    run_frame(
+        &ctx,
+        &mut app,
+        egui::RawInput {
+            events: vec![key_cmd(egui::Key::Z, false)],
+            ..Default::default()
+        },
+    );
+    assert_eq!(app.state.canvas.get_pixel(2, 2), Some(Color::RED));
+
+    run_frame(
+        &ctx,
+        &mut app,
+        egui::RawInput {
+            events: vec![key_cmd(egui::Key::Y, false)],
+            ..Default::default()
+        },
+    );
+    assert_eq!(app.state.canvas.get_pixel(2, 2), Some(Color::WHITE));
+
+    run_frame(
+        &ctx,
+        &mut app,
+        egui::RawInput {
+            events: vec![key_cmd(egui::Key::Z, false)],
+            ..Default::default()
+        },
+    );
+    assert_eq!(app.state.canvas.get_pixel(2, 2), Some(Color::RED));
+
+    run_frame(
+        &ctx,
+        &mut app,
+        egui::RawInput {
+            events: vec![key_cmd(egui::Key::Z, true)],
+            ..Default::default()
+        },
+    );
+    assert_eq!(app.state.canvas.get_pixel(2, 2), Some(Color::WHITE));
+}

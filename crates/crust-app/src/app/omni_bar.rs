@@ -531,6 +531,33 @@ mod tests {
     }
 
     #[test]
+    fn undo_and_redo_chords_work_when_non_text_widget_has_focus_but_not_in_text_edit() {
+        let ctx = egui::Context::default();
+        let size = egui::vec2(800.0, 600.0);
+        let app = PaintApp::new();
+        for (key, shift, expected) in [
+            (egui::Key::Z, false, ShortcutCommand::Undo),
+            (egui::Key::Y, false, ShortcutCommand::Redo),
+            (egui::Key::Z, true, ShortcutCommand::Redo),
+        ] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
+                    events: vec![key_event(key, true, shift, false)],
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.ctx().input(|i| {
+                        assert_eq!(app.shortcut_from_input(i, true, false), Some(expected));
+                        assert_eq!(app.shortcut_from_input(i, true, true), None);
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn bracket_brush_shortcuts_follow_event_modifiers_and_preserve_repeat() {
         let ctx = egui::Context::default();
         let size = egui::vec2(800.0, 600.0);
