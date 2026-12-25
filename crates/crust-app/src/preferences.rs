@@ -348,17 +348,28 @@ pub fn default_preferences_path() -> Option<PathBuf> {
 
 /// Opens `path` for reading without waiting for a writer when it is a FIFO.
 ///
-/// On Linux the open is non-blocking, so a preferences file swapped for a FIFO
+/// On Linux targets that use the generic `O_NONBLOCK` value (all but MIPS and
+/// SPARC) the open is non-blocking, so a preferences file swapped for a FIFO
 /// after the caller's regular-file check cannot stall startup. Elsewhere this is
 /// a plain open and only the caller's checks apply.
 #[cfg(not(target_arch = "wasm32"))]
 fn open_without_blocking(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips32r6",
+            target_arch = "mips64",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+        ))
+    ))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        /// `O_NONBLOCK` on Linux; reads of a regular file are unaffected by it.
+        /// Generic Linux `O_NONBLOCK`; reads of a regular file are unaffected by it.
         const O_NONBLOCK: i32 = 0o4000;
         options.custom_flags(O_NONBLOCK);
     }
@@ -876,7 +887,10 @@ mod tests {
             // The open itself returns at once on Linux, which covers a FIFO
             // swapped in after the regular-file check; the handle check then
             // rejects it. A worker thread bounds the wait if it ever blocks.
-            #[cfg(target_os = "linux")]
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
             {
                 let (done, opened) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {

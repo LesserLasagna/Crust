@@ -428,3 +428,41 @@ fn stroke_that_never_reaches_the_canvas_leaves_history_untouched() {
     assert!(state.undo());
     assert_eq!(state.canvas, before);
 }
+
+#[test]
+fn stroke_whose_brush_overlaps_an_edge_from_outside_is_recorded() {
+    // An 8 px stamp covers offsets -3..=4 around its center.
+    for tool in [Tool::Pencil, Tool::Eraser] {
+        let mut state = small_state(8, 8);
+        state.set_secondary_color(Color::BLUE);
+        state.set_tool(tool);
+        state.set_brush_size(8);
+        let blank = state.canvas.clone();
+
+        // Centered 5 px left of the canvas, or 3 px past its right edge: no overlap.
+        for x in [-5, 11] {
+            state.begin_stroke(Point::new(x, 4), PointerButton::Primary);
+            state.end_stroke();
+        }
+        assert_eq!(state.canvas, blank);
+        assert!(!state.history.can_undo());
+
+        // Centered 3 px left of the canvas: the stamp reaches columns 0 and 1.
+        let button = if tool == Tool::Eraser {
+            PointerButton::Secondary
+        } else {
+            PointerButton::Primary
+        };
+        state.begin_stroke(Point::new(-3, 4), button);
+        state.end_stroke();
+        assert_ne!(state.canvas, blank, "{tool:?}");
+        assert_eq!(state.history.undo_len(), 1);
+        assert!(state.undo());
+        assert_eq!(state.canvas, blank);
+
+        // Just past the right edge, still overlapping the last column.
+        state.begin_stroke(Point::new(10, 4), button);
+        state.end_stroke();
+        assert_eq!(state.history.undo_len(), 1);
+    }
+}

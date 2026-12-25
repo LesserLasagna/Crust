@@ -360,16 +360,29 @@ fn parse_dimensions(width_text: &str, height_text: &str) -> Result<(u32, u32), S
 }
 
 /// Whether a brush segment from `from` to `to` can touch `canvas`: its bounding
-/// box, grown by the brush size, overlaps the canvas. Conservative: a diagonal
-/// segment passing just outside a corner still counts.
-fn stroke_reaches_canvas(canvas: &Canvas, style: StrokeStyle, from: Point, to: Point) -> bool {
-    let reach = i64::from(style.effective_size());
+/// box, grown by the extent of a brush stamp on each side, overlaps the canvas.
+/// Never misses a segment that paints; a diagonal one passing just outside a
+/// corner still counts.
+#[must_use]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn stroke_reaches_canvas(
+    canvas: &Canvas,
+    style: StrokeStyle,
+    from: Point,
+    to: Point,
+) -> bool {
+    // A stamp of diameter `d` covers offsets `-(d - 1) / 2 ..= d / 2` around its center.
+    let diameter = i64::from(style.effective_size());
+    let (before, after) = ((diameter - 1) / 2, diameter / 2);
     let (min_x, max_x) = (i64::from(from.x.min(to.x)), i64::from(from.x.max(to.x)));
     let (min_y, max_y) = (i64::from(from.y.min(to.y)), i64::from(from.y.max(to.y)));
-    max_x + reach >= 0
-        && max_y + reach >= 0
-        && min_x - reach < i64::from(canvas.width())
-        && min_y - reach < i64::from(canvas.height())
+    max_x + after >= 0
+        && max_y + after >= 0
+        && min_x - before < i64::from(canvas.width())
+        && min_y - before < i64::from(canvas.height())
 }
 
 /// Returns a human-readable label for a [`Tool`].
