@@ -679,4 +679,22 @@ fn stroke_reaches_canvas_matches_exact_circular_stamp_geometry() {
             );
         }
     }
+
+    // Near-edge segments whose truncated early-exit clip previously disagreed with `draw_line`.
+    for (w, h, size, from, to) in [
+        (16, 16, 1_u16, Point::new(-13, 0), Point::new(10, -2)),
+        (23, 19, 3_u16, Point::new(41, -1), Point::new(-40, -6)),
+    ] {
+        let style = StrokeStyle::new(size, false);
+        let mut line_canvas = Canvas::new(w, h, Color::WHITE).unwrap();
+        line_canvas.draw_line(from, to, Color::BLACK, style);
+        assert!(
+            line_canvas.is_dirty(),
+            "expected counterexample to paint on {w}x{h} size={size}"
+        );
+        assert!(
+            line_canvas.stroke_reaches_canvas(from, to, style),
+            "expected stroke_reaches_canvas parity on {w}x{h} size={size}"
+        );
+    }
 }

@@ -396,24 +396,6 @@ impl Canvas {
             return stamp_touches_canvas(self.width(), self.height(), from, size);
         }
 
-        let d = i64::from(size);
-        let min_off = -((d - 1) / 2);
-        let max_off = d / 2;
-        let w = i64::from(self.width());
-        let h = i64::from(self.height());
-        if clip_segment(
-            from,
-            to,
-            -max_off - 1,
-            w - min_off,
-            -max_off - 1,
-            h - min_off,
-        )
-        .is_none()
-        {
-            return false;
-        }
-
         for_each_line_point(self.width(), self.height(), from, to, size, |point| {
             if stamp_touches_canvas(self.width(), self.height(), point, size) {
                 ControlFlow::Break(())

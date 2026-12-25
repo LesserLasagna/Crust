@@ -370,8 +370,6 @@ fn parse_dimensions(width_text: &str, height_text: &str) -> Result<(u32, u32), S
     Ok((w, h))
 }
 
-/// Whether a brush segment from `from` to `to` can touch `canvas`: its bounding
-/// box, grown by the extent of a brush stamp on each side, overlaps the canvas.
 /// Returns whether a circular brush stroke from `from` to `to` with `style`
 /// paints at least one pixel on `canvas`.
 #[must_use]

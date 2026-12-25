@@ -929,7 +929,11 @@ fn cancel_save_as_and_direct_modal_openers_clear_pending_after_save() {
     state.open_save_as_modal();
     assert_eq!(state.pending_after_save, None);
     state.close_modal();
-    // Non-document overlays preserve pending_after_save and pending_dropped_file on open and close.
+}
+
+#[test]
+fn non_document_overlays_preserve_pending_actions_on_open_and_close() {
+    let mut state = small_state(6, 6);
     for opener in [
         PaintAppState::open_settings_modal,
         PaintAppState::open_about_modal,
