@@ -129,14 +129,19 @@ fn web_save_and_save_as_cover_fs_access_and_download_fallback() {
     let mut state = dirty_state();
 
     // File System Access without retained handle -> SaveAsPicker
+    let untitled_png = state.canvas.to_png_bytes().unwrap();
     state.queue_web_save(true, false);
-    assert_eq!(
+    assert!(matches!(
         state.take_web_intent(),
         Some(WebFileIntent::SaveAsPicker {
-            suggested_name: "untitled.png".to_owned(),
-            bytes: state.canvas.to_png_bytes().unwrap(),
-        })
-    );
+            doc_gen,
+            suggested_name,
+            bytes,
+            ..
+        }) if doc_gen == state.document_generation
+            && suggested_name == "untitled.png"
+            && bytes == untitled_png
+    ));
 
     // Completing Save updates active_path to basename and clears dirty
     state.finish_external_save("sprite", Ok(()));
@@ -154,25 +159,37 @@ fn web_save_and_save_as_cover_fs_access_and_download_fallback() {
     ));
 
     // FS Access Save As always prompts SaveAsPicker even when handle retained
+    let expected_png = state.canvas.to_png_bytes().unwrap();
     state.queue_web_save_as(true);
-    assert_eq!(
+    assert!(matches!(
         state.take_web_intent(),
         Some(WebFileIntent::SaveAsPicker {
-            suggested_name: "sprite.png".to_owned(),
-            bytes: state.canvas.to_png_bytes().unwrap(),
-        })
-    );
+            doc_gen,
+            suggested_name,
+            bytes,
+            ..
+        }) if doc_gen == state.document_generation
+            && suggested_name == "sprite.png"
+            && bytes == expected_png
+    ));
 
     // Download fallback with active filename -> immediate Download intent
     state.queue_web_save(false, false);
-    assert_eq!(
+    assert!(matches!(
         state.take_web_intent(),
         Some(WebFileIntent::Download {
-            filename: "sprite.png".to_owned(),
-            bytes: state.canvas.to_png_bytes().unwrap(),
-        })
-    );
+            doc_gen,
+            filename,
+            bytes,
+            ..
+        }) if doc_gen == state.document_generation
+            && filename == "sprite.png"
+            && bytes == expected_png
+    ));
+}
 
+#[test]
+fn web_save_untitled_download_prompt_validates_filename_and_errors() {
     // Download fallback without active filename -> SaveAsPath filename prompt
     let mut untitled = dirty_state();
     untitled.queue_web_save(false, false);
@@ -414,4 +431,51 @@ fn web_save_picker_fallback_and_abort_cancel_semantics() {
     assert_eq!(state.status_message, "Saved untitled.png");
     assert_eq!(state.pending_after_save, None);
     assert!(matches!(state.modal, ActiveModal::NewCanvas { .. }));
+
+    // 3. Blocked fallback download (e.g. SecurityError in sandboxed iframe without allow-downloads)
+    //    must keep dirty state and not execute pending_after_save or open dropped PNG.
+    state.close_modal();
+    state.begin_stroke(Point::new(0, 0), PointerButton::Primary);
+    state.end_stroke();
+    state.request_new_canvas();
+    state.confirm_unsaved_save_web(true, false);
+    let Some(WebFileIntent::SaveAsPicker {
+        doc_gen,
+        snapshot_hash,
+        ..
+    }) = state.take_web_intent()
+    else {
+        panic!("expected SaveAsPicker");
+    };
+    state.finish_external_save_checked(
+        doc_gen,
+        snapshot_hash,
+        "",
+        Err("SecurityError: Blocked download".to_owned()),
+    );
+    assert!(state.canvas.is_dirty());
+    assert_eq!(state.pending_after_save, None);
+    assert_eq!(state.status_message, "SecurityError: Blocked download");
+
+    // 4. Later edit during in-flight SaveInPlace fallback keeps newer edits dirty.
+    state.request_new_canvas();
+    state.confirm_unsaved_save_web(true, true);
+    let Some(WebFileIntent::SaveInPlace {
+        doc_gen,
+        snapshot_hash,
+        ..
+    }) = state.take_web_intent()
+    else {
+        panic!("expected SaveInPlace");
+    };
+    state.set_primary_color(Color::BLUE);
+    state.begin_stroke(Point::new(1, 1), PointerButton::Primary);
+    state.end_stroke();
+    state.finish_external_save_checked(doc_gen, snapshot_hash, ".png", Ok(()));
+    assert!(state.canvas.is_dirty());
+    assert_eq!(state.pending_after_save, None);
+    assert_eq!(
+        state.status_message,
+        "Exported earlier snapshot as untitled.png (newer edits unsaved)"
+    );
 }

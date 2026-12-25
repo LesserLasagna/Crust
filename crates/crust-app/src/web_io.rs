@@ -160,10 +160,46 @@ export async function pick_open_png(enforceMaxBytes) {
 function normalizePngFilename(filename) {
   const trimmed = typeof filename === "string" ? filename.trim() : "";
   const base = trimmed || "untitled.png";
-  return base.toLowerCase().endsWith(".png") ? base : `${base}.png`;
+  return base.toLowerCase() === ".png"
+    ? "untitled.png"
+    : base.toLowerCase().endsWith(".png")
+      ? base
+      : `${base}.png`;
 }
 
-function saveViaBlobFallback(suggestedName, payload) {
+function isDownloadBlockedContext() {
+  try {
+    if (typeof document === "undefined" || !document.body) {
+      return true;
+    }
+    if (
+      typeof HTMLAnchorElement !== "undefined" &&
+      !("download" in HTMLAnchorElement.prototype)
+    ) {
+      return true;
+    }
+    if (typeof window !== "undefined" && window.frameElement) {
+      const sandbox = window.frameElement.getAttribute("sandbox");
+      if (
+        sandbox !== null &&
+        !sandbox.toLowerCase().split(/\s+/).includes("allow-downloads")
+      ) {
+        return true;
+      }
+    }
+  } catch (_) {
+    return true;
+  }
+  return false;
+}
+
+function saveViaBlobFallback(suggestedName, payload, pickerErr) {
+  if ((pickerErr && pickerErr.name === "SecurityError") || isDownloadBlockedContext()) {
+    return {
+      kind: 2,
+      error: (pickerErr && errorMessage(pickerErr)) || "Browser blocked download fallback",
+    };
+  }
   const filename = normalizePngFilename(suggestedName);
   activeSaveHandle = null;
   const err = download_png_blob(filename, payload);
@@ -176,9 +212,9 @@ function saveViaBlobFallback(suggestedName, payload) {
 export async function save_png_in_place(bytes) {
   const payload = new Uint8Array(bytes);
   if (!activeSaveHandle) {
-    return saveViaBlobFallback("untitled.png", payload);
+    return saveViaBlobFallback("untitled.png", payload, null);
   }
-  const fallbackName = activeSaveHandle.name || "untitled.png";
+  const fallbackName = normalizePngFilename(activeSaveHandle.name || "untitled.png");
   try {
     const writable = await activeSaveHandle.createWritable();
     await writable.write(payload);
@@ -191,22 +227,22 @@ export async function save_png_in_place(bytes) {
     if (isAbortError(err)) {
       return { kind: 1 };
     }
-    return saveViaBlobFallback(fallbackName, payload);
+    return saveViaBlobFallback(fallbackName, payload, err);
   }
 }
 
 export async function pick_save_png(suggestedName, bytes) {
   const payload = new Uint8Array(bytes);
-  const fallbackName = normalizePngFilename(suggestedName);
+  let chosenName = normalizePngFilename(suggestedName);
   if (
     typeof window === "undefined" ||
     typeof window.showSaveFilePicker !== "function"
   ) {
-    return saveViaBlobFallback(fallbackName, payload);
+    return saveViaBlobFallback(chosenName, payload, null);
   }
   try {
     const handle = await window.showSaveFilePicker({
-      suggestedName: fallbackName,
+      suggestedName: chosenName,
       types: [
         {
           description: "PNG image",
@@ -214,24 +250,28 @@ export async function pick_save_png(suggestedName, bytes) {
         },
       ],
     });
+    chosenName = normalizePngFilename(handle.name || chosenName);
     const writable = await handle.createWritable();
     await writable.write(payload);
     await writable.close();
     activeSaveHandle = handle;
     return {
       kind: 0,
-      name: handle.name || fallbackName,
+      name: chosenName,
     };
   } catch (err) {
     if (isAbortError(err)) {
       return { kind: 1 };
     }
-    return saveViaBlobFallback(fallbackName, payload);
+    return saveViaBlobFallback(chosenName, payload, err);
   }
 }
 
 export function download_png_blob(filename, bytes) {
   try {
+    if (isDownloadBlockedContext()) {
+      return "Browser blocked download fallback";
+    }
     const payload = new Uint8Array(bytes);
     const blob = new Blob([payload], { type: "image/png" });
     const url = URL.createObjectURL(blob);
@@ -355,11 +395,22 @@ pub(crate) enum WebIoEvent {
     OpenFailed(String),
     /// Browser save or download succeeded.
     Saved {
+        /// Document generation active when the save was queued.
+        doc_gen: u64,
+        /// Hash of the canvas RGBA buffer at save dispatch time.
+        snapshot_hash: u64,
         /// Basename written to handle or download.
         name: String,
     },
     /// Browser save or download failed.
-    SaveFailed(String),
+    SaveFailed {
+        /// Document generation active when the save was queued.
+        doc_gen: u64,
+        /// Hash of the canvas RGBA buffer at save dispatch time.
+        snapshot_hash: u64,
+        /// Human-readable error message.
+        message: String,
+    },
     /// User cancelled a browser picker dialog.
     Cancelled,
 }
@@ -434,6 +485,19 @@ impl WebIoBridge {
         });
     }
 
+    fn dispatch_save_async<F>(&self, ctx: &egui::Context, doc_gen: u64, snapshot_hash: u64, fut: F)
+    where
+        F: std::future::Future<Output = Result<JsValue, JsValue>> + 'static,
+    {
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let event = save_result_to_event(doc_gen, snapshot_hash, fut.await);
+            let _ = tx.send(event);
+            ctx.request_repaint();
+        });
+    }
+
     /// Dispatches a queued [`WebFileIntent`] using non-blocking browser APIs.
     pub(crate) fn dispatch(&self, intent: WebFileIntent, ctx: &egui::Context) {
         match intent {
@@ -459,34 +523,44 @@ impl WebIoBridge {
                     },
                 });
             }
-            WebFileIntent::SaveInPlace { bytes } => {
-                let tx = self.tx.clone();
-                let ctx = ctx.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let event = save_result_to_event(js_save_png_in_place(&bytes).await);
-                    let _ = tx.send(event);
-                    ctx.request_repaint();
+            WebFileIntent::SaveInPlace {
+                doc_gen,
+                snapshot_hash,
+                bytes,
+            } => {
+                self.dispatch_save_async(ctx, doc_gen, snapshot_hash, async move {
+                    js_save_png_in_place(&bytes).await
                 });
             }
             WebFileIntent::SaveAsPicker {
+                doc_gen,
+                snapshot_hash,
                 suggested_name,
                 bytes,
             } => {
-                let tx = self.tx.clone();
-                let ctx = ctx.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let event =
-                        save_result_to_event(js_pick_save_png(&suggested_name, &bytes).await);
-                    let _ = tx.send(event);
-                    ctx.request_repaint();
+                self.dispatch_save_async(ctx, doc_gen, snapshot_hash, async move {
+                    js_pick_save_png(&suggested_name, &bytes).await
                 });
             }
-            WebFileIntent::Download { filename, bytes } => {
+            WebFileIntent::Download {
+                doc_gen,
+                snapshot_hash,
+                filename,
+                bytes,
+            } => {
                 let err = js_download_png_blob(&filename, &bytes);
                 let event = if err.is_empty() {
-                    WebIoEvent::Saved { name: filename }
+                    WebIoEvent::Saved {
+                        doc_gen,
+                        snapshot_hash,
+                        name: filename,
+                    }
                 } else {
-                    WebIoEvent::SaveFailed(err)
+                    WebIoEvent::SaveFailed {
+                        doc_gen,
+                        snapshot_hash,
+                        message: err,
+                    }
                 };
                 let _ = self.tx.send(event);
                 ctx.request_repaint();
@@ -517,16 +591,30 @@ impl WebIoBridge {
     }
 }
 
-fn save_result_to_event(res: Result<JsValue, JsValue>) -> WebIoEvent {
+fn save_result_to_event(
+    doc_gen: u64,
+    snapshot_hash: u64,
+    res: Result<JsValue, JsValue>,
+) -> WebIoEvent {
     match res {
         Ok(val) => match js_result_kind(&val) {
             RESULT_OK => WebIoEvent::Saved {
+                doc_gen,
+                snapshot_hash,
                 name: js_result_name(&val),
             },
             RESULT_CANCELLED => WebIoEvent::Cancelled,
-            _ => WebIoEvent::SaveFailed(js_result_error(&val)),
+            _ => WebIoEvent::SaveFailed {
+                doc_gen,
+                snapshot_hash,
+                message: js_result_error(&val),
+            },
         },
-        Err(err) => WebIoEvent::SaveFailed(format_js_error(&err)),
+        Err(err) => WebIoEvent::SaveFailed {
+            doc_gen,
+            snapshot_hash,
+            message: format_js_error(&err),
+        },
     }
 }
 

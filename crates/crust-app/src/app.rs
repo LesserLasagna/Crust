@@ -641,11 +641,25 @@ impl PaintApp {
                 WebIoEvent::OpenFailed(msg) => {
                     self.state.status_message = msg;
                 }
-                WebIoEvent::Saved { name } => {
-                    self.state.finish_external_save(&name, Ok(()));
+                WebIoEvent::Saved {
+                    doc_gen,
+                    snapshot_hash,
+                    name,
+                } => {
+                    self.state
+                        .finish_external_save_checked(doc_gen, snapshot_hash, &name, Ok(()));
                 }
-                WebIoEvent::SaveFailed(msg) => {
-                    self.state.finish_external_save("", Err(msg));
+                WebIoEvent::SaveFailed {
+                    doc_gen,
+                    snapshot_hash,
+                    message,
+                } => {
+                    self.state.finish_external_save_checked(
+                        doc_gen,
+                        snapshot_hash,
+                        "",
+                        Err(message),
+                    );
                 }
                 WebIoEvent::Cancelled => {
                     self.state.cancel_external_file_op();
