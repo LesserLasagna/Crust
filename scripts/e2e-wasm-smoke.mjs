@@ -23,6 +23,7 @@ import zlib from "node:zlib";
 
 import {
   hasSetCookie,
+  probeHttpRedirect,
   validateRedirect,
   validateSecurityHeaders,
   validateWasmMime,
@@ -264,14 +265,11 @@ function assertValidVersionManifest(manifest) {
 
 async function verifyLiveEdgeHeaders(origin) {
   const httpOrigin = `http://${new URL(origin).host}/`;
-  const redirectRes = await fetch(httpOrigin, {
-    redirect: "manual",
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (hasSetCookie(redirectRes.headers)) {
+  const redirectProbe = await probeHttpRedirect(httpOrigin, timeoutMs);
+  if (redirectProbe.hasSetCookie) {
     throw new Error(`Unexpected Set-Cookie header on HTTP redirect probe (${httpOrigin})`);
   }
-  validateRedirect(redirectRes.status, redirectRes.headers.get("location"), origin);
+  validateRedirect(redirectProbe.status, redirectProbe.locations, origin);
 
   const indexRes = await fetch(`${origin}/`, {
     signal: AbortSignal.timeout(timeoutMs),

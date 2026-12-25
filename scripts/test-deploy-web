@@ -540,11 +540,11 @@ if command -v node >/dev/null 2>&1; then
 
   # 20. Strict edge policy validator rejects weakened headers, Set-Cookie, and application/wasmfoo.
   node --input-type=module - "$top/scripts/lib/web-edge-policy.mjs" <<'NODE'
+import http from "node:http";
 import { pathToFileURL } from "node:url";
 
-const { validateRedirect, validateSecurityHeaders, validateWasmMime } = await import(
-  pathToFileURL(process.argv[2]).href
-);
+const { probeHttpRedirect, validateRedirect, validateSecurityHeaders, validateWasmMime } =
+  await import(pathToFileURL(process.argv[2]).href);
 
 const validHeaders = {
   "strict-transport-security": "max-age=15552000; includeSubDomains",
@@ -602,6 +602,49 @@ for (const fn of mustFail) {
   if (!threw) {
     throw new Error("Expected strict edge policy validator to reject weakened input");
   }
+}
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/dup-empty") {
+    res.writeHead(301, [
+      ["Location", "https://crust.run/"],
+      ["Location", ""],
+    ]);
+  } else if (req.url === "/comma") {
+    res.writeHead(301, [["Location", "https://crust.run/releases/stable,web/"]]);
+  } else if (req.url === "/empty-cookie") {
+    res.writeHead(301, [
+      ["Location", "https://crust.run/"],
+      ["Set-Cookie", ""],
+    ]);
+  }
+  res.end();
+});
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+try {
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const dup = await probeHttpRedirect(`${base}/dup-empty`, 5000);
+  if (dup.locations.length !== 2) {
+    throw new Error(`Expected 2 Location headers, got ${dup.locations.length}`);
+  }
+  let dupThrew = false;
+  try {
+    validateRedirect(dup.status, dup.locations, "https://crust.run");
+  } catch {
+    dupThrew = true;
+  }
+  if (!dupThrew) {
+    throw new Error("Expected duplicate Location (valid + empty) to be rejected");
+  }
+  const comma = await probeHttpRedirect(`${base}/comma`, 5000);
+  validateRedirect(comma.status, comma.locations, "https://crust.run");
+  const cookie = await probeHttpRedirect(`${base}/empty-cookie`, 5000);
+  if (!cookie.hasSetCookie) {
+    throw new Error("Expected empty Set-Cookie header to be detected");
+  }
+} finally {
+  server.close();
 }
 NODE
   printf 'ok: e2e-wasm-smoke.mjs syntax, CLI, and strict edge policy validation\n'

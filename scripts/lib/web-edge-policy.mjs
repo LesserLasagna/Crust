@@ -7,6 +7,7 @@
 //   node scripts/lib/web-edge-policy.mjs --domain-for-mode <cloudflare.config.ts> <staging|production>
 
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -257,6 +258,32 @@ export function parseRawHttpHeaders(text) {
     }
   }
   return { status, headers };
+}
+
+export function probeHttpRedirect(httpUrl, timeoutMs = 30_000) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(httpUrl, { method: "GET" }, (res) => {
+      const locations = [];
+      let sawSetCookie = false;
+      for (let i = 0; i + 1 < res.rawHeaders.length; i += 2) {
+        const key = res.rawHeaders[i].toLowerCase();
+        const val = res.rawHeaders[i + 1];
+        if (key === "location") {
+          locations.push(val);
+        } else if (key === "set-cookie") {
+          sawSetCookie = true;
+        }
+      }
+      res.resume();
+      resolve({ status: res.statusCode ?? 0, locations, hasSetCookie: sawSetCookie });
+    });
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`Timed out after ${timeoutMs}ms probing ${httpUrl}`));
+    }, timeoutMs);
+    req.on("close", () => clearTimeout(timer));
+    req.on("error", reject);
+    req.end();
+  });
 }
 
 export async function resolveDomainForMode(configPath, mode) {
