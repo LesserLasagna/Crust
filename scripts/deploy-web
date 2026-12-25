@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Verify and deploy Crust's WebAssembly bundle to Cloudflare Workers Static Assets
-# (`https://crust.run`, with `crust.lesserlasagna.com` alias) using the official `cf` CLI.
+# (`staging` -> `https://crust.lesserlasagna.com`, `prod` -> `https://crust.run`)
+# using the official `cf` CLI.
 #
 # Usage:
 #   scripts/deploy-web (--dir BUNDLE_DIR | --release TAG) [OPTIONS]
@@ -8,9 +9,10 @@
 # Options:
 #   --dir DIR               Deploy prebuilt WebAssembly assets from DIR
 #   --release TAG           Download crust-web-wasm.tar.gz + SHA256SUMS for TAG
+#   --env ENV               Target environment: staging or prod (default prod)
 #   --tag LABEL             Version tag metadata forwarded to `cf deploy`
 #   --message TEXT          Version message metadata forwarded to `cf deploy`
-#   --smoke-url URL         Base URL for post-deploy checks (default https://crust.run)
+#   --smoke-url URL         Base URL for post-deploy checks (defaults per --env)
 #   --skip-smoke            Skip HTTP smoke verification after deploy
 #   --allow-unconfigured    Exit 0 with a notice when CLOUDFLARE_API_TOKEN is unset
 #   --allow-legacy-manifest Allow rollback to legacy archives without version.json
@@ -36,9 +38,14 @@ note() {
 
 bundle_dir=
 release_tag=
+deploy_env=prod
 version_tag=
 version_message=
-smoke_url=${SMOKE_URL:-https://crust.run}
+smoke_url=${SMOKE_URL:-}
+smoke_url_explicit=0
+if [ -n "$smoke_url" ]; then
+  smoke_url_explicit=1
+fi
 skip_smoke=0
 allow_unconfigured=0
 allow_legacy_manifest=0
@@ -57,6 +64,11 @@ while [ "$#" -gt 0 ]; do
       release_tag=$2
       shift 2
       ;;
+    --env)
+      [ "$#" -ge 2 ] || die "--env requires staging or prod"
+      deploy_env=$2
+      shift 2
+      ;;
     --tag)
       [ "$#" -ge 2 ] || die "--tag requires a value"
       version_tag=$2
@@ -70,6 +82,7 @@ while [ "$#" -gt 0 ]; do
     --smoke-url)
       [ "$#" -ge 2 ] || die "--smoke-url requires a URL"
       smoke_url=$2
+      smoke_url_explicit=1
       shift 2
       ;;
     --skip-smoke)
@@ -107,6 +120,24 @@ if [ -n "$bundle_dir" ] && [ -n "$release_tag" ]; then
 fi
 if [ -z "$bundle_dir" ] && [ -z "$release_tag" ]; then
   die "either --dir DIR or --release TAG is required"
+fi
+
+case "$deploy_env" in
+  staging)
+    cf_mode=staging
+    default_smoke_url=https://crust.lesserlasagna.com
+    ;;
+  prod | production)
+    deploy_env=prod
+    cf_mode=production
+    default_smoke_url=https://crust.run
+    ;;
+  *)
+    die "unknown --env value: $deploy_env (expected staging or prod)"
+    ;;
+esac
+if [ "$smoke_url_explicit" -eq 0 ]; then
+  smoke_url=$default_smoke_url
 fi
 
 cf_bin=${CF_BIN:-cf}
@@ -227,7 +258,7 @@ for required_hdr in 'Strict-Transport-Security:' 'Content-Security-Policy:' 'Ref
   fi
 done
 
-cf_args=(deploy "$stage_bundle")
+cf_args=(deploy "$stage_bundle" --mode "$cf_mode")
 if [ "$dry_run" -eq 1 ]; then
   cf_args+=(--dry-run)
 fi
@@ -288,7 +319,7 @@ while :; do
             && validate_version_json "$workdir/version.json" "$release_tag"
         }
     }; then
-    note "Verified live WebAssembly deployment at $smoke_url (${release_tag:-local bundle})."
+    note "Verified live WebAssembly deployment ($deploy_env) at $smoke_url (${release_tag:-local bundle})."
     exit 0
   fi
 

@@ -149,11 +149,51 @@ if grep -qiE 'https?://' "$top/web/index.html" "$top/web/boot.js"; then
   printf 'unexpected external URL in web/index.html or web/boot.js\n' >&2
   exit 1
 fi
+grep -q 'crust-web-staging' "$top/web/cloudflare.config.ts"
+grep -q 'crust-web' "$top/web/cloudflare.config.ts"
 grep -q 'crust.run' "$top/web/cloudflare.config.ts"
 grep -q 'crust.lesserlasagna.com' "$top/web/cloudflare.config.ts"
 if grep -qE '\b(entrypoint|kv_namespaces|r2_buckets|d1_databases)\b' "$top/web/cloudflare.config.ts"; then
   printf 'unexpected server persistence binding in web/cloudflare.config.ts\n' >&2
   exit 1
+fi
+if command -v node >/dev/null 2>&1; then
+  node_major=$(node -p 'Number(process.versions.node.split(".")[0])')
+  node_minor=$(node -p 'Number(process.versions.node.split(".")[1])')
+  if [ "$node_major" -gt 22 ] || { [ "$node_major" -eq 22 ] && [ "$node_minor" -ge 18 ]; }; then
+    node --input-type=module - "$top/web/cloudflare.config.ts" <<'NODE'
+import { pathToFileURL } from "node:url";
+
+const configUrl = pathToFileURL(process.argv[2]).href;
+const { default: loadConfig } = await import(configUrl);
+if (typeof loadConfig !== "function") {
+  throw new Error("cloudflare.config.ts default export must be a function");
+}
+const staging = loadConfig({ mode: "staging" });
+if (
+  staging?.worker?.name !== "crust-web-staging" ||
+  JSON.stringify(staging?.worker?.domains) !== JSON.stringify(["crust.lesserlasagna.com"])
+) {
+  throw new Error(`Unexpected staging config: ${JSON.stringify(staging)}`);
+}
+const prod = loadConfig({ mode: "production" });
+if (
+  prod?.worker?.name !== "crust-web" ||
+  JSON.stringify(prod?.worker?.domains) !== JSON.stringify(["crust.run"])
+) {
+  throw new Error(`Unexpected production config: ${JSON.stringify(prod)}`);
+}
+let threw = false;
+try {
+  loadConfig({ mode: "bogus" });
+} catch {
+  threw = true;
+}
+if (!threw) {
+  throw new Error("Expected cloudflare.config.ts to reject unknown mode");
+}
+NODE
+  fi
 fi
 grep -qF "[target.'cfg(not(target_arch = \"wasm32\"))'.dependencies]" "$top/crates/crust-app/Cargo.toml"
 printf 'ok: config, security headers, and zero-knowledge invariants\n'
@@ -189,6 +229,8 @@ CLOUDFLARE_API_TOKEN=secret-token-value \
 [ "$(cat "$bin/cf.count")" = 1 ]
 [ "$(cat "$bin/cf.1.cwd")" = "$top/web" ]
 grep -qx 'deploy' "$bin/cf.1.args"
+grep -qx -- '--mode' "$bin/cf.1.args"
+grep -qx 'production' "$bin/cf.1.args"
 grep -qx -- '--tag' "$bin/cf.1.args"
 grep -qx 'v0.1.0-main.4.g6066433' "$bin/cf.1.args"
 grep -qx '_headers' "$bin/cf.1.bundle"
@@ -392,5 +434,43 @@ if grep -qx 'https://crust.run/version.json' "$bin/curl.urls"; then
   exit 1
 fi
 printf 'ok: legacy rollback archive requires and honors --allow-legacy-manifest\n'
+
+# 17. --env staging targets crust-web-staging mode and crust.lesserlasagna.com smoke URL; --env rejects unknown values.
+reset_stubs
+tar -C "$sample_bundle" -czf "$bin/release_assets/crust-web-wasm.tar.gz" .
+(cd "$bin/release_assets" && sha256sum crust-web-wasm.tar.gz >SHA256SUMS)
+CLOUDFLARE_API_TOKEN=secret-token-value \
+  SMOKE_RETRY_DELAY=0 \
+  PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --env staging --release v0.1.0-main.4.g6066433
+[ "$(cat "$bin/cf.count")" = 1 ]
+grep -qx -- '--mode' "$bin/cf.1.args"
+grep -qx 'staging' "$bin/cf.1.args"
+grep -qx 'http://crust.lesserlasagna.com/' "$bin/curl.urls"
+grep -qx 'https://crust.lesserlasagna.com/version.json' "$bin/curl.urls"
+
+reset_stubs
+if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
+  "$top/scripts/deploy-web" --env bogus --dir "$sample_bundle" 2>/dev/null; then
+  printf 'expected rejection for unknown --env value\n' >&2
+  exit 1
+fi
+[ ! -f "$bin/cf.count" ]
+printf 'ok: --env staging/prod mode selection and validation\n'
+
+# 18. scripts/e2e-wasm-smoke.mjs CLI validation (when node is available).
+if command -v node >/dev/null 2>&1; then
+  node --check "$top/scripts/e2e-wasm-smoke.mjs"
+  node "$top/scripts/e2e-wasm-smoke.mjs" --help >/dev/null
+  if node "$top/scripts/e2e-wasm-smoke.mjs" --url http://crust.lesserlasagna.com 2>/dev/null; then
+    printf 'expected e2e-wasm-smoke.mjs to reject non-HTTPS --url\n' >&2
+    exit 1
+  fi
+  if node "$top/scripts/e2e-wasm-smoke.mjs" --url https://crust.lesserlasagna.com "$sample_bundle" 2>/dev/null; then
+    printf 'expected e2e-wasm-smoke.mjs to reject --url combined with BUNDLE_DIR\n' >&2
+    exit 1
+  fi
+  printf 'ok: e2e-wasm-smoke.mjs syntax and CLI validation\n'
+fi
 
 printf 'test-deploy-web: all passed\n'

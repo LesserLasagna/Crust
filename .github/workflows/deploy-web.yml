@@ -1,8 +1,10 @@
-# Deploys the WebAssembly release archive to https://crust.run (with
-# crust.lesserlasagna.com alias) via the official Cloudflare CLI (`cf`).
+# Deploys Crust's WebAssembly release archive through Cloudflare Workers Static Assets
+# in three stages:
+#   1. deploy-staging: deploy to crust-web-staging (https://crust.lesserlasagna.com)
+#   2. e2e-staging:    run live Playwright E2E test plan against staging
+#   3. deploy-prod:    promote the same release tag to crust-web (https://crust.run)
 # Callable from release.yml via workflow_call, when a release is published by a
-# human, or manually via workflow_dispatch. Pull requests touching deployment
-# files run offline tests.
+# human, or manually via workflow_dispatch (promote | staging | prod).
 name: deploy web
 
 on:
@@ -26,6 +28,11 @@ on:
         description: Release tag to deploy
         required: true
         type: string
+      target:
+        description: Deployment target (promote, staging, or prod)
+        required: false
+        default: promote
+        type: string
       allow_unconfigured:
         description: Skip cleanly when CLOUDFLARE_API_TOKEN is unset
         required: false
@@ -37,9 +44,9 @@ on:
         default: false
         type: boolean
       smoke_url:
-        description: Base HTTPS URL for post-deploy smoke checks
+        description: Optional override HTTPS URL for production smoke checks
         required: false
-        default: https://crust.run
+        default: ""
         type: string
     secrets:
       CLOUDFLARE_API_TOKEN:
@@ -52,6 +59,15 @@ on:
         description: Release tag to deploy (defaults to latest release)
         required: false
         type: string
+      target:
+        description: Deployment target (promote runs staging -> E2E -> prod)
+        required: false
+        default: promote
+        type: choice
+        options:
+          - promote
+          - staging
+          - prod
       allow_unconfigured:
         description: Skip cleanly when CLOUDFLARE_API_TOKEN is unset
         required: false
@@ -63,9 +79,9 @@ on:
         default: false
         type: boolean
       smoke_url:
-        description: Base HTTPS URL for post-deploy smoke checks
+        description: Optional override HTTPS URL for production smoke checks
         required: false
-        default: https://crust.run
+        default: ""
         type: string
 
 permissions:
@@ -84,12 +100,111 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run offline web deploy tests
-        run: scripts/test-deploy-web
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Run offline web deploy tests and E2E script check
+        run: |
+          node --check scripts/e2e-wasm-smoke.mjs
+          scripts/test-deploy-web
 
-  deploy:
+  deploy-staging:
     # Under workflow_call, github.event_name reflects the caller's trigger (e.g. push).
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && (inputs.target == '' || inputs.target == 'promote' || inputs.target == 'staging')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      deployed: ${{ steps.deploy.outputs.deployed }}
+      tag: ${{ steps.deploy.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Install Cloudflare CLI
+        run: npm install --global cf@1.1.0
+      - name: Deploy WebAssembly bundle to staging
+        id: deploy
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_TARGET: ${{ inputs.target }}
+          ALLOW_UNCONFIGURED: ${{ inputs.allow_unconfigured }}
+          ALLOW_LEGACY_MANIFEST: ${{ inputs.allow_legacy_manifest }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          target=${INPUT_TARGET:-promote}
+          case "$target" in
+            promote | staging | prod) ;;
+            *)
+              printf '::error::Invalid deploy target: %s (expected promote, staging, or prod)\n' "$target" >&2
+              exit 1
+              ;;
+          esac
+          tag=${INPUT_TAG:-$RELEASE_TAG}
+          if [ -z "$tag" ]; then
+            tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          fi
+          args=(--env staging --release "$tag")
+          if [ "$EVENT_NAME" = "release" ] || [ "$ALLOW_UNCONFIGURED" = "true" ]; then
+            args+=(--allow-unconfigured)
+          fi
+          if [ "$ALLOW_LEGACY_MANIFEST" = "true" ]; then
+            args+=(--allow-legacy-manifest)
+          fi
+          scripts/deploy-web "${args[@]}"
+          printf 'tag=%s\n' "$tag" >>"$GITHUB_OUTPUT"
+          if [ -n "$CLOUDFLARE_API_TOKEN" ]; then
+            printf 'deployed=true\n' >>"$GITHUB_OUTPUT"
+          else
+            printf 'deployed=false\n' >>"$GITHUB_OUTPUT"
+          fi
+
+  e2e-staging:
+    needs: deploy-staging
+    if: github.event_name != 'pull_request' && needs.deploy-staging.outputs.deployed == 'true' && inputs.target != 'prod' && inputs.allow_legacy_manifest != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Run live Playwright E2E test plan on staging
+        env:
+          EXPECTED_RELEASE_TAG: ${{ needs.deploy-staging.outputs.tag }}
+        run: |
+          npm install --no-save playwright@1.52.0
+          npx playwright install --with-deps chromium
+          node scripts/e2e-wasm-smoke.mjs --url https://crust.lesserlasagna.com
+
+  deploy-prod:
+    needs: [deploy-staging, e2e-staging]
+    if: >-
+      always()
+      && github.event_name != 'pull_request'
+      && !cancelled()
+      && (
+        inputs.target == 'prod'
+        || (
+          (inputs.target == '' || inputs.target == 'promote')
+          && needs.deploy-staging.result == 'success'
+          && needs.deploy-staging.outputs.deployed == 'true'
+          && (
+            needs.e2e-staging.result == 'success'
+            || (inputs.allow_legacy_manifest == true && needs.e2e-staging.result == 'skipped')
+          )
+        )
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -101,10 +216,11 @@ jobs:
           node-version: "22"
       - name: Install Cloudflare CLI
         run: npm install --global cf@1.1.0
-      - name: Deploy WebAssembly bundle to Cloudflare
+      - name: Promote WebAssembly bundle to production
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          STAGING_TAG: ${{ needs.deploy-staging.outputs.tag }}
           ALLOW_UNCONFIGURED: ${{ inputs.allow_unconfigured }}
           ALLOW_LEGACY_MANIFEST: ${{ inputs.allow_legacy_manifest }}
           SMOKE_URL: ${{ inputs.smoke_url }}
@@ -113,15 +229,14 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          tag=${INPUT_TAG:-$RELEASE_TAG}
+          tag=${STAGING_TAG:-${INPUT_TAG:-$RELEASE_TAG}}
           if [ -z "$tag" ]; then
             tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
           fi
-          args=(--release "$tag")
+          args=(--env prod --release "$tag")
           if [ -n "$SMOKE_URL" ]; then
             args+=(--smoke-url "$SMOKE_URL")
           fi
-          # Under workflow_call, callers control allow_unconfigured via input.
           if [ "$EVENT_NAME" = "release" ] || [ "$ALLOW_UNCONFIGURED" = "true" ]; then
             args+=(--allow-unconfigured)
           fi

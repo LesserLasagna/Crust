@@ -1,11 +1,19 @@
 #!/usr/bin/env node
-// Headless Playwright smoke test for Crust's packaged WebAssembly bundle.
+// Headless Playwright smoke and interactive E2E test plan for Crust's WebAssembly app.
 //
-// Usage: node scripts/e2e-wasm-smoke.mjs [BUNDLE_DIR]
+// Usage:
+//   node scripts/e2e-wasm-smoke.mjs [BUNDLE_DIR]
+//   node scripts/e2e-wasm-smoke.mjs --url https://crust.lesserlasagna.com
+//
+// Options:
+//   --url URL     Run against a live HTTPS origin instead of a loopback bundle server
+//   -h, --help    Show usage
 //
 // Environment:
+//   E2E_BASE_URL           Optional live HTTPS origin (same as --url)
 //   EXPECTED_RELEASE_TAG   Optional exact tag expected in /version.json
-//   E2E_TIMEOUT_MS         Optional navigation/canvas timeout (default: 30000)
+//   EXPECTED_RELEASE_SHA   Optional exact commit sha (or prefix) expected in /version.json
+//   E2E_TIMEOUT_MS         Optional navigation/canvas/interaction timeout (default: 30000)
 
 import fs from "node:fs";
 import http from "node:http";
@@ -14,8 +22,84 @@ import path from "node:path";
 
 const require = createRequire(import.meta.url);
 
-const bundleDir = path.resolve(process.argv[2] ?? "/reports/wasm-dist");
+const USAGE = `Usage:
+  node scripts/e2e-wasm-smoke.mjs [BUNDLE_DIR]
+  node scripts/e2e-wasm-smoke.mjs --url https://crust.lesserlasagna.com
+
+Options:
+  --url URL     Run against a live HTTPS origin instead of loopback BUNDLE_DIR
+  -h, --help    Show usage
+
+Environment:
+  E2E_BASE_URL           Optional live HTTPS origin (same as --url)
+  EXPECTED_RELEASE_TAG   Optional exact tag expected in /version.json
+  EXPECTED_RELEASE_SHA   Optional exact commit sha (or prefix) expected in /version.json
+  E2E_TIMEOUT_MS         Optional timeout in ms (default: 30000)`;
+
+function parseArgs(argv) {
+  let bundleArg = null;
+  let liveUrl = (process.env.E2E_BASE_URL ?? "").trim() || null;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") {
+      console.log(USAGE);
+      process.exit(0);
+    }
+    if (arg === "--url") {
+      if (i + 1 >= argv.length) {
+        throw new Error("--url requires an https:// URL argument");
+      }
+      liveUrl = argv[i + 1].trim();
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      throw new Error(`Unknown option: ${arg}`);
+    }
+    if (bundleArg !== null) {
+      throw new Error(`Unexpected extra argument: ${arg}`);
+    }
+    bundleArg = arg;
+  }
+
+  if (liveUrl !== null && bundleArg !== null) {
+    throw new Error("Pass either BUNDLE_DIR or --url URL, not both");
+  }
+  if (liveUrl !== null) {
+    let parsed;
+    try {
+      parsed = new URL(liveUrl);
+    } catch {
+      throw new Error(`Invalid --url value: ${liveUrl}`);
+    }
+    if (parsed.protocol !== "https:") {
+      throw new Error(`--url must use https:// (got: ${liveUrl})`);
+    }
+    return {
+      mode: "live",
+      origin: parsed.origin,
+      bundleDir: null,
+    };
+  }
+  return {
+    mode: "loopback",
+    origin: null,
+    bundleDir: path.resolve(bundleArg ?? "/reports/wasm-dist"),
+  };
+}
+
+const config = (() => {
+  try {
+    return parseArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(`e2e-wasm-smoke: FAILED: ${err.message}`);
+    process.exit(1);
+  }
+})();
+
 const expectedTag = (process.env.EXPECTED_RELEASE_TAG ?? "").trim();
+const expectedSha = (process.env.EXPECTED_RELEASE_SHA ?? "").trim();
 const timeoutMs = Number.parseInt(process.env.E2E_TIMEOUT_MS ?? "30000", 10);
 
 const MIME_TYPES = {
@@ -154,43 +238,200 @@ function assertValidVersionManifest(manifest) {
       `/version.json tag mismatch: got '${manifest.tag}', expected '${expectedTag}'`,
     );
   }
+  if (expectedSha && !manifest.sha.startsWith(expectedSha) && manifest.sha !== expectedSha) {
+    throw new Error(
+      `/version.json sha mismatch: got '${manifest.sha}', expected '${expectedSha}'`,
+    );
+  }
+}
+
+async function verifyLiveEdgeHeaders(origin) {
+  const httpOrigin = `http://${new URL(origin).host}/`;
+  const redirectRes = await fetch(httpOrigin, {
+    redirect: "manual",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const location = redirectRes.headers.get("location") ?? "";
+  if (
+    (redirectRes.status !== 301 && redirectRes.status !== 308) ||
+    !location.toLowerCase().startsWith("https://")
+  ) {
+    throw new Error(
+      `Expected HTTP 301/308 redirect to https:// from ${httpOrigin}, got ${redirectRes.status} (location='${location}')`,
+    );
+  }
+
+  const indexRes = await fetch(`${origin}/`, {
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (indexRes.status !== 200) {
+    throw new Error(`GET ${origin}/ returned HTTP ${indexRes.status}`);
+  }
+  const hsts = indexRes.headers.get("strict-transport-security") ?? "";
+  const csp = (indexRes.headers.get("content-security-policy") ?? "").toLowerCase();
+  const referrer = (indexRes.headers.get("referrer-policy") ?? "").toLowerCase();
+  const xcto = (indexRes.headers.get("x-content-type-options") ?? "").toLowerCase();
+  const coop = (indexRes.headers.get("cross-origin-opener-policy") ?? "").toLowerCase();
+  const corp = (indexRes.headers.get("cross-origin-resource-policy") ?? "").toLowerCase();
+  const perms = indexRes.headers.get("permissions-policy") ?? "";
+
+  if (!/max-age=\d+/i.test(hsts)) {
+    throw new Error(`Missing or invalid Strict-Transport-Security header: '${hsts}'`);
+  }
+  for (const directive of [
+    "default-src 'self'",
+    "script-src 'self' 'wasm-unsafe-eval'",
+    "connect-src 'self'",
+    "frame-ancestors 'none'",
+    "upgrade-insecure-requests",
+  ]) {
+    if (!csp.includes(directive)) {
+      throw new Error(`Content-Security-Policy missing directive "${directive}": '${csp}'`);
+    }
+  }
+  if (!referrer.includes("no-referrer")) {
+    throw new Error(`Referrer-Policy must be no-referrer (got '${referrer}')`);
+  }
+  if (!xcto.includes("nosniff")) {
+    throw new Error(`X-Content-Type-Options must be nosniff (got '${xcto}')`);
+  }
+  if (!coop.includes("same-origin")) {
+    throw new Error(`Cross-Origin-Opener-Policy must be same-origin (got '${coop}')`);
+  }
+  if (!corp.includes("same-origin")) {
+    throw new Error(`Cross-Origin-Resource-Policy must be same-origin (got '${corp}')`);
+  }
+  if (!perms.trim()) {
+    throw new Error("Missing Permissions-Policy header");
+  }
+
+  const wasmRes = await fetch(`${origin}/crust_app_bg.wasm`, {
+    method: "HEAD",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const wasmType = (wasmRes.headers.get("content-type") ?? "").toLowerCase();
+  if (wasmRes.status !== 200 || !wasmType.startsWith("application/wasm")) {
+    throw new Error(
+      `Expected HTTP 200 application/wasm for /crust_app_bg.wasm, got ${wasmRes.status} (${wasmType})`,
+    );
+  }
+}
+
+async function waitForTitle(page, expectedTitle) {
+  await page.waitForFunction(
+    (expected) => document.title === expected,
+    expectedTitle,
+    { timeout: Math.min(timeoutMs, 15000) },
+  );
+}
+
+async function waitFrames(page, count = 2) {
+  await page.evaluate(
+    (n) =>
+      new Promise((resolve) => {
+        let remaining = n;
+        function step() {
+          remaining -= 1;
+          if (remaining <= 0) {
+            resolve();
+          } else {
+            requestAnimationFrame(step);
+          }
+        }
+        requestAnimationFrame(step);
+      }),
+    count,
+  );
+}
+
+async function runInteractiveTestPlan(page, box, versionJson) {
+  const cleanTitle = `Untitled - Crust v${versionJson.version}`;
+  const dirtyTitle = `Untitled* - Crust v${versionJson.version}`;
+
+  const startX = box.x + box.width * 0.55;
+  const startY = box.y + box.height * 0.45;
+  await page.mouse.move(startX, startY);
+  await page.mouse.down();
+  await page.mouse.move(startX + 60, startY + 20, { steps: 5 });
+  await page.mouse.up();
+  await waitForTitle(page, dirtyTitle);
+
+  await page.keyboard.press("Control+z");
+  await waitForTitle(page, cleanTitle);
+
+  await page.keyboard.press("Control+y");
+  await waitForTitle(page, dirtyTitle);
+
+  for (const chord of [
+    "Control+=",
+    "Control+0",
+    "Control+g",
+    "Control+g",
+    "Control+k",
+    "Escape",
+    "g",
+    "b",
+  ]) {
+    await page.keyboard.press(chord);
+    await waitFrames(page, 2);
+  }
+
+  const finalTitle = await page.title();
+  if (finalTitle !== dirtyTitle) {
+    throw new Error(
+      `Title drifted after interactive shortcuts: got '${finalTitle}', expected '${dirtyTitle}'`,
+    );
+  }
+
+  const cookies = await page.evaluate(() => document.cookie);
+  if (cookies !== "") {
+    throw new Error(`Expected zero cookies for zero-knowledge privacy, got '${cookies}'`);
+  }
 }
 
 async function main() {
-  for (const required of [
-    "_headers",
-    "index.html",
-    "boot.js",
-    "crust_app.js",
-    "crust_app_bg.wasm",
-    "version.json",
-  ]) {
-    const filePath = path.join(bundleDir, required);
-    if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) {
-      throw new Error(`Bundle missing or empty required file: ${filePath}`);
-    }
-  }
+  let server = null;
+  let browser = null;
+  let origin = config.origin;
 
-  const securityHeaders = loadSecurityHeaders(bundleDir);
-  const server = createStaticServer(bundleDir, securityHeaders);
-  let browser;
   try {
-    await new Promise((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", resolve);
-    });
-    const addr = server.address();
-    if (!addr || typeof addr === "string") {
-      throw new Error("Failed to bind loopback HTTP server");
+    if (config.mode === "live") {
+      await verifyLiveEdgeHeaders(origin);
+    } else {
+      for (const required of [
+        "_headers",
+        "index.html",
+        "boot.js",
+        "crust_app.js",
+        "crust_app_bg.wasm",
+        "version.json",
+      ]) {
+        const filePath = path.join(config.bundleDir, required);
+        if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) {
+          throw new Error(`Bundle missing or empty required file: ${filePath}`);
+        }
+      }
+      const securityHeaders = loadSecurityHeaders(config.bundleDir);
+      server = createStaticServer(config.bundleDir, securityHeaders);
+      await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      });
+      const addr = server.address();
+      if (!addr || typeof addr === "string") {
+        throw new Error("Failed to bind loopback HTTP server");
+      }
+      origin = `http://127.0.0.1:${addr.port}`;
     }
-    const origin = `http://127.0.0.1:${addr.port}`;
 
     const { chromium } = await loadPlaywright();
     browser = await chromium.launch({
       headless: true,
       args: ["--disable-dev-shm-usage", "--no-sandbox"],
     });
-    const context = await browser.newContext();
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+    });
     const page = await context.newPage();
 
     const pageErrors = [];
@@ -230,6 +471,18 @@ async function main() {
       { timeout: timeoutMs },
     );
 
+    const errorBanner = await page.evaluate(() => {
+      const el = document.getElementById("crust-error");
+      if (!el) return null;
+      return {
+        display: window.getComputedStyle(el).display,
+        text: (el.textContent ?? "").trim(),
+      };
+    });
+    if (errorBanner && (errorBanner.display !== "none" || errorBanner.text !== "")) {
+      throw new Error(`#crust-error banner visible: ${JSON.stringify(errorBanner)}`);
+    }
+
     const canvas = page.locator("#crust-canvas");
     await canvas.waitFor({ state: "visible", timeout: timeoutMs });
     const box = await canvas.boundingBox();
@@ -252,6 +505,8 @@ async function main() {
       );
     }
 
+    await runInteractiveTestPlan(page, box, versionJson);
+
     if (pageErrors.length > 0) {
       throw new Error(`Uncaught pageerror(s): ${pageErrors.join("; ")}`);
     }
@@ -260,18 +515,20 @@ async function main() {
     }
     if (outboundRequests.length > 0) {
       throw new Error(
-        `Unexpected outbound non-loopback request(s): ${outboundRequests.join(", ")}`,
+        `Unexpected outbound non-origin request(s): ${outboundRequests.join(", ")}`,
       );
     }
 
     console.log(
-      `e2e-wasm-smoke: OK (tag=${versionJson.tag}, sha=${versionJson.sha}, canvas=${Math.round(box.width)}x${Math.round(box.height)})`,
+      `e2e-wasm-smoke: OK (mode=${config.mode}, url=${origin}, tag=${versionJson.tag}, sha=${versionJson.sha}, canvas=${Math.round(box.width)}x${Math.round(box.height)}, plan=interactive)`,
     );
   } finally {
     if (browser) {
       await browser.close();
     }
-    await new Promise((resolve) => server.close(resolve));
+    if (server) {
+      await new Promise((resolve) => server.close(resolve));
+    }
   }
 }
 

@@ -278,27 +278,45 @@ with their git tags.
   network error or non-404 HTTP status fails closed without deleting anything;
   pass `--skip-live-check` only for deliberate manual maintenance.
 
-### Cloudflare WebAssembly hosting (`crust.lesserlasagna.com`)
+### Cloudflare WebAssembly hosting (staging & production)
 
-Each published release containing `crust-web-wasm.tar.gz` deploys automatically
-to **`https://crust.lesserlasagna.com`** via [deploy-web](../../scripts/deploy-web)
-and `web/cloudflare.config.ts` (`crust-web` Workers Static Assets with
-`web/_headers`):
+Each published release containing `crust-web-wasm.tar.gz` promotes through
+[deploy-web.yml](../../.github/workflows/deploy-web.yml),
+[deploy-web](../../scripts/deploy-web), and `web/cloudflare.config.ts`
+(mode-aware Workers Static Assets with `web/_headers`):
+
+1. **`deploy-staging`:** deploys `crust-web-staging` to
+   **`https://crust.lesserlasagna.com`** (`cf deploy --mode staging`) and
+   verifies HTTPS redirects, security headers, `application/wasm`, and
+   `/version.json`.
+2. **`e2e-staging`:** runs `scripts/e2e-wasm-smoke.mjs --url
+   https://crust.lesserlasagna.com` (edge headers, canvas mount, `/version.json`
+   match, interactive stroke/undo/redo/shortcut test plan, zero cookies, zero
+   console/page errors, zero non-origin requests). Any failure stops promotion
+   before production is touched.
+3. **`deploy-prod`:** promotes the same verified release tag to `crust-web` at
+   **`https://crust.run`** (`cf deploy --mode production`) and runs post-deploy
+   smoke checks.
 
 - **Required GitHub Actions secret:** `CLOUDFLARE_API_TOKEN` with `Workers
-  Scripts: Edit`, `Workers Routes: Edit`, `Zone: Read`, and `DNS: Edit` on the
-  `lesserlasagna.com` zone.
+  Scripts: Edit`, `Account Settings: Read`, plus `Workers Routes: Edit`,
+  `Zone: Read`, and `DNS: Edit` on both the `lesserlasagna.com` and `crust.run`
+  zones.
 - **Optional GitHub Actions secret:** `CLOUDFLARE_ACCOUNT_ID` (must never be
   set without `CLOUDFLARE_API_TOKEN`).
 - Automatic `release` triggers pass `--allow-unconfigured` so releases before the
   Cloudflare token is provisioned succeed with a workflow notice; manual
   `workflow_dispatch` triggers require `CLOUDFLARE_API_TOKEN` and fail loudly
-  when missing or when post-deploy HTTP/`application/wasm` smoke checks fail.
+  when missing or when staging E2E or post-deploy smoke checks fail.
 - **Manual deploy from release or local bundle:**
-  `scripts/deploy-web --release vX.Y.Z` (or `scripts/deploy-web --dir
-  .reports/wasm-dist --local-auth` after `cf auth login`).
-- **Rollback:** dispatch `.github/workflows/deploy-web.yml` with an earlier
-  known-good release `tag`, or inspect/roll back versions inside `web/` via
+  `scripts/deploy-web --env staging --release vX.Y.Z` (or `--env prod`, or
+  `scripts/deploy-web --env staging --dir .reports/wasm-dist --local-auth` after
+  `cf auth login`).
+- **Rollback & staging-only dispatch:** dispatch
+  `.github/workflows/deploy-web.yml` with `target=staging` to test staging
+  only, `target=promote` for full staging -> E2E -> prod promotion, or
+  `target=prod` with an earlier known-good release `tag` for emergency
+  production rollback. You can also inspect/roll back versions inside `web/` via
   `cf workers deployments list` (`cf cli search "rollback worker"`).
 
 #### Transport security and zero-knowledge privacy
