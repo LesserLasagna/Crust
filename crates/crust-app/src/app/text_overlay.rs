@@ -1,9 +1,11 @@
 //! Positioned `Place Text` overlay for the Text tool: text field, font size, and actions.
 
-use crust_core::{GLYPH_HEIGHT, MAX_FONT_SIZE, MIN_FONT_SIZE};
+use crust_core::{GLYPH_HEIGHT, MAX_FONT_SIZE, MAX_OUTLINE_WIDTH, MIN_FONT_SIZE, TextAlign};
 use eframe::egui;
 
-use super::{OpenModalKind, PaintApp, forge_primary_button, forge_secondary_button};
+use super::{
+    OpenModalKind, PaintApp, forge_primary_button, forge_secondary_button, from_color32, to_color32,
+};
 use crate::state::ActiveModal;
 use crate::theme;
 
@@ -39,7 +41,7 @@ impl PaintApp {
         };
         let size = self
             .text_overlay_rect
-            .map_or(egui::vec2(260.0, 112.0), |r| r.size());
+            .map_or(egui::vec2(280.0, 180.0), |r| r.size());
         let clamp_x = |px: f32| {
             let max_left = (available.max.x - size.x).max(available.min.x);
             px.clamp(available.min.x, max_left)
@@ -72,37 +74,29 @@ impl PaintApp {
         let just_opened = self.text_overlay_entry_id != Some(entry_id);
         self.text_overlay_entry_id = Some(entry_id);
         let mut text = entry.text.clone();
-        let mut font_size = self.state.font_size;
+        let mut style = TextDraftControls {
+            font_size: self.state.font_size,
+            align: entry.align,
+            fg_color: to_color32(entry.color),
+            fg_changed: false,
+            outline_width: entry.outline_width,
+            outline_color: to_color32(entry.outline_color),
+            outline_changed: false,
+        };
         let mut place = false;
         let mut cancel = false;
         let pos = self.text_overlay_pos(ctx.content_rect());
         let inert = self.state.modal != ActiveModal::None;
-        // Typing resumes in the draft once whatever covered it is dismissed.
-        // The modal snapshot is still last frame's here: modals render after this.
         let uncovered = self.last_modal_kind != OpenModalKind::None && !inert;
         let field_id = egui::Id::unique(("place_text_field", entry_id));
         if just_opened || uncovered {
-            // Focused before the field renders, so text typed on this very frame
-            // already lands in the draft.
             ctx.memory_mut(|memory| memory.request_focus(field_id));
         }
-        if !inert {
-            // Auto-repeats of a held Enter (such as the one that ran an Omni Bar
-            // command) never reach the field: only a fresh press places the text.
-            ctx.input_mut(|input| {
-                input.events.retain(|event| {
-                    !matches!(
-                        event,
-                        egui::Event::Key {
-                            key: egui::Key::Enter,
-                            pressed: true,
-                            repeat: true,
-                            ..
-                        }
-                    )
-                });
-            });
-        }
+        let commit_enter = if inert {
+            false
+        } else {
+            Self::consume_text_enter(ctx, field_id)
+        };
 
         let window = egui::Window::new("Place Text")
             .frame(theme::modal_frame())
@@ -110,36 +104,40 @@ impl PaintApp {
             .resizable(false)
             .fixed_pos(pos)
             .show(ctx, |ui| {
-                // A modal or the Omni Bar on top keeps the draft visible but inert,
-                // so a click that lands here can only dismiss the overlay above.
                 if inert {
                     ui.disable();
                 }
                 ui.push_id(entry_id, |ui| {
                     ui.horizontal(|ui| {
                         let label = ui.label("Text:");
-                        let field = ui
-                            .add(egui::TextEdit::singleline(&mut text).id(field_id))
-                            .labelled_by(label.id);
-                        let fresh_enter = !inert && ui.input(Self::fresh_enter_pressed);
-                        let submitted = field.lost_focus() || (uncovered && !field.has_focus());
-                        place = submitted && fresh_enter;
+                        let field = egui::ScrollArea::vertical()
+                            .max_height(120.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut text)
+                                        .desired_rows(2)
+                                        .desired_width(220.0)
+                                        .id(field_id),
+                                )
+                                .labelled_by(label.id)
+                            })
+                            .inner;
+                        let uncovered_plain_enter = uncovered
+                            && !field.has_focus()
+                            && ui.input(|i| {
+                                Self::key_down_event(i, crate::state::CONFIRM_CHORD.key, |m| {
+                                    !m.shift
+                                })
+                            });
+                        if commit_enter || uncovered_plain_enter {
+                            place = true;
+                        }
                         if (just_opened || uncovered) && !field.has_focus() && !place {
-                            // The click that opened the draft or dismissed what
-                            // covered it took the early focus away again.
                             field.request_focus();
                         }
                     });
                 });
-                ui.horizontal(|ui| {
-                    let label = ui.label("Font size:");
-                    ui.add(
-                        egui::Slider::new(&mut font_size, MIN_FONT_SIZE..=MAX_FONT_SIZE)
-                            .step_by(f64::from(GLYPH_HEIGHT))
-                            .suffix(" px"),
-                    )
-                    .labelled_by(label.id);
-                });
+                ui_text_style_controls(ui, &mut style);
                 ui.horizontal(|ui| {
                     place |= forge_primary_button(ui, "Place").clicked();
                     cancel = forge_secondary_button(ui, "Cancel").clicked();
@@ -147,21 +145,10 @@ impl PaintApp {
             });
 
         if let Some(inner) = window {
-            let measured = inner.response.rect;
-            let prev_size = self
-                .text_overlay_rect
-                .map_or(egui::vec2(260.0, 112.0), |r| r.size());
-            self.text_overlay_rect = Some(measured);
-            if measured.width() > 0.0
-                && measured.height() > 0.0
-                && (measured.size() - prev_size).length_sq() > 1.0
-            {
-                ctx.request_repaint();
-            }
+            self.sync_text_overlay_rect(ctx, inner.response.rect);
         }
 
-        self.state.set_text_entry_text(&text);
-        self.state.set_font_size(font_size);
+        self.apply_text_draft_edits(&text, &style);
         if inert {
             // Nothing behind an overlay may commit or discard the draft.
         } else if cancel {
@@ -173,6 +160,113 @@ impl PaintApp {
             ctx.request_repaint();
         }
     }
+
+    fn apply_text_draft_edits(&mut self, text: &str, style: &TextDraftControls) {
+        self.state.set_text_entry_text(text);
+        self.state.set_font_size(style.font_size);
+        self.state.set_text_entry_align(style.align);
+        if style.fg_changed {
+            self.state
+                .set_text_entry_color(from_color32(style.fg_color));
+        }
+        self.state.set_text_entry_outline_width(style.outline_width);
+        if style.outline_changed {
+            self.state
+                .set_text_entry_outline_color(from_color32(style.outline_color));
+        }
+    }
+
+    fn sync_text_overlay_rect(&mut self, ctx: &egui::Context, measured: egui::Rect) {
+        let prev_size = self
+            .text_overlay_rect
+            .map_or(egui::vec2(280.0, 180.0), |r| r.size());
+        self.text_overlay_rect = Some(measured);
+        if measured.width() > 0.0
+            && measured.height() > 0.0
+            && (measured.size() - prev_size).length_sq() > 1.0
+        {
+            ctx.request_repaint();
+        }
+    }
+
+    fn consume_text_enter(ctx: &egui::Context, field_id: egui::Id) -> bool {
+        let field_focused = ctx.memory(|m| m.has_focus(field_id));
+        let commit_enter = field_focused
+            && ctx
+                .input(|i| Self::key_down_event(i, crate::state::CONFIRM_CHORD.key, |m| !m.shift));
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat,
+                        modifiers,
+                        ..
+                    } if *key == crate::state::CONFIRM_CHORD.key
+                        && (*repeat || (commit_enter && !modifiers.shift))
+                )
+            });
+        });
+        commit_enter
+    }
+}
+
+struct TextDraftControls {
+    font_size: u32,
+    align: TextAlign,
+    fg_color: egui::Color32,
+    fg_changed: bool,
+    outline_width: u32,
+    outline_color: egui::Color32,
+    outline_changed: bool,
+}
+
+fn ui_text_style_controls(ui: &mut egui::Ui, style: &mut TextDraftControls) {
+    ui.horizontal(|ui| {
+        let label = ui.label("Font size:");
+        ui.add(
+            egui::Slider::new(&mut style.font_size, MIN_FONT_SIZE..=MAX_FONT_SIZE)
+                .step_by(f64::from(GLYPH_HEIGHT))
+                .suffix(" px"),
+        )
+        .labelled_by(label.id);
+    });
+    ui.horizontal(|ui| {
+        ui.label("Align:");
+        for (candidate, text_label) in [
+            (TextAlign::Left, "Left"),
+            (TextAlign::Center, "Center"),
+            (TextAlign::Right, "Right"),
+        ] {
+            if ui
+                .selectable_label(style.align == candidate, text_label)
+                .clicked()
+            {
+                style.align = candidate;
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        let fg_label = ui.label("Text color:");
+        style.fg_changed = ui
+            .color_edit_button_srgba(&mut style.fg_color)
+            .labelled_by(fg_label.id)
+            .changed();
+        let outline_label = ui.label("Outline:");
+        ui.add(
+            egui::DragValue::new(&mut style.outline_width)
+                .range(0..=MAX_OUTLINE_WIDTH)
+                .suffix(" px"),
+        )
+        .labelled_by(outline_label.id);
+        let outline_color_label = ui.label("Outline color:");
+        style.outline_changed = ui
+            .color_edit_button_srgba(&mut style.outline_color)
+            .labelled_by(outline_color_label.id)
+            .changed();
+    });
 }
 
 #[cfg(test)]

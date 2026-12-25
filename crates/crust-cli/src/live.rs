@@ -505,8 +505,25 @@ fn draw_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Val
         }
         Command::DrawText(spec) => {
             let mut obj = json!({"x": spec.x, "y": spec.y, "text": spec.text, "scale": spec.scale});
-            if let (Some(c), Some(m)) = (spec.color, obj.as_object_mut()) {
-                m.insert("color".to_owned(), Value::String(format_color_hex(c)));
+            if let Some(m) = obj.as_object_mut() {
+                if let Some(c) = spec.color {
+                    m.insert("color".to_owned(), Value::String(format_color_hex(c)));
+                }
+                if spec.align != crust_core::TextAlign::Left {
+                    m.insert(
+                        "align".to_owned(),
+                        Value::String(spec.align.as_str().to_owned()),
+                    );
+                }
+                if spec.outline_width > 0 {
+                    m.insert("outline_width".to_owned(), json!(spec.outline_width));
+                }
+                if let Some(oc) = spec.outline_color {
+                    m.insert(
+                        "outline_color".to_owned(),
+                        Value::String(format_color_hex(oc)),
+                    );
+                }
             }
             Some(("POST", "/v1/draw/text", Some(obj)))
         }

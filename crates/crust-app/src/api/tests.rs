@@ -925,6 +925,45 @@ fn selection_resize_and_paste_scale_alpha_roundtrip() {
     assert_eq!(state.canvas.get_pixel(5, 5), Some(crust_core::Color::BLUE));
 }
 
+#[test]
+fn draw_text_with_align_and_outline_and_validation() {
+    let mut state =
+        PaintAppState::with_canvas(Canvas::new(48, 28, crust_core::Color::WHITE).unwrap());
+
+    // Invalid align or outline_width > 8 rejected without mutating state
+    assert!(
+        parse_route(
+            "POST",
+            "/v1/draw/text",
+            br#"{"x":6,"y":4,"text":"HI","align":"justify"}"#,
+        )
+        .is_err()
+    );
+    assert!(
+        parse_route(
+            "POST",
+            "/v1/draw/text",
+            br#"{"x":6,"y":4,"text":"HI","outline_width":9}"#,
+        )
+        .is_err()
+    );
+    assert_eq!(state.history.undo_len(), 0);
+
+    let cmd = parse_route(
+        "POST",
+        "/v1/draw/text",
+        br##"{"x":6,"y":4,"text":"I\nWWW","scale":1,"color":"#FF0000","align":"center","outline_width":2,"outline_color":"#000000"}"##,
+    )
+    .unwrap();
+    assert_eq!(execute_command(&mut state, cmd).status, 200);
+    assert_eq!(state.history.undo_len(), 1);
+    assert_eq!(state.canvas.get_pixel(13, 4), Some(crust_core::Color::RED));
+    assert_eq!(
+        state.canvas.get_pixel(13, 2),
+        Some(crust_core::Color::BLACK)
+    );
+}
+
 #[cfg(unix)]
 mod session_dir_privacy {
     use std::fs;
