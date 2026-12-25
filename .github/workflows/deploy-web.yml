@@ -165,7 +165,7 @@ jobs:
           fi
           sha=$INPUT_SHA
           if [ -z "$sha" ]; then
-            sha=$(scripts/resolve-release-sha "$tag" "$GITHUB_REPOSITORY")
+            sha=$(scripts/resolve-release-sha "$tag")
           fi
           archive_sha_file=$(mktemp)
           smoke_url_file=$(mktemp)
@@ -267,7 +267,7 @@ jobs:
             tag=$INPUT_TAG
             args=(--env prod --release "$tag")
             if [ "$ALLOW_LEGACY_MANIFEST" != "true" ]; then
-              sha=$(scripts/resolve-release-sha "$tag" "$GITHUB_REPOSITORY")
+              sha=$(scripts/resolve-release-sha "$tag")
               args+=(--expect-sha "$sha")
             fi
           else

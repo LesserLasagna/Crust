@@ -67,6 +67,9 @@ export function validateRedirect(status, location, expectedOrigin = null) {
   if (status !== 301 && status !== 308) {
     throw new Error(`Expected HTTP 301 or 308 redirect, got ${status}`);
   }
+  if (!loc || /[\s,]/.test(loc)) {
+    throw new Error(`Malformed or combined HTTPS redirect Location header: '${loc}'`);
+  }
   let parsed;
   try {
     parsed = new URL(loc);
@@ -128,25 +131,23 @@ function validateHsts(hstsRaw) {
     .split(";")
     .map((t) => t.trim().toLowerCase())
     .filter(Boolean);
-  const seen = new Set();
   const directives = new Map();
   for (const token of tokens) {
     const eq = token.indexOf("=");
     const name = eq >= 0 ? token.slice(0, eq).trim() : token;
-    const value = eq >= 0 ? token.slice(eq + 1).trim() : "";
+    const value = eq >= 0 ? token.slice(eq + 1).trim() : null;
     if (!name) {
       throw new Error(`Strict-Transport-Security contains empty directive: '${hstsRaw}'`);
     }
-    if (seen.has(name)) {
+    if (directives.has(name)) {
       throw new Error(`Strict-Transport-Security contains duplicate directive '${name}': '${hstsRaw}'`);
     }
-    seen.add(name);
     directives.set(name, value);
   }
   if (!directives.has("max-age")) {
     throw new Error(`Strict-Transport-Security missing max-age: '${hstsRaw}'`);
   }
-  const rawAge = directives.get("max-age");
+  const rawAge = directives.get("max-age") ?? "";
   if (!/^\d+$/.test(rawAge)) {
     throw new Error(`Strict-Transport-Security invalid max-age: '${hstsRaw}'`);
   }
@@ -156,8 +157,8 @@ function validateHsts(hstsRaw) {
       `Strict-Transport-Security max-age too low (${age} < ${MIN_HSTS_MAX_AGE}): '${hstsRaw}'`,
     );
   }
-  if (!directives.has("includesubdomains")) {
-    throw new Error(`Strict-Transport-Security missing includeSubDomains: '${hstsRaw}'`);
+  if (!directives.has("includesubdomains") || directives.get("includesubdomains") !== null) {
+    throw new Error(`Strict-Transport-Security missing bare includeSubDomains: '${hstsRaw}'`);
   }
 }
 

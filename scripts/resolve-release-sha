@@ -2,16 +2,16 @@
 # Resolve the authoritative full commit SHA for a GitHub release tag
 # (dereferencing annotated tag objects cleanly).
 #
-# Usage: scripts/resolve-release-sha TAG [REPO]
+# Usage: scripts/resolve-release-sha TAG
 set -euo pipefail
 
-if [ "$#" -lt 1 ] || [ -z "$1" ]; then
-  printf 'resolve-release-sha: TAG is required\n' >&2
+if [ "$#" -ne 1 ] || [ -z "$1" ]; then
+  printf 'resolve-release-sha: exactly one non-empty TAG argument is required\n' >&2
   exit 1
 fi
 
 tag=$1
-repo=${2:-${GITHUB_REPOSITORY:-LesserLasagna/Crust}}
+repo=${GITHUB_REPOSITORY:-LesserLasagna/Crust}
 gh_bin=${GH_BIN:-gh}
 
 ref_json=$("$gh_bin" api "repos/${repo}/git/ref/tags/${tag}")

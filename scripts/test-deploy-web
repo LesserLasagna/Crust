@@ -564,9 +564,15 @@ validateWasmMime("application/wasm; charset=utf-8");
 
 const mustFail = [
   () => validateRedirect(301, "https://[invalid/", "https://crust.run"),
+  () => validateRedirect(301, "https://crust.run/, https://crust.run/other", "https://crust.run"),
   () => validateRedirect(301, "https://crust.run/", "https://crust.lesserlasagna.com"),
   () => validateWasmMime("application/wasmfoo"),
   () => validateSecurityHeaders({ ...validHeaders, "strict-transport-security": "max-age=0; includeSubDomains" }),
+  () =>
+    validateSecurityHeaders({
+      ...validHeaders,
+      "strict-transport-security": "max-age=31536000; includeSubDomains=disabled",
+    }),
   () =>
     validateSecurityHeaders({
       ...validHeaders,
