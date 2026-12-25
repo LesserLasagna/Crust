@@ -544,6 +544,10 @@ impl PaintApp {
                 }
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        if cmd != Some(ShortcutCommand::Paste) {
+            let _ = self.web_clipboard.take_shortcut_paste_handled();
+        }
     }
 
     /// Runs `command` through the platform dispatch path shared by keyboard
