@@ -1115,4 +1115,108 @@ grep -q "wi=WI-1001 -->" "$state_dir/issues/77/checkpoint" ||
   fail "start must publish WI-1001 after the highest existing identifier"
 pass "sequential WI allocation follows identifiers beyond three digits"
 
+# board-intake authorize step enforces trusted issue author_association fail-closed.
+intake_dir="$tmpdir/board-intake"
+mkdir -p "$intake_dir/scripts" "$intake_dir/bin"
+cat >"$intake_dir/scripts/feature-pipeline" <<'EOF'
+#!/usr/bin/env bash
+exit "${MOCK_ACTOR_AUTH_RC:-0}"
+EOF
+chmod +x "$intake_dir/scripts/feature-pipeline"
+cat >"$intake_dir/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${MOCK_GH_API_FAIL:-0}" = "1" ]; then
+  exit 1
+fi
+if [ -n "${MOCK_GH_RAW_OUTPUT+x}" ]; then
+  printf '%s' "$MOCK_GH_RAW_OUTPUT"
+  exit 0
+fi
+jq_expr=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--jq" ]; then
+    jq_expr=$2
+    shift 2
+  else
+    shift
+  fi
+done
+payload="${MOCK_GH_JSON:?}"
+if [ -n "$jq_expr" ]; then
+  printf '%s' "$payload" | jq -r "$jq_expr"
+else
+  printf '%s' "$payload"
+fi
+EOF
+chmod +x "$intake_dir/bin/gh"
+python3 - "$top/.github/workflows/feature-pipeline.yml" "$intake_dir/authorize.sh" <<'PY_INTAKE'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text()
+job = re.search(r"^  board-intake:\n(.*?)(?=^  [a-z][a-z-]*:\n|\Z)", text, re.M | re.S)
+if not job:
+    raise SystemExit("missing board-intake job")
+step = re.search(r"- name: Authorize the triggering actor and target issue\n.*?run: \|\n((?:          .*\n)+)", job[1], re.S)
+if not step:
+    raise SystemExit("missing authorize step")
+pathlib.Path(sys.argv[2]).write_text("\n".join(line[10:] for line in step[1].splitlines()) + "\n")
+PY_INTAKE
+run_intake() {
+  local out_file="$intake_dir/github_output"
+  : >"$out_file"
+  (
+    cd "$intake_dir"
+    PATH="$intake_dir/bin:$PATH" \
+      GITHUB_OUTPUT="$out_file" \
+      FACTORY_REPO="LesserLasagna/Crust" \
+      ACTOR="maintainer" \
+      EVENT_ISSUE="88" \
+      DISPATCH_ISSUE="" \
+      bash "$intake_dir/authorize.sh"
+  )
+}
+for assoc in OWNER MEMBER COLLABORATOR; do
+  MOCK_GH_JSON=$(jq -nc --arg a "$assoc" '{state:"open",pull_request:null,author_association:$a}') \
+    run_intake >/dev/null || fail "board-intake should accept trusted author_association '$assoc'"
+  grep -Fxq 'issue=88' "$intake_dir/github_output" || fail "board-intake missing issue output for '$assoc'"
+  grep -Fxq 'authorized=true' "$intake_dir/github_output" || fail "board-intake did not authorize '$assoc'"
+done
+for assoc in NONE FIRST_TIME_CONTRIBUTOR FIRST_TIMER CONTRIBUTOR MANNEQUIN; do
+  MOCK_GH_JSON=$(jq -nc --arg a "$assoc" '{state:"open",pull_request:null,author_association:$a}') \
+    run_intake >/dev/null || fail "board-intake should exit 0 with authorized=false for '$assoc'"
+  grep -Fxq 'authorized=false' "$intake_dir/github_output" || fail "board-intake did not reject '$assoc'"
+  if grep -q 'authorized=true' "$intake_dir/github_output" || grep -q '^issue=' "$intake_dir/github_output"; then
+    fail "board-intake leaked admission output for '$assoc'"
+  fi
+done
+for payload in \
+  '{"state":"open","pull_request":null,"author_association":""}' \
+  '{"state":"open","pull_request":null,"author_association":null}' \
+  '{"state":"open","pull_request":null}' \
+  '{"state":"open","pull_request":null,"author_association":"UNKNOWN"}' \
+  '{"state":"closed","pull_request":null,"author_association":"OWNER"}' \
+  '{"state":"open","pull_request":{},"author_association":"OWNER"}'; do
+  if MOCK_GH_JSON="$payload" run_intake >/dev/null 2>&1; then
+    fail "board-intake should fail non-zero for payload: $payload"
+  fi
+  if grep -q 'authorized=true' "$intake_dir/github_output"; then
+    fail "board-intake must not authorize payload: $payload"
+  fi
+done
+for raw in $'open\tfalse' $'open\tfalse\tOWNER\textra' $'open\tfalse\tOWNER\nextra'; do
+  if MOCK_GH_RAW_OUTPUT="$raw" run_intake >/dev/null 2>&1; then
+    fail "board-intake should fail non-zero for malformed output"
+  fi
+  if grep -q 'authorized=true' "$intake_dir/github_output"; then
+    fail "board-intake must not authorize malformed output"
+  fi
+done
+if MOCK_GH_API_FAIL=1 run_intake >/dev/null 2>&1; then
+  fail "board-intake should fail non-zero when gh api fails"
+fi
+if grep -q 'authorized=true' "$intake_dir/github_output"; then
+  fail "board-intake must not authorize when gh api fails"
+fi
+pass "board-intake authorize enforces trusted issue author_association fail-closed"
+
 printf 'test-feature-pipeline: all %d tests passed\n' "$tests_run"
