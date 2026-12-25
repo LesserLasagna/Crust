@@ -558,12 +558,14 @@ const validHeaders = {
 };
 
 validateRedirect(301, "https://crust.run/", "https://crust.run");
+validateRedirect(301, "https://crust.run/releases/stable,web/", "https://crust.run");
 validateSecurityHeaders(validHeaders);
 validateWasmMime("application/wasm");
 validateWasmMime("application/wasm; charset=utf-8");
 
 const mustFail = [
   () => validateRedirect(301, "https://[invalid/", "https://crust.run"),
+  () => validateRedirect(301, ["https://crust.run/", "https://crust.run/other"], "https://crust.run"),
   () => validateRedirect(301, "https://crust.run/, https://crust.run/other", "https://crust.run"),
   () => validateRedirect(301, "https://crust.run/", "https://crust.lesserlasagna.com"),
   () => validateWasmMime("application/wasmfoo"),

@@ -63,11 +63,17 @@ export function hasSetCookie(headers) {
 }
 
 export function validateRedirect(status, location, expectedOrigin = null) {
-  const loc = String(location ?? "").trim();
   if (status !== 301 && status !== 308) {
     throw new Error(`Expected HTTP 301 or 308 redirect, got ${status}`);
   }
-  if (!loc || /[\s,]/.test(loc)) {
+  if (Array.isArray(location)) {
+    if (location.length !== 1) {
+      throw new Error(`Expected a single HTTPS redirect Location header, got ${location.length}`);
+    }
+    location = location[0];
+  }
+  const loc = String(location ?? "").trim();
+  if (!loc || /\s/.test(loc)) {
     throw new Error(`Malformed or combined HTTPS redirect Location header: '${loc}'`);
   }
   let parsed;
@@ -277,7 +283,7 @@ async function runCli(argv) {
     if (hasSetCookie(redirect.headers)) {
       throw new Error("Unexpected Set-Cookie header on HTTP redirect response");
     }
-    validateRedirect(redirect.status, getHeader(redirect.headers, "location"), expectedOrigin);
+    validateRedirect(redirect.status, redirect.headers.location, expectedOrigin);
     if (index.status !== 200) {
       throw new Error(`Expected HTTP 200 for index response, got ${index.status}`);
     }
