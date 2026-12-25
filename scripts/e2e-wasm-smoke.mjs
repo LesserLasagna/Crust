@@ -15,6 +15,7 @@
 //   EXPECTED_RELEASE_SHA   Optional exact full commit sha expected in /version.json
 //   E2E_TIMEOUT_MS         Optional navigation/canvas/interaction timeout (default: 30000)
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
@@ -42,7 +43,8 @@ Options:
 Environment:
   E2E_BASE_URL           Optional live HTTPS origin (same as --url)
   EXPECTED_RELEASE_TAG   Optional exact tag expected in /version.json
-  EXPECTED_RELEASE_SHA   Optional exact full commit sha expected in /version.json
+  EXPECTED_RELEASE_SHA   Optional exact full 40-char commit sha expected in /version.json
+  EXPECTED_ASSET_DIGESTS Optional JSON map of live asset paths to SHA-256 hex digests
   E2E_TIMEOUT_MS         Optional timeout in ms (default: 30000)`;
 
 function parseArgs(argv) {
@@ -107,9 +109,49 @@ const config = (() => {
   }
 })();
 
+const REQUIRED_ASSET_PATHS = [
+  "/",
+  "/boot.js",
+  "/crust_app.js",
+  "/crust_app_bg.wasm",
+  "/version.json",
+];
+
 const expectedTag = (process.env.EXPECTED_RELEASE_TAG ?? "").trim();
 const expectedSha = (process.env.EXPECTED_RELEASE_SHA ?? "").trim();
+const expectedAssetDigestsRaw = (process.env.EXPECTED_ASSET_DIGESTS ?? "").trim();
 const timeoutMs = Number.parseInt(process.env.E2E_TIMEOUT_MS ?? "30000", 10);
+
+if (expectedSha && !/^[0-9a-f]{40}$/.test(expectedSha)) {
+  console.error(
+    `e2e-wasm-smoke: FAILED: EXPECTED_RELEASE_SHA must be a full 40-character lowercase hex SHA (got '${expectedSha}')`,
+  );
+  process.exit(1);
+}
+
+const expectedAssetDigests = (() => {
+  if (!expectedAssetDigestsRaw) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(expectedAssetDigestsRaw);
+  } catch (err) {
+    console.error(`e2e-wasm-smoke: FAILED: invalid EXPECTED_ASSET_DIGESTS JSON: ${err.message}`);
+    process.exit(1);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    console.error("e2e-wasm-smoke: FAILED: EXPECTED_ASSET_DIGESTS must be a JSON object");
+    process.exit(1);
+  }
+  for (const assetPath of REQUIRED_ASSET_PATHS) {
+    if (typeof parsed[assetPath] !== "string" || !/^[0-9a-f]{64}$/.test(parsed[assetPath])) {
+      console.error(
+        `e2e-wasm-smoke: FAILED: EXPECTED_ASSET_DIGESTS missing valid 64-char SHA-256 for '${assetPath}'`,
+      );
+      process.exit(1);
+    }
+  }
+  return parsed;
+})();
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -272,15 +314,24 @@ async function verifyLiveEdgeHeaders(origin) {
   validateRedirect(redirectProbe.status, redirectProbe.locations, origin);
 
   const indexRes = await fetch(`${origin}/`, {
+    redirect: "error",
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (indexRes.status !== 200) {
     throw new Error(`GET ${origin}/ returned HTTP ${indexRes.status}`);
   }
   validateSecurityHeaders(indexRes.headers);
+  if (expectedAssetDigests) {
+    const body = Buffer.from(await indexRes.arrayBuffer());
+    const digest = crypto.createHash("sha256").update(body).digest("hex");
+    if (digest !== expectedAssetDigests["/"]) {
+      throw new Error(`Live asset '/' SHA-256 mismatch: got ${digest}, expected ${expectedAssetDigests["/"]}`);
+    }
+  }
 
   const wasmRes = await fetch(`${origin}/crust_app_bg.wasm`, {
     method: "HEAD",
+    redirect: "error",
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (wasmRes.status !== 200) {
@@ -290,6 +341,29 @@ async function verifyLiveEdgeHeaders(origin) {
     throw new Error(`Unexpected Set-Cookie header on WASM probe (${origin}/crust_app_bg.wasm)`);
   }
   validateWasmMime(wasmRes.headers.get("content-type"));
+
+  if (expectedAssetDigests) {
+    for (const assetPath of REQUIRED_ASSET_PATHS) {
+      if (assetPath === "/") continue;
+      const res = await fetch(`${origin}${assetPath}`, {
+        redirect: "error",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (res.status !== 200) {
+        throw new Error(`GET ${origin}${assetPath} returned HTTP ${res.status}`);
+      }
+      if (hasSetCookie(res.headers)) {
+        throw new Error(`Unexpected Set-Cookie header on asset probe (${origin}${assetPath})`);
+      }
+      const body = Buffer.from(await res.arrayBuffer());
+      const digest = crypto.createHash("sha256").update(body).digest("hex");
+      if (digest !== expectedAssetDigests[assetPath]) {
+        throw new Error(
+          `Live asset '${assetPath}' SHA-256 mismatch: got ${digest}, expected ${expectedAssetDigests[assetPath]}`,
+        );
+      }
+    }
+  }
 }
 
 async function waitForTitle(page, expectedTitle) {
@@ -301,12 +375,28 @@ async function waitForTitle(page, expectedTitle) {
 }
 
 async function waitTwoFrames(page) {
-  await page.evaluate(
-    () =>
-      new Promise((resolve) => {
-        requestAnimationFrame(() => requestAnimationFrame(resolve));
+  const limitMs = Math.min(timeoutMs, 15_000);
+  let timer = null;
+  try {
+    await Promise.race([
+      page.evaluate(
+        () =>
+          new Promise((resolve) => {
+            requestAnimationFrame(() => requestAnimationFrame(resolve));
+          }),
+      ),
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Timed out waiting for two animation frames (${limitMs}ms)`)),
+          limitMs,
+        );
       }),
-  );
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 function assertBuffersDiffer(a, b, description) {
@@ -447,12 +537,14 @@ async function runInteractiveTestPlan(page, box, versionJson) {
   const drawnShot = await page.screenshot({ clip: centerClip });
   assertBuffersDiffer(cleanShot, drawnShot, "Pencil stroke on canvas");
 
-  // 2. Undo (Ctrl+Z) and Redo (Ctrl+Y).
+  // 2. Undo (Ctrl+Z) and Redo (Ctrl+Y), then wait past the 450ms redo highlight fade.
   await page.keyboard.press("Control+z");
   await waitForTitle(page, cleanTitle);
   await page.keyboard.press("Control+y");
   await waitForTitle(page, dirtyTitle);
+  await page.waitForTimeout(600);
   await waitTwoFrames(page);
+  const postRedoShot = await page.screenshot({ clip: centerClip });
 
   // 3. Zoom in one frame per shortcut so none are batched/dropped, verify grid toggles at >= 400%.
   for (let i = 0; i < 5; i += 1) {
@@ -460,7 +552,7 @@ async function runInteractiveTestPlan(page, box, versionJson) {
     await waitTwoFrames(page);
   }
   const zoomedShot = await page.screenshot({ clip: centerClip });
-  assertBuffersDiffer(drawnShot, zoomedShot, "Zoom In (Control+=)");
+  assertBuffersDiffer(postRedoShot, zoomedShot, "Zoom In (Control+=)");
 
   await page.keyboard.press("Control+g");
   await waitTwoFrames(page);
@@ -685,9 +777,15 @@ async function main() {
       throw new Error(`#crust-canvas has invalid bounding box: ${JSON.stringify(box)}`);
     }
 
-    const versionRes = await page.request.get(`${origin}/version.json`);
-    if (versionRes.status() !== 200) {
-      throw new Error(`GET /version.json returned HTTP ${versionRes.status()}`);
+    const versionRes = await fetch(`${origin}/version.json`, {
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (versionRes.status !== 200) {
+      throw new Error(`GET /version.json returned HTTP ${versionRes.status}`);
+    }
+    if (hasSetCookie(versionRes.headers)) {
+      throw new Error(`Unexpected Set-Cookie header on /version.json (${origin}/version.json)`);
     }
     const versionJson = await versionRes.json();
     assertValidVersionManifest(versionJson);

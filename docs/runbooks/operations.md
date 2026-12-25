@@ -289,14 +289,15 @@ Each published release containing `crust-web-wasm.tar.gz` promotes through
    **`https://crust.lesserlasagna.com`** (`cf deploy --mode staging`), verifies
    the authoritative commit SHA, HTTPS redirects, strict security headers,
    `application/wasm`, and `/version.json`, and captures the archive SHA-256
-   digest plus resolved staging URL for promotion.
+   digest, per-asset SHA-256 digests, plus resolved staging URL for promotion.
 2. **`e2e-staging`:** runs `scripts/e2e-wasm-smoke.mjs --url <staging-url>`
-   with exact `EXPECTED_RELEASE_TAG` and `EXPECTED_RELEASE_SHA` (edge headers,
-   canvas mount, `/version.json` match, interactive stroke/undo/redo/zoom/grid/
-   Omni Bar/timeline/fill/PNG download checks, zero cookies including
-   `Set-Cookie`/`HttpOnly`, zero console/page errors, zero non-origin requests
-   or popups/WebSockets). Any failure stops promotion before production is
-   touched.
+   with exact `EXPECTED_RELEASE_TAG`, `EXPECTED_RELEASE_SHA`, and
+   `EXPECTED_ASSET_DIGESTS` (edge headers, live asset digest verification
+   against the exact staged archive, canvas mount, `/version.json` match,
+   interactive stroke/undo/redo/zoom/grid/Omni Bar/timeline/fill/PNG download
+   checks, zero cookies including `Set-Cookie`/`HttpOnly`, zero console/page
+   errors, zero non-origin requests or popups/WebSockets). Any failure stops
+   promotion before production is touched.
 3. **`deploy-prod`:** promotes the exact staging-verified archive (enforcing
    both `--expect-sha` and `--expect-archive-sha256`) to `crust-web` at
    **`https://crust.run`** (`cf deploy --mode production`) and runs post-deploy
@@ -323,9 +324,14 @@ Each published release containing `crust-web-wasm.tar.gz` promotes through
   production rollback (blank `tag` is rejected on `target=prod`, and
   `allow_legacy_manifest=true` is restricted to `target=prod` so E2E promotion
   cannot be bypassed). During initial cutover from a single-Worker deployment,
-  run `target=prod` once with the currently live `crust.run` tag to detach
-  `crust.lesserlasagna.com` from `crust-web` before `crust-web-staging` attaches
-  it (avoiding Cloudflare custom domain HTTP `409` / error `100116`). You can
+  first check `gh release list` for any pre-cutover draft releases and delete
+  them (or never publish them via GitHub's `Publish` action, which runs the
+  historical workflow from the pre-cutover tag and can bypass staging —
+  recreate from a post-cutover tag or promote via `workflow_dispatch` on
+  `main`). Then run `target=prod` once with the currently live `crust.run` tag
+  to detach `crust.lesserlasagna.com` from `crust-web` before
+  `crust-web-staging` attaches it (avoiding Cloudflare custom domain HTTP `409`
+  / error `100116`). You can
   also inspect/roll back versions inside `web/` via
   `cf workers deployments list` (`cf cli search "rollback worker"`).
 

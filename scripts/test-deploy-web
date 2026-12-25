@@ -115,13 +115,14 @@ chmod +x "$bin/cf" "$bin/gh" "$bin/curl"
 
 cp "$top/web/index.html" "$bin/mock_index.html"
 
+sample_sha=60664330123456789abcdef0123456789abcdef0
 sample_bundle="$tmpdir/sample_bundle"
 mkdir -p "$sample_bundle"
 cp "$top/web/index.html" "$sample_bundle/index.html"
 cp "$top/web/boot.js" "$sample_bundle/boot.js"
 printf 'export default async function init() {}\n' >"$sample_bundle/crust_app.js"
 printf '\000asm\001\000\000\000' >"$sample_bundle/crust_app_bg.wasm"
-printf '{"tag":"v0.1.0-main.4.g6066433","version":"0.1.0-main.4.g6066433","sha":"6066433"}\n' >"$sample_bundle/version.json"
+printf '{"tag":"v0.1.0-main.4.g6066433","version":"0.1.0-main.4.g6066433","sha":"%s"}\n' "$sample_sha" >"$sample_bundle/version.json"
 cp "$sample_bundle/version.json" "$bin/mock_version.json"
 
 mkdir -p "$bin/release_assets"
@@ -476,20 +477,29 @@ if command -v node >/dev/null 2>&1; then
     exit 1
   fi
 
-  # 19. --write-archive-sha256, --write-smoke-url, --expect-archive-sha256, and --expect-sha.
+  # 19. --write-archive-sha256, --write-asset-digests, --write-smoke-url, --expect-archive-sha256, and --expect-sha.
+  if EXPECTED_RELEASE_SHA=6066433 node "$top/scripts/e2e-wasm-smoke.mjs" --url https://crust.lesserlasagna.com 2>/dev/null; then
+    printf 'expected e2e-wasm-smoke.mjs to reject abbreviated EXPECTED_RELEASE_SHA\n' >&2
+    exit 1
+  fi
+
   reset_stubs
   archive_sha_out="$tmpdir/archive.sha256"
+  asset_digests_out="$tmpdir/asset.digests.json"
   smoke_url_out="$tmpdir/smoke.url"
   CLOUDFLARE_API_TOKEN=secret-token-value \
     SMOKE_RETRY_DELAY=0 \
     PATH="$bin:$PATH" \
     "$top/scripts/deploy-web" --env staging --release v0.1.0-main.4.g6066433 \
-    --expect-sha 6066433 \
+    --expect-sha "$sample_sha" \
     --write-archive-sha256 "$archive_sha_out" \
+    --write-asset-digests "$asset_digests_out" \
     --write-smoke-url "$smoke_url_out"
   pinned_digest=$(cat "$archive_sha_out")
   [ "$(cat "$smoke_url_out")" = "https://crust.lesserlasagna.com" ]
   [ -n "$pinned_digest" ]
+  jq -e 'keys | sort == ["/", "/boot.js", "/crust_app.js", "/crust_app_bg.wasm", "/version.json"]' "$asset_digests_out" >/dev/null
+  jq -e 'all(.[]; type == "string" and test("^[0-9a-f]{64}$"))' "$asset_digests_out" >/dev/null
 
   # Matching archive digest and full SHA succeed on promotion.
   reset_stubs
@@ -497,8 +507,20 @@ if command -v node >/dev/null 2>&1; then
     SMOKE_RETRY_DELAY=0 \
     PATH="$bin:$PATH" \
     "$top/scripts/deploy-web" --env prod --release v0.1.0-main.4.g6066433 \
-    --expect-sha 6066433 \
+    --expect-sha "$sample_sha" \
     --expect-archive-sha256 "$pinned_digest"
+
+  # Abbreviated --expect-sha is rejected even when version.json matches the abbreviation.
+  reset_stubs
+  short_bundle="$tmpdir/short_bundle"
+  cp -R "$sample_bundle" "$short_bundle"
+  printf '{"tag":"v0.1.0-main.4.g6066433","version":"0.1.0-main.4.g6066433","sha":"6066433"}\n' >"$short_bundle/version.json"
+  if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
+    "$top/scripts/deploy-web" --env staging --dir "$short_bundle" --expect-sha 6066433 2>/dev/null; then
+    printf 'expected rejection for abbreviated --expect-sha 6066433\n' >&2
+    exit 1
+  fi
+  [ ! -f "$bin/cf.count" ]
 
   # Empty --expect-sha or --expect-archive-sha256 is rejected before calling cf.
   reset_stubs
@@ -513,7 +535,7 @@ if command -v node >/dev/null 2>&1; then
 
   # Prefix-only or wrong --expect-sha is rejected before calling cf.
   reset_stubs
-  for bad_sha in 6066 0000000; do
+  for bad_sha in 6066 0000000 0000000000000000000000000000000000000000; do
     if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
       "$top/scripts/deploy-web" --env staging --release v0.1.0-main.4.g6066433 --expect-sha "$bad_sha" 2>/dev/null; then
       printf 'expected rejection for mismatched/prefix --expect-sha: %s\n' "$bad_sha" >&2
@@ -582,6 +604,17 @@ const mustFail = [
     }),
   () => validateSecurityHeaders({ ...validHeaders, "cross-origin-opener-policy": "same-origin-allow-popups" }),
   () => validateSecurityHeaders({ ...validHeaders, "set-cookie": "a=b" }),
+  () => validateSecurityHeaders({ ...validHeaders, "set-cookie": "" }),
+  () =>
+    validateSecurityHeaders({
+      ...validHeaders,
+      "strict-transport-security": ["preload", "preload; max-age=15552000; includeSubDomains"],
+    }),
+  () =>
+    validateSecurityHeaders({
+      ...validHeaders,
+      "strict-transport-security": "preload, preload; max-age=15552000; includeSubDomains",
+    }),
   () =>
     validateSecurityHeaders({
       ...validHeaders,
@@ -649,5 +682,37 @@ try {
 NODE
   printf 'ok: e2e-wasm-smoke.mjs syntax, CLI, and strict edge policy validation\n'
 fi
+
+# 21. resolve-release-sha peels nested annotated tags and rejects non-commit targets.
+cat >"$tmpdir/gh-tag-stub" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$2" in
+  */git/ref/tags/v-nested)
+    printf '{"object":{"type":"tag","sha":"1111111111111111111111111111111111111111"}}\n'
+    ;;
+  */git/tags/1111111111111111111111111111111111111111)
+    printf '{"object":{"type":"tag","sha":"2222222222222222222222222222222222222222"}}\n'
+    ;;
+  */git/tags/2222222222222222222222222222222222222222)
+    printf '{"object":{"type":"commit","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}\n'
+    ;;
+  */git/ref/tags/v-tree)
+    printf '{"object":{"type":"tree","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}\n'
+    ;;
+  *)
+    printf 'unexpected gh api path: %s\n' "$2" >&2
+    exit 1
+    ;;
+esac
+STUB
+chmod +x "$tmpdir/gh-tag-stub"
+resolved=$(GH_BIN="$tmpdir/gh-tag-stub" "$top/scripts/resolve-release-sha" v-nested)
+[ "$resolved" = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ]
+if GH_BIN="$tmpdir/gh-tag-stub" "$top/scripts/resolve-release-sha" v-tree 2>/dev/null; then
+  printf 'expected resolve-release-sha to reject non-commit tag target\n' >&2
+  exit 1
+fi
+printf 'ok: resolve-release-sha peels nested annotated tags and rejects non-commit targets\n'
 
 printf 'test-deploy-web: all passed\n'

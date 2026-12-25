@@ -92,7 +92,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('deploy-web-{0}', github.ref) || 'deploy-web-production' }}
+  group: >-
+    ${{
+      github.event_name == 'pull_request' && format('deploy-web-{0}', github.ref)
+      || (github.event_name == 'workflow_dispatch' && inputs.target == 'prod' && 'deploy-web-prod-dispatch')
+      || 'deploy-web-staging-pipeline'
+    }}
   cancel-in-progress: false
 
 jobs:
@@ -121,6 +126,7 @@ jobs:
       tag: ${{ steps.deploy.outputs.tag }}
       sha: ${{ steps.deploy.outputs.sha }}
       archive_sha256: ${{ steps.deploy.outputs.archive_sha256 }}
+      asset_digests: ${{ steps.deploy.outputs.asset_digests }}
       smoke_url: ${{ steps.deploy.outputs.smoke_url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -168,13 +174,15 @@ jobs:
             sha=$(scripts/resolve-release-sha "$tag")
           fi
           archive_sha_file=$(mktemp)
+          asset_digests_file=$(mktemp)
           smoke_url_file=$(mktemp)
-          trap 'rm -f "$archive_sha_file" "$smoke_url_file"' EXIT
+          trap 'rm -f "$archive_sha_file" "$asset_digests_file" "$smoke_url_file"' EXIT
           args=(
             --env staging
             --release "$tag"
             --expect-sha "$sha"
             --write-archive-sha256 "$archive_sha_file"
+            --write-asset-digests "$asset_digests_file"
             --write-smoke-url "$smoke_url_file"
           )
           if [ "$EVENT_NAME" = "release" ] || [ "$ALLOW_UNCONFIGURED" = "true" ]; then
@@ -188,12 +196,16 @@ jobs:
             printf 'smoke_url=%s\n' "$smoke_url"
             if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -s "$archive_sha_file" ]; then
               printf 'archive_sha256=%s\n' "$(cat "$archive_sha_file")"
+              printf 'asset_digests=%s\n' "$(cat "$asset_digests_file")"
             fi
           } >>"$GITHUB_OUTPUT"
 
   e2e-staging:
     needs: deploy-staging
-    if: github.event_name != 'pull_request' && needs.deploy-staging.outputs.archive_sha256 != ''
+    if: >-
+      github.event_name != 'pull_request'
+      && needs.deploy-staging.outputs.archive_sha256 != ''
+      && needs.deploy-staging.outputs.asset_digests != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -211,11 +223,15 @@ jobs:
         env:
           EXPECTED_RELEASE_TAG: ${{ needs.deploy-staging.outputs.tag }}
           EXPECTED_RELEASE_SHA: ${{ needs.deploy-staging.outputs.sha }}
+          EXPECTED_ASSET_DIGESTS: ${{ needs.deploy-staging.outputs.asset_digests }}
           STAGING_URL: ${{ needs.deploy-staging.outputs.smoke_url }}
         run: node scripts/e2e-wasm-smoke.mjs --url "$STAGING_URL"
 
   deploy-prod:
     needs: [deploy-staging, e2e-staging]
+    concurrency:
+      group: deploy-web-prod
+      cancel-in-progress: false
     if: >-
       always()
       && github.event_name != 'pull_request'

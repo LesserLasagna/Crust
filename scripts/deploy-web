@@ -13,9 +13,10 @@
 #   --tag LABEL                     Version tag metadata forwarded to `cf deploy`
 #   --message TEXT                  Version message metadata forwarded to `cf deploy`
 #   --smoke-url URL                 Base URL for post-deploy checks (defaults per --env)
-#   --expect-sha SHA                Require exact full commit SHA match in version.json
-#   --expect-archive-sha256 HEX     Require exact downloaded archive SHA-256 digest
+#   --expect-sha SHA                Require exact 40-char commit SHA match in version.json
+#   --expect-archive-sha256 HEX     Require exact 64-char downloaded archive SHA-256 digest
 #   --write-archive-sha256 PATH     Write verified archive SHA-256 digest to PATH
+#   --write-asset-digests PATH      Write per-asset SHA-256 JSON map to PATH
 #   --write-smoke-url PATH          Write resolved smoke URL to PATH
 #   --skip-smoke                    Skip HTTP smoke verification after deploy
 #   --allow-unconfigured            Exit 0 with a notice when CLOUDFLARE_API_TOKEN is unset
@@ -54,6 +55,7 @@ fi
 expect_sha=
 expect_archive_sha256=
 write_archive_sha256=
+write_asset_digests=
 write_smoke_url=
 skip_smoke=0
 allow_unconfigured=0
@@ -96,19 +98,24 @@ while [ "$#" -gt 0 ]; do
       ;;
     --expect-sha)
       [ "$#" -ge 2 ] || die "--expect-sha requires a commit SHA"
-      [ -n "$2" ] || die "--expect-sha requires a non-empty commit SHA"
+      [[ "$2" =~ ^[0-9a-f]{40}$ ]] || die "--expect-sha requires a full 40-character lowercase hex commit SHA"
       expect_sha=$2
       shift 2
       ;;
     --expect-archive-sha256)
       [ "$#" -ge 2 ] || die "--expect-archive-sha256 requires a hex SHA-256 digest"
-      [ -n "$2" ] || die "--expect-archive-sha256 requires a non-empty hex SHA-256 digest"
+      [[ "$2" =~ ^[0-9a-f]{64}$ ]] || die "--expect-archive-sha256 requires a 64-character lowercase hex SHA-256 digest"
       expect_archive_sha256=$2
       shift 2
       ;;
     --write-archive-sha256)
       [ "$#" -ge 2 ] || die "--write-archive-sha256 requires a file path"
       write_archive_sha256=$2
+      shift 2
+      ;;
+    --write-asset-digests)
+      [ "$#" -ge 2 ] || die "--write-asset-digests requires a file path"
+      write_asset_digests=$2
       shift 2
       ;;
     --write-smoke-url)
@@ -164,12 +171,10 @@ node_supports_ts() {
 case "$deploy_env" in
   staging)
     cf_mode=staging
-    fallback_smoke_url=https://crust.lesserlasagna.com
     ;;
   prod | production)
     deploy_env=prod
     cf_mode=production
-    fallback_smoke_url=https://crust.run
     ;;
   *)
     die "unknown --env value: $deploy_env (expected staging or prod)"
@@ -180,7 +185,7 @@ if [ "$smoke_url_explicit" -eq 0 ]; then
   if node_supports_ts && [ -f "$policy_script" ]; then
     smoke_url=$(node "$policy_script" --domain-for-mode "$top/web/cloudflare.config.ts" "$cf_mode")
   else
-    smoke_url=$fallback_smoke_url
+    die "Node.js >= 22.18 is required to derive default smoke URL from web/cloudflare.config.ts (or pass --smoke-url explicitly)"
   fi
 fi
 
@@ -304,6 +309,19 @@ if [ "$has_version_json" -eq 1 ]; then
   fi
 elif [ -n "$expect_sha" ]; then
   die "--expect-sha cannot be verified when bundle lacks version.json"
+fi
+
+if [ -n "$write_asset_digests" ]; then
+  [ "$has_version_json" -eq 1 ] || die "--write-asset-digests requires version.json in the bundle"
+  mkdir -p "$(dirname "$write_asset_digests")"
+  jq -cn \
+    --arg index "$(sha256sum "$stage_bundle/index.html" | awk '{ print $1 }')" \
+    --arg boot "$(sha256sum "$stage_bundle/boot.js" | awk '{ print $1 }')" \
+    --arg app_js "$(sha256sum "$stage_bundle/crust_app.js" | awk '{ print $1 }')" \
+    --arg app_wasm "$(sha256sum "$stage_bundle/crust_app_bg.wasm" | awk '{ print $1 }')" \
+    --arg version_json "$(sha256sum "$stage_bundle/version.json" | awk '{ print $1 }')" \
+    '{"/":$index,"/boot.js":$boot,"/crust_app.js":$app_js,"/crust_app_bg.wasm":$app_wasm,"/version.json":$version_json}' \
+    >"$write_asset_digests"
 fi
 
 inline_scripts=$(grep -ci '<script' "$stage_bundle/index.html" || true)

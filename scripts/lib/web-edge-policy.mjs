@@ -48,6 +48,19 @@ function getHeader(headers, name) {
   return "";
 }
 
+function getRawHeader(headers, name) {
+  const target = name.toLowerCase();
+  if (headers instanceof Headers) {
+    return headers.get(target);
+  }
+  for (const [k, v] of Object.entries(headers ?? {})) {
+    if (k.toLowerCase() === target) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
 export function hasSetCookie(headers) {
   if (headers instanceof Headers) {
     if (typeof headers.getSetCookie === "function") {
@@ -56,7 +69,7 @@ export function hasSetCookie(headers) {
     return headers.has("set-cookie");
   }
   for (const [k, v] of Object.entries(headers ?? {})) {
-    if (k.toLowerCase() === "set-cookie" && v !== undefined && v !== null && String(v).length > 0) {
+    if (k.toLowerCase() === "set-cookie" && v !== undefined && v !== null) {
       return true;
     }
   }
@@ -134,7 +147,21 @@ function validateCsp(cspRaw) {
 }
 
 function validateHsts(hstsRaw) {
-  const tokens = hstsRaw
+  if (Array.isArray(hstsRaw)) {
+    if (hstsRaw.length !== 1) {
+      throw new Error(
+        `Strict-Transport-Security contains duplicate header (${hstsRaw.length} entries)`,
+      );
+    }
+    hstsRaw = hstsRaw[0];
+  }
+  const hsts = String(hstsRaw ?? "");
+  if (hsts.includes(",")) {
+    throw new Error(
+      `Strict-Transport-Security must not contain comma-coalesced or duplicate headers: '${hsts}'`,
+    );
+  }
+  const tokens = hsts
     .split(";")
     .map((t) => t.trim().toLowerCase())
     .filter(Boolean);
@@ -143,29 +170,29 @@ function validateHsts(hstsRaw) {
     const eq = token.indexOf("=");
     const name = eq >= 0 ? token.slice(0, eq).trim() : token;
     const value = eq >= 0 ? token.slice(eq + 1).trim() : null;
-    if (!name) {
-      throw new Error(`Strict-Transport-Security contains empty directive: '${hstsRaw}'`);
+    if (!name || !/^[a-z0-9-]+$/.test(name)) {
+      throw new Error(`Strict-Transport-Security contains invalid directive '${name}': '${hsts}'`);
     }
     if (directives.has(name)) {
-      throw new Error(`Strict-Transport-Security contains duplicate directive '${name}': '${hstsRaw}'`);
+      throw new Error(`Strict-Transport-Security contains duplicate directive '${name}': '${hsts}'`);
     }
     directives.set(name, value);
   }
   if (!directives.has("max-age")) {
-    throw new Error(`Strict-Transport-Security missing max-age: '${hstsRaw}'`);
+    throw new Error(`Strict-Transport-Security missing max-age: '${hsts}'`);
   }
   const rawAge = directives.get("max-age") ?? "";
   if (!/^\d+$/.test(rawAge)) {
-    throw new Error(`Strict-Transport-Security invalid max-age: '${hstsRaw}'`);
+    throw new Error(`Strict-Transport-Security invalid max-age: '${hsts}'`);
   }
   const age = Number.parseInt(rawAge, 10);
   if (age < MIN_HSTS_MAX_AGE) {
     throw new Error(
-      `Strict-Transport-Security max-age too low (${age} < ${MIN_HSTS_MAX_AGE}): '${hstsRaw}'`,
+      `Strict-Transport-Security max-age too low (${age} < ${MIN_HSTS_MAX_AGE}): '${hsts}'`,
     );
   }
   if (!directives.has("includesubdomains") || directives.get("includesubdomains") !== null) {
-    throw new Error(`Strict-Transport-Security missing bare includeSubDomains: '${hstsRaw}'`);
+    throw new Error(`Strict-Transport-Security missing bare includeSubDomains: '${hsts}'`);
   }
 }
 
@@ -199,7 +226,7 @@ export function validateSecurityHeaders(headers) {
   if (hasSetCookie(headers)) {
     throw new Error("Unexpected Set-Cookie header on response");
   }
-  validateHsts(getHeader(headers, "strict-transport-security"));
+  validateHsts(getRawHeader(headers, "strict-transport-security"));
   validateCsp(getHeader(headers, "content-security-policy"));
 
   const referrer = getHeader(headers, "referrer-policy").trim().toLowerCase();

@@ -99,7 +99,7 @@ Publishing a release SHALL run `.github/workflows/deploy-web.yml` in three stage
 #### Scenario: Staging deploys before live E2E test plan gates production promotion
 - GIVEN a published release containing `crust-web-wasm.tar.gz` and `SHA256SUMS` plus valid Cloudflare credentials
 - WHEN `.github/workflows/deploy-web.yml` runs promotion (`workflow_call` or `workflow_dispatch` `target=promote`)
-- THEN `deploy-staging` resolves the authoritative full commit SHA, deploys to `crust-web-staging` via `cf deploy --mode staging`, verifies strict headers, MIME, and `/version.json`, exports `smoke_url`, `sha`, and `archive_sha256`, `e2e-staging` runs `scripts/e2e-wasm-smoke.mjs --url <smoke_url>` with exact `EXPECTED_RELEASE_TAG` and `EXPECTED_RELEASE_SHA`, and `deploy-prod` promotes the exact digest-pinned archive to `crust-web` (`https://crust.run`) only after `e2e-staging` succeeds
+- THEN `deploy-staging` resolves the authoritative full commit SHA, deploys to `crust-web-staging` via `cf deploy --mode staging`, verifies strict headers, MIME, and `/version.json`, exports `smoke_url`, `sha`, `archive_sha256`, and `asset_digests`, `e2e-staging` runs `scripts/e2e-wasm-smoke.mjs --url <smoke_url>` with exact `EXPECTED_RELEASE_TAG`, `EXPECTED_RELEASE_SHA`, and `EXPECTED_ASSET_DIGESTS`, and `deploy-prod` promotes the exact digest-pinned archive to `crust-web` (`https://crust.run`) only after `e2e-staging` succeeds
 
 #### Scenario: Manual dispatch supports staging-only deploys and production rollback
 - GIVEN an operator dispatching `.github/workflows/deploy-web.yml`

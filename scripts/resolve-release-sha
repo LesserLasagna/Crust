@@ -17,15 +17,22 @@ gh_bin=${GH_BIN:-gh}
 ref_json=$("$gh_bin" api "repos/${repo}/git/ref/tags/${tag}")
 ref_type=$(printf '%s' "$ref_json" | jq -r '.object.type // ""')
 ref_sha=$(printf '%s' "$ref_json" | jq -r '.object.sha // ""')
-if [ "$ref_type" = "tag" ]; then
-  sha=$("$gh_bin" api "repos/${repo}/git/tags/${ref_sha}" --jq '.object.sha // ""')
-else
-  sha=$ref_sha
-fi
+depth=0
+max_depth=10
+while [ "$ref_type" = "tag" ]; do
+  if [ "$depth" -ge "$max_depth" ]; then
+    printf 'resolve-release-sha: tag %s exceeds maximum nested tag depth (%d)\n' "$tag" "$max_depth" >&2
+    exit 1
+  fi
+  tag_json=$("$gh_bin" api "repos/${repo}/git/tags/${ref_sha}")
+  ref_type=$(printf '%s' "$tag_json" | jq -r '.object.type // ""')
+  ref_sha=$(printf '%s' "$tag_json" | jq -r '.object.sha // ""')
+  depth=$((depth + 1))
+done
 
-if [ -z "$sha" ] || [ "$sha" = "null" ]; then
-  printf 'resolve-release-sha: unable to resolve authoritative commit SHA for tag %s\n' "$tag" >&2
+if [ "$ref_type" != "commit" ] || [[ ! "$ref_sha" =~ ^[0-9a-f]{40}$ ]]; then
+  printf 'resolve-release-sha: tag %s resolved to non-commit or invalid SHA (type=%s, sha=%s)\n' "$tag" "$ref_type" "$ref_sha" >&2
   exit 1
 fi
 
-printf '%s\n' "$sha"
+printf '%s\n' "$ref_sha"
