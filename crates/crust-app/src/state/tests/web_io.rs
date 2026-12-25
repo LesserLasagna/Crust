@@ -385,3 +385,33 @@ fn web_place_preserves_pending_save_continuation_and_rejects_stale_doc_gen() {
     assert_eq!(state.canvas.height(), 6);
     assert!(!state.history.can_undo());
 }
+
+#[test]
+fn web_save_picker_fallback_and_abort_cancel_semantics() {
+    // 1. Explicit AbortError cancellation keeps dirty state and sets "Cancelled".
+    let mut state = dirty_state();
+    state.queue_web_save(true, false);
+    assert!(matches!(
+        state.take_web_intent(),
+        Some(WebFileIntent::SaveAsPicker { .. })
+    ));
+    state.cancel_external_file_op();
+    assert!(state.canvas.is_dirty());
+    assert_eq!(state.status_message, "Cancelled");
+
+    // 2. Non-AbortError fallback download completes via finish_external_save, clearing dirty
+    //    and advancing any pending ConfirmUnsaved action.
+    state.request_new_canvas();
+    state.confirm_unsaved_save_web(true, true);
+    assert_eq!(state.pending_after_save, Some(PendingAction::NewCanvas));
+    assert!(matches!(
+        state.take_web_intent(),
+        Some(WebFileIntent::SaveInPlace { .. })
+    ));
+    state.finish_external_save("untitled", Ok(()));
+    assert!(!state.canvas.is_dirty());
+    assert_eq!(state.active_path, Some(PathBuf::from("untitled.png")));
+    assert_eq!(state.status_message, "Saved untitled.png");
+    assert_eq!(state.pending_after_save, None);
+    assert!(matches!(state.modal, ActiveModal::NewCanvas { .. }));
+}

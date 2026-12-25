@@ -157,37 +157,54 @@ export async function pick_open_png(enforceMaxBytes) {
   return await openWithInputElement(enforceMaxBytes);
 }
 
+function normalizePngFilename(filename) {
+  const trimmed = typeof filename === "string" ? filename.trim() : "";
+  const base = trimmed || "untitled.png";
+  return base.toLowerCase().endsWith(".png") ? base : `${base}.png`;
+}
+
+function saveViaBlobFallback(suggestedName, payload) {
+  const filename = normalizePngFilename(suggestedName);
+  activeSaveHandle = null;
+  const err = download_png_blob(filename, payload);
+  if (err) {
+    return { kind: 2, error: err };
+  }
+  return { kind: 0, name: filename };
+}
+
 export async function save_png_in_place(bytes) {
   const payload = new Uint8Array(bytes);
   if (!activeSaveHandle) {
-    return { kind: 2, error: "No retained file handle available" };
+    return saveViaBlobFallback("untitled.png", payload);
   }
+  const fallbackName = activeSaveHandle.name || "untitled.png";
   try {
     const writable = await activeSaveHandle.createWritable();
     await writable.write(payload);
     await writable.close();
     return {
       kind: 0,
-      name: activeSaveHandle.name || "untitled.png",
+      name: fallbackName,
     };
   } catch (err) {
     if (isAbortError(err)) {
       return { kind: 1 };
     }
-    return { kind: 2, error: errorMessage(err) };
+    return saveViaBlobFallback(fallbackName, payload);
   }
 }
 
 export async function pick_save_png(suggestedName, bytes) {
   const payload = new Uint8Array(bytes);
+  const fallbackName = normalizePngFilename(suggestedName);
   if (
     typeof window === "undefined" ||
     typeof window.showSaveFilePicker !== "function"
   ) {
-    return { kind: 2, error: "File System Access API is unavailable" };
+    return saveViaBlobFallback(fallbackName, payload);
   }
   try {
-    const fallbackName = suggestedName || "untitled.png";
     const handle = await window.showSaveFilePicker({
       suggestedName: fallbackName,
       types: [
@@ -209,7 +226,7 @@ export async function pick_save_png(suggestedName, bytes) {
     if (isAbortError(err)) {
       return { kind: 1 };
     }
-    return { kind: 2, error: errorMessage(err) };
+    return saveViaBlobFallback(fallbackName, payload);
   }
 }
 
@@ -220,7 +237,7 @@ export function download_png_blob(filename, bytes) {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = filename || "untitled.png";
+    link.download = normalizePngFilename(filename);
     link.style.display = "none";
     document.body.appendChild(link);
     link.click();
