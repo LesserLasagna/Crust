@@ -32,11 +32,23 @@ pub(crate) enum WebFileIntent {
     },
     /// Write encoded PNG bytes back to the retained `FileSystemFileHandle`.
     SaveInPlace {
+        /// Monotonic save request sequence.
+        seq: u64,
+        /// Document generation active when the save was queued.
+        doc_gen: u64,
+        /// Hash of `(width, height, rgba)` at save dispatch time.
+        snapshot_hash: u64,
         /// Encoded RGBA PNG payload.
         bytes: Vec<u8>,
     },
     /// Open `showSaveFilePicker`, write PNG bytes, and retain the chosen handle.
     SaveAsPicker {
+        /// Monotonic save request sequence.
+        seq: u64,
+        /// Document generation active when the save was queued.
+        doc_gen: u64,
+        /// Hash of `(width, height, rgba)` at save dispatch time.
+        snapshot_hash: u64,
         /// Suggested default filename (`.png`).
         suggested_name: String,
         /// Encoded RGBA PNG payload.
@@ -44,6 +56,12 @@ pub(crate) enum WebFileIntent {
     },
     /// Trigger a browser Blob `<a download>` with encoded PNG bytes.
     Download {
+        /// Monotonic save request sequence.
+        seq: u64,
+        /// Document generation active when the save was queued.
+        doc_gen: u64,
+        /// Hash of `(width, height, rgba)` at save dispatch time.
+        snapshot_hash: u64,
         /// Normalized `.png` download filename.
         filename: String,
         /// Encoded RGBA PNG payload.
@@ -73,6 +91,31 @@ pub(crate) fn normalize_web_filename(raw: &str) -> String {
         return base.to_owned();
     }
     format!("{base}.png")
+}
+
+#[cfg_attr(
+    all(not(target_arch = "wasm32"), not(test)),
+    expect(
+        dead_code,
+        reason = "save snapshot hashing is used on wasm32 and unit tests"
+    )
+)]
+fn canvas_snapshot_hash(canvas: &crust_core::Canvas) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in canvas
+        .width()
+        .to_le_bytes()
+        .into_iter()
+        .chain(canvas.height().to_le_bytes())
+    {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for &b in canvas.as_rgba() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 struct OpTimer {
@@ -601,11 +644,23 @@ impl PaintAppState {
     pub(crate) fn queue_web_save(&mut self, has_fs_access: bool, has_retained_handle: bool) {
         if has_fs_access {
             if let Ok(bytes) = self.encode_png_for_save() {
+                self.active_save_seq = self.active_save_seq.wrapping_add(1);
+                let seq = self.active_save_seq;
+                let doc_gen = self.document_generation;
+                let snapshot_hash = canvas_snapshot_hash(&self.canvas);
                 if has_retained_handle {
-                    self.pending_web_intent = Some(WebFileIntent::SaveInPlace { bytes });
+                    self.pending_web_intent = Some(WebFileIntent::SaveInPlace {
+                        seq,
+                        doc_gen,
+                        snapshot_hash,
+                        bytes,
+                    });
                 } else {
                     let suggested_name = self.suggested_web_filename();
                     self.pending_web_intent = Some(WebFileIntent::SaveAsPicker {
+                        seq,
+                        doc_gen,
+                        snapshot_hash,
                         suggested_name,
                         bytes,
                     });
@@ -618,7 +673,17 @@ impl PaintAppState {
             let raw = active.display().to_string();
             let filename = normalize_web_filename(&raw);
             if let Ok(bytes) = self.encode_png_for_save() {
-                self.pending_web_intent = Some(WebFileIntent::Download { filename, bytes });
+                self.active_save_seq = self.active_save_seq.wrapping_add(1);
+                let seq = self.active_save_seq;
+                let doc_gen = self.document_generation;
+                let snapshot_hash = canvas_snapshot_hash(&self.canvas);
+                self.pending_web_intent = Some(WebFileIntent::Download {
+                    seq,
+                    doc_gen,
+                    snapshot_hash,
+                    filename,
+                    bytes,
+                });
             }
         } else {
             let pending = self.pending_after_save;
@@ -637,8 +702,15 @@ impl PaintAppState {
     pub(crate) fn queue_web_save_as(&mut self, has_fs_access: bool) {
         if has_fs_access {
             if let Ok(bytes) = self.encode_png_for_save() {
+                self.active_save_seq = self.active_save_seq.wrapping_add(1);
+                let seq = self.active_save_seq;
+                let doc_gen = self.document_generation;
+                let snapshot_hash = canvas_snapshot_hash(&self.canvas);
                 let suggested_name = self.suggested_web_filename();
                 self.pending_web_intent = Some(WebFileIntent::SaveAsPicker {
+                    seq,
+                    doc_gen,
+                    snapshot_hash,
                     suggested_name,
                     bytes,
                 });
@@ -672,8 +744,65 @@ impl PaintAppState {
 
         let filename = normalize_web_filename(&trimmed);
         if let Ok(bytes) = self.encode_png_for_save() {
+            self.active_save_seq = self.active_save_seq.wrapping_add(1);
+            let seq = self.active_save_seq;
+            let doc_gen = self.document_generation;
+            let snapshot_hash = canvas_snapshot_hash(&self.canvas);
             self.modal = ActiveModal::None;
-            self.pending_web_intent = Some(WebFileIntent::Download { filename, bytes });
+            self.pending_web_intent = Some(WebFileIntent::Download {
+                seq,
+                doc_gen,
+                snapshot_hash,
+                filename,
+                bytes,
+            });
+        }
+    }
+
+    /// Applies completion of an async browser save only when `seq`, `doc_gen`, and
+    /// `snapshot_hash` still match the latest save and active canvas, so older saves never clear
+    /// a newer save's continuation or mark later edits clean.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "generation-checked external save completion is used by wasm32 WebIoBridge and unit tests"
+        )
+    )]
+    pub(crate) fn finish_external_save_checked(
+        &mut self,
+        seq: u64,
+        doc_gen: u64,
+        snapshot_hash: u64,
+        display_name: &str,
+        result: Result<(), String>,
+    ) {
+        if seq != self.active_save_seq || doc_gen != self.document_generation {
+            return;
+        }
+        if result.is_ok() && canvas_snapshot_hash(&self.canvas) != snapshot_hash {
+            telemetry::record(Event::Save, true, std::time::Duration::ZERO);
+            let clean_name = normalize_web_filename(display_name);
+            self.pending_after_save = None;
+            self.pending_dropped_file = None;
+            self.status_message =
+                format!("Exported earlier snapshot as {clean_name} (newer edits unsaved)");
+            return;
+        }
+        self.finish_external_save(display_name, result);
+    }
+
+    /// Cancels an async browser save only if `seq` still matches the latest save request.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "sequence-checked save cancellation is used by wasm32 WebIoBridge and unit tests"
+        )
+    )]
+    pub(crate) fn cancel_external_save_op(&mut self, seq: u64) {
+        if seq == self.active_save_seq {
+            self.cancel_external_file_op();
         }
     }
 

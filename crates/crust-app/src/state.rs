@@ -484,6 +484,8 @@ pub(crate) struct PaintAppState {
     pub(crate) document_generation: u64,
     /// Monotonic sequence counter for browser placement requests on the current document.
     pub(crate) active_place_seq: u64,
+    /// Monotonic sequence counter for browser save requests.
+    pub(crate) active_save_seq: u64,
     /// Monotonic sequence number for browser clipboard paste requests/events.
     pub(crate) clipboard_paste_seq: u64,
     /// Monotonic sequence number for browser clipboard copy/cut writes.
@@ -576,6 +578,7 @@ impl PaintAppState {
             pending_web_clipboard_intents: VecDeque::new(),
             document_generation: 0,
             active_place_seq: 0,
+            active_save_seq: 0,
             clipboard_paste_seq: 0,
             clipboard_copy_seq: 0,
             drag: None,
