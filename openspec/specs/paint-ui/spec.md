@@ -53,6 +53,11 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 - WHEN `cancel_stroke()` or `set_tool()` is called before release
 - THEN the preview is discarded without mutating the canvas or pushing history
 
+#### Scenario: A stroke outside the canvas records nothing
+- GIVEN a Pencil or Eraser stroke made with the pointer or through `POST /v1/draw/stroke` (and the CLI / MCP commands that use it), with existing undo history, including on a canvas larger than the history byte budget
+- WHEN a stroke starts and stays where its brush cannot touch the canvas, or starts there and later enters the canvas
+- THEN a stroke that never reaches the canvas leaves pixels, undo, redo, and the timeline untouched, and one that enters records a single pre-stroke snapshot when it first reaches the canvas, so one undo removes the whole stroke
+
 ### Requirement: Built-In Modals and PNG File Lifecycle
 `crust-app` SHALL provide built-in modals for `NewCanvas`, `ResizeCanvas` (via `Image -> Resize Canvas...` and `Edit -> Resize...`, offering `Crop / Extend` vs `Stretch (nearest-neighbor)`, optional `Lock aspect ratio`, and `1..=16384` validation), `OpenPath`, and `SaveAsPath` with inline errors, clearing `is_dirty()` on save and resetting history on `New` or `Open`.
 
@@ -414,7 +419,7 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: Preferences round-trip through JSON storage and survive corrupt files
 - GIVEN a temporary preferences JSON path (desktop) or JSON payload (`wasm32`)
 - WHEN customized preferences are saved and reloaded vs when the file is missing, not a regular file (directory or FIFO), malformed JSON, or contains out-of-range or negative values
-- THEN valid saved preferences reload identically across sessions, while missing, non-regular, or malformed storage falls back cleanly to `UserPreferences::default()` without blocking startup, out-of-range integer fields (negative or beyond `u64`) clamp to safe bounds while fractional values keep the default, without panicking, and a non-UTF-8 config root environment value still selects its own preferences file
+- THEN valid saved preferences reload identically across sessions, while missing, non-regular, or malformed storage falls back cleanly to `UserPreferences::default()` without blocking startup, out-of-range integer fields (negative or beyond `u64`) clamp to safe bounds, whole-number floats such as `32.0` keep their value, fractional values keep the default, a number the JSON parser rejects (such as `1e400`) makes the whole file malformed, a file swapped for a FIFO after the regular-file check is rejected on the opened handle (without blocking on Linux, except MIPS and SPARC targets), all without panicking, and a non-UTF-8 config root environment value still selects its own preferences file
 
 #### Scenario: Desktop preferences are stored privately
 - GIVEN a per-user `crust` configuration directory that already exists with group- or world-writable permissions on Unix
@@ -517,3 +522,16 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - GIVEN a timeline jump whose target is evicted on the way, so the jump stops at another state of the same dimensions as the outgoing canvas
 - WHEN the jump ends
 - THEN the highlight covers only the pixels that differ from the outgoing canvas, and nothing is highlighted when they are identical
+
+### Requirement: Renderer Texture Bounds Guard
+`crust-app` SHALL validate canvas dimensions against the active renderer's `max_texture_side` limit (capped at `MAX_PNG_DIMENSION`) and exact RGBA byte length before calling `ctx.load_texture` or updating the canvas texture handle, clearing stale textures, logging a warning, and displaying a non-panicking error state when oversized.
+
+#### Scenario: Oversized canvas skips GPU texture upload safely
+- GIVEN a `PaintApp` whose canvas width or height exceeds `max_texture_side` or `MAX_PNG_DIMENSION`
+- WHEN `render_ui` runs `sync_texture`
+- THEN no panic occurs, any stale texture handle is cleared, `status_message` and the viewport surface a descriptive error, and the app remains interactive
+
+#### Scenario: Shrinking back within texture bounds restores rendering
+- GIVEN a `PaintApp` in the oversized texture error state
+- WHEN the canvas is replaced or resized within `max_texture_side` and `MAX_PNG_DIMENSION`
+- THEN `sync_texture` uploads the valid texture and clears the error state
