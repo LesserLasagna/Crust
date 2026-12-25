@@ -6,8 +6,8 @@ Defines pure-Rust PNG encoding, decoding, dimension safety guards, pixel format 
 
 ## Surface Parity
 
-- Desktop/Web GUI: `crust-app` uses `Canvas::from_png_bytes` and `Canvas::to_png_bytes` across both native desktop and browser WebAssembly (`wasm32`) so dimension bounds (`MAX_PNG_DIMENSION`), RGBA8 normalization, and error semantics are identical regardless of whether bytes come from local disk, browser file pickers, Blob downloads, or canvas drag-and-drop. For OS/browser clipboard PNG payloads on both targets, `crust-app` additionally shares `decode_bounded_clipboard_png` (`Canvas::from_png_bytes_budgeted`) and `encode_clipboard_png` with stricter clipboard limits (`MAX_CLIPBOARD_DIM` `16_384`, `MAX_CLIPBOARD_PNG_BYTES` `32 MiB`, `MAX_CANVAS_RGBA_BYTES` `64 MiB`) without changing ordinary file I/O decoding semantics.
-- CLI/OpenAPI/MCP: `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` operate on local filesystem paths using the same `crust-core` `load_png` / `save_png` guarantees without browser picker dependencies.
+- Desktop/Web GUI: path-based native desktop Open/Save (`confirm_open_path` via `Canvas::load_png` and `Canvas::save_png`) enforces both `MAX_PNG_FILE_BYTES` (`64 MiB` encoded-file cap) and `MAX_CANVAS_RGBA_BYTES` (`64 MiB` decoded RGBA8 budget), rejecting oversized outputs before opening or truncating destination paths. Byte-based browser WebAssembly (`wasm32`) imports and downloads (`open_png_bytes` via `Canvas::from_png_bytes` and `Canvas::to_png_bytes` Blob downloads) enforce `MAX_CANVAS_RGBA_BYTES` (`64 MiB`) and `MAX_PNG_DIMENSION` (`16_384`) without a path-only `MAX_PNG_FILE_BYTES` encoded-file cap. For OS/browser clipboard PNG payloads on both targets, `crust-app` additionally shares `decode_bounded_clipboard_png` (`Canvas::from_png_bytes_budgeted`), `encode_clipboard_png`, and `crust_core::read_limited_bytes` with stricter encoded-stream limits (`MAX_CLIPBOARD_DIM` `16_384`, `MAX_CLIPBOARD_PNG_BYTES` `32 MiB`, `MAX_CANVAS_RGBA_BYTES` `64 MiB`).
+- CLI/OpenAPI/MCP: `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` operate on local filesystem paths using the same `crust-core` `load_png` / `save_png` guarantees and `format_png_output` pre-write `MAX_PNG_FILE_BYTES` guard (`--out`), rejecting oversized exports before creating parent directories or overwriting destinations.
 
 ## Requirements
 
@@ -25,12 +25,30 @@ Defines pure-Rust PNG encoding, decoding, dimension safety guards, pixel format 
 - THEN it returns `Err(IoError::Io(_))`
 
 ### Requirement: Pre-Allocation Dimension Guard on PNG Decode
-`Canvas::from_png_bytes` SHALL validate PNG header dimensions before allocating frame buffers, rejecting zero dimensions, arithmetic overflows, and widths or heights exceeding `MAX_PNG_DIMENSION` (`16_384`).
+`Canvas::from_png_bytes` and `Canvas::load_png` SHALL validate PNG header dimensions before allocating frame buffers, rejecting zero dimensions, arithmetic overflows, widths or heights exceeding `MAX_PNG_DIMENSION` (`16_384`), and decoded RGBA8 buffers exceeding `MAX_CANVAS_RGBA_BYTES` (`64 MiB`).
 
 #### Scenario: Reject oversized PNG header before frame allocation
 - GIVEN PNG bytes whose IHDR specifies a width or height greater than `MAX_PNG_DIMENSION`
 - WHEN `Canvas::from_png_bytes` decodes the header
 - THEN it returns `Err(IoError::InvalidDimensions(_))` without allocating a full pixel buffer
+
+#### Scenario: Reject PNG dimensions exceeding RGBA memory budget
+- GIVEN PNG bytes whose IHDR dimensions are at most `MAX_PNG_DIMENSION` per side but produce more than `MAX_CANVAS_RGBA_BYTES` (`64 MiB`) of RGBA8 data (such as `4097x4096`)
+- WHEN `Canvas::from_png_bytes` or `Canvas::load_png` decodes the header
+- THEN it returns `Err(IoError::InvalidDimensions(CanvasError::DimensionsOverflow { .. }))` without allocating a frame buffer
+
+### Requirement: Bounded File Read on PNG Load
+`Canvas::load_png` SHALL enforce `MAX_PNG_FILE_BYTES` (`64 MiB`) via `read_limited_bytes` (shared with `crust-app` clipboard reads), rejecting oversized regular files via metadata, reserving the regular-file metadata size hint, and probing EOF on a stack sentinel so capacity never doubles past the limit; `Canvas::save_png` SHALL reject encoded outputs exceeding `MAX_PNG_FILE_BYTES` before opening or truncating `path`.
+
+#### Scenario: Reject oversized PNG file before full read
+- GIVEN a PNG file on disk larger than `MAX_PNG_FILE_BYTES` (`64 MiB`) or a stream exceeding the byte cap
+- WHEN `Canvas::load_png(path)` or `read_limited_bytes` reads the input
+- THEN it returns `Err(IoError::Io(_))` / `Err(ErrorKind::InvalidData)` without reading past `limit + 1` or doubling buffer capacity at the exact limit
+
+#### Scenario: Load valid PNG file within budgets
+- GIVEN a valid PNG file within `MAX_PNG_FILE_BYTES` and `MAX_CANVAS_RGBA_BYTES`
+- WHEN `Canvas::load_png(path)` is called
+- THEN it returns `Ok(canvas)` with normalized RGBA8 pixels and `is_dirty() == false`
 
 ### Requirement: PNG Pixel Format Normalization
 `Canvas::from_png_bytes` and `Canvas::load_png` SHALL expand and strip supported PNG color formats (RGBA, RGB, Grayscale, Grayscale+Alpha, Indexed with optional `tRNS`, and 16-bit depth) into tightly packed RGBA8 `Canvas` values with `is_dirty() == false`.

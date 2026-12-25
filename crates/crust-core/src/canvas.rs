@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::color::Color;
+use crate::io::MAX_CANVAS_RGBA_BYTES;
 
 /// Signed 2D integer pixel coordinate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -94,16 +95,32 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    /// Computes the exact RGBA byte count for `width x height`, rejecting zero or overflowing sizes.
+    /// Validates that `width x height` is non-zero, does not overflow, and fits
+    /// within [`MAX_CANVAS_RGBA_BYTES`], returning the exact RGBA byte length.
+    ///
+    /// # Errors
+    /// Returns [`CanvasError::ZeroDimension`] if `width == 0` or `height == 0`,
+    /// or [`CanvasError::DimensionsOverflow`] if `width * height * 4` overflows
+    /// or exceeds [`MAX_CANVAS_RGBA_BYTES`].
+    pub fn validate_dimensions(width: u32, height: u32) -> Result<usize, CanvasError> {
+        Self::checked_byte_len(width, height)
+    }
+
+    /// Computes the exact RGBA byte count for `width x height`, rejecting zero,
+    /// overflowing, or over-budget (`> MAX_CANVAS_RGBA_BYTES`) sizes.
     pub(crate) fn checked_byte_len(width: u32, height: u32) -> Result<usize, CanvasError> {
         if width == 0 || height == 0 {
             return Err(CanvasError::ZeroDimension { width, height });
         }
-        width
+        let bytes = width
             .checked_mul(height)
             .and_then(|px| px.checked_mul(4))
             .and_then(|bytes| usize::try_from(bytes).ok())
-            .ok_or(CanvasError::DimensionsOverflow { width, height })
+            .ok_or(CanvasError::DimensionsOverflow { width, height })?;
+        if bytes > MAX_CANVAS_RGBA_BYTES {
+            return Err(CanvasError::DimensionsOverflow { width, height });
+        }
+        Ok(bytes)
     }
 
     pub(crate) fn validate_rgba(width: u32, height: u32, actual: usize) -> Result<(), CanvasError> {
@@ -128,7 +145,8 @@ impl Canvas {
     ///
     /// # Errors
     /// Returns [`CanvasError::ZeroDimension`] if `width == 0` or `height == 0`,
-    /// or [`CanvasError::DimensionsOverflow`] if `width * height * 4` overflows.
+    /// or [`CanvasError::DimensionsOverflow`] if `width * height * 4` overflows
+    /// or exceeds [`MAX_CANVAS_RGBA_BYTES`].
     pub fn new(width: u32, height: u32, fill: Color) -> Result<Self, CanvasError> {
         let byte_len = Self::checked_byte_len(width, height)?;
         let pixels = Self::filled_buffer(byte_len, fill);

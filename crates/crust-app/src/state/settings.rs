@@ -3,11 +3,10 @@
 #[cfg(all(not(target_arch = "wasm32"), test))]
 use std::path::PathBuf;
 
-use crust_core::Canvas;
+use crust_core::{Canvas, MAX_CANVAS_RGBA_BYTES};
 
 use super::resize::parse_bounded_dimensions;
 use super::{ActiveModal, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, PaintAppState};
-use crate::clipboard::MAX_CANVAS_RGBA_BYTES;
 use crate::preferences::{
     ChromeDensity, MAX_HISTORY_LIMIT, MAX_PIXEL_GRID_ZOOM, MIN_HISTORY_LIMIT, MIN_PIXEL_GRID_ZOOM,
     UserPreferences, format_hex_rgb, parse_hex_rgb,

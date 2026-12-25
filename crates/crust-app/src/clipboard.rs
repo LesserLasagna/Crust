@@ -16,13 +16,11 @@ use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
 use arboard::{Clipboard, Error as ArboardError, ImageData};
+pub use crust_core::MAX_CANVAS_RGBA_BYTES;
 use crust_core::{Canvas, SelectionBuffer, SelectionRect};
 
 /// Maximum width or height accepted from the OS image clipboard (`16,384 px`).
 pub const MAX_CLIPBOARD_DIM: u32 = 16_384;
-
-/// Maximum projected RGBA8 buffer size (`64 MiB`) allowed for a canvas after paste expansion.
-pub const MAX_CANVAS_RGBA_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum encoded PNG payload size (`32 MiB`) buffered from an external clipboard stream.
 pub const MAX_CLIPBOARD_PNG_BYTES: usize = 32 * 1024 * 1024;
@@ -194,18 +192,14 @@ fn map_get_image_result(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn read_limited_bytes<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let limit = u64::try_from(max_bytes)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    let mut buf = Vec::new();
-    reader
-        .take(limit)
-        .read_to_end(&mut buf)
-        .map_err(|err| err.to_string())?;
-    if buf.len() > max_bytes {
-        return Err("clipboard image stream exceeds size limit".to_owned());
-    }
-    Ok(buf)
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    crust_core::read_limited_bytes(reader, limit, 0).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::InvalidData {
+            "clipboard image stream exceeds size limit".to_owned()
+        } else {
+            err.to_string()
+        }
+    })
 }
 
 /// Decodes a bounded RGBA8 PNG clipboard payload into a [`SelectionBuffer`].
@@ -533,11 +527,37 @@ mod tests {
             "unexpected error: {wide_err}"
         );
 
-        let over_budget = Canvas::new(4097, 4096, Color::BLACK).expect("4097x4096 canvas");
-        let budget_png = over_budget.to_png_bytes().expect("budget PNG encodes");
+        let mut budget_png = Canvas::new(2, 2, Color::BLACK)
+            .expect("2x2 canvas")
+            .to_png_bytes()
+            .expect("2x2 PNG encodes");
+        // Patch IHDR width/height to 4097x4096 (RGBA8 > 64 MiB) with valid CRC32.
+        budget_png
+            .get_mut(16..20)
+            .expect("IHDR width slice")
+            .copy_from_slice(&4097_u32.to_be_bytes());
+        budget_png
+            .get_mut(20..24)
+            .expect("IHDR height slice")
+            .copy_from_slice(&4096_u32.to_be_bytes());
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in budget_png.get(12..29).expect("IHDR CRC payload") {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        budget_png
+            .get_mut(29..33)
+            .expect("IHDR CRC slice")
+            .copy_from_slice(&(!crc).to_be_bytes());
         let budget_err =
             decode_bounded_clipboard_png(&budget_png).expect_err("RGBA8 > 64 MiB must fail");
-        assert!(!budget_err.is_empty());
+        assert!(
+            budget_err.contains("invalid PNG dimensions") && budget_err.contains("4097x4096"),
+            "expected invalid PNG dimensions error for 4097x4096, got: {budget_err}"
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
