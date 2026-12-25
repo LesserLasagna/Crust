@@ -104,7 +104,7 @@ Publishing a release SHALL run `.github/workflows/deploy-web.yml` in three stage
 #### Scenario: Manual dispatch supports staging-only deploys and production rollback
 - GIVEN an operator dispatching `.github/workflows/deploy-web.yml`
 - WHEN `target=staging` or `target=prod` is selected with a release `tag`
-- THEN `target=staging` deploys and tests only `https://crust.lesserlasagna.com` without modifying `crust.run`, and `target=prod` deploys the specified verified release tag directly to `https://crust.run` for emergency rollback or cutover
+- THEN `target=staging` deploys and tests only `https://crust.lesserlasagna.com` without modifying `crust.run`, `target=prod` deploys the specified verified release tag directly to `https://crust.run` for emergency rollback or cutover, `allow_legacy_manifest=true` is rejected outside `target=prod`, and unknown `target` values fail closed
 
 #### Scenario: Published release verifies checksums, deploys via cf, and passes smoke checks
 - GIVEN a published release containing `crust-web-wasm.tar.gz` and `SHA256SUMS` plus valid Cloudflare credentials

@@ -193,6 +193,8 @@ if (!threw) {
   throw new Error("Expected cloudflare.config.ts to reject unknown mode");
 }
 NODE
+  else
+    printf 'skip: cloudflare.config.ts runtime import requires Node >= 22.18 (got %s.%s)\n' "$node_major" "$node_minor"
   fi
 fi
 grep -qF "[target.'cfg(not(target_arch = \"wasm32\"))'.dependencies]" "$top/crates/crust-app/Cargo.toml"

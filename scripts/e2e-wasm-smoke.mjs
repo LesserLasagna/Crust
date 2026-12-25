@@ -344,7 +344,7 @@ async function waitFrames(page, count = 2) {
   );
 }
 
-async function runInteractiveTestPlan(page, box, versionJson) {
+async function runInteractiveTestPlan(page, context, box, versionJson, setCookieHeaders) {
   const cleanTitle = `Untitled - Crust v${versionJson.version}`;
   const dirtyTitle = `Untitled* - Crust v${versionJson.version}`;
 
@@ -383,9 +383,19 @@ async function runInteractiveTestPlan(page, box, versionJson) {
     );
   }
 
-  const cookies = await page.evaluate(() => document.cookie);
-  if (cookies !== "") {
-    throw new Error(`Expected zero cookies for zero-knowledge privacy, got '${cookies}'`);
+  const jsCookies = await page.evaluate(() => document.cookie);
+  if (jsCookies !== "") {
+    throw new Error(`Expected zero JS cookies for zero-knowledge privacy, got '${jsCookies}'`);
+  }
+  const browserCookies = await context.cookies();
+  if (browserCookies.length > 0) {
+    const names = browserCookies.map((c) => c.name).join(", ");
+    throw new Error(`Expected zero browser cookies (including HttpOnly), got: ${names}`);
+  }
+  if (setCookieHeaders.length > 0) {
+    throw new Error(
+      `Expected zero Set-Cookie response headers, got: ${setCookieHeaders.join("; ")}`,
+    );
   }
 }
 
@@ -437,6 +447,7 @@ async function main() {
     const pageErrors = [];
     const consoleErrors = [];
     const outboundRequests = [];
+    const setCookieHeaders = [];
 
     page.on("pageerror", (err) => {
       pageErrors.push(err.message);
@@ -444,6 +455,12 @@ async function main() {
     page.on("console", (msg) => {
       if (msg.type() === "error") {
         consoleErrors.push(msg.text());
+      }
+    });
+    page.on("response", (res) => {
+      const value = res.headers()["set-cookie"];
+      if (value) {
+        setCookieHeaders.push(`${res.url()}: ${value}`);
       }
     });
     await page.route("**/*", (route) => {
@@ -505,7 +522,7 @@ async function main() {
       );
     }
 
-    await runInteractiveTestPlan(page, box, versionJson);
+    await runInteractiveTestPlan(page, context, box, versionJson, setCookieHeaders);
 
     if (pageErrors.length > 0) {
       throw new Error(`Uncaught pageerror(s): ${pageErrors.join("; ")}`);

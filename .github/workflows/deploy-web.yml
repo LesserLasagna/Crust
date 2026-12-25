@@ -5,6 +5,7 @@
 #   3. deploy-prod:    promote the same release tag to crust-web (https://crust.run)
 # Callable from release.yml via workflow_call, when a release is published by a
 # human, or manually via workflow_dispatch (promote | staging | prod).
+# Pull requests touching deployment files run offline tests.
 name: deploy web
 
 on:
@@ -39,7 +40,7 @@ on:
         default: false
         type: boolean
       allow_legacy_manifest:
-        description: Allow rollback to legacy release archives without version.json
+        description: Allow rollback to legacy release archives without version.json (target=prod only)
         required: false
         default: false
         type: boolean
@@ -74,7 +75,7 @@ on:
         default: false
         type: boolean
       allow_legacy_manifest:
-        description: Allow rollback to legacy release archives without version.json
+        description: Allow rollback to legacy release archives without version.json (target=prod only)
         required: false
         default: false
         type: boolean
@@ -94,7 +95,7 @@ concurrency:
 jobs:
   test:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -110,8 +111,9 @@ jobs:
 
   deploy-staging:
     # Under workflow_call, github.event_name reflects the caller's trigger (e.g. push).
-    if: github.event_name != 'pull_request' && (inputs.target == '' || inputs.target == 'promote' || inputs.target == 'staging')
-    runs-on: ubuntu-latest
+    # Unknown target values intentionally enter this job and fail closed below.
+    if: github.event_name != 'pull_request' && inputs.target != 'prod'
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       deployed: ${{ steps.deploy.outputs.deployed }}
@@ -140,12 +142,16 @@ jobs:
         run: |
           target=${INPUT_TARGET:-promote}
           case "$target" in
-            promote | staging | prod) ;;
+            promote | staging) ;;
             *)
               printf '::error::Invalid deploy target: %s (expected promote, staging, or prod)\n' "$target" >&2
               exit 1
               ;;
           esac
+          if [ "$ALLOW_LEGACY_MANIFEST" = "true" ]; then
+            printf '::error::allow_legacy_manifest bypasses version.json E2E checks and is only permitted with target=prod.\n' >&2
+            exit 1
+          fi
           tag=${INPUT_TAG:-$RELEASE_TAG}
           if [ -z "$tag" ]; then
             tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
@@ -153,9 +159,6 @@ jobs:
           args=(--env staging --release "$tag")
           if [ "$EVENT_NAME" = "release" ] || [ "$ALLOW_UNCONFIGURED" = "true" ]; then
             args+=(--allow-unconfigured)
-          fi
-          if [ "$ALLOW_LEGACY_MANIFEST" = "true" ]; then
-            args+=(--allow-legacy-manifest)
           fi
           scripts/deploy-web "${args[@]}"
           printf 'tag=%s\n' "$tag" >>"$GITHUB_OUTPUT"
@@ -167,7 +170,7 @@ jobs:
 
   e2e-staging:
     needs: deploy-staging
-    if: github.event_name != 'pull_request' && needs.deploy-staging.outputs.deployed == 'true' && inputs.target != 'prod' && inputs.allow_legacy_manifest != true
+    if: github.event_name != 'pull_request' && needs.deploy-staging.outputs.deployed == 'true' && inputs.target != 'prod'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -199,13 +202,10 @@ jobs:
           (inputs.target == '' || inputs.target == 'promote')
           && needs.deploy-staging.result == 'success'
           && needs.deploy-staging.outputs.deployed == 'true'
-          && (
-            needs.e2e-staging.result == 'success'
-            || (inputs.allow_legacy_manifest == true && needs.e2e-staging.result == 'skipped')
-          )
+          && needs.e2e-staging.result == 'success'
         )
       )
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

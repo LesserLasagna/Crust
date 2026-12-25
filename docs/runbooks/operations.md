@@ -316,7 +316,12 @@ Each published release containing `crust-web-wasm.tar.gz` promotes through
   `.github/workflows/deploy-web.yml` with `target=staging` to test staging
   only, `target=promote` for full staging -> E2E -> prod promotion, or
   `target=prod` with an earlier known-good release `tag` for emergency
-  production rollback. You can also inspect/roll back versions inside `web/` via
+  production rollback (`allow_legacy_manifest=true` is restricted to
+  `target=prod` so E2E promotion cannot be bypassed). During initial cutover
+  from a single-Worker deployment, run `target=prod` once first to detach
+  `crust.lesserlasagna.com` from `crust-web` before `crust-web-staging` attaches
+  it (avoiding Cloudflare custom domain HTTP `409` / error `100116`). You can
+  also inspect/roll back versions inside `web/` via
   `cf workers deployments list` (`cf cli search "rollback worker"`).
 
 #### Transport security and zero-knowledge privacy
