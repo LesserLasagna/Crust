@@ -185,11 +185,41 @@ jobs:
             echo "authorized=false" >>"$GITHUB_OUTPUT"
             exit 0
           fi
-          target=$(gh api "repos/$FACTORY_REPO/issues/$issue" --jq '"\(.state)\t\(.pull_request != null)"')
-          if [ "$target" != $'open\tfalse' ]; then
+          target=$(gh api "repos/$FACTORY_REPO/issues/$issue" --jq '"\(.state // "")\t\(.pull_request != null)\t\(.author_association // "")"')
+          case "$target" in
+            *$'\n'*)
+              echo "::error::Unexpected response checking #$issue; no factory admission."
+              exit 1
+              ;;
+          esac
+          state="${target%%$'\t'*}"
+          rest="${target#*$'\t'}"
+          if [ "$rest" = "$target" ]; then
+            echo "::error::Unexpected response checking #$issue; no factory admission."
+            exit 1
+          fi
+          is_pr="${rest%%$'\t'*}"
+          association="${rest#*$'\t'}"
+          if [ "$association" = "$rest" ]; then
+            echo "::error::Unexpected response checking #$issue; no factory admission."
+            exit 1
+          fi
+          if [ "$state"$'\t'"$is_pr" != $'open\tfalse' ]; then
             echo "::error::#$issue is not an open issue; no factory admission."
             exit 1
           fi
+          case "$association" in
+            OWNER | MEMBER | COLLABORATOR) ;;
+            NONE | FIRST_TIME_CONTRIBUTOR | FIRST_TIMER | CONTRIBUTOR | MANNEQUIN)
+              echo "::notice::Issue #$issue author association '$association' is not trusted; no factory admission."
+              echo "authorized=false" >>"$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            *)
+              echo "::error::Unable to verify author association for #$issue; no factory admission."
+              exit 1
+              ;;
+          esac
           echo "issue=$issue" >>"$GITHUB_OUTPUT"
           echo "authorized=true" >>"$GITHUB_OUTPUT"
 
