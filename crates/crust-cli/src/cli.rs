@@ -984,16 +984,12 @@ fn parse_draw_text(args: &[String]) -> Result<Command, CliUsageError> {
                 )?);
             }
             "--align" => {
-                align = match take_value(args, &mut idx, "--align")? {
-                    "left" => crust_core::TextAlign::Left,
-                    "center" => crust_core::TextAlign::Center,
-                    "right" => crust_core::TextAlign::Right,
-                    other => {
-                        return Err(usage_err(format!(
-                            "Invalid --align '{other}'; expected left, center, or right"
-                        )));
-                    }
-                };
+                let raw = take_value(args, &mut idx, "--align")?;
+                align = crust_core::TextAlign::from_wire(raw).ok_or_else(|| {
+                    usage_err(format!(
+                        "Invalid --align '{raw}'; expected left, center, or right"
+                    ))
+                })?;
             }
             "--outline-width" => {
                 outline_width = parse_u32_flag(

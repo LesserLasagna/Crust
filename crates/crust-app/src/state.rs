@@ -638,14 +638,16 @@ impl PaintAppState {
 
     /// Sets the primary (foreground) color, refreshing any open text preview if it changed.
     pub(crate) const fn set_primary_color(&mut self, color: Color) {
-        let changed = self.primary_color.r != color.r
-            || self.primary_color.g != color.g
-            || self.primary_color.b != color.b
-            || self.primary_color.a != color.a;
         self.primary_color = color;
-        if changed && let Some(entry) = &mut self.text_entry {
-            entry.color = self.primary_color;
-            self.texture_dirty = true;
+        if let Some(entry) = &mut self.text_entry {
+            let entry_changed = entry.color.r != color.r
+                || entry.color.g != color.g
+                || entry.color.b != color.b
+                || entry.color.a != color.a;
+            if entry_changed {
+                entry.color = color;
+                self.texture_dirty = true;
+            }
         }
     }
 
@@ -1259,11 +1261,12 @@ impl PaintAppState {
     #[must_use]
     pub(crate) fn display_rgba(&mut self) -> &[u8] {
         if let Some(entry) = &self.text_entry {
+            let style = self.text_entry_style(entry);
             self.canvas.copy_rgba_with_text_preview_styled(
                 &mut self.preview_buf,
                 entry.origin,
                 &entry.text,
-                entry.style(self.font_size),
+                style,
             );
             &self.preview_buf
         } else if let Some(DragState::Shape {

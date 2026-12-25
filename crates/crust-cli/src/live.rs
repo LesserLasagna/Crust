@@ -504,22 +504,19 @@ fn draw_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Val
             Some(("POST", "/v1/draw/fill", Some(obj)))
         }
         Command::DrawText(spec) => {
-            let align_str = match spec.align {
-                crust_core::TextAlign::Left => "left",
-                crust_core::TextAlign::Center => "center",
-                crust_core::TextAlign::Right => "right",
-            };
-            let mut obj = json!({
-                "x": spec.x,
-                "y": spec.y,
-                "text": spec.text,
-                "scale": spec.scale,
-                "align": align_str,
-                "outline_width": spec.outline_width,
-            });
+            let mut obj = json!({"x": spec.x, "y": spec.y, "text": spec.text, "scale": spec.scale});
             if let Some(m) = obj.as_object_mut() {
                 if let Some(c) = spec.color {
                     m.insert("color".to_owned(), Value::String(format_color_hex(c)));
+                }
+                if spec.align != crust_core::TextAlign::Left {
+                    m.insert(
+                        "align".to_owned(),
+                        Value::String(spec.align.as_str().to_owned()),
+                    );
+                }
+                if spec.outline_width > 0 {
+                    m.insert("outline_width".to_owned(), json!(spec.outline_width));
                 }
                 if let Some(oc) = spec.outline_color {
                     m.insert(

@@ -1,11 +1,34 @@
 # Delta Specification: Paint UI
 
-## ADDED Requirements
+## MODIFIED Requirements
 
-### Requirement: Meme Text Alignment, Outline, Color Controls, and Preview Dragging
-`crust-app` SHALL extend `Place Text` on desktop and `wasm32` with multi-line input (`Shift+Enter` newline, `Enter`/`Place` single-undo commit), `Left`/`Center`/`Right` alignment, foreground color and outline width (`0..=8`) / outline color controls, and dragging the live text preview on the canvas to reposition `origin` without mutating the canvas until committed.
+### Requirement: Text Tool Placement Overlay
+`crust-app` SHALL expose `Tool::Text` (`T`) opening a `Place Text` overlay on primary click with a multi-line text field (`Shift+Enter` newline), `Font size` (`8..=128` px), `Left`/`Center`/`Right` alignment, and foreground (`Text color:`) and outline (`0..=8` px, `Outline color:`) controls, showing a draggable, non-mutating live preview.
 
-#### Scenario: Multi-line, alignment, outline, and preview drag commit as one undo step
-- GIVEN an open `Place Text` overlay on desktop or `wasm32`
-- WHEN the user enters multi-line text, selects `Center` alignment, sets `outline_width` and `outline_color`, drags the live preview on the canvas to a new `origin`, and presses `Enter` (or `Place`)
-- THEN the preview updates live without dirtying the canvas, dragging repositions `origin` without committing early, `Enter` rasterizes `draw_text_styled` as one `"Place Text"` undo step, and `Escape` discards all changes cleanly
+#### Scenario: T shortcut and canvas click open the overlay
+- GIVEN the rendered application with no modal open
+- WHEN `T` is pressed and the canvas receives a primary click
+- THEN `Tool::Text` is active, the `Place Text` overlay shows a focused multi-line `Text:` field, `Font size:`, alignment, `Text color:`, outline width, and `Outline color:` controls, and the canvas stays clean
+
+#### Scenario: Typing, style controls, and preview drag update the live preview only
+- GIVEN an open text entry at `origin`
+- WHEN multi-line text (`Shift+Enter`) is typed, alignment or foreground/outline style changes, or the user drags inside the live preview bounds on the canvas
+- THEN `display_rgba()` equals `copy_rgba_with_text_preview_styled` at the updated `origin` and `TextStyle`, while `canvas.is_dirty()` and `history.can_undo()` stay unchanged
+
+### Requirement: Text Commit and Cancel Lifecycle
+`PaintAppState` SHALL commit a text entry on `Enter` (without `Shift`), `Place`, switching tools, saving, or clicking outside the preview with the Text tool, rasterizing it with `draw_text_styled` and pushing one `History` snapshot only when pixels change; `Escape`, `Cancel`, undo, redo, and canvas-replacing actions SHALL discard it cleanly.
+
+#### Scenario: Confirm rasterizes text as one undoable snapshot
+- GIVEN an open text entry containing visible multi-line or outlined text
+- WHEN `Enter` (without `Shift`) or `Place` confirms it
+- THEN the canvas pixels equal the preview, `history.undo_len()` grows by exactly one, and a single `undo()` restores the pre-text canvas
+
+#### Scenario: Escape cancels placement without mutating the canvas
+- GIVEN an open text entry containing text (including after dragging the preview)
+- WHEN `Escape` (`CancelOrCloseModal`) or `Cancel` is triggered
+- THEN the entry closes, any `MoveText` drag clears, canvas pixels and `is_dirty()` are unchanged, and no history snapshot is pushed
+
+#### Scenario: Empty text confirms as a no-op
+- GIVEN an open text entry that is empty or whitespace-only
+- WHEN it is confirmed
+- THEN the entry closes without pushing history or dirtying the canvas

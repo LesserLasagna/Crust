@@ -880,6 +880,31 @@ fn draw_text_align_and_outline_headless_and_live() {
         assert_eq!(c, 2);
     }
 
+    // Plain live draw text omits default align/outline fields for v1 compatibility
+    let ok_body = serde_json::to_vec(&serde_json::json!({
+        "ok": true,
+        "message": "ok",
+        "state": {}
+    }))
+    .unwrap();
+    let (url, log, handle) = spawn_mock_api(1, "200 OK", "application/json", ok_body);
+    assert_eq!(
+        run_live_json(
+            &url,
+            "tok-191",
+            &["draw", "text", "--x", "1", "--y", "2", "--text", "HI"]
+        ),
+        0
+    );
+    handle.join().unwrap();
+    let calls = log.lock().unwrap();
+    let plain_body: Value = serde_json::from_str(&calls[0].body).unwrap();
+    drop(calls);
+    assert_eq!(
+        plain_body,
+        serde_json::json!({"x": 1, "y": 2, "text": "HI", "scale": 2})
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

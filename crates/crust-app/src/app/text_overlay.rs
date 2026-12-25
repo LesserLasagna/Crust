@@ -78,8 +78,10 @@ impl PaintApp {
             font_size: self.state.font_size,
             align: entry.align,
             fg_color: to_color32(entry.color),
+            fg_changed: false,
             outline_width: entry.outline_width,
             outline_color: to_color32(entry.outline_color),
+            outline_changed: false,
         };
         let mut place = false;
         let mut cancel = false;
@@ -108,19 +110,26 @@ impl PaintApp {
                 ui.push_id(entry_id, |ui| {
                     ui.horizontal(|ui| {
                         let label = ui.label("Text:");
-                        let field = ui
-                            .add(
-                                egui::TextEdit::multiline(&mut text)
-                                    .desired_rows(2)
-                                    .desired_width(220.0)
-                                    .id(field_id),
-                            )
-                            .labelled_by(label.id);
-                        if commit_enter
-                            || (uncovered
-                                && !field.has_focus()
-                                && ui.input(Self::fresh_enter_pressed))
-                        {
+                        let field = egui::ScrollArea::vertical()
+                            .max_height(120.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut text)
+                                        .desired_rows(2)
+                                        .desired_width(220.0)
+                                        .id(field_id),
+                                )
+                                .labelled_by(label.id)
+                            })
+                            .inner;
+                        let uncovered_plain_enter = uncovered
+                            && !field.has_focus()
+                            && ui.input(|i| {
+                                Self::key_down_event(i, crate::state::CONFIRM_CHORD.key, |m| {
+                                    !m.shift
+                                })
+                            });
+                        if commit_enter || uncovered_plain_enter {
                             place = true;
                         }
                         if (just_opened || uncovered) && !field.has_focus() && !place {
@@ -136,27 +145,10 @@ impl PaintApp {
             });
 
         if let Some(inner) = window {
-            let measured = inner.response.rect;
-            let prev_size = self
-                .text_overlay_rect
-                .map_or(egui::vec2(280.0, 180.0), |r| r.size());
-            self.text_overlay_rect = Some(measured);
-            if measured.width() > 0.0
-                && measured.height() > 0.0
-                && (measured.size() - prev_size).length_sq() > 1.0
-            {
-                ctx.request_repaint();
-            }
+            self.sync_text_overlay_rect(ctx, inner.response.rect);
         }
 
-        self.state.set_text_entry_text(&text);
-        self.state.set_font_size(style.font_size);
-        self.state.set_text_entry_align(style.align);
-        self.state
-            .set_text_entry_color(from_color32(style.fg_color));
-        self.state.set_text_entry_outline_width(style.outline_width);
-        self.state
-            .set_text_entry_outline_color(from_color32(style.outline_color));
+        self.apply_text_draft_edits(&text, &style);
         if inert {
             // Nothing behind an overlay may commit or discard the draft.
         } else if cancel {
@@ -169,34 +161,51 @@ impl PaintApp {
         }
     }
 
+    fn apply_text_draft_edits(&mut self, text: &str, style: &TextDraftControls) {
+        self.state.set_text_entry_text(text);
+        self.state.set_font_size(style.font_size);
+        self.state.set_text_entry_align(style.align);
+        if style.fg_changed {
+            self.state
+                .set_text_entry_color(from_color32(style.fg_color));
+        }
+        self.state.set_text_entry_outline_width(style.outline_width);
+        if style.outline_changed {
+            self.state
+                .set_text_entry_outline_color(from_color32(style.outline_color));
+        }
+    }
+
+    fn sync_text_overlay_rect(&mut self, ctx: &egui::Context, measured: egui::Rect) {
+        let prev_size = self
+            .text_overlay_rect
+            .map_or(egui::vec2(280.0, 180.0), |r| r.size());
+        self.text_overlay_rect = Some(measured);
+        if measured.width() > 0.0
+            && measured.height() > 0.0
+            && (measured.size() - prev_size).length_sq() > 1.0
+        {
+            ctx.request_repaint();
+        }
+    }
+
     fn consume_text_enter(ctx: &egui::Context, field_id: egui::Id) -> bool {
         let field_focused = ctx.memory(|m| m.has_focus(field_id));
         let commit_enter = field_focused
-            && ctx.input(|i| {
-                i.events.iter().any(|event| {
-                    matches!(
-                        event,
-                        egui::Event::Key {
-                            key: egui::Key::Enter,
-                            pressed: true,
-                            repeat: false,
-                            modifiers,
-                            ..
-                        } if !modifiers.shift
-                    )
-                })
-            });
+            && ctx
+                .input(|i| Self::key_down_event(i, crate::state::CONFIRM_CHORD.key, |m| !m.shift));
         ctx.input_mut(|input| {
             input.events.retain(|event| {
                 !matches!(
                     event,
                     egui::Event::Key {
-                        key: egui::Key::Enter,
+                        key,
                         pressed: true,
                         repeat,
                         modifiers,
                         ..
-                    } if *repeat || (commit_enter && !modifiers.shift)
+                    } if *key == crate::state::CONFIRM_CHORD.key
+                        && (*repeat || (commit_enter && !modifiers.shift))
                 )
             });
         });
@@ -208,8 +217,10 @@ struct TextDraftControls {
     font_size: u32,
     align: TextAlign,
     fg_color: egui::Color32,
+    fg_changed: bool,
     outline_width: u32,
     outline_color: egui::Color32,
+    outline_changed: bool,
 }
 
 fn ui_text_style_controls(ui: &mut egui::Ui, style: &mut TextDraftControls) {
@@ -238,8 +249,11 @@ fn ui_text_style_controls(ui: &mut egui::Ui, style: &mut TextDraftControls) {
         }
     });
     ui.horizontal(|ui| {
-        ui.label("Color:");
-        ui.color_edit_button_srgba(&mut style.fg_color);
+        let fg_label = ui.label("Text color:");
+        style.fg_changed = ui
+            .color_edit_button_srgba(&mut style.fg_color)
+            .labelled_by(fg_label.id)
+            .changed();
         let outline_label = ui.label("Outline:");
         ui.add(
             egui::DragValue::new(&mut style.outline_width)
@@ -247,7 +261,11 @@ fn ui_text_style_controls(ui: &mut egui::Ui, style: &mut TextDraftControls) {
                 .suffix(" px"),
         )
         .labelled_by(outline_label.id);
-        ui.color_edit_button_srgba(&mut style.outline_color);
+        let outline_color_label = ui.label("Outline color:");
+        style.outline_changed = ui
+            .color_edit_button_srgba(&mut style.outline_color)
+            .labelled_by(outline_color_label.id)
+            .changed();
     });
 }
 

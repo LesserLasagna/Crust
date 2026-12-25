@@ -69,10 +69,25 @@ impl PaintApp {
             });
         self.state.set_cursor_pos(point);
 
-        if let Some(p) = point {
-            if response.drag_started_by(egui::PointerButton::Primary) {
-                self.state.begin_stroke(p, PointerButton::Primary);
-            } else if response.clicked_by(egui::PointerButton::Primary) {
+        let press_point = response
+            .ctx
+            .input(|i| i.pointer.press_origin())
+            .and_then(|pos| {
+                let rel = pos - rect.min;
+                self.state.canvas_point_from_offset(rel.x, rel.y)
+            });
+
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && let Some(start_p) = press_point.or(point)
+        {
+            self.state.begin_stroke(start_p, PointerButton::Primary);
+            if let Some(cur_p) = point
+                && cur_p != start_p
+            {
+                self.state.continue_stroke(cur_p);
+            }
+        } else if let Some(p) = point {
+            if response.clicked_by(egui::PointerButton::Primary) {
                 if self.state.tool == Tool::Select {
                     if !self.state.selection_contains(p) {
                         self.state.commit_floating_selection();

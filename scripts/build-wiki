@@ -208,7 +208,7 @@ Crust provides a focused classic Paint workspace with nearest-neighbor `0.25x` t
 | Rectangle | `R` | Live preview until release (`Shift` constrains to square) |
 | Ellipse | `O` | Live preview until release (`Shift` constrains to circle) |
 | Eyedropper | `I` | Samples canvas color into primary/secondary swatch |
-| Text | `T` | Interactive `Place Text` overlay rendered via built-in 5x8 bitmap font |
+| Text | `T` | Interactive `Place Text` overlay (`Shift+Enter` multi-line, `Left`/`Center`/`Right` alignment, foreground & `0..=8` px outline color, draggable live preview before `Enter`/`Place` commit) |
 
 ## File, Edit, & View Shortcuts
 

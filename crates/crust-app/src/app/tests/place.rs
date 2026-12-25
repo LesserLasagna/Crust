@@ -300,3 +300,96 @@ fn headless_selection_resize_handle_drag_with_shift_lock() {
     assert_eq!(app.state.selection_outline_rect(), Some((0, 0, 20, 10)));
     assert_eq!(app.state.status_message, "Resized selection to 20x10");
 }
+
+#[test]
+fn viewport_drag_from_short_caption_crossing_bounds_before_drag_recognition_moves_draft() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    app.state.canvas = crust_core::Canvas::new(64, 48, Color::WHITE).unwrap();
+    app.state.set_tool(crust_core::Tool::Text);
+    app.state.begin_text_entry(
+        crust_core::Point::new(20, 20),
+        crate::state::PointerButton::Primary,
+    );
+    app.state.set_text_entry_text("E");
+
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+    let rect = app.canvas_rect.expect("canvas_rect recorded");
+    let press_pos = rect.min + egui::vec2(21.0 * app.state.zoom, 21.0 * app.state.zoom);
+    let outside_pos = rect.min + egui::vec2(45.0 * app.state.zoom, 38.0 * app.state.zoom);
+
+    // Frame 1: press inside short caption "E".
+    run_frame(
+        &ctx,
+        &mut app,
+        egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(press_pos),
+                egui::Event::PointerButton {
+                    pos: press_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+    );
+    // Frame 2: jump outside "E" bounds in one step so drag_started fires outside bounds.
+    run_frame(
+        &ctx,
+        &mut app,
+        egui::RawInput {
+            events: vec![egui::Event::PointerMoved(outside_pos)],
+            ..Default::default()
+        },
+    );
+    run_frame(
+        &ctx,
+        &mut app,
+        egui::RawInput {
+            events: vec![egui::Event::PointerButton {
+                pos: outside_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+    );
+
+    let entry = app
+        .state
+        .text_entry
+        .as_ref()
+        .expect("short caption should still be open after drag");
+    assert_eq!(entry.text, "E");
+    assert_eq!(entry.origin, crust_core::Point::new(44, 37));
+    assert!(!app.state.canvas.is_dirty());
+    assert!(!app.state.history.can_undo());
+}
+
+#[test]
+fn idle_text_overlay_frames_preserve_low_alpha_foreground_and_outline_colors() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    app.state.canvas = crust_core::Canvas::new(64, 48, Color::WHITE).unwrap();
+    app.state.set_tool(crust_core::Tool::Text);
+    app.state.begin_text_entry(
+        crust_core::Point::new(4, 4),
+        crate::state::PointerButton::Primary,
+    );
+    app.state.set_text_entry_text("A");
+    let low_fg = Color::rgba(100, 50, 25, 1);
+    let low_outline = Color::rgba(10, 20, 30, 1);
+    app.state.set_text_entry_color(low_fg);
+    app.state.set_text_entry_outline_width(2);
+    app.state.set_text_entry_outline_color(low_outline);
+
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+
+    let entry = app.state.text_entry.as_ref().unwrap();
+    assert_eq!(entry.color, low_fg);
+    assert_eq!(entry.outline_color, low_outline);
+}

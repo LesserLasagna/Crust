@@ -489,16 +489,10 @@ pub(super) fn parse_draw_text(body: &[u8]) -> Result<ApiCommand, ApiError> {
     let color = parse_optional_color(&map, "color")?;
     let align = match map.get("align") {
         None => crust_core::TextAlign::Left,
-        Some(val) => match val.as_str() {
-            Some("left") => crust_core::TextAlign::Left,
-            Some("center") => crust_core::TextAlign::Center,
-            Some("right") => crust_core::TextAlign::Right,
-            _ => {
-                return Err(invalid_param(
-                    "'align' must be 'left', 'center', or 'right'",
-                ));
-            }
-        },
+        Some(val) => val
+            .as_str()
+            .and_then(crust_core::TextAlign::from_wire)
+            .ok_or_else(|| invalid_param("'align' must be 'left', 'center', or 'right'"))?,
     };
     let outline_width = match map.get("outline_width") {
         None => 0,

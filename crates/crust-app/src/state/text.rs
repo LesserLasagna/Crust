@@ -5,7 +5,7 @@ use crust_core::{
     normalize_font_size, text_extent_styled,
 };
 
-use super::{ActiveModal, PaintAppState, PointerButton};
+use super::{ActiveModal, DragState, PaintAppState, PointerButton};
 
 /// Uncommitted text being typed with the Text tool.
 #[derive(Debug)]
@@ -30,21 +30,19 @@ pub(crate) struct TextEntry {
     pub(crate) outline_color: Color,
 }
 
-impl TextEntry {
-    /// Returns the [`TextStyle`] for this entry at `font_size`.
+impl PaintAppState {
+    /// Returns the [`TextStyle`] for `entry` using the state-owned `font_size`.
     #[must_use]
-    pub(crate) fn style(&self, font_size: u32) -> TextStyle {
+    pub(crate) fn text_entry_style(&self, entry: &TextEntry) -> TextStyle {
         TextStyle {
-            color: self.color,
-            font_size,
-            align: self.align,
-            outline_width: self.outline_width.min(MAX_OUTLINE_WIDTH),
-            outline_color: self.outline_color,
+            color: entry.color,
+            font_size: self.font_size,
+            align: entry.align,
+            outline_width: entry.outline_width.min(MAX_OUTLINE_WIDTH),
+            outline_color: entry.outline_color,
         }
     }
-}
 
-impl PaintAppState {
     /// Opens an empty text entry at `point` on a primary click, first committing any entry
     /// that is already open. Secondary clicks and clicks while a modal is active are ignored.
     pub(crate) fn begin_text_entry(&mut self, point: Point, button: PointerButton) {
@@ -147,8 +145,11 @@ impl PaintAppState {
         let Some(entry) = self.text_entry.take() else {
             return;
         };
+        if matches!(self.drag, Some(DragState::MoveText { .. })) {
+            self.drag = None;
+        }
         self.texture_dirty = true;
-        let style = entry.style(self.font_size);
+        let style = self.text_entry_style(&entry);
         let mut next = self.canvas.clone();
         if next.draw_text_styled(entry.origin, &entry.text, style)
             && next.as_rgba() != self.canvas.as_rgba()
@@ -163,6 +164,9 @@ impl PaintAppState {
 
     /// Discards the open text entry without mutating the canvas or history.
     pub(crate) fn cancel_text_entry(&mut self) {
+        if matches!(self.drag, Some(DragState::MoveText { .. })) {
+            self.drag = None;
+        }
         if self.text_entry.take().is_some() {
             self.texture_dirty = true;
             "Canceled text".clone_into(&mut self.status_message);
@@ -170,17 +174,29 @@ impl PaintAppState {
     }
 
     /// Returns the placement box `(x, y, width, height)` of the open text entry in canvas
-    /// coordinates; it is never smaller than one glyph cell.
+    /// coordinates; it is never smaller than one glyph cell, and expands left/up by `outline_width`
+    /// when non-empty text has an active outline.
     #[must_use]
     pub(crate) fn text_entry_outline_rect(&self) -> Option<(i64, i64, u32, u32)> {
         let entry = self.text_entry.as_ref()?;
         let scale = font_scale(self.font_size);
-        let (width, height) = text_extent_styled(&entry.text, entry.style(self.font_size));
-        Some((
-            i64::from(entry.origin.x),
-            i64::from(entry.origin.y),
-            width.max(GLYPH_WIDTH * scale),
-            height.max(GLYPH_HEIGHT * scale),
-        ))
+        let style = self.text_entry_style(entry);
+        let (width, height) = text_extent_styled(&entry.text, style);
+        if width > 0 && height > 0 {
+            let pad = i64::from(style.outline_width);
+            Some((
+                i64::from(entry.origin.x) - pad,
+                i64::from(entry.origin.y) - pad,
+                width.max(GLYPH_WIDTH * scale),
+                height.max(GLYPH_HEIGHT * scale),
+            ))
+        } else {
+            Some((
+                i64::from(entry.origin.x),
+                i64::from(entry.origin.y),
+                GLYPH_WIDTH * scale,
+                GLYPH_HEIGHT * scale,
+            ))
+        }
     }
 }

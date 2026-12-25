@@ -658,12 +658,17 @@ fn selection_resize_and_paste_options_delegate_to_crust_cli() {
 #[test]
 fn draw_text_align_and_outline_delegate_to_crust_cli() {
     let ok = Ok(MockRunner::ok_json(&json!({"ok": true})));
+    let bad_cli = Ok(CliResult {
+        exit_code: 2,
+        stdout: String::new(),
+        stderr: "crust-cli: --outline-width must be in 0..=8".into(),
+    });
     let requests = vec![
         json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"draw_text","arguments":{"x":6,"y":4,"text":"HI","align":"center","outline_width":2,"outline_color":"#000000"}}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"draw_text","arguments":{"x":6,"y":4,"text":"HI","outline_width":9}}}),
     ];
-    let (out, calls) = roundtrip_lines(&requests, vec![ok]);
-    assert_eq!(calls.len(), 1);
+    let (out, calls) = roundtrip_lines(&requests, vec![ok, bad_cli]);
+    assert_eq!(calls.len(), 2);
     assert_eq!(
         calls[0],
         vec![
@@ -684,6 +689,8 @@ fn draw_text_align_and_outline_delegate_to_crust_cli() {
             "--json"
         ]
     );
+    assert_eq!(calls[1][..8], calls[0][..8]);
+    assert_eq!(&calls[1][8..], ["--outline-width", "9", "--json"]);
     assert_eq!(out[0]["result"]["isError"], false);
-    assert_eq!(out[1]["error"]["code"], -32602);
+    assert_eq!(out[1]["result"]["isError"], true);
 }

@@ -22,15 +22,37 @@ pub const DEFAULT_FONT_SIZE: u32 = 16;
 pub const MAX_OUTLINE_WIDTH: u32 = 8;
 
 /// Horizontal line alignment for multi-line text rendering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
     /// Align each line's left edge to `origin.x`.
-    #[default]
     Left,
     /// Center each line within the widest line's width.
     Center,
     /// Align each line's right edge to the widest line's right edge.
     Right,
+}
+
+impl TextAlign {
+    /// Returns the lowercase wire name (`"left"`, `"center"`, or `"right"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Center => "center",
+            Self::Right => "right",
+        }
+    }
+
+    /// Parses a lowercase wire alignment name (`"left"`, `"center"`, or `"right"`).
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw {
+            "left" => Some(Self::Left),
+            "center" => Some(Self::Center),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
 }
 
 /// Full styling options for [`Canvas::draw_text_styled`] and
@@ -199,6 +221,17 @@ pub fn normalize_font_size(font_size: u32) -> u32 {
     font_scale(font_size) * GLYPH_HEIGHT
 }
 
+fn line_pixel_width_u64(chars: u64, scale: u64) -> u64 {
+    if chars == 0 {
+        0
+    } else {
+        chars
+            .saturating_mul(u64::from(ADVANCE))
+            .saturating_sub(1)
+            .saturating_mul(scale)
+    }
+}
+
 /// Returns the `(width, height)` in pixels of the block [`Canvas::draw_text`] lays out
 /// for `text` at `font_size`, or `(0, 0)` for an empty string. Values saturate at
 /// `u32::MAX`.
@@ -214,14 +247,7 @@ pub fn text_extent(text: &str, font_size: u32) -> (u32, u32) {
         lines = lines.saturating_add(1);
         widest = widest.max(u64::try_from(line.chars().count()).unwrap_or(u64::MAX));
     }
-    let width = if widest == 0 {
-        0
-    } else {
-        widest
-            .saturating_mul(u64::from(ADVANCE))
-            .saturating_sub(1)
-            .saturating_mul(scale)
-    };
+    let width = line_pixel_width_u64(widest, scale);
     let height = lines
         .saturating_mul(u64::from(LINE_HEIGHT))
         .saturating_sub(u64::from(LINE_HEIGHT - GLYPH_HEIGHT))
@@ -246,15 +272,9 @@ pub fn text_extent_styled(text: &str, style: TextStyle) -> (u32, u32) {
 }
 
 fn line_pixel_width(line: &str, scale: i64) -> i64 {
-    let chars = i64::try_from(line.chars().count()).unwrap_or(i64::MAX);
-    if chars == 0 {
-        0
-    } else {
-        chars
-            .saturating_mul(i64::from(ADVANCE))
-            .saturating_sub(1)
-            .saturating_mul(scale)
-    }
+    let chars = u64::try_from(line.chars().count()).unwrap_or(u64::MAX);
+    let s = u64::try_from(scale.max(0)).unwrap_or(0);
+    i64::try_from(line_pixel_width_u64(chars, s)).unwrap_or(i64::MAX)
 }
 
 const fn line_origin_x(origin_x: i64, line_w: i64, max_w: i64, align: TextAlign) -> i64 {

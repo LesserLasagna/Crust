@@ -337,3 +337,66 @@ fn dragging_inside_text_preview_repositions_origin_without_committing() {
         Point::new(50, 40)
     );
 }
+
+#[test]
+fn outline_pixels_extend_placement_rect_and_allow_drag_without_changing_empty_bounds() {
+    let mut state = small_state(64, 48);
+    state.set_tool(Tool::Text);
+    open_entry(&mut state, Point::new(20, 20), "");
+    state.set_text_entry_outline_width(2);
+
+    // Empty draft retains minimum unpadded glyph bounds at (20, 20).
+    let empty_rect = state.text_entry_outline_rect().unwrap();
+    assert_eq!((empty_rect.0, empty_rect.1), (20, 20));
+
+    // Non-empty "E" with outline_width = 2 extends left and up by 2 px to (18, 18).
+    state.set_text_entry_text("E");
+    let padded_rect = state.text_entry_outline_rect().unwrap();
+    assert_eq!((padded_rect.0, padded_rect.1), (18, 18));
+    assert!(state.text_entry_contains(Point::new(18, 20)));
+    assert!(state.text_entry_contains(Point::new(20, 18)));
+
+    // Grabbing the visible outline at (18, 20) drags instead of committing.
+    state.begin_stroke(Point::new(18, 20), PointerButton::Primary);
+    state.continue_stroke(Point::new(25, 24));
+    state.end_stroke();
+    assert_eq!(
+        state.text_entry.as_ref().unwrap().origin,
+        Point::new(27, 24)
+    );
+    assert!(!state.history.can_undo());
+}
+
+#[test]
+fn escape_during_movetext_before_delta_clears_drag_so_release_does_not_reopen() {
+    let mut state = small_state(64, 48);
+    state.set_tool(Tool::Text);
+    open_entry(&mut state, Point::new(4, 4), "HI");
+
+    state.begin_stroke(Point::new(5, 5), PointerButton::Primary);
+    state.cancel_selection_or_drag();
+    assert!(state.text_entry.is_none());
+    assert_eq!(state.status_message, "Canceled text");
+
+    // Mouse release after Escape must not reopen an empty draft or clobber status.
+    state.end_stroke();
+    assert!(state.text_entry.is_none());
+    assert_eq!(state.status_message, "Canceled text");
+}
+
+#[test]
+fn reselecting_current_toolbar_primary_color_recolors_diverged_text_draft() {
+    let mut state = small_state(64, 48);
+    state.set_tool(Tool::Text);
+    state.set_primary_color(Color::BLACK);
+    open_entry(&mut state, Point::new(4, 4), "HI");
+
+    state.set_text_entry_color(Color::RED);
+    assert_eq!(state.text_entry.as_ref().unwrap().color, Color::RED);
+    state.texture_dirty = false;
+
+    // Toolbar primary_color is still BLACK; clicking BLACK palette swatch must recolor draft.
+    state.set_primary_color(Color::BLACK);
+    assert_eq!(state.text_entry.as_ref().unwrap().color, Color::BLACK);
+    assert!(state.texture_dirty);
+}

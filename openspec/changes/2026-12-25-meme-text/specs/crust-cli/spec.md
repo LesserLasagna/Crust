@@ -7,5 +7,5 @@
 
 #### Scenario: CLI draw text renders aligned outlined multi-line text headlessly and live
 - GIVEN a target canvas (`--file` or live session) and multi-line text
-- WHEN `crust-cli draw text --at 40,20 --text "TOP\nBOTTOM" --align center --outline-width 2 --outline-color '#000000' --json` runs
+- WHEN `crust-cli draw text --x 40 --y 20 --text $'TOP\nBOTTOM' --align center --outline-width 2 --outline-color '#000000' --json` runs
 - THEN headless mode renders via `draw_text_styled`, live mode sends `align`, `outline_width`, and `outline_color` to `POST /v1/draw/text`, and invalid `--align` or `--outline-width 9` exits with code `2`
