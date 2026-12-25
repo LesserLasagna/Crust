@@ -169,16 +169,18 @@
   green `verify-droid-retarget` (2,583 upstream Bun tests) and `just gate`.
 - Task 9.4 authorized live acceptance (disposable work item #179 / WI-032):
   run 51802259320 exercised real admission, brokered worker isolation
-  (online readiness 19/19 passed), triage (99.8s), spec (266.3s),
-  implement (207.9s), the exact-head full gate, and both independent
-  scorers approving head 0014d4bc; handoff published delivery PR #197
-  with green gate, CodeQL and current-head Droid review, then the
-  58-minute total deadline stopped the run during the post-handoff
-  external wait. Three same-issue resumes (51809775499, 51812579506,
-  51814770058) each re-ran the full gate and both scorers on the
-  unchanged head and blocked on "code-quality, spec-conformance requires
-  revision": Droid review confirms two genuine P2 findings on the PR
-  head (cleanup guidance bypassing the exact-name readiness remediation,
+  (online readiness ready=true: 20/20 required checks passed, 2 non-required
+  not-run: key-validity, end-to-end-delivery), triage (99.8s), spec (266.3s),
+  implement (207.9s, commit 926b4e6), the exact-head full gate, and both
+  independent scorers approving 926b4e6 and the handoff archive commit
+  0014d4bc; handoff pushed 0014d4bc and published delivery PR #197 (green
+  gate, CodeQL, and current-head Droid review), then `main` advanced and a
+  local main-refresh commit (7264efa4, main_refresh=1) hit the 58-minute
+  total deadline before push, leaving PR #197 at 0014d4bc. Three same-issue
+  resumes (51809775499, 51812579506, 51814770058) each re-ran the full gate
+  and both scorers on 0014d4bc and blocked on "code-quality, spec-conformance
+  requires revision": Droid review confirms two genuine P2 findings on
+  0014d4bc (cleanup guidance bypassing the exact-name readiness remediation,
   an overstated label-audit claim in the archived design), and the
   handoff-stage resume path revalidates quality without a revision path
   (#201). Protected implementation merge, metadata merge, main readback,
