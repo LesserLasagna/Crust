@@ -295,6 +295,11 @@ pub(crate) enum WebIoEvent {
         /// Raw PNG bytes.
         bytes: Vec<u8>,
     },
+    /// Browser picker returned a PNG file payload to place onto the active canvas.
+    Placed {
+        /// Raw PNG bytes.
+        bytes: Vec<u8>,
+    },
     /// Dragged browser file finished reading asynchronously.
     DroppedOpened {
         /// Basename from dropped file handle.
@@ -376,6 +381,24 @@ impl WebIoBridge {
                         Ok(res) => match js_result_kind(&res) {
                             RESULT_OK => WebIoEvent::Opened {
                                 name: js_result_name(&res),
+                                bytes: js_result_bytes(&res),
+                            },
+                            RESULT_CANCELLED => WebIoEvent::Cancelled,
+                            _ => WebIoEvent::OpenFailed(js_result_error(&res)),
+                        },
+                        Err(err) => WebIoEvent::OpenFailed(format_js_error(&err)),
+                    };
+                    let _ = tx.send(event);
+                    ctx.request_repaint();
+                });
+            }
+            WebFileIntent::PlacePicker => {
+                let tx = self.tx.clone();
+                let ctx = ctx.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let event = match js_pick_open_png().await {
+                        Ok(res) => match js_result_kind(&res) {
+                            RESULT_OK => WebIoEvent::Placed {
                                 bytes: js_result_bytes(&res),
                             },
                             RESULT_CANCELLED => WebIoEvent::Cancelled,

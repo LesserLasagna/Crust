@@ -431,6 +431,13 @@ fn canvas_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<V
             Some(("POST", "/v1/canvas/new", Some(obj)))
         }
         Command::CanvasOpen(path) => Some(("POST", "/v1/canvas/open", Some(json!({"path": path})))),
+        Command::CanvasPlace { path, at, commit } => {
+            let mut obj = json!({"path": path, "commit": commit});
+            if let (Some(p), Some(m)) = (at, obj.as_object_mut()) {
+                m.insert("at".to_owned(), json!({"x": p.x, "y": p.y}));
+            }
+            Some(("POST", "/v1/canvas/place", Some(obj)))
+        }
         Command::CanvasSave(path) => {
             let body = path
                 .as_ref()

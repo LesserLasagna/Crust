@@ -114,6 +114,22 @@ fn canvas_tools() -> Vec<ToolSpec> {
             required: &["path"],
         },
         ToolSpec {
+            name: "canvas_place",
+            description: "Import and place a PNG file onto the active canvas with alpha compositing.",
+            properties: with_file(object_props(&[
+                ("path", prop_str("Source PNG file path")),
+                (
+                    "at",
+                    prop_point("Optional top-left placement {x,y} (default 0,0)"),
+                ),
+                (
+                    "commit",
+                    json!({"type": "boolean", "description": "Commit immediately instead of leaving a floating selection (default false)"}),
+                ),
+            ])),
+            required: &["path"],
+        },
+        ToolSpec {
             name: "canvas_save",
             description: "Save the active canvas to disk.",
             properties: with_file(object_props(&[(
@@ -414,8 +430,8 @@ pub(crate) fn tool_call_to_argv(name: &str, args: &Value) -> Result<Vec<String>,
     let map = obj.map_or_else(Map::new, Clone::clone);
     let mut cli_args = match name {
         "health" | "state_get" | "crust_get_meta" | "crust_check_updates" => build_meta_argv(name),
-        "canvas_new" | "canvas_open" | "canvas_save" | "canvas_resize" | "canvas_clear"
-        | "canvas_png" => build_canvas_argv(name, &map)?,
+        "canvas_new" | "canvas_open" | "canvas_place" | "canvas_save" | "canvas_resize"
+        | "canvas_clear" | "canvas_png" => build_canvas_argv(name, &map)?,
         "draw_stroke" | "draw_shape" | "draw_fill" | "draw_text" | "draw_eyedropper" => {
             build_draw_argv(name, &map)?
         }
@@ -453,6 +469,21 @@ fn build_canvas_argv(name: &str, map: &Map<String, Value>) -> Result<Vec<String>
             push_opt_str(&mut argv, map, "fill", "--fill")?;
         }
         "canvas_open" => push_req_str(&mut argv, map, "path", "--path")?,
+        "canvas_place" => {
+            push_req_str(&mut argv, map, "path", "--path")?;
+            if let Some(val) = map.get("at") {
+                argv.push("--at".to_owned());
+                argv.push(format_point(val, "at")?);
+            }
+            if let Some(val) = map.get("commit") {
+                let commit = val
+                    .as_bool()
+                    .ok_or_else(|| "Field 'commit' must be a boolean".to_owned())?;
+                if commit {
+                    argv.push("--commit".to_owned());
+                }
+            }
+        }
         "canvas_save" => push_opt_str(&mut argv, map, "path", "--path")?,
         "canvas_resize" => {
             push_req_int(&mut argv, map, "width", "--width")?;

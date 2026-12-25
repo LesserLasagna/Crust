@@ -87,6 +87,52 @@ impl PaintAppState {
         patch: SelectionBuffer,
         at: Option<Point>,
     ) -> Result<(), String> {
+        self.place_floating_patch(
+            patch,
+            at,
+            PASTE_ACTION,
+            false,
+            "Pasted selection".to_owned(),
+            "Paste",
+        )
+    }
+
+    /// Validates, expands the canvas if needed, and places an imported [`crust_core::Canvas`]
+    /// as an alpha-composited floating selection at `at` (default `(0, 0)`), preserving
+    /// single-step undo and `Escape` restore semantics.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if converting the imported canvas fails, if the projected
+    /// canvas exceeds pixel/memory or renderer texture limits, if dimensions overflow coordinate
+    /// bounds or do not intersect the canvas at `at`, or if auto-expanding the canvas fails.
+    pub(crate) fn place_imported_canvas(
+        &mut self,
+        imported: &crust_core::Canvas,
+        at: Option<Point>,
+    ) -> Result<(), String> {
+        let img_w = imported.width();
+        let img_h = imported.height();
+        let patch = SelectionBuffer::from_rgba(img_w, img_h, imported.as_rgba().to_vec())
+            .map_err(|err| format!("Place image failed: {err}"))?;
+        self.place_floating_patch(
+            patch,
+            at,
+            "Place Image",
+            true,
+            format!("Placed {img_w}x{img_h} image"),
+            "Place image",
+        )
+    }
+
+    fn place_floating_patch(
+        &mut self,
+        patch: SelectionBuffer,
+        at: Option<Point>,
+        action: &'static str,
+        composite_alpha: bool,
+        status: String,
+        verb: &str,
+    ) -> Result<(), String> {
         let origin = at.unwrap_or_else(|| Point::new(0, 0));
 
         let projected_w = self.canvas.width().max(patch.width());
@@ -97,10 +143,10 @@ impl PaintAppState {
         }
 
         let Ok(pw) = i32::try_from(patch.width()) else {
-            return Err("Pasted image width overflows coordinate bounds".to_owned());
+            return Err(format!("{verb} image width overflows coordinate bounds"));
         };
         let Ok(ph) = i32::try_from(patch.height()) else {
-            return Err("Pasted image height overflows coordinate bounds".to_owned());
+            return Err(format!("{verb} image height overflows coordinate bounds"));
         };
         let bounds = SelectionRect::from_points_clamped(
             origin,
@@ -111,7 +157,7 @@ impl PaintAppState {
             projected_w,
             projected_h,
         )
-        .ok_or_else(|| "Pasted selection does not intersect the canvas".to_owned())?;
+        .ok_or_else(|| format!("{verb} selection does not intersect the canvas"))?;
 
         self.confirm_text_entry();
         self.cancel_stroke();
@@ -125,7 +171,7 @@ impl PaintAppState {
                 .canvas
                 .resize(projected_w, projected_h, self.secondary_color)
             {
-                let msg = format!("Paste failed: {err}");
+                let msg = format!("{verb} failed: {err}");
                 self.status_message.clone_from(&msg);
                 return Err(msg);
             }
@@ -141,11 +187,12 @@ impl PaintAppState {
                 origin_snapshot,
                 patch,
                 offset: origin,
-                action: PASTE_ACTION,
+                action,
+                composite_alpha,
             }),
         });
         self.texture_dirty = true;
-        "Pasted selection".clone_into(&mut self.status_message);
+        self.status_message = status;
         Ok(())
     }
 

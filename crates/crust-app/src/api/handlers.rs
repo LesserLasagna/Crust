@@ -28,6 +28,7 @@ pub(super) const OPENAPI_ROUTES: &[(&str, &str)] = &[
     ("GET", "/v1/canvas/png"),
     ("POST", "/v1/canvas/new"),
     ("POST", "/v1/canvas/open"),
+    ("POST", "/v1/canvas/place"),
     ("POST", "/v1/canvas/save"),
     ("POST", "/v1/canvas/resize"),
     ("POST", "/v1/canvas/clear"),
@@ -59,6 +60,7 @@ pub(super) fn parse_route(method: &str, path: &str, body: &[u8]) -> Result<ApiCo
         ("GET", "/v1/canvas/png") => Ok(ApiCommand::GetCanvasPng),
         ("POST", "/v1/canvas/new") => schema::parse_canvas_new(body),
         ("POST", "/v1/canvas/open") => schema::parse_canvas_open(body),
+        ("POST", "/v1/canvas/place") => schema::parse_canvas_place(body),
         ("POST", "/v1/canvas/save") => schema::parse_canvas_save(body),
         ("POST", "/v1/canvas/resize") => schema::parse_canvas_resize(body),
         ("POST", "/v1/canvas/clear") => schema::parse_canvas_clear(body),
@@ -111,6 +113,7 @@ pub(super) fn parse_route(method: &str, path: &str, body: &[u8]) -> Result<ApiCo
             _,
             "/v1/canvas/new"
             | "/v1/canvas/open"
+            | "/v1/canvas/place"
             | "/v1/canvas/save"
             | "/v1/canvas/resize"
             | "/v1/canvas/clear"
@@ -302,6 +305,7 @@ fn execute_command_inner(
             fill,
         } => exec_canvas_new(state, width, height, fill),
         ApiCommand::CanvasOpen { path } => exec_canvas_open(state, &path),
+        ApiCommand::CanvasPlace { path, at, commit } => exec_canvas_place(state, &path, at, commit),
         ApiCommand::CanvasSave { path } => exec_canvas_save(state, path),
         ApiCommand::CanvasResize {
             width,
@@ -528,6 +532,40 @@ fn exec_canvas_open(state: &mut PaintAppState, path: &str) -> Result<HttpRespons
     state.modal = ActiveModal::None;
     state.texture_dirty = true;
     state.status_message = format!("Opened {path} ({w}x{h})");
+    Ok(mutation_ok(state, state.status_message.clone()))
+}
+
+fn exec_canvas_place(
+    state: &mut PaintAppState,
+    path: &str,
+    at: Option<Point>,
+    commit: bool,
+) -> Result<HttpResponse, ApiError> {
+    let loaded = match Canvas::load_png(path) {
+        Ok(canvas) => canvas,
+        Err(IoError::Io(err)) if err.kind() == ErrorKind::NotFound => {
+            return Err(ApiError::not_found(
+                "file_not_found",
+                format!("PNG file not found: {path}"),
+            ));
+        }
+        Err(IoError::Io(err))
+            if err.kind() == ErrorKind::InvalidData
+                && err.to_string().contains("maximum supported size") =>
+        {
+            return Err(ApiError::payload_too_large(err.to_string()));
+        }
+        Err(err) => return Err(ApiError::unprocessable("place_failed", err.to_string())),
+    };
+    let w = loaded.width();
+    let h = loaded.height();
+    state
+        .place_imported_canvas(&loaded, at)
+        .map_err(|msg| ApiError::unprocessable("place_failed", msg))?;
+    if commit {
+        state.commit_floating_selection();
+        state.status_message = format!("Placed and committed {path} ({w}x{h})");
+    }
     Ok(mutation_ok(state, state.status_message.clone()))
 }
 

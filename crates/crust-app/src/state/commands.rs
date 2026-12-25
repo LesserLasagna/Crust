@@ -21,6 +21,8 @@ pub(crate) enum OmniCommand {
     ClearCanvas,
     /// Opens the Resize Canvas modal.
     ResizeCanvas,
+    /// Opens the Import / Place Image flow without replacing the active document.
+    PlaceImage,
     /// Shows or hides the miniature history timeline.
     ToggleHistoryTimeline,
     /// Opens the About dialog.
@@ -168,7 +170,7 @@ impl CommandEntry {
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) const COMMANDS: [CommandEntry; 34] = [
+pub(crate) const COMMANDS: [CommandEntry; 35] = [
     CommandEntry::tool(Tool::Select, "S", &[Chord::bare(Key::S)]),
     CommandEntry::tool(Tool::Pencil, "B", &[Chord::bare(Key::B)]),
     CommandEntry::tool(Tool::Eraser, "E", &[Chord::bare(Key::E)]),
@@ -184,6 +186,7 @@ pub(crate) const COMMANDS: [CommandEntry; 34] = [
     CommandEntry::shortcut("File", "Open PNG...", ShortcutCommand::Open)
         .menu("Open...")
         .keys("Ctrl+O", &[Chord::ctrl(Key::O)]),
+    CommandEntry::new("File", "Import / Place Image...", OmniCommand::PlaceImage),
     CommandEntry::shortcut("File", "Save", ShortcutCommand::Save)
         .keys("Ctrl+S", &[Chord::ctrl(Key::S)]),
     CommandEntry::shortcut("File", "Save As...", ShortcutCommand::SaveAs)

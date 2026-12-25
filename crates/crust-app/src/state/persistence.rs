@@ -23,6 +23,8 @@ use crate::telemetry::{self, Event};
 pub(crate) enum WebFileIntent {
     /// Open a browser file picker for selecting a PNG image.
     OpenPicker,
+    /// Open a browser file picker for placing a PNG onto the existing canvas.
+    PlacePicker,
     /// Write encoded PNG bytes back to the retained `FileSystemFileHandle`.
     SaveInPlace {
         /// Encoded RGBA PNG payload.
@@ -320,6 +322,86 @@ impl PaintAppState {
         }
     }
 
+    /// Requests importing and placing a PNG onto the existing canvas without replacing the
+    /// active document or triggering an unsaved-changes prompt.
+    pub(crate) fn request_place_image(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.open_place_modal();
+        #[cfg(target_arch = "wasm32")]
+        self.queue_web_place();
+    }
+
+    /// Opens the Import / Place Image file path modal.
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(test)),
+        expect(dead_code, reason = "local path place prompt is desktop-only")
+    )]
+    pub(crate) fn open_place_modal(&mut self) {
+        self.pending_after_save = None;
+        self.cancel_stroke();
+        self.modal = ActiveModal::PlaceImagePath {
+            path_text: String::new(),
+            error: None,
+        };
+    }
+
+    /// Validates, decodes, and places a PNG from the path in the Import / Place Image modal.
+    pub(crate) fn confirm_place_image_path(&mut self) {
+        let trimmed = {
+            let ActiveModal::PlaceImagePath { path_text, error } = &mut self.modal else {
+                return;
+            };
+            let trimmed = path_text.trim().to_owned();
+            if trimmed.is_empty() {
+                *error = Some("Enter a file path".to_owned());
+                return;
+            }
+            trimmed
+        };
+
+        match Canvas::load_png(&trimmed) {
+            Ok(loaded) => match self.place_imported_canvas(&loaded, None) {
+                Ok(()) => {
+                    self.modal = ActiveModal::None;
+                }
+                Err(msg) => {
+                    if let ActiveModal::PlaceImagePath { error, .. } = &mut self.modal {
+                        *error = Some(msg.clone());
+                    }
+                    self.status_message = msg;
+                }
+            },
+            Err(err) => {
+                let msg = err.to_string();
+                if let ActiveModal::PlaceImagePath { error, .. } = &mut self.modal {
+                    *error = Some(msg.clone());
+                }
+                self.status_message = msg;
+            }
+        }
+    }
+
+    /// Decodes raw PNG bytes and places the image onto the active canvas as an alpha-composited
+    /// floating selection.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if PNG decoding or canvas placement/budget validation fails.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "browser PNG placement helper is used on wasm32 and unit tests"
+        )
+    )]
+    pub(crate) fn place_png_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let loaded = Canvas::from_png_bytes(bytes).map_err(|err| {
+            let msg = err.to_string();
+            self.status_message.clone_from(&msg);
+            msg
+        })?;
+        self.place_imported_canvas(&loaded, None)
+    }
+
     /// Commits any open text entry, then saves to `active_path` if set, otherwise opens the
     /// Save As modal.
     pub(crate) fn save(&mut self) {
@@ -439,6 +521,21 @@ impl PaintAppState {
         self.pending_after_save = None;
         self.pending_dropped_file = None;
         self.pending_web_intent = Some(WebFileIntent::OpenPicker);
+    }
+
+    /// Queues a browser file picker request for placing a PNG onto the active canvas.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "browser place queuing is used on wasm32 and unit tests"
+        )
+    )]
+    pub(crate) fn queue_web_place(&mut self) {
+        self.cancel_stroke();
+        self.pending_after_save = None;
+        self.pending_dropped_file = None;
+        self.pending_web_intent = Some(WebFileIntent::PlacePicker);
     }
 
     /// Queues a browser Save request using File System Access when supported or Blob download.

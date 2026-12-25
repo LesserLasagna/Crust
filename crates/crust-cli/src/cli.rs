@@ -28,7 +28,7 @@ Commands:
   version                Print build version, license, and wiki/release URLs
   update check           Explicitly check GitHub Releases for a newer version
   openapi                Print the embedded OpenAPI 3.1 YAML specification
-  canvas <new|open|save|resize|clear|png> ...
+  canvas <new|open|place|save|resize|clear|png> ...
     (new/resize: 1..=16384 per side, width * height * 4 <= 64 MiB)
   draw <stroke|shape|fill|text|eyedropper> ...
   select <set|move|commit|cancel|cut|copy|paste|delete|crop> ...
@@ -267,6 +267,11 @@ pub(crate) enum Command {
     OpenApi,
     CanvasNew(CanvasSpec),
     CanvasOpen(String),
+    CanvasPlace {
+        path: String,
+        at: Option<Point>,
+        commit: bool,
+    },
     CanvasSave(Option<String>),
     CanvasResize {
         width: u32,
@@ -546,13 +551,14 @@ fn parse_point_str(raw: &str, flag: &str) -> Result<Point, CliUsageError> {
 fn parse_canvas(args: &[String]) -> Result<Command, CliUsageError> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(usage_err(
-            "Usage: crust-cli canvas <new|open|save|resize|clear|png>",
+            "Usage: crust-cli canvas <new|open|place|save|resize|clear|png>",
         ));
     };
     let rest = args.get(1..).unwrap_or_default();
     match sub {
         "new" => parse_canvas_new(rest),
         "open" => parse_canvas_open(rest),
+        "place" => parse_canvas_place(rest),
         "save" => parse_canvas_save(rest),
         "resize" => parse_canvas_resize(rest),
         "clear" => parse_canvas_clear(rest),
@@ -618,6 +624,41 @@ fn parse_canvas_open(args: &[String]) -> Result<Command, CliUsageError> {
         return Err(usage_err("canvas open --path must not be empty"));
     }
     Ok(Command::CanvasOpen(resolved))
+}
+
+fn parse_canvas_place(args: &[String]) -> Result<Command, CliUsageError> {
+    let mut path = None;
+    let mut at = None;
+    let mut commit = false;
+    let mut idx = 0;
+    while let Some(flag) = args.get(idx) {
+        idx += 1;
+        match flag.as_str() {
+            "--path" => path = Some(take_value(args, &mut idx, "--path")?.to_owned()),
+            "--at" => {
+                at = Some(parse_point_str(
+                    take_value(args, &mut idx, "--at")?,
+                    "--at",
+                )?);
+            }
+            "--commit" => commit = true,
+            other if !other.starts_with('-') && path.is_none() => path = Some(other.to_owned()),
+            other => {
+                return Err(usage_err(format!(
+                    "Unknown option '{other}' for canvas place"
+                )));
+            }
+        }
+    }
+    let resolved = path.ok_or_else(|| usage_err("canvas place requires --path <file.png>"))?;
+    if resolved.is_empty() {
+        return Err(usage_err("canvas place --path must not be empty"));
+    }
+    Ok(Command::CanvasPlace {
+        path: resolved,
+        at,
+        commit,
+    })
 }
 
 fn parse_canvas_save(args: &[String]) -> Result<Command, CliUsageError> {

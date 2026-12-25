@@ -199,7 +199,7 @@ fn tools_list_and_primary_cli_argv_mappings_delegate_cleanly() {
     );
     assert_eq!(replies.len(), 7);
     let listed = replies[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(listed.len(), 28);
+    assert_eq!(listed.len(), 29);
     assert_eq!(calls[0], vec!["version", "--json"]);
     assert_eq!(calls[1], vec!["update", "check", "--json"]);
     assert_eq!(
@@ -561,4 +561,32 @@ fn subprocess_runner_forwards_config_flags_and_handles_missing_binary() {
             .contains("Failed spawning")
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn canvas_place_tool_delegates_to_crust_cli() {
+    let ok = Ok(MockRunner::ok_json(&json!({"ok": true})));
+    let requests = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"canvas_place","arguments":{"path":"sticker.png","at":{"x":4,"y":5},"commit":true,"file":"target.png"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"canvas_place","arguments":{}}}),
+    ];
+    let (out, calls) = roundtrip_lines(&requests, vec![ok]);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0],
+        vec![
+            "canvas",
+            "place",
+            "--path",
+            "sticker.png",
+            "--at",
+            "4,5",
+            "--commit",
+            "--file",
+            "target.png",
+            "--json"
+        ]
+    );
+    assert_eq!(out[0]["result"]["isError"], false);
+    assert_eq!(out[1]["error"]["code"], -32602);
 }

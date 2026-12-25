@@ -251,3 +251,52 @@ fn confirm_unsaved_web_untitled_routes_through_download_modal_then_continues() {
     assert_eq!(state.pending_after_save, None);
     assert!(!state.canvas.is_dirty());
 }
+
+#[test]
+fn web_place_picker_and_place_png_bytes_preserve_canvas_and_handle_errors() {
+    use crust_core::{Canvas, Color, Point};
+
+    let mut state = super::super::PaintAppState::new();
+    state.canvas = Canvas::new(10, 10, Color::WHITE).unwrap();
+    assert!(state.canvas.set_pixel(0, 0, Color::RED));
+    state.canvas.mark_clean();
+
+    // Queueing web place emits PlacePicker without ConfirmUnsaved.
+    state.queue_web_place();
+    assert_eq!(state.take_web_intent(), Some(WebFileIntent::PlacePicker));
+    assert_eq!(state.modal, ActiveModal::None);
+
+    // Invalid PNG bytes surface error in status_message without mutating canvas or history.
+    let err = state.place_png_bytes(b"not a png").unwrap_err();
+    assert!(!err.is_empty());
+    assert_eq!(state.status_message, err);
+    assert!(state.selection.is_none());
+    assert!(!state.history.can_undo());
+    assert_eq!(state.canvas.get_pixel(0, 0), Some(Color::RED));
+
+    // Valid transparent + opaque 12x10 PNG auto-expands, composites alpha, and does not clear retained handle.
+    let mut overlay = Canvas::new(12, 10, Color::TRANSPARENT).unwrap();
+    assert!(overlay.set_pixel(1, 0, Color::BLUE));
+    let png_bytes = overlay.to_png_bytes().unwrap();
+
+    state.place_png_bytes(&png_bytes).unwrap();
+    assert_eq!(state.take_web_intent(), None);
+    assert_eq!(state.canvas.width(), 12);
+    assert_eq!(state.canvas.height(), 10);
+    let sel = state.selection.as_ref().unwrap();
+    let floating = sel.floating.as_ref().unwrap();
+    assert!(floating.composite_alpha);
+    assert_eq!(floating.offset, Point::new(0, 0));
+
+    // Preview preserves underlying RED pixel at (0,0) under transparent overlay pixel.
+    let preview = state.display_rgba();
+    assert_eq!(&preview[0..4], &[255, 0, 0, 255]);
+    assert_eq!(&preview[4..8], &[0, 0, 255, 255]);
+
+    // Escape cancels and restores 10x10 canvas without pushing history.
+    state.cancel_selection_or_drag();
+    assert_eq!(state.canvas.width(), 10);
+    assert_eq!(state.canvas.height(), 10);
+    assert_eq!(state.canvas.get_pixel(0, 0), Some(Color::RED));
+    assert!(!state.history.can_undo());
+}

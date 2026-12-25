@@ -156,6 +156,7 @@ pub(crate) fn execute_headless(
         }
         Command::CanvasNew(_)
         | Command::CanvasOpen(_)
+        | Command::CanvasPlace { .. }
         | Command::CanvasSave(_)
         | Command::CanvasPng { .. }
         | Command::CanvasResize { .. }
@@ -225,6 +226,27 @@ fn execute_headless_canvas(
                 save_headless_canvas(&mut canvas, file)?;
             }
             Ok(mutation_json(&canvas, file, &format!("Opened {path}")))
+        }
+        Command::CanvasPlace { path, at, .. } => {
+            let mut canvas = load_headless_canvas(file)?;
+            let overlay = load_headless_canvas(Path::new(path))?;
+            let patch = crust_core::SelectionBuffer::from_rgba(
+                overlay.width(),
+                overlay.height(),
+                overlay.as_rgba().to_vec(),
+            )
+            .map_err(|err| RuntimeError(err.to_string()))?;
+            let projected_w = canvas.width().max(patch.width());
+            let projected_h = canvas.height().max(patch.height());
+            if projected_w > canvas.width() || projected_h > canvas.height() {
+                canvas
+                    .resize(projected_w, projected_h, Color::WHITE)
+                    .map_err(|err| RuntimeError(err.to_string()))?;
+            }
+            let origin = at.unwrap_or_else(|| Point::new(0, 0));
+            let _ = canvas.composite_region(origin, &patch);
+            save_headless_canvas(&mut canvas, file)?;
+            Ok(mutation_json(&canvas, file, &format!("Placed {path}")))
         }
         Command::CanvasSave(path) => {
             let mut canvas = load_headless_canvas(file)?;

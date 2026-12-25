@@ -49,6 +49,7 @@ enum OpenModalKind {
     NewCanvas,
     ResizeCanvas,
     OpenPath,
+    PlaceImagePath,
     SaveAsPath,
     About,
     CheckUpdates,
@@ -63,6 +64,7 @@ const fn modal_kind(modal: &ActiveModal) -> OpenModalKind {
         ActiveModal::NewCanvas { .. } => OpenModalKind::NewCanvas,
         ActiveModal::ResizeCanvas { .. } => OpenModalKind::ResizeCanvas,
         ActiveModal::OpenPath { .. } => OpenModalKind::OpenPath,
+        ActiveModal::PlaceImagePath { .. } => OpenModalKind::PlaceImagePath,
         ActiveModal::SaveAsPath { .. } => OpenModalKind::SaveAsPath,
         ActiveModal::About => OpenModalKind::About,
         ActiveModal::CheckUpdates => OpenModalKind::CheckUpdates,
@@ -578,6 +580,9 @@ impl PaintApp {
                 WebIoEvent::Opened { name, bytes } => {
                     let _ = self.state.open_png_bytes(&name, &bytes);
                 }
+                WebIoEvent::Placed { bytes } => {
+                    let _ = self.state.place_png_bytes(&bytes);
+                }
                 WebIoEvent::DroppedOpened { name, bytes } => {
                     self.state.request_open_dropped_png(name, bytes);
                 }
@@ -691,14 +696,11 @@ impl PaintApp {
 
     fn ui_file_menu(&mut self, ui: &mut egui::Ui) {
         Self::menu_button(ui, "File", |ui| {
-            for command in [
-                ShortcutCommand::New,
-                ShortcutCommand::Open,
-                ShortcutCommand::Save,
-                ShortcutCommand::SaveAs,
-            ] {
-                self.menu_shortcut(ui, command, true);
-            }
+            self.menu_shortcut(ui, ShortcutCommand::New, true);
+            self.menu_shortcut(ui, ShortcutCommand::Open, true);
+            self.menu_command(ui, OmniCommand::PlaceImage, true);
+            self.menu_shortcut(ui, ShortcutCommand::Save, true);
+            self.menu_shortcut(ui, ShortcutCommand::SaveAs, true);
             #[cfg(not(target_arch = "wasm32"))]
             {
                 ui.separator();
@@ -1173,6 +1175,7 @@ impl PaintApp {
                 self.ui_resize_canvas_modal_body(ui, just_opened);
             }
             ActiveModal::OpenPath { path_text, error }
+            | ActiveModal::PlaceImagePath { path_text, error }
             | ActiveModal::SaveAsPath { path_text, error } => {
                 #[cfg(target_arch = "wasm32")]
                 let field_label = "PNG filename:";
@@ -1279,6 +1282,7 @@ impl PaintApp {
                 ActiveModal::NewCanvas { .. } => self.state.confirm_new_canvas(),
                 ActiveModal::ResizeCanvas { .. } => self.state.confirm_resize_canvas(),
                 ActiveModal::OpenPath { .. } => self.state.confirm_open_path(),
+                ActiveModal::PlaceImagePath { .. } => self.state.confirm_place_image_path(),
                 ActiveModal::SaveAsPath { .. } => {
                     #[cfg(not(target_arch = "wasm32"))]
                     self.state.confirm_save_as_path();
@@ -1329,6 +1333,7 @@ impl PaintApp {
             ActiveModal::NewCanvas { .. } => "New Canvas",
             ActiveModal::ResizeCanvas { .. } => "Resize Canvas",
             ActiveModal::OpenPath { .. } => "Open PNG",
+            ActiveModal::PlaceImagePath { .. } => "Import / Place Image",
             #[cfg(target_arch = "wasm32")]
             ActiveModal::SaveAsPath { .. } => "Download PNG",
             #[cfg(not(target_arch = "wasm32"))]
