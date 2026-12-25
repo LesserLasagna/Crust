@@ -18,12 +18,12 @@ Skipped under the `internal-only:` surface parity exception: no changes to `wasm
 
 ## 5. E2E & Gate
 
-- [ ] 5.1 After completing Section 6 documentation updates, run `cargo xtask check`, `typos`, `editorconfig-checker`, `scripts/check-spec-first cross-specs`, and `scripts/openspec validate --all --strict --no-interactive` and confirm zero findings.
-- [ ] 5.2 Run `scripts/in-container just gate` and confirm it prints `gate: PASSED, every step ran` with the >=90% line-coverage floor intact and no changes to `Cargo.toml`, `Cargo.lock`, `deny.toml`, or governance control files.
+- [x] 5.1 After completing Section 6 documentation updates, run `cargo xtask check`, `typos`, `editorconfig-checker`, `scripts/check-spec-first cross-specs`, and `scripts/openspec validate --all --strict --no-interactive` and confirm zero findings.
+- [x] 5.2 Run `scripts/in-container just gate` and confirm it prints `gate: PASSED, every step ran` with the >=90% line-coverage floor intact and no changes to `Cargo.toml`, `Cargo.lock`, `deny.toml`, or governance control files.
 
 ## 6. Docs
 
-- [ ] 6.1 Add a concise `### Cache volume hygiene and board audits` subsection under `## Prerequisites` in `docs/automation.md` documenting `scripts/factory-volumes list` and `scripts/factory-volumes cleanup` (referencing the `orphaned-volumes` offline readiness check), and `scripts/feature-pipeline audit-project` and `scripts/feature-pipeline audit-labels --all --state all`, using exact existing repository paths.
+- [x] 6.1 Add a concise `### Cache volume hygiene and board audits` subsection under `## Prerequisites` in `docs/automation.md` documenting `scripts/factory-volumes list` and `scripts/factory-volumes cleanup` (referencing the `orphaned-volumes` offline readiness check), and `scripts/feature-pipeline audit-project` and `scripts/feature-pipeline audit-labels --all --state all`, using exact existing repository paths.
 
 ## 7. Auto-Wiki
 

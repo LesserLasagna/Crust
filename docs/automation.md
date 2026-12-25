@@ -41,6 +41,25 @@ Passed configuration checks do not establish live end-to-end acceptance.
 Missing tools, credentials, dependency approval, or access block execution;
 they do not authorize environment repairs or policy changes.
 
+### Cache volume hygiene and board audits
+
+Offline readiness blocks on `orphaned-volumes` when an interrupted run leaves
+unused local per-run factory cache volumes behind. Inspect them with
+`scripts/factory-volumes list` and remove matching unused local volumes with
+`scripts/factory-volumes cleanup`; in-use, cluster, and unrelated volumes remain
+untouched.
+
+Audit Project #4 built-in workflows with `scripts/feature-pipeline audit-project`
+and verify repository issue label taxonomy across open and closed issues with
+`scripts/feature-pipeline audit-labels --all --state all`:
+
+```sh
+scripts/factory-volumes list
+scripts/factory-volumes cleanup
+scripts/feature-pipeline audit-project
+scripts/feature-pipeline audit-labels --all --state all
+```
+
 ## Execute and advance
 
 For an authorized issue, add the `feature-pipeline` label or manually dispatch
