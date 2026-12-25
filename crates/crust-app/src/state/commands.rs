@@ -150,6 +150,22 @@ impl Chord {
     }
 }
 
+/// Returns the first visible chord label in `chords`, if any.
+#[must_use]
+fn primary_hint(chords: &[Chord]) -> Option<String> {
+    chords
+        .iter()
+        .copied()
+        .find(|chord| chord.is_shown())
+        .map(Chord::label)
+}
+
+/// Formats a menu label with the primary visible chord suffix when present.
+#[must_use]
+fn format_menu_text(menu: &str, chords: &[Chord]) -> String {
+    primary_hint(chords).map_or_else(|| menu.to_owned(), |hint| format!("{menu} ({hint})"))
+}
+
 /// Formats all visible chords in `chords` separated by ` / `.
 #[must_use]
 fn format_chords_hint(chords: &[Chord]) -> String {
@@ -230,23 +246,10 @@ impl CommandEntry {
         format_chords_hint(self.chords)
     }
 
-    /// Primary (first visible) shortcut hint for this entry, if any.
-    #[must_use]
-    pub(crate) fn primary_hint(&self) -> Option<String> {
-        self.chords
-            .iter()
-            .copied()
-            .find(|chord| chord.is_shown())
-            .map(Chord::label)
-    }
-
     /// Menu item text: the menu name followed by the primary shortcut hint, if any.
     #[must_use]
     pub(crate) fn menu_text(&self) -> String {
-        self.primary_hint().map_or_else(
-            || self.menu.to_owned(),
-            |hint| format!("{} ({hint})", self.menu),
-        )
+        format_menu_text(self.menu, self.chords)
     }
 
     /// The tool this entry selects, if it is a tool command.
@@ -374,15 +377,7 @@ const CONFIRM_CANCEL_CHORDS: [Chord; 2] = [CONFIRM_CHORD, CANCEL_CHORD];
     reason = "binary crate enforces rustc unreachable_pub"
 )]
 pub(crate) fn omni_bar_menu_text() -> String {
-    OMNI_BAR_CHORDS
-        .iter()
-        .copied()
-        .find(|chord| chord.is_shown())
-        .map(Chord::label)
-        .map_or_else(
-            || "Command Palette...".to_owned(),
-            |hint| format!("Command Palette... ({hint})"),
-        )
+    format_menu_text("Command Palette...", &OMNI_BAR_CHORDS)
 }
 
 /// Shortcut listed in the Settings overview that is not an entry in [`COMMANDS`].

@@ -534,8 +534,9 @@ mod tests {
         assert_eq!(app.state.history.undo_len(), 1);
 
         // Escape + typing + fresh Enter in the same frame commits the typed text.
-        let (ctx, mut app, _) = open_entry_with_text("Hi");
-        let before_canvas = app.state.canvas.clone();
+        let (ctx, mut app, origin) = open_entry_with_text("Hi");
+        let mut expected = app.state.canvas.clone();
+        expected.draw_text(origin, "Hi!", Color::RED, app.state.font_size);
         app.state.open_omni_bar();
         frame(&ctx, &mut app, vec![]);
         frame(
@@ -550,7 +551,7 @@ mod tests {
         assert_eq!(app.state.modal, ActiveModal::None);
         assert!(app.state.text_entry.is_none());
         assert!(app.state.canvas.is_dirty());
-        assert_ne!(app.state.canvas, before_canvas);
+        assert_eq!(app.state.canvas, expected);
     }
 
     #[test]
@@ -568,6 +569,65 @@ mod tests {
         assert_eq!(app.state.text_entry.as_ref().unwrap().text, "Hi");
         assert!(!app.state.canvas.is_dirty());
         assert!(!app.state.history.can_undo());
+    }
+
+    #[test]
+    fn ime_commit_before_escape_is_dropped_and_post_escape_paste_reaches_draft() {
+        // IME commit before Escape must not alter the uncovered text draft.
+        let (ctx, mut app, origin) = open_entry_with_text("Hi");
+        let mut expected_ime = app.state.canvas.clone();
+        expected_ime.draw_text(origin, "Hi", Color::RED, app.state.font_size);
+        app.state.open_omni_bar();
+        frame(&ctx, &mut app, vec![]);
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Commit("NOPE".to_owned())),
+                key(egui::Key::Escape),
+                key(egui::Key::Enter),
+            ],
+        );
+        assert_eq!(app.state.modal, ActiveModal::None);
+        assert!(app.state.text_entry.is_none());
+        assert_eq!(app.state.canvas, expected_ime);
+
+        // Desktop clipboard paste batched after Escape reaches the uncovered draft.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            #[derive(Debug)]
+            struct StaticTextClipboard(&'static str);
+            impl crate::clipboard::ImageClipboard for StaticTextClipboard {
+                fn get_image(&mut self) -> Result<Option<crust_core::SelectionBuffer>, String> {
+                    Ok(None)
+                }
+                fn set_image(&mut self, _: &crust_core::SelectionBuffer) -> Result<(), String> {
+                    Ok(())
+                }
+                fn get_text(&mut self) -> Result<Option<String>, String> {
+                    Ok(Some(self.0.to_owned()))
+                }
+            }
+            let (ctx, mut app, origin) = open_entry_with_text("Hi");
+            app.state
+                .set_clipboard_backend(Box::new(StaticTextClipboard("!")));
+            let mut expected_paste = app.state.canvas.clone();
+            expected_paste.draw_text(origin, "Hi!", Color::RED, app.state.font_size);
+            app.state.open_omni_bar();
+            frame(&ctx, &mut app, vec![]);
+            frame(
+                &ctx,
+                &mut app,
+                vec![
+                    key(egui::Key::Escape),
+                    key_with(egui::Key::V, true, false),
+                    key(egui::Key::Enter),
+                ],
+            );
+            assert_eq!(app.state.modal, ActiveModal::None);
+            assert!(app.state.text_entry.is_none());
+            assert_eq!(app.state.canvas, expected_paste);
+        }
     }
 
     #[test]

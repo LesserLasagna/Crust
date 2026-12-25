@@ -132,12 +132,6 @@ impl PaintAppState {
         start..start + max_tiles
     }
 
-    /// Whether jumping to `target` could evict the outgoing canvas before the
-    /// jump finishes.
-    pub(crate) fn jump_may_evict_outgoing(&self, target: usize) -> bool {
-        !self.history.jump_retains_outgoing(&self.canvas, target)
-    }
-
     /// Jumps to timeline state `index` through the undo/redo path, returning
     /// `true` when that state was reached. Ignored while a modal is open, for the
     /// current state, and for out-of-range indices.
@@ -167,12 +161,15 @@ impl PaintAppState {
             return false;
         };
         let size = (self.canvas.width(), self.canvas.height());
-        let start_cursor = self.history.cursor();
-        // Only clone the outgoing canvas when the history budget could evict it
-        // during the jump; otherwise diff against the retained snapshot directly.
-        let before = (self.preferences.history_transition_effects
-            && self.jump_may_evict_outgoing(target))
-        .then(|| self.canvas.clone());
+        let outgoing_after = self
+            .preferences
+            .history_transition_effects
+            .then(|| self.history.jump_outgoing_index(&self.canvas, target))
+            .flatten();
+        // Only clone the outgoing canvas when the jump can evict it; otherwise
+        // diff against its retained post-trimming snapshot directly.
+        let before = (self.preferences.history_transition_effects && outgoing_after.is_none())
+            .then(|| self.canvas.clone());
         let revision = self.history.revision();
         let reached = self.history.jump_to(&mut self.canvas, target);
         if self.history.revision() == revision {
@@ -187,7 +184,7 @@ impl PaintAppState {
                     Some((0, 0, restored.0, restored.1))
                 }
             }
-            None => self.history_move_bounds(size, Some(start_cursor)),
+            None => self.history_move_bounds(size, outgoing_after),
         };
         self.finish_history_move(bounds);
         let title = self.history_state_title(self.history.cursor());

@@ -343,40 +343,54 @@ impl PaintApp {
     }
 
     fn forward_text_clipboard_events(&mut self, ctx: &egui::Context) {
-        let (want_copy, want_cut, want_paste) = ctx.input(|i| {
-            let ctrl = i.modifiers.command;
+        let is_ctrl = |m: &egui::Modifiers| m.command && !m.alt;
+        let (copy_pos, cut_pos, paste_pos) = ctx.input(|i| {
             let has_copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
             let has_cut = i.events.iter().any(|e| matches!(e, egui::Event::Cut));
             let has_paste = i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
             (
-                ctrl && i.key_pressed(egui::Key::C) && !has_copy,
-                ctrl && i.key_pressed(egui::Key::X) && !has_cut,
-                ctrl && i.key_pressed(egui::Key::V) && !has_paste,
+                (!has_copy)
+                    .then(|| Self::key_down_pos(i, egui::Key::C, is_ctrl))
+                    .flatten(),
+                (!has_cut)
+                    .then(|| Self::key_down_pos(i, egui::Key::X, is_ctrl))
+                    .flatten(),
+                (!has_paste)
+                    .then(|| Self::key_down_pos(i, egui::Key::V, is_ctrl))
+                    .flatten(),
             )
         });
-        if want_copy {
-            ctx.input_mut(|i| i.events.push(egui::Event::Copy));
+        let paste_text = paste_pos
+            .and_then(|_| self.state.read_clipboard_text())
+            .filter(|text| !text.is_empty())
+            .map(|text| text.replace("\r\n", "\n"));
+        let mut inserts: Vec<(usize, egui::Event)> = Vec::new();
+        if let Some(pos) = copy_pos {
+            inserts.push((pos, egui::Event::Copy));
         }
-        if want_cut {
-            ctx.input_mut(|i| i.events.push(egui::Event::Cut));
+        if let Some(pos) = cut_pos {
+            inserts.push((pos, egui::Event::Cut));
         }
-        if want_paste
-            && let Some(text) = self.state.read_clipboard_text()
-            && !text.is_empty()
-        {
-            let normalized = text.replace("\r\n", "\n");
-            ctx.input_mut(|i| i.events.push(egui::Event::Paste(normalized)));
+        if let (Some(pos), Some(text)) = (paste_pos, paste_text) {
+            inserts.push((pos, egui::Event::Paste(text)));
         }
+        // Insert from highest index downward so earlier insertions cannot shift later positions.
+        inserts.sort_by_key(|a| std::cmp::Reverse(a.0));
+        ctx.input_mut(|i| {
+            for (pos, event) in inserts {
+                i.events.insert(pos, event);
+            }
+        });
     }
 
-    /// Whether a non-repeat `key` press whose own modifier snapshot satisfies
-    /// `accept` arrived this frame.
-    fn key_down_event(
+    /// Returns the index of the first non-repeat `key` press whose own modifier
+    /// snapshot satisfies `accept`.
+    fn key_down_pos(
         i: &egui::InputState,
         key: egui::Key,
         accept: impl Fn(&egui::Modifiers) -> bool,
-    ) -> bool {
-        i.events.iter().any(|event| {
+    ) -> Option<usize> {
+        i.events.iter().position(|event| {
             matches!(
                 event,
                 egui::Event::Key {
@@ -388,6 +402,16 @@ impl PaintApp {
                 } if *event_key == key && accept(modifiers)
             )
         })
+    }
+
+    /// Whether a non-repeat `key` press whose own modifier snapshot satisfies
+    /// `accept` arrived this frame.
+    fn key_down_event(
+        i: &egui::InputState,
+        key: egui::Key,
+        accept: impl Fn(&egui::Modifiers) -> bool,
+    ) -> bool {
+        Self::key_down_pos(i, key, accept).is_some()
     }
 
     /// Whether `Enter` was freshly pressed (not an auto-repeat of a held key), so
@@ -489,18 +513,7 @@ impl PaintApp {
                 && self.state.modal == ActiveModal::None
             {
                 ctx.input_mut(|i| {
-                    let cancel_pos = i.events.iter().position(|event| {
-                        matches!(
-                            event,
-                            egui::Event::Key {
-                                key,
-                                pressed: true,
-                                repeat: false,
-                                ..
-                            } if *key == CANCEL_CHORD.key
-                        )
-                    });
-                    if let Some(pos) = cancel_pos {
+                    if let Some(pos) = Self::key_down_pos(i, CANCEL_CHORD.key, |_| true) {
                         let mut idx = 0;
                         i.events.retain(|event| {
                             let cur = idx;
@@ -512,6 +525,7 @@ impl PaintApp {
                                 event,
                                 egui::Event::Key { pressed: true, .. }
                                     | egui::Event::Text(_)
+                                    | egui::Event::Ime(_)
                                     | egui::Event::Copy
                                     | egui::Event::Cut
                                     | egui::Event::Paste(_)
@@ -520,6 +534,11 @@ impl PaintApp {
                         });
                     }
                 });
+                // Re-run clipboard translation for post-Escape events when the
+                // dismissal uncovered an active Place Text draft.
+                if !text_focus && self.state.text_entry.is_some() {
+                    self.forward_text_clipboard_events(ctx);
+                }
             }
         }
     }
