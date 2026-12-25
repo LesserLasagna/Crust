@@ -241,7 +241,7 @@ impl PaintApp {
         let mut acted = false;
         ui.label(mono(
             format!(
-                "Crust Web v{} (https://crust.lesserlasagna.com) updates automatically on reload.",
+                "Crust Web v{} updates automatically on reload.",
                 meta.version
             ),
             13.0,
