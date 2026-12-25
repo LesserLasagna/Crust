@@ -14,6 +14,8 @@ default_repo=${FACTORY_REPO:-LesserLasagna/Crust}
 project_number=${FACTORY_PROJECT_NUMBER:-}
 # shellcheck source=scripts/factorylib/issue-lock.sh
 source "$top/scripts/factorylib/issue-lock.sh"
+# shellcheck source=scripts/lib/github-trust.sh
+source "$top/scripts/lib/github-trust.sh"
 
 usage() {
   cat <<'EOF'
@@ -326,7 +328,7 @@ read_checkpoint() {
   local issue=$1 repo=$2 rows line marker pattern candidate author trusted="" rc
   cp_id="" cp_stage="" cp_slug="" cp_wi=""
   rows=$("$gh_bin" api "repos/$repo/issues/$issue/comments" --paginate --jq \
-    '.[] | select((.author_association == "OWNER" or .author_association == "MEMBER" or .author_association == "COLLABORATOR" or .user.login == "github-actions[bot]") and (.body | contains("<!-- crust-factory-checkpoint:v1 "))) | "\(.id)\t\(.user.login)\t\(.body | capture("(?<m><!-- crust-factory-checkpoint:v1 [^>]*-->)").m)"') ||
+    ".[] | select(${gh_trusted_marker_author_jq} and ((.body // \"\") | contains(\"<!-- crust-factory-checkpoint:v1 \"))) | \"\\(.id)\\t\\(if (.user | type) == \"object\" then .user.login // \"\" else \"\" end)\\t\\(.body | capture(\"(?<m><!-- crust-factory-checkpoint:v1 [^>]*-->)\").m)\"") ||
     die "cannot read checkpoint comments for #$issue" 1
   [ "${#rows}" -le 1024 ] || die "checkpoint comment data exceeds limit for #$issue" 1
   while IFS= read -r candidate; do
@@ -1163,12 +1165,17 @@ cmd_authorize() {
         ;;
     esac
   done
-  [[ "$actor" =~ ^[A-Za-z0-9][A-Za-z0-9-]*(\[bot\])?$ ]] || die "actor '$actor' is not authorized" 1
-  perm=$("$gh_bin" api "repos/$repo/collaborators/$actor/permission" --jq .permission 2>/dev/null) ||
-    die "actor '$actor' is not authorized (permission unavailable)" 3
-  case "$perm" in
-    admin | maintain | write) printf 'authorized %s (%s)\n' "$actor" "$perm" ;;
-    *) die "actor '$actor' is not authorized (permission: ${perm:-none})" 1 ;;
+  local rc=0
+  perm=$(gh_check_repo_write "$gh_bin" "$repo" "$actor") || rc=$?
+  case "$rc" in
+    0) printf 'authorized %s (%s)\n' "$actor" "$perm" ;;
+    3) die "actor '$actor' is not authorized (permission unavailable)" 3 ;;
+    *)
+      if [ "$perm" = invalid ]; then
+        die "actor '$actor' is not authorized" 1
+      fi
+      die "actor '$actor' is not authorized (permission: ${perm:-none})" 1
+      ;;
   esac
 }
 

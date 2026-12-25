@@ -154,15 +154,46 @@ fn default_session_path() -> Option<PathBuf> {
 }
 
 /// Returns the effective user id when the platform exposes it without `unsafe`
-/// (the owner of `/proc/self` on Linux).
+/// (the owner of `/proc/self` on Linux). Because `unsafe_code` is forbidden,
+/// Unix systems without `/proc` return `None` and fail closed on automatic
+/// discovery; explicit `--session` or `--url` remains available.
 #[cfg(unix)]
 fn current_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     fs::metadata("/proc/self").ok().map(|meta| meta.uid())
 }
 
-/// Prefix of every error that refuses an automatically discovered session file.
-const DISCOVERY_REFUSAL: &str = "Refusing session file";
+/// Typed failure returned by [`read_trusted_discovery`] so callers distinguish
+/// a refused untrusted session file from an ordinary read error without
+/// matching on formatted message text.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "crate enforces rustc unreachable_pub"
+)]
+pub(crate) enum DiscoveryError {
+    /// The discovered directory or file failed the trust check.
+    Refused(RuntimeError),
+    /// The discovered file could not be opened or read.
+    Unreadable(RuntimeError),
+}
+
+enum SessionResolveError {
+    #[cfg(unix)]
+    Refused(RuntimeError),
+    Other(RuntimeError),
+}
+
+impl SessionResolveError {
+    fn into_runtime(self) -> RuntimeError {
+        match self {
+            #[cfg(unix)]
+            Self::Refused(err) => err,
+            Self::Other(err) => err,
+        }
+    }
+}
 
 /// Reads an automatically discovered session file only when it can only have been
 /// written by the current user `owner`: its directory must be a plain directory
@@ -182,15 +213,15 @@ const DISCOVERY_REFUSAL: &str = "Refusing session file";
 pub(crate) fn read_trusted_discovery(
     path: &Path,
     owner: Option<u32>,
-) -> Result<Vec<u8>, RuntimeError> {
+) -> Result<Vec<u8>, DiscoveryError> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
 
     let untrusted = |what: &str| {
-        RuntimeError(format!(
-            "{DISCOVERY_REFUSAL} {}: {what}; start desktop crust again or pass --session/--url",
+        DiscoveryError::Refused(RuntimeError(format!(
+            "Refusing session file {}: {what}; start desktop crust again or pass --session/--url",
             path.display()
-        ))
+        )))
     };
     let Some(uid) = owner else {
         return Err(untrusted("the current user cannot be established"));
@@ -211,10 +242,11 @@ pub(crate) fn read_trusted_discovery(
     if fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_file()) {
         return Err(untrusted("it is a symlink or not a regular file"));
     }
-    let file = fs::File::open(path).map_err(|err| unreadable_session(path, &err))?;
+    let file = fs::File::open(path)
+        .map_err(|err| DiscoveryError::Unreadable(unreadable_session(path, &err)))?;
     let meta = file
         .metadata()
-        .map_err(|err| unreadable_session(path, &err))?;
+        .map_err(|err| DiscoveryError::Unreadable(unreadable_session(path, &err)))?;
     if !meta.file_type().is_file() {
         return Err(untrusted("it is a symlink or not a regular file"));
     }
@@ -228,7 +260,7 @@ pub(crate) fn read_trusted_discovery(
     // One byte past the cap tells an oversized file from one that fits.
     file.take(MAX_SESSION_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|err| unreadable_session(path, &err))?;
+        .map_err(|err| DiscoveryError::Unreadable(unreadable_session(path, &err)))?;
     if bytes.len() as u64 > MAX_SESSION_BYTES {
         return Err(untrusted("it is larger than a session file can be"));
     }
@@ -269,7 +301,7 @@ fn parse_session(path: &Path, bytes: &[u8]) -> Result<SessionCreds, RuntimeError
     })
 }
 
-fn resolve_session(opts: &GlobalOpts) -> Result<SessionCreds, RuntimeError> {
+fn resolve_session(opts: &GlobalOpts) -> Result<SessionCreds, SessionResolveError> {
     let env_token = std::env::var("CRUST_API_TOKEN")
         .ok()
         .filter(|s| !s.is_empty());
@@ -277,7 +309,9 @@ fn resolve_session(opts: &GlobalOpts) -> Result<SessionCreds, RuntimeError> {
 
     if let Some(ref url) = opts.url {
         let token = token_override.ok_or_else(|| {
-            RuntimeError("Using --url requires --token <bearer> or CRUST_API_TOKEN".to_owned())
+            SessionResolveError::Other(RuntimeError(
+                "Using --url requires --token <bearer> or CRUST_API_TOKEN".to_owned(),
+            ))
         })?;
         return Ok(SessionCreds {
             url: url.trim_end_matches('/').to_owned(),
@@ -287,22 +321,28 @@ fn resolve_session(opts: &GlobalOpts) -> Result<SessionCreds, RuntimeError> {
 
     let (path, bytes) = if let Some(explicit) = opts.session.clone() {
         // `--session` is the user's explicit choice and is read as given.
-        let bytes = fs::read(&explicit).map_err(|err| unreadable_session(&explicit, &err))?;
+        let bytes = fs::read(&explicit)
+            .map_err(|err| SessionResolveError::Other(unreadable_session(&explicit, &err)))?;
         (explicit, bytes)
     } else {
         let discovered = default_session_path().ok_or_else(|| {
-            RuntimeError(
+            SessionResolveError::Other(RuntimeError(
                 "XDG_RUNTIME_DIR is unset and neither --session nor --url/--file was supplied"
                     .to_owned(),
-            )
+            ))
         })?;
         #[cfg(unix)]
-        let bytes = read_trusted_discovery(&discovered, current_uid())?;
+        let bytes =
+            read_trusted_discovery(&discovered, current_uid()).map_err(|err| match err {
+                DiscoveryError::Refused(inner) => SessionResolveError::Refused(inner),
+                DiscoveryError::Unreadable(inner) => SessionResolveError::Other(inner),
+            })?;
         #[cfg(not(unix))]
-        let bytes = fs::read(&discovered).map_err(|err| unreadable_session(&discovered, &err))?;
+        let bytes = fs::read(&discovered)
+            .map_err(|err| SessionResolveError::Other(unreadable_session(&discovered, &err)))?;
         (discovered, bytes)
     };
-    let mut creds = parse_session(&path, &bytes)?;
+    let mut creds = parse_session(&path, &bytes).map_err(SessionResolveError::Other)?;
     if let Some(tok) = token_override {
         creds.token = tok;
     }
@@ -534,7 +574,7 @@ fn command_to_request(cmd: &Command) -> Option<(&'static str, &'static str, Opti
     reason = "crate enforces rustc unreachable_pub"
 )]
 pub(crate) fn execute_live(cmd: &Command, opts: &GlobalOpts) -> Result<CliOutput, RuntimeError> {
-    let creds = resolve_session(opts)?;
+    let creds = resolve_session(opts).map_err(SessionResolveError::into_runtime)?;
     let (method, path, payload) = command_to_request(cmd)
         .ok_or_else(|| RuntimeError("Internal dispatch error: non-live command".to_owned()))?;
     let (status, body) = send_http(&creds, method, path, payload.as_ref())?;
@@ -572,7 +612,8 @@ pub(crate) fn execute_update_check(opts: &GlobalOpts) -> Result<CliOutput, Runti
     let session = if opts.file.is_none() {
         match resolve_session(opts) {
             // An untrusted discovery file is reported, never silently bypassed.
-            Err(err) if err.0.starts_with(DISCOVERY_REFUSAL) => return Err(err),
+            #[cfg(unix)]
+            Err(SessionResolveError::Refused(err)) => return Err(err),
             other => other.ok(),
         }
     } else {
