@@ -250,6 +250,9 @@ pub(crate) struct TextSpec {
     pub(crate) text: String,
     pub(crate) scale: u32,
     pub(crate) color: Option<Color>,
+    pub(crate) align: crust_core::TextAlign,
+    pub(crate) outline_width: u32,
+    pub(crate) outline_color: Option<Color>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -961,6 +964,9 @@ fn parse_draw_fill(args: &[String]) -> Result<Command, CliUsageError> {
 
 fn parse_draw_text(args: &[String]) -> Result<Command, CliUsageError> {
     let (mut x, mut y, mut text, mut scale, mut color) = (None, None, None, 2_u32, None);
+    let mut align = crust_core::TextAlign::Left;
+    let mut outline_width = 0_u32;
+    let mut outline_color = None;
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
         idx += 1;
@@ -977,6 +983,32 @@ fn parse_draw_text(args: &[String]) -> Result<Command, CliUsageError> {
                     "--color",
                 )?);
             }
+            "--align" => {
+                align = match take_value(args, &mut idx, "--align")? {
+                    "left" => crust_core::TextAlign::Left,
+                    "center" => crust_core::TextAlign::Center,
+                    "right" => crust_core::TextAlign::Right,
+                    other => {
+                        return Err(usage_err(format!(
+                            "Invalid --align '{other}'; expected left, center, or right"
+                        )));
+                    }
+                };
+            }
+            "--outline-width" => {
+                outline_width = parse_u32_flag(
+                    take_value(args, &mut idx, "--outline-width")?,
+                    "--outline-width",
+                    0,
+                    crust_core::MAX_OUTLINE_WIDTH,
+                )?;
+            }
+            "--outline-color" => {
+                outline_color = Some(parse_color_hex(
+                    take_value(args, &mut idx, "--outline-color")?,
+                    "--outline-color",
+                )?);
+            }
             other => return Err(usage_err(format!("Unknown option '{other}' for draw text"))),
         }
     }
@@ -991,6 +1023,9 @@ fn parse_draw_text(args: &[String]) -> Result<Command, CliUsageError> {
         text: resolved_text,
         scale,
         color,
+        align,
+        outline_width,
+        outline_color,
     }))
 }
 

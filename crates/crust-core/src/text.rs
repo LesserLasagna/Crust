@@ -18,6 +18,56 @@ pub const MIN_FONT_SIZE: u32 = GLYPH_HEIGHT;
 pub const MAX_FONT_SIZE: u32 = 128;
 /// Font size used when the application starts.
 pub const DEFAULT_FONT_SIZE: u32 = 16;
+/// Maximum supported text outline width in pixels.
+pub const MAX_OUTLINE_WIDTH: u32 = 8;
+
+/// Horizontal line alignment for multi-line text rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextAlign {
+    /// Align each line's left edge to `origin.x`.
+    #[default]
+    Left,
+    /// Center each line within the widest line's width.
+    Center,
+    /// Align each line's right edge to the widest line's right edge.
+    Right,
+}
+
+/// Full styling options for [`Canvas::draw_text_styled`] and
+/// [`Canvas::copy_rgba_with_text_preview_styled`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextStyle {
+    /// Foreground glyph fill color.
+    pub color: Color,
+    /// Requested font height in pixels (normalized to a multiple of [`GLYPH_HEIGHT`]).
+    pub font_size: u32,
+    /// Horizontal alignment for multi-line text.
+    pub align: TextAlign,
+    /// Outline thickness in pixels (`0` disables outline; clamped to [`MAX_OUTLINE_WIDTH`]).
+    pub outline_width: u32,
+    /// Outline stroke color when `outline_width > 0`.
+    pub outline_color: Color,
+}
+
+impl TextStyle {
+    /// Constructs a [`TextStyle`] with left alignment and no outline.
+    #[must_use]
+    pub const fn new(color: Color, font_size: u32) -> Self {
+        Self {
+            color,
+            font_size,
+            align: TextAlign::Left,
+            outline_width: 0,
+            outline_color: Color::BLACK,
+        }
+    }
+
+    /// Returns `outline_width` clamped to `0..=MAX_OUTLINE_WIDTH`.
+    #[must_use]
+    pub fn clamped_outline_width(self) -> u32 {
+        self.outline_width.min(MAX_OUTLINE_WIDTH)
+    }
+}
 
 /// Horizontal advance per character in font pixels (the glyph plus one blank column).
 const ADVANCE: u32 = GLYPH_WIDTH + 1;
@@ -182,6 +232,39 @@ pub fn text_extent(text: &str, font_size: u32) -> (u32, u32) {
     )
 }
 
+/// Returns the `(width, height)` in pixels of [`Canvas::draw_text_styled`] for `text` and `style`.
+///
+/// Includes `2 * outline_width` padding when non-empty and outlined, or `(0, 0)` when empty.
+#[must_use]
+pub fn text_extent_styled(text: &str, style: TextStyle) -> (u32, u32) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let (base_w, base_h) = text_extent(text, style.font_size);
+    let pad = style.clamped_outline_width().saturating_mul(2);
+    (base_w.saturating_add(pad), base_h.saturating_add(pad))
+}
+
+fn line_pixel_width(line: &str, scale: i64) -> i64 {
+    let chars = i64::try_from(line.chars().count()).unwrap_or(i64::MAX);
+    if chars == 0 {
+        0
+    } else {
+        chars
+            .saturating_mul(i64::from(ADVANCE))
+            .saturating_sub(1)
+            .saturating_mul(scale)
+    }
+}
+
+const fn line_origin_x(origin_x: i64, line_w: i64, max_w: i64, align: TextAlign) -> i64 {
+    match align {
+        TextAlign::Left => origin_x,
+        TextAlign::Center => origin_x.saturating_add((max_w.saturating_sub(line_w)) / 2),
+        TextAlign::Right => origin_x.saturating_add(max_w.saturating_sub(line_w)),
+    }
+}
+
 /// Returns the bitmap rows for `c`, or [`FALLBACK_GLYPH`] when it has no glyph.
 fn glyph(c: char) -> GlyphBitmap {
     u32::from(c)
@@ -198,7 +281,54 @@ impl Canvas {
     /// line; pixels outside the canvas are clipped. Returns `true` if any pixel was
     /// written; otherwise the canvas, including its dirty flag, is unchanged.
     pub fn draw_text(&mut self, origin: Point, text: &str, color: Color, font_size: u32) -> bool {
-        let scale = i64::from(font_scale(font_size));
+        self.draw_text_styled(origin, text, TextStyle::new(color, font_size))
+    }
+
+    /// Rasterizes `text` with `style` (multi-line alignment and optional circular outline
+    /// stroke) at `origin`. Returns `true` if any pixel was written; otherwise the canvas,
+    /// including its dirty flag, is unchanged.
+    pub fn draw_text_styled(&mut self, origin: Point, text: &str, style: TextStyle) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let scale = i64::from(font_scale(style.font_size));
+        let outline_w = i64::from(style.clamped_outline_width());
+        let max_w = text
+            .split('\n')
+            .map(|line| line_pixel_width(line, scale))
+            .max()
+            .unwrap_or(0);
+
+        let mut wrote = false;
+        if outline_w > 0 {
+            wrote |= self.draw_text_pass(
+                origin,
+                text,
+                scale,
+                max_w,
+                style.align,
+                outline_w,
+                style.outline_color,
+            );
+        }
+        wrote |= self.draw_text_pass(origin, text, scale, max_w, style.align, 0, style.color);
+        wrote
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal pass helper shares layout geometry across outline and fill passes"
+    )]
+    fn draw_text_pass(
+        &mut self,
+        origin: Point,
+        text: &str,
+        scale: i64,
+        max_w: i64,
+        align: TextAlign,
+        outline_w: i64,
+        color: Color,
+    ) -> bool {
         let width = i64::from(self.width());
         let height = i64::from(self.height());
         let glyph_w = i64::from(GLYPH_WIDTH) * scale;
@@ -206,17 +336,18 @@ impl Canvas {
         let mut wrote = false;
         let mut top = i64::from(origin.y);
         for line in text.split('\n') {
-            if top >= height {
+            if top - outline_w >= height {
                 break;
             }
-            if top + glyph_h > 0 {
-                let mut left = i64::from(origin.x);
+            if top + glyph_h + outline_w > 0 {
+                let line_w = line_pixel_width(line, scale);
+                let mut left = line_origin_x(i64::from(origin.x), line_w, max_w, align);
                 for c in line.chars() {
-                    if left >= width {
+                    if left - outline_w >= width {
                         break;
                     }
-                    if left + glyph_w > 0 {
-                        wrote |= self.draw_glyph(glyph(c), left, top, scale, color);
+                    if left + glyph_w + outline_w > 0 {
+                        wrote |= self.draw_glyph_pass(glyph(c), left, top, scale, outline_w, color);
                     }
                     left += i64::from(ADVANCE) * scale;
                 }
@@ -226,13 +357,15 @@ impl Canvas {
         wrote
     }
 
-    /// Draws one glyph bitmap with its top-left corner at `(left, top)`.
-    fn draw_glyph(
+    /// Draws one glyph bitmap (either solid fill when `outline_w == 0`, or circular outline
+    /// dilation when `outline_w > 0`).
+    fn draw_glyph_pass(
         &mut self,
         rows: GlyphBitmap,
         left: i64,
         top: i64,
         scale: i64,
+        outline_w: i64,
         color: Color,
     ) -> bool {
         let mut wrote = false;
@@ -241,7 +374,25 @@ impl Canvas {
             for col in 0..GLYPH_WIDTH {
                 if bits & (1 << (GLYPH_WIDTH - 1 - col)) != 0 {
                     let px = left + i64::from(col) * scale;
-                    wrote |= self.fill_clipped_rect(px, py, px + scale, py + scale, color);
+                    if outline_w == 0 {
+                        wrote |= self.fill_clipped_rect(px, py, px + scale, py + scale, color);
+                    } else {
+                        let r2 = outline_w * outline_w;
+                        for dy in -outline_w..=outline_w {
+                            let rem = r2 - dy * dy;
+                            let mut max_dx = 0_i64;
+                            while (max_dx + 1) * (max_dx + 1) <= rem {
+                                max_dx += 1;
+                            }
+                            wrote |= self.fill_clipped_rect(
+                                px - max_dx,
+                                py + dy,
+                                px + scale + max_dx,
+                                py + scale + dy,
+                                color,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -259,8 +410,25 @@ impl Canvas {
         color: Color,
         font_size: u32,
     ) {
+        self.copy_rgba_with_text_preview_styled(
+            out,
+            origin,
+            text,
+            TextStyle::new(color, font_size),
+        );
+    }
+
+    /// Writes `self.as_rgba()` into `out` with `text` rasterized via [`Canvas::draw_text_styled`],
+    /// without mutating `self` or its dirty flag and reusing `out`'s buffer.
+    pub fn copy_rgba_with_text_preview_styled(
+        &self,
+        out: &mut Vec<u8>,
+        origin: Point,
+        text: &str,
+        style: TextStyle,
+    ) {
         self.copy_rgba_with_scratch(out, |preview| {
-            let _ = preview.draw_text(origin, text, color, font_size);
+            let _ = preview.draw_text_styled(origin, text, style);
         });
     }
 }
@@ -430,5 +598,50 @@ mod tests {
 
         canvas.copy_rgba_with_text_preview(&mut buf, Point::new(2, 3), "", Color::BLUE, 16);
         assert_eq!(buf.as_slice(), canvas.as_rgba());
+    }
+
+    #[test]
+    fn aligned_and_outlined_multiline_text_and_preview_match_commit() {
+        use super::{TextAlign, TextStyle, text_extent_styled};
+
+        let mut canvas = Canvas::new(48, 28, Color::WHITE).unwrap();
+        canvas.mark_clean();
+        let before = canvas.clone();
+
+        let style = TextStyle {
+            color: Color::RED,
+            font_size: 8,
+            align: TextAlign::Center,
+            outline_width: 2,
+            outline_color: Color::BLACK,
+        };
+        let (ext_w, ext_h) = text_extent_styled("I\nWWW", style);
+        let (base_w, base_h) = text_extent("I\nWWW", 8);
+        assert_eq!((ext_w, ext_h), (base_w + 4, base_h + 4));
+
+        let mut preview = Vec::new();
+        canvas.copy_rgba_with_text_preview_styled(&mut preview, Point::new(6, 4), "I\nWWW", style);
+        assert_eq!(canvas, before);
+        assert!(!canvas.is_dirty());
+
+        let mut committed = canvas.clone();
+        assert!(committed.draw_text_styled(Point::new(6, 4), "I\nWWW", style));
+        assert_eq!(preview.as_slice(), committed.as_rgba());
+
+        // Line 1 ("I", width 5) centered under "WWW" (width 17) -> offset (17 - 5) / 2 = 6 -> x = 12.
+        // 'I' top row is 0b01110, so (13, 4) is foreground RED, and (13, 2) is outline BLACK.
+        assert_eq!(committed.get_pixel(13, 4), Some(Color::RED));
+        assert_eq!(committed.get_pixel(13, 2), Some(Color::BLACK));
+
+        // Right alignment: "I" (width 5) under "WWW" (width 17) -> offset 12 -> x = 18.
+        let mut right_canvas = Canvas::new(48, 28, Color::WHITE).unwrap();
+        let right_style = TextStyle {
+            align: TextAlign::Right,
+            outline_width: 0,
+            ..style
+        };
+        assert!(right_canvas.draw_text_styled(Point::new(6, 4), "I\nWWW", right_style));
+        assert_eq!(right_canvas.get_pixel(19, 4), Some(Color::RED));
+        assert_eq!(right_canvas.get_pixel(13, 4), Some(Color::WHITE));
     }
 }

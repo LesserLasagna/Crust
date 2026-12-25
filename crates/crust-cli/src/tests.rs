@@ -815,6 +815,74 @@ fn select_resize_and_paste_options_dispatch_live_routes() {
     assert_eq!(bad_code, 2);
 }
 
+#[test]
+fn draw_text_align_and_outline_headless_and_live() {
+    use crust_core::{Canvas, Color};
+
+    let target = Canvas::new(48, 28, Color::WHITE).unwrap();
+    let overlay = Canvas::new(1, 1, Color::WHITE).unwrap();
+    let (dir, target_path, _overlay) = create_place_fixtures("draw-text", &target, &overlay);
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run(
+        &[
+            "--file".to_owned(),
+            target_path.to_string_lossy().into_owned(),
+            "--json".to_owned(),
+            "draw".to_owned(),
+            "text".to_owned(),
+            "--x".to_owned(),
+            "6".to_owned(),
+            "--y".to_owned(),
+            "4".to_owned(),
+            "--text".to_owned(),
+            "I\nWWW".to_owned(),
+            "--scale".to_owned(),
+            "1".to_owned(),
+            "--color".to_owned(),
+            "#FF0000".to_owned(),
+            "--align".to_owned(),
+            "center".to_owned(),
+            "--outline-width".to_owned(),
+            "2".to_owned(),
+            "--outline-color".to_owned(),
+            "#000000".to_owned(),
+        ],
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    let updated = Canvas::load_png(&target_path).unwrap();
+    assert_eq!(updated.get_pixel(13, 4), Some(Color::RED));
+    assert_eq!(updated.get_pixel(13, 2), Some(Color::BLACK));
+
+    // Invalid --align and --outline-width 9 exit 2
+    for bad in [["--align", "justify"], ["--outline-width", "9"]] {
+        let mut o = Vec::new();
+        let mut e = Vec::new();
+        let c = run(
+            &[
+                "draw".to_owned(),
+                "text".to_owned(),
+                "--x".to_owned(),
+                "0".to_owned(),
+                "--y".to_owned(),
+                "0".to_owned(),
+                "--text".to_owned(),
+                "HI".to_owned(),
+                bad[0].to_owned(),
+                bad[1].to_owned(),
+            ],
+            &mut o,
+            &mut e,
+        );
+        assert_eq!(c, 2);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[cfg(unix)]
 mod discovery_trust {
     use std::fs;

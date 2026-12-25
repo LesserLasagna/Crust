@@ -350,12 +350,14 @@ fn execute_headless_draw(cmd: &Command, file: &Path) -> Result<CliOutput, Runtim
         }
         Command::DrawText(spec) => {
             let mut canvas = load_headless_canvas(file)?;
-            let _ = canvas.draw_text(
-                Point::new(spec.x, spec.y),
-                &spec.text,
-                spec.color.unwrap_or(Color::BLACK),
-                spec.scale.saturating_mul(8),
-            );
+            let style = crust_core::TextStyle {
+                color: spec.color.unwrap_or(Color::BLACK),
+                font_size: spec.scale.saturating_mul(8),
+                align: spec.align,
+                outline_width: spec.outline_width,
+                outline_color: spec.outline_color.unwrap_or(Color::BLACK),
+            };
+            let _ = canvas.draw_text_styled(Point::new(spec.x, spec.y), &spec.text, style);
             save_headless_canvas(&mut canvas, file)?;
             Ok(mutation_json(&canvas, file, "Placed text"))
         }

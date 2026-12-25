@@ -237,6 +237,18 @@ fn draw_tools() -> Vec<ToolSpec> {
                     prop_int("Bitmap scale factor (1..=16)", Some(1), Some(16)),
                 ),
                 ("color", color),
+                (
+                    "align",
+                    prop_enum("Horizontal alignment", &["left", "center", "right"]),
+                ),
+                (
+                    "outline_width",
+                    prop_int("Outline stroke width in pixels (0..=8)", Some(0), Some(8)),
+                ),
+                (
+                    "outline_color",
+                    prop_str("Outline hex color (#RRGGBB or #RRGGBBAA)"),
+                ),
             ])),
             required: &["x", "y", "text"],
         },
@@ -574,6 +586,18 @@ fn build_draw_argv(name: &str, map: &Map<String, Value>) -> Result<Vec<String>, 
             push_req_str(&mut argv, map, "text", "--text")?;
             push_opt_int(&mut argv, map, "scale", "--scale")?;
             push_opt_str(&mut argv, map, "color", "--color")?;
+            push_opt_str(&mut argv, map, "align", "--align")?;
+            if let Some(val) = map.get("outline_width") {
+                let w = val
+                    .as_i64()
+                    .filter(|v| (0..=8).contains(v))
+                    .ok_or_else(|| {
+                        "Field 'outline_width' must be an integer in 0..=8".to_owned()
+                    })?;
+                argv.push("--outline-width".to_owned());
+                argv.push(w.to_string());
+            }
+            push_opt_str(&mut argv, map, "outline_color", "--outline-color")?;
         }
         "draw_eyedropper" => {
             push_req_int(&mut argv, map, "x", "--x")?;

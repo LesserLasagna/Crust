@@ -277,3 +277,63 @@ fn modal_blocks_opening_text_entry_and_new_canvas_clears_draft() {
     assert!(state.text_entry.is_none());
     assert_eq!(state.canvas.width(), 10);
 }
+
+#[test]
+fn multiline_aligned_and_outlined_text_previews_and_commits_with_single_undo() {
+    use crust_core::{TextAlign, TextStyle};
+
+    let mut state = small_state(64, 48);
+    state.set_tool(Tool::Text);
+    state.set_primary_color(Color::WHITE);
+    let before = state.canvas.clone();
+
+    open_entry(&mut state, Point::new(4, 4), "HI\nW");
+    state.set_text_entry_color(Color::YELLOW);
+    state.set_text_entry_align(TextAlign::Center);
+    state.set_text_entry_outline_width(2);
+    state.set_text_entry_outline_color(Color::BLACK);
+
+    let style = TextStyle {
+        color: Color::YELLOW,
+        font_size: state.font_size,
+        align: TextAlign::Center,
+        outline_width: 2,
+        outline_color: Color::BLACK,
+    };
+    let mut expected_canvas = before.clone();
+    assert!(expected_canvas.draw_text_styled(Point::new(4, 4), "HI\nW", style));
+    assert_eq!(state.display_rgba(), expected_canvas.as_rgba());
+    assert!(!state.canvas.is_dirty());
+    assert!(!state.history.can_undo());
+
+    state.confirm_text_entry();
+    assert_eq!(state.canvas.as_rgba(), expected_canvas.as_rgba());
+    assert_eq!(state.history.undo_len(), 1);
+    assert!(state.undo());
+    assert_eq!(state.canvas, before);
+}
+
+#[test]
+fn dragging_inside_text_preview_repositions_origin_without_committing() {
+    let mut state = small_state(64, 48);
+    state.set_tool(Tool::Text);
+    open_entry(&mut state, Point::new(4, 4), "HI");
+
+    // Drag inside the preview bounding box from (5, 5) to (12, 10) -> delta (+7, +5).
+    state.begin_stroke(Point::new(5, 5), PointerButton::Primary);
+    state.continue_stroke(Point::new(12, 10));
+    state.end_stroke();
+
+    let entry = state.text_entry.as_ref().expect("entry remains open");
+    assert_eq!(entry.origin, Point::new(11, 9));
+    assert!(!state.canvas.is_dirty());
+    assert!(!state.history.can_undo());
+
+    // Clicking outside commits at (11, 9) and opens a new entry.
+    state.begin_stroke(Point::new(50, 40), PointerButton::Primary);
+    assert_eq!(state.history.undo_len(), 1);
+    assert_eq!(
+        state.text_entry.as_ref().unwrap().origin,
+        Point::new(50, 40)
+    );
+}

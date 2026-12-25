@@ -1,6 +1,9 @@
 //! Text tool placement, live preview, and commit on [`PaintAppState`].
 
-use crust_core::{GLYPH_HEIGHT, GLYPH_WIDTH, Point, font_scale, normalize_font_size, text_extent};
+use crust_core::{
+    Color, GLYPH_HEIGHT, GLYPH_WIDTH, MAX_OUTLINE_WIDTH, Point, TextAlign, TextStyle, font_scale,
+    normalize_font_size, text_extent_styled,
+};
 
 use super::{ActiveModal, PaintAppState, PointerButton};
 
@@ -17,6 +20,28 @@ pub(crate) struct TextEntry {
     pub(crate) origin: Point,
     /// Text typed so far (previewed live, rasterized on commit).
     pub(crate) text: String,
+    /// Foreground text color.
+    pub(crate) color: Color,
+    /// Multi-line horizontal alignment.
+    pub(crate) align: TextAlign,
+    /// Outline thickness in pixels (`0..=MAX_OUTLINE_WIDTH`).
+    pub(crate) outline_width: u32,
+    /// Outline stroke color when `outline_width > 0`.
+    pub(crate) outline_color: Color,
+}
+
+impl TextEntry {
+    /// Returns the [`TextStyle`] for this entry at `font_size`.
+    #[must_use]
+    pub(crate) fn style(&self, font_size: u32) -> TextStyle {
+        TextStyle {
+            color: self.color,
+            font_size,
+            align: self.align,
+            outline_width: self.outline_width.min(MAX_OUTLINE_WIDTH),
+            outline_color: self.outline_color,
+        }
+    }
 }
 
 impl PaintAppState {
@@ -33,6 +58,10 @@ impl PaintAppState {
             id,
             origin: point,
             text: String::new(),
+            color: self.primary_color,
+            align: TextAlign::Left,
+            outline_width: 0,
+            outline_color: Color::BLACK,
         });
         self.texture_dirty = true;
         "Type text, then press Enter to place it".clone_into(&mut self.status_message);
@@ -44,6 +73,47 @@ impl PaintAppState {
             && entry.text != text
         {
             text.clone_into(&mut entry.text);
+            self.texture_dirty = true;
+        }
+    }
+
+    /// Sets the foreground color of the open text entry.
+    pub(crate) fn set_text_entry_color(&mut self, color: Color) {
+        if let Some(entry) = &mut self.text_entry
+            && entry.color != color
+        {
+            entry.color = color;
+            self.texture_dirty = true;
+        }
+    }
+
+    /// Sets the multi-line alignment of the open text entry.
+    pub(crate) fn set_text_entry_align(&mut self, align: TextAlign) {
+        if let Some(entry) = &mut self.text_entry
+            && entry.align != align
+        {
+            entry.align = align;
+            self.texture_dirty = true;
+        }
+    }
+
+    /// Sets the outline width (clamped to `0..=MAX_OUTLINE_WIDTH`) of the open text entry.
+    pub(crate) fn set_text_entry_outline_width(&mut self, width: u32) {
+        let clamped = width.min(MAX_OUTLINE_WIDTH);
+        if let Some(entry) = &mut self.text_entry
+            && entry.outline_width != clamped
+        {
+            entry.outline_width = clamped;
+            self.texture_dirty = true;
+        }
+    }
+
+    /// Sets the outline stroke color of the open text entry.
+    pub(crate) fn set_text_entry_outline_color(&mut self, color: Color) {
+        if let Some(entry) = &mut self.text_entry
+            && entry.outline_color != color
+        {
+            entry.outline_color = color;
             self.texture_dirty = true;
         }
     }
@@ -60,21 +130,28 @@ impl PaintAppState {
         }
     }
 
-    /// Rasterizes the open text entry in `primary_color` as a single undoable edit. Text that
-    /// writes no pixel (empty, blank, or off-canvas) closes the entry without touching the
-    /// canvas or history.
+    /// Returns `true` when `point` lies inside the open text entry placement box.
+    #[must_use]
+    pub(crate) fn text_entry_contains(&self, point: Point) -> bool {
+        let Some((x, y, width, height)) = self.text_entry_outline_rect() else {
+            return false;
+        };
+        let px = i64::from(point.x);
+        let py = i64::from(point.y);
+        px >= x && px < x + i64::from(width) && py >= y && py < y + i64::from(height)
+    }
+
+    /// Rasterizes the open text entry as a single undoable edit. Text that writes no pixel
+    /// (empty, blank, or off-canvas) closes the entry without touching the canvas or history.
     pub(crate) fn confirm_text_entry(&mut self) {
         let Some(entry) = self.text_entry.take() else {
             return;
         };
         self.texture_dirty = true;
+        let style = entry.style(self.font_size);
         let mut next = self.canvas.clone();
-        if next.draw_text(
-            entry.origin,
-            &entry.text,
-            self.primary_color,
-            self.font_size,
-        ) && next.as_rgba() != self.canvas.as_rgba()
+        if next.draw_text_styled(entry.origin, &entry.text, style)
+            && next.as_rgba() != self.canvas.as_rgba()
         {
             self.history.push_labeled(&self.canvas, "Text");
             self.canvas = next;
@@ -98,7 +175,7 @@ impl PaintAppState {
     pub(crate) fn text_entry_outline_rect(&self) -> Option<(i64, i64, u32, u32)> {
         let entry = self.text_entry.as_ref()?;
         let scale = font_scale(self.font_size);
-        let (width, height) = text_extent(&entry.text, self.font_size);
+        let (width, height) = text_extent_styled(&entry.text, entry.style(self.font_size));
         Some((
             i64::from(entry.origin.x),
             i64::from(entry.origin.y),

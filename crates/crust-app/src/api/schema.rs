@@ -117,6 +117,9 @@ pub(super) enum ApiCommand {
         text: String,
         scale: u32,
         color: Option<Color>,
+        align: crust_core::TextAlign,
+        outline_width: u32,
+        outline_color: Option<Color>,
     },
     DrawEyedropper {
         x: i32,
@@ -457,7 +460,19 @@ pub(super) fn parse_draw_fill(body: &[u8]) -> Result<ApiCommand, ApiError> {
 
 pub(super) fn parse_draw_text(body: &[u8]) -> Result<ApiCommand, ApiError> {
     let map = parse_required_object(body)?;
-    reject_unknown_fields(&map, &["x", "y", "text", "scale", "color"])?;
+    reject_unknown_fields(
+        &map,
+        &[
+            "x",
+            "y",
+            "text",
+            "scale",
+            "color",
+            "align",
+            "outline_width",
+            "outline_color",
+        ],
+    )?;
     let x = parse_i32_value(required_field(&map, "x")?, "x")?;
     let y = parse_i32_value(required_field(&map, "y")?, "y")?;
     let text = required_field(&map, "text")?
@@ -472,12 +487,33 @@ pub(super) fn parse_draw_text(body: &[u8]) -> Result<ApiCommand, ApiError> {
         Some(val) => parse_u32_range(val, "scale", 1, 16)?,
     };
     let color = parse_optional_color(&map, "color")?;
+    let align = match map.get("align") {
+        None => crust_core::TextAlign::Left,
+        Some(val) => match val.as_str() {
+            Some("left") => crust_core::TextAlign::Left,
+            Some("center") => crust_core::TextAlign::Center,
+            Some("right") => crust_core::TextAlign::Right,
+            _ => {
+                return Err(invalid_param(
+                    "'align' must be 'left', 'center', or 'right'",
+                ));
+            }
+        },
+    };
+    let outline_width = match map.get("outline_width") {
+        None => 0,
+        Some(val) => parse_u32_range(val, "outline_width", 0, crust_core::MAX_OUTLINE_WIDTH)?,
+    };
+    let outline_color = parse_optional_color(&map, "outline_color")?;
     Ok(ApiCommand::DrawText {
         x,
         y,
         text: text.to_owned(),
         scale,
         color,
+        align,
+        outline_width,
+        outline_color,
     })
 }
 
