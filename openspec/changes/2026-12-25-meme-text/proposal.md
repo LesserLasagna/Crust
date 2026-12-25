@@ -10,7 +10,7 @@ GitHub issue `#191` requests upgrading the Text tool (`T`) so meme captions are 
   - Add `TextAlign` (`Left`, `Center`, `Right`) and `TextStyle` (carrying `color`, `font_size`, `align`, `outline_width`, `outline_color`) in `crates/crust-core/src/text.rs` (re-exported from `crust_core`).
   - Add `Canvas::draw_text_styled(origin, text, style)` and `Canvas::copy_rgba_with_text_preview_styled(out, origin, text, style)` (plus `text_extent_styled` / `text_bounds_styled`), supporting multi-line alignment within the widest line's extent and optional outline/stroke (`outline_width` clamped safely, e.g. `0..=8` px, drawn around each glyph pixel before the foreground fill), while keeping `draw_text` and `copy_rgba_with_text_preview` backwards-compatible.
 - **`crust-cli`, `openapi/crust-api.yaml`, `crust-app/src/api/`, `crust-mcp` (`crust-cli`, `crust-api`, `crust-mcp`)**:
-  - Extend `crust-cli draw text` with optional `--align <left|center|right>`, `--outline-width <N>`, and `--outline-color <HEX>` (preserving `--text`, `--x`, `--y`, `--color`, `--font-size` defaults).
+  - Extend `crust-cli draw text` with optional `--align <left|center|right>`, `--outline-width <N>`, and `--outline-color <HEX>` (preserving `--text`, `--x`, `--y`, `--color`, `--size` defaults).
   - Extend `POST /v1/draw/text` in `openapi/crust-api.yaml` and `crates/crust-app/src/api/` with optional `align` (`"left" | "center" | "right"`), `outline_width` (`0..=8`), and `outline_color` (`Color`).
   - Extend `crust-mcp` `draw_text` tool with optional `align`, `outline_width`, and `outline_color`, delegating strictly via `crust-cli draw text --json`.
 - **`crust-app` Desktop GUI & WebAssembly (`paint-ui`)**:

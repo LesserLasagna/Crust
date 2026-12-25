@@ -10,7 +10,12 @@
 - WHEN `T` is pressed and the canvas receives a primary click
 - THEN `Tool::Text` is active, the `Place Text` overlay shows a focused multi-line `Text:` field, `Font size:`, alignment, `Text color:`, outline width, and `Outline color:` controls, and the canvas stays clean
 
-#### Scenario: Typing, style controls, and preview drag update the live preview only
+#### Scenario: Typing updates the live preview only
+- GIVEN an open text entry at `origin`
+- WHEN text is typed or the font size changes
+- THEN `display_rgba()` equals the canvas with `draw_text(origin, text, primary_color, font_size)` applied while `canvas.is_dirty()` and `history.can_undo()` stay unchanged
+
+#### Scenario: Style controls and preview drag update the live preview only
 - GIVEN an open text entry at `origin`
 - WHEN multi-line text (`Shift+Enter`) is typed, alignment or foreground/outline style changes, or the user drags inside the live preview bounds on the canvas
 - THEN `display_rgba()` equals `copy_rgba_with_text_preview_styled` at the updated `origin` and `TextStyle`, while `canvas.is_dirty()` and `history.can_undo()` stay unchanged

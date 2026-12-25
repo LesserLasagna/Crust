@@ -469,9 +469,12 @@ impl PaintApp {
                     return Some(command);
                 }
                 if !modifiers.command {
-                    if *key == CONFIRM_CHORD.key && !*repeat && !modifiers.shift {
+                    if *key == CONFIRM_CHORD.key
+                        && !*repeat
+                        && (!modifiers.shift || self.state.text_entry.is_none())
+                    {
                         // A held Enter that ran an Omni Bar command must not also commit,
-                        // and Shift+Enter is reserved for multiline text newlines.
+                        // and Shift+Enter is reserved for multiline newlines while a text draft is open.
                         return Some(ShortcutCommand::ConfirmSelection);
                     }
                     if *key == DECREASE_BRUSH_CHORD.key {

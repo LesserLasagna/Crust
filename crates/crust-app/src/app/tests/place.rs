@@ -393,3 +393,33 @@ fn idle_text_overlay_frames_preserve_low_alpha_foreground_and_outline_colors() {
     assert_eq!(entry.color, low_fg);
     assert_eq!(entry.outline_color, low_outline);
 }
+
+#[test]
+fn shift_enter_commits_floating_selection_when_no_text_draft_is_open() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    app.state.canvas = crust_core::Canvas::new(10, 10, Color::WHITE).unwrap();
+    let patch = crust_core::SelectionBuffer::from_rgba(2, 2, [0, 0, 255, 255].repeat(4)).unwrap();
+    app.state.place_pasted_patch(patch, None).unwrap();
+    assert!(app.state.text_entry.is_none());
+
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+    run_frame(
+        &ctx,
+        &mut app,
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+            ..Default::default()
+        },
+    );
+
+    assert!(app.state.selection.is_none());
+    assert_eq!(app.state.canvas.get_pixel(0, 0), Some(Color::BLUE));
+    assert_eq!(app.state.history.undo_len(), 1);
+}
