@@ -286,15 +286,19 @@ Each published release containing `crust-web-wasm.tar.gz` promotes through
 (mode-aware Workers Static Assets with `web/_headers`):
 
 1. **`deploy-staging`:** deploys `crust-web-staging` to
-   **`https://crust.lesserlasagna.com`** (`cf deploy --mode staging`) and
-   verifies HTTPS redirects, security headers, `application/wasm`, and
-   `/version.json`.
-2. **`e2e-staging`:** runs `scripts/e2e-wasm-smoke.mjs --url
-   https://crust.lesserlasagna.com` (edge headers, canvas mount, `/version.json`
-   match, interactive stroke/undo/redo/shortcut test plan, zero cookies, zero
-   console/page errors, zero non-origin requests). Any failure stops promotion
-   before production is touched.
-3. **`deploy-prod`:** promotes the same verified release tag to `crust-web` at
+   **`https://crust.lesserlasagna.com`** (`cf deploy --mode staging`), verifies
+   the authoritative commit SHA, HTTPS redirects, strict security headers,
+   `application/wasm`, and `/version.json`, and captures the archive SHA-256
+   digest plus resolved staging URL for promotion.
+2. **`e2e-staging`:** runs `scripts/e2e-wasm-smoke.mjs --url <staging-url>`
+   with exact `EXPECTED_RELEASE_TAG` and `EXPECTED_RELEASE_SHA` (edge headers,
+   canvas mount, `/version.json` match, interactive stroke/undo/redo/zoom/grid/
+   Omni Bar/timeline/fill/PNG download checks, zero cookies including
+   `Set-Cookie`/`HttpOnly`, zero console/page errors, zero non-origin requests
+   or popups/WebSockets). Any failure stops promotion before production is
+   touched.
+3. **`deploy-prod`:** promotes the exact staging-verified archive (enforcing
+   both `--expect-sha` and `--expect-archive-sha256`) to `crust-web` at
    **`https://crust.run`** (`cf deploy --mode production`) and runs post-deploy
    smoke checks.
 
@@ -315,10 +319,11 @@ Each published release containing `crust-web-wasm.tar.gz` promotes through
 - **Rollback & staging-only dispatch:** dispatch
   `.github/workflows/deploy-web.yml` with `target=staging` to test staging
   only, `target=promote` for full staging -> E2E -> prod promotion, or
-  `target=prod` with an earlier known-good release `tag` for emergency
-  production rollback (`allow_legacy_manifest=true` is restricted to
-  `target=prod` so E2E promotion cannot be bypassed). During initial cutover
-  from a single-Worker deployment, run `target=prod` once first to detach
+  `target=prod` with an **explicit** known-good release `tag` for emergency
+  production rollback (blank `tag` is rejected on `target=prod`, and
+  `allow_legacy_manifest=true` is restricted to `target=prod` so E2E promotion
+  cannot be bypassed). During initial cutover from a single-Worker deployment,
+  run `target=prod` once with the currently live `crust.run` tag to detach
   `crust.lesserlasagna.com` from `crust-web` before `crust-web-staging` attaches
   it (avoiding Cloudflare custom domain HTTP `409` / error `100116`). You can
   also inspect/roll back versions inside `web/` via

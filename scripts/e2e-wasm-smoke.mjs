@@ -12,13 +12,20 @@
 // Environment:
 //   E2E_BASE_URL           Optional live HTTPS origin (same as --url)
 //   EXPECTED_RELEASE_TAG   Optional exact tag expected in /version.json
-//   EXPECTED_RELEASE_SHA   Optional exact commit sha (or prefix) expected in /version.json
+//   EXPECTED_RELEASE_SHA   Optional exact full commit sha expected in /version.json
 //   E2E_TIMEOUT_MS         Optional navigation/canvas/interaction timeout (default: 30000)
 
 import fs from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
 import path from "node:path";
+import zlib from "node:zlib";
+
+import {
+  validateRedirect,
+  validateSecurityHeaders,
+  validateWasmMime,
+} from "./lib/web-edge-policy.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -33,7 +40,7 @@ Options:
 Environment:
   E2E_BASE_URL           Optional live HTTPS origin (same as --url)
   EXPECTED_RELEASE_TAG   Optional exact tag expected in /version.json
-  EXPECTED_RELEASE_SHA   Optional exact commit sha (or prefix) expected in /version.json
+  EXPECTED_RELEASE_SHA   Optional exact full commit sha expected in /version.json
   E2E_TIMEOUT_MS         Optional timeout in ms (default: 30000)`;
 
 function parseArgs(argv) {
@@ -112,6 +119,15 @@ const MIME_TYPES = {
   ".png": "image/png",
   ".svg": "image/svg+xml",
 };
+
+function isAllowedUrl(url, origin) {
+  return (
+    url.startsWith("data:") ||
+    url.startsWith("blob:") ||
+    url === origin ||
+    url.startsWith(`${origin}/`)
+  );
+}
 
 // Load HTTP security headers from the staged `_headers` file's `/*` rule block,
 // stripping only HTTPS-only directives incompatible with HTTP loopback serving:
@@ -238,11 +254,18 @@ function assertValidVersionManifest(manifest) {
       `/version.json tag mismatch: got '${manifest.tag}', expected '${expectedTag}'`,
     );
   }
-  if (expectedSha && !manifest.sha.startsWith(expectedSha) && manifest.sha !== expectedSha) {
+  if (expectedSha && manifest.sha !== expectedSha) {
     throw new Error(
       `/version.json sha mismatch: got '${manifest.sha}', expected '${expectedSha}'`,
     );
   }
+}
+
+function hasProbeSetCookie(headers) {
+  if (typeof headers.getSetCookie === "function") {
+    return headers.getSetCookie().length > 0;
+  }
+  return headers.has("set-cookie");
 }
 
 async function verifyLiveEdgeHeaders(origin) {
@@ -251,15 +274,10 @@ async function verifyLiveEdgeHeaders(origin) {
     redirect: "manual",
     signal: AbortSignal.timeout(timeoutMs),
   });
-  const location = redirectRes.headers.get("location") ?? "";
-  if (
-    (redirectRes.status !== 301 && redirectRes.status !== 308) ||
-    !location.toLowerCase().startsWith("https://")
-  ) {
-    throw new Error(
-      `Expected HTTP 301/308 redirect to https:// from ${httpOrigin}, got ${redirectRes.status} (location='${location}')`,
-    );
+  if (hasProbeSetCookie(redirectRes.headers)) {
+    throw new Error(`Unexpected Set-Cookie header on HTTP redirect probe (${httpOrigin})`);
   }
+  validateRedirect(redirectRes.status, redirectRes.headers.get("location"));
 
   const indexRes = await fetch(`${origin}/`, {
     signal: AbortSignal.timeout(timeoutMs),
@@ -267,54 +285,22 @@ async function verifyLiveEdgeHeaders(origin) {
   if (indexRes.status !== 200) {
     throw new Error(`GET ${origin}/ returned HTTP ${indexRes.status}`);
   }
-  const hsts = indexRes.headers.get("strict-transport-security") ?? "";
-  const csp = (indexRes.headers.get("content-security-policy") ?? "").toLowerCase();
-  const referrer = (indexRes.headers.get("referrer-policy") ?? "").toLowerCase();
-  const xcto = (indexRes.headers.get("x-content-type-options") ?? "").toLowerCase();
-  const coop = (indexRes.headers.get("cross-origin-opener-policy") ?? "").toLowerCase();
-  const corp = (indexRes.headers.get("cross-origin-resource-policy") ?? "").toLowerCase();
-  const perms = indexRes.headers.get("permissions-policy") ?? "";
-
-  if (!/max-age=\d+/i.test(hsts)) {
-    throw new Error(`Missing or invalid Strict-Transport-Security header: '${hsts}'`);
+  if (hasProbeSetCookie(indexRes.headers)) {
+    throw new Error(`Unexpected Set-Cookie header on index probe (${origin}/)`);
   }
-  for (const directive of [
-    "default-src 'self'",
-    "script-src 'self' 'wasm-unsafe-eval'",
-    "connect-src 'self'",
-    "frame-ancestors 'none'",
-    "upgrade-insecure-requests",
-  ]) {
-    if (!csp.includes(directive)) {
-      throw new Error(`Content-Security-Policy missing directive "${directive}": '${csp}'`);
-    }
-  }
-  if (!referrer.includes("no-referrer")) {
-    throw new Error(`Referrer-Policy must be no-referrer (got '${referrer}')`);
-  }
-  if (!xcto.includes("nosniff")) {
-    throw new Error(`X-Content-Type-Options must be nosniff (got '${xcto}')`);
-  }
-  if (!coop.includes("same-origin")) {
-    throw new Error(`Cross-Origin-Opener-Policy must be same-origin (got '${coop}')`);
-  }
-  if (!corp.includes("same-origin")) {
-    throw new Error(`Cross-Origin-Resource-Policy must be same-origin (got '${corp}')`);
-  }
-  if (!perms.trim()) {
-    throw new Error("Missing Permissions-Policy header");
-  }
+  validateSecurityHeaders(indexRes.headers);
 
   const wasmRes = await fetch(`${origin}/crust_app_bg.wasm`, {
     method: "HEAD",
     signal: AbortSignal.timeout(timeoutMs),
   });
-  const wasmType = (wasmRes.headers.get("content-type") ?? "").toLowerCase();
-  if (wasmRes.status !== 200 || !wasmType.startsWith("application/wasm")) {
-    throw new Error(
-      `Expected HTTP 200 application/wasm for /crust_app_bg.wasm, got ${wasmRes.status} (${wasmType})`,
-    );
+  if (wasmRes.status !== 200) {
+    throw new Error(`HEAD ${origin}/crust_app_bg.wasm returned HTTP ${wasmRes.status}`);
   }
+  if (hasProbeSetCookie(wasmRes.headers)) {
+    throw new Error(`Unexpected Set-Cookie header on WASM probe (${origin}/crust_app_bg.wasm)`);
+  }
+  validateWasmMime(wasmRes.headers.get("content-type"));
 }
 
 async function waitForTitle(page, expectedTitle) {
@@ -325,29 +311,134 @@ async function waitForTitle(page, expectedTitle) {
   );
 }
 
-async function waitFrames(page, count = 2) {
+async function waitTwoFrames(page) {
   await page.evaluate(
-    (n) =>
+    () =>
       new Promise((resolve) => {
-        let remaining = n;
-        function step() {
-          remaining -= 1;
-          if (remaining <= 0) {
-            resolve();
-          } else {
-            requestAnimationFrame(step);
-          }
-        }
-        requestAnimationFrame(step);
+        requestAnimationFrame(() => requestAnimationFrame(resolve));
       }),
-    count,
   );
 }
 
-async function runInteractiveTestPlan(page, context, box, versionJson, setCookieHeaders) {
+function assertBuffersDiffer(a, b, description) {
+  if (Buffer.compare(a, b) === 0) {
+    throw new Error(`Expected visible canvas change for: ${description}`);
+  }
+}
+
+function verifyExportedPngContainsDrawing(pngBytes) {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  if (pngBytes.length < 24 || !pngBytes.subarray(0, 8).equals(sig)) {
+    throw new Error("Downloaded file is not a valid PNG (bad signature)");
+  }
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  const idatChunks = [];
+  while (offset + 8 <= pngBytes.length) {
+    const length = pngBytes.readUInt32BE(offset);
+    const type = pngBytes.subarray(offset + 4, offset + 8).toString("ascii");
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + length;
+    if (dataEnd + 4 > pngBytes.length) {
+      throw new Error(`Truncated PNG chunk '${type}'`);
+    }
+    const chunkData = pngBytes.subarray(dataStart, dataEnd);
+    if (type === "IHDR") {
+      width = chunkData.readUInt32BE(0);
+      height = chunkData.readUInt32BE(4);
+      bitDepth = chunkData[8];
+      colorType = chunkData[9];
+    } else if (type === "IDAT") {
+      idatChunks.push(chunkData);
+    } else if (type === "IEND") {
+      break;
+    }
+    offset = dataEnd + 4;
+  }
+  if (width !== 800 || height !== 600 || bitDepth !== 8 || colorType !== 6) {
+    throw new Error(
+      `Unexpected exported PNG IHDR: ${width}x${height} bitDepth=${bitDepth} colorType=${colorType}`,
+    );
+  }
+  if (idatChunks.length === 0) {
+    throw new Error("Exported PNG contains no IDAT chunks");
+  }
+  const inflated = zlib.inflateSync(Buffer.concat(idatChunks));
+  const rowStride = 1 + width * 4;
+  if (inflated.length !== rowStride * height) {
+    throw new Error(
+      `Unexpected inflated PNG length: ${inflated.length} (expected ${rowStride * height})`,
+    );
+  }
+  // Undo scanline filters just enough to detect non-white drawn pixels cleanly.
+  const bpp = 4;
+  const prevRow = Buffer.alloc(width * bpp);
+  const currRow = Buffer.alloc(width * bpp);
+  let nonWhitePixels = 0;
+  for (let y = 0; y < height; y += 1) {
+    const filter = inflated[y * rowStride];
+    const src = y * rowStride + 1;
+    for (let x = 0; x < width * bpp; x += 1) {
+      const raw = inflated[src + x];
+      const left = x >= bpp ? currRow[x - bpp] : 0;
+      const up = prevRow[x];
+      const upLeft = x >= bpp ? prevRow[x - bpp] : 0;
+      if (filter === 0) {
+        currRow[x] = raw;
+      } else if (filter === 1) {
+        currRow[x] = (raw + left) & 0xff;
+      } else if (filter === 2) {
+        currRow[x] = (raw + up) & 0xff;
+      } else if (filter === 3) {
+        currRow[x] = (raw + ((left + up) >> 1)) & 0xff;
+      } else if (filter === 4) {
+        const p = left + up - upLeft;
+        const pa = Math.abs(p - left);
+        const pb = Math.abs(p - up);
+        const pc = Math.abs(p - upLeft);
+        const pr = pa <= pb && pa <= pc ? left : pb <= pc ? up : upLeft;
+        currRow[x] = (raw + pr) & 0xff;
+      } else {
+        throw new Error(`Unsupported PNG filter type ${filter}`);
+      }
+    }
+    for (let x = 0; x < width * bpp; x += 4) {
+      if (currRow[x] !== 255 || currRow[x + 1] !== 255 || currRow[x + 2] !== 255) {
+        nonWhitePixels += 1;
+      }
+    }
+    currRow.copy(prevRow);
+  }
+  if (nonWhitePixels === 0) {
+    throw new Error("Exported PNG is completely white; drawn stroke missing");
+  }
+  return nonWhitePixels;
+}
+
+async function runInteractiveTestPlan(page, box, versionJson) {
   const cleanTitle = `Untitled - Crust v${versionJson.version}`;
   const dirtyTitle = `Untitled* - Crust v${versionJson.version}`;
+  const savedTitle = `untitled.png - Crust v${versionJson.version}`;
 
+  const centerClip = {
+    x: box.x + 200,
+    y: box.y + 80,
+    width: Math.max(200, box.width - 300),
+    height: Math.max(200, box.height - 200),
+  };
+  const timelineClip = {
+    x: box.x,
+    y: Math.max(0, box.y + box.height - 104),
+    width: Math.min(360, box.width),
+    height: 68,
+  };
+
+  const cleanShot = await page.screenshot({ clip: centerClip });
+
+  // 1. Draw a Pencil stroke across the canvas center -> title becomes dirty and pixels change.
   const startX = box.x + box.width * 0.55;
   const startY = box.y + box.height * 0.45;
   await page.mouse.move(startX, startY);
@@ -355,48 +446,95 @@ async function runInteractiveTestPlan(page, context, box, versionJson, setCookie
   await page.mouse.move(startX + 60, startY + 20, { steps: 5 });
   await page.mouse.up();
   await waitForTitle(page, dirtyTitle);
+  await waitTwoFrames(page);
+  const drawnShot = await page.screenshot({ clip: centerClip });
+  assertBuffersDiffer(cleanShot, drawnShot, "Pencil stroke on canvas");
 
+  // 2. Undo (Ctrl+Z) and Redo (Ctrl+Y).
   await page.keyboard.press("Control+z");
   await waitForTitle(page, cleanTitle);
-
   await page.keyboard.press("Control+y");
   await waitForTitle(page, dirtyTitle);
+  await waitTwoFrames(page);
 
-  for (const chord of [
-    "Control+=",
-    "Control+0",
-    "Control+g",
-    "Control+g",
-    "Control+k",
-    "Escape",
-    "g",
-    "b",
-  ]) {
-    await page.keyboard.press(chord);
-    await waitFrames(page, 2);
+  // 3. Zoom in, verify canvas changes, toggle Pixel Grid on/off, reset zoom.
+  for (let i = 0; i < 5; i += 1) {
+    await page.keyboard.press("Control+=");
   }
+  await waitTwoFrames(page);
+  const zoomedShot = await page.screenshot({ clip: centerClip });
+  assertBuffersDiffer(drawnShot, zoomedShot, "Zoom In (Control+=)");
 
-  const finalTitle = await page.title();
-  if (finalTitle !== dirtyTitle) {
-    throw new Error(
-      `Title drifted after interactive shortcuts: got '${finalTitle}', expected '${dirtyTitle}'`,
-    );
-  }
+  await page.keyboard.press("Control+g");
+  await waitTwoFrames(page);
+  const gridOnShot = await page.screenshot({ clip: centerClip });
+  assertBuffersDiffer(zoomedShot, gridOnShot, "Pixel Grid ON (Control+g)");
 
-  const jsCookies = await page.evaluate(() => document.cookie);
-  if (jsCookies !== "") {
-    throw new Error(`Expected zero JS cookies for zero-knowledge privacy, got '${jsCookies}'`);
+  await page.keyboard.press("Control+g");
+  await waitTwoFrames(page);
+  const gridOffShot = await page.screenshot({ clip: centerClip });
+  assertBuffersDiffer(gridOnShot, gridOffShot, "Pixel Grid OFF (Control+g)");
+
+  await page.keyboard.press("Control+0");
+  await waitTwoFrames(page);
+
+  // 4. Omni Bar opens and collapses the History Timeline, then status-bar chip re-expands it.
+  const timelineExpandedShot = await page.screenshot({ clip: timelineClip });
+  const beforeOmniShot = await page.screenshot({ clip: centerClip });
+  await page.keyboard.press("Control+k");
+  await waitTwoFrames(page);
+  const omniOpenShot = await page.screenshot({ clip: centerClip });
+  assertBuffersDiffer(beforeOmniShot, omniOpenShot, "Omni Bar open (Control+k)");
+
+  await page.keyboard.type("History Timeline");
+  await page.keyboard.press("Enter");
+  await waitTwoFrames(page);
+  const timelineCollapsedShot = await page.screenshot({ clip: timelineClip });
+  assertBuffersDiffer(
+    timelineExpandedShot,
+    timelineCollapsedShot,
+    "History Timeline collapsed via Omni Bar",
+  );
+
+  // Click status bar Toggle History Timeline chip (bottom-right edge).
+  await page.mouse.click(box.x + box.width - 45, box.y + box.height - 16);
+  await waitTwoFrames(page);
+  const timelineReExpandedShot = await page.screenshot({ clip: timelineClip });
+  assertBuffersDiffer(
+    timelineCollapsedShot,
+    timelineReExpandedShot,
+    "History Timeline re-expanded via status bar chip",
+  );
+
+  // 5. Switch to Fill tool (`g`), fill, verify pixel change, undo, switch back to Pencil (`b`).
+  const beforeFillShot = await page.screenshot({ clip: centerClip });
+  await page.keyboard.press("g");
+  await page.mouse.click(startX - 40, startY + 40);
+  await waitTwoFrames(page);
+  const afterFillShot = await page.screenshot({ clip: centerClip });
+  assertBuffersDiffer(beforeFillShot, afterFillShot, "Fill tool (`g`) click");
+  await page.keyboard.press("Control+z");
+  await page.keyboard.press("b");
+  await waitTwoFrames(page);
+
+  // 6. Save via Ctrl+S -> Enter to trigger <a download> PNG export and verify drawn pixels.
+  await page.keyboard.press("Control+s");
+  await waitTwoFrames(page);
+  const [download] = await Promise.all([
+    page.waitForEvent("download", { timeout: Math.min(timeoutMs, 15000) }),
+    page.keyboard.press("Enter"),
+  ]);
+  if (download.suggestedFilename() !== "untitled.png") {
+    throw new Error(`Unexpected download filename: '${download.suggestedFilename()}'`);
   }
-  const browserCookies = await context.cookies();
-  if (browserCookies.length > 0) {
-    const names = browserCookies.map((c) => c.name).join(", ");
-    throw new Error(`Expected zero browser cookies (including HttpOnly), got: ${names}`);
+  const downloadPath = await download.path();
+  if (!downloadPath) {
+    throw new Error("Playwright did not save downloaded PNG to a readable path");
   }
-  if (setCookieHeaders.length > 0) {
-    throw new Error(
-      `Expected zero Set-Cookie response headers, got: ${setCookieHeaders.join("; ")}`,
-    );
-  }
+  const pngBytes = fs.readFileSync(downloadPath);
+  const nonWhitePixels = verifyExportedPngContainsDrawing(pngBytes);
+  await waitForTitle(page, savedTitle);
+  return nonWhitePixels;
 }
 
 async function main() {
@@ -441,40 +579,78 @@ async function main() {
     });
     const context = await browser.newContext({
       viewport: { width: 1280, height: 800 },
+      serviceWorkers: "block",
+      acceptDownloads: true,
     });
     const page = await context.newPage();
 
     const pageErrors = [];
     const consoleErrors = [];
     const outboundRequests = [];
-    const setCookieHeaders = [];
+    const setCookieUrls = [];
+    const unexpectedPopups = [];
+    const webSockets = [];
+    const pendingResponseChecks = [];
 
-    page.on("pageerror", (err) => {
-      pageErrors.push(err.message);
+    const watchPage = (targetPage) => {
+      targetPage.on("pageerror", (err) => {
+        pageErrors.push(err.message);
+      });
+      targetPage.on("console", (msg) => {
+        if (msg.type() === "error") {
+          consoleErrors.push(msg.text());
+        }
+      });
+      targetPage.on("websocket", (ws) => {
+        webSockets.push(ws.url());
+      });
+    };
+
+    watchPage(page);
+    context.on("page", (popup) => {
+      unexpectedPopups.push(popup.url());
+      watchPage(popup);
     });
-    page.on("console", (msg) => {
-      if (msg.type() === "error") {
-        consoleErrors.push(msg.text());
+    context.on("request", (req) => {
+      const url = req.url();
+      if (!isAllowedUrl(url, origin)) {
+        outboundRequests.push(url);
       }
     });
-    page.on("response", (res) => {
-      const value = res.headers()["set-cookie"];
-      if (value) {
-        setCookieHeaders.push(`${res.url()}: ${value}`);
-      }
+    context.on("response", (res) => {
+      const check = (async () => {
+        const headers = await res.headersArray();
+        for (const { name, value } of headers) {
+          const lower = name.toLowerCase();
+          if (lower === "set-cookie") {
+            setCookieUrls.push(res.url());
+          } else if (lower === "location" && res.status() >= 300 && res.status() < 400) {
+            try {
+              const target = new URL(value, res.url()).href;
+              if (!isAllowedUrl(target, origin)) {
+                outboundRequests.push(target);
+              }
+            } catch {
+              outboundRequests.push(value);
+            }
+          }
+        }
+      })().catch((err) => {
+        consoleErrors.push(`response header inspection failed: ${err.message}`);
+      });
+      pendingResponseChecks.push(check);
     });
-    await page.route("**/*", (route) => {
+    await context.route("**/*", (route) => {
       const url = route.request().url();
-      if (
-        url.startsWith("data:") ||
-        url.startsWith("blob:") ||
-        url.startsWith(`${origin}/`) ||
-        url === origin
-      ) {
+      if (isAllowedUrl(url, origin)) {
         return route.continue();
       }
       outboundRequests.push(url);
       return route.abort("blockedbyclient");
+    });
+
+    await page.addInitScript(() => {
+      delete window.showSaveFilePicker;
     });
 
     await page.goto(`${origin}/`, {
@@ -522,8 +698,28 @@ async function main() {
       );
     }
 
-    await runInteractiveTestPlan(page, context, box, versionJson, setCookieHeaders);
+    const nonWhitePixels = await runInteractiveTestPlan(page, box, versionJson);
+    await Promise.all(pendingResponseChecks);
 
+    const jsCookies = await page.evaluate(() => document.cookie);
+    if (jsCookies !== "") {
+      throw new Error("Expected zero JS cookies for zero-knowledge privacy");
+    }
+    const browserCookies = await context.cookies();
+    if (browserCookies.length > 0) {
+      throw new Error(`Expected zero browser cookies (found ${browserCookies.length})`);
+    }
+    if (setCookieUrls.length > 0) {
+      throw new Error(
+        `Unexpected Set-Cookie response header(s) on: ${[...new Set(setCookieUrls)].join(", ")}`,
+      );
+    }
+    if (unexpectedPopups.length > 0) {
+      throw new Error(`Unexpected popup page(s): ${unexpectedPopups.join(", ")}`);
+    }
+    if (webSockets.length > 0) {
+      throw new Error(`Unexpected WebSocket connection(s): ${webSockets.join(", ")}`);
+    }
     if (pageErrors.length > 0) {
       throw new Error(`Uncaught pageerror(s): ${pageErrors.join("; ")}`);
     }
@@ -532,12 +728,12 @@ async function main() {
     }
     if (outboundRequests.length > 0) {
       throw new Error(
-        `Unexpected outbound non-origin request(s): ${outboundRequests.join(", ")}`,
+        `Unexpected outbound non-origin request(s): ${[...new Set(outboundRequests)].join(", ")}`,
       );
     }
 
     console.log(
-      `e2e-wasm-smoke: OK (mode=${config.mode}, url=${origin}, tag=${versionJson.tag}, sha=${versionJson.sha}, canvas=${Math.round(box.width)}x${Math.round(box.height)}, plan=interactive)`,
+      `e2e-wasm-smoke: OK (mode=${config.mode}, url=${origin}, tag=${versionJson.tag}, sha=${versionJson.sha}, canvas=${Math.round(box.width)}x${Math.round(box.height)}, pngNonWhitePx=${nonWhitePixels}, plan=interactive)`,
     );
   } finally {
     if (browser) {

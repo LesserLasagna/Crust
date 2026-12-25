@@ -101,7 +101,9 @@ case "$url" in
           "content-security-policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' blob: data:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; upgrade-insecure-requests" \
           'referrer-policy: no-referrer' \
           'x-content-type-options: nosniff' \
-          'permissions-policy: camera=(), microphone=(), geolocation=()' \
+          'cross-origin-opener-policy: same-origin' \
+          'cross-origin-resource-policy: same-origin' \
+          'permissions-policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()' \
           '' >"$hdr_file"
       fi
     fi
@@ -460,9 +462,10 @@ fi
 [ ! -f "$bin/cf.count" ]
 printf 'ok: --env staging/prod mode selection and validation\n'
 
-# 18. scripts/e2e-wasm-smoke.mjs CLI validation (when node is available).
+# 18. scripts/e2e-wasm-smoke.mjs and scripts/lib/web-edge-policy.mjs checks (when node is available).
 if command -v node >/dev/null 2>&1; then
   node --check "$top/scripts/e2e-wasm-smoke.mjs"
+  node --check "$top/scripts/lib/web-edge-policy.mjs"
   node "$top/scripts/e2e-wasm-smoke.mjs" --help >/dev/null
   if node "$top/scripts/e2e-wasm-smoke.mjs" --url http://crust.lesserlasagna.com 2>/dev/null; then
     printf 'expected e2e-wasm-smoke.mjs to reject non-HTTPS --url\n' >&2
@@ -472,7 +475,110 @@ if command -v node >/dev/null 2>&1; then
     printf 'expected e2e-wasm-smoke.mjs to reject --url combined with BUNDLE_DIR\n' >&2
     exit 1
   fi
-  printf 'ok: e2e-wasm-smoke.mjs syntax and CLI validation\n'
+
+  # 19. --write-archive-sha256, --write-smoke-url, --expect-archive-sha256, and --expect-sha.
+  reset_stubs
+  archive_sha_out="$tmpdir/archive.sha256"
+  smoke_url_out="$tmpdir/smoke.url"
+  CLOUDFLARE_API_TOKEN=secret-token-value \
+    SMOKE_RETRY_DELAY=0 \
+    PATH="$bin:$PATH" \
+    "$top/scripts/deploy-web" --env staging --release v0.1.0-main.4.g6066433 \
+    --expect-sha 6066433 \
+    --write-archive-sha256 "$archive_sha_out" \
+    --write-smoke-url "$smoke_url_out"
+  pinned_digest=$(cat "$archive_sha_out")
+  [ "$(cat "$smoke_url_out")" = "https://crust.lesserlasagna.com" ]
+  [ -n "$pinned_digest" ]
+
+  # Matching archive digest and full SHA succeed on promotion.
+  reset_stubs
+  CLOUDFLARE_API_TOKEN=secret-token-value \
+    SMOKE_RETRY_DELAY=0 \
+    PATH="$bin:$PATH" \
+    "$top/scripts/deploy-web" --env prod --release v0.1.0-main.4.g6066433 \
+    --expect-sha 6066433 \
+    --expect-archive-sha256 "$pinned_digest"
+
+  # Prefix-only or wrong --expect-sha is rejected before calling cf.
+  reset_stubs
+  for bad_sha in 6066 0000000; do
+    if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
+      "$top/scripts/deploy-web" --env staging --release v0.1.0-main.4.g6066433 --expect-sha "$bad_sha" 2>/dev/null; then
+      printf 'expected rejection for mismatched/prefix --expect-sha: %s\n' "$bad_sha" >&2
+      exit 1
+    fi
+    [ ! -f "$bin/cf.count" ]
+  done
+
+  # Clobbered archive + matching updated SHA256SUMS is still rejected by --expect-archive-sha256.
+  reset_stubs
+  clobbered_bundle="$tmpdir/clobbered_bundle"
+  cp -R "$sample_bundle" "$clobbered_bundle"
+  printf 'export default async function init() { /* tampered */ }\n' >"$clobbered_bundle/crust_app.js"
+  tar -C "$clobbered_bundle" -czf "$bin/release_assets/crust-web-wasm.tar.gz" .
+  (cd "$bin/release_assets" && sha256sum crust-web-wasm.tar.gz >SHA256SUMS)
+  if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
+    "$top/scripts/deploy-web" --env prod --release v0.1.0-main.4.g6066433 \
+    --expect-archive-sha256 "$pinned_digest" 2>/dev/null; then
+    printf 'expected rejection when release archive digest differs from staging digest\n' >&2
+    exit 1
+  fi
+  [ ! -f "$bin/cf.count" ]
+  printf 'ok: archive digest pinning and exact commit SHA checks\n'
+
+  # 20. Strict edge policy validator rejects weakened headers, Set-Cookie, and application/wasmfoo.
+  node --input-type=module - "$top/scripts/lib/web-edge-policy.mjs" <<'NODE'
+import { pathToFileURL } from "node:url";
+
+const { validateRedirect, validateSecurityHeaders, validateWasmMime } = await import(
+  pathToFileURL(process.argv[2]).href
+);
+
+const validHeaders = {
+  "strict-transport-security": "max-age=15552000; includeSubDomains",
+  "content-security-policy":
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' blob: data:; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; upgrade-insecure-requests",
+  "referrer-policy": "no-referrer",
+  "x-content-type-options": "nosniff",
+  "cross-origin-opener-policy": "same-origin",
+  "cross-origin-resource-policy": "same-origin",
+  "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()",
+};
+
+validateRedirect(301, "https://crust.run/");
+validateSecurityHeaders(validHeaders);
+validateWasmMime("application/wasm");
+validateWasmMime("application/wasm; charset=utf-8");
+
+const mustFail = [
+  () => validateWasmMime("application/wasmfoo"),
+  () => validateSecurityHeaders({ ...validHeaders, "strict-transport-security": "max-age=0; includeSubDomains" }),
+  () => validateSecurityHeaders({ ...validHeaders, "cross-origin-opener-policy": "same-origin-allow-popups" }),
+  () => validateSecurityHeaders({ ...validHeaders, "set-cookie": "a=b" }),
+  () =>
+    validateSecurityHeaders({
+      ...validHeaders,
+      "content-security-policy": validHeaders["content-security-policy"].replace(
+        "connect-src 'self'",
+        "connect-src 'self' https://evil.example",
+      ),
+    }),
+  () => validateSecurityHeaders({ ...validHeaders, "permissions-policy": "camera=()" }),
+];
+for (const fn of mustFail) {
+  let threw = false;
+  try {
+    fn();
+  } catch {
+    threw = true;
+  }
+  if (!threw) {
+    throw new Error("Expected strict edge policy validator to reject weakened input");
+  }
+}
+NODE
+  printf 'ok: e2e-wasm-smoke.mjs syntax, CLI, and strict edge policy validation\n'
 fi
 
 printf 'test-deploy-web: all passed\n'

@@ -7,22 +7,27 @@
 #   scripts/deploy-web (--dir BUNDLE_DIR | --release TAG) [OPTIONS]
 #
 # Options:
-#   --dir DIR               Deploy prebuilt WebAssembly assets from DIR
-#   --release TAG           Download crust-web-wasm.tar.gz + SHA256SUMS for TAG
-#   --env ENV               Target environment: staging or prod (default prod)
-#   --tag LABEL             Version tag metadata forwarded to `cf deploy`
-#   --message TEXT          Version message metadata forwarded to `cf deploy`
-#   --smoke-url URL         Base URL for post-deploy checks (defaults per --env)
-#   --skip-smoke            Skip HTTP smoke verification after deploy
-#   --allow-unconfigured    Exit 0 with a notice when CLOUDFLARE_API_TOKEN is unset
-#   --allow-legacy-manifest Allow rollback to legacy archives without version.json
-#   --local-auth            Allow local `cf auth` credentials without CLOUDFLARE_API_TOKEN
-#   --dry-run               Pass --dry-run to `cf deploy` and skip smoke checks
-#   --help                  Show usage
+#   --dir DIR                       Deploy prebuilt WebAssembly assets from DIR
+#   --release TAG                   Download crust-web-wasm.tar.gz + SHA256SUMS for TAG
+#   --env ENV                       Target environment: staging or prod (default prod)
+#   --tag LABEL                     Version tag metadata forwarded to `cf deploy`
+#   --message TEXT                  Version message metadata forwarded to `cf deploy`
+#   --smoke-url URL                 Base URL for post-deploy checks (defaults per --env)
+#   --expect-sha SHA                Require exact full commit SHA match in version.json
+#   --expect-archive-sha256 HEX     Require exact downloaded archive SHA-256 digest
+#   --write-archive-sha256 PATH     Write verified archive SHA-256 digest to PATH
+#   --write-smoke-url PATH          Write resolved smoke URL to PATH
+#   --skip-smoke                    Skip HTTP smoke verification after deploy
+#   --allow-unconfigured            Exit 0 with a notice when CLOUDFLARE_API_TOKEN is unset
+#   --allow-legacy-manifest         Allow rollback to legacy archives without version.json
+#   --local-auth                    Allow local `cf auth` credentials without CLOUDFLARE_API_TOKEN
+#   --dry-run                       Pass --dry-run to `cf deploy` and skip smoke checks
+#   --help                          Show usage
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/.." && pwd)
+policy_script="$top/scripts/lib/web-edge-policy.mjs"
 
 die() {
   printf 'deploy-web: %s\n' "$*" >&2
@@ -46,6 +51,10 @@ smoke_url_explicit=0
 if [ -n "$smoke_url" ]; then
   smoke_url_explicit=1
 fi
+expect_sha=
+expect_archive_sha256=
+write_archive_sha256=
+write_smoke_url=
 skip_smoke=0
 allow_unconfigured=0
 allow_legacy_manifest=0
@@ -85,6 +94,26 @@ while [ "$#" -gt 0 ]; do
       smoke_url_explicit=1
       shift 2
       ;;
+    --expect-sha)
+      [ "$#" -ge 2 ] || die "--expect-sha requires a commit SHA"
+      expect_sha=$2
+      shift 2
+      ;;
+    --expect-archive-sha256)
+      [ "$#" -ge 2 ] || die "--expect-archive-sha256 requires a hex SHA-256 digest"
+      expect_archive_sha256=$2
+      shift 2
+      ;;
+    --write-archive-sha256)
+      [ "$#" -ge 2 ] || die "--write-archive-sha256 requires a file path"
+      write_archive_sha256=$2
+      shift 2
+      ;;
+    --write-smoke-url)
+      [ "$#" -ge 2 ] || die "--write-smoke-url requires a file path"
+      write_smoke_url=$2
+      shift 2
+      ;;
     --skip-smoke)
       skip_smoke=1
       shift
@@ -106,7 +135,7 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --help|-h)
-      sed -n '2,20p' "$0"
+      sed -n '2,25p' "$0"
       exit 0
       ;;
     *)
@@ -122,22 +151,35 @@ if [ -z "$bundle_dir" ] && [ -z "$release_tag" ]; then
   die "either --dir DIR or --release TAG is required"
 fi
 
+node_supports_ts() {
+  command -v node >/dev/null 2>&1 || return 1
+  local major minor
+  major=$(node -p 'Number(process.versions.node.split(".")[0])')
+  minor=$(node -p 'Number(process.versions.node.split(".")[1])')
+  [ "$major" -gt 22 ] || { [ "$major" -eq 22 ] && [ "$minor" -ge 18 ]; }
+}
+
 case "$deploy_env" in
   staging)
     cf_mode=staging
-    default_smoke_url=https://crust.lesserlasagna.com
+    fallback_smoke_url=https://crust.lesserlasagna.com
     ;;
   prod | production)
     deploy_env=prod
     cf_mode=production
-    default_smoke_url=https://crust.run
+    fallback_smoke_url=https://crust.run
     ;;
   *)
     die "unknown --env value: $deploy_env (expected staging or prod)"
     ;;
 esac
+
 if [ "$smoke_url_explicit" -eq 0 ]; then
-  smoke_url=$default_smoke_url
+  if node_supports_ts && [ -f "$policy_script" ]; then
+    smoke_url=$(node "$policy_script" --domain-for-mode "$top/web/cloudflare.config.ts" "$cf_mode")
+  else
+    smoke_url=$fallback_smoke_url
+  fi
 fi
 
 cf_bin=${CF_BIN:-cf}
@@ -150,6 +192,11 @@ case "$smoke_url" in
   https://*) ;;
   *) die "--smoke-url must use https:// (got: $smoke_url)" ;;
 esac
+
+if [ -n "$write_smoke_url" ]; then
+  mkdir -p "$(dirname "$write_smoke_url")"
+  printf '%s\n' "$smoke_url" >"$write_smoke_url"
+fi
 
 token=${CLOUDFLARE_API_TOKEN:-}
 account_id=${CLOUDFLARE_ACCOUNT_ID:-}
@@ -189,9 +236,21 @@ if [ -n "$release_tag" ]; then
   [ -s "$dl_dir/web.sha256" ] || die "SHA256SUMS does not contain crust-web-wasm.tar.gz"
   (cd "$dl_dir" && sha256sum -c web.sha256) || die "SHA-256 verification failed for crust-web-wasm.tar.gz"
 
+  actual_archive_sha256=$(sha256sum "$dl_dir/crust-web-wasm.tar.gz" | awk '{ print $1 }')
+  if [ -n "$expect_archive_sha256" ] && [ "$actual_archive_sha256" != "$expect_archive_sha256" ]; then
+    die "downloaded archive SHA-256 mismatch: got $actual_archive_sha256, expected $expect_archive_sha256"
+  fi
+  if [ -n "$write_archive_sha256" ]; then
+    mkdir -p "$(dirname "$write_archive_sha256")"
+    printf '%s\n' "$actual_archive_sha256" >"$write_archive_sha256"
+  fi
+
   tar -xzf "$dl_dir/crust-web-wasm.tar.gz" -C "$stage_bundle"
 else
   [ -d "$bundle_dir" ] || die "bundle directory not found: $bundle_dir"
+  if [ -n "$expect_archive_sha256" ]; then
+    die "--expect-archive-sha256 is only supported with --release"
+  fi
   cp -R "$bundle_dir"/. "$stage_bundle/"
 fi
 
@@ -220,25 +279,29 @@ fi
 validate_version_json() {
   local manifest=$1
   local expected_tag=${2:-}
+  local expected_sha=${3:-}
   [ -s "$manifest" ] || return 1
-  jq -se --arg expected "$expected_tag" '
+  jq -se --arg expected "$expected_tag" --arg expected_sha "$expected_sha" '
     length == 1 and (.[0] |
       type == "object"
       and (.tag | type == "string" and (gsub("^\\s+|\\s+$"; "") | length > 0))
       and (.version | type == "string" and (gsub("^\\s+|\\s+$"; "") | length > 0))
       and (.sha | type == "string" and (gsub("^\\s+|\\s+$"; "") | length > 0))
       and ($expected == "" or .tag == $expected)
+      and ($expected_sha == "" or .sha == $expected_sha)
     )
   ' "$manifest" >/dev/null 2>&1
 }
 
 if [ "$has_version_json" -eq 1 ]; then
-  if ! validate_version_json "$stage_bundle/version.json" "$release_tag"; then
-    if [ -n "$release_tag" ]; then
-      die "bundle version.json is missing required fields or tag does not match $release_tag"
+  if ! validate_version_json "$stage_bundle/version.json" "$release_tag" "$expect_sha"; then
+    if [ -n "$release_tag" ] || [ -n "$expect_sha" ]; then
+      die "bundle version.json is missing required fields or tag/sha does not match expected release metadata"
     fi
     die "bundle version.json must be a single JSON object with non-blank tag, version, and sha fields"
   fi
+elif [ -n "$expect_sha" ]; then
+  die "--expect-sha cannot be verified when bundle lacks version.json"
 fi
 
 inline_scripts=$(grep -ci '<script' "$stage_bundle/index.html" || true)
@@ -278,18 +341,7 @@ if [ "$dry_run" -eq 1 ] || [ "$skip_smoke" -eq 1 ]; then
   exit 0
 fi
 
-verify_security_headers() {
-  local headers_file=$1
-  grep -qiE '^strict-transport-security:.*max-age=' "$headers_file" || return 1
-  grep -qiE "^content-security-policy:.*default-src 'self'" "$headers_file" || return 1
-  grep -qiE "^content-security-policy:.*script-src 'self' 'wasm-unsafe-eval'" "$headers_file" || return 1
-  grep -qiE "^content-security-policy:.*connect-src 'self'" "$headers_file" || return 1
-  grep -qiE "^content-security-policy:.*frame-ancestors 'none'" "$headers_file" || return 1
-  grep -qiE "^content-security-policy:.*upgrade-insecure-requests" "$headers_file" || return 1
-  grep -qiE '^referrer-policy:[[:space:]]*no-referrer\b' "$headers_file" || return 1
-  grep -qiE '^x-content-type-options:[[:space:]]*nosniff\b' "$headers_file" || return 1
-  grep -qiE '^permissions-policy:' "$headers_file" || return 1
-}
+command -v node >/dev/null 2>&1 || die "node is required to validate edge security headers via $policy_script"
 
 http_url="http://${smoke_url#https://}"
 smoke_retries=${SMOKE_RETRIES:-5}
@@ -301,22 +353,19 @@ while :; do
   redirect_headers="$workdir/redirect.headers"
   wasm_headers="$workdir/wasm.headers"
   if "$curl_bin" -sS --max-time 15 -D "$redirect_headers" -o /dev/null "$http_url/" \
-    && grep -qiE '^HTTP/[0-9.]+[[:space:]]+30[18]\b' "$redirect_headers" \
-    && grep -qiE '^location:[[:space:]]*https://' "$redirect_headers" \
     && "$curl_bin" -fsS --max-time 15 -D "$index_headers" -o "$html_body" "$smoke_url/" \
     && grep -q 'id="crust-canvas"' "$html_body" \
-    && verify_security_headers "$index_headers" \
     && "$curl_bin" -fsS --max-time 15 -o "$workdir/boot.js" "$smoke_url/boot.js" \
     && [ -s "$workdir/boot.js" ] \
     && "$curl_bin" -fsS --max-time 15 -o "$workdir/crust_app.js" "$smoke_url/crust_app.js" \
     && [ -s "$workdir/crust_app.js" ] \
     && "$curl_bin" -fsS --max-time 15 -D "$wasm_headers" -o /dev/null "$smoke_url/crust_app_bg.wasm" \
-    && grep -qiE '^content-type:[[:space:]]*application/wasm\b' "$wasm_headers" \
+    && node "$policy_script" --check-headers "$redirect_headers" "$index_headers" "$wasm_headers" \
     && {
       [ "$has_version_json" -eq 0 ] \
         || {
           "$curl_bin" -fsS --max-time 15 -o "$workdir/version.json" "$smoke_url/version.json" \
-            && validate_version_json "$workdir/version.json" "$release_tag"
+            && validate_version_json "$workdir/version.json" "$release_tag" "$expect_sha"
         }
     }; then
     note "Verified live WebAssembly deployment ($deploy_env) at $smoke_url (${release_tag:-local bundle})."

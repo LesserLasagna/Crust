@@ -2,7 +2,7 @@
 # in three stages:
 #   1. deploy-staging: deploy to crust-web-staging (https://crust.lesserlasagna.com)
 #   2. e2e-staging:    run live Playwright E2E test plan against staging
-#   3. deploy-prod:    promote the same release tag to crust-web (https://crust.run)
+#   3. deploy-prod:    promote the exact staging-verified archive to crust-web (https://crust.run)
 # Callable from release.yml via workflow_call, when a release is published by a
 # human, or manually via workflow_dispatch (promote | staging | prod).
 # Pull requests touching deployment files run offline tests.
@@ -21,6 +21,8 @@ on:
       - scripts/deploy-web
       - scripts/test-deploy-web
       - scripts/e2e-wasm-smoke.mjs
+      - scripts/lib/web-edge-policy.mjs
+      - scripts/setup-playwright
       - .github/workflows/deploy-web.yml
       - .github/workflows/release.yml
   workflow_call:
@@ -29,10 +31,10 @@ on:
         description: Release tag to deploy
         required: true
         type: string
-      target:
-        description: Deployment target (promote, staging, or prod)
+      sha:
+        description: Authoritative release commit SHA
         required: false
-        default: promote
+        default: ""
         type: string
       allow_unconfigured:
         description: Skip cleanly when CLOUDFLARE_API_TOKEN is unset
@@ -40,7 +42,7 @@ on:
         default: false
         type: boolean
       allow_legacy_manifest:
-        description: Allow rollback to legacy release archives without version.json (target=prod only)
+        description: Allow rollback to legacy release archives without version.json (workflow_dispatch target=prod only)
         required: false
         default: false
         type: boolean
@@ -57,7 +59,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to deploy (defaults to latest release)
+        description: Release tag to deploy (required for target=prod; defaults to latest for promote/staging)
         required: false
         type: string
       target:
@@ -104,20 +106,22 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
-      - name: Run offline web deploy tests and E2E script check
-        run: |
-          node --check scripts/e2e-wasm-smoke.mjs
-          scripts/test-deploy-web
+      - name: Run offline web deploy tests
+        run: scripts/test-deploy-web
 
   deploy-staging:
     # Under workflow_call, github.event_name reflects the caller's trigger (e.g. push).
-    # Unknown target values intentionally enter this job and fail closed below.
-    if: github.event_name != 'pull_request' && inputs.target != 'prod'
+    # Only exact lowercase workflow_dispatch target='prod' skips staging; any other
+    # unexpected value enters this job and fails closed below.
+    if: github.event_name != 'pull_request' && !(github.event_name == 'workflow_dispatch' && inputs.target == 'prod')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       deployed: ${{ steps.deploy.outputs.deployed }}
       tag: ${{ steps.deploy.outputs.tag }}
+      sha: ${{ steps.deploy.outputs.sha }}
+      archive_sha256: ${{ steps.deploy.outputs.archive_sha256 }}
+      smoke_url: ${{ steps.deploy.outputs.smoke_url }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -132,6 +136,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_SHA: ${{ inputs.sha }}
           INPUT_TARGET: ${{ inputs.target }}
           ALLOW_UNCONFIGURED: ${{ inputs.allow_unconfigured }}
           ALLOW_LEGACY_MANIFEST: ${{ inputs.allow_legacy_manifest }}
@@ -140,14 +145,16 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          target=${INPUT_TARGET:-promote}
-          case "$target" in
-            promote | staging) ;;
-            *)
-              printf '::error::Invalid deploy target: %s (expected promote, staging, or prod)\n' "$target" >&2
-              exit 1
-              ;;
-          esac
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            target=${INPUT_TARGET:-promote}
+            case "$target" in
+              promote | staging) ;;
+              *)
+                printf '::error::Invalid deploy target: %s (expected exact promote, staging, or prod)\n' "$target" >&2
+                exit 1
+                ;;
+            esac
+          fi
           if [ "$ALLOW_LEGACY_MANIFEST" = "true" ]; then
             printf '::error::allow_legacy_manifest bypasses version.json E2E checks and is only permitted with target=prod.\n' >&2
             exit 1
@@ -156,21 +163,51 @@ jobs:
           if [ -z "$tag" ]; then
             tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
           fi
-          args=(--env staging --release "$tag")
+          sha=$INPUT_SHA
+          if [ -z "$sha" ]; then
+            ref_json=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}")
+            ref_type=$(printf '%s' "$ref_json" | jq -r '.object.type')
+            ref_sha=$(printf '%s' "$ref_json" | jq -r '.object.sha')
+            if [ "$ref_type" = "tag" ]; then
+              sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${ref_sha}" --jq '.object.sha')
+            else
+              sha=$ref_sha
+            fi
+          fi
+          if [ -z "$sha" ] || [ "$sha" = "null" ]; then
+            printf '::error::Unable to resolve authoritative commit SHA for release tag %s\n' "$tag" >&2
+            exit 1
+          fi
+          archive_sha_file=$(mktemp)
+          smoke_url_file=$(mktemp)
+          trap 'rm -f "$archive_sha_file" "$smoke_url_file"' EXIT
+          args=(
+            --env staging
+            --release "$tag"
+            --expect-sha "$sha"
+            --write-archive-sha256 "$archive_sha_file"
+            --write-smoke-url "$smoke_url_file"
+          )
           if [ "$EVENT_NAME" = "release" ] || [ "$ALLOW_UNCONFIGURED" = "true" ]; then
             args+=(--allow-unconfigured)
           fi
           scripts/deploy-web "${args[@]}"
-          printf 'tag=%s\n' "$tag" >>"$GITHUB_OUTPUT"
-          if [ -n "$CLOUDFLARE_API_TOKEN" ]; then
-            printf 'deployed=true\n' >>"$GITHUB_OUTPUT"
-          else
-            printf 'deployed=false\n' >>"$GITHUB_OUTPUT"
-          fi
+          smoke_url=$(cat "$smoke_url_file")
+          {
+            printf 'tag=%s\n' "$tag"
+            printf 'sha=%s\n' "$sha"
+            printf 'smoke_url=%s\n' "$smoke_url"
+            if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -s "$archive_sha_file" ]; then
+              printf 'archive_sha256=%s\n' "$(cat "$archive_sha_file")"
+              printf 'deployed=true\n'
+            else
+              printf 'deployed=false\n'
+            fi
+          } >>"$GITHUB_OUTPUT"
 
   e2e-staging:
     needs: deploy-staging
-    if: github.event_name != 'pull_request' && needs.deploy-staging.outputs.deployed == 'true' && inputs.target != 'prod'
+    if: github.event_name != 'pull_request' && needs.deploy-staging.outputs.deployed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -182,13 +219,14 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
+      - name: Install pinned Playwright and Chromium
+        run: scripts/setup-playwright
       - name: Run live Playwright E2E test plan on staging
         env:
           EXPECTED_RELEASE_TAG: ${{ needs.deploy-staging.outputs.tag }}
-        run: |
-          npm install --no-save playwright@1.52.0
-          npx playwright install --with-deps chromium
-          node scripts/e2e-wasm-smoke.mjs --url https://crust.lesserlasagna.com
+          EXPECTED_RELEASE_SHA: ${{ needs.deploy-staging.outputs.sha }}
+          STAGING_URL: ${{ needs.deploy-staging.outputs.smoke_url }}
+        run: node scripts/e2e-wasm-smoke.mjs --url "$STAGING_URL"
 
   deploy-prod:
     needs: [deploy-staging, e2e-staging]
@@ -197,9 +235,9 @@ jobs:
       && github.event_name != 'pull_request'
       && !cancelled()
       && (
-        inputs.target == 'prod'
+        (github.event_name == 'workflow_dispatch' && inputs.target == 'prod')
         || (
-          (inputs.target == '' || inputs.target == 'promote')
+          (github.event_name != 'workflow_dispatch' || inputs.target == 'promote')
           && needs.deploy-staging.result == 'success'
           && needs.deploy-staging.outputs.deployed == 'true'
           && needs.e2e-staging.result == 'success'
@@ -219,21 +257,56 @@ jobs:
       - name: Promote WebAssembly bundle to production
         env:
           EVENT_NAME: ${{ github.event_name }}
+          INPUT_TARGET: ${{ inputs.target }}
           INPUT_TAG: ${{ inputs.tag }}
           STAGING_TAG: ${{ needs.deploy-staging.outputs.tag }}
+          STAGING_SHA: ${{ needs.deploy-staging.outputs.sha }}
+          STAGING_ARCHIVE_SHA256: ${{ needs.deploy-staging.outputs.archive_sha256 }}
           ALLOW_UNCONFIGURED: ${{ inputs.allow_unconfigured }}
           ALLOW_LEGACY_MANIFEST: ${{ inputs.allow_legacy_manifest }}
           SMOKE_URL: ${{ inputs.smoke_url }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          tag=${STAGING_TAG:-${INPUT_TAG:-$RELEASE_TAG}}
-          if [ -z "$tag" ]; then
-            tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_TARGET" != "promote" ]; then
+            if [ "$INPUT_TARGET" != "prod" ]; then
+              printf '::error::Invalid production target casing/value: %s (expected exact prod)\n' "$INPUT_TARGET" >&2
+              exit 1
+            fi
+            if [ -z "$INPUT_TAG" ]; then
+              printf '::error::Direct target=prod dispatch requires an explicit release tag to avoid bypassing staging.\n' >&2
+              exit 1
+            fi
+            tag=$INPUT_TAG
+            args=(--env prod --release "$tag")
+            if [ "$ALLOW_LEGACY_MANIFEST" != "true" ]; then
+              ref_json=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}")
+              ref_type=$(printf '%s' "$ref_json" | jq -r '.object.type')
+              ref_sha=$(printf '%s' "$ref_json" | jq -r '.object.sha')
+              if [ "$ref_type" = "tag" ]; then
+                sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${ref_sha}" --jq '.object.sha')
+              else
+                sha=$ref_sha
+              fi
+              if [ -z "$sha" ] || [ "$sha" = "null" ]; then
+                printf '::error::Unable to resolve authoritative commit SHA for release tag %s\n' "$tag" >&2
+                exit 1
+              fi
+              args+=(--expect-sha "$sha")
+            fi
+          else
+            if [ -z "$STAGING_TAG" ] || [ -z "$STAGING_SHA" ] || [ -z "$STAGING_ARCHIVE_SHA256" ]; then
+              printf '::error::Missing staging promotion metadata (tag, sha, or archive_sha256).\n' >&2
+              exit 1
+            fi
+            args=(
+              --env prod
+              --release "$STAGING_TAG"
+              --expect-sha "$STAGING_SHA"
+              --expect-archive-sha256 "$STAGING_ARCHIVE_SHA256"
+            )
           fi
-          args=(--env prod --release "$tag")
           if [ -n "$SMOKE_URL" ]; then
             args+=(--smoke-url "$SMOKE_URL")
           fi

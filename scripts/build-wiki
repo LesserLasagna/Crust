@@ -226,7 +226,7 @@ Crust provides a focused classic Paint workspace with nearest-neighbor `0.25x` t
 ## Desktop vs Browser WebAssembly Workflows
 
 - **Desktop (`x11` / `wayland`):** Opens, imports/places, and saves PNG files directly via local filesystem paths (`OpenPath`, `PlaceImagePath`, `SaveAsPath`) and syncs clipboard PNG data with the OS clipboard.
-- **Browser (`https://crust.run`, alias `crust.lesserlasagna.com`):** Uses `showOpenFilePicker` (with `<input type="file" accept="image/png">` fallback) and canvas drag-and-drop for Open, `showOpenFilePicker` / `<input type="file" accept="image/png">` for Import / Place Image, `showSaveFilePicker` with a retained file handle (falling back to `<a download>` Blob download) for Save/Save As, normalized basename display, a `beforeunload` unsaved-changes guard, and OS image clipboard Copy/Cut/Paste via browser `paste` events and `navigator.clipboard.read()`/`write()` (`image/png` with bounded client-side validation and in-app fallback when denied or unavailable).
+- **Browser (`https://crust.run`; staging at `https://crust.lesserlasagna.com`):** Uses `showOpenFilePicker` (with `<input type="file" accept="image/png">` fallback) and canvas drag-and-drop for Open, `showOpenFilePicker` / `<input type="file" accept="image/png">` for Import / Place Image, `showSaveFilePicker` with a retained file handle (falling back to `<a download>` Blob download) for Save/Save As, normalized basename display, a `beforeunload` unsaved-changes guard, and OS image clipboard Copy/Cut/Paste via browser `paste` events and `navigator.clipboard.read()`/`write()` (`image/png` with bounded client-side validation and in-app fallback when denied or unavailable).
 EOF
 
 {
@@ -235,7 +235,7 @@ EOF
 
 ## Browser Web App (Zero Install)
 
-Open **[https://crust.run](https://crust.run)** (or alias [crust.lesserlasagna.com](https://crust.lesserlasagna.com)) in any WebAssembly + WebGL capable browser. Static assets deploy continuously from `main` releases via Cloudflare Workers Static Assets (`web/cloudflare.config.ts`).
+Open **[https://crust.run](https://crust.run)** in any WebAssembly + WebGL capable browser (staging previews deploy to `https://crust.lesserlasagna.com` before promotion after live E2E checks pass). Static assets deploy continuously from `main` releases via Cloudflare Workers Static Assets (`web/cloudflare.config.ts`).
 
 ## Linux Native Binaries (`crust`, `crust-cli`, `crust-mcp`)
 
@@ -279,7 +279,7 @@ EOF
 
 ## Browser Privacy & File Access
 
-- **Are my drawings uploaded to a server?** No. On `https://crust.run` (and `crust.lesserlasagna.com`), Crust executes 100% client-side inside WebAssembly. Response headers enforce HTTPS (`301`/`308`), HSTS, strict Content-Security-Policy (`connect-src 'self'`, zero inline `<script>`), `Referrer-Policy: no-referrer`, and `X-Content-Type-Options: nosniff`. There are zero server databases, KV/R2/D1 bindings, cookies, or `wasm32` analytics beacons.
+- **Are my drawings uploaded to a server?** No. On `https://crust.run` (and staging at `https://crust.lesserlasagna.com`), Crust executes 100% client-side inside WebAssembly. Response headers enforce HTTPS (`301`/`308`), HSTS, strict Content-Security-Policy (`connect-src 'self'`, zero inline `<script>`), `Referrer-Policy: no-referrer`, and `X-Content-Type-Options: nosniff`. There are zero server databases, KV/R2/D1 bindings, cookies, or `wasm32` analytics beacons.
 - **Why does Save prompt for a filename in Firefox or Safari?** Browsers without `window.showSaveFilePicker` use Blob `<a download>` downloads instead of writing back to the original file. Save prompts for a normalized `.png` filename only when the document is untitled; Save As always prompts.
 - **Clipboard image Copy/Cut/Paste on WebAssembly:** Crust bridges `Ctrl+C`/`Ctrl+X`/`Ctrl+V` and `Edit` menu actions to browser `paste` events and `navigator.clipboard.read()`/`write()` (`image/png`), decoding and validating images strictly client-side (`1..=16384`, `32 MiB` PNG, `64 MiB` RGBA8) with zero network calls. If clipboard permissions are denied or the API is unavailable, Copy/Cut still retain the in-app buffer (`LocalOnly`) and Paste falls back cleanly to the in-app clipboard.
 

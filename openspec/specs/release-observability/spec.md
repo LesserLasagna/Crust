@@ -94,17 +94,17 @@ Pushing to `main` SHALL run `.github/workflows/release.yml` as a fan-out/fan-in 
 - THEN `crust` (`-V`/`--version`, UI, Sentry `crust@<version>`), `crust-cli` (`-V`/`--version`, `version --json`), `crust-mcp` (`-V`/`--version`, MCP `initialize` `serverInfo`), and `version.json` all derive from the same release tag/version contract, while `rust-devcontainer` remains single-image with optional `profiles: [e2e]` Playwright sidecar in `.devcontainer/compose.yaml` mounting `/reports/wasm-dist` read-only
 
 ### Requirement: Continuous Deployment of WebAssembly Build to Cloudflare
-Publishing a release SHALL run `.github/workflows/deploy-web.yml` in three stages: `deploy-staging` (`crust-web-staging`, `https://crust.lesserlasagna.com`), `e2e-staging` (live Playwright test plan), and `deploy-prod` (`crust-web`, `https://crust.run`), using `scripts/deploy-web --env staging|prod` (`cf deploy --mode staging|production`), blocking production if staging E2E fails, and supporting `target` (`promote|staging|prod`) for staging-only runs or rollback.
+Publishing a release SHALL run `.github/workflows/deploy-web.yml` in three stages: `deploy-staging` (`crust-web-staging`, `https://crust.lesserlasagna.com`), `e2e-staging` (live Playwright test plan), and `deploy-prod` (`crust-web`, `https://crust.run`), pinning exact commit SHA and archive SHA-256 digest from staging to production, blocking production on staging failure, and exposing `workflow_dispatch` `target` (`promote|staging|prod`).
 
 #### Scenario: Staging deploys before live E2E test plan gates production promotion
 - GIVEN a published release containing `crust-web-wasm.tar.gz` and `SHA256SUMS` plus valid Cloudflare credentials
-- WHEN `.github/workflows/deploy-web.yml` runs with `target=promote`
-- THEN `deploy-staging` deploys to `crust-web-staging` (`https://crust.lesserlasagna.com`) and verifies headers and `/version.json`, `e2e-staging` runs `scripts/e2e-wasm-smoke.mjs --url https://crust.lesserlasagna.com`, and `deploy-prod` promotes the same release tag to `crust-web` (`https://crust.run`) only after `e2e-staging` succeeds (blocking `crust.run` on failure)
+- WHEN `.github/workflows/deploy-web.yml` runs promotion (`workflow_call` or `workflow_dispatch` `target=promote`)
+- THEN `deploy-staging` resolves the authoritative full commit SHA, deploys to `crust-web-staging` via `cf deploy --mode staging`, verifies strict headers, MIME, and `/version.json`, exports `smoke_url`, `sha`, and `archive_sha256`, `e2e-staging` runs `scripts/e2e-wasm-smoke.mjs --url <smoke_url>` with exact `EXPECTED_RELEASE_TAG` and `EXPECTED_RELEASE_SHA`, and `deploy-prod` promotes the exact digest-pinned archive to `crust-web` (`https://crust.run`) only after `e2e-staging` succeeds
 
 #### Scenario: Manual dispatch supports staging-only deploys and production rollback
 - GIVEN an operator dispatching `.github/workflows/deploy-web.yml`
-- WHEN `target=staging` or `target=prod` is selected with a release `tag`
-- THEN `target=staging` deploys and tests only `https://crust.lesserlasagna.com` without modifying `crust.run`, `target=prod` deploys the specified verified release tag directly to `https://crust.run` for emergency rollback or cutover, `allow_legacy_manifest=true` is rejected outside `target=prod`, and unknown `target` values fail closed
+- WHEN `target=staging` or `target=prod` is selected
+- THEN `target=staging` deploys and tests only `https://crust.lesserlasagna.com` without modifying `crust.run`, `target=prod` requires an explicit non-blank release `tag` (verifying its exact commit SHA unless `allow_legacy_manifest=true`) for emergency rollback or cutover, `allow_legacy_manifest=true` is rejected outside `target=prod`, and unknown or wrongly cased `target` values fail closed
 
 #### Scenario: Published release verifies checksums, deploys via cf, and passes smoke checks
 - GIVEN a published release containing `crust-web-wasm.tar.gz` and `SHA256SUMS` plus valid Cloudflare credentials
