@@ -204,3 +204,22 @@ fn full_canvas_placed_image_commits_on_surrounding_viewport_click_with_single_un
     assert_eq!(app.state.canvas.width(), 10);
     assert_eq!(app.state.canvas.height(), 10);
 }
+
+#[test]
+fn place_imported_canvas_rejects_oversized_dimensions_before_copying() {
+    let mut app = PaintApp::new();
+    app.state.canvas = crust_core::Canvas::new(10, 10, Color::WHITE).unwrap();
+    app.state.set_max_texture_side(Some(4096));
+
+    // 8192x2048 fits 64 MiB RGBA budget (64 MiB) but exceeds max_texture_side (4096).
+    let oversized = crust_core::Canvas::new(8192, 2048, Color::TRANSPARENT).unwrap();
+    let err = app
+        .state
+        .place_imported_canvas(&oversized, None)
+        .unwrap_err();
+    assert!(!err.is_empty());
+    assert_eq!(app.state.canvas.width(), 10);
+    assert_eq!(app.state.canvas.height(), 10);
+    assert!(app.state.selection.is_none());
+    assert!(!app.state.history.can_undo());
+}

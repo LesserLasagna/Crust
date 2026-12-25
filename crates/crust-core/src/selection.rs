@@ -95,6 +95,60 @@ impl SelectionRect {
     }
 }
 
+/// Projected canvas dimensions and clamped intersection bounds for placing a patch of
+/// `patch_w x patch_h` onto a canvas of `canvas_w x canvas_h` at `origin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacementGeometry {
+    /// Projected canvas width (`canvas_w.max(patch_w)`).
+    pub projected_width: u32,
+    /// Projected canvas height (`canvas_h.max(patch_h)`).
+    pub projected_height: u32,
+    /// Clamped intersection rectangle on the projected canvas.
+    pub bounds: SelectionRect,
+    /// Whether the projected dimensions exceed the current canvas dimensions.
+    pub needs_expand: bool,
+}
+
+/// Computes projected dimensions and clamped intersection bounds for placing a patch
+/// of size `patch_w x patch_h` at `origin` onto a canvas of size `canvas_w x canvas_h`.
+///
+/// # Errors
+/// Returns a descriptive error string if patch dimensions overflow `i32` coordinates or
+/// if the placed rectangle does not intersect the projected canvas.
+pub fn compute_placement_geometry(
+    canvas_w: u32,
+    canvas_h: u32,
+    patch_w: u32,
+    patch_h: u32,
+    origin: Point,
+) -> Result<PlacementGeometry, &'static str> {
+    let projected_width = canvas_w.max(patch_w);
+    let projected_height = canvas_h.max(patch_h);
+    let Ok(pw) = i32::try_from(patch_w) else {
+        return Err("image width overflows coordinate bounds");
+    };
+    let Ok(ph) = i32::try_from(patch_h) else {
+        return Err("image height overflows coordinate bounds");
+    };
+    let bounds = SelectionRect::from_points_clamped(
+        origin,
+        Point::new(
+            origin.x.saturating_add(pw.saturating_sub(1)),
+            origin.y.saturating_add(ph.saturating_sub(1)),
+        ),
+        projected_width,
+        projected_height,
+    )
+    .ok_or("selection does not intersect the canvas")?;
+    let needs_expand = patch_w > canvas_w || patch_h > canvas_h;
+    Ok(PlacementGeometry {
+        projected_width,
+        projected_height,
+        bounds,
+        needs_expand,
+    })
+}
+
 /// Detached tightly-packed RGBA8 pixel patch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionBuffer {
@@ -771,5 +825,19 @@ mod tests {
         .unwrap();
         assert!(canvas.composite_region(Point::new(0, 0), &patch));
         assert_eq!(canvas.get_pixel(0, 0), Some(Color::rgba(255, 255, 255, 16)));
+    }
+
+    #[test]
+    fn compute_placement_geometry_projects_and_rejects_off_canvas() {
+        let geom = super::compute_placement_geometry(4, 4, 8, 6, Point::new(0, 0)).unwrap();
+        assert_eq!((geom.projected_width, geom.projected_height), (8, 6));
+        assert!(geom.needs_expand);
+        assert_eq!(geom.bounds, SelectionRect::new(0, 0, 8, 6).unwrap());
+
+        let no_expand = super::compute_placement_geometry(8, 8, 4, 4, Point::new(2, 2)).unwrap();
+        assert!(!no_expand.needs_expand);
+        assert_eq!(no_expand.bounds, SelectionRect::new(2, 2, 4, 4).unwrap());
+
+        assert!(super::compute_placement_geometry(4, 4, 8, 8, Point::new(20, 20)).is_err());
     }
 }

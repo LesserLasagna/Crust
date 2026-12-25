@@ -261,13 +261,14 @@ fn web_place_picker_and_place_png_bytes_preserve_canvas_and_handle_errors() {
     assert!(state.canvas.set_pixel(0, 0, Color::RED));
     state.canvas.mark_clean();
 
-    // Queueing web place emits PlacePicker with current doc_gen without ConfirmUnsaved.
+    // Queueing web place emits PlacePicker with current doc_gen and seq without ConfirmUnsaved.
     let expected_gen = state.document_generation;
     state.queue_web_place();
     assert_eq!(
         state.take_web_intent(),
         Some(WebFileIntent::PlacePicker {
-            doc_gen: expected_gen
+            doc_gen: expected_gen,
+            seq: 1,
         })
     );
     assert_eq!(state.modal, ActiveModal::None);
@@ -322,10 +323,11 @@ fn web_place_preserves_pending_save_continuation_and_rejects_stale_doc_gen() {
     assert_eq!(
         state.take_web_intent(),
         Some(WebFileIntent::PlacePicker {
-            doc_gen: gen_before
+            doc_gen: gen_before,
+            seq: 1,
         })
     );
-    state.cancel_external_place_op(gen_before);
+    state.cancel_external_place_op(gen_before, 1);
     assert_eq!(state.pending_after_save, Some(PendingAction::NewCanvas));
 
     // Completing the in-flight save still opens NewCanvas.
@@ -334,7 +336,7 @@ fn web_place_preserves_pending_save_continuation_and_rejects_stale_doc_gen() {
     state.close_modal();
 
     // Delivering a stale PlacePicker completion after New/Open is ignored.
-    let mut overlay = Canvas::new(12, 10, Color::BLUE).unwrap();
+    let overlay = Canvas::new(12, 10, Color::BLUE).unwrap();
     let png_bytes = overlay.to_png_bytes().unwrap();
     let replacement = Canvas::new(6, 6, Color::WHITE)
         .unwrap()
@@ -344,16 +346,42 @@ fn web_place_preserves_pending_save_continuation_and_rejects_stale_doc_gen() {
         .open_png_bytes("replacement.png", &replacement)
         .unwrap();
     assert_ne!(state.document_generation, gen_before);
-    let _ = overlay.set_pixel(0, 0, Color::RED);
 
-    state.place_png_bytes_for_generation(gen_before, &png_bytes);
+    state.place_png_bytes_for_generation(gen_before, 1, &png_bytes);
     assert_eq!(state.canvas.width(), 6);
     assert_eq!(state.canvas.height(), 6);
     assert!(state.selection.is_none());
 
-    state.fail_external_place_op(gen_before, "stale error".to_owned());
+    state.fail_external_place_op(gen_before, 1, "stale error".to_owned());
     assert_ne!(state.status_message, "stale error");
+
+    // Two same-document placements completing in reverse order: newer wins, older is ignored.
     let current_gen = state.document_generation;
-    state.fail_external_place_op(current_gen, "current error".to_owned());
-    assert_eq!(state.status_message, "current error");
+    state.queue_web_place();
+    let Some(WebFileIntent::PlacePicker { seq: seq1, .. }) = state.take_web_intent() else {
+        panic!("expected PlacePicker seq1");
+    };
+    state.queue_web_place();
+    let Some(WebFileIntent::PlacePicker { seq: seq2, .. }) = state.take_web_intent() else {
+        panic!("expected PlacePicker seq2");
+    };
+    assert!(seq2 > seq1);
+
+    let newer_png = Canvas::new(8, 8, Color::GREEN)
+        .unwrap()
+        .to_png_bytes()
+        .unwrap();
+    state.place_png_bytes_for_generation(current_gen, seq2, &newer_png);
+    assert_eq!(state.canvas.width(), 8);
+    assert_eq!(state.canvas.height(), 8);
+    // Older seq1 arrives late and must be ignored without committing seq2 or replacing it.
+    state.place_png_bytes_for_generation(current_gen, seq1, &png_bytes);
+    assert_eq!(state.canvas.width(), 8);
+    assert_eq!(state.canvas.height(), 8);
+    assert!(!state.history.can_undo());
+    // One Escape removes the newer floating image and restores the 6x6 canvas.
+    state.cancel_selection_or_drag();
+    assert_eq!(state.canvas.width(), 6);
+    assert_eq!(state.canvas.height(), 6);
+    assert!(!state.history.can_undo());
 }

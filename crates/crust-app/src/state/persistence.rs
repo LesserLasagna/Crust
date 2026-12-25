@@ -27,6 +27,8 @@ pub(crate) enum WebFileIntent {
     PlacePicker {
         /// Document generation active when the picker was requested.
         doc_gen: u64,
+        /// Monotonic placement request sequence on that document.
+        seq: u64,
     },
     /// Write encoded PNG bytes back to the retained `FileSystemFileHandle`.
     SaveInPlace {
@@ -404,8 +406,8 @@ impl PaintAppState {
         self.place_imported_canvas(&loaded, None)
     }
 
-    /// Applies an asynchronous browser placement payload only if `doc_gen` still matches the
-    /// active document generation.
+    /// Applies an asynchronous browser placement payload only if `doc_gen` and `seq` still match
+    /// the active document generation and latest placement request.
     #[cfg_attr(
         all(not(target_arch = "wasm32"), not(test)),
         expect(
@@ -413,14 +415,15 @@ impl PaintAppState {
             reason = "generation-checked browser PNG placement is used on wasm32 and unit tests"
         )
     )]
-    pub(crate) fn place_png_bytes_for_generation(&mut self, doc_gen: u64, bytes: &[u8]) {
-        if doc_gen == self.document_generation {
+    pub(crate) fn place_png_bytes_for_generation(&mut self, doc_gen: u64, seq: u64, bytes: &[u8]) {
+        if doc_gen == self.document_generation && seq == self.active_place_seq {
             let _ = self.place_png_bytes(bytes);
         }
     }
 
-    /// Surfaces a browser placement picker error only if `doc_gen` still matches the active
-    /// document generation, without disturbing any unrelated guarded-save continuation.
+    /// Surfaces a browser placement picker error only if `doc_gen` and `seq` still match the
+    /// active document generation and latest placement request, without disturbing any unrelated
+    /// guarded-save continuation.
     #[cfg_attr(
         all(not(target_arch = "wasm32"), not(test)),
         expect(
@@ -428,8 +431,8 @@ impl PaintAppState {
             reason = "generation-checked browser placement error is used on wasm32 and unit tests"
         )
     )]
-    pub(crate) fn fail_external_place_op(&mut self, doc_gen: u64, msg: String) {
-        if doc_gen == self.document_generation {
+    pub(crate) fn fail_external_place_op(&mut self, doc_gen: u64, seq: u64, msg: String) {
+        if doc_gen == self.document_generation && seq == self.active_place_seq {
             self.status_message = msg;
         }
     }
@@ -443,8 +446,8 @@ impl PaintAppState {
             reason = "generation-checked browser placement cancel is used on wasm32 and unit tests"
         )
     )]
-    pub(crate) fn cancel_external_place_op(&mut self, doc_gen: u64) {
-        if doc_gen == self.document_generation {
+    pub(crate) fn cancel_external_place_op(&mut self, doc_gen: u64, seq: u64) {
+        if doc_gen == self.document_generation && seq == self.active_place_seq {
             "Cancelled".clone_into(&mut self.status_message);
         }
     }
@@ -580,8 +583,10 @@ impl PaintAppState {
     )]
     pub(crate) fn queue_web_place(&mut self) {
         self.cancel_drag_previews();
+        self.active_place_seq = self.active_place_seq.wrapping_add(1);
         self.pending_web_intent = Some(WebFileIntent::PlacePicker {
             doc_gen: self.document_generation,
+            seq: self.active_place_seq,
         });
     }
 

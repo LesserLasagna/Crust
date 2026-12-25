@@ -421,7 +421,11 @@ pub(crate) fn list_tools_json() -> Value {
     clippy::redundant_pub_crate,
     reason = "crate enforces rustc unreachable_pub"
 )]
-pub(crate) fn tool_call_to_argv(name: &str, args: &Value) -> Result<Vec<String>, String> {
+pub(crate) fn tool_call_to_argv_with_target(
+    name: &str,
+    args: &Value,
+    has_default_file: bool,
+) -> Result<Vec<String>, String> {
     let obj = match args {
         Value::Null => None,
         Value::Object(map) => Some(map),
@@ -431,7 +435,7 @@ pub(crate) fn tool_call_to_argv(name: &str, args: &Value) -> Result<Vec<String>,
     let mut cli_args = match name {
         "health" | "state_get" | "crust_get_meta" | "crust_check_updates" => build_meta_argv(name),
         "canvas_new" | "canvas_open" | "canvas_place" | "canvas_save" | "canvas_resize"
-        | "canvas_clear" | "canvas_png" => build_canvas_argv(name, &map)?,
+        | "canvas_clear" | "canvas_png" => build_canvas_argv(name, &map, has_default_file)?,
         "draw_stroke" | "draw_shape" | "draw_fill" | "draw_text" | "draw_eyedropper" => {
             build_draw_argv(name, &map)?
         }
@@ -459,7 +463,11 @@ fn build_meta_argv(name: &str) -> Vec<String> {
     }
 }
 
-fn build_canvas_argv(name: &str, map: &Map<String, Value>) -> Result<Vec<String>, String> {
+fn build_canvas_argv(
+    name: &str,
+    map: &Map<String, Value>,
+    has_default_file: bool,
+) -> Result<Vec<String>, String> {
     let sub = name.strip_prefix("canvas_").unwrap_or(name);
     let mut argv = vec!["canvas".to_owned(), sub.to_owned()];
     match name {
@@ -481,9 +489,9 @@ fn build_canvas_argv(name: &str, map: &Map<String, Value>) -> Result<Vec<String>
                     .ok_or_else(|| "Field 'commit' must be a boolean".to_owned())?;
                 if commit {
                     argv.push("--commit".to_owned());
-                } else if map.contains_key("file") {
+                } else if map.contains_key("file") || has_default_file {
                     return Err(
-                        "Cannot use commit=false with 'file' (headless placement always saves immediately)"
+                        "Cannot use commit=false in headless/--file mode (headless placement always saves immediately)"
                             .to_owned(),
                     );
                 }

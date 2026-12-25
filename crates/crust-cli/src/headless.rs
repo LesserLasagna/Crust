@@ -216,25 +216,17 @@ fn execute_headless_canvas_place(
         .copy_region(full)
         .ok_or_else(|| RuntimeError("Placed image exceeds buffer limits".to_owned()))?;
     let origin = at.unwrap_or_else(|| Point::new(0, 0));
-    let projected_w = canvas.width().max(region.width());
-    let projected_h = canvas.height().max(region.height());
-    let pw = i32::try_from(region.width())
-        .map_err(|_| RuntimeError("Placed image width overflows coordinates".to_owned()))?;
-    let ph = i32::try_from(region.height())
-        .map_err(|_| RuntimeError("Placed image height overflows coordinates".to_owned()))?;
-    let _bounds = crust_core::SelectionRect::from_points_clamped(
+    let geom = crust_core::compute_placement_geometry(
+        canvas.width(),
+        canvas.height(),
+        region.width(),
+        region.height(),
         origin,
-        Point::new(
-            origin.x.saturating_add(pw.saturating_sub(1)),
-            origin.y.saturating_add(ph.saturating_sub(1)),
-        ),
-        projected_w,
-        projected_h,
     )
-    .ok_or_else(|| RuntimeError("Placed image does not intersect the canvas".to_owned()))?;
-    if projected_w > canvas.width() || projected_h > canvas.height() {
+    .map_err(|msg| RuntimeError(format!("Placed {msg}")))?;
+    if geom.needs_expand {
         canvas
-            .resize(projected_w, projected_h, Color::WHITE)
+            .resize(geom.projected_width, geom.projected_height, Color::WHITE)
             .map_err(|err| RuntimeError(err.to_string()))?;
     }
     let _ = canvas.composite_region(origin, &region);

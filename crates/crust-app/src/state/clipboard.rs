@@ -11,6 +11,12 @@ use crate::clipboard::{ImageClipboard, validate_canvas_budget};
 pub(super) const PASTE_ACTION: &str = "Paste";
 pub(super) const PLACE_ACTION: &str = "Place Image";
 
+#[derive(Clone, Copy)]
+struct PlacementTarget {
+    origin: Point,
+    geom: crust_core::PlacementGeometry,
+}
+
 impl PaintAppState {
     /// Installs the system clipboard backend (called for desktop runs and clipboard tests).
     pub(crate) fn set_clipboard_backend(&mut self, backend: Box<dyn ImageClipboard>) {
@@ -88,9 +94,10 @@ impl PaintAppState {
         patch: SelectionBuffer,
         at: Option<Point>,
     ) -> Result<(), String> {
+        let target = self.preflight_placement(patch.width(), patch.height(), at, "Paste")?;
         self.place_floating_patch(
             patch,
-            at,
+            target,
             PASTE_ACTION,
             false,
             "Pasted selection".to_owned(),
@@ -113,6 +120,7 @@ impl PaintAppState {
     ) -> Result<(), String> {
         let img_w = imported.width();
         let img_h = imported.height();
+        let target = self.preflight_placement(img_w, img_h, at, "Place image")?;
         let max_x = i32::try_from(img_w.saturating_sub(1))
             .map_err(|_| "Place image width overflows coordinate bounds".to_owned())?;
         let max_y = i32::try_from(img_h.saturating_sub(1))
@@ -129,7 +137,7 @@ impl PaintAppState {
             .ok_or_else(|| "Place image failed: unable to copy imported pixels".to_owned())?;
         self.place_floating_patch(
             patch,
-            at,
+            target,
             PLACE_ACTION,
             true,
             format!("Placed {img_w}x{img_h} image"),
@@ -137,53 +145,56 @@ impl PaintAppState {
         )
     }
 
+    fn preflight_placement(
+        &mut self,
+        patch_w: u32,
+        patch_h: u32,
+        at: Option<Point>,
+        verb: &str,
+    ) -> Result<PlacementTarget, String> {
+        let origin = at.unwrap_or_else(|| Point::new(0, 0));
+        let geom = crust_core::compute_placement_geometry(
+            self.canvas.width(),
+            self.canvas.height(),
+            patch_w,
+            patch_h,
+            origin,
+        )
+        .map_err(|msg| format!("{verb} {msg}"))?;
+
+        if let Err(msg) = validate_canvas_budget(
+            geom.projected_width,
+            geom.projected_height,
+            self.max_texture_side,
+        ) {
+            msg.clone_into(&mut self.status_message);
+            return Err(msg.to_owned());
+        }
+
+        Ok(PlacementTarget { origin, geom })
+    }
+
     fn place_floating_patch(
         &mut self,
         patch: SelectionBuffer,
-        at: Option<Point>,
+        target: PlacementTarget,
         action: &'static str,
         composite_alpha: bool,
         status: String,
         verb: &str,
     ) -> Result<(), String> {
-        let origin = at.unwrap_or_else(|| Point::new(0, 0));
-
-        let projected_w = self.canvas.width().max(patch.width());
-        let projected_h = self.canvas.height().max(patch.height());
-        if let Err(msg) = validate_canvas_budget(projected_w, projected_h, self.max_texture_side) {
-            msg.clone_into(&mut self.status_message);
-            return Err(msg.to_owned());
-        }
-
-        let Ok(pw) = i32::try_from(patch.width()) else {
-            return Err(format!("{verb} image width overflows coordinate bounds"));
-        };
-        let Ok(ph) = i32::try_from(patch.height()) else {
-            return Err(format!("{verb} image height overflows coordinate bounds"));
-        };
-        let bounds = SelectionRect::from_points_clamped(
-            origin,
-            Point::new(
-                origin.x.saturating_add(pw.saturating_sub(1)),
-                origin.y.saturating_add(ph.saturating_sub(1)),
-            ),
-            projected_w,
-            projected_h,
-        )
-        .ok_or_else(|| format!("{verb} selection does not intersect the canvas"))?;
-
+        let PlacementTarget { origin, geom } = target;
         self.confirm_text_entry();
         self.cancel_stroke();
         self.commit_floating_selection();
 
-        let needs_expand =
-            patch.width() > self.canvas.width() || patch.height() > self.canvas.height();
-        let origin_snapshot = if needs_expand {
+        let origin_snapshot = if geom.needs_expand {
             let before = self.canvas.clone();
-            if let Err(err) = self
-                .canvas
-                .resize(projected_w, projected_h, self.secondary_color)
-            {
+            if let Err(err) = self.canvas.resize(
+                geom.projected_width,
+                geom.projected_height,
+                self.secondary_color,
+            ) {
                 let msg = format!("{verb} failed: {err}");
                 self.status_message.clone_from(&msg);
                 return Err(msg);
@@ -195,7 +206,7 @@ impl PaintAppState {
 
         self.tool = Tool::Select;
         self.selection = Some(ActiveSelection {
-            bounds,
+            bounds: geom.bounds,
             floating: Some(FloatingSelection {
                 origin_snapshot,
                 patch,

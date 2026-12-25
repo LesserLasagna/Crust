@@ -592,3 +592,37 @@ fn canvas_place_tool_delegates_to_crust_cli() {
     assert_eq!(out[1]["error"]["code"], -32602);
     assert_eq!(out[2]["error"]["code"], -32602);
 }
+
+#[test]
+fn canvas_place_rejects_commit_false_with_default_file_without_modifying_target() {
+    let dir = next_temp_dir("place-default-file");
+    let target = dir.join("default.png");
+    fs::write(&target, b"untouched-png-bytes").unwrap();
+
+    let ok_bin = copy_exec_script(&dir, "cli-touch", "#!/bin/sh\necho OVERWRITTEN\n");
+    let runner = SubprocessRunner::new(CliConfig {
+        cli_bin: ok_bin,
+        default_file: Some(target.to_string_lossy().into_owned()),
+        ..CliConfig::default()
+    });
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "canvas_place",
+            "arguments": {
+                "path": "sticker.png",
+                "commit": false
+            }
+        }
+    });
+    let input = format!("{req}\n");
+    let mut output = Vec::new();
+    serve_io(Cursor::new(input.as_bytes()), &mut output, &runner).unwrap();
+    let resp: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(resp["error"]["code"], -32602);
+    assert_eq!(fs::read(&target).unwrap(), b"untouched-png-bytes");
+
+    let _ = fs::remove_dir_all(&dir);
+}

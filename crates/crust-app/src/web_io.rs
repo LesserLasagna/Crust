@@ -58,7 +58,7 @@ function errorMessage(err) {
   return String(err || "Browser file operation failed");
 }
 
-function openWithInputElement() {
+function openWithInputElement(enforceMaxBytes) {
   return new Promise((resolve) => {
     if (typeof document === "undefined") {
       resolve({ kind: 2, error: "browser document is unavailable" });
@@ -96,7 +96,7 @@ function openWithInputElement() {
           finish({ kind: 1 });
           return;
         }
-        finish(await readBoundedPngFile(file));
+        finish(await readBoundedPngFile(file, enforceMaxBytes));
       } catch (err) {
         finish({ kind: 2, error: errorMessage(err) });
       }
@@ -111,8 +111,8 @@ function openWithInputElement() {
 
 const MAX_PNG_FILE_BYTES = 64 * 1024 * 1024;
 
-async function readBoundedPngFile(file) {
-  if (typeof file.size === "number" && file.size > MAX_PNG_FILE_BYTES) {
+async function readBoundedPngFile(file, enforceMaxBytes) {
+  if (enforceMaxBytes && typeof file.size === "number" && file.size > MAX_PNG_FILE_BYTES) {
     return {
       kind: 2,
       error: `PNG file exceeds maximum supported size of ${MAX_PNG_FILE_BYTES} bytes`,
@@ -126,7 +126,7 @@ async function readBoundedPngFile(file) {
   };
 }
 
-export async function pick_open_png() {
+export async function pick_open_png(enforceMaxBytes) {
   if (
     typeof window !== "undefined" &&
     typeof window.showOpenFilePicker === "function"
@@ -146,7 +146,7 @@ export async function pick_open_png() {
         return { kind: 1 };
       }
       const file = await handle.getFile();
-      return await readBoundedPngFile(file);
+      return await readBoundedPngFile(file, enforceMaxBytes);
     } catch (err) {
       if (isAbortError(err)) {
         return { kind: 1 };
@@ -154,7 +154,7 @@ export async function pick_open_png() {
       return { kind: 2, error: errorMessage(err) };
     }
   }
-  return await openWithInputElement();
+  return await openWithInputElement(enforceMaxBytes);
 }
 
 export async function save_png_in_place(bytes) {
@@ -262,7 +262,7 @@ extern "C" {
     #[wasm_bindgen(js_name = "set_unsaved_guard")]
     fn js_set_unsaved_guard(dirty: bool);
     #[wasm_bindgen(catch, js_name = "pick_open_png")]
-    async fn js_pick_open_png() -> Result<JsValue, JsValue>;
+    async fn js_pick_open_png(enforce_max_bytes: bool) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = "save_png_in_place")]
     async fn js_save_png_in_place(bytes: &[u8]) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = "pick_save_png")]
@@ -306,6 +306,8 @@ pub(crate) enum WebIoEvent {
     Placed {
         /// Document generation active when the picker was requested.
         doc_gen: u64,
+        /// Monotonic placement request sequence.
+        seq: u64,
         /// Raw PNG bytes.
         bytes: Vec<u8>,
     },
@@ -313,6 +315,8 @@ pub(crate) enum WebIoEvent {
     PlaceFailed {
         /// Document generation active when the picker was requested.
         doc_gen: u64,
+        /// Monotonic placement request sequence.
+        seq: u64,
         /// Human-readable error message.
         message: String,
     },
@@ -320,6 +324,8 @@ pub(crate) enum WebIoEvent {
     PlaceCancelled {
         /// Document generation active when the picker was requested.
         doc_gen: u64,
+        /// Monotonic placement request sequence.
+        seq: u64,
     },
     /// Dragged browser file finished reading asynchronously.
     DroppedOpened {
@@ -391,14 +397,14 @@ impl WebIoBridge {
         events
     }
 
-    fn dispatch_open_picker<F>(&self, ctx: &egui::Context, map_result: F)
+    fn dispatch_open_picker<F>(&self, ctx: &egui::Context, enforce_max_bytes: bool, map_result: F)
     where
         F: FnOnce(Result<(String, Vec<u8>), Option<String>>) -> WebIoEvent + 'static,
     {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let outcome = match js_pick_open_png().await {
+            let outcome = match js_pick_open_png(enforce_max_bytes).await {
                 Ok(res) => match js_result_kind(&res) {
                     RESULT_OK => Ok((js_result_name(&res), js_result_bytes(&res))),
                     RESULT_CANCELLED => Err(None),
@@ -415,17 +421,25 @@ impl WebIoBridge {
     pub(crate) fn dispatch(&self, intent: WebFileIntent, ctx: &egui::Context) {
         match intent {
             WebFileIntent::OpenPicker => {
-                self.dispatch_open_picker(ctx, |outcome| match outcome {
+                self.dispatch_open_picker(ctx, false, |outcome| match outcome {
                     Ok((name, bytes)) => WebIoEvent::Opened { name, bytes },
                     Err(None) => WebIoEvent::Cancelled,
                     Err(Some(msg)) => WebIoEvent::OpenFailed(msg),
                 });
             }
-            WebFileIntent::PlacePicker { doc_gen } => {
-                self.dispatch_open_picker(ctx, move |outcome| match outcome {
-                    Ok((_, bytes)) => WebIoEvent::Placed { doc_gen, bytes },
-                    Err(None) => WebIoEvent::PlaceCancelled { doc_gen },
-                    Err(Some(message)) => WebIoEvent::PlaceFailed { doc_gen, message },
+            WebFileIntent::PlacePicker { doc_gen, seq } => {
+                self.dispatch_open_picker(ctx, true, move |outcome| match outcome {
+                    Ok((_, bytes)) => WebIoEvent::Placed {
+                        doc_gen,
+                        seq,
+                        bytes,
+                    },
+                    Err(None) => WebIoEvent::PlaceCancelled { doc_gen, seq },
+                    Err(Some(message)) => WebIoEvent::PlaceFailed {
+                        doc_gen,
+                        seq,
+                        message,
+                    },
                 });
             }
             WebFileIntent::SaveInPlace { bytes } => {

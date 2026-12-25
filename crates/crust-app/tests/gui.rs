@@ -1306,3 +1306,55 @@ fn file_menu_and_omni_bar_import_place_image_flow() {
     let _ = std::fs::remove_file(&overlay_path);
     let _ = std::fs::remove_file(&saved_path);
 }
+
+#[test]
+fn view_menu_click_over_empty_viewport_does_not_commit_floating_placed_image() {
+    use crust_core::{Canvas, Color};
+
+    let overlay_path = unique_temp_png("view_menu_place");
+    let mut overlay = Canvas::new(10, 10, Color::TRANSPARENT).unwrap();
+    assert!(overlay.set_pixel(1, 0, Color::BLUE));
+    overlay.save_png(&overlay_path).unwrap();
+
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.run();
+
+    // Start with an 8x8 canvas.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    harness.run();
+    harness.get_by_label("Width:").set_text_value_accesskit("8");
+    harness
+        .get_by_label("Height:")
+        .set_text_value_accesskit("8");
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+
+    // Place a 10x10 image (floating, auto-expanded to 10x10).
+    let overlay_str = overlay_path.display().to_string();
+    harness.get_by_label("File").click();
+    harness.run();
+    harness.get_by_label("Import / Place Image...").click();
+    harness.run();
+    harness
+        .get_by_label("PNG file path:")
+        .set_text_value_accesskit(&overlay_str);
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    harness.get_by_label("Placed 10x10 image");
+
+    // Open View menu and click Pixel Grid (popup overlaps empty viewport space).
+    harness.get_by_label("View").click();
+    harness.run();
+    harness.get_by_label("Pixel Grid (Ctrl+G)").click();
+    harness.run();
+
+    // Placement must still be floating (not committed), so Escape restores 8x8 without history.
+    assert!(harness.query_by_label("History 2: Place Image").is_none());
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.get_by_label("(-, -) · 8x8 · Select (1 px) · 100% · Untitled · ");
+
+    let _ = std::fs::remove_file(&overlay_path);
+}
