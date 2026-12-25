@@ -461,13 +461,16 @@ fn bottom_bar_long_path_truncates_before_undo_redo_at_min_width() {
     let modified_rect = harness.get_by_label("◆ modified").rect();
     let undo_rect = harness.get_by_label("Quick Undo").rect();
     let redo_rect = harness.get_by_label("Quick Redo").rect();
+    let timeline_rect = harness.get_by_label("Toggle History Timeline").rect();
     assert!(
         modified_rect.max.x <= undo_rect.min.x,
         "status indicator must not overlap Quick Undo at 640px width: modified={modified_rect:?}, undo={undo_rect:?}"
     );
     assert!(
-        undo_rect.max.x <= redo_rect.min.x && redo_rect.max.x <= 640.0,
-        "history buttons clipped or misordered at 640px width: undo={undo_rect:?}, redo={redo_rect:?}"
+        undo_rect.max.x <= redo_rect.min.x
+            && redo_rect.max.x <= timeline_rect.min.x
+            && timeline_rect.max.x <= 640.0,
+        "bottom-right controls clipped or misordered at 640px width: undo={undo_rect:?}, redo={redo_rect:?}, timeline={timeline_rect:?}"
     );
 
     harness.get_by_label("Quick Undo").click();
@@ -1189,6 +1192,58 @@ fn history_timeline_lists_states_jumps_on_click_and_hides_from_the_view_menu() {
     harness.get_by_label("History timeline hidden");
     assert!(harness.query_by_label("History 1: Start").is_none());
     assert!(harness.query_by_label("TIMELINE").is_none());
+}
+
+#[test]
+fn history_timeline_collapses_from_strip_and_toggles_from_status_bar() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.run();
+    harness.get_by_label("TIMELINE");
+    harness.get_by_label("Collapse History Timeline");
+    harness.get_by_label("Toggle History Timeline");
+
+    // Collapse directly from the button pinned on the timeline strip.
+    harness.get_by_label("Collapse History Timeline").click();
+    harness.run();
+    harness.get_by_label("History timeline hidden");
+    assert!(harness.query_by_label("TIMELINE").is_none());
+    assert!(
+        harness
+            .query_by_label("Collapse History Timeline")
+            .is_none()
+    );
+    harness.get_by_label("Toggle History Timeline");
+
+    // Re-expand from the status bar chip.
+    harness.get_by_label("Toggle History Timeline").click();
+    harness.run();
+    harness.get_by_label("History timeline shown");
+    harness.get_by_label("TIMELINE");
+    harness.get_by_label("History 1: Start");
+    harness.get_by_label("Collapse History Timeline");
+
+    // Hide and show again via the status bar chip.
+    harness.get_by_label("Toggle History Timeline").click();
+    harness.run();
+    harness.get_by_label("History timeline hidden");
+    assert!(harness.query_by_label("TIMELINE").is_none());
+    harness.get_by_label("Toggle History Timeline").click();
+    harness.run();
+    harness.get_by_label("History timeline shown");
+    harness.get_by_label("TIMELINE");
+
+    // Both controls stay inert while the Omni Bar is open (the outside click dismisses it).
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run();
+    harness.get_by_label("Collapse History Timeline").click();
+    harness.run();
+    harness.get_by_label("TIMELINE");
+
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run();
+    harness.get_by_label("Toggle History Timeline").click();
+    harness.run();
+    harness.get_by_label("TIMELINE");
 }
 
 #[test]
