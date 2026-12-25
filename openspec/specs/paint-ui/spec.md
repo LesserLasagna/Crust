@@ -508,7 +508,7 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: Timeline lists labelled states and tracks the cursor
 - GIVEN a document with several edits made through different tools and one undo
 - WHEN the timeline strip is visible
-- THEN it shows one tile per retained state in order (the earliest as `Start`, later ones named after their action such as `Pencil`, `Fill`, or `Clear Canvas`), marks the cursor tile as current, shows redoable tiles after it, limits itself to the states nearest the cursor when history is long, scrolls the current tile into view when the cursor moves, draws the current tile from committed pixels (no text draft, shape preview, or floating selection), names a cut `Cut`, and disappears when hidden from the View menu, Settings, the strip collapse button, or the status bar toggle
+- THEN it shows one tile per retained state in order (the earliest as `Start`, later ones named after their action such as `Pencil`, `Fill`, or `Clear Canvas`), marks the cursor tile as current, dims the redoable tiles after it, limits itself to the states nearest the cursor when history is long, scrolls the current tile into view when the cursor moves, draws the current tile from committed pixels (no text draft, shape preview, or floating selection), names a cut `Cut`, and disappears when hidden from the View menu, Settings, the strip collapse button, or the status bar toggle
 
 #### Scenario: Direct collapse and status bar toggle show and hide the timeline
 - GIVEN `PaintApp` rendered with the history timeline visible
