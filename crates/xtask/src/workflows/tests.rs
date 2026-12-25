@@ -2,7 +2,8 @@ use super::{check, strip_comment, triggers};
 use crate::tests_support::TempDir;
 use std::path::PathBuf;
 
-const REVIEW: &str = "on:\n  pull_request:\n    types: [opened, ready_for_review, reopened, synchronize]\nconcurrency:\n  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}\n  cancel-in-progress: true\njobs:\n  review:\n    steps:\n      - name: Checkout\n        uses: actions/checkout@abc # v7\n        with:\n          persist-credentials: false\n      - uses: Factory-AI/droid-action@def\n        with:\n          automatic_review: true\n";
+const DROID_SHA: &str = "57bb2e3bbbd607ce18816537b8c00f40ed024b4e";
+const REVIEW: &str = "on:\n  pull_request:\n    types: [opened, ready_for_review, reopened, synchronize]\nconcurrency:\n  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}\n  cancel-in-progress: true\njobs:\n  review:\n    steps:\n      - name: Checkout\n        uses: actions/checkout@abc # v7\n        with:\n          persist-credentials: false\n      - uses: Factory-AI/droid-action@57bb2e3bbbd607ce18816537b8c00f40ed024b4e\n        with:\n          automatic_review: true\n";
 
 fn names(text: &str) -> Vec<(String, usize)> {
     let lines: Vec<&str> = text.lines().map(strip_comment).collect();
@@ -62,7 +63,10 @@ fn a_reviewed_and_pinned_tree_is_clean() {
 
 #[test]
 fn local_review_requires_an_earlier_pinned_upstream_checkout_in_the_same_job() {
-    let local = REVIEW.replace("Factory-AI/droid-action@def", "./.reports/droid-action");
+    let local = REVIEW.replace(
+        &format!("Factory-AI/droid-action@{DROID_SHA}"),
+        "./.reports/droid-action",
+    );
     assert_eq!(run(&[("review.yml", &local)]).len(), 1);
     let checkout = "      - uses: actions/checkout@abc\n        with:\n          repository: Factory-AI/droid-action\n          ref: 035954f0d86a72304d87a75a8625aa34699e1274\n          path: .reports/droid-action\n          persist-credentials: false\n";
     let pinned = local.replace(
@@ -70,8 +74,17 @@ fn local_review_requires_an_earlier_pinned_upstream_checkout_in_the_same_job() {
         &format!("{checkout}      - uses: ./.reports/droid-action"),
     );
     assert!(run(&[("review.yml", &pinned)]).is_empty());
+    let unpinned_findings = run(&[(
+        "review.yml",
+        &pinned.replace("035954f0d86a72304d87a75a8625aa34699e1274", "main"),
+    )]);
+    assert_eq!(unpinned_findings.len(), 2);
+    assert!(
+        unpinned_findings
+            .iter()
+            .any(|f| f.contains("must be pinned to a 40-char commit SHA"))
+    );
     for invalid in [
-        pinned.replace("035954f0d86a72304d87a75a8625aa34699e1274", "main"),
         pinned.replace(
             "repository: Factory-AI/droid-action",
             "repository: other/action",
@@ -181,7 +194,7 @@ fn ambiguous_or_conditions_and_scalar_notes_do_not_bypass_checkout_check() {
 
 #[test]
 fn push_only_review_job_does_not_satisfy_pull_request_review_requirement() {
-    let push_guarded = "on: [push, pull_request]\njobs:\n  review:\n    if: github.event_name == 'push'\n    steps:\n      - uses: actions/checkout@abc\n        with:\n          persist-credentials: false\n      - uses: Factory-AI/droid-action@def\n        with:\n          automatic_review: true\n";
+    let push_guarded = "on: [push, pull_request]\njobs:\n  review:\n    if: github.event_name == 'push'\n    steps:\n      - uses: actions/checkout@abc\n        with:\n          persist-credentials: false\n      - uses: Factory-AI/droid-action@57bb2e3bbbd607ce18816537b8c00f40ed024b4e\n        with:\n          automatic_review: true\n";
     assert_eq!(
         run(&[("review.yml", push_guarded)]),
         vec![
@@ -255,8 +268,8 @@ fn reports_review_workflow_that_skips_synchronize_action() {
     );
     assert_eq!(run(&[("review.yml", &skipped_job)]).len(), 1);
     let skipped_step = REVIEW.replace(
-        "      - uses: Factory-AI/droid-action@def",
-        "      - uses: Factory-AI/droid-action@def\n        if: github.event.action != 'synchronize'",
+        "      - uses: Factory-AI/droid-action@57bb2e3bbbd607ce18816537b8c00f40ed024b4e",
+        "      - uses: Factory-AI/droid-action@57bb2e3bbbd607ce18816537b8c00f40ed024b4e\n        if: github.event.action != 'synchronize'",
     );
     assert_eq!(run(&[("review.yml", &skipped_step)]).len(), 1);
 }
@@ -316,8 +329,8 @@ jobs:
     }
 
     let disabled_step = REVIEW.replace(
-        "      - uses: Factory-AI/droid-action@def",
-        "      - uses: Factory-AI/droid-action@def\n        if: ${{ false }}",
+        "      - uses: Factory-AI/droid-action@57bb2e3bbbd607ce18816537b8c00f40ed024b4e",
+        "      - uses: Factory-AI/droid-action@57bb2e3bbbd607ce18816537b8c00f40ed024b4e\n        if: ${{ false }}",
     );
     assert_eq!(run(&[("review.yml", &disabled_step)]).len(), 1);
 }
@@ -816,6 +829,36 @@ fn enforces_coercion_signed_radix_blank_line_folding_padded_types_and_exact_map_
         "  review:\n    if: \"true \\\n\n      && true\"\n    steps:",
     );
     assert!(run(&[("review.yml", &esc_break_blank)]).is_empty());
+}
+
+#[test]
+fn matching_droid_action_shas_across_uses_and_checkout_pass() {
+    let checkout_wf = format!(
+        "on: [workflow_dispatch]\njobs:\n  prep:\n    steps:\n      - uses: actions/checkout@abc\n        with:\n          repository: Factory-AI/droid-action\n          ref: {DROID_SHA}\n          persist-credentials: false\n"
+    );
+    assert!(run(&[("review.yml", REVIEW), ("prep.yml", &checkout_wf)]).is_empty());
+}
+
+#[test]
+fn drifted_droid_action_sha_across_workflows_is_reported() {
+    let old_sha = "035954f0d86a72304d87a75a8625aa34699e1274";
+    let drifted = format!(
+        "on: [workflow_dispatch]\njobs:\n  prep:\n    steps:\n      - uses: actions/checkout@abc\n        with:\n          repository: Factory-AI/droid-action\n          ref: {old_sha}\n          persist-credentials: false\n"
+    );
+    let findings = run(&[("a-review.yml", REVIEW), ("b-prep.yml", &drifted)]);
+    assert_eq!(findings.len(), 1);
+    assert!(findings[0].contains(".github/workflows/b-prep.yml:5:"));
+    assert!(findings[0].contains(old_sha));
+    assert!(findings[0].contains(DROID_SHA));
+}
+
+#[test]
+fn floating_droid_action_tag_ref_is_reported() {
+    let floating = "on: [workflow_dispatch]\njobs:\n  tag:\n    steps:\n      - uses: Factory-AI/droid-action@v15\n";
+    let findings = run(&[("review.yml", REVIEW), ("tag.yml", floating)]);
+    assert_eq!(findings.len(), 1);
+    assert!(findings[0].contains(".github/workflows/tag.yml:5:"));
+    assert!(findings[0].contains("must be pinned to a 40-char commit SHA"));
 }
 
 #[test]

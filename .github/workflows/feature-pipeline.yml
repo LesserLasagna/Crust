@@ -55,7 +55,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Factory-AI/droid-action
-          ref: 035954f0d86a72304d87a75a8625aa34699e1274 # v14
+          ref: 57bb2e3bbbd607ce18816537b8c00f40ed024b4e # v15.0.1
           path: .reports/droid-action
           persist-credentials: false
       - name: Verify action checkout matches droid-review.yml pin
@@ -93,7 +93,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
-          bun-version: 1.2.11
+          bun-version: 1.4.5
       - name: Adapt upstream droid-action test fixtures for base-bound security contract
         run: python3 scripts/tests/adapt_droid_upstream_tests.py .reports/droid-action
       - name: Run upstream droid-action Bun tests against patched checkout

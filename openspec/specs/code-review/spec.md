@@ -78,6 +78,19 @@ No workflow SHALL trigger on `pull_request_target`, and every `actions/checkout`
 - WHEN they follow the code review link
 - THEN `docs/code-review.md` explains how to fix or answer every review comment and how to request a follow-up review with `@droid`
 
+### Requirement: Factory-AI/droid-action Pin Parity
+Every `Factory-AI/droid-action` reference under `.github/workflows/` (both `uses:` actions and `actions/checkout` `repository:` checkouts) SHALL pin an explicit 40-character commit SHA, and all workflows MUST share the same SHA. `cargo xtask check` MUST report a `workflows` finding for any non-SHA ref or mismatched SHA.
+
+#### Scenario: Matching pinned SHAs pass workflow checks
+- GIVEN workflows referencing `Factory-AI/droid-action` via `uses:` and `actions/checkout` `repository:` with the same 40-character SHA
+- WHEN `cargo xtask check` runs
+- THEN it reports no `workflows` pin finding
+
+#### Scenario: Drifted or floating refs fail workflow checks
+- GIVEN a workflow using a tag ref (such as `@v15`) or a different 40-character SHA than another workflow
+- WHEN `cargo xtask check` runs
+- THEN it reports a `workflows` finding at the offending step line naming the problem
+
 ## Cross-Spec Impact
 
 The quality-gate capability continues to validate workflow trust rules.

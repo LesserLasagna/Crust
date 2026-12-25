@@ -37,8 +37,12 @@ carries `scripts/patch-droid-retarget`, `verify-droid-retarget` also verifies
 the trusted base helper against the candidate action pin so a combined pin and
 helper update cannot break the live reviewer; if a new `Factory-AI/droid-action`
 release changes source anchors, land a backward-compatible helper update first
-and bump the pinned SHA in a follow-up pull request. You can also run the same
-patch and check commands locally against a checkout of the pinned action.
+and bump the pinned SHA in a follow-up pull request. All
+`Factory-AI/droid-action` references across `.github/workflows/*.yml` (both
+`uses:` and `actions/checkout` `repository:`) must share the same 40-character
+commit SHA; `cargo xtask check` enforces parity and `.github/dependabot.yml`
+ignores `Factory-AI/droid-action` so pins move together. You can also run the
+same patch and check commands locally against a checkout of the pinned action.
 
 For an additional manual pass,
 comment `@droid review` on the pull request (contributors without repository
@@ -61,7 +65,7 @@ for validation. Large pull requests can exhaust validation with
 sets `review_validator_max_turns: '100'` using the pinned action's supported
 input. This keeps deep code review and security review enabled and retains the
 60-minute job deadline; it does not hide an exhausted budget or approve a
-partial review. See the [action inputs](https://github.com/Factory-AI/droid-action/blob/035954f0d86a72304d87a75a8625aa34699e1274/action.yml)
+partial review. See the [action inputs](https://github.com/Factory-AI/droid-action/blob/57bb2e3bbbd607ce18816537b8c00f40ed024b4e/action.yml)
 and [Factory review configuration](https://docs.factory.com/automations/code-review-ci#configuration).
 
 If the larger budget still runs out, follow the mandatory **Claude Code**
