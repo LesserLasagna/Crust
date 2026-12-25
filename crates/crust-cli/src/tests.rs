@@ -619,9 +619,10 @@ mod discovery_trust {
                 assert!(err.0.starts_with("Refusing session file"), "{}", err.0);
                 assert!(err.0.contains(needle), "{}", err.0);
             }
-            other => {
-                panic!("expected DiscoveryError::Refused containing {needle:?}, got {other:?}")
+            Err(DiscoveryError::Unreadable(err)) => {
+                panic!("expected DiscoveryError::Refused containing {needle:?}, got {err}")
             }
+            Ok(_) => panic!("expected DiscoveryError::Refused containing {needle:?}, got Ok"),
         };
         // No established identity means no trust.
         refused(&file, None, "current user cannot be established");
