@@ -1190,3 +1190,171 @@ fn history_timeline_lists_states_jumps_on_click_and_hides_from_the_view_menu() {
     assert!(harness.query_by_label("History 1: Start").is_none());
     assert!(harness.query_by_label("TIMELINE").is_none());
 }
+
+#[test]
+fn file_menu_and_omni_bar_import_place_image_flow() {
+    use crust_core::{Canvas, Color};
+
+    let overlay_path = unique_temp_png("place_overlay");
+    let saved_path = unique_temp_png("place_saved");
+    let mut overlay = Canvas::new(20, 15, Color::TRANSPARENT).unwrap();
+    assert!(overlay.set_pixel(1, 0, Color::BLUE));
+    overlay.save_png(&overlay_path).unwrap();
+
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.run();
+
+    // Resize canvas to 10x10 via New Canvas (Ctrl+N) so we have a clean 10x10 white canvas.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    harness.run();
+    harness
+        .get_by_label("Width:")
+        .set_text_value_accesskit("10");
+    harness
+        .get_by_label("Height:")
+        .set_text_value_accesskit("10");
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    harness.get_by_label("(-, -) · 10x10 · Pencil (1 px) · 100% · Untitled · ");
+
+    // Open via File -> Import / Place Image...
+    harness.get_by_label("File").click();
+    harness.run();
+    harness.get_by_label("Import / Place Image...").click();
+    harness.run();
+    harness.get_by_label("Import / Place Image");
+
+    // Empty path keeps modal open with inline error.
+    harness.get_by_label("OK").click();
+    harness.run();
+    harness.get_by_label("Enter a file path");
+    harness.get_by_label("Import / Place Image");
+
+    // Nonexistent path keeps modal open with inline error.
+    harness
+        .get_by_label("PNG file path:")
+        .set_text_value_accesskit("/nonexistent_place_image_test.png");
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    harness.get_by_label("Import / Place Image");
+
+    // Valid PNG closes modal, expands canvas to 20x15, and places floating selection.
+    let overlay_str = overlay_path.display().to_string();
+    harness
+        .get_by_label("PNG file path:")
+        .set_text_value_accesskit(&overlay_str);
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert!(harness.query_by_label("Import / Place Image").is_none());
+    harness.get_by_label("(-, -) · 20x15 · Select (1 px) · 100% · Untitled · ");
+    harness.get_by_label("Placed 20x15 image");
+
+    // Escape cancels and restores 10x10 canvas without pushing history.
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.get_by_label("(-, -) · 10x10 · Select (1 px) · 100% · Untitled · ");
+
+    // Open via Omni Bar (Ctrl+K), type "Place Image", press Enter.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    harness.run();
+    harness.event(Event::Text("Place Image".to_owned()));
+    harness.run();
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_label("Import / Place Image");
+
+    harness
+        .get_by_label("PNG file path:")
+        .set_text_value_accesskit(&overlay_str);
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    harness.get_by_label("Placed 20x15 image");
+
+    // Enter commits as one "Place Image" undo step.
+    harness.key_press(Key::Enter);
+    harness.run();
+    harness.get_by_label("History 2: Place Image");
+
+    // Save via Ctrl+S and verify composited PNG output preserves white under transparent pixel.
+    let saved_str = saved_path.display().to_string();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run();
+    harness
+        .get_by_label("PNG file path:")
+        .set_text_value_accesskit(&saved_str);
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+
+    let saved = Canvas::load_png(&saved_path).unwrap();
+    assert_eq!(saved.width(), 20);
+    assert_eq!(saved.height(), 15);
+    assert_eq!(saved.get_pixel(0, 0), Some(Color::WHITE));
+    assert_eq!(saved.get_pixel(1, 0), Some(Color::BLUE));
+
+    // Single Undo restores original 10x10 canvas.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run();
+    harness.get_by_label(&format!(
+        "(-, -) · 10x10 · Select (1 px) · 100% · {saved_str} · "
+    ));
+
+    let _ = std::fs::remove_file(&overlay_path);
+    let _ = std::fs::remove_file(&saved_path);
+}
+
+#[test]
+fn view_menu_click_over_empty_viewport_does_not_commit_floating_placed_image() {
+    use crust_core::{Canvas, Color};
+
+    let overlay_path = unique_temp_png("view_menu_place");
+    let mut overlay = Canvas::new(10, 10, Color::TRANSPARENT).unwrap();
+    assert!(overlay.set_pixel(1, 0, Color::BLUE));
+    overlay.save_png(&overlay_path).unwrap();
+
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.run();
+
+    // Start with an 8x8 canvas.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    harness.run();
+    harness.get_by_label("Width:").set_text_value_accesskit("8");
+    harness
+        .get_by_label("Height:")
+        .set_text_value_accesskit("8");
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+
+    // Place a 10x10 image (floating, auto-expanded to 10x10).
+    let overlay_str = overlay_path.display().to_string();
+    harness.get_by_label("File").click();
+    harness.run();
+    harness.get_by_label("Import / Place Image...").click();
+    harness.run();
+    harness
+        .get_by_label("PNG file path:")
+        .set_text_value_accesskit(&overlay_str);
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    harness.get_by_label("Placed 10x10 image");
+
+    // Open View menu and click Pixel Grid (popup overlaps empty viewport space).
+    harness.get_by_label("View").click();
+    harness.run();
+    harness.get_by_label("Pixel Grid (Ctrl+G)").click();
+    harness.run();
+
+    // Placement must still be floating (not committed), so Escape restores 8x8 without history.
+    assert!(harness.query_by_label("History 2: Place Image").is_none());
+    harness.key_press(Key::Escape);
+    harness.run();
+    harness.get_by_label("(-, -) · 8x8 · Select (1 px) · 100% · Untitled · ");
+
+    let _ = std::fs::remove_file(&overlay_path);
+}

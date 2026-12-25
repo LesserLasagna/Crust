@@ -1,0 +1,211 @@
+//! Central canvas viewport, pointer/drag input, and surrounding click-outside commit.
+
+use crust_core::Tool;
+use eframe::egui;
+
+use super::{PaintApp, pixel_grid, resize_handles};
+use crate::state::{ActiveModal, PointerButton};
+use crate::theme;
+
+impl PaintApp {
+    /// Returns whether `Shift` was held on the pointer-release event that stopped the drag.
+    fn drag_stop_shift(response: &egui::Response, fallback: bool) -> bool {
+        let stopped_button = [egui::PointerButton::Primary, egui::PointerButton::Secondary]
+            .into_iter()
+            .find(|&button| response.drag_stopped_by(button));
+        let Some(button) = stopped_button else {
+            return fallback;
+        };
+        response.ctx.input(|i| {
+            i.events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        button: event_button,
+                        pressed: false,
+                        modifiers,
+                        ..
+                    } if *event_button == button => Some(modifiers.shift),
+                    _ => None,
+                })
+                .unwrap_or(fallback)
+        })
+    }
+
+    pub(super) fn handle_viewport_pointer(&mut self, response: &egui::Response, rect: egui::Rect) {
+        if self.state.modal != ActiveModal::None || self.state.resize_drag.is_some() {
+            return;
+        }
+        let shift = response.ctx.input(|i| i.modifiers.shift);
+        let drag_stopped = response.drag_stopped();
+        let active_shift = if drag_stopped {
+            Self::drag_stop_shift(response, shift)
+        } else {
+            shift
+        };
+        if self.state.set_shape_constraint(active_shift) {
+            response.ctx.request_repaint();
+        }
+        let point = response
+            .hover_pos()
+            .or_else(|| response.interact_pointer_pos())
+            .and_then(|pos| {
+                let rel = pos - rect.min;
+                self.state.canvas_point_from_offset(rel.x, rel.y)
+            });
+        self.state.set_cursor_pos(point);
+
+        if let Some(p) = point {
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                self.state.begin_stroke(p, PointerButton::Primary);
+            } else if response.clicked_by(egui::PointerButton::Primary) {
+                if self.state.tool == Tool::Select {
+                    if !self.state.selection_contains(p) {
+                        self.state.commit_floating_selection();
+                    }
+                } else {
+                    self.state.begin_stroke(p, PointerButton::Primary);
+                    self.state.end_stroke();
+                }
+            } else if response.drag_started_by(egui::PointerButton::Secondary) {
+                self.state.begin_stroke(p, PointerButton::Secondary);
+            } else if response.clicked_by(egui::PointerButton::Secondary) {
+                self.state.begin_stroke(p, PointerButton::Secondary);
+                self.state.end_stroke();
+            } else if response.dragged() {
+                self.state.continue_stroke(p);
+            }
+        }
+        if drag_stopped {
+            self.state.end_stroke();
+            let _ = self.state.set_shape_constraint(shift);
+        }
+    }
+
+    fn commit_floating_on_surrounding_click(
+        &mut self,
+        bg_response: &egui::Response,
+        canvas_rect: Option<egui::Rect>,
+    ) {
+        if self.state.modal == ActiveModal::None
+            && self
+                .state
+                .selection
+                .as_ref()
+                .is_some_and(|s| s.floating.is_some())
+            && self.state.drag.is_none()
+            && bg_response.clicked_by(egui::PointerButton::Primary)
+            && let Some(rect) = canvas_rect
+            && let Some(pos) = bg_response.interact_pointer_pos()
+            && !rect.contains(pos)
+            && !resize_handles::hits_any_handle(rect, pos)
+        {
+            self.state.commit_floating_selection();
+        }
+    }
+
+    pub(super) fn ui_viewport(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default()
+            .frame(theme::viewport_panel_frame())
+            .show(ui, |ui| {
+                let viewport_rect = ui.max_rect();
+                let bg_response = ui.interact(
+                    viewport_rect,
+                    ui.scope_id().with("crust_viewport_bg"),
+                    egui::Sense::click(),
+                );
+                let mut canvas_rect = None;
+                egui::ScrollArea::both().show(ui, |ui| {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "canvas dimensions are <= 16_384 and fit exactly in f32"
+                    )]
+                    let canvas_size = egui::vec2(
+                        self.state.canvas.width() as f32 * self.state.zoom,
+                        self.state.canvas.height() as f32 * self.state.zoom,
+                    );
+                    let outer_size = canvas_size
+                        + egui::vec2(
+                            resize_handles::SCROLL_HANDLE_MARGIN,
+                            resize_handles::SCROLL_HANDLE_MARGIN,
+                        );
+                    let (outer_rect, _) = ui.allocate_exact_size(outer_size, egui::Sense::hover());
+                    let rect = egui::Rect::from_min_size(outer_rect.min, canvas_size);
+                    let response = ui.interact(
+                        rect,
+                        ui.scope_id().with("crust_canvas_viewport"),
+                        egui::Sense::click_and_drag(),
+                    );
+                    self.canvas_rect = Some(rect);
+                    canvas_rect = Some(rect);
+
+                    let painter = ui.painter_at(rect);
+                    let ctx = ui.ctx().clone();
+                    let checker_id = self.checker_texture(&ctx).id();
+                    let uv = egui::Rect::from_min_max(
+                        egui::pos2(0.0, 0.0),
+                        (rect.size() / 16.0).to_pos2(),
+                    );
+                    painter.image(checker_id, rect, uv, egui::Color32::WHITE);
+
+                    if let Some(tex) = &self.texture {
+                        painter.image(
+                            tex.id(),
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                    }
+                    if self.state.pixel_grid_visible() {
+                        pixel_grid::paint_pixel_grid(
+                            &painter,
+                            rect,
+                            self.state.zoom,
+                            self.state.canvas.width(),
+                            self.state.canvas.height(),
+                        );
+                    }
+                    ui.painter().rect_stroke(
+                        rect,
+                        0.0,
+                        theme::hairline_stroke(),
+                        egui::StrokeKind::Outside,
+                    );
+
+                    self.paint_selection_outline(&painter, rect);
+                    self.paint_history_flash(&painter, rect);
+                    resize_handles::draw_and_handle_resize_handles(ui, rect, &mut self.state);
+                    if self.texture_error.is_none() {
+                        self.handle_viewport_pointer(&response, rect);
+                    }
+                });
+                self.commit_floating_on_surrounding_click(&bg_response, canvas_rect);
+                if self.texture.is_none()
+                    && let Some(err) = &self.texture_error
+                {
+                    let wrap_width = (viewport_rect.width() - 24.0).max(1.0);
+                    let galley = ui.painter().layout(
+                        err.clone(),
+                        egui::FontId::proportional(14.0),
+                        theme::STATUS_ERROR,
+                        wrap_width,
+                    );
+                    let pos = egui::pos2(
+                        galley.size().x.mul_add(-0.5, viewport_rect.center().x),
+                        galley.size().y.mul_add(-0.5, viewport_rect.center().y),
+                    );
+                    let bg_rect = egui::Rect::from_min_size(pos, galley.size()).expand(8.0);
+                    let vp_painter = ui.painter_at(viewport_rect);
+                    vp_painter.rect_filled(bg_rect, theme::RADIUS_FRAME, theme::PANEL);
+                    vp_painter.rect_stroke(
+                        bg_rect,
+                        theme::RADIUS_FRAME,
+                        theme::hairline_stroke(),
+                        egui::StrokeKind::Outside,
+                    );
+                    vp_painter.galley(pos, galley, theme::STATUS_ERROR);
+                }
+            });
+    }
+}

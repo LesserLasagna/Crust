@@ -16,8 +16,9 @@ interface modeled after classic Paint:
   16-color + custom RGB picker, a fuzzy Omni Bar command palette (`Ctrl+K` /
   `Ctrl+Shift+P`), a miniature history timeline with clickable thumbnails and
   an undo/redo change highlight (`View -> History Timeline`), in-app `Settings...` (`Ctrl+,`) with persistent
-  preferences (`preferences.json` on desktop, `localStorage` on `wasm32`), and
-  OS/browser image clipboard Copy/Cut/Paste (client-side `paste` events and
+  preferences (`preferences.json` on desktop, `localStorage` on `wasm32`),
+  `File -> Import / Place Image...` (alpha-composited floating PNG placement),
+  and OS/browser image clipboard Copy/Cut/Paste (client-side `paste` events and
   `navigator.clipboard.read()`/`write()` on `wasm32` with bounded PNG validation
   and in-app fallback when denied or unavailable).
 - `factory/` — declarative software factory following the

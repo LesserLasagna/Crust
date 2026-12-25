@@ -114,6 +114,22 @@ fn canvas_tools() -> Vec<ToolSpec> {
             required: &["path"],
         },
         ToolSpec {
+            name: "canvas_place",
+            description: "Import and place a PNG file onto the active canvas with alpha compositing.",
+            properties: with_file(object_props(&[
+                ("path", prop_str("Source PNG file path")),
+                (
+                    "at",
+                    prop_point("Optional top-left placement {x,y} (default 0,0)"),
+                ),
+                (
+                    "commit",
+                    json!({"type": "boolean", "description": "Live sessions only: commit immediately instead of leaving a floating selection (default false). When file is supplied, placement is always saved immediately and commit=false is rejected."}),
+                ),
+            ])),
+            required: &["path"],
+        },
+        ToolSpec {
             name: "canvas_save",
             description: "Save the active canvas to disk.",
             properties: with_file(object_props(&[(
@@ -405,7 +421,11 @@ pub(crate) fn list_tools_json() -> Value {
     clippy::redundant_pub_crate,
     reason = "crate enforces rustc unreachable_pub"
 )]
-pub(crate) fn tool_call_to_argv(name: &str, args: &Value) -> Result<Vec<String>, String> {
+pub(crate) fn tool_call_to_argv_with_target(
+    name: &str,
+    args: &Value,
+    has_default_file: bool,
+) -> Result<Vec<String>, String> {
     let obj = match args {
         Value::Null => None,
         Value::Object(map) => Some(map),
@@ -414,8 +434,8 @@ pub(crate) fn tool_call_to_argv(name: &str, args: &Value) -> Result<Vec<String>,
     let map = obj.map_or_else(Map::new, Clone::clone);
     let mut cli_args = match name {
         "health" | "state_get" | "crust_get_meta" | "crust_check_updates" => build_meta_argv(name),
-        "canvas_new" | "canvas_open" | "canvas_save" | "canvas_resize" | "canvas_clear"
-        | "canvas_png" => build_canvas_argv(name, &map)?,
+        "canvas_new" | "canvas_open" | "canvas_place" | "canvas_save" | "canvas_resize"
+        | "canvas_clear" | "canvas_png" => build_canvas_argv(name, &map, has_default_file)?,
         "draw_stroke" | "draw_shape" | "draw_fill" | "draw_text" | "draw_eyedropper" => {
             build_draw_argv(name, &map)?
         }
@@ -443,7 +463,11 @@ fn build_meta_argv(name: &str) -> Vec<String> {
     }
 }
 
-fn build_canvas_argv(name: &str, map: &Map<String, Value>) -> Result<Vec<String>, String> {
+fn build_canvas_argv(
+    name: &str,
+    map: &Map<String, Value>,
+    has_default_file: bool,
+) -> Result<Vec<String>, String> {
     let sub = name.strip_prefix("canvas_").unwrap_or(name);
     let mut argv = vec!["canvas".to_owned(), sub.to_owned()];
     match name {
@@ -453,6 +477,26 @@ fn build_canvas_argv(name: &str, map: &Map<String, Value>) -> Result<Vec<String>
             push_opt_str(&mut argv, map, "fill", "--fill")?;
         }
         "canvas_open" => push_req_str(&mut argv, map, "path", "--path")?,
+        "canvas_place" => {
+            push_req_str(&mut argv, map, "path", "--path")?;
+            if let Some(val) = map.get("at") {
+                argv.push("--at".to_owned());
+                argv.push(format_point(val, "at")?);
+            }
+            if let Some(val) = map.get("commit") {
+                let commit = val
+                    .as_bool()
+                    .ok_or_else(|| "Field 'commit' must be a boolean".to_owned())?;
+                if commit {
+                    argv.push("--commit".to_owned());
+                } else if map.contains_key("file") || has_default_file {
+                    return Err(
+                        "Cannot use commit=false in headless/--file mode (headless placement always saves immediately)"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
         "canvas_save" => push_opt_str(&mut argv, map, "path", "--path")?,
         "canvas_resize" => {
             push_req_int(&mut argv, map, "width", "--width")?;

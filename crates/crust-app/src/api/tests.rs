@@ -688,6 +688,7 @@ fn api_resize_budget_rejection_preserves_pending_edits() {
             patch,
             offset: Point::new(2, 2),
             action: "Paste",
+            composite_alpha: false,
         }),
     });
     let before_rgba = state.canvas.as_rgba().to_vec();
@@ -782,6 +783,95 @@ fn api_stroke_that_never_reaches_the_canvas_records_no_history() {
     assert_eq!(edge_state.history.undo_len(), 1);
     assert!(edge_state.undo());
     assert_eq!(edge_state.canvas, edge_blank);
+}
+
+#[test]
+fn canvas_place_floating_and_cancel_with_alpha() {
+    let dir = std::env::temp_dir().join(format!("crust-api-place-float-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut overlay = Canvas::new(3, 2, crust_core::Color::TRANSPARENT).unwrap();
+    assert!(overlay.set_pixel(1, 0, crust_core::Color::RED));
+    let overlay_path = dir.join("overlay.png");
+    overlay.save_png(&overlay_path).unwrap();
+
+    let mut state =
+        PaintAppState::with_canvas(Canvas::new(2, 2, crust_core::Color::WHITE).unwrap());
+
+    // Missing file returns 404 without mutating state
+    let missing_body = serde_json::to_vec(&serde_json::json!({
+        "path": dir.join("missing.png").display().to_string(),
+    }))
+    .unwrap();
+    let missing_cmd = parse_route("POST", "/v1/canvas/place", &missing_body).unwrap();
+    assert_eq!(execute_command(&mut state, missing_cmd).status, 404);
+    assert_eq!((state.canvas.width(), state.canvas.height()), (2, 2));
+    assert!(state.selection.is_none());
+
+    // Floating placement auto-expands canvas and previews alpha over white
+    let place_body = serde_json::to_vec(&serde_json::json!({
+        "path": overlay_path.display().to_string(),
+        "at": {"x": 0, "y": 0},
+        "commit": false,
+    }))
+    .unwrap();
+    let place_cmd = parse_route("POST", "/v1/canvas/place", &place_body).unwrap();
+    assert_eq!(execute_command(&mut state, place_cmd).status, 200);
+    assert_eq!((state.canvas.width(), state.canvas.height()), (3, 2));
+    assert!(state.selection.is_some());
+    assert_eq!(state.history.undo_len(), 0);
+    let preview = state.display_rgba().to_vec();
+    let preview_canvas = Canvas::from_rgba(3, 2, preview).unwrap();
+    assert_eq!(
+        preview_canvas.get_pixel(0, 0),
+        Some(crust_core::Color::WHITE)
+    );
+    assert_eq!(preview_canvas.get_pixel(1, 0), Some(crust_core::Color::RED));
+
+    // Cancel restores pre-expand 2x2 canvas
+    state.cancel_selection_or_drag();
+    assert_eq!((state.canvas.width(), state.canvas.height()), (2, 2));
+    assert!(state.selection.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn canvas_place_commit_single_undo_with_alpha() {
+    let dir = std::env::temp_dir().join(format!("crust-api-place-commit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut overlay = Canvas::new(3, 2, crust_core::Color::TRANSPARENT).unwrap();
+    assert!(overlay.set_pixel(1, 0, crust_core::Color::RED));
+    assert!(overlay.set_pixel(2, 1, crust_core::Color::rgba(0, 0, 255, 128)));
+    let overlay_path = dir.join("overlay.png");
+    overlay.save_png(&overlay_path).unwrap();
+
+    let mut state =
+        PaintAppState::with_canvas(Canvas::new(2, 2, crust_core::Color::WHITE).unwrap());
+
+    let commit_body = serde_json::to_vec(&serde_json::json!({
+        "path": overlay_path.display().to_string(),
+        "at": {"x": 0, "y": 0},
+        "commit": true,
+    }))
+    .unwrap();
+    let commit_cmd = parse_route("POST", "/v1/canvas/place", &commit_body).unwrap();
+    assert_eq!(execute_command(&mut state, commit_cmd).status, 200);
+    assert!(state.selection.is_none());
+    assert_eq!(state.history.undo_len(), 1);
+    assert_eq!(state.canvas.get_pixel(0, 0), Some(crust_core::Color::WHITE));
+    assert_eq!(state.canvas.get_pixel(1, 0), Some(crust_core::Color::RED));
+    let blended = state.canvas.get_pixel(2, 1).unwrap();
+    assert_eq!((blended.a, blended.b), (255, 255));
+    assert!((126..=128).contains(&blended.r));
+
+    assert!(state.undo());
+    assert_eq!((state.canvas.width(), state.canvas.height()), (2, 2));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]

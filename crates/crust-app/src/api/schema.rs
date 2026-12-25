@@ -74,6 +74,11 @@ pub(super) enum ApiCommand {
     CanvasOpen {
         path: String,
     },
+    CanvasPlace {
+        path: String,
+        at: Option<Point>,
+        commit: bool,
+    },
     CanvasSave {
         path: Option<String>,
     },
@@ -267,18 +272,39 @@ pub(super) fn parse_canvas_new(body: &[u8]) -> Result<ApiCommand, ApiError> {
     })
 }
 
-pub(super) fn parse_canvas_open(body: &[u8]) -> Result<ApiCommand, ApiError> {
-    let map = parse_required_object(body)?;
-    reject_unknown_fields(&map, &["path"])?;
-    let path = required_field(&map, "path")?
+fn parse_required_path(map: &Map<String, Value>) -> Result<String, ApiError> {
+    let path = required_field(map, "path")?
         .as_str()
         .ok_or_else(|| invalid_param("'path' must be a string"))?;
     if path.is_empty() {
         return Err(invalid_param("'path' must not be empty"));
     }
+    Ok(path.to_owned())
+}
+
+pub(super) fn parse_canvas_open(body: &[u8]) -> Result<ApiCommand, ApiError> {
+    let map = parse_required_object(body)?;
+    reject_unknown_fields(&map, &["path"])?;
     Ok(ApiCommand::CanvasOpen {
-        path: path.to_owned(),
+        path: parse_required_path(&map)?,
     })
+}
+
+pub(super) fn parse_canvas_place(body: &[u8]) -> Result<ApiCommand, ApiError> {
+    let map = parse_required_object(body)?;
+    reject_unknown_fields(&map, &["path", "at", "commit"])?;
+    let path = parse_required_path(&map)?;
+    let at = match map.get("at") {
+        None => None,
+        Some(val) => Some(parse_point_value(val, "at")?),
+    };
+    let commit = match map.get("commit") {
+        None => false,
+        Some(val) => val
+            .as_bool()
+            .ok_or_else(|| invalid_param("'commit' must be a boolean"))?,
+    };
+    Ok(ApiCommand::CanvasPlace { path, at, commit })
 }
 
 pub(super) fn parse_canvas_save(body: &[u8]) -> Result<ApiCommand, ApiError> {

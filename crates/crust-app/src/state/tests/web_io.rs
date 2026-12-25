@@ -251,3 +251,137 @@ fn confirm_unsaved_web_untitled_routes_through_download_modal_then_continues() {
     assert_eq!(state.pending_after_save, None);
     assert!(!state.canvas.is_dirty());
 }
+
+#[test]
+fn web_place_picker_and_place_png_bytes_preserve_canvas_and_handle_errors() {
+    use crust_core::{Canvas, Color, Point};
+
+    let mut state = super::super::PaintAppState::new();
+    state.canvas = Canvas::new(10, 10, Color::WHITE).unwrap();
+    assert!(state.canvas.set_pixel(0, 0, Color::RED));
+    state.canvas.mark_clean();
+
+    // Queueing web place emits PlacePicker with current doc_gen and seq without ConfirmUnsaved.
+    let expected_gen = state.document_generation;
+    state.queue_web_place();
+    assert_eq!(
+        state.take_web_intent(),
+        Some(WebFileIntent::PlacePicker {
+            doc_gen: expected_gen,
+            seq: 1,
+        })
+    );
+    assert_eq!(state.modal, ActiveModal::None);
+
+    // Invalid PNG bytes surface error in status_message without mutating canvas or history.
+    let err = state.place_png_bytes(b"not a png").unwrap_err();
+    assert!(!err.is_empty());
+    assert_eq!(state.status_message, err);
+    assert!(state.selection.is_none());
+    assert!(!state.history.can_undo());
+    assert_eq!(state.canvas.get_pixel(0, 0), Some(Color::RED));
+
+    // Valid transparent + opaque 12x10 PNG auto-expands, composites alpha, and does not clear retained handle.
+    let mut overlay = Canvas::new(12, 10, Color::TRANSPARENT).unwrap();
+    assert!(overlay.set_pixel(1, 0, Color::BLUE));
+    let png_bytes = overlay.to_png_bytes().unwrap();
+
+    state.place_png_bytes(&png_bytes).unwrap();
+    assert_eq!(state.take_web_intent(), None);
+    assert_eq!(state.canvas.width(), 12);
+    assert_eq!(state.canvas.height(), 10);
+    let sel = state.selection.as_ref().unwrap();
+    let floating = sel.floating.as_ref().unwrap();
+    assert!(floating.composite_alpha);
+    assert_eq!(floating.offset, Point::new(0, 0));
+
+    // Preview preserves underlying RED pixel at (0,0) under transparent overlay pixel.
+    let preview = state.display_rgba();
+    assert_eq!(&preview[0..4], &[255, 0, 0, 255]);
+    assert_eq!(&preview[4..8], &[0, 0, 255, 255]);
+
+    // Escape cancels and restores 10x10 canvas without pushing history.
+    state.cancel_selection_or_drag();
+    assert_eq!(state.canvas.width(), 10);
+    assert_eq!(state.canvas.height(), 10);
+    assert_eq!(state.canvas.get_pixel(0, 0), Some(Color::RED));
+    assert!(!state.history.can_undo());
+}
+
+#[test]
+fn web_place_preserves_pending_save_continuation_and_rejects_stale_doc_gen() {
+    use crust_core::{Canvas, Color};
+
+    let mut state = dirty_state();
+    state.request_new_canvas();
+    state.confirm_unsaved_save_web(true, true);
+    assert_eq!(state.pending_after_save, Some(PendingAction::NewCanvas));
+
+    // Starting and canceling a web place does not discard pending_after_save.
+    let gen_before = state.document_generation;
+    state.queue_web_place();
+    assert_eq!(
+        state.take_web_intent(),
+        Some(WebFileIntent::PlacePicker {
+            doc_gen: gen_before,
+            seq: 1,
+        })
+    );
+    state.cancel_external_place_op(gen_before, 1);
+    assert_eq!(state.pending_after_save, Some(PendingAction::NewCanvas));
+
+    // Completing the in-flight save still opens NewCanvas.
+    state.finish_external_save("saved.png", Ok(()));
+    assert!(matches!(state.modal, ActiveModal::NewCanvas { .. }));
+    state.close_modal();
+
+    // Delivering a stale PlacePicker completion after New/Open is ignored.
+    let overlay = Canvas::new(12, 10, Color::BLUE).unwrap();
+    let png_bytes = overlay.to_png_bytes().unwrap();
+    let replacement = Canvas::new(6, 6, Color::WHITE)
+        .unwrap()
+        .to_png_bytes()
+        .unwrap();
+    state
+        .open_png_bytes("replacement.png", &replacement)
+        .unwrap();
+    assert_ne!(state.document_generation, gen_before);
+
+    state.place_png_bytes_for_generation(gen_before, 1, &png_bytes);
+    assert_eq!(state.canvas.width(), 6);
+    assert_eq!(state.canvas.height(), 6);
+    assert!(state.selection.is_none());
+
+    state.fail_external_place_op(gen_before, 1, "stale error".to_owned());
+    assert_ne!(state.status_message, "stale error");
+
+    // Two same-document placements completing in reverse order: newer wins, older is ignored.
+    let current_gen = state.document_generation;
+    state.queue_web_place();
+    let Some(WebFileIntent::PlacePicker { seq: seq1, .. }) = state.take_web_intent() else {
+        panic!("expected PlacePicker seq1");
+    };
+    state.queue_web_place();
+    let Some(WebFileIntent::PlacePicker { seq: seq2, .. }) = state.take_web_intent() else {
+        panic!("expected PlacePicker seq2");
+    };
+    assert!(seq2 > seq1);
+
+    let newer_png = Canvas::new(8, 8, Color::GREEN)
+        .unwrap()
+        .to_png_bytes()
+        .unwrap();
+    state.place_png_bytes_for_generation(current_gen, seq2, &newer_png);
+    assert_eq!(state.canvas.width(), 8);
+    assert_eq!(state.canvas.height(), 8);
+    // Older seq1 arrives late and must be ignored without committing seq2 or replacing it.
+    state.place_png_bytes_for_generation(current_gen, seq1, &png_bytes);
+    assert_eq!(state.canvas.width(), 8);
+    assert_eq!(state.canvas.height(), 8);
+    assert!(!state.history.can_undo());
+    // One Escape removes the newer floating image and restores the 6x6 canvas.
+    state.cancel_selection_or_drag();
+    assert_eq!(state.canvas.width(), 6);
+    assert_eq!(state.canvas.height(), 6);
+    assert!(!state.history.can_undo());
+}

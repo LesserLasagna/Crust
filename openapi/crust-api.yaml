@@ -189,6 +189,36 @@ paths:
           $ref: "#/components/responses/UnprocessableEntity"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+  /v1/canvas/place:
+    post:
+      tags: [canvas]
+      operationId: canvasPlace
+      summary: Import and place an existing PNG onto the active canvas with alpha compositing
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CanvasPlaceRequest"
+      responses:
+        "200":
+          description: PNG placed as floating selection or committed onto the canvas
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MutationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          $ref: "#/components/responses/UnprocessableEntity"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
   /v1/canvas/save:
     post:
       tags: [canvas]
@@ -896,14 +926,28 @@ components:
           $ref: "#/components/schemas/CanvasDimension"
         fill:
           $ref: "#/components/schemas/RgbaHex"
+    NonEmptyPath:
+      type: string
+      minLength: 1
     FilePathRequest:
       type: object
       additionalProperties: false
       required: [path]
       properties:
         path:
-          type: string
-          minLength: 1
+          $ref: "#/components/schemas/NonEmptyPath"
+    CanvasPlaceRequest:
+      type: object
+      additionalProperties: false
+      required: [path]
+      properties:
+        path:
+          $ref: "#/components/schemas/NonEmptyPath"
+        at:
+          $ref: "#/components/schemas/Point"
+        commit:
+          type: boolean
+          default: false
     CanvasSaveRequest:
       type: object
       additionalProperties: false

@@ -140,6 +140,8 @@ pub(crate) struct FloatingSelection {
     pub(crate) offset: Point,
     /// History timeline label recorded when the patch is committed.
     pub(crate) action: &'static str,
+    /// Whether preview and commit use Porter-Duff `source-over` alpha compositing.
+    pub(crate) composite_alpha: bool,
 }
 
 /// Active rectangular selection bounds and optional floating pixel payload.
@@ -255,6 +257,17 @@ pub(crate) enum ActiveModal {
         expect(dead_code, reason = "local path open prompt is desktop-only")
     )]
     OpenPath {
+        /// File path input text.
+        path_text: String,
+        /// Validation or I/O error shown inside the dialog, if any.
+        error: Option<String>,
+    },
+    /// Import / Place Image PNG file path prompt.
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(test)),
+        expect(dead_code, reason = "local path place prompt is desktop-only")
+    )]
+    PlaceImagePath {
         /// File path input text.
         path_text: String,
         /// Validation or I/O error shown inside the dialog, if any.
@@ -462,6 +475,8 @@ pub(crate) struct PaintAppState {
     pub(crate) pending_web_clipboard_intents: VecDeque<WebClipboardIntent>,
     /// Monotonic document generation incremented whenever the active canvas is replaced.
     pub(crate) document_generation: u64,
+    /// Monotonic sequence counter for browser placement requests on the current document.
+    pub(crate) active_place_seq: u64,
     /// Monotonic sequence number for browser clipboard paste requests/events.
     pub(crate) clipboard_paste_seq: u64,
     /// Monotonic sequence number for browser clipboard copy/cut writes.
@@ -551,6 +566,7 @@ impl PaintAppState {
             pending_web_intent: None,
             pending_web_clipboard_intents: VecDeque::new(),
             document_generation: 0,
+            active_place_seq: 0,
             clipboard_paste_seq: 0,
             clipboard_copy_seq: 0,
             drag: None,
@@ -865,6 +881,7 @@ impl PaintAppState {
             patch,
             offset: Point::new(ox, oy),
             action: "Move Selection",
+            composite_alpha: false,
         });
     }
 
@@ -1069,7 +1086,12 @@ impl PaintAppState {
             .origin_snapshot
             .unwrap_or_else(|| self.canvas.clone());
         self.history.push_labeled(&snapshot, label);
-        let _ = self.canvas.blit_region(floating.offset, &floating.patch);
+        let _ = if floating.composite_alpha {
+            self.canvas
+                .composite_region(floating.offset, &floating.patch)
+        } else {
+            self.canvas.blit_region(floating.offset, &floating.patch)
+        };
         self.canvas.mark_dirty();
         self.texture_dirty = true;
         "Committed selection".clone_into(&mut self.status_message);
@@ -1132,7 +1154,11 @@ impl PaintAppState {
                 .clone()
                 .unwrap_or_else(|| self.canvas.clone());
             let mut next = self.canvas.clone();
-            let _ = next.blit_region(floating.offset, &floating.patch);
+            let _ = if floating.composite_alpha {
+                next.composite_region(floating.offset, &floating.patch)
+            } else {
+                next.blit_region(floating.offset, &floating.patch)
+            };
             if next.crop(clamped).is_ok() {
                 let w = next.width();
                 let h = next.height();
@@ -1192,11 +1218,19 @@ impl PaintAppState {
             );
             &self.preview_buf
         } else if let Some(floating) = self.selection.as_ref().and_then(|s| s.floating.as_ref()) {
-            self.canvas.copy_rgba_with_selection_preview(
-                &mut self.preview_buf,
-                floating.offset,
-                &floating.patch,
-            );
+            if floating.composite_alpha {
+                self.canvas.copy_rgba_with_composite_preview(
+                    &mut self.preview_buf,
+                    floating.offset,
+                    &floating.patch,
+                );
+            } else {
+                self.canvas.copy_rgba_with_selection_preview(
+                    &mut self.preview_buf,
+                    floating.offset,
+                    &floating.patch,
+                );
+            }
             &self.preview_buf
         } else {
             self.canvas.as_rgba()

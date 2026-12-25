@@ -95,6 +95,60 @@ impl SelectionRect {
     }
 }
 
+/// Projected canvas dimensions and clamped intersection bounds for placing a patch of
+/// `patch_w x patch_h` onto a canvas of `canvas_w x canvas_h` at `origin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacementGeometry {
+    /// Projected canvas width (`canvas_w.max(patch_w)`).
+    pub projected_width: u32,
+    /// Projected canvas height (`canvas_h.max(patch_h)`).
+    pub projected_height: u32,
+    /// Clamped intersection rectangle on the projected canvas.
+    pub bounds: SelectionRect,
+    /// Whether the projected dimensions exceed the current canvas dimensions.
+    pub needs_expand: bool,
+}
+
+/// Computes projected dimensions and clamped intersection bounds for placing a patch
+/// of size `patch_w x patch_h` at `origin` onto a canvas of size `canvas_w x canvas_h`.
+///
+/// # Errors
+/// Returns a descriptive error string if patch dimensions overflow `i32` coordinates or
+/// if the placed rectangle does not intersect the projected canvas.
+pub fn compute_placement_geometry(
+    canvas_w: u32,
+    canvas_h: u32,
+    patch_w: u32,
+    patch_h: u32,
+    origin: Point,
+) -> Result<PlacementGeometry, &'static str> {
+    let projected_width = canvas_w.max(patch_w);
+    let projected_height = canvas_h.max(patch_h);
+    let Ok(pw) = i32::try_from(patch_w) else {
+        return Err("image width overflows coordinate bounds");
+    };
+    let Ok(ph) = i32::try_from(patch_h) else {
+        return Err("image height overflows coordinate bounds");
+    };
+    let bounds = SelectionRect::from_points_clamped(
+        origin,
+        Point::new(
+            origin.x.saturating_add(pw.saturating_sub(1)),
+            origin.y.saturating_add(ph.saturating_sub(1)),
+        ),
+        projected_width,
+        projected_height,
+    )
+    .ok_or("selection does not intersect the canvas")?;
+    let needs_expand = patch_w > canvas_w || patch_h > canvas_h;
+    Ok(PlacementGeometry {
+        projected_width,
+        projected_height,
+        bounds,
+        needs_expand,
+    })
+}
+
 /// Detached tightly-packed RGBA8 pixel patch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionBuffer {
@@ -159,14 +213,15 @@ impl SelectionBuffer {
     }
 }
 
-/// Blits `patch` at `top_left` into `dst` (size `dst_w x dst_h`) with bounds clipping.
-/// Returns `true` if at least one pixel fell within `dst` bounds.
-fn blit_rgba_clipped(
+/// Iterates clipped row slices `(dst_slice, src_slice)` for `patch` at `top_left` inside
+/// `dst` (`dst_w x dst_h`). Returns `false` if dimensions/bounds are invalid or empty.
+fn for_each_clipped_patch_row(
     dst: &mut [u8],
     dst_w: u32,
     dst_h: u32,
     top_left: Point,
     patch: &SelectionBuffer,
+    mut on_row: impl FnMut(&mut [u8], &[u8]),
 ) -> bool {
     let Ok(expected) = Canvas::checked_byte_len(dst_w, dst_h) else {
         return false;
@@ -175,26 +230,21 @@ fn blit_rgba_clipped(
         return false;
     }
 
-    let cw = i64::from(dst_w);
-    let ch = i64::from(dst_h);
-    let pw = i64::from(patch.width());
-    let ph = i64::from(patch.height());
-
     let origin_x = i64::from(top_left.x);
     let origin_y = i64::from(top_left.y);
     let left = origin_x.max(0);
     let top = origin_y.max(0);
-    let right = (origin_x + pw).min(cw);
-    let bottom = (origin_y + ph).min(ch);
+    let right = (origin_x + i64::from(patch.width())).min(i64::from(dst_w));
+    let bottom = (origin_y + i64::from(patch.height())).min(i64::from(dst_h));
 
     if left >= right || top >= bottom {
         return false;
     }
 
-    let Ok(copy_px) = usize::try_from(right - left) else {
-        return false;
-    };
-    let Some(copy_bytes) = copy_px.checked_mul(4) else {
+    let Some(copy_bytes) = usize::try_from(right - left)
+        .ok()
+        .and_then(|px| px.checked_mul(4))
+    else {
         return false;
     };
     let Some(dst_stride) = usize::try_from(dst_w).ok().and_then(|w| w.checked_mul(4)) else {
@@ -246,11 +296,108 @@ fn blit_rgba_clipped(
             patch.as_rgba().get(src_start..src_end),
             dst.get_mut(dst_start..dst_end),
         ) {
-            dst_slice.copy_from_slice(src_slice);
+            on_row(dst_slice, src_slice);
         }
     }
 
     true
+}
+
+/// Blits `patch` at `top_left` into `dst` (size `dst_w x dst_h`) with bounds clipping.
+/// Returns `true` if at least one pixel fell within `dst` bounds.
+fn blit_rgba_clipped(
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    top_left: Point,
+    patch: &SelectionBuffer,
+) -> bool {
+    for_each_clipped_patch_row(
+        dst,
+        dst_w,
+        dst_h,
+        top_left,
+        patch,
+        |dst_slice, src_slice| {
+            dst_slice.copy_from_slice(src_slice);
+        },
+    )
+}
+
+#[inline]
+fn blend_channel(src_c: u8, dst_c: u8, src_a: u32, dst_a: u32, inv_a: u32, denom: u32) -> u8 {
+    let num = u32::from(src_c) * src_a * 255 + u32::from(dst_c) * dst_a * inv_a + denom / 2;
+    u8::try_from((num / denom).min(255)).unwrap_or(255)
+}
+
+/// Blends a single unpremultiplied RGBA8 source pixel over `dst` using integer
+/// Porter-Duff `source-over` compositing. Returns `true` when `src[3] > 0`.
+#[inline]
+fn blend_source_over(dst: &mut [u8; 4], src: [u8; 4]) -> bool {
+    let [sr, sg, sb, sa] = src;
+    let src_a = u32::from(sa);
+    if src_a == 0 {
+        return false;
+    }
+    if src_a == 255 {
+        *dst = src;
+        return true;
+    }
+
+    let [dr, dg, db, da] = *dst;
+    let dst_a = u32::from(da);
+    if dst_a == 0 {
+        *dst = src;
+        return true;
+    }
+
+    let inv_a = 255 - src_a;
+    let out_a = src_a + (dst_a * inv_a + 127) / 255;
+    let denom = src_a * 255 + dst_a * inv_a;
+    if denom == 0 {
+        *dst = [0, 0, 0, 0];
+        return true;
+    }
+
+    *dst = [
+        blend_channel(sr, dr, src_a, dst_a, inv_a, denom),
+        blend_channel(sg, dg, src_a, dst_a, inv_a, denom),
+        blend_channel(sb, db, src_a, dst_a, inv_a, denom),
+        u8::try_from(out_a.min(255)).unwrap_or(255),
+    ];
+    true
+}
+
+/// Alpha-composites `patch` at `top_left` into `dst` (size `dst_w x dst_h`) with bounds clipping.
+/// Returns `true` if at least one in-bounds pixel had `src_a > 0`.
+fn composite_rgba_clipped(
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    top_left: Point,
+    patch: &SelectionBuffer,
+) -> bool {
+    let mut wrote_any = false;
+    let _ = for_each_clipped_patch_row(
+        dst,
+        dst_w,
+        dst_h,
+        top_left,
+        patch,
+        |dst_slice, src_slice| {
+            for (dst_px, src_px) in dst_slice
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src_slice.as_chunks::<4>().0.iter())
+            {
+                if blend_source_over(dst_px, *src_px) {
+                    wrote_any = true;
+                }
+            }
+        },
+    );
+    wrote_any
 }
 
 impl Canvas {
@@ -326,6 +473,19 @@ impl Canvas {
         changed
     }
 
+    /// Alpha-composites `patch` onto the canvas at `top_left` using Porter-Duff `source-over`
+    /// blending with bounds clipping. Marks `dirty` and returns `true` when at least one
+    /// in-bounds pixel has non-zero source alpha.
+    pub fn composite_region(&mut self, top_left: Point, patch: &SelectionBuffer) -> bool {
+        let w = self.width();
+        let h = self.height();
+        let changed = composite_rgba_clipped(self.pixels_mut(), w, h, top_left, patch);
+        if changed {
+            self.mark_dirty();
+        }
+        changed
+    }
+
     /// Crops the canvas to the clamped intersection of `rect` and the current canvas bounds,
     /// preserving those pixels and marking the canvas `dirty`.
     ///
@@ -360,6 +520,19 @@ impl Canvas {
         out.clear();
         out.extend_from_slice(self.as_rgba());
         let _ = blit_rgba_clipped(out, self.width(), self.height(), top_left, patch);
+    }
+
+    /// Copies `self.as_rgba()` into `out` and alpha-composites `patch` at `top_left`
+    /// using Porter-Duff `source-over` blending without mutating `self` or `self.is_dirty()`.
+    pub fn copy_rgba_with_composite_preview(
+        &self,
+        out: &mut Vec<u8>,
+        top_left: Point,
+        patch: &SelectionBuffer,
+    ) {
+        out.clear();
+        out.extend_from_slice(self.as_rgba());
+        let _ = composite_rgba_clipped(out, self.width(), self.height(), top_left, patch);
     }
 }
 
@@ -546,5 +719,125 @@ mod tests {
         assert_eq!(canvas.get_pixel(1, 0), Some(Color::GREEN));
         assert_eq!(canvas.get_pixel(0, 1), Some(Color::BLUE));
         assert_eq!(canvas.get_pixel(1, 1), Some(Color::WHITE));
+    }
+
+    #[test]
+    fn composite_region_blends_alpha_and_clips_bounds() {
+        let mut canvas = Canvas::new(4, 4, Color::WHITE).unwrap();
+        // Set (1, 1) to transparent to test blending onto non-opaque destination
+        assert!(canvas.set_pixel(1, 1, Color::TRANSPARENT));
+        // Set (2, 1) to semi-transparent blue
+        assert!(canvas.set_pixel(2, 1, Color::rgba(0, 0, 255, 128)));
+        canvas.mark_clean();
+
+        // All-transparent patch does not dirty the canvas
+        let clear_patch =
+            SelectionBuffer::from_rgba(2, 2, [Color::TRANSPARENT.to_rgba_bytes(); 4].concat())
+                .unwrap();
+        assert!(!canvas.composite_region(Point::new(0, 0), &clear_patch));
+        assert!(!canvas.is_dirty());
+
+        // Completely out-of-bounds patch does not dirty the canvas
+        let opaque_patch =
+            SelectionBuffer::from_rgba(1, 1, Color::RED.to_rgba_bytes().to_vec()).unwrap();
+        assert!(!canvas.composite_region(Point::new(-2, 0), &opaque_patch));
+        assert!(!canvas.composite_region(Point::new(4, 4), &opaque_patch));
+        assert!(!canvas.is_dirty());
+
+        // Mixed patch:
+        // (0,0): transparent -> keeps WHITE at (0,0)
+        // (1,0): opaque RED -> overwrites WHITE at (1,0)
+        // (0,1): semi-transparent RED (255,0,0,128) over WHITE (255,255,255,255)
+        // (1,1): semi-transparent RED (255,0,0,128) over TRANSPARENT (0,0,0,0)
+        let mixed = SelectionBuffer::from_rgba(
+            2,
+            2,
+            [
+                Color::TRANSPARENT.to_rgba_bytes(),
+                Color::RED.to_rgba_bytes(),
+                Color::rgba(255, 0, 0, 128).to_rgba_bytes(),
+                Color::rgba(255, 0, 0, 128).to_rgba_bytes(),
+            ]
+            .concat(),
+        )
+        .unwrap();
+
+        assert!(canvas.composite_region(Point::new(0, 0), &mixed));
+        assert!(canvas.is_dirty());
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::WHITE));
+        assert_eq!(canvas.get_pixel(1, 0), Some(Color::RED));
+        // Semi-transparent red over opaque white: r=255, g/b ~= 127, a=255
+        let blended_white = canvas.get_pixel(0, 1).unwrap();
+        assert_eq!(blended_white.a, 255);
+        assert_eq!(blended_white.r, 255);
+        assert!((126..=128).contains(&blended_white.g));
+        assert!((126..=128).contains(&blended_white.b));
+        // Semi-transparent red over transparent: exact source pixel
+        assert_eq!(canvas.get_pixel(1, 1), Some(Color::rgba(255, 0, 0, 128)));
+
+        // Blend semi-transparent red over semi-transparent blue at (2, 1)
+        let semi_red =
+            SelectionBuffer::from_rgba(1, 1, Color::rgba(255, 0, 0, 128).to_rgba_bytes().to_vec())
+                .unwrap();
+        assert!(canvas.composite_region(Point::new(2, 1), &semi_red));
+        let blended_semi = canvas.get_pixel(2, 1).unwrap();
+        assert!(blended_semi.a > 128 && blended_semi.a < 255);
+        assert!(blended_semi.r > 150);
+        assert!(blended_semi.b > 50 && blended_semi.b < 150);
+    }
+
+    #[test]
+    fn copy_rgba_with_composite_preview_is_non_mutating_and_clips() {
+        let canvas = Canvas::new(4, 4, Color::WHITE).unwrap();
+        assert!(!canvas.is_dirty());
+
+        let patch = SelectionBuffer::from_rgba(
+            2,
+            2,
+            [
+                Color::RED.to_rgba_bytes(),
+                Color::TRANSPARENT.to_rgba_bytes(),
+                Color::TRANSPARENT.to_rgba_bytes(),
+                Color::BLUE.to_rgba_bytes(),
+            ]
+            .concat(),
+        )
+        .unwrap();
+
+        let mut preview = Vec::new();
+        canvas.copy_rgba_with_composite_preview(&mut preview, Point::new(-1, -1), &patch);
+        assert!(!canvas.is_dirty());
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::WHITE));
+
+        let preview_canvas = Canvas::from_rgba(4, 4, preview).unwrap();
+        assert_eq!(preview_canvas.get_pixel(0, 0), Some(Color::BLUE));
+        assert_eq!(preview_canvas.get_pixel(1, 0), Some(Color::WHITE));
+    }
+
+    #[test]
+    fn composite_region_preserves_exact_same_color_low_alpha() {
+        let mut canvas = Canvas::new(1, 1, Color::rgba(255, 255, 255, 8)).unwrap();
+        let patch = SelectionBuffer::from_rgba(
+            1,
+            1,
+            Color::rgba(255, 255, 255, 8).to_rgba_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(canvas.composite_region(Point::new(0, 0), &patch));
+        assert_eq!(canvas.get_pixel(0, 0), Some(Color::rgba(255, 255, 255, 16)));
+    }
+
+    #[test]
+    fn compute_placement_geometry_projects_and_rejects_off_canvas() {
+        let geom = super::compute_placement_geometry(4, 4, 8, 6, Point::new(0, 0)).unwrap();
+        assert_eq!((geom.projected_width, geom.projected_height), (8, 6));
+        assert!(geom.needs_expand);
+        assert_eq!(geom.bounds, SelectionRect::new(0, 0, 8, 6).unwrap());
+
+        let no_expand = super::compute_placement_geometry(8, 8, 4, 4, Point::new(2, 2)).unwrap();
+        assert!(!no_expand.needs_expand);
+        assert_eq!(no_expand.bounds, SelectionRect::new(2, 2, 4, 4).unwrap());
+
+        assert!(super::compute_placement_geometry(4, 4, 8, 8, Point::new(20, 20)).is_err());
     }
 }
