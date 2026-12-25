@@ -185,6 +185,7 @@ pub(crate) fn execute_headless(
         | Command::SelectCut
         | Command::SelectCopy
         | Command::SelectPaste { .. }
+        | Command::SelectResize { .. }
         | Command::SelectDelete
         | Command::SelectCrop
         | Command::HistoryUndo { .. }

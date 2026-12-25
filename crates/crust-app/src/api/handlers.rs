@@ -44,6 +44,7 @@ pub(super) const OPENAPI_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/selection/cut"),
     ("POST", "/v1/selection/copy"),
     ("POST", "/v1/selection/paste"),
+    ("POST", "/v1/selection/resize"),
     ("POST", "/v1/selection/delete"),
     ("POST", "/v1/selection/crop"),
     ("POST", "/v1/transform"),
@@ -88,6 +89,7 @@ pub(super) fn parse_route(method: &str, path: &str, body: &[u8]) -> Result<ApiCo
             Ok(ApiCommand::SelectionCopy)
         }
         ("POST", "/v1/selection/paste") => schema::parse_selection_paste(body),
+        ("POST", "/v1/selection/resize") => schema::parse_selection_resize(body),
         ("POST", "/v1/selection/delete") => {
             schema::reject_unknown_fields(&schema::parse_optional_object(body)?, &[])?;
             Ok(ApiCommand::SelectionDelete)
@@ -129,6 +131,7 @@ pub(super) fn parse_route(method: &str, path: &str, body: &[u8]) -> Result<ApiCo
             | "/v1/selection/cut"
             | "/v1/selection/copy"
             | "/v1/selection/paste"
+            | "/v1/selection/resize"
             | "/v1/selection/delete"
             | "/v1/selection/crop"
             | "/v1/transform"
@@ -319,6 +322,7 @@ fn execute_command_inner(
         | ApiCommand::SelectionCut
         | ApiCommand::SelectionCopy
         | ApiCommand::SelectionPaste { .. }
+        | ApiCommand::SelectionResize { .. }
         | ApiCommand::SelectionDelete
         | ApiCommand::SelectionCrop => exec_selection_command(state, &cmd),
         ApiCommand::Transform { operation, target } => exec_transform(state, operation, target),
@@ -426,10 +430,28 @@ fn exec_selection_command(
             state.copy_selection();
             Ok(mutation_ok(state, state.status_message.clone()))
         }
-        ApiCommand::SelectionPaste { at } => {
+        ApiCommand::SelectionPaste {
+            at,
+            width,
+            height,
+            alpha,
+        } => {
+            let target_size = width.zip(height);
             state
-                .paste_selection_checked(at)
+                .paste_selection_with_options(at, target_size, alpha)
                 .map_err(|msg| ApiError::unprocessable("paste_failed", msg))?;
+            Ok(mutation_ok(state, state.status_message.clone()))
+        }
+        ApiCommand::SelectionResize { width, height } => {
+            if state.selection.is_none() {
+                return Err(ApiError::unprocessable(
+                    "no_selection",
+                    "No active selection",
+                ));
+            }
+            state
+                .resize_active_selection(width, height)
+                .map_err(|msg| ApiError::unprocessable("resize_failed", msg))?;
             Ok(mutation_ok(state, state.status_message.clone()))
         }
         ApiCommand::SelectionDelete => {

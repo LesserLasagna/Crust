@@ -139,6 +139,13 @@ pub(super) enum ApiCommand {
     SelectionCopy,
     SelectionPaste {
         at: Option<Point>,
+        width: Option<u32>,
+        height: Option<u32>,
+        alpha: Option<bool>,
+    },
+    SelectionResize {
+        width: u32,
+        height: u32,
     },
     SelectionDelete,
     SelectionCrop,
@@ -515,12 +522,46 @@ pub(super) fn parse_selection_move(body: &[u8]) -> Result<ApiCommand, ApiError> 
 
 pub(super) fn parse_selection_paste(body: &[u8]) -> Result<ApiCommand, ApiError> {
     let map = parse_optional_object(body)?;
-    reject_unknown_fields(&map, &["at"])?;
+    reject_unknown_fields(&map, &["at", "width", "height", "alpha"])?;
     let at = match map.get("at") {
         None => None,
         Some(val) => Some(parse_point_value(val, "at")?),
     };
-    Ok(ApiCommand::SelectionPaste { at })
+    let width = match map.get("width") {
+        None => None,
+        Some(val) => Some(parse_dimension(val, "width")?),
+    };
+    let height = match map.get("height") {
+        None => None,
+        Some(val) => Some(parse_dimension(val, "height")?),
+    };
+    if width.is_some() != height.is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_params",
+            "Both 'width' and 'height' must be provided together",
+        ));
+    }
+    let alpha = match map.get("alpha") {
+        None => None,
+        Some(val) => Some(
+            val.as_bool()
+                .ok_or_else(|| invalid_param("'alpha' must be a boolean"))?,
+        ),
+    };
+    Ok(ApiCommand::SelectionPaste {
+        at,
+        width,
+        height,
+        alpha,
+    })
+}
+
+pub(super) fn parse_selection_resize(body: &[u8]) -> Result<ApiCommand, ApiError> {
+    let map = parse_required_object(body)?;
+    reject_unknown_fields(&map, &["width", "height"])?;
+    let width = parse_dimension(required_field(&map, "width")?, "width")?;
+    let height = parse_dimension(required_field(&map, "height")?, "height")?;
+    Ok(ApiCommand::SelectionResize { width, height })
 }
 
 pub(super) fn parse_transform(body: &[u8]) -> Result<ApiCommand, ApiError> {

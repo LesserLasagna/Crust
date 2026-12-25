@@ -76,10 +76,25 @@ impl PaintAppState {
     /// returning an error message if no image is available or limits are exceeded.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn paste_selection_checked(&mut self, at: Option<Point>) -> Result<(), String> {
+        self.paste_selection_with_options(at, None, None)
+    }
+
+    /// Pastes an image from the OS or in-app clipboard at `at` (default `(0, 0)`),
+    /// optionally scaling to `target_size` and configuring `alpha` compositing.
+    ///
+    /// # Errors
+    /// Returns an error if no clipboard image is available, scaling fails, or limits are exceeded.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn paste_selection_with_options(
+        &mut self,
+        at: Option<Point>,
+        target_size: Option<(u32, u32)>,
+        alpha: Option<bool>,
+    ) -> Result<(), String> {
         let Some(patch) = self.resolve_paste_patch() else {
             return Err(self.status_message.clone());
         };
-        self.place_pasted_patch(patch, at)
+        self.place_pasted_patch_with_options(patch, at, target_size, alpha)
     }
 
     /// Validates, expands the canvas if needed, and places `patch` as a floating selection
@@ -94,15 +109,78 @@ impl PaintAppState {
         patch: SelectionBuffer,
         at: Option<Point>,
     ) -> Result<(), String> {
+        self.place_pasted_patch_with_options(patch, at, None, None)
+    }
+
+    /// Validates, optionally scales, expands the canvas if needed, and places `patch` as a
+    /// floating selection at `at` (default `(0, 0)`).
+    ///
+    /// # Errors
+    /// Returns a human-readable error if resizing fails or projected bounds/budget are invalid.
+    pub(crate) fn place_pasted_patch_with_options(
+        &mut self,
+        patch: SelectionBuffer,
+        at: Option<Point>,
+        target_size: Option<(u32, u32)>,
+        alpha: Option<bool>,
+    ) -> Result<(), String> {
+        let patch = if let Some((w, h)) = target_size {
+            if let Err(msg) = validate_canvas_budget(w, h, self.max_texture_side) {
+                msg.clone_into(&mut self.status_message);
+                return Err(msg.to_owned());
+            }
+            patch
+                .resize_stretch(w, h)
+                .map_err(|err| format!("Paste resize failed: {err}"))?
+        } else {
+            patch
+        };
         let target = self.preflight_placement(patch.width(), patch.height(), at, "Paste")?;
+        let composite_alpha = alpha.unwrap_or_else(|| patch.has_transparency());
         self.place_floating_patch(
             patch,
             target,
             PASTE_ACTION,
-            false,
+            composite_alpha,
             "Pasted selection".to_owned(),
             "Paste",
         )
+    }
+
+    /// Resizes the active selection (lifting a stationary selection first) to `width x height`
+    /// using nearest-neighbor resampling, keeping it floating for further edits or commit.
+    ///
+    /// # Errors
+    /// Returns an error if no selection is active, or if dimensions exceed renderer/core limits.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn resize_active_selection(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        if self.selection.is_none() {
+            return Err("No active selection".to_owned());
+        }
+        if let Err(msg) = validate_canvas_budget(width, height, self.max_texture_side) {
+            msg.clone_into(&mut self.status_message);
+            return Err(msg.to_owned());
+        }
+        self.lift_selection_if_stationary();
+        let Some(active) = &mut self.selection else {
+            return Err("No active selection".to_owned());
+        };
+        let Some(floating) = &mut active.floating else {
+            return Err("No active selection".to_owned());
+        };
+        let resized = floating
+            .patch
+            .resize_stretch(width, height)
+            .map_err(|err| format!("Selection resize failed: {err}"))?;
+        floating.patch = resized;
+        self.update_floating_selection_bounds();
+        self.texture_dirty = true;
+        self.status_message = format!("Resized selection to {width}x{height}");
+        Ok(())
     }
 
     /// Validates, expands the canvas if needed, and places an imported [`crust_core::Canvas`]

@@ -31,7 +31,7 @@ Commands:
   canvas <new|open|place|save|resize|clear|png> ...
     (new/resize: 1..=16384 per side, width * height * 4 <= 64 MiB)
   draw <stroke|shape|fill|text|eyedropper> ...
-  select <set|move|commit|cancel|cut|copy|paste|delete|crop> ...
+  select <set|move|commit|cancel|cut|copy|paste|resize|delete|crop> ...
   transform <op> [--target auto|selection|canvas]
   history <undo|redo> [--steps N]
   view zoom <--factor F | --step in|out|reset>
@@ -312,6 +312,13 @@ pub(crate) enum Command {
     SelectCopy,
     SelectPaste {
         at: Option<Point>,
+        width: Option<u32>,
+        height: Option<u32>,
+        alpha: bool,
+    },
+    SelectResize {
+        width: u32,
+        height: u32,
     },
     SelectDelete,
     SelectCrop,
@@ -1047,6 +1054,7 @@ fn parse_select(args: &[String]) -> Result<Command, CliUsageError> {
             Ok(Command::SelectCopy)
         }
         "paste" => parse_select_paste(rest),
+        "resize" => parse_select_resize(rest),
         "delete" => {
             reject_extra(rest, "select delete")?;
             Ok(Command::SelectDelete)
@@ -1121,6 +1129,9 @@ fn parse_select_move(args: &[String]) -> Result<Command, CliUsageError> {
 
 fn parse_select_paste(args: &[String]) -> Result<Command, CliUsageError> {
     let mut at = None;
+    let mut width = None;
+    let mut height = None;
+    let mut alpha = false;
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
         idx += 1;
@@ -1131,6 +1142,9 @@ fn parse_select_paste(args: &[String]) -> Result<Command, CliUsageError> {
                     "--at",
                 )?);
             }
+            "--width" => width = Some(parse_dim_flag(args, &mut idx, "--width")?),
+            "--height" => height = Some(parse_dim_flag(args, &mut idx, "--height")?),
+            "--alpha" => alpha = true,
             other => {
                 return Err(usage_err(format!(
                     "Unknown option '{other}' for select paste"
@@ -1138,7 +1152,38 @@ fn parse_select_paste(args: &[String]) -> Result<Command, CliUsageError> {
             }
         }
     }
-    Ok(Command::SelectPaste { at })
+    if width.is_some() != height.is_some() {
+        return Err(usage_err(
+            "select paste requires both --width and --height together",
+        ));
+    }
+    Ok(Command::SelectPaste {
+        at,
+        width,
+        height,
+        alpha,
+    })
+}
+
+fn parse_select_resize(args: &[String]) -> Result<Command, CliUsageError> {
+    let (mut width, mut height) = (None, None);
+    let mut idx = 0;
+    while let Some(flag) = args.get(idx) {
+        idx += 1;
+        match flag.as_str() {
+            "--width" => width = Some(parse_dim_flag(args, &mut idx, "--width")?),
+            "--height" => height = Some(parse_dim_flag(args, &mut idx, "--height")?),
+            other => {
+                return Err(usage_err(format!(
+                    "Unknown option '{other}' for select resize"
+                )));
+            }
+        }
+    }
+    Ok(Command::SelectResize {
+        width: width.ok_or_else(|| usage_err("select resize requires --width"))?,
+        height: height.ok_or_else(|| usage_err("select resize requires --height"))?,
+    })
 }
 
 fn parse_transform(args: &[String]) -> Result<Command, CliUsageError> {

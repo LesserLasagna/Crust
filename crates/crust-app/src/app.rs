@@ -28,6 +28,7 @@ mod omni_bar;
 mod pixel_grid;
 mod pixel_icons;
 mod resize_handles;
+mod selection_handles;
 mod settings;
 mod text_overlay;
 mod timeline;

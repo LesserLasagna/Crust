@@ -223,3 +223,80 @@ fn place_imported_canvas_rejects_oversized_dimensions_before_copying() {
     assert!(app.state.selection.is_none());
     assert!(!app.state.history.can_undo());
 }
+
+#[test]
+fn headless_selection_resize_handle_drag_with_shift_lock() {
+    use crate::app::selection_handles;
+    use crate::state::SelectionResizeHandle;
+
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    app.state.canvas = crust_core::Canvas::new(16, 16, Color::WHITE).unwrap();
+    let mut patch_rgba = Vec::with_capacity(4 * 2 * 4);
+    for _ in 0..8 {
+        patch_rgba.extend_from_slice(&[0, 0, 255, 255]);
+    }
+    let patch = crust_core::SelectionBuffer::from_rgba(4, 2, patch_rgba).unwrap();
+    app.state.place_pasted_patch(patch, None).unwrap();
+
+    run_frame(&ctx, &mut app, egui::RawInput::default());
+    let rect = app.canvas_rect.expect("canvas_rect recorded");
+    let outline = app.state.selection_outline_rect().unwrap();
+    let se_center = selection_handles::handle_center(
+        rect,
+        outline,
+        app.state.zoom,
+        SelectionResizeHandle::SouthEast,
+    );
+    let drag_target = rect.min + egui::vec2(8.0 * app.state.zoom, 10.0 * app.state.zoom);
+
+    // Frame 1: move to SouthEast handle and press primary with Shift held.
+    run_frame(
+        &ctx,
+        &mut app,
+        egui::RawInput {
+            events: vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+                egui::Event::PointerMoved(se_center),
+                egui::Event::PointerButton {
+                    pos: se_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::SHIFT,
+                },
+            ],
+            ..Default::default()
+        },
+    );
+    // Frame 2: drag to target -> 4x2 (2:1) dragged to width 8 locks height to 4.
+    run_frame(
+        &ctx,
+        &mut app,
+        egui::RawInput {
+            events: vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+                egui::Event::PointerMoved(drag_target),
+            ],
+            ..Default::default()
+        },
+    );
+    assert!(app.state.selection_resize_drag.is_some());
+    assert_eq!(app.state.selection_outline_rect(), Some((0, 0, 20, 10)));
+
+    run_frame(
+        &ctx,
+        &mut app,
+        egui::RawInput {
+            events: vec![egui::Event::PointerButton {
+                pos: drag_target,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+            ..Default::default()
+        },
+    );
+    assert!(app.state.selection_resize_drag.is_none());
+    assert_eq!(app.state.selection_outline_rect(), Some((0, 0, 20, 10)));
+    assert_eq!(app.state.status_message, "Resized selection to 20x10");
+}

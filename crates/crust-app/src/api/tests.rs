@@ -874,6 +874,57 @@ fn canvas_place_commit_single_undo_with_alpha() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn selection_resize_and_paste_scale_alpha_roundtrip() {
+    let mut canvas = Canvas::new(8, 8, crust_core::Color::WHITE).unwrap();
+    assert!(canvas.set_pixel(1, 1, crust_core::Color::RED));
+    assert!(canvas.set_pixel(2, 1, crust_core::Color::TRANSPARENT));
+    let mut state = PaintAppState::with_canvas(canvas);
+
+    // No active selection -> 422
+    let no_sel = parse_route("POST", "/v1/selection/resize", br#"{"width":4,"height":4}"#).unwrap();
+    assert_eq!(execute_command(&mut state, no_sel).status, 422);
+
+    // Select 2x1 and resize to 4x2 (lifts stationary selection)
+    let set_cmd = parse_route(
+        "POST",
+        "/v1/selection/set",
+        br#"{"x":1,"y":1,"width":2,"height":1}"#,
+    )
+    .unwrap();
+    assert_eq!(execute_command(&mut state, set_cmd).status, 200);
+    let resize_cmd =
+        parse_route("POST", "/v1/selection/resize", br#"{"width":4,"height":2}"#).unwrap();
+    assert_eq!(execute_command(&mut state, resize_cmd).status, 200);
+    let floating = state
+        .selection
+        .as_ref()
+        .and_then(|s| s.floating.as_ref())
+        .unwrap();
+    assert_eq!((floating.patch.width(), floating.patch.height()), (4, 2));
+
+    // Copy and paste scaled with alpha: true over painted pixel
+    let copy_cmd = parse_route("POST", "/v1/selection/copy", b"{}").unwrap();
+    assert_eq!(execute_command(&mut state, copy_cmd).status, 200);
+    assert!(state.canvas.set_pixel(5, 5, crust_core::Color::BLUE));
+
+    // Single width without height is rejected
+    assert!(parse_route("POST", "/v1/selection/paste", br#"{"width":2}"#).is_err());
+
+    let paste_cmd = parse_route(
+        "POST",
+        "/v1/selection/paste",
+        br#"{"at":{"x":4,"y":5},"width":2,"height":1,"alpha":true}"#,
+    )
+    .unwrap();
+    assert_eq!(execute_command(&mut state, paste_cmd).status, 200);
+    let commit_cmd = parse_route("POST", "/v1/selection/commit", b"{}").unwrap();
+    assert_eq!(execute_command(&mut state, commit_cmd).status, 200);
+    // (4,5) gets RED; (5,5) had TRANSPARENT pasted with alpha=true so BLUE is preserved
+    assert_eq!(state.canvas.get_pixel(4, 5), Some(crust_core::Color::RED));
+    assert_eq!(state.canvas.get_pixel(5, 5), Some(crust_core::Color::BLUE));
+}
+
 #[cfg(unix)]
 mod session_dir_privacy {
     use std::fs;

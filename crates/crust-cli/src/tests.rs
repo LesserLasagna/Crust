@@ -687,6 +687,22 @@ fn canvas_place_off_canvas_returns_nonzero_and_leaves_target_unchanged() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn run_live_json(url: &str, token: &str, sub: &[&str]) -> u8 {
+    let mut args = vec![
+        "--url".to_owned(),
+        url.to_owned(),
+        "--token".to_owned(),
+        token.to_owned(),
+        "--json".to_owned(),
+    ];
+    args.extend(sub.iter().map(|s| (*s).to_owned()));
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run(&args, &mut out, &mut err);
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    code
+}
+
 #[test]
 fn select_copy_and_paste_dispatch_live_routes_and_reject_headless() {
     let ok_body = serde_json::to_vec(&serde_json::json!({
@@ -697,41 +713,11 @@ fn select_copy_and_paste_dispatch_live_routes_and_reject_headless() {
     .unwrap();
     let (url, log, handle) = spawn_mock_api(2, "200 OK", "application/json", ok_body);
 
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    let copy_code = run(
-        &[
-            "--url".to_owned(),
-            url.clone(),
-            "--token".to_owned(),
-            "tok-189".to_owned(),
-            "--json".to_owned(),
-            "select".to_owned(),
-            "copy".to_owned(),
-        ],
-        &mut out,
-        &mut err,
+    assert_eq!(run_live_json(&url, "tok-189", &["select", "copy"]), 0);
+    assert_eq!(
+        run_live_json(&url, "tok-189", &["select", "paste", "--at", "4,5"]),
+        0
     );
-    assert_eq!(copy_code, 0, "stderr: {}", String::from_utf8_lossy(&err));
-
-    out.clear();
-    err.clear();
-    let paste_code = run(
-        &[
-            "--url".to_owned(),
-            url,
-            "--token".to_owned(),
-            "tok-189".to_owned(),
-            "--json".to_owned(),
-            "select".to_owned(),
-            "paste".to_owned(),
-            "--at".to_owned(),
-            "4,5".to_owned(),
-        ],
-        &mut out,
-        &mut err,
-    );
-    assert_eq!(paste_code, 0, "stderr: {}", String::from_utf8_lossy(&err));
     handle.join().unwrap();
 
     let calls = log.lock().unwrap();
@@ -748,8 +734,8 @@ fn select_copy_and_paste_dispatch_live_routes_and_reject_headless() {
 
     // Headless mode refuses clipboard-dependent select copy / select paste cleanly
     for sub in ["copy", "paste"] {
-        out.clear();
-        err.clear();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
         let code = run(
             &[
                 "--file".to_owned(),
@@ -762,6 +748,71 @@ fn select_copy_and_paste_dispatch_live_routes_and_reject_headless() {
         );
         assert_eq!(code, 1);
     }
+}
+
+#[test]
+fn select_resize_and_paste_options_dispatch_live_routes() {
+    let ok_body = serde_json::to_vec(&serde_json::json!({
+        "ok": true,
+        "message": "ok",
+        "state": {}
+    }))
+    .unwrap();
+    let (url, log, handle) = spawn_mock_api(2, "200 OK", "application/json", ok_body);
+
+    assert_eq!(
+        run_live_json(
+            &url,
+            "tok-190",
+            &["select", "resize", "--width", "40", "--height", "30"]
+        ),
+        0
+    );
+    assert_eq!(
+        run_live_json(
+            &url,
+            "tok-190",
+            &[
+                "select", "paste", "--at", "5,6", "--width", "20", "--height", "15", "--alpha"
+            ]
+        ),
+        0
+    );
+    handle.join().unwrap();
+
+    let calls = log.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        (calls[0].method.as_str(), calls[0].path.as_str()),
+        ("POST", "/v1/selection/resize")
+    );
+    let resize_body: Value = serde_json::from_str(&calls[0].body).unwrap();
+    assert_eq!(resize_body, serde_json::json!({"width": 40, "height": 30}));
+    assert_eq!(
+        (calls[1].method.as_str(), calls[1].path.as_str()),
+        ("POST", "/v1/selection/paste")
+    );
+    let paste_body: Value = serde_json::from_str(&calls[1].body).unwrap();
+    drop(calls);
+    assert_eq!(
+        paste_body,
+        serde_json::json!({"at": {"x": 5, "y": 6}, "width": 20, "height": 15, "alpha": true})
+    );
+
+    // Reject single --width without --height
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let bad_code = run(
+        &[
+            "select".to_owned(),
+            "paste".to_owned(),
+            "--width".to_owned(),
+            "20".to_owned(),
+        ],
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(bad_code, 2);
 }
 
 #[cfg(unix)]

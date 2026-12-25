@@ -3,7 +3,7 @@
 use crust_core::Tool;
 use eframe::egui;
 
-use super::{PaintApp, pixel_grid, resize_handles};
+use super::{PaintApp, pixel_grid, resize_handles, selection_handles};
 use crate::state::{ActiveModal, PointerButton};
 use crate::theme;
 
@@ -34,7 +34,20 @@ impl PaintApp {
     }
 
     pub(super) fn handle_viewport_pointer(&mut self, response: &egui::Response, rect: egui::Rect) {
-        if self.state.modal != ActiveModal::None || self.state.resize_drag.is_some() {
+        if self.state.modal != ActiveModal::None
+            || self.state.resize_drag.is_some()
+            || self.state.selection_resize_drag.is_some()
+        {
+            return;
+        }
+        if let Some(pos) = response.interact_pointer_pos()
+            && selection_handles::hits_any_handle(
+                rect,
+                self.state.selection_outline_rect(),
+                self.state.zoom,
+                pos,
+            )
+        {
             return;
         }
         let shift = response.ctx.input(|i| i.modifiers.shift);
@@ -95,11 +108,18 @@ impl PaintApp {
                 .as_ref()
                 .is_some_and(|s| s.floating.is_some())
             && self.state.drag.is_none()
+            && self.state.selection_resize_drag.is_none()
             && bg_response.clicked_by(egui::PointerButton::Primary)
             && let Some(rect) = canvas_rect
             && let Some(pos) = bg_response.interact_pointer_pos()
             && !rect.contains(pos)
             && !resize_handles::hits_any_handle(rect, pos)
+            && !selection_handles::hits_any_handle(
+                rect,
+                self.state.selection_outline_rect(),
+                self.state.zoom,
+                pos,
+            )
         {
             self.state.commit_floating_selection();
         }
@@ -175,6 +195,7 @@ impl PaintApp {
 
                     self.paint_selection_outline(&painter, rect);
                     self.paint_history_flash(&painter, rect);
+                    selection_handles::draw_and_handle_selection_handles(ui, rect, &mut self.state);
                     resize_handles::draw_and_handle_resize_handles(ui, rect, &mut self.state);
                     if self.texture_error.is_none() {
                         self.handle_viewport_pointer(&response, rect);
