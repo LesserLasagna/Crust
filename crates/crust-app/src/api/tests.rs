@@ -772,6 +772,17 @@ fn api_stroke_that_never_reaches_the_canvas_records_no_history() {
     let entering = br##"{"tool": "pencil", "color": "#FF0000", "size": 1, "points": [{"x": -5, "y": 2}, {"x": 3, "y": 2}]}"##;
     assert_eq!(stroke(&mut state, entering), 200);
     assert_eq!((state.history.undo_len(), state.history.redo_len()), (1, 0));
+
+    // Near-edge segment painted by `draw_line` also records a pre-stroke snapshot.
+    let mut edge_state =
+        PaintAppState::with_canvas(Canvas::new(16, 16, crust_core::Color::WHITE).unwrap());
+    let edge_blank = edge_state.canvas.clone();
+    let near_edge = br##"{"tool": "pencil", "color": "#FF0000", "size": 1, "points": [{"x": -13, "y": 0}, {"x": 10, "y": -2}]}"##;
+    assert_eq!(stroke(&mut edge_state, near_edge), 200);
+    assert_ne!(edge_state.canvas, edge_blank);
+    assert_eq!(edge_state.history.undo_len(), 1);
+    assert!(edge_state.undo());
+    assert_eq!(edge_state.canvas, edge_blank);
 }
 
 #[test]
