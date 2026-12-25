@@ -182,16 +182,20 @@ fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> boo
             // Commands first, then the keys that are not commands, then the tools.
             let (tools, commands): (Vec<&CommandEntry>, Vec<&CommandEntry>) = COMMANDS
                 .iter()
-                .filter(|entry| !entry.hint.is_empty())
+                .filter(|entry| !entry.chords.is_empty())
                 .partition(|entry| entry.selected_tool().is_some());
             let rows = commands
                 .iter()
-                .map(|entry| (entry.hint, entry.label.to_owned()))
-                .chain(EXTRA_SHORTCUTS.iter().map(|&(k, d)| (k, d.to_owned())))
+                .map(|entry| (entry.hint(), entry.label.to_owned()))
+                .chain(
+                    EXTRA_SHORTCUTS
+                        .iter()
+                        .map(|extra| (extra.hint(), extra.label.to_owned())),
+                )
                 .chain(
                     tools
                         .iter()
-                        .map(|entry| (entry.hint, format!("{} tool", entry.label))),
+                        .map(|entry| (entry.hint(), format!("{} tool", entry.label))),
                 );
             for (keys, desc) in rows {
                 ui.label(mono(keys, 10.5, theme::STEEL));

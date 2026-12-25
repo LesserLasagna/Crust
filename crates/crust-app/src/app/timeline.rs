@@ -387,4 +387,210 @@ mod tests {
         frame(&ctx, &mut app);
         assert_eq!(app.timeline_thumbs.current_builds, built + 2);
     }
+
+    fn frame_sized(
+        ctx: &egui::Context,
+        app: &mut PaintApp,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.render_ui(ui))
+    }
+
+    fn uploaded_color_image(
+        output: &egui::FullOutput,
+        id: egui::TextureId,
+    ) -> Option<&egui::ColorImage> {
+        output.textures_delta.set.iter().find_map(|(tid, deltas)| {
+            (*tid == id).then_some(deltas.last()?).map(|delta| {
+                let egui::ImageData::Color(image) = &delta.image;
+                image.as_ref()
+            })
+        })
+    }
+
+    fn find_text_center(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Pos2> {
+        find_text_pos_and_clip(shapes, needle).map(|(pos, _)| pos)
+    }
+
+    fn find_text_pos_and_clip(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+    ) -> Option<(egui::Pos2, egui::Rect)> {
+        shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == needle => Some((
+                egui::Rect::from_min_size(text.pos, text.galley.size()).center(),
+                clipped.clip_rect,
+            )),
+            _ => None,
+        })
+    }
+
+    fn frame_at(
+        ctx: &egui::Context,
+        app: &mut PaintApp,
+        size: egui::Vec2,
+        time: f64,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.render_ui(ui));
+        output.textures_delta.clear();
+        output
+    }
+
+    #[test]
+    fn timeline_scrolls_current_tile_into_view_when_history_moves() {
+        let ctx = egui::Context::default();
+        let size = egui::vec2(320.0, 600.0);
+        let mut app = PaintApp::new();
+        let mut time = 0.0;
+        let _ = frame_at(&ctx, &mut app, size, time);
+
+        // Push enough edits to overflow the narrow 320 pt horizontal timeline strip.
+        for x in 0..10 {
+            dot(&mut app, x);
+        }
+        // Advance time over a few frames so egui applies and settles scroll_to_me.
+        let mut out_end = frame_at(&ctx, &mut app, size, time);
+        for _ in 0..5 {
+            time += 0.1;
+            out_end = frame_at(&ctx, &mut app, size, time);
+        }
+        let start_after_edits = find_text_pos_and_clip(&out_end.shapes, "Start");
+        let (last_pos, last_clip) = out_end
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Pencil" => Some((
+                    egui::Rect::from_min_size(text.pos, text.galley.size()).center(),
+                    clipped.clip_rect,
+                )),
+                _ => None,
+            })
+            .next_back()
+            .expect("latest Pencil tile laid out");
+        assert!(
+            last_pos.x >= last_clip.left() && last_pos.x <= last_clip.right(),
+            "latest tile {last_pos:?} should be inside clip {last_clip:?}"
+        );
+        assert!(
+            start_after_edits.is_none_or(|(pos, clip)| pos.x < clip.left()),
+            "expected Start to be scrolled left past clip, got {start_after_edits:?}"
+        );
+
+        // Jumping back to Start reveals it inside the visible strip again.
+        assert!(app.state.jump_to_history_state(0));
+        let mut out_start = frame_at(&ctx, &mut app, size, time);
+        for _ in 0..5 {
+            time += 0.1;
+            out_start = frame_at(&ctx, &mut app, size, time);
+        }
+        let (start_pos, start_clip) =
+            find_text_pos_and_clip(&out_start.shapes, "Start").expect("Start visible");
+        assert!(
+            start_pos.x >= start_clip.left() && start_pos.x <= start_clip.right(),
+            "Start tile {start_pos:?} should be inside clip {start_clip:?}"
+        );
+    }
+
+    #[test]
+    fn current_thumbnail_renders_committed_pixels_during_floating_selection() {
+        let ctx = egui::Context::default();
+        let size = egui::vec2(1024.0, 768.0);
+        let mut app = PaintApp::new();
+        app.state.canvas = crust_core::Canvas::new(8, 8, crust_core::Color::WHITE).unwrap();
+        app.state.texture_dirty = true;
+        dot(&mut app, 0);
+        let mut init = frame_sized(&ctx, &mut app, size, vec![]);
+        init.textures_delta.clear();
+
+        // Lift and move a floating selection; drag is finished (settled), yet uncommitted.
+        app.state.set_tool(Tool::Select);
+        app.state
+            .begin_stroke(Point::new(0, 0), PointerButton::Primary);
+        app.state.continue_stroke(Point::new(1, 1));
+        app.state.end_stroke();
+        app.state
+            .begin_stroke(Point::new(0, 0), PointerButton::Primary);
+        app.state.continue_stroke(Point::new(4, 4));
+        app.state.end_stroke();
+        assert!(app.state.drag.is_none());
+        assert_ne!(
+            app.state.canvas.as_rgba(),
+            app.state.committed_canvas().as_rgba()
+        );
+
+        let expected = super::thumbnail_image(app.state.committed_canvas());
+        let uncommitted = super::thumbnail_image(&app.state.canvas);
+        assert_ne!(expected.pixels(), uncommitted.pixels());
+
+        let mut out = frame_sized(&ctx, &mut app, size, vec![]);
+        let thumb_id = app
+            .timeline_thumbs
+            .current
+            .as_ref()
+            .expect("current thumb exists")
+            .id();
+        let uploaded =
+            uploaded_color_image(&out, thumb_id).expect("current thumb texture re-uploaded");
+        assert_eq!(uploaded.pixels(), expected.pixels());
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn clicking_a_timeline_tile_uploads_restored_texture_in_the_same_frame() {
+        let ctx = egui::Context::default();
+        let size = egui::vec2(1024.0, 768.0);
+        let mut app = PaintApp::new();
+        app.state.canvas = crust_core::Canvas::new(8, 8, crust_core::Color::WHITE).unwrap();
+        app.state.primary_color = crust_core::Color::BLACK;
+        app.state.texture_dirty = true;
+        dot(&mut app, 0);
+        let mut initial = frame_sized(&ctx, &mut app, size, vec![]);
+        initial.textures_delta.clear();
+        assert!(!app.state.texture_dirty);
+        assert_eq!(app.state.history.cursor(), 1);
+        assert_eq!(
+            app.state.canvas.get_pixel(0, 0),
+            Some(crust_core::Color::BLACK)
+        );
+
+        let start_center = find_text_center(&initial.shapes, "Start").expect("Start tile visible");
+        let button = |pressed| egui::Event::PointerButton {
+            pos: start_center,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut down = frame_sized(
+            &ctx,
+            &mut app,
+            size,
+            vec![egui::Event::PointerMoved(start_center), button(true)],
+        );
+        down.textures_delta.clear();
+        let mut up = frame_sized(&ctx, &mut app, size, vec![button(false)]);
+
+        // The jump, texture clear, and GPU upload of the white Start canvas all happen now.
+        assert_eq!(app.state.history.cursor(), 0);
+        assert!(!app.state.texture_dirty);
+        assert_eq!(
+            app.state.canvas.get_pixel(0, 0),
+            Some(crust_core::Color::WHITE)
+        );
+        let canvas_id = app.texture.as_ref().expect("canvas texture exists").id();
+        let uploaded =
+            uploaded_color_image(&up, canvas_id).expect("canvas texture uploaded same frame");
+        assert_eq!(uploaded.pixels()[0], egui::Color32::WHITE);
+        up.textures_delta.clear();
+    }
 }
