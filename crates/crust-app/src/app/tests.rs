@@ -1477,3 +1477,6 @@ fn clicking_texture_error_notice_leaves_hidden_canvas_untouched() {
     assert_eq!(app.state.canvas.get_pixel(4, 4), Some(Color::WHITE));
     assert_eq!(app.state.canvas.get_pixel(12, 8), Some(Color::WHITE));
 }
+
+#[path = "tests/place.rs"]
+mod place;

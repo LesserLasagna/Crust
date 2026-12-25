@@ -431,6 +431,13 @@ fn canvas_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<V
             Some(("POST", "/v1/canvas/new", Some(obj)))
         }
         Command::CanvasOpen(path) => Some(("POST", "/v1/canvas/open", Some(json!({"path": path})))),
+        Command::CanvasPlace { path, at, commit } => {
+            let mut obj = json!({"path": path, "commit": commit});
+            if let (Some(p), Some(m)) = (at, obj.as_object_mut()) {
+                m.insert("at".to_owned(), json!({"x": p.x, "y": p.y}));
+            }
+            Some(("POST", "/v1/canvas/place", Some(obj)))
+        }
         Command::CanvasSave(path) => {
             let body = path
                 .as_ref()
@@ -533,10 +540,32 @@ fn select_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<V
         Command::SelectCancel => Some(("POST", "/v1/selection/cancel", None)),
         Command::SelectCut => Some(("POST", "/v1/selection/cut", None)),
         Command::SelectCopy => Some(("POST", "/v1/selection/copy", None)),
-        Command::SelectPaste { at } => {
-            let body = at.map_or_else(|| json!({}), |p| json!({"at": {"x": p.x, "y": p.y}}));
+        Command::SelectPaste {
+            at,
+            width,
+            height,
+            alpha,
+        } => {
+            let mut body = json!({});
+            if let Some(m) = body.as_object_mut() {
+                if let Some(p) = at {
+                    m.insert("at".to_owned(), json!({"x": p.x, "y": p.y}));
+                }
+                if let (Some(w), Some(h)) = (width, height) {
+                    m.insert("width".to_owned(), json!(w));
+                    m.insert("height".to_owned(), json!(h));
+                }
+                if *alpha {
+                    m.insert("alpha".to_owned(), json!(true));
+                }
+            }
             Some(("POST", "/v1/selection/paste", Some(body)))
         }
+        Command::SelectResize { width, height } => Some((
+            "POST",
+            "/v1/selection/resize",
+            Some(json!({"width": width, "height": height})),
+        )),
         Command::SelectDelete => Some(("POST", "/v1/selection/delete", None)),
         Command::SelectCrop => Some(("POST", "/v1/selection/crop", None)),
         _ => None,

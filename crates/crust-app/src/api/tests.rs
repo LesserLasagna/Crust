@@ -688,6 +688,7 @@ fn api_resize_budget_rejection_preserves_pending_edits() {
             patch,
             offset: Point::new(2, 2),
             action: "Paste",
+            composite_alpha: false,
         }),
     });
     let before_rgba = state.canvas.as_rgba().to_vec();
@@ -771,6 +772,157 @@ fn api_stroke_that_never_reaches_the_canvas_records_no_history() {
     let entering = br##"{"tool": "pencil", "color": "#FF0000", "size": 1, "points": [{"x": -5, "y": 2}, {"x": 3, "y": 2}]}"##;
     assert_eq!(stroke(&mut state, entering), 200);
     assert_eq!((state.history.undo_len(), state.history.redo_len()), (1, 0));
+
+    // Near-edge segment painted by `draw_line` also records a pre-stroke snapshot.
+    let mut edge_state =
+        PaintAppState::with_canvas(Canvas::new(16, 16, crust_core::Color::WHITE).unwrap());
+    let edge_blank = edge_state.canvas.clone();
+    let near_edge = br##"{"tool": "pencil", "color": "#FF0000", "size": 1, "points": [{"x": -13, "y": 0}, {"x": 10, "y": -2}]}"##;
+    assert_eq!(stroke(&mut edge_state, near_edge), 200);
+    assert_ne!(edge_state.canvas, edge_blank);
+    assert_eq!(edge_state.history.undo_len(), 1);
+    assert!(edge_state.undo());
+    assert_eq!(edge_state.canvas, edge_blank);
+}
+
+#[test]
+fn canvas_place_floating_and_cancel_with_alpha() {
+    let dir = std::env::temp_dir().join(format!("crust-api-place-float-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut overlay = Canvas::new(3, 2, crust_core::Color::TRANSPARENT).unwrap();
+    assert!(overlay.set_pixel(1, 0, crust_core::Color::RED));
+    let overlay_path = dir.join("overlay.png");
+    overlay.save_png(&overlay_path).unwrap();
+
+    let mut state =
+        PaintAppState::with_canvas(Canvas::new(2, 2, crust_core::Color::WHITE).unwrap());
+
+    // Missing file returns 404 without mutating state
+    let missing_body = serde_json::to_vec(&serde_json::json!({
+        "path": dir.join("missing.png").display().to_string(),
+    }))
+    .unwrap();
+    let missing_cmd = parse_route("POST", "/v1/canvas/place", &missing_body).unwrap();
+    assert_eq!(execute_command(&mut state, missing_cmd).status, 404);
+    assert_eq!((state.canvas.width(), state.canvas.height()), (2, 2));
+    assert!(state.selection.is_none());
+
+    // Floating placement auto-expands canvas and previews alpha over white
+    let place_body = serde_json::to_vec(&serde_json::json!({
+        "path": overlay_path.display().to_string(),
+        "at": {"x": 0, "y": 0},
+        "commit": false,
+    }))
+    .unwrap();
+    let place_cmd = parse_route("POST", "/v1/canvas/place", &place_body).unwrap();
+    assert_eq!(execute_command(&mut state, place_cmd).status, 200);
+    assert_eq!((state.canvas.width(), state.canvas.height()), (3, 2));
+    assert!(state.selection.is_some());
+    assert_eq!(state.history.undo_len(), 0);
+    let preview = state.display_rgba().to_vec();
+    let preview_canvas = Canvas::from_rgba(3, 2, preview).unwrap();
+    assert_eq!(
+        preview_canvas.get_pixel(0, 0),
+        Some(crust_core::Color::WHITE)
+    );
+    assert_eq!(preview_canvas.get_pixel(1, 0), Some(crust_core::Color::RED));
+
+    // Cancel restores pre-expand 2x2 canvas
+    state.cancel_selection_or_drag();
+    assert_eq!((state.canvas.width(), state.canvas.height()), (2, 2));
+    assert!(state.selection.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn canvas_place_commit_single_undo_with_alpha() {
+    let dir = std::env::temp_dir().join(format!("crust-api-place-commit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut overlay = Canvas::new(3, 2, crust_core::Color::TRANSPARENT).unwrap();
+    assert!(overlay.set_pixel(1, 0, crust_core::Color::RED));
+    assert!(overlay.set_pixel(2, 1, crust_core::Color::rgba(0, 0, 255, 128)));
+    let overlay_path = dir.join("overlay.png");
+    overlay.save_png(&overlay_path).unwrap();
+
+    let mut state =
+        PaintAppState::with_canvas(Canvas::new(2, 2, crust_core::Color::WHITE).unwrap());
+
+    let commit_body = serde_json::to_vec(&serde_json::json!({
+        "path": overlay_path.display().to_string(),
+        "at": {"x": 0, "y": 0},
+        "commit": true,
+    }))
+    .unwrap();
+    let commit_cmd = parse_route("POST", "/v1/canvas/place", &commit_body).unwrap();
+    assert_eq!(execute_command(&mut state, commit_cmd).status, 200);
+    assert!(state.selection.is_none());
+    assert_eq!(state.history.undo_len(), 1);
+    assert_eq!(state.canvas.get_pixel(0, 0), Some(crust_core::Color::WHITE));
+    assert_eq!(state.canvas.get_pixel(1, 0), Some(crust_core::Color::RED));
+    let blended = state.canvas.get_pixel(2, 1).unwrap();
+    assert_eq!((blended.a, blended.b), (255, 255));
+    assert!((126..=128).contains(&blended.r));
+
+    assert!(state.undo());
+    assert_eq!((state.canvas.width(), state.canvas.height()), (2, 2));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn selection_resize_and_paste_scale_alpha_roundtrip() {
+    let mut canvas = Canvas::new(8, 8, crust_core::Color::WHITE).unwrap();
+    assert!(canvas.set_pixel(1, 1, crust_core::Color::RED));
+    assert!(canvas.set_pixel(2, 1, crust_core::Color::TRANSPARENT));
+    let mut state = PaintAppState::with_canvas(canvas);
+
+    // No active selection -> 422
+    let no_sel = parse_route("POST", "/v1/selection/resize", br#"{"width":4,"height":4}"#).unwrap();
+    assert_eq!(execute_command(&mut state, no_sel).status, 422);
+
+    // Select 2x1 and resize to 4x2 (lifts stationary selection)
+    let set_cmd = parse_route(
+        "POST",
+        "/v1/selection/set",
+        br#"{"x":1,"y":1,"width":2,"height":1}"#,
+    )
+    .unwrap();
+    assert_eq!(execute_command(&mut state, set_cmd).status, 200);
+    let resize_cmd =
+        parse_route("POST", "/v1/selection/resize", br#"{"width":4,"height":2}"#).unwrap();
+    assert_eq!(execute_command(&mut state, resize_cmd).status, 200);
+    let floating = state
+        .selection
+        .as_ref()
+        .and_then(|s| s.floating.as_ref())
+        .unwrap();
+    assert_eq!((floating.patch.width(), floating.patch.height()), (4, 2));
+
+    // Copy and paste scaled with alpha: true over painted pixel
+    let copy_cmd = parse_route("POST", "/v1/selection/copy", b"{}").unwrap();
+    assert_eq!(execute_command(&mut state, copy_cmd).status, 200);
+    assert!(state.canvas.set_pixel(5, 5, crust_core::Color::BLUE));
+
+    // Single width without height is rejected
+    assert!(parse_route("POST", "/v1/selection/paste", br#"{"width":2}"#).is_err());
+
+    let paste_cmd = parse_route(
+        "POST",
+        "/v1/selection/paste",
+        br#"{"at":{"x":4,"y":5},"width":2,"height":1,"alpha":true}"#,
+    )
+    .unwrap();
+    assert_eq!(execute_command(&mut state, paste_cmd).status, 200);
+    let commit_cmd = parse_route("POST", "/v1/selection/commit", b"{}").unwrap();
+    assert_eq!(execute_command(&mut state, commit_cmd).status, 200);
+    // (4,5) gets RED; (5,5) had TRANSPARENT pasted with alpha=true so BLUE is preserved
+    assert_eq!(state.canvas.get_pixel(4, 5), Some(crust_core::Color::RED));
+    assert_eq!(state.canvas.get_pixel(5, 5), Some(crust_core::Color::BLUE));
 }
 
 #[cfg(unix)]

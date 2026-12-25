@@ -5,7 +5,7 @@ use std::io::{BufRead, Write};
 use serde_json::{Map, Value, json};
 
 use crate::runner::CliRunner;
-use crate::tools::{list_tools_json, tool_call_to_argv};
+use crate::tools::{list_tools_json, tool_call_to_argv_with_target};
 
 const ERR_PARSE: i64 = -32700;
 const ERR_INVALID_REQUEST: i64 = -32600;
@@ -166,7 +166,8 @@ fn handle_tools_call<C: CliRunner>(params: &Value, runner: &C) -> Result<Value, 
         )
     })?;
     let arguments = map.get("arguments").unwrap_or(&Value::Null);
-    let argv = tool_call_to_argv(name, arguments).map_err(|msg| (ERR_INVALID_PARAMS, msg))?;
+    let argv = tool_call_to_argv_with_target(name, arguments, runner.has_default_file())
+        .map_err(|msg| (ERR_INVALID_PARAMS, msg))?;
 
     match runner.run(&argv) {
         Ok(res) if res.exit_code == 0 => Ok(format_tool_success(name, &res.stdout)),

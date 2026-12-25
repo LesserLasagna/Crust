@@ -18,7 +18,9 @@ pub use history::{DEFAULT_EDIT_LABEL, DEFAULT_MAX_SNAPSHOTS, History};
 pub use io::{
     IoError, MAX_CANVAS_RGBA_BYTES, MAX_PNG_DIMENSION, MAX_PNG_FILE_BYTES, read_limited_bytes,
 };
-pub use selection::{SelectionBuffer, SelectionRect};
+pub use selection::{
+    PlacementGeometry, SelectionBuffer, SelectionRect, compute_placement_geometry,
+};
 pub use text::{
     DEFAULT_FONT_SIZE, GLYPH_HEIGHT, GLYPH_WIDTH, MAX_FONT_SIZE, MIN_FONT_SIZE, font_scale,
     normalize_font_size, text_extent,

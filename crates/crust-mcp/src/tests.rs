@@ -199,7 +199,7 @@ fn tools_list_and_primary_cli_argv_mappings_delegate_cleanly() {
     );
     assert_eq!(replies.len(), 7);
     let listed = replies[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(listed.len(), 28);
+    assert_eq!(listed.len(), 30);
     assert_eq!(calls[0], vec!["version", "--json"]);
     assert_eq!(calls[1], vec!["update", "check", "--json"]);
     assert_eq!(
@@ -561,4 +561,96 @@ fn subprocess_runner_forwards_config_flags_and_handles_missing_binary() {
             .contains("Failed spawning")
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn canvas_place_tool_delegates_to_crust_cli() {
+    let ok = Ok(MockRunner::ok_json(&json!({"ok": true})));
+    let requests = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"canvas_place","arguments":{"path":"sticker.png","at":{"x":4,"y":5},"commit":true,"file":"target.png"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"canvas_place","arguments":{}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"canvas_place","arguments":{"path":"sticker.png","commit":false,"file":"target.png"}}}),
+    ];
+    let (out, calls) = roundtrip_lines(&requests, vec![ok]);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0],
+        vec![
+            "canvas",
+            "place",
+            "--path",
+            "sticker.png",
+            "--at",
+            "4,5",
+            "--commit",
+            "--file",
+            "target.png",
+            "--json"
+        ]
+    );
+    assert_eq!(out[0]["result"]["isError"], false);
+    assert_eq!(out[1]["error"]["code"], -32602);
+    assert_eq!(out[2]["error"]["code"], -32602);
+}
+
+#[test]
+fn canvas_place_rejects_commit_false_with_default_file_without_modifying_target() {
+    let dir = next_temp_dir("place-default-file");
+    let target = dir.join("default.png");
+    fs::write(&target, b"untouched-png-bytes").unwrap();
+
+    let ok_bin = copy_exec_script(&dir, "cli-touch", "#!/bin/sh\necho OVERWRITTEN\n");
+    let runner = SubprocessRunner::new(CliConfig {
+        cli_bin: ok_bin,
+        default_file: Some(target.to_string_lossy().into_owned()),
+        ..CliConfig::default()
+    });
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "canvas_place",
+            "arguments": {
+                "path": "sticker.png",
+                "commit": false
+            }
+        }
+    });
+    let input = format!("{req}\n");
+    let mut output = Vec::new();
+    serve_io(Cursor::new(input.as_bytes()), &mut output, &runner).unwrap();
+    let resp: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(resp["error"]["code"], -32602);
+    assert_eq!(fs::read(&target).unwrap(), b"untouched-png-bytes");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn selection_resize_and_paste_options_delegate_to_crust_cli() {
+    let ok = Ok(MockRunner::ok_json(&json!({"ok": true})));
+    let requests = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"selection_resize","arguments":{"width":40,"height":30}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"selection_paste","arguments":{"at":{"x":5,"y":6},"width":20,"height":15,"alpha":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"selection_resize","arguments":{"width":0,"height":10}}}),
+    ];
+    let (out, calls) = roundtrip_lines(&requests, vec![ok.clone(), ok]);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0],
+        vec![
+            "select", "resize", "--width", "40", "--height", "30", "--json"
+        ]
+    );
+    assert_eq!(
+        calls[1],
+        vec![
+            "select", "paste", "--at", "5,6", "--width", "20", "--height", "15", "--alpha",
+            "--json"
+        ]
+    );
+    assert_eq!(out[0]["result"]["isError"], false);
+    assert_eq!(out[1]["result"]["isError"], false);
+    assert_eq!(out[2]["error"]["code"], -32602);
 }

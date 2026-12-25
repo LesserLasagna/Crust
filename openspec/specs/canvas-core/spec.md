@@ -19,12 +19,17 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 ## Requirements
 
 ### Requirement: Color Representation and Classic 16-Color Palette
-`crust-core` SHALL provide an RGBA8 `Color` type with named standard constants, `[u8; 4]` byte conversions, and a `PALETTE_16` constant containing 16 classic Paint colors.
+`crust-core` SHALL provide an RGBA8 `Color` type with named standard constants, `[u8; 4]` byte conversions, canonical uppercase hex helpers (`from_hex_rgb`, `from_hex_rgba`, `to_hex_rgb`, `to_hex_rgba`), and a `PALETTE_16` constant containing 16 classic Paint colors.
 
 #### Scenario: Color constructors and byte round-trip
 - GIVEN an RGBA color constructed via `Color::rgba(r, g, b, a)` or `Color::rgb(r, g, b)`
 - WHEN `to_rgba_bytes()` and `Color::from_rgba_bytes()` are called
 - THEN the color channels round-trip identically and `Color::rgb` defaults alpha to `255`
+
+#### Scenario: Hex RGB and RGBA parsing and uppercase formatting
+- GIVEN valid `#RRGGBB`, `RRGGBB` (for `from_hex_rgb`), and `#RRGGBBAA` strings alongside malformed inputs
+- WHEN `Color::from_hex_rgb`, `Color::from_hex_rgba`, `to_hex_rgb`, and `to_hex_rgba` are called
+- THEN valid inputs round-trip to uppercase `#RRGGBB` (or `#RRGGBBAA` when `a < 255`), while wrong lengths, signs, non-ASCII text, or missing `#` on `from_hex_rgba` return `None`
 
 #### Scenario: Classic 16-color palette completeness
 - GIVEN the `PALETTE_16` constant
@@ -79,6 +84,11 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - GIVEN coordinates at `i32::MIN` and `i32::MAX`
 - WHEN `draw_line` or `draw_brush_stamp` executes
 - THEN bounds clipping prevents overflow and finishes in bounded time
+
+#### Scenario: Stroke reach matches exact circular brush stamp geometry
+- GIVEN a canvas and a large round brush whose bounding box clips a corner without painting any pixel (such as diameter `20` at `(-8, -8)` on `16x16`)
+- WHEN `Canvas::stroke_reaches_canvas` is called compared with `draw_brush_stamp` and `draw_line`
+- THEN it returns `false` when no circular stamp pixel lands on the canvas and `true` when at least one pixel would be painted (such as `(-7, -7)`)
 
 ### Requirement: Rectangle and Ellipse Rasterization
 `Canvas` SHALL draw axis-aligned `Rect` and bounding-box `Ellipse` primitives supporting arbitrary drag directions (`start > end`), both outline and filled modes, and degenerate `1x1` or `1xN` bounds.

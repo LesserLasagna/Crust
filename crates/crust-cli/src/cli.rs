@@ -28,10 +28,10 @@ Commands:
   version                Print build version, license, and wiki/release URLs
   update check           Explicitly check GitHub Releases for a newer version
   openapi                Print the embedded OpenAPI 3.1 YAML specification
-  canvas <new|open|save|resize|clear|png> ...
+  canvas <new|open|place|save|resize|clear|png> ...
     (new/resize: 1..=16384 per side, width * height * 4 <= 64 MiB)
   draw <stroke|shape|fill|text|eyedropper> ...
-  select <set|move|commit|cancel|cut|copy|paste|delete|crop> ...
+  select <set|move|commit|cancel|cut|copy|paste|resize|delete|crop> ...
   transform <op> [--target auto|selection|canvas]
   history <undo|redo> [--steps N]
   view zoom <--factor F | --step in|out|reset>
@@ -267,6 +267,11 @@ pub(crate) enum Command {
     OpenApi,
     CanvasNew(CanvasSpec),
     CanvasOpen(String),
+    CanvasPlace {
+        path: String,
+        at: Option<Point>,
+        commit: bool,
+    },
     CanvasSave(Option<String>),
     CanvasResize {
         width: u32,
@@ -307,6 +312,13 @@ pub(crate) enum Command {
     SelectCopy,
     SelectPaste {
         at: Option<Point>,
+        width: Option<u32>,
+        height: Option<u32>,
+        alpha: bool,
+    },
+    SelectResize {
+        width: u32,
+        height: u32,
     },
     SelectDelete,
     SelectCrop,
@@ -360,36 +372,12 @@ fn usage_err(msg: impl Into<String>) -> CliUsageError {
     reason = "crate enforces rustc unreachable_pub"
 )]
 pub(crate) fn format_color_hex(color: Color) -> String {
-    if color.a == 255 {
-        format!("#{:02X}{:02X}{:02X}", color.r, color.g, color.b)
-    } else {
-        format!(
-            "#{:02X}{:02X}{:02X}{:02X}",
-            color.r, color.g, color.b, color.a
-        )
-    }
+    color.to_hex_rgba()
 }
 
 fn parse_color_hex(raw: &str, flag: &str) -> Result<Color, CliUsageError> {
-    let Some(hex) = raw.strip_prefix('#') else {
-        return Err(usage_err(format!("{flag} must match #RRGGBB or #RRGGBBAA")));
-    };
-    if !(hex.len() == 6 || hex.len() == 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(usage_err(format!("{flag} must match #RRGGBB or #RRGGBBAA")));
-    }
-    let r = u8::from_str_radix(hex.get(0..2).unwrap_or_default(), 16)
-        .map_err(|_| usage_err("invalid red channel"))?;
-    let g = u8::from_str_radix(hex.get(2..4).unwrap_or_default(), 16)
-        .map_err(|_| usage_err("invalid green channel"))?;
-    let b = u8::from_str_radix(hex.get(4..6).unwrap_or_default(), 16)
-        .map_err(|_| usage_err("invalid blue channel"))?;
-    let a = if hex.len() == 8 {
-        u8::from_str_radix(hex.get(6..8).unwrap_or_default(), 16)
-            .map_err(|_| usage_err("invalid alpha channel"))?
-    } else {
-        255
-    };
-    Ok(Color::rgba(r, g, b, a))
+    Color::from_hex_rgba(raw)
+        .ok_or_else(|| usage_err(format!("{flag} must match #RRGGBB or #RRGGBBAA")))
 }
 
 fn take_value<'a>(
@@ -546,13 +534,14 @@ fn parse_point_str(raw: &str, flag: &str) -> Result<Point, CliUsageError> {
 fn parse_canvas(args: &[String]) -> Result<Command, CliUsageError> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(usage_err(
-            "Usage: crust-cli canvas <new|open|save|resize|clear|png>",
+            "Usage: crust-cli canvas <new|open|place|save|resize|clear|png>",
         ));
     };
     let rest = args.get(1..).unwrap_or_default();
     match sub {
         "new" => parse_canvas_new(rest),
         "open" => parse_canvas_open(rest),
+        "place" => parse_canvas_place(rest),
         "save" => parse_canvas_save(rest),
         "resize" => parse_canvas_resize(rest),
         "clear" => parse_canvas_clear(rest),
@@ -618,6 +607,41 @@ fn parse_canvas_open(args: &[String]) -> Result<Command, CliUsageError> {
         return Err(usage_err("canvas open --path must not be empty"));
     }
     Ok(Command::CanvasOpen(resolved))
+}
+
+fn parse_canvas_place(args: &[String]) -> Result<Command, CliUsageError> {
+    let mut path = None;
+    let mut at = None;
+    let mut commit = false;
+    let mut idx = 0;
+    while let Some(flag) = args.get(idx) {
+        idx += 1;
+        match flag.as_str() {
+            "--path" => path = Some(take_value(args, &mut idx, "--path")?.to_owned()),
+            "--at" => {
+                at = Some(parse_point_str(
+                    take_value(args, &mut idx, "--at")?,
+                    "--at",
+                )?);
+            }
+            "--commit" => commit = true,
+            other if !other.starts_with('-') && path.is_none() => path = Some(other.to_owned()),
+            other => {
+                return Err(usage_err(format!(
+                    "Unknown option '{other}' for canvas place"
+                )));
+            }
+        }
+    }
+    let resolved = path.ok_or_else(|| usage_err("canvas place requires --path <file.png>"))?;
+    if resolved.is_empty() {
+        return Err(usage_err("canvas place --path must not be empty"));
+    }
+    Ok(Command::CanvasPlace {
+        path: resolved,
+        at,
+        commit,
+    })
 }
 
 fn parse_canvas_save(args: &[String]) -> Result<Command, CliUsageError> {
@@ -1030,6 +1054,7 @@ fn parse_select(args: &[String]) -> Result<Command, CliUsageError> {
             Ok(Command::SelectCopy)
         }
         "paste" => parse_select_paste(rest),
+        "resize" => parse_select_resize(rest),
         "delete" => {
             reject_extra(rest, "select delete")?;
             Ok(Command::SelectDelete)
@@ -1104,6 +1129,9 @@ fn parse_select_move(args: &[String]) -> Result<Command, CliUsageError> {
 
 fn parse_select_paste(args: &[String]) -> Result<Command, CliUsageError> {
     let mut at = None;
+    let mut width = None;
+    let mut height = None;
+    let mut alpha = false;
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
         idx += 1;
@@ -1114,6 +1142,9 @@ fn parse_select_paste(args: &[String]) -> Result<Command, CliUsageError> {
                     "--at",
                 )?);
             }
+            "--width" => width = Some(parse_dim_flag(args, &mut idx, "--width")?),
+            "--height" => height = Some(parse_dim_flag(args, &mut idx, "--height")?),
+            "--alpha" => alpha = true,
             other => {
                 return Err(usage_err(format!(
                     "Unknown option '{other}' for select paste"
@@ -1121,7 +1152,38 @@ fn parse_select_paste(args: &[String]) -> Result<Command, CliUsageError> {
             }
         }
     }
-    Ok(Command::SelectPaste { at })
+    if width.is_some() != height.is_some() {
+        return Err(usage_err(
+            "select paste requires both --width and --height together",
+        ));
+    }
+    Ok(Command::SelectPaste {
+        at,
+        width,
+        height,
+        alpha,
+    })
+}
+
+fn parse_select_resize(args: &[String]) -> Result<Command, CliUsageError> {
+    let (mut width, mut height) = (None, None);
+    let mut idx = 0;
+    while let Some(flag) = args.get(idx) {
+        idx += 1;
+        match flag.as_str() {
+            "--width" => width = Some(parse_dim_flag(args, &mut idx, "--width")?),
+            "--height" => height = Some(parse_dim_flag(args, &mut idx, "--height")?),
+            other => {
+                return Err(usage_err(format!(
+                    "Unknown option '{other}' for select resize"
+                )));
+            }
+        }
+    }
+    Ok(Command::SelectResize {
+        width: width.ok_or_else(|| usage_err("select resize requires --width"))?,
+        height: height.ok_or_else(|| usage_err("select resize requires --height"))?,
+    })
 }
 
 fn parse_transform(args: &[String]) -> Result<Command, CliUsageError> {

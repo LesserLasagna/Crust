@@ -526,3 +526,48 @@ fn stroke_whose_brush_overlaps_an_edge_from_outside_is_recorded() {
         assert_eq!(state.history.undo_len(), 1);
     }
 }
+
+#[test]
+fn large_round_brush_clipping_only_corner_bbox_leaves_history_untouched() {
+    let mut state = small_state(16, 16);
+    state.set_tool(Tool::Pencil);
+    state.set_brush_size(20);
+    let blank = state.canvas.clone();
+    let revision = state.history.revision();
+
+    // Size-20 bounding box at (-8, -8) overlaps (0, 0), yet the round stamp paints nothing.
+    stroke(
+        &mut state,
+        Tool::Pencil,
+        Point::new(-8, -8),
+        Point::new(-8, -8),
+    );
+    assert_eq!(state.canvas, blank);
+    assert_eq!(state.history.revision(), revision);
+    assert!(!state.history.can_undo());
+
+    // Moving one pixel closer at (-7, -7) reaches (0, 0) and records one undoable snapshot.
+    stroke(
+        &mut state,
+        Tool::Pencil,
+        Point::new(-7, -7),
+        Point::new(-7, -7),
+    );
+    assert_ne!(state.canvas, blank);
+    assert_eq!(state.history.undo_len(), 1);
+    assert!(state.undo());
+    assert_eq!(state.canvas, blank);
+
+    // Near-edge segment that `draw_line` paints must record one undoable snapshot.
+    let mut edge = small_state(16, 16);
+    let edge_blank = edge.canvas.clone();
+    edge.set_tool(Tool::Pencil);
+    edge.set_brush_size(1);
+    edge.begin_stroke(Point::new(-13, 0), PointerButton::Primary);
+    edge.continue_stroke(Point::new(10, -2));
+    edge.end_stroke();
+    assert_ne!(edge.canvas, edge_blank);
+    assert_eq!(edge.history.undo_len(), 1);
+    assert!(edge.undo());
+    assert_eq!(edge.canvas, edge_blank);
+}

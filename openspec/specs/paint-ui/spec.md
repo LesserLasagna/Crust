@@ -347,7 +347,7 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: Help About dialog displays metadata and opens external documentation links
 - GIVEN `crust-app` on desktop or `wasm32`
 - WHEN the user opens `Help -> About Crust`
-- THEN `ActiveModal::About` displays running version (`CRUST_RELEASE_TAG` or `CARGO_PKG_VERSION`), target OS/arch metadata, `MIT` license, and clickable `Wiki`, `Releases`, and `Repository` links (`https://github.com/LesserLasagna/Crust/wiki`) launching via the desktop OS opener or browser tab, preserving unplaced text drafts and closing cleanly via `Close` or `Escape` without clobbering open document modals
+- THEN `ActiveModal::About` displays running version (`CRUST_RELEASE_TAG` or `CARGO_PKG_VERSION`), target OS/arch metadata, `MIT` license, and clickable `Wiki`, `Releases`, and `Repository` links (`https://github.com/LesserLasagna/Crust/wiki`) launching via the desktop OS opener or browser tab, preserving unplaced text drafts and any deferred document action (`pending_after_save` / `pending_dropped_file`) on open and close without clobbering open document modals (an unrelated background browser save keeps it open, while a deferred continuation takes over on completion)
 
 #### Scenario: Help Wiki action opens the repository Wiki without leaving the canvas
 - GIVEN `crust-app` with no blocking modal open
@@ -362,7 +362,7 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: WebAssembly update check honors strict zero-network privacy
 - GIVEN `crust-app` compiled for `wasm32-unknown-unknown`
 - WHEN the user selects `Help -> Check for Updates...`
-- THEN zero HTTP requests are initiated (`UpdateCheckState::WebManaged`), preserving `connect-src 'self'`, and the modal informs the user that `https://crust.lesserlasagna.com` updates automatically on reload with a link to GitHub Releases
+- THEN zero HTTP requests are initiated (`UpdateCheckState::WebManaged`), preserving `connect-src 'self'` and any deferred document action (`pending_after_save` / `pending_dropped_file`) on open and close (matching `About` and `OmniBar`), and the modal informs the user that `https://crust.lesserlasagna.com` updates automatically on reload with a link to GitHub Releases
 
 ### Requirement: Interactive Canvas Resize Handles and Preview
 `crust-app` SHALL render right, bottom, and bottom-right resize handles outside the canvas border (inert behind modals) with directional cursors, a non-mutating dashed outline preview, and live `WxH → PWxPH` status-bar dimensions while dragging, clamping to `1..=16384`. Releasing commits a single undoable `Crop / Extend` resize within `width * height * 4 <= 64 MiB` (ignoring no-ops and rejecting over-budget sizes); `Escape` cancels cleanly.
@@ -406,7 +406,7 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: Ctrl+, and Edit menu open Settings and switch sections
 - GIVEN `PaintApp` with no modal open
 - WHEN `Ctrl+,` is pressed or `Edit -> Settings...` is clicked and the user switches between `Canvas & Defaults`, `History`, `Interface`, and `Privacy & Telemetry`
-- THEN `ActiveModal::Settings` opens, displays the configured defaults and keyboard shortcuts overview, suppresses canvas shortcuts while open, and closes on `Escape` or `Cancel` without modifying active preferences
+- THEN `ActiveModal::Settings` opens, displays the configured defaults and keyboard shortcuts overview, suppresses canvas shortcuts while open, preserves any deferred document action (`pending_after_save` / `pending_dropped_file`) on open and close (matching `OmniBar`; an unrelated background browser save keeps it open while a deferred continuation takes over on completion), and closes on `Escape` or `Cancel` without modifying active preferences
 
 #### Scenario: Settings validation rejects out-of-range fields and Save applies valid changes
 - GIVEN an open `ActiveModal::Settings` dialog
@@ -503,12 +503,17 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - THEN they run Redo, Undo, Toggle Pixel Grid, nothing, nothing, and select the Fill tool respectively, and a single-key command never runs while `Ctrl` is held
 
 ### Requirement: Miniature History Timeline
-`crust-app` SHALL render a compact Nocturne Forge history timeline strip above the status bar on desktop and `wasm32` (toggled by `View -> History Timeline` and the `Settings -> History` preference, default on) showing labelled thumbnail tiles for the retained undo/redo states nearest the cursor, highlighting the current state, dimming redoable states, and jumping to a clicked state through the same undo/redo path as `Ctrl+Z` / `Ctrl+Y`.
+`crust-app` SHALL render a compact history timeline strip above the status bar on desktop and `wasm32` (default on; toggled via `View -> History Timeline`, Omni Bar, `Settings -> History`, a strip `Collapse History Timeline` button outside horizontal scrolling, and a status bar `Toggle History Timeline` chip beside `Quick Redo`), showing labelled thumbnail tiles for retained states near the cursor and jumping through the `Ctrl+Z` / `Ctrl+Y` path.
 
 #### Scenario: Timeline lists labelled states and tracks the cursor
 - GIVEN a document with several edits made through different tools and one undo
 - WHEN the timeline strip is visible
-- THEN it shows one tile per retained state in order (the earliest as `Start`, later ones named after their action such as `Pencil`, `Fill`, or `Clear Canvas`), marks the cursor tile as current, shows redoable tiles after it, limits itself to the states nearest the cursor when history is long, scrolls the current tile into view when the cursor moves, draws the current tile from committed pixels (no text draft, shape preview, or floating selection), names a cut `Cut`, and disappears when hidden from the View menu or Settings
+- THEN it shows one tile per retained state in order (the earliest as `Start`, later ones named after their action such as `Pencil`, `Fill`, or `Clear Canvas`), marks the cursor tile as current, dims the redoable tiles after it, limits itself to the states nearest the cursor when history is long, scrolls the current tile into view when the cursor moves, draws the current tile from committed pixels (no text draft, shape preview, or floating selection), names a cut `Cut`, and disappears when hidden from the View menu, Settings, the strip collapse button, or the status bar toggle
+
+#### Scenario: Direct collapse and status bar toggle show and hide the timeline
+- GIVEN `PaintApp` rendered with the history timeline visible
+- WHEN the user clicks `Collapse History Timeline` on the strip (even when history overflows horizontally), then clicks `Toggle History Timeline` (`Timeline ▴`) in the bottom-right status bar to re-expand, clicks `Toggle History Timeline` (`Timeline ▾`) again to hide, or clicks either control while a modal or the Omni Bar is open
+- THEN the strip collapse button stays visible outside horizontal scrolling, collapsing hides the strip and drops cached thumbnail textures, both controls stay synchronized with `View -> History Timeline` and the Omni Bar, clicks stay inert while a modal or the Omni Bar is open, and `Toggle History Timeline` sits to the right of `Quick Redo` without overlapping status text at `640px` width
 
 #### Scenario: Clicking a tile jumps to that state
 - GIVEN a visible timeline with undo and redo states and no modal open
