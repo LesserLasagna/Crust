@@ -28,7 +28,12 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 - THEN it holds a clean `800x600` white canvas, `Tool::Pencil`, brush size `1`, black foreground, white background, `1.0` zoom, and no active modal
 
 ### Requirement: Classic Paint Layout and Crisp Pixel Viewport
-`crust-app` SHALL present a top menu bar (`File`, `Edit`, `Image`, `View`, `Help`), left tool and color panel (`PALETTE_16`, FG/BG swatches, swap, RGB picker), bottom status bar, and central scrollable viewport with checkerboard backdrop and nearest-neighbor `0.25x` to `16x` zoom.
+`crust-app` SHALL present a top menu bar (`File`, `Edit`, `Image`, `View`, `Help`), a `176pt` left sidebar (tool tiles with `Pencil` for `B`, `STROKE` size slider with visible recessed rail, unclipped 8x2 `PALETTE_16`, FG/BG swatches, swap, RGB picker), bottom status bar, and nearest-neighbor `0.25x`-`16x` viewport with checkerboard backdrop.
+
+#### Scenario: Left sidebar shows all 16 palette swatches, visible slider rail, and consistent Pencil/STROKE labels
+- GIVEN `PaintApp` rendered inside the `176pt` left sidebar
+- WHEN the tools, stroke-size, and palette sections are laid out
+- THEN all 16 `PALETTE_16` swatches render inside the sidebar bounds in an 8×2 grid without clipping, the stroke-size slider rail contrasts visibly against `PANEL` (`#292f44`) with a recessed `VIEWPORT` (`#131726`) track and `ACCENT_CORAL` trailing fill, and tool `B` uses `Pencil` consistently in tooltips (`Pencil (B)`) and the status bar (`Pencil`) while the size/fill section header reads `STROKE`
 
 #### Scenario: Nearest-neighbor zoom clamping and coordinate mapping
 - GIVEN a `PaintAppState` viewport
@@ -503,17 +508,22 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - THEN they run Redo, Undo, Toggle Pixel Grid, nothing, nothing, and select the Fill tool respectively, and a single-key command never runs while `Ctrl` is held
 
 ### Requirement: Miniature History Timeline
-`crust-app` SHALL render a compact history timeline strip above the status bar on desktop and `wasm32` (default on; toggled via `View -> History Timeline`, Omni Bar, `Settings -> History`, a strip `Collapse History Timeline` button outside horizontal scrolling, and a status bar `Toggle History Timeline` chip beside `Quick Redo`), showing labelled thumbnail tiles for retained states near the cursor and jumping through the `Ctrl+Z` / `Ctrl+Y` path.
+`crust-app` SHALL render a history timeline strip above the status bar on desktop and `wasm32` (default on; toggled via `View -> History Timeline`, Omni Bar, `Settings -> History`, strip `Collapse History Timeline`, and status bar `Toggle History Timeline` shown selected when open), drawing `NEAREST` checkerboard-backed thumbnails near the cursor and jumping via `Ctrl+Z` / `Ctrl+Y`.
 
 #### Scenario: Timeline lists labelled states and tracks the cursor
 - GIVEN a document with several edits made through different tools and one undo
 - WHEN the timeline strip is visible
 - THEN it shows one tile per retained state in order (the earliest as `Start`, later ones named after their action such as `Pencil`, `Fill`, or `Clear Canvas`), marks the cursor tile as current, dims the redoable tiles after it, limits itself to the states nearest the cursor when history is long, scrolls the current tile into view when the cursor moves, draws the current tile from committed pixels (no text draft, shape preview, or floating selection), names a cut `Cut`, and disappears when hidden from the View menu, Settings, the strip collapse button, or the status bar toggle
 
+#### Scenario: Timeline thumbnails use nearest-neighbor filtering over a checkerboard backdrop
+- GIVEN a visible history timeline with snapshot and current-state thumbnails (including transparent pixels)
+- WHEN `PaintApp` uploads and paints timeline thumbnail tiles
+- THEN every timeline thumbnail texture uses `TextureOptions::NEAREST` and draws over the repeating `GROUND`/`PANEL` checkerboard backdrop matching the main viewport
+
 #### Scenario: Direct collapse and status bar toggle show and hide the timeline
 - GIVEN `PaintApp` rendered with the history timeline visible
 - WHEN the user clicks `Collapse History Timeline` on the strip (even when history overflows horizontally), then clicks `Toggle History Timeline` (`Timeline ▴`) in the bottom-right status bar to re-expand, clicks `Toggle History Timeline` (`Timeline ▾`) again to hide, or clicks either control while a modal or the Omni Bar is open
-- THEN the strip collapse button stays visible outside horizontal scrolling, collapsing hides the strip and drops cached thumbnail textures, both controls stay synchronized with `View -> History Timeline` and the Omni Bar, clicks stay inert while a modal or the Omni Bar is open, and `Toggle History Timeline` sits to the right of `Quick Redo` without overlapping status text at `640px` width
+- THEN the strip collapse button stays visible outside horizontal scrolling, collapsing hides the strip and drops cached thumbnail textures, `Toggle History Timeline` paints with `TileMode::Selected` (`ACCENT_CORAL` fill and `VIEWPORT` text) when open and normal chrome when hidden (disabled behind modals), both controls stay synchronized with `View -> History Timeline` and the Omni Bar, clicks stay inert while a modal or the Omni Bar is open, and `Toggle History Timeline` sits to the right of `Quick Redo` without overlapping status text at `640px` width
 
 #### Scenario: Clicking a tile jumps to that state
 - GIVEN a visible timeline with undo and redo states and no modal open

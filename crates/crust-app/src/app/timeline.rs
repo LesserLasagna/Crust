@@ -64,6 +64,7 @@ struct Tile<'a> {
     number: usize,
     title: &'static str,
     texture: Option<&'a egui::TextureHandle>,
+    checker_id: egui::TextureId,
     current: bool,
     redoable: bool,
 }
@@ -102,9 +103,13 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
             egui::pos2(rect.center().x, rect.min.y + 4.0 + THUMB_AREA.y / 2.0),
             THUMB_AREA,
         );
+        let img_rect = fit_rect(area, texture.resolution_vec2());
+        let checker_uv =
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), (img_rect.size() / 8.0).to_pos2());
+        painter.image(tile.checker_id, img_rect, checker_uv, tint);
         painter.image(
             texture.id(),
-            fit_rect(area, texture.resolution_vec2()),
+            img_rect,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             tint,
         );
@@ -154,7 +159,7 @@ impl PaintApp {
                 let name = format!("crust_history_{index}");
                 Some((
                     index,
-                    ctx.load_texture(name, image, egui::TextureOptions::LINEAR),
+                    ctx.load_texture(name, image, egui::TextureOptions::NEAREST),
                 ))
             })
             .collect();
@@ -182,12 +187,12 @@ impl PaintApp {
         }
         let image = thumbnail_image(self.state.committed_canvas());
         match &mut self.timeline_thumbs.current {
-            Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
+            Some(handle) => handle.set(image, egui::TextureOptions::NEAREST),
             None => {
                 self.timeline_thumbs.current = Some(ctx.load_texture(
                     "crust_history_current",
                     image,
-                    egui::TextureOptions::LINEAR,
+                    egui::TextureOptions::NEAREST,
                 ));
             }
         }
@@ -207,6 +212,7 @@ impl PaintApp {
         let cursor = self.state.history.cursor();
         let total = self.state.history.state_count();
         let enabled = self.state.modal == ActiveModal::None;
+        let checker_id = self.checker_texture(ui.ctx()).id();
         let mut jump = None;
         let mut collapse = false;
         egui::Panel::bottom("history_timeline")
@@ -243,6 +249,7 @@ impl PaintApp {
                                                 } else {
                                                     self.timeline_thumbs.texture(index)
                                                 },
+                                                checker_id,
                                                 current: index == cursor,
                                                 redoable: index > cursor,
                                             };
@@ -668,5 +675,120 @@ mod tests {
         assert!(cached(&app).is_empty());
         assert!(app.timeline_thumbs.current.is_none());
         assert_eq!(app.timeline_thumbs.revision, None);
+    }
+
+    fn assert_nearest_deltas(
+        output: &egui::FullOutput,
+        ids: &[egui::TextureId],
+        label: &str,
+    ) -> usize {
+        let mut checked = 0;
+        for (tid, deltas) in &output.textures_delta.set {
+            if ids.contains(tid) {
+                for delta in deltas {
+                    assert_eq!(
+                        delta.options.magnification,
+                        egui::TextureFilter::Nearest,
+                        "{label}: magnification must be Nearest for {tid:?}"
+                    );
+                    assert_eq!(
+                        delta.options.minification,
+                        egui::TextureFilter::Nearest,
+                        "{label}: minification must be Nearest for {tid:?}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        checked
+    }
+
+    #[test]
+    fn timeline_thumbnails_use_nearest_filtering() {
+        let ctx = egui::Context::default();
+        let size = egui::vec2(1024.0, 768.0);
+        let mut app = PaintApp::new();
+
+        // Initial load builds `crust_history_current` via `ctx.load_texture`.
+        let mut first = frame_sized(&ctx, &mut app, size, vec![]);
+        let current_id = app
+            .timeline_thumbs
+            .current
+            .as_ref()
+            .expect("current thumb loaded")
+            .id();
+        assert!(assert_nearest_deltas(&first, &[current_id], "initial current") >= 1);
+        first.textures_delta.clear();
+
+        // A committed stroke builds a snapshot tile via `ctx.load_texture` and updates
+        // `crust_history_current` via `handle.set`.
+        dot(&mut app, 0);
+        let mut second = frame_sized(&ctx, &mut app, size, vec![]);
+        let mut ids: Vec<egui::TextureId> = app
+            .timeline_thumbs
+            .tiles
+            .iter()
+            .map(|(_, h)| h.id())
+            .collect();
+        assert!(!ids.is_empty(), "expected snapshot tile texture");
+        let snapshot_checked = assert_nearest_deltas(&second, &ids, "snapshot tile");
+        assert!(snapshot_checked >= ids.len());
+
+        ids.push(current_id);
+        assert!(assert_nearest_deltas(&second, &[current_id], "updated current") >= 1);
+        second.textures_delta.clear();
+    }
+
+    #[test]
+    fn timeline_tile_paints_checkerboard_behind_thumbnail() {
+        let ctx = egui::Context::default();
+        let size = egui::vec2(1024.0, 768.0);
+        let mut app = PaintApp::new();
+        let mut out = frame_sized(&ctx, &mut app, size, vec![]);
+
+        let checker_id = app
+            .checker_texture
+            .as_ref()
+            .expect("checker texture created")
+            .id();
+        let thumb_id = app
+            .timeline_thumbs
+            .current
+            .as_ref()
+            .expect("current thumb created")
+            .id();
+
+        let thumb_mesh = out
+            .shapes
+            .iter()
+            .enumerate()
+            .find_map(|(idx, clipped)| match &clipped.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == thumb_id => {
+                    Some((idx, mesh.calc_bounds()))
+                }
+                _ => None,
+            })
+            .expect("thumbnail mesh painted");
+
+        let checker_mesh_idx = out
+            .shapes
+            .iter()
+            .enumerate()
+            .find_map(|(idx, clipped)| match &clipped.shape {
+                egui::Shape::Mesh(mesh)
+                    if mesh.texture_id == checker_id && mesh.calc_bounds() == thumb_mesh.1 =>
+                {
+                    Some(idx)
+                }
+                _ => None,
+            })
+            .expect("checkerboard mesh painted at thumbnail bounds");
+
+        assert!(
+            checker_mesh_idx < thumb_mesh.0,
+            "checkerboard ({checker_mesh_idx}) must draw behind thumbnail ({})",
+            thumb_mesh.0
+        );
+        out.textures_delta.clear();
     }
 }
