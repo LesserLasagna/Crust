@@ -360,36 +360,12 @@ fn usage_err(msg: impl Into<String>) -> CliUsageError {
     reason = "crate enforces rustc unreachable_pub"
 )]
 pub(crate) fn format_color_hex(color: Color) -> String {
-    if color.a == 255 {
-        format!("#{:02X}{:02X}{:02X}", color.r, color.g, color.b)
-    } else {
-        format!(
-            "#{:02X}{:02X}{:02X}{:02X}",
-            color.r, color.g, color.b, color.a
-        )
-    }
+    color.to_hex_rgba()
 }
 
 fn parse_color_hex(raw: &str, flag: &str) -> Result<Color, CliUsageError> {
-    let Some(hex) = raw.strip_prefix('#') else {
-        return Err(usage_err(format!("{flag} must match #RRGGBB or #RRGGBBAA")));
-    };
-    if !(hex.len() == 6 || hex.len() == 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(usage_err(format!("{flag} must match #RRGGBB or #RRGGBBAA")));
-    }
-    let r = u8::from_str_radix(hex.get(0..2).unwrap_or_default(), 16)
-        .map_err(|_| usage_err("invalid red channel"))?;
-    let g = u8::from_str_radix(hex.get(2..4).unwrap_or_default(), 16)
-        .map_err(|_| usage_err("invalid green channel"))?;
-    let b = u8::from_str_radix(hex.get(4..6).unwrap_or_default(), 16)
-        .map_err(|_| usage_err("invalid blue channel"))?;
-    let a = if hex.len() == 8 {
-        u8::from_str_radix(hex.get(6..8).unwrap_or_default(), 16)
-            .map_err(|_| usage_err("invalid alpha channel"))?
-    } else {
-        255
-    };
-    Ok(Color::rgba(r, g, b, a))
+    Color::from_hex_rgba(raw)
+        .ok_or_else(|| usage_err(format!("{flag} must match #RRGGBB or #RRGGBBAA")))
 }
 
 fn take_value<'a>(

@@ -164,7 +164,14 @@ pub struct PaintApp {
 
 impl Default for PaintApp {
     fn default() -> Self {
-        let state = PaintAppState::default();
+        Self::from_state(PaintAppState::default(), false)
+    }
+}
+
+impl PaintApp {
+    /// Builds a [`PaintApp`] directly around `state` without allocating a throwaway default canvas.
+    #[must_use]
+    fn from_state(state: PaintAppState, theme_applied: bool) -> Self {
         let last_title = state.window_title();
         Self {
             state,
@@ -173,7 +180,7 @@ impl Default for PaintApp {
             checker_texture: None,
             timeline_thumbs: timeline::TimelineThumbs::default(),
             last_title,
-            theme_applied: false,
+            theme_applied,
             last_modal_kind: OpenModalKind::None,
             canvas_rect: None,
             text_overlay_entry_id: None,
@@ -190,9 +197,7 @@ impl Default for PaintApp {
             web_clipboard: WebClipboardBridge::default(),
         }
     }
-}
 
-impl PaintApp {
     /// Creates a new [`PaintApp`] with default state.
     #[must_use]
     pub fn new() -> Self {
@@ -208,17 +213,11 @@ impl PaintApp {
         let app = {
             let mut state = PaintAppState::with_preferences(prefs);
             state.set_clipboard_backend(Box::new(ArboardClipboard::default()));
-            let last_title = state.window_title();
             #[cfg_attr(
                 test,
                 expect(unused_mut, reason = "api_server is populated only outside tests")
             )]
-            let mut app = Self {
-                state,
-                last_title,
-                theme_applied: true,
-                ..Self::default()
-            };
+            let mut app = Self::from_state(state, true);
             #[cfg(not(test))]
             {
                 let wake_ctx = ctx.clone();
@@ -236,16 +235,7 @@ impl PaintApp {
             app
         };
         #[cfg(target_arch = "wasm32")]
-        let app = {
-            let state = PaintAppState::with_preferences(prefs);
-            let last_title = state.window_title();
-            Self {
-                state,
-                last_title,
-                theme_applied: true,
-                ..Self::default()
-            }
-        };
+        let app = Self::from_state(PaintAppState::with_preferences(prefs), true);
         app
     }
 

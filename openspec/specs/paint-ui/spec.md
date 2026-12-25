@@ -347,7 +347,7 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: Help About dialog displays metadata and opens external documentation links
 - GIVEN `crust-app` on desktop or `wasm32`
 - WHEN the user opens `Help -> About Crust`
-- THEN `ActiveModal::About` displays running version (`CRUST_RELEASE_TAG` or `CARGO_PKG_VERSION`), target OS/arch metadata, `MIT` license, and clickable `Wiki`, `Releases`, and `Repository` links (`https://github.com/LesserLasagna/Crust/wiki`) launching via the desktop OS opener or browser tab, preserving unplaced text drafts and closing cleanly via `Close` or `Escape` without clobbering open document modals
+- THEN `ActiveModal::About` displays running version (`CRUST_RELEASE_TAG` or `CARGO_PKG_VERSION`), target OS/arch metadata, `MIT` license, and clickable `Wiki`, `Releases`, and `Repository` links (`https://github.com/LesserLasagna/Crust/wiki`) launching via the desktop OS opener or browser tab, preserving unplaced text drafts and any deferred document action (`pending_after_save` / `pending_dropped_file`) on open and close without clobbering open document modals (an unrelated background browser save keeps it open, while a deferred continuation takes over on completion)
 
 #### Scenario: Help Wiki action opens the repository Wiki without leaving the canvas
 - GIVEN `crust-app` with no blocking modal open
@@ -362,7 +362,7 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: WebAssembly update check honors strict zero-network privacy
 - GIVEN `crust-app` compiled for `wasm32-unknown-unknown`
 - WHEN the user selects `Help -> Check for Updates...`
-- THEN zero HTTP requests are initiated (`UpdateCheckState::WebManaged`), preserving `connect-src 'self'`, and the modal informs the user that `https://crust.lesserlasagna.com` updates automatically on reload with a link to GitHub Releases
+- THEN zero HTTP requests are initiated (`UpdateCheckState::WebManaged`), preserving `connect-src 'self'` and any deferred document action (`pending_after_save` / `pending_dropped_file`) on open and close (matching `About` and `OmniBar`), and the modal informs the user that `https://crust.lesserlasagna.com` updates automatically on reload with a link to GitHub Releases
 
 ### Requirement: Interactive Canvas Resize Handles and Preview
 `crust-app` SHALL render right, bottom, and bottom-right resize handles outside the canvas border (inert behind modals) with directional cursors, a non-mutating dashed outline preview, and live `WxH → PWxPH` status-bar dimensions while dragging, clamping to `1..=16384`. Releasing commits a single undoable `Crop / Extend` resize within `width * height * 4 <= 64 MiB` (ignoring no-ops and rejecting over-budget sizes); `Escape` cancels cleanly.
@@ -406,7 +406,7 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: Ctrl+, and Edit menu open Settings and switch sections
 - GIVEN `PaintApp` with no modal open
 - WHEN `Ctrl+,` is pressed or `Edit -> Settings...` is clicked and the user switches between `Canvas & Defaults`, `History`, `Interface`, and `Privacy & Telemetry`
-- THEN `ActiveModal::Settings` opens, displays the configured defaults and keyboard shortcuts overview, suppresses canvas shortcuts while open, and closes on `Escape` or `Cancel` without modifying active preferences
+- THEN `ActiveModal::Settings` opens, displays the configured defaults and keyboard shortcuts overview, suppresses canvas shortcuts while open, preserves any deferred document action (`pending_after_save` / `pending_dropped_file`) on open and close (matching `OmniBar`; an unrelated background browser save keeps it open while a deferred continuation takes over on completion), and closes on `Escape` or `Cancel` without modifying active preferences
 
 #### Scenario: Settings validation rejects out-of-range fields and Save applies valid changes
 - GIVEN an open `ActiveModal::Settings` dialog

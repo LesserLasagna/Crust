@@ -1,5 +1,7 @@
 //! Drawing tools, stroke styling, and headless rasterization routines on [`Canvas`].
 
+use std::ops::ControlFlow;
+
 use crate::canvas::{Canvas, Point};
 use crate::color::Color;
 
@@ -298,7 +300,130 @@ fn point_in_ellipse(x: i64, y: i64, min_x: i64, max_x: i64, min_y: i64, max_y: i
     term_x <= limit - term_y
 }
 
+/// Returns whether a circular brush stamp of diameter `size.max(1)` centered at
+/// `center` paints at least one pixel on a `width x height` canvas.
+/// Matches [`Canvas::draw_brush_stamp`] pixel-for-pixel in `O(1)`.
+fn stamp_touches_canvas(width: u32, height: u32, center: Point, size: u16) -> bool {
+    let d = i64::from(size.max(1));
+    let cx = i64::from(center.x);
+    let cy = i64::from(center.y);
+    let w = i64::from(width);
+    let h = i64::from(height);
+    if d == 1 {
+        return 0 <= cx && cx < w && 0 <= cy && cy < h;
+    }
+
+    let min_off = -((d - 1) / 2);
+    let max_off = d / 2;
+    let parity = (d - 1) % 2;
+
+    let col_start = min_off.max(-cx);
+    let col_end = max_off.min(w - 1 - cx);
+    let row_start = min_off.max(-cy);
+    let row_end = max_off.min(h - 1 - cy);
+    if col_start > col_end || row_start > row_end {
+        return false;
+    }
+
+    let dx = 0_i64.clamp(col_start, col_end);
+    let dy = 0_i64.clamp(row_start, row_end);
+    let ux = 2 * dx - parity;
+    let uy = 2 * dy - parity;
+    ux * ux + uy * uy <= d * d
+}
+
+/// Walks the clipped integer Bresenham points between `from` and `to` for a brush
+/// stamp of diameter `size.max(1)`, stopping early when `visit` returns `Break`.
+fn for_each_line_point(
+    width: u32,
+    height: u32,
+    from: Point,
+    to: Point,
+    size: u16,
+    mut visit: impl FnMut(Point) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    let pad = i64::from(size) + 2;
+    let min_x = -pad;
+    let max_x = i64::from(width) - 1 + pad;
+    let min_y = -pad;
+    let max_y = i64::from(height) - 1 + pad;
+
+    let Some((cx0, cy0, cx1, cy1)) = clip_segment(from, to, min_x, max_x, min_y, max_y) else {
+        return ControlFlow::Continue(());
+    };
+
+    let mut x = cx0;
+    let mut y = cy0;
+    let adx = (cx1 - cx0).abs();
+    let ady = -(cy1 - cy0).abs();
+    let sx: i64 = if cx0 < cx1 { 1 } else { -1 };
+    let sy: i64 = if cy0 < cy1 { 1 } else { -1 };
+    let mut err = adx + ady;
+
+    loop {
+        if let (Ok(px), Ok(py)) = (i32::try_from(x), i32::try_from(y)) {
+            visit(Point::new(px, py))?;
+        }
+        if x == cx1 && y == cy1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= ady {
+            if x == cx1 {
+                break;
+            }
+            err += ady;
+            x += sx;
+        }
+        if e2 <= adx {
+            if y == cy1 {
+                break;
+            }
+            err += adx;
+            y += sy;
+        }
+    }
+    ControlFlow::Continue(())
+}
+
 impl Canvas {
+    /// Returns whether a circular brush stroke from `from` to `to` with `style`
+    /// paints at least one pixel on this canvas.
+    #[must_use]
+    pub fn stroke_reaches_canvas(&self, from: Point, to: Point, style: StrokeStyle) -> bool {
+        let size = style.effective_size();
+        if from == to {
+            return stamp_touches_canvas(self.width(), self.height(), from, size);
+        }
+
+        let d = i64::from(size);
+        let min_off = -((d - 1) / 2);
+        let max_off = d / 2;
+        let w = i64::from(self.width());
+        let h = i64::from(self.height());
+        if clip_segment(
+            from,
+            to,
+            -max_off - 1,
+            w - min_off,
+            -max_off - 1,
+            h - min_off,
+        )
+        .is_none()
+        {
+            return false;
+        }
+
+        for_each_line_point(self.width(), self.height(), from, to, size, |point| {
+            if stamp_touches_canvas(self.width(), self.height(), point, size) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+    }
+
     /// Rasterizes a circular brush stamp of diameter `size.max(1)` centered at `center`.
     pub fn draw_brush_stamp(&mut self, center: Point, color: Color, size: u16) {
         let d = i64::from(size.max(1));
@@ -344,47 +469,10 @@ impl Canvas {
     /// using Bresenham's line algorithm so fast pointer moves never leave gaps.
     pub fn draw_line(&mut self, from: Point, to: Point, color: Color, style: StrokeStyle) {
         let size = style.effective_size();
-        let pad = i64::from(size) + 2;
-        let min_x = -pad;
-        let max_x = i64::from(self.width()) - 1 + pad;
-        let min_y = -pad;
-        let max_y = i64::from(self.height()) - 1 + pad;
-
-        let Some((cx0, cy0, cx1, cy1)) = clip_segment(from, to, min_x, max_x, min_y, max_y) else {
-            return;
-        };
-
-        let mut x = cx0;
-        let mut y = cy0;
-        let adx = (cx1 - cx0).abs();
-        let ady = -(cy1 - cy0).abs();
-        let sx: i64 = if cx0 < cx1 { 1 } else { -1 };
-        let sy: i64 = if cy0 < cy1 { 1 } else { -1 };
-        let mut err = adx + ady;
-
-        loop {
-            if let (Ok(px), Ok(py)) = (i32::try_from(x), i32::try_from(y)) {
-                self.draw_brush_stamp(Point::new(px, py), color, size);
-            }
-            if x == cx1 && y == cy1 {
-                break;
-            }
-            let e2 = 2 * err;
-            if e2 >= ady {
-                if x == cx1 {
-                    break;
-                }
-                err += ady;
-                x += sx;
-            }
-            if e2 <= adx {
-                if y == cy1 {
-                    break;
-                }
-                err += adx;
-                y += sy;
-            }
-        }
+        let _ = for_each_line_point(self.width(), self.height(), from, to, size, |point| {
+            self.draw_brush_stamp(point, color, size);
+            ControlFlow::Continue(())
+        });
     }
 
     /// Draws an axis-aligned rectangle between `start` and `end` (any drag direction).
@@ -795,627 +883,4 @@ impl Canvas {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{StrokeStyle, Tool};
-    use crate::canvas::{Canvas, Point};
-    use crate::color::Color;
-
-    fn count_color(canvas: &Canvas, target: Color) -> usize {
-        let mut count = 0;
-        for y in 0..i32::try_from(canvas.height()).unwrap() {
-            for x in 0..i32::try_from(canvas.width()).unwrap() {
-                if canvas.get_pixel(x, y) == Some(target) {
-                    count += 1;
-                }
-            }
-        }
-        count
-    }
-
-    #[test]
-    fn stroke_style_clamping_and_defaults() {
-        assert_eq!(Tool::default(), Tool::Pencil);
-        let default_style = StrokeStyle::default();
-        assert_eq!(default_style.size, 1);
-        assert!(!default_style.filled);
-
-        let clamped = StrokeStyle::new(0, true);
-        assert_eq!(clamped.size, 1);
-        assert!(clamped.filled);
-        assert_eq!(clamped.effective_size(), 1);
-
-        let direct_zero = StrokeStyle {
-            size: 0,
-            filled: false,
-        };
-        assert_eq!(direct_zero.effective_size(), 1);
-    }
-
-    #[test]
-    fn brush_stamp_sizes_symmetry_and_offscreen() {
-        for size in [1_u16, 2, 3, 5] {
-            let mut canvas = Canvas::new(15, 15, Color::WHITE).unwrap();
-            let center = Point::new(7, 7);
-            canvas.draw_brush_stamp(center, Color::BLACK, size);
-            assert_eq!(canvas.get_pixel(7, 7), Some(Color::BLACK));
-            assert!(canvas.is_dirty());
-
-            if size % 2 == 1 {
-                for y in 0..15 {
-                    for x in 0..15 {
-                        assert_eq!(
-                            canvas.get_pixel(x, y),
-                            canvas.get_pixel(14 - x, y),
-                            "horizontal symmetry failed for size {size} at ({x}, {y})"
-                        );
-                        assert_eq!(
-                            canvas.get_pixel(x, y),
-                            canvas.get_pixel(x, 14 - y),
-                            "vertical symmetry failed for size {size} at ({x}, {y})"
-                        );
-                    }
-                }
-            }
-        }
-
-        // Size 5 excludes corners of 5x5 bounding box
-        let mut c5 = Canvas::new(11, 11, Color::WHITE).unwrap();
-        c5.draw_brush_stamp(Point::new(5, 5), Color::RED, 5);
-        assert_eq!(c5.get_pixel(3, 3), Some(Color::WHITE));
-        assert_eq!(c5.get_pixel(7, 7), Some(Color::WHITE));
-        assert_eq!(c5.get_pixel(5, 3), Some(Color::RED));
-        assert_eq!(c5.get_pixel(3, 5), Some(Color::RED));
-
-        // Off-screen early return leaves canvas clean
-        let mut off = Canvas::new(8, 8, Color::WHITE).unwrap();
-        off.draw_brush_stamp(Point::new(-20, -20), Color::BLACK, 5);
-        off.draw_brush_stamp(Point::new(50, 50), Color::BLACK, 5);
-        assert!(!off.is_dirty());
-    }
-
-    #[test]
-    fn draw_line_orientations_continuity_and_extreme_clipping() {
-        // Horizontal, vertical, diagonal, reverse
-        let mut c = Canvas::new(10, 10, Color::WHITE).unwrap();
-        c.draw_line(
-            Point::new(1, 2),
-            Point::new(8, 2),
-            Color::RED,
-            StrokeStyle::new(1, false),
-        );
-        for x in 1..=8 {
-            assert_eq!(c.get_pixel(x, 2), Some(Color::RED));
-        }
-
-        c.draw_line(
-            Point::new(5, 8),
-            Point::new(5, 1),
-            Color::BLUE,
-            StrokeStyle::new(1, false),
-        );
-        for y in 1..=8 {
-            assert_eq!(c.get_pixel(5, y), Some(Color::BLUE));
-        }
-
-        // Thick diagonal continuity (size 3)
-        let mut diag = Canvas::new(20, 20, Color::WHITE).unwrap();
-        diag.draw_line(
-            Point::new(18, 2),
-            Point::new(2, 18),
-            Color::BLACK,
-            StrokeStyle::new(3, false),
-        );
-        for i in 0..=16 {
-            assert_eq!(diag.get_pixel(18 - i, 2 + i), Some(Color::BLACK));
-        }
-
-        // Completely off-screen segments (including axis-aligned) rejected cleanly
-        let mut clean = Canvas::new(16, 16, Color::WHITE).unwrap();
-        clean.draw_line(
-            Point::new(-100, -100),
-            Point::new(-50, 50),
-            Color::RED,
-            StrokeStyle::new(2, false),
-        );
-        clean.draw_line(
-            Point::new(-50, 0),
-            Point::new(-50, 10),
-            Color::RED,
-            StrokeStyle::new(1, false),
-        );
-        clean.draw_line(
-            Point::new(0, -50),
-            Point::new(10, -50),
-            Color::RED,
-            StrokeStyle::new(1, false),
-        );
-        clean.draw_line(
-            Point::new(50, 0),
-            Point::new(50, 10),
-            Color::RED,
-            StrokeStyle::new(1, false),
-        );
-        assert!(!clean.is_dirty());
-
-        // Partial clip across right/bottom and left/top edges
-        let mut partial = Canvas::new(10, 10, Color::WHITE).unwrap();
-        partial.draw_line(
-            Point::new(-20, 4),
-            Point::new(30, 4),
-            Color::RED,
-            StrokeStyle::new(1, false),
-        );
-        partial.draw_line(
-            Point::new(4, -20),
-            Point::new(4, 30),
-            Color::BLUE,
-            StrokeStyle::new(1, false),
-        );
-        assert_eq!(partial.get_pixel(0, 4), Some(Color::RED));
-        assert_eq!(partial.get_pixel(9, 4), Some(Color::RED));
-        assert_eq!(partial.get_pixel(4, 0), Some(Color::BLUE));
-        assert_eq!(partial.get_pixel(4, 9), Some(Color::BLUE));
-
-        // Extreme coordinates clipped to canvas in bounded time
-        let mut extreme = Canvas::new(32, 32, Color::WHITE).unwrap();
-        extreme.draw_line(
-            Point::new(i32::MIN, i32::MIN),
-            Point::new(i32::MAX, i32::MAX),
-            Color::GREEN,
-            StrokeStyle::new(1, false),
-        );
-        assert!(extreme.is_dirty());
-        assert!(count_color(&extreme, Color::GREEN) >= 16);
-    }
-
-    #[test]
-    fn draw_rect_outline_filled_reverse_degenerate_and_offscreen() {
-        // Outline with reverse drag
-        let mut outline = Canvas::new(10, 10, Color::WHITE).unwrap();
-        outline.draw_rect(
-            Point::new(6, 5),
-            Point::new(2, 1),
-            Color::BLACK,
-            StrokeStyle::new(1, false),
-        );
-        assert_eq!(outline.get_pixel(2, 1), Some(Color::BLACK));
-        assert_eq!(outline.get_pixel(6, 5), Some(Color::BLACK));
-        assert_eq!(outline.get_pixel(4, 3), Some(Color::WHITE));
-        assert_eq!(count_color(&outline, Color::BLACK), 16);
-
-        // Filled with reverse drag
-        let mut filled = Canvas::new(10, 10, Color::WHITE).unwrap();
-        filled.draw_rect(
-            Point::new(6, 5),
-            Point::new(2, 1),
-            Color::RED,
-            StrokeStyle::new(1, true),
-        );
-        assert_eq!(count_color(&filled, Color::RED), 25);
-
-        // 1x1 degenerate rect
-        let mut deg = Canvas::new(5, 5, Color::WHITE).unwrap();
-        deg.draw_rect(
-            Point::new(2, 2),
-            Point::new(2, 2),
-            Color::BLUE,
-            StrokeStyle::new(1, false),
-        );
-        assert_eq!(count_color(&deg, Color::BLUE), 1);
-
-        // Partially and fully off-screen filled rect
-        let mut clipped = Canvas::new(5, 5, Color::WHITE).unwrap();
-        clipped.draw_rect(
-            Point::new(-10, -10),
-            Point::new(-2, -2),
-            Color::RED,
-            StrokeStyle::new(1, true),
-        );
-        assert!(!clipped.is_dirty());
-
-        clipped.draw_rect(
-            Point::new(-2, -2),
-            Point::new(1, 1),
-            Color::GREEN,
-            StrokeStyle::new(1, true),
-        );
-        assert_eq!(count_color(&clipped, Color::GREEN), 4);
-    }
-
-    #[test]
-    fn draw_ellipse_outline_filled_reverse_degenerate_and_huge() {
-        // Odd and even outline ellipses
-        let mut odd = Canvas::new(15, 15, Color::WHITE).unwrap();
-        odd.draw_ellipse(
-            Point::new(11, 11),
-            Point::new(3, 3),
-            Color::BLACK,
-            StrokeStyle::new(1, false),
-        );
-        assert!(odd.is_dirty());
-        assert_eq!(odd.get_pixel(7, 7), Some(Color::WHITE));
-        assert_eq!(odd.get_pixel(7, 3), Some(Color::BLACK));
-        assert_eq!(odd.get_pixel(3, 7), Some(Color::BLACK));
-
-        let mut even = Canvas::new(12, 12, Color::WHITE).unwrap();
-        even.draw_ellipse(
-            Point::new(2, 2),
-            Point::new(9, 7),
-            Color::BLUE,
-            StrokeStyle::new(1, false),
-        );
-        assert!(count_color(&even, Color::BLUE) > 8);
-        assert_eq!(even.get_pixel(5, 4), Some(Color::WHITE));
-
-        // Filled ellipse
-        let mut filled = Canvas::new(11, 11, Color::WHITE).unwrap();
-        filled.draw_ellipse(
-            Point::new(8, 8),
-            Point::new(2, 2),
-            Color::RED,
-            StrokeStyle::new(1, true),
-        );
-        assert_eq!(filled.get_pixel(5, 5), Some(Color::RED));
-        assert_eq!(filled.get_pixel(2, 2), Some(Color::WHITE));
-        assert_eq!(filled.get_pixel(8, 8), Some(Color::WHITE));
-    }
-
-    #[test]
-    fn draw_ellipse_degenerate_and_huge() {
-        // 1x1 and 1xN degenerate ellipses
-        let mut deg = Canvas::new(6, 6, Color::WHITE).unwrap();
-        deg.draw_ellipse(
-            Point::new(1, 1),
-            Point::new(1, 1),
-            Color::BLACK,
-            StrokeStyle::new(1, true),
-        );
-        assert_eq!(deg.get_pixel(1, 1), Some(Color::BLACK));
-
-        deg.draw_ellipse(
-            Point::new(1, 1),
-            Point::new(1, 1),
-            Color::RED,
-            StrokeStyle::new(1, false),
-        );
-        assert_eq!(deg.get_pixel(1, 1), Some(Color::RED));
-
-        deg.draw_ellipse(
-            Point::new(3, 0),
-            Point::new(3, 5),
-            Color::GREEN,
-            StrokeStyle::new(1, false),
-        );
-        for y in 0..6 {
-            assert_eq!(deg.get_pixel(3, y), Some(Color::GREEN));
-        }
-
-        deg.draw_ellipse(
-            Point::new(0, 4),
-            Point::new(5, 4),
-            Color::BLUE,
-            StrokeStyle::new(1, true),
-        );
-        for x in 0..6 {
-            assert_eq!(deg.get_pixel(x, 4), Some(Color::BLUE));
-        }
-
-        // Thin tall ellipse exercises Zingl tip-completion branch
-        let mut thin_tall = Canvas::new(10, 20, Color::WHITE).unwrap();
-        thin_tall.draw_ellipse(
-            Point::new(4, 2),
-            Point::new(5, 17),
-            Color::BLACK,
-            StrokeStyle::new(1, false),
-        );
-        assert_eq!(thin_tall.get_pixel(4, 2), Some(Color::BLACK));
-        assert_eq!(thin_tall.get_pixel(4, 17), Some(Color::BLACK));
-
-        // Off-screen early exit
-        let mut off = Canvas::new(8, 8, Color::WHITE).unwrap();
-        off.draw_ellipse(
-            Point::new(-50, -50),
-            Point::new(-10, -10),
-            Color::BLACK,
-            StrokeStyle::new(1, false),
-        );
-        assert!(!off.is_dirty());
-
-        // Huge bounding box outline & filled stay bounded and fast
-        let mut huge = Canvas::new(20, 20, Color::WHITE).unwrap();
-        huge.draw_ellipse(
-            Point::new(-200_000, -200_000),
-            Point::new(200_000, 200_000),
-            Color::RED,
-            StrokeStyle::new(1, true),
-        );
-        assert_eq!(count_color(&huge, Color::RED), 400);
-
-        let mut huge_outline = Canvas::new(20, 20, Color::WHITE).unwrap();
-        huge_outline.draw_ellipse(
-            Point::new(-200_000, 5),
-            Point::new(200_000, 200_005),
-            Color::BLACK,
-            StrokeStyle::new(1, false),
-        );
-        assert!(huge_outline.is_dirty());
-        assert!(count_color(&huge_outline, Color::BLACK) > 0);
-
-        let mut huge_side = Canvas::new(20, 20, Color::WHITE).unwrap();
-        huge_side.draw_ellipse(
-            Point::new(5, -200_000),
-            Point::new(200_005, 200_000),
-            Color::BLUE,
-            StrokeStyle::new(1, false),
-        );
-        assert!(huge_side.is_dirty());
-        assert!(count_color(&huge_side, Color::BLUE) > 0);
-
-        let mut huge_corner = Canvas::new(20, 20, Color::WHITE).unwrap();
-        huge_corner.draw_ellipse(
-            Point::new(-200_000, 0),
-            Point::new(10, 200_000),
-            Color::BLACK,
-            StrokeStyle::new(1, false),
-        );
-        assert!(!huge_corner.is_dirty());
-    }
-
-    #[test]
-    fn flood_fill_enclosed_large_canvas_and_noops() {
-        // Enclosed rectangle boundary keeps exterior untouched
-        let mut canvas = Canvas::new(10, 10, Color::WHITE).unwrap();
-        canvas.draw_rect(
-            Point::new(2, 2),
-            Point::new(7, 7),
-            Color::BLACK,
-            StrokeStyle::new(1, false),
-        );
-        canvas.mark_clean();
-
-        // Out-of-bounds returns false without setting dirty
-        assert!(!canvas.flood_fill(Point::new(-1, 0), Color::RED));
-        assert!(!canvas.is_dirty());
-
-        // Target == replacement returns false without setting dirty
-        assert!(!canvas.flood_fill(Point::new(4, 4), Color::WHITE));
-        assert!(!canvas.is_dirty());
-
-        // Fill interior
-        assert!(canvas.flood_fill(Point::new(4, 4), Color::RED));
-        assert!(canvas.is_dirty());
-        assert_eq!(count_color(&canvas, Color::RED), 16);
-        assert_eq!(canvas.get_pixel(0, 0), Some(Color::WHITE));
-        assert_eq!(canvas.get_pixel(2, 2), Some(Color::BLACK));
-
-        // Concave U-shaped barrier tests multi-span backtracking
-        let mut u_shape = Canvas::new(9, 9, Color::WHITE).unwrap();
-        for x in 2..=6 {
-            u_shape.set_pixel(x, 2, Color::BLACK);
-            u_shape.set_pixel(x, 6, Color::BLACK);
-        }
-        for y in 2..=6 {
-            u_shape.set_pixel(2, y, Color::BLACK);
-        }
-        assert!(u_shape.flood_fill(Point::new(0, 0), Color::YELLOW));
-        assert_eq!(u_shape.get_pixel(4, 4), Some(Color::YELLOW));
-        assert_eq!(u_shape.get_pixel(8, 8), Some(Color::YELLOW));
-
-        // Large 256x256 full-canvas fill without stack overflow
-        let mut large = Canvas::new(256, 256, Color::WHITE).unwrap();
-        assert!(large.flood_fill(Point::new(128, 128), Color::CYAN));
-        assert_eq!(count_color(&large, Color::CYAN), 256 * 256);
-    }
-
-    #[test]
-    fn flood_fill_checkerboard_and_comb_stay_bounded_and_exact() {
-        // Checkerboard: only origin matches as a 4-connected component
-        let mut checker = Canvas::new(64, 64, Color::WHITE).unwrap();
-        for y in 0..64 {
-            for x in 0..64 {
-                if (x + y) % 2 == 1 {
-                    checker.set_pixel(x, y, Color::BLACK);
-                }
-            }
-        }
-        assert!(checker.flood_fill(Point::new(0, 0), Color::RED));
-        assert_eq!(count_color(&checker, Color::RED), 1);
-        assert_eq!(checker.get_pixel(1, 0), Some(Color::BLACK));
-        assert_eq!(checker.get_pixel(2, 0), Some(Color::WHITE));
-
-        // 512x512 alternating solid/perforated comb overflows MAX_FLOOD_FILL_STACK (16,384)
-        // and exercises SeedBitset deduplication and batch draining.
-        let mut comb = Canvas::new(512, 512, Color::WHITE).unwrap();
-        for y in 0..512 {
-            for x in 0..512 {
-                if y % 2 == 1 && x % 2 == 1 {
-                    comb.set_pixel(x, y, Color::BLACK);
-                }
-            }
-        }
-        // Carve an isolated white pocket in the bottom-right corner adjacent to a
-        // pre-existing replacement-colored (RED) pixel to ensure no leaking occurs.
-        for x in 508..512 {
-            comb.set_pixel(x, 508, Color::BLACK);
-        }
-        for y in 508..512 {
-            comb.set_pixel(508, y, Color::BLACK);
-        }
-        comb.set_pixel(510, 510, Color::RED);
-        comb.set_pixel(511, 510, Color::WHITE);
-        comb.set_pixel(510, 511, Color::WHITE);
-        comb.set_pixel(511, 511, Color::WHITE);
-        let mut expected_filled = 0;
-        for y in 0..512 {
-            for x in 0..512 {
-                if (x >= 508 && y >= 508) || comb.get_pixel(x, y) == Some(Color::BLACK) {
-                    continue;
-                }
-                expected_filled += 1;
-            }
-        }
-
-        assert!(comb.flood_fill(Point::new(0, 0), Color::RED));
-        // Pre-existing RED pixel in the isolated pocket is +1; interior white stays untouched.
-        assert_eq!(count_color(&comb, Color::RED), expected_filled + 1);
-        assert_eq!(comb.get_pixel(511, 511), Some(Color::WHITE));
-        assert_eq!(comb.get_pixel(510, 511), Some(Color::WHITE));
-        assert_eq!(comb.get_pixel(511, 510), Some(Color::WHITE));
-        assert_eq!(comb.get_pixel(1, 1), Some(Color::BLACK));
-    }
-
-    #[test]
-    fn seed_bitset_handles_bounds_and_deduplication() {
-        use super::{MAX_FLOOD_FILL_STACK, SeedBitset};
-
-        let mut bs = SeedBitset::new(8, 4);
-        let mut out = Vec::new();
-        bs.drain_into(&mut out, |_, _| true);
-        assert!(out.is_empty());
-
-        bs.set(-1, 0);
-        bs.set(0, -1);
-        bs.set(8, 0);
-        bs.set(0, 4);
-        assert!(bs.active_words.is_empty());
-
-        bs.set(3, 2);
-        bs.set(3, 2);
-        bs.set(7, 3);
-        assert_eq!(bs.active_words.len(), 1);
-
-        // Pre-populate stack to MAX_FLOOD_FILL_STACK - 1 to exercise partial word drain.
-        out.resize(MAX_FLOOD_FILL_STACK - 1, (0, 0));
-        bs.drain_into(&mut out, |_, _| true);
-        assert_eq!(out.len(), MAX_FLOOD_FILL_STACK);
-        assert_eq!(out.last().copied(), Some((3, 2)));
-        assert_eq!(bs.active_words.len(), 1);
-
-        out.clear();
-        bs.drain_into(&mut out, |_, _| true);
-        assert_eq!(out, vec![(7, 3)]);
-        assert!(bs.active_words.is_empty());
-    }
-
-    #[test]
-    fn flood_fill_sparse_overflow_comb_and_stem_completes_exact() {
-        // 512x512 alternating solid/perforated comb in the top of a 520x1024 canvas,
-        // connected downward at x=510 and across the bottom to an upward stem at x=513.
-        let mut canvas = Canvas::new(520, 1024, Color::BLACK).unwrap();
-        let mut expected = 0;
-        for y in 0..512 {
-            for x in 0..512 {
-                if !(y % 2 == 1 && x % 2 == 1) {
-                    canvas.set_pixel(x, y, Color::WHITE);
-                    expected += 1;
-                }
-            }
-        }
-        // Downward connector from bottom of comb at x=510.
-        for y in 512..=1020 {
-            canvas.set_pixel(510, y, Color::WHITE);
-            expected += 1;
-        }
-        // Bottom bridge from x=510 to x=513.
-        for x in 511..=513 {
-            canvas.set_pixel(x, 1020, Color::WHITE);
-            expected += 1;
-        }
-        // Upward stem at x=513 (sparse continuation across otherwise empty rows).
-        for y in 0..1020 {
-            canvas.set_pixel(513, y, Color::WHITE);
-            expected += 1;
-        }
-
-        assert!(canvas.flood_fill(Point::new(0, 0), Color::CYAN));
-        assert_eq!(count_color(&canvas, Color::CYAN), expected);
-        assert_eq!(canvas.get_pixel(513, 0), Some(Color::CYAN));
-        assert_eq!(canvas.get_pixel(512, 0), Some(Color::BLACK));
-        assert_eq!(canvas.get_pixel(1, 1), Some(Color::BLACK));
-    }
-
-    #[test]
-    fn pick_color_and_preview_helpers_do_not_mutate() {
-        let mut canvas = Canvas::new(8, 8, Color::WHITE).unwrap();
-        canvas.set_pixel(3, 4, Color::MAGENTA);
-        canvas.mark_clean();
-
-        assert_eq!(canvas.pick_color(Point::new(3, 4)), Some(Color::MAGENTA));
-        assert_eq!(canvas.pick_color(Point::new(8, 0)), None);
-
-        let preview_line = canvas.preview_shape(
-            Tool::Line,
-            Point::new(0, 0),
-            Point::new(7, 7),
-            Color::BLACK,
-            StrokeStyle::new(1, false),
-        );
-        assert!(!canvas.is_dirty());
-        assert_eq!(canvas.get_pixel(0, 0), Some(Color::WHITE));
-        assert_eq!(preview_line.get_pixel(0, 0), Some(Color::BLACK));
-        assert_eq!(preview_line.get_pixel(7, 7), Some(Color::BLACK));
-
-        let preview_ellipse = canvas.preview_shape(
-            Tool::Ellipse,
-            Point::new(1, 1),
-            Point::new(6, 6),
-            Color::BLUE,
-            StrokeStyle::new(1, true),
-        );
-        assert_eq!(preview_ellipse.get_pixel(3, 3), Some(Color::BLUE));
-        assert!(!canvas.is_dirty());
-
-        let mut buf = Vec::new();
-        canvas.copy_rgba_with_preview(
-            &mut buf,
-            Tool::Rect,
-            Point::new(1, 1),
-            Point::new(3, 3),
-            Color::RED,
-            StrokeStyle::new(1, true),
-        );
-        assert!(!canvas.is_dirty());
-        let preview_canvas = Canvas::from_rgba(8, 8, buf.clone()).unwrap();
-        assert_eq!(preview_canvas.get_pixel(2, 2), Some(Color::RED));
-        assert_eq!(canvas.get_pixel(2, 2), Some(Color::WHITE));
-
-        canvas.copy_rgba_with_preview(
-            &mut buf,
-            Tool::Ellipse,
-            Point::new(1, 1),
-            Point::new(5, 5),
-            Color::GREEN,
-            StrokeStyle::new(1, false),
-        );
-        let ellipse_canvas = Canvas::from_rgba(8, 8, buf.clone()).unwrap();
-        assert_eq!(ellipse_canvas.get_pixel(3, 1), Some(Color::GREEN));
-
-        // Non-shape tools leave buffer identical to canvas
-        for tool in [
-            Tool::Pencil,
-            Tool::Eraser,
-            Tool::Fill,
-            Tool::Eyedropper,
-            Tool::Text,
-        ] {
-            canvas.copy_rgba_with_preview(
-                &mut buf,
-                tool,
-                Point::new(0, 0),
-                Point::new(7, 7),
-                Color::BLACK,
-                StrokeStyle::new(1, false),
-            );
-            assert_eq!(buf.as_slice(), canvas.as_rgba());
-        }
-
-        let plain_clone = canvas.preview_shape(
-            Tool::Fill,
-            Point::new(0, 0),
-            Point::new(7, 7),
-            Color::BLACK,
-            StrokeStyle::new(1, false),
-        );
-        assert_eq!(plain_clone.as_rgba(), canvas.as_rgba());
-    }
-}
+mod tests;

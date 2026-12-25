@@ -929,18 +929,52 @@ fn cancel_save_as_and_direct_modal_openers_clear_pending_after_save() {
     state.open_save_as_modal();
     assert_eq!(state.pending_after_save, None);
     state.close_modal();
-    state.pending_after_save = Some(PendingAction::Quit);
-    state.open_about_modal();
-    assert_eq!(state.modal, ActiveModal::About);
-    assert_eq!(state.pending_after_save, None);
-    state.handle_shortcut(ShortcutCommand::CancelOrCloseModal);
-    assert_eq!(state.modal, ActiveModal::None);
-    state.pending_after_save = Some(PendingAction::Quit);
-    state.open_check_updates_modal();
-    assert_eq!(state.modal, ActiveModal::CheckUpdates);
-    assert_eq!(state.pending_after_save, None);
-    state.handle_shortcut(ShortcutCommand::CancelOrCloseModal);
-    assert_eq!(state.modal, ActiveModal::None);
+    // Non-document overlays preserve pending_after_save and pending_dropped_file on open and close.
+    for opener in [
+        PaintAppState::open_settings_modal,
+        PaintAppState::open_about_modal,
+        PaintAppState::open_check_updates_modal,
+    ] {
+        state.pending_after_save = Some(PendingAction::OpenDropped);
+        state.pending_dropped_file = Some(("drop.png".to_owned(), vec![1, 2, 3]));
+        opener(&mut state);
+        assert!(state.modal.is_non_document());
+        assert_eq!(state.pending_after_save, Some(PendingAction::OpenDropped));
+        assert!(state.pending_dropped_file.is_some());
+        state.handle_shortcut(ShortcutCommand::CancelOrCloseModal);
+        assert_eq!(state.modal, ActiveModal::None);
+        assert_eq!(state.pending_after_save, Some(PendingAction::OpenDropped));
+        assert!(state.pending_dropped_file.is_some());
+        // Direct close_modal also preserves deferred state for non-document overlays.
+        opener(&mut state);
+        state.close_modal();
+        assert_eq!(state.modal, ActiveModal::None);
+        assert_eq!(state.pending_after_save, Some(PendingAction::OpenDropped));
+        assert!(state.pending_dropped_file.is_some());
+    }
+    state.pending_after_save = None;
+    state.pending_dropped_file = None;
+}
+
+#[test]
+fn background_save_keeps_non_document_overlays_unless_pending() {
+    for opener in [
+        PaintAppState::open_settings_modal,
+        PaintAppState::open_about_modal,
+        PaintAppState::open_check_updates_modal,
+    ] {
+        let mut state = small_state(8, 8);
+        opener(&mut state);
+        assert!(state.modal.is_non_document());
+        state.finish_external_save("draft.png", Ok(()));
+        assert!(state.modal.is_non_document());
+        assert_eq!(state.pending_after_save, None);
+
+        state.pending_after_save = Some(PendingAction::NewCanvas);
+        state.finish_external_save("draft.png", Ok(()));
+        assert!(matches!(state.modal, ActiveModal::NewCanvas { .. }));
+        assert_eq!(state.pending_after_save, None);
+    }
 }
 
 #[test]

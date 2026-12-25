@@ -313,8 +313,6 @@ impl PaintAppState {
         {
             return;
         }
-        self.pending_after_save = None;
-        self.pending_dropped_file = None;
         self.cancel_drag_previews();
         let draft = SettingsDraft::from_preferences(&self.preferences, SettingsSection::Canvas);
         self.modal = ActiveModal::Settings(draft);

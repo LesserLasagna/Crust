@@ -30,7 +30,7 @@ impl Config {
     pub fn env_consent_override_from(
         mut lookup: impl FnMut(&str) -> Option<String>,
     ) -> Option<bool> {
-        lookup("CRUST_TELEMETRY").map(|val| val == "1")
+        Self::env_consent_override_os(|key| lookup(key).map(std::ffi::OsString::from))
     }
 
     /// OS-string-aware variant of [`Self::env_consent_override_from`]: treats a
@@ -56,8 +56,10 @@ impl Config {
         mut lookup: impl FnMut(&str) -> Option<String>,
         telemetry_opt_in: bool,
     ) -> Self {
-        let consent = Self::env_consent_override_from(&mut lookup).unwrap_or(telemetry_opt_in);
-        Self::build_with_consent(lookup, consent)
+        Self::from_os_lookup_with_preference(
+            |key| lookup(key).map(std::ffi::OsString::from),
+            telemetry_opt_in,
+        )
     }
 
     /// OS-string-aware variant of [`Self::from_lookup_with_preference`] that treats

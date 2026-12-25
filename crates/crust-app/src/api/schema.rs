@@ -228,33 +228,8 @@ fn parse_dimension(value: &Value, name: &str) -> Result<u32, ApiError> {
 }
 
 pub(super) fn parse_rgba_hex(raw: &str, name: &str) -> Result<Color, ApiError> {
-    let Some(hex) = raw.strip_prefix('#') else {
-        return Err(invalid_param(format!(
-            "'{name}' must match #RRGGBB or #RRGGBBAA"
-        )));
-    };
-    if !(hex.len() == 6 || hex.len() == 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(invalid_param(format!(
-            "'{name}' must match #RRGGBB or #RRGGBBAA"
-        )));
-    }
-    let r_hex = hex.get(0..2).ok_or_else(|| invalid_param("invalid hex"))?;
-    let g_hex = hex.get(2..4).ok_or_else(|| invalid_param("invalid hex"))?;
-    let b_hex = hex.get(4..6).ok_or_else(|| invalid_param("invalid hex"))?;
-    let r = u8::from_str_radix(r_hex, 16)
-        .map_err(|_| invalid_param(format!("'{name}' contains invalid hex")))?;
-    let g = u8::from_str_radix(g_hex, 16)
-        .map_err(|_| invalid_param(format!("'{name}' contains invalid hex")))?;
-    let b = u8::from_str_radix(b_hex, 16)
-        .map_err(|_| invalid_param(format!("'{name}' contains invalid hex")))?;
-    let a = if hex.len() == 8 {
-        let a_hex = hex.get(6..8).ok_or_else(|| invalid_param("invalid hex"))?;
-        u8::from_str_radix(a_hex, 16)
-            .map_err(|_| invalid_param(format!("'{name}' contains invalid hex")))?
-    } else {
-        255
-    };
-    Ok(Color::rgba(r, g, b, a))
+    Color::from_hex_rgba(raw)
+        .ok_or_else(|| invalid_param(format!("'{name}' must match #RRGGBB or #RRGGBBAA")))
 }
 
 fn parse_optional_color(map: &Map<String, Value>, key: &str) -> Result<Option<Color>, ApiError> {

@@ -141,14 +141,7 @@ pub(super) fn parse_route(method: &str, path: &str, body: &[u8]) -> Result<ApiCo
 }
 
 pub(super) fn format_rgba_hex(color: Color) -> String {
-    if color.a == 255 {
-        format!("#{:02X}{:02X}{:02X}", color.r, color.g, color.b)
-    } else {
-        format!(
-            "#{:02X}{:02X}{:02X}{:02X}",
-            color.r, color.g, color.b, color.a
-        )
-    }
+    color.to_hex_rgba()
 }
 
 const fn tool_name(tool: Tool) -> &'static str {
