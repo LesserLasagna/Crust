@@ -412,10 +412,50 @@ fn pinned_local_reviewer(
         })
 }
 
+/// A `Factory-AI/droid-action` reference discovered in a workflow file.
+struct DroidPin {
+    rel: PathBuf,
+    line: usize,
+    sha: String,
+}
+
+fn is_commit_sha(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn collect_droid_pins(rel: &Path, lines: &[&str], steps: &[Range<usize>]) -> Vec<DroidPin> {
+    let mut pins = Vec::new();
+    for step in steps {
+        if let Some(at) = step_uses_line(lines, step, "Factory-AI/droid-action@")
+            && let Some((_, value)) = lines.get(at).copied().and_then(key_value)
+            && let Some(ref_part) = value.strip_prefix("Factory-AI/droid-action@")
+        {
+            pins.push(DroidPin {
+                rel: rel.to_path_buf(),
+                line: at + 1,
+                sha: ref_part.trim().to_ascii_lowercase(),
+            });
+        } else if let Some(at) = step_uses_line(lines, step, "actions/checkout@")
+            && step_with_input(lines, step, "repository") == Some("Factory-AI/droid-action")
+        {
+            let sha = step_with_input(lines, step, "ref")
+                .map(|r| r.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            pins.push(DroidPin {
+                rel: rel.to_path_buf(),
+                line: at + 1,
+                sha,
+            });
+        }
+    }
+    pins
+}
+
 /// What one workflow file contributes to the check.
 struct Workflow {
     findings: Vec<Finding>,
     reviews_pull_requests: bool,
+    droid_pins: Vec<DroidPin>,
 }
 
 fn apply_concurrency_field<'a>(
@@ -676,14 +716,16 @@ fn inspect(rel: &Path, text: &str) -> Workflow {
                             && step_with_input(&lines, step, "automatic_review") == Some("true")
                     })
             });
+    let droid_pins = collect_droid_pins(rel, &lines, &all_steps);
     Workflow {
         findings,
         reviews_pull_requests,
+        droid_pins,
     }
 }
 
-/// Reports workflow trust-boundary and automated-review findings for the
-/// files under `.github/workflows/`.
+/// Reports workflow trust-boundary, automated-review, and `Factory-AI/droid-action`
+/// pin-parity findings for the files under `.github/workflows/`.
 ///
 /// # Errors
 ///
@@ -692,11 +734,43 @@ pub fn check(root: &Path, files: &[PathBuf]) -> io::Result<Vec<Finding>> {
     let mut findings = Vec::new();
     let mut any_workflow = false;
     let mut reviewed = false;
+    let mut droid_pins = Vec::new();
     for rel in files.iter().filter(|rel| is_workflow(rel)) {
         any_workflow = true;
         let workflow = inspect(rel, &fs::read_to_string(root.join(rel))?);
         findings.extend(workflow.findings);
         reviewed |= workflow.reviews_pull_requests;
+        droid_pins.extend(workflow.droid_pins);
+    }
+    droid_pins.sort_by(|a, b| a.rel.cmp(&b.rel).then_with(|| a.line.cmp(&b.line)));
+    let mut baseline: Option<&DroidPin> = None;
+    for pin in &droid_pins {
+        if !is_commit_sha(&pin.sha) {
+            findings.push(Finding::new(
+                CHECK,
+                &pin.rel,
+                Some(pin.line),
+                "Factory-AI/droid-action must be pinned to a 40-char commit SHA",
+            ));
+            continue;
+        }
+        if let Some(first) = baseline {
+            if pin.sha != first.sha {
+                findings.push(Finding::new(
+                    CHECK,
+                    &pin.rel,
+                    Some(pin.line),
+                    format!(
+                        "Factory-AI/droid-action pin {} disagrees with {} in {}",
+                        pin.sha,
+                        first.sha,
+                        first.rel.display()
+                    ),
+                ));
+            }
+        } else {
+            baseline = Some(pin);
+        }
     }
     if any_workflow && !reviewed {
         findings.push(Finding::new(
