@@ -152,7 +152,11 @@ paths:
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          $ref: "#/components/responses/UnprocessableEntity"
+          description: Invalid or over-budget canvas dimensions (`invalid_dimensions`; requires `width * height * 4 <= 67,108,864` bytes / 64 MiB)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/canvas/open:
@@ -238,7 +242,11 @@ paths:
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
         "422":
-          $ref: "#/components/responses/UnprocessableEntity"
+          description: Invalid or over-budget canvas dimensions (`resize_failed`; requires `width * height * 4 <= 67,108,864` bytes / 64 MiB)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
   /v1/canvas/clear:
@@ -789,6 +797,7 @@ components:
       type: integer
       minimum: 1
       maximum: 16384
+      description: Pixel extent per axis (1..=16384). Combined canvas dimensions must satisfy `width * height * 4 <= 67,108,864` bytes (64 MiB).
     RgbaHex:
       type: string
       pattern: "^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$"

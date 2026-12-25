@@ -85,13 +85,21 @@ fn meta_tools() -> Vec<ToolSpec> {
 }
 
 fn canvas_tools() -> Vec<ToolSpec> {
-    let dim_w = prop_int("Canvas width in pixels (1..=16384)", Some(1), Some(16384));
-    let dim_h = prop_int("Canvas height in pixels (1..=16384)", Some(1), Some(16384));
+    let dim_w = prop_int(
+        "Canvas width in pixels (1..=16384; combined width * height * 4 <= 64 MiB)",
+        Some(1),
+        Some(16384),
+    );
+    let dim_h = prop_int(
+        "Canvas height in pixels (1..=16384; combined width * height * 4 <= 64 MiB)",
+        Some(1),
+        Some(16384),
+    );
     let fill = prop_str("Optional fill hex color (#RRGGBB or #RRGGBBAA)");
     vec![
         ToolSpec {
             name: "canvas_new",
-            description: "Create a blank canvas of size width x height.",
+            description: "Create a blank canvas of size width x height (1..=16384 per side, width * height * 4 <= 64 MiB).",
             properties: with_file(object_props(&[
                 ("width", dim_w.clone()),
                 ("height", dim_h.clone()),
@@ -116,7 +124,7 @@ fn canvas_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "canvas_resize",
-            description: "Resize the canvas using crop or nearest-neighbor stretch.",
+            description: "Resize the canvas using crop or nearest-neighbor stretch (1..=16384 per side, width * height * 4 <= 64 MiB).",
             properties: with_file(object_props(&[
                 ("width", dim_w),
                 ("height", dim_h),

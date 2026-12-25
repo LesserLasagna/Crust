@@ -18,7 +18,7 @@ Out of scope: adding new `IoError` variants (keeps enum non-breaking), modifying
 
 - `png-io`: updates `## Surface Parity`, modifies `Pre-Allocation Dimension Guard on PNG Decode` to include the `MAX_CANVAS_RGBA_BYTES` (`64 MiB`) default guard for `Canvas::from_png_bytes` and `Canvas::load_png`, and adds `Bounded File Read on PNG Load` covering `MAX_PNG_FILE_BYTES` (`64 MiB`), shared `read_limited_bytes`, metadata size-hint preservation, stack sentinel EOF probing, and pre-truncate `save_png` guarding.
 - `canvas-core`: updates `Canvas Dimension Validation and Buffer Invariants` to enforce `MAX_CANVAS_RGBA_BYTES` (`64 MiB`) consistently across `Canvas::new`, `Canvas::from_rgba`, `Canvas::resize`, and `Canvas::resize_stretch`.
-- `paint-ui`: unchanged (`open_png_bytes` and `confirm_open_path` already propagate `IoError` messages via `err.to_string()`).
+- `paint-ui`: updates `Built-In Modals and PNG File Lifecycle` and `Interactive Canvas Resize Handles and Preview` so `NewCanvas`, `ResizeCanvas`, and resize-handle commits document and enforce `width * height * 4 <= 64 MiB` alongside `1..=16384` per side, preserving canvas, undo history, and pending edits on rejection.
 - All other specs (`crust-api`, `crust-cli`, `crust-mcp`, `release-observability`, `alerting`, `error-insight`, `product-analytics`, `telemetry`, `code-review`, `factory-pipeline`, `quality-gate`): unchanged.
 
 ## Surface Parity
