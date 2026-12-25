@@ -72,6 +72,16 @@ Online readiness SHALL inspect actual branch protection, relevant workflow enabl
 - WHEN review evidence is assessed
 - THEN the report does not count it as an exercised automatic review
 
+#### Scenario: Open reviewable PR has a completed review with open findings
+- GIVEN an open non-draft same-repo pull request targeting `main` has a trusted, non-skipped current-head combined code and security review whose workflow run, `run.pull_requests` base provenance, `securityReviewedHead`, `securityReviewedBase`, security summary line, and schema-valid findings list all match, even while one or more findings remain `"open"`
+- WHEN online readiness assesses `review-evidence`
+- THEN `review-evidence` reports `passed` because the automatic review pipeline demonstrably executed for that PR, while malformed or inconsistent finding entries remain `blocked` and delivery still enforces `require_resolved=True` so no PR with open findings can merge
+
+#### Scenario: No open reviewable PR targeting main exists for run-to-PR provenance
+- GIVEN no open non-draft same-repo non-Dependabot pull request targeting `main` exists on a non-truncated open PR page (`< 10` open PRs) because GitHub clears `run.pull_requests` once pull requests merge or close
+- WHEN online readiness assesses `review-evidence`
+- THEN `review-evidence` is reported as `not-run` (`required: false`) rather than falsely reporting `passed` or weakening strict `completed_review` run-to-PR provenance, while open reviewable PRs targeting `main` without valid current-head review evidence or truncated open PR pages remain `blocked` and delivery still enforces strict `completed_review` on the open PR before merge
+
 #### Scenario: Atomic destination bypass is missing or restricted
 - GIVEN an active ruleset restricting a two-parent `refs/heads/main` ref update (such as `pull_request`, `required_linear_history`, or `required_status_checks`), an unpaginated/truncated rule set, or an effective classic `branchProtectionRule` denies the controller's direct ref update
 - WHEN online delivery readiness runs
