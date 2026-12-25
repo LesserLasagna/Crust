@@ -12,7 +12,8 @@ interface modeled after classic Paint:
   and built-in 5x8 bitmap text), bounded undo/redo history, and PNG load/save.
 - `crates/crust-app` — lightweight desktop and WebAssembly (`wasm32`) GUI built on `eframe`/`egui` with
   zoom/pan, live shape preview (hold Shift for squares, circles, and
-  45-degree lines), bitmap text placement (`T`), keyboard shortcuts, classic
+  45-degree lines), bitmap text placement (`T`, with multi-line `Shift+Enter`,
+  alignment, foreground/outline styling, and preview drag-to-move), keyboard shortcuts, classic
   16-color + custom RGB picker, a fuzzy Omni Bar command palette (`Ctrl+K` /
   `Ctrl+Shift+P`), a miniature history timeline with clickable thumbnails and
   an undo/redo change highlight (`View -> History Timeline`), in-app `Settings...` (`Ctrl+,`) with persistent

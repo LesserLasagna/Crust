@@ -123,6 +123,13 @@ pub(crate) enum DragState {
         /// Previous pointer coordinate in canvas space.
         last_point: Point,
     },
+    /// Drag repositioning the live text entry preview before commit.
+    MoveText {
+        /// Previous pointer coordinate in canvas space.
+        last_point: Point,
+        /// Whether the pointer moved after press (distinguishes drag from click).
+        moved: bool,
+    },
 }
 
 /// Uncommitted floating pixel patch being moved or pasted.
@@ -631,13 +638,16 @@ impl PaintAppState {
 
     /// Sets the primary (foreground) color, refreshing any open text preview if it changed.
     pub(crate) const fn set_primary_color(&mut self, color: Color) {
-        let changed = self.primary_color.r != color.r
-            || self.primary_color.g != color.g
-            || self.primary_color.b != color.b
-            || self.primary_color.a != color.a;
         self.primary_color = color;
-        if changed && self.text_entry.is_some() {
-            self.texture_dirty = true;
+        if let Some(entry) = &mut self.text_entry {
+            let entry_changed = entry.color.r != color.r
+                || entry.color.g != color.g
+                || entry.color.b != color.b
+                || entry.color.a != color.a;
+            if entry_changed {
+                entry.color = color;
+                self.texture_dirty = true;
+            }
         }
     }
 
@@ -653,7 +663,8 @@ impl PaintAppState {
             || self.primary_color.b != self.secondary_color.b
             || self.primary_color.a != self.secondary_color.a;
         std::mem::swap(&mut self.primary_color, &mut self.secondary_color);
-        if changed && self.text_entry.is_some() {
+        if changed && let Some(entry) = &mut self.text_entry {
+            entry.color = self.primary_color;
             self.texture_dirty = true;
         }
     }
@@ -775,7 +786,19 @@ impl PaintAppState {
             Tool::Select => {
                 self.begin_select_stroke(point, button);
             }
-            Tool::Text => self.begin_text_entry(point, button),
+            Tool::Text => {
+                if button == PointerButton::Primary
+                    && self.text_entry.is_some()
+                    && self.text_entry_contains(point)
+                {
+                    self.drag = Some(DragState::MoveText {
+                        last_point: point,
+                        moved: false,
+                    });
+                } else {
+                    self.begin_text_entry(point, button);
+                }
+            }
         }
     }
 
@@ -970,6 +993,21 @@ impl PaintAppState {
                     self.move_active_selection_by(dx, dy);
                 }
             }
+            Some(DragState::MoveText { last_point, moved }) => {
+                let dx = point.x.saturating_sub(last_point.x);
+                let dy = point.y.saturating_sub(last_point.y);
+                if (dx != 0 || dy != 0)
+                    && let Some(entry) = &mut self.text_entry
+                {
+                    *last_point = point;
+                    *moved = true;
+                    entry.origin = Point::new(
+                        entry.origin.x.saturating_add(dx),
+                        entry.origin.y.saturating_add(dy),
+                    );
+                    self.texture_dirty = true;
+                }
+            }
             Some(DragState::Shape { .. } | DragState::SelectMarquee { .. }) | None => {}
         }
     }
@@ -1020,7 +1058,18 @@ impl PaintAppState {
                 }
                 self.texture_dirty = true;
             }
-            Some(DragState::Stroke { .. } | DragState::MoveSelection { .. }) | None => {}
+            Some(DragState::MoveText {
+                last_point,
+                moved: false,
+            }) => {
+                self.begin_text_entry(last_point, PointerButton::Primary);
+            }
+            Some(
+                DragState::Stroke { .. }
+                | DragState::MoveSelection { .. }
+                | DragState::MoveText { moved: true, .. },
+            )
+            | None => {}
         }
     }
 
@@ -1212,12 +1261,12 @@ impl PaintAppState {
     #[must_use]
     pub(crate) fn display_rgba(&mut self) -> &[u8] {
         if let Some(entry) = &self.text_entry {
-            self.canvas.copy_rgba_with_text_preview(
+            let style = self.text_entry_style(entry);
+            self.canvas.copy_rgba_with_text_preview_styled(
                 &mut self.preview_buf,
                 entry.origin,
                 &entry.text,
-                self.primary_color,
-                self.font_size,
+                style,
             );
             &self.preview_buf
         } else if let Some(DragState::Shape {

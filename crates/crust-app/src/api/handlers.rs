@@ -366,7 +366,20 @@ fn exec_draw_command(state: &mut PaintAppState, cmd: ApiCommand) -> Result<HttpR
             text,
             scale,
             color,
-        } => Ok(exec_draw_text(state, x, y, &text, scale, color)),
+            align,
+            outline_width,
+            outline_color,
+        } => Ok(exec_draw_text(
+            state,
+            x,
+            y,
+            &text,
+            scale,
+            color,
+            align,
+            outline_width,
+            outline_color,
+        )),
         ApiCommand::DrawEyedropper { x, y, slot } => exec_eyedropper(state, x, y, slot),
         _ => Err(ApiError::bad_request(
             "invalid_command",
@@ -809,6 +822,10 @@ fn exec_draw_fill(
     Ok(mutation_ok(state, "Applied flood fill"))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "API handler forwards all DrawTextRequest parameters cleanly"
+)]
 fn exec_draw_text(
     state: &mut PaintAppState,
     x: i32,
@@ -816,12 +833,21 @@ fn exec_draw_text(
     text: &str,
     scale: u32,
     color: Option<Color>,
+    align: crust_core::TextAlign,
+    outline_width: u32,
+    outline_color: Option<Color>,
 ) -> HttpResponse {
     state.set_tool(Tool::Text);
     state.set_font_size(scale.saturating_mul(8));
-    let draw_color = color.unwrap_or(state.primary_color);
+    let style = crust_core::TextStyle {
+        color: color.unwrap_or(state.primary_color),
+        font_size: state.font_size,
+        align,
+        outline_width,
+        outline_color: outline_color.unwrap_or(Color::BLACK),
+    };
     let mut next = state.canvas.clone();
-    if next.draw_text(Point::new(x, y), text, draw_color, state.font_size)
+    if next.draw_text_styled(Point::new(x, y), text, style)
         && next.as_rgba() != state.canvas.as_rgba()
     {
         state.history.push_labeled(&state.canvas, "Text");

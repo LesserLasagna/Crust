@@ -1088,6 +1088,17 @@ components:
           description: Scale multiplier applied to 8px bitmap glyphs (1..=16 maps to 8..=128 px)
         color:
           $ref: "#/components/schemas/RgbaHex"
+        align:
+          type: string
+          enum: [left, center, right]
+          default: left
+        outline_width:
+          type: integer
+          minimum: 0
+          maximum: 8
+          default: 0
+        outline_color:
+          $ref: "#/components/schemas/RgbaHex"
     EyedropperRequest:
       type: object
       additionalProperties: false

@@ -237,6 +237,18 @@ fn draw_tools() -> Vec<ToolSpec> {
                     prop_int("Bitmap scale factor (1..=16)", Some(1), Some(16)),
                 ),
                 ("color", color),
+                (
+                    "align",
+                    prop_enum("Horizontal alignment", &["left", "center", "right"]),
+                ),
+                (
+                    "outline_width",
+                    prop_int("Outline stroke width in pixels (0..=8)", Some(0), Some(8)),
+                ),
+                (
+                    "outline_color",
+                    prop_str("Outline hex color (#RRGGBB or #RRGGBBAA)"),
+                ),
             ])),
             required: &["x", "y", "text"],
         },
@@ -574,6 +586,9 @@ fn build_draw_argv(name: &str, map: &Map<String, Value>) -> Result<Vec<String>, 
             push_req_str(&mut argv, map, "text", "--text")?;
             push_opt_int(&mut argv, map, "scale", "--scale")?;
             push_opt_str(&mut argv, map, "color", "--color")?;
+            push_opt_str(&mut argv, map, "align", "--align")?;
+            push_opt_int(&mut argv, map, "outline_width", "--outline-width")?;
+            push_opt_str(&mut argv, map, "outline_color", "--outline-color")?;
         }
         "draw_eyedropper" => {
             push_req_int(&mut argv, map, "x", "--x")?;
