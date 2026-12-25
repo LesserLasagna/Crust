@@ -1,6 +1,6 @@
 # WI-032: issue-179
 
-- **Status**: `spec`
+- **Status**: `handoff`
 - **GitHub Issue**: `#179`
 - **OpenSpec Change**: `issue-179` (living spec: `openspec/specs/factory-pipeline/spec.md`)
 - **Area**: `ci`
