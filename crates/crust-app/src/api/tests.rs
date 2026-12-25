@@ -14,7 +14,7 @@ use crust_core::Canvas;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::handlers::{OPENAPI_ROUTES, OPENAPI_YAML};
+use super::handlers::{OPENAPI_ROUTES, OPENAPI_YAML, execute_command, parse_route};
 use super::{ApiConfig, ApiServerHandle};
 use crate::app::PaintApp;
 use crate::state::PaintAppState;
@@ -666,6 +666,58 @@ fn openapi_spec_contract_parity_covers_all_routes() {
         spec_routes, impl_routes,
         "OPENAPI_ROUTES must stay 1:1 with openapi/crust-api.yaml"
     );
+}
+
+#[test]
+fn startup_texture_recovery_never_replaces_an_api_created_document() {
+    let prefs = crate::preferences::UserPreferences {
+        default_canvas_width: 3000,
+        default_canvas_height: 10,
+        ..Default::default()
+    };
+
+    // Control: the untouched startup canvas shrinks to the renderer limit.
+    let mut untouched = PaintAppState::with_preferences(prefs.clone());
+    assert_eq!(untouched.canvas.width(), 3000);
+    untouched.set_max_texture_side(Some(1024));
+    assert_eq!(
+        (untouched.canvas.width(), untouched.canvas.height()),
+        (1024, 10)
+    );
+
+    // A document created through the API before the limit is known is kept as is.
+    let mut state = PaintAppState::with_preferences(prefs);
+    let command =
+        parse_route("POST", "/v1/canvas/new", br#"{"width": 2000, "height": 8}"#).unwrap();
+    assert_eq!(execute_command(&mut state, command).status, 200);
+    state.set_max_texture_side(Some(1024));
+    assert_eq!((state.canvas.width(), state.canvas.height()), (2000, 8));
+}
+
+#[test]
+fn api_stroke_that_never_reaches_the_canvas_records_no_history() {
+    let mut state =
+        PaintAppState::with_canvas(Canvas::new(8, 8, crust_core::Color::WHITE).unwrap());
+    let stroke = |state: &mut PaintAppState, body: &[u8]| {
+        let command = parse_route("POST", "/v1/draw/stroke", body).unwrap();
+        execute_command(state, command).status
+    };
+    let inside =
+        br##"{"tool": "pencil", "color": "#FF0000", "size": 1, "points": [{"x": 1, "y": 1}]}"##;
+    let outside = br##"{"tool": "pencil", "color": "#FF0000", "size": 1, "points": [{"x": -50, "y": -50}, {"x": -40, "y": -50}]}"##;
+
+    assert_eq!(stroke(&mut state, inside), 200);
+    assert!(state.undo());
+    assert_eq!((state.history.undo_len(), state.history.redo_len()), (0, 1));
+
+    // Nothing is painted, so the redo state survives and no undo state appears.
+    assert_eq!(stroke(&mut state, outside), 200);
+    assert_eq!((state.history.undo_len(), state.history.redo_len()), (0, 1));
+
+    // A stroke entering the canvas is recorded once.
+    let entering = br##"{"tool": "pencil", "color": "#FF0000", "size": 1, "points": [{"x": -5, "y": 2}, {"x": 3, "y": 2}]}"##;
+    assert_eq!(stroke(&mut state, entering), 200);
+    assert_eq!((state.history.undo_len(), state.history.redo_len()), (1, 0));
 }
 
 #[cfg(unix)]

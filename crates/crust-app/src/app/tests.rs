@@ -1145,8 +1145,9 @@ fn opening_a_modal_closes_popups_left_open_behind_it() {
     assert!(egui::Popup::is_any_open(&ctx));
 
     // A modal opened from elsewhere (API bridge, shortcut) must not leave it interactive.
+    // One frame only: the popup is closed before it can render behind the modal,
+    // not by the modal's own first-frame cleanup.
     app.state.open_settings_modal();
-    run_frame(&ctx, &mut app, viewport_input(Vec::new()));
     run_frame(&ctx, &mut app, viewport_input(Vec::new()));
     assert!(matches!(app.state.modal, ActiveModal::Settings(_)));
     assert!(!egui::Popup::is_any_open(&ctx));

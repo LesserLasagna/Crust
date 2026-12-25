@@ -381,3 +381,88 @@ fn interrupted_jump_that_stops_at_the_outgoing_size_highlights_only_the_differen
     assert_eq!(state.canvas, outgoing);
     assert_eq!(state.history_flash_at(0.0), None);
 }
+
+#[test]
+fn stroke_that_never_reaches_the_canvas_leaves_history_untouched() {
+    // Two small edits, then a canvas too large for the 64-byte history budget:
+    // recording any edit on it drops the undo history.
+    let mut state = small_state(4, 1);
+    state.history = crust_core::History::with_byte_budget(8, 64);
+    stroke(&mut state, Tool::Pencil, Point::new(0, 0), Point::new(0, 0));
+    stroke(&mut state, Tool::Pencil, Point::new(1, 0), Point::new(1, 0));
+    state
+        .history
+        .push_labeled(&state.canvas.clone(), "Resize Canvas");
+    state.canvas.resize(8, 4, Color::WHITE).unwrap();
+    assert_eq!(state.history.undo_len(), 3);
+    let revision = state.history.revision();
+    let before = state.canvas.clone();
+
+    // A stroke entirely outside the canvas changes nothing and records nothing.
+    stroke(
+        &mut state,
+        Tool::Pencil,
+        Point::new(-50, -50),
+        Point::new(-40, -50),
+    );
+    assert_eq!(state.canvas, before);
+    assert_eq!(state.history.revision(), revision);
+    assert_eq!(state.history.undo_len(), 3);
+
+    // A stroke that starts outside and enters records one state, taken before
+    // its first pixel, so a single undo removes the whole stroke.
+    let mut state = small_state(8, 4);
+    let before = state.canvas.clone();
+    let revision = state.history.revision();
+    state.set_tool(Tool::Pencil);
+    state.begin_stroke(Point::new(-50, 0), PointerButton::Primary);
+    state.continue_stroke(Point::new(-40, 0));
+    assert_eq!(state.history.revision(), revision);
+    assert!(!state.history.can_undo());
+    state.continue_stroke(Point::new(2, 0));
+    state.continue_stroke(Point::new(3, 0));
+    state.end_stroke();
+    assert_ne!(state.canvas, before);
+    assert_eq!(state.history.undo_len(), 1);
+    assert_eq!(state.history_state_title(state.history.cursor()), "Pencil");
+    assert!(state.undo());
+    assert_eq!(state.canvas, before);
+}
+
+#[test]
+fn stroke_whose_brush_overlaps_an_edge_from_outside_is_recorded() {
+    // An 8 px stamp covers offsets -3..=4 around its center.
+    for tool in [Tool::Pencil, Tool::Eraser] {
+        let mut state = small_state(8, 8);
+        state.set_secondary_color(Color::BLUE);
+        state.set_tool(tool);
+        state.set_brush_size(8);
+        let blank = state.canvas.clone();
+
+        // Centered 5 px left of the canvas, or 3 px past its right edge: no overlap.
+        for x in [-5, 11] {
+            state.begin_stroke(Point::new(x, 4), PointerButton::Primary);
+            state.end_stroke();
+        }
+        assert_eq!(state.canvas, blank);
+        assert!(!state.history.can_undo());
+
+        // Centered 3 px left of the canvas: the stamp reaches columns 0 and 1.
+        let button = if tool == Tool::Eraser {
+            PointerButton::Secondary
+        } else {
+            PointerButton::Primary
+        };
+        state.begin_stroke(Point::new(-3, 4), button);
+        state.end_stroke();
+        assert_ne!(state.canvas, blank, "{tool:?}");
+        assert_eq!(state.history.undo_len(), 1);
+        assert!(state.undo());
+        assert_eq!(state.canvas, blank);
+
+        // Just past the right edge, still overlapping the last column.
+        state.begin_stroke(Point::new(10, 4), button);
+        state.end_stroke();
+        assert_eq!(state.history.undo_len(), 1);
+    }
+}

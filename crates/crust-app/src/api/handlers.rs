@@ -630,9 +630,18 @@ fn exec_draw_stroke(
         StrokeKind::Eraser => state.secondary_color,
     });
     let style = StrokeStyle::new(size, false);
-    state
-        .history
-        .push_labeled(&state.canvas, crate::state::tool_label(target_tool));
+    // Like a pointer stroke, one that cannot touch the canvas records no history.
+    let reaches = points.first().is_some_and(|&first| {
+        std::iter::once(first)
+            .chain(points.iter().copied())
+            .zip(points.iter().copied())
+            .any(|(from, to)| crate::state::stroke_reaches_canvas(&state.canvas, style, from, to))
+    });
+    if reaches {
+        state
+            .history
+            .push_labeled(&state.canvas, crate::state::tool_label(target_tool));
+    }
     if let Some(&first) = points.first() {
         state
             .canvas
