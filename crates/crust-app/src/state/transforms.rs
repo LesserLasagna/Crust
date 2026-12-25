@@ -30,7 +30,9 @@ impl PaintAppState {
                 return;
             };
             floating.patch.apply_transform(transform);
-            if floating.action != super::clipboard::PASTE_ACTION {
+            if floating.action != super::clipboard::PASTE_ACTION
+                && floating.action != super::clipboard::PLACE_ACTION
+            {
                 floating.action = label;
             }
             self.update_floating_selection_bounds();

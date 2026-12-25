@@ -55,6 +55,14 @@ pub(super) fn handle_hit_rect(canvas_rect: egui::Rect, handle: ResizeHandle) -> 
     )
 }
 
+/// Returns whether `pos` hits any canvas resize handle hitbox.
+#[must_use]
+pub(super) fn hits_any_handle(canvas_rect: egui::Rect, pos: egui::Pos2) -> bool {
+    ALL_HANDLES
+        .into_iter()
+        .any(|handle| handle_hit_rect(canvas_rect, handle).contains(pos))
+}
+
 /// Returns the directional cursor icon for `handle`.
 #[must_use]
 pub(super) const fn handle_cursor(handle: ResizeHandle) -> egui::CursorIcon {

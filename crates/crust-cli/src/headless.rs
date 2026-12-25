@@ -156,6 +156,7 @@ pub(crate) fn execute_headless(
         }
         Command::CanvasNew(_)
         | Command::CanvasOpen(_)
+        | Command::CanvasPlace { .. }
         | Command::CanvasSave(_)
         | Command::CanvasPng { .. }
         | Command::CanvasResize { .. }
@@ -202,6 +203,37 @@ pub(crate) fn execute_headless(
     }
 }
 
+fn execute_headless_canvas_place(
+    path: &str,
+    at: Option<Point>,
+    file: &Path,
+) -> Result<CliOutput, RuntimeError> {
+    let mut canvas = load_headless_canvas(file)?;
+    let overlay = load_headless_canvas(Path::new(path))?;
+    let full = crust_core::SelectionRect::new(0, 0, overlay.width(), overlay.height())
+        .ok_or_else(|| RuntimeError("Placed image has zero dimensions".to_owned()))?;
+    let region = overlay
+        .copy_region(full)
+        .ok_or_else(|| RuntimeError("Placed image exceeds buffer limits".to_owned()))?;
+    let origin = at.unwrap_or_else(|| Point::new(0, 0));
+    let geom = crust_core::compute_placement_geometry(
+        canvas.width(),
+        canvas.height(),
+        region.width(),
+        region.height(),
+        origin,
+    )
+    .map_err(|msg| RuntimeError(format!("Placed {msg}")))?;
+    if geom.needs_expand {
+        canvas
+            .resize(geom.projected_width, geom.projected_height, Color::WHITE)
+            .map_err(|err| RuntimeError(err.to_string()))?;
+    }
+    let _ = canvas.composite_region(origin, &region);
+    save_headless_canvas(&mut canvas, file)?;
+    Ok(mutation_json(&canvas, file, &format!("Placed {path}")))
+}
+
 fn execute_headless_canvas(
     cmd: &Command,
     file: &Path,
@@ -226,6 +258,7 @@ fn execute_headless_canvas(
             }
             Ok(mutation_json(&canvas, file, &format!("Opened {path}")))
         }
+        Command::CanvasPlace { path, at, .. } => execute_headless_canvas_place(path, *at, file),
         Command::CanvasSave(path) => {
             let mut canvas = load_headless_canvas(file)?;
             let dest = path.as_deref().map_or(file, Path::new);

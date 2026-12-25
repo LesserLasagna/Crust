@@ -23,6 +23,13 @@ use crate::telemetry::{self, Event};
 pub(crate) enum WebFileIntent {
     /// Open a browser file picker for selecting a PNG image.
     OpenPicker,
+    /// Open a browser file picker for placing a PNG onto the existing canvas.
+    PlacePicker {
+        /// Document generation active when the picker was requested.
+        doc_gen: u64,
+        /// Monotonic placement request sequence on that document.
+        seq: u64,
+    },
     /// Write encoded PNG bytes back to the retained `FileSystemFileHandle`.
     SaveInPlace {
         /// Encoded RGBA PNG payload.
@@ -320,6 +327,131 @@ impl PaintAppState {
         }
     }
 
+    /// Requests importing and placing a PNG onto the existing canvas without replacing the
+    /// active document or triggering an unsaved-changes prompt.
+    pub(crate) fn request_place_image(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.open_place_modal();
+        #[cfg(target_arch = "wasm32")]
+        self.queue_web_place();
+    }
+
+    /// Opens the Import / Place Image file path modal.
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(test)),
+        expect(dead_code, reason = "local path place prompt is desktop-only")
+    )]
+    pub(crate) fn open_place_modal(&mut self) {
+        self.cancel_drag_previews();
+        self.modal = ActiveModal::PlaceImagePath {
+            path_text: String::new(),
+            error: None,
+        };
+    }
+
+    /// Validates, decodes, and places a PNG from the path in the Import / Place Image modal.
+    pub(crate) fn confirm_place_image_path(&mut self) {
+        let trimmed = {
+            let ActiveModal::PlaceImagePath { path_text, error } = &mut self.modal else {
+                return;
+            };
+            let trimmed = path_text.trim().to_owned();
+            if trimmed.is_empty() {
+                *error = Some("Enter a file path".to_owned());
+                return;
+            }
+            trimmed
+        };
+
+        match Canvas::load_png(&trimmed) {
+            Ok(loaded) => match self.place_imported_canvas(&loaded, None) {
+                Ok(()) => {
+                    self.modal = ActiveModal::None;
+                }
+                Err(msg) => {
+                    if let ActiveModal::PlaceImagePath { error, .. } = &mut self.modal {
+                        *error = Some(msg.clone());
+                    }
+                    self.status_message = msg;
+                }
+            },
+            Err(err) => {
+                let msg = err.to_string();
+                if let ActiveModal::PlaceImagePath { error, .. } = &mut self.modal {
+                    *error = Some(msg.clone());
+                }
+                self.status_message = msg;
+            }
+        }
+    }
+
+    /// Decodes raw PNG bytes and places the image onto the active canvas as an alpha-composited
+    /// floating selection.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if PNG decoding or canvas placement/budget validation fails.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "browser PNG placement helper is used on wasm32 and unit tests"
+        )
+    )]
+    pub(crate) fn place_png_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let loaded = Canvas::from_png_bytes(bytes).map_err(|err| {
+            let msg = err.to_string();
+            self.status_message.clone_from(&msg);
+            msg
+        })?;
+        self.place_imported_canvas(&loaded, None)
+    }
+
+    /// Applies an asynchronous browser placement payload only if `doc_gen` and `seq` still match
+    /// the active document generation and latest placement request.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "generation-checked browser PNG placement is used on wasm32 and unit tests"
+        )
+    )]
+    pub(crate) fn place_png_bytes_for_generation(&mut self, doc_gen: u64, seq: u64, bytes: &[u8]) {
+        if doc_gen == self.document_generation && seq == self.active_place_seq {
+            let _ = self.place_png_bytes(bytes);
+        }
+    }
+
+    /// Surfaces a browser placement picker error only if `doc_gen` and `seq` still match the
+    /// active document generation and latest placement request, without disturbing any unrelated
+    /// guarded-save continuation.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "generation-checked browser placement error is used on wasm32 and unit tests"
+        )
+    )]
+    pub(crate) fn fail_external_place_op(&mut self, doc_gen: u64, seq: u64, msg: String) {
+        if doc_gen == self.document_generation && seq == self.active_place_seq {
+            self.status_message = msg;
+        }
+    }
+
+    /// Handles cancellation of a browser placement picker without clearing unrelated guarded-save
+    /// continuation state.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "generation-checked browser placement cancel is used on wasm32 and unit tests"
+        )
+    )]
+    pub(crate) fn cancel_external_place_op(&mut self, doc_gen: u64, seq: u64) {
+        if doc_gen == self.document_generation && seq == self.active_place_seq {
+            "Cancelled".clone_into(&mut self.status_message);
+        }
+    }
+
     /// Commits any open text entry, then saves to `active_path` if set, otherwise opens the
     /// Save As modal.
     pub(crate) fn save(&mut self) {
@@ -439,6 +571,23 @@ impl PaintAppState {
         self.pending_after_save = None;
         self.pending_dropped_file = None;
         self.pending_web_intent = Some(WebFileIntent::OpenPicker);
+    }
+
+    /// Queues a browser file picker request for placing a PNG onto the active canvas.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(
+            dead_code,
+            reason = "browser place queuing is used on wasm32 and unit tests"
+        )
+    )]
+    pub(crate) fn queue_web_place(&mut self) {
+        self.cancel_drag_previews();
+        self.active_place_seq = self.active_place_seq.wrapping_add(1);
+        self.pending_web_intent = Some(WebFileIntent::PlacePicker {
+            doc_gen: self.document_generation,
+            seq: self.active_place_seq,
+        });
     }
 
     /// Queues a browser Save request using File System Access when supported or Blob download.

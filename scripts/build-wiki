@@ -213,7 +213,8 @@ Crust provides a focused classic Paint workspace with nearest-neighbor `0.25x` t
 ## File, Edit, & View Shortcuts
 
 - **New Canvas:** `Ctrl+N` (`File -> New...`) — prompts before discarding unsaved edits.
-- **Open PNG:** `Ctrl+O` (`File -> Open...`) or drag-and-drop a PNG directly onto the canvas.
+- **Open PNG:** `Ctrl+O` (`File -> Open...`) or drag-and-drop a PNG directly onto the canvas (replaces the active document and resets undo history).
+- **Import / Place Image:** `File -> Import / Place Image...` (also via Omni Bar `File: Import / Place Image...`) inserts an additional PNG onto the existing canvas as a movable, alpha-composited floating selection (auto-expanding with `secondary_color` if larger, committing on `Enter`, click outside, or tool switch as a single `"Place Image"` undo step, and cancelling cleanly on `Escape`). Also available via `crust-cli canvas place`, `POST /v1/canvas/place`, and MCP `canvas_place`.
 - **Save / Save As:** `Ctrl+S` / `Ctrl+Shift+S` or click the top-bar Save indicator icon right of the document chip.
 - **Undo / Redo:** `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` (also quick buttons below the canvas).
 - **Clipboard & Crop:** `Ctrl+X` (Cut), `Ctrl+C` (Copy selection or full canvas), `Ctrl+V` (Paste floating selection with auto-expand), `Edit -> Crop to Selection`.
@@ -224,8 +225,8 @@ Crust provides a focused classic Paint workspace with nearest-neighbor `0.25x` t
 
 ## Desktop vs Browser WebAssembly Workflows
 
-- **Desktop (`x11` / `wayland`):** Opens and saves PNG files directly via local filesystem paths (`OpenPath` / `SaveAsPath`) and syncs clipboard PNG data with the OS clipboard.
-- **Browser (`https://crust.run`, alias `crust.lesserlasagna.com`):** Uses `showOpenFilePicker` (with `<input type="file" accept="image/png">` fallback) and canvas drag-and-drop for Open, `showSaveFilePicker` with a retained file handle (falling back to `<a download>` Blob download) for Save/Save As, normalized basename display, a `beforeunload` unsaved-changes guard, and OS image clipboard Copy/Cut/Paste via browser `paste` events and `navigator.clipboard.read()`/`write()` (`image/png` with bounded client-side validation and in-app fallback when denied or unavailable).
+- **Desktop (`x11` / `wayland`):** Opens, imports/places, and saves PNG files directly via local filesystem paths (`OpenPath`, `PlaceImagePath`, `SaveAsPath`) and syncs clipboard PNG data with the OS clipboard.
+- **Browser (`https://crust.run`, alias `crust.lesserlasagna.com`):** Uses `showOpenFilePicker` (with `<input type="file" accept="image/png">` fallback) and canvas drag-and-drop for Open, `showOpenFilePicker` / `<input type="file" accept="image/png">` for Import / Place Image, `showSaveFilePicker` with a retained file handle (falling back to `<a download>` Blob download) for Save/Save As, normalized basename display, a `beforeunload` unsaved-changes guard, and OS image clipboard Copy/Cut/Paste via browser `paste` events and `navigator.clipboard.read()`/`write()` (`image/png` with bounded client-side validation and in-app fallback when denied or unavailable).
 EOF
 
 {
