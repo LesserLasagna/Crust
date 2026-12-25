@@ -76,6 +76,12 @@ impl History {
         self.max_snapshots
     }
 
+    /// Returns the configured maximum retained RGBA byte budget across undo/redo history.
+    #[must_use]
+    pub const fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
     /// Returns a counter that changes whenever the retained states or the cursor
     /// change, so callers can cache data derived from the timeline.
     #[must_use]
@@ -602,5 +608,14 @@ mod tests {
     fn history_push_color(history: &mut History, canvas: &mut Canvas, color: Color) {
         history.push(canvas);
         canvas.set_pixel(0, 0, color);
+    }
+
+    #[test]
+    fn max_bytes_reports_configured_budget() {
+        assert_eq!(
+            History::default().max_bytes(),
+            super::DEFAULT_MAX_HISTORY_BYTES
+        );
+        assert_eq!(History::with_byte_budget(4, 128).max_bytes(), 128);
     }
 }

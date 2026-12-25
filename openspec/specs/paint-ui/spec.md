@@ -454,6 +454,11 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - WHEN `Escape` is pressed or the pointer clicks outside the Omni Bar
 - THEN the Omni Bar closes without executing a command and leaves the canvas, history, tool, selection, any open `Place Text` draft (inert behind the Omni Bar), any deferred document action, and preferences unchanged
 
+#### Scenario: Escape dismissing the Omni Bar followed by a fresh Enter places the text draft
+- GIVEN an open `Place Text` draft behind an open Omni Bar
+- WHEN `Escape` dismisses the Omni Bar and a fresh `Enter` (not an auto-repeat) arrives in the same frame, with or without intervening text
+- THEN the Omni Bar closes, any intervening text applies to the draft, and the fresh `Enter` commits and closes the draft, while an auto-repeat `Enter` leaves the draft open
+
 #### Scenario: A held Enter runs one command and commits nothing else
 - GIVEN an open Omni Bar over an open `Place Text` draft or a floating selection
 - WHEN `Enter` is pressed and held so the key auto-repeats after the highlighted command ran
@@ -467,7 +472,12 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: Only unmodified arrows navigate and the whole row is clickable
 - GIVEN an open Omni Bar with several matching commands
 - WHEN `Shift` or `Alt` is held with `Up` / `Down`, several unmodified arrows arrive in one frame, or a row's shortcut hint is clicked
-- THEN modified arrows leave the highlight unchanged, unmodified arrows move it by their net count after any typing of that frame, and a click anywhere across the row from its title to its hint runs that command
+- THEN modified arrows leave the highlight unchanged, unmodified arrows move it by their net count after any typing of that frame, and a click anywhere across the row from its title to its hint runs that command with zero unclickable gap between them
+
+#### Scenario: Narrow viewports fit every Omni Bar row without overflow
+- GIVEN a viewport narrower than `270` pt with the Omni Bar open
+- WHEN commands with wide shortcut hints (such as `Ctrl+Y / Ctrl+Shift+Z`) or long titles render
+- THEN every row stays contained within the palette width without horizontal overflow and the title button remains flush against its shortcut hint
 
 #### Scenario: The command index covers tools, file, edit, view, transforms, and Settings
 - GIVEN an open Omni Bar with an empty query
@@ -475,22 +485,22 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - THEN it lists tool selection (Select, Pencil, Eraser, Fill, Line, Rect, Ellipse, Eyedropper, Text), file operations (New, Open, Save, Save As), edit/history (Undo, Redo, Cut, Copy, Paste, Delete Selection, Clear Canvas, Resize Canvas), view (Zoom In, Zoom Out, Reset Zoom 100%, Toggle Pixel Grid), image transforms (Rotate 90° CW/CCW, Rotate 180°, Flip Horizontal/Vertical, Invert Colors), and application commands (Settings, About), each with its shortcut hint from the canonical bindings where one exists, and browser-reserved chords that never reach the page on `wasm32` stay reachable through the `View` menu entry
 
 ### Requirement: Single Command Table
-`crust-app` SHALL define the name, menu name, shortcut hint, and triggering keys of every Omni Bar command once, in one table, and derive from it the tool panel order, keyboard shortcut dispatch, the menu item text of those commands, the `Settings -> Interface` shortcut overview, and the Omni Bar rows, on desktop and `wasm32`. `Quit`, `Crop to Selection`, the `Help` menu, the Omni Bar launcher, `Enter`, `Esc`, and `[` / `]` stay outside the table.
+`crust-app` SHALL define the name, menu name, and triggering chords of every Omni Bar command once, in one table, deriving all shortcut hint strings (including the Omni Bar launcher and extra shortcuts), tool panel order, keyboard dispatch, menu item text, Settings shortcut overview, and Omni Bar rows from those chords on desktop and `wasm32`. Global chords use the same ordered event scan with each event's own modifiers, and `Alt` chords never trigger `Ctrl` or single-key shortcuts.
 
 #### Scenario: Menus, shortcuts, the Settings overview, and the Omni Bar agree
-- GIVEN the command table entry `Save As...` with hint `Ctrl+Shift+S`
+- GIVEN the command table entry `Save As...` with chord `Ctrl+Shift+S` and the Omni Bar launcher chords `Ctrl+K` / `Ctrl+Shift+P`
 - WHEN each surface is inspected separately, and `Ctrl+Shift+S` is pressed with no modal open
-- THEN the menu item reads `Save As... (Ctrl+Shift+S)`, the overview and the Omni Bar row show `Ctrl+Shift+S` beside `Save As...`, and the key press, the menu item, and the Omni Bar row run the same Save As path
+- THEN every shortcut hint string is derived from chord data without duplication, the menu item reads `Save As... (Ctrl+Shift+S)`, the overview and the Omni Bar row show `Ctrl+Shift+S` beside `Save As...`, and the key press, the menu item, and the Omni Bar row run the same Save As path
 
 #### Scenario: Presses batched into one frame run the earliest one
 - GIVEN no modal and no focused text field, with `Ctrl` held
-- WHEN `Z` and then `S` are pressed within one frame
-- THEN only Undo runs, each press is matched with the modifiers held when it was typed, and while a `Place Text` draft is being edited only the Save and Save As keys of the table reach the canvas
+- WHEN `Z` and then `S` (or `Z` and then `G`, or `G` before `Ctrl` is pressed) are sent within one frame
+- THEN only the earliest chord in event order runs (`Undo`, `Undo`, or `Fill` respectively), each press is matched with the modifiers held when it was typed, global chords follow the same ordered scan, `Ctrl+Alt+<key>` and `Alt+<key>` trigger nothing, and while a `Place Text` draft is being edited only the Save and Save As keys of the table reach the canvas
 
 #### Scenario: A Shift-specific chord wins and single keys need no modifier
 - GIVEN no modal and no focused text field
-- WHEN `Ctrl+Shift+Z`, `Ctrl+Z`, `Ctrl+G`, and `G` are pressed in turn
-- THEN they run Redo, Undo, Toggle Pixel Grid, and select the Fill tool respectively, and a single-key command never runs while `Ctrl` is held
+- WHEN `Ctrl+Shift+Z`, `Ctrl+Z`, `Ctrl+G`, `Ctrl+Shift+K`, `Ctrl+P`, and `G` are pressed in turn
+- THEN they run Redo, Undo, Toggle Pixel Grid, nothing, nothing, and select the Fill tool respectively, and a single-key command never runs while `Ctrl` is held
 
 ### Requirement: Miniature History Timeline
 `crust-app` SHALL render a compact Nocturne Forge history timeline strip above the status bar on desktop and `wasm32` (toggled by `View -> History Timeline` and the `Settings -> History` preference, default on) showing labelled thumbnail tiles for the retained undo/redo states nearest the cursor, highlighting the current state, dimming redoable states, and jumping to a clicked state through the same undo/redo path as `Ctrl+Z` / `Ctrl+Y`.
@@ -522,6 +532,11 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - GIVEN a timeline jump whose target is evicted on the way, so the jump stops at another state of the same dimensions as the outgoing canvas
 - WHEN the jump ends
 - THEN the highlight covers only the pixels that differ from the outgoing canvas, and nothing is highlighted when they are identical
+
+#### Scenario: Timeline jump avoids cloning when the outgoing state cannot be evicted
+- GIVEN a timeline jump with transition effects enabled
+- WHEN the history snapshot count and byte budget guarantee the outgoing state remains retained after the jump
+- THEN the diff compares directly against the retained outgoing snapshot without cloning the canvas, cloning only when eviction is possible
 
 ### Requirement: Renderer Texture Bounds Guard
 `crust-app` SHALL validate canvas dimensions against the active renderer's `max_texture_side` limit (capped at `MAX_PNG_DIMENSION`) and exact RGBA byte length before calling `ctx.load_texture` or updating the canvas texture handle, clearing stale textures, logging a warning, and displaying a non-panicking error state when oversized.

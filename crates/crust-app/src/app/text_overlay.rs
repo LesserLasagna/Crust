@@ -121,8 +121,10 @@ impl PaintApp {
                         let field = ui
                             .add(egui::TextEdit::singleline(&mut text).id(field_id))
                             .labelled_by(label.id);
-                        place = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if (just_opened || uncovered) && !field.has_focus() {
+                        let fresh_enter = !inert && ui.input(Self::fresh_enter_pressed);
+                        let submitted = field.lost_focus() || (uncovered && !field.has_focus());
+                        place = submitted && fresh_enter;
+                        if (just_opened || uncovered) && !field.has_focus() && !place {
                             // The click that opened the draft or dismissed what
                             // covered it took the early focus away again.
                             field.request_focus();
@@ -496,6 +498,59 @@ mod tests {
         assert!(app.state.texture_dirty);
         frame(&ctx, &mut app, vec![]);
         assert_eq!(app.state.primary_color, Color::WHITE);
+    }
+
+    #[test]
+    fn escape_dismissing_omni_bar_and_fresh_enter_same_frame_places_draft() {
+        // Escape + auto-repeat Enter (Enter held down while Omni Bar has no match)
+        // in the same frame keeps the draft open.
+        let (ctx, mut app, _) = open_entry_with_text("Hi");
+        app.state.open_omni_bar();
+        app.state.set_omni_query("zzzz");
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![key(egui::Key::Enter)]);
+        assert!(matches!(app.state.modal, ActiveModal::OmniBar(_)));
+        frame(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::Escape), key(egui::Key::Enter)],
+        );
+        assert_eq!(app.state.modal, ActiveModal::None);
+        assert_eq!(app.state.text_entry.as_ref().unwrap().text, "Hi");
+        assert!(!app.state.canvas.is_dirty());
+
+        // Escape + fresh Enter in the same frame places the draft.
+        let (ctx, mut app, _) = open_entry_with_text("Hi");
+        app.state.open_omni_bar();
+        frame(&ctx, &mut app, vec![]);
+        frame(
+            &ctx,
+            &mut app,
+            vec![key(egui::Key::Escape), key(egui::Key::Enter)],
+        );
+        assert_eq!(app.state.modal, ActiveModal::None);
+        assert!(app.state.text_entry.is_none());
+        assert!(app.state.canvas.is_dirty());
+        assert_eq!(app.state.history.undo_len(), 1);
+
+        // Escape + typing + fresh Enter in the same frame commits the typed text.
+        let (ctx, mut app, _) = open_entry_with_text("Hi");
+        let before_canvas = app.state.canvas.clone();
+        app.state.open_omni_bar();
+        frame(&ctx, &mut app, vec![]);
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                key(egui::Key::Escape),
+                egui::Event::Text("!".to_owned()),
+                key(egui::Key::Enter),
+            ],
+        );
+        assert_eq!(app.state.modal, ActiveModal::None);
+        assert!(app.state.text_entry.is_none());
+        assert!(app.state.canvas.is_dirty());
+        assert_ne!(app.state.canvas, before_canvas);
     }
 
     #[test]

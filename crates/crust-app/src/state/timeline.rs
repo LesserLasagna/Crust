@@ -132,6 +132,19 @@ impl PaintAppState {
         start..start + max_tiles
     }
 
+    /// Whether jumping through history could evict the outgoing canvas before
+    /// the jump finishes (only possible when snapshots plus the live canvas
+    /// exceed the history budget).
+    pub(crate) fn jump_may_evict_outgoing(&self) -> bool {
+        self.history.max_snapshots() == 0
+            || self.history.undo_len() + self.history.redo_len() > self.history.max_snapshots()
+            || self
+                .history
+                .retained_bytes()
+                .saturating_add(self.canvas.as_rgba().len())
+                > self.history.max_bytes()
+    }
+
     /// Jumps to timeline state `index` through the undo/redo path, returning
     /// `true` when that state was reached. Ignored while a modal is open, for the
     /// current state, and for out-of-range indices.
@@ -161,25 +174,28 @@ impl PaintAppState {
             return false;
         };
         let size = (self.canvas.width(), self.canvas.height());
-        // The outgoing pixels are kept even when the target has other dimensions:
-        // an interrupted jump can stop at a state of the outgoing size.
-        let before = self
-            .preferences
-            .history_transition_effects
-            .then(|| self.canvas.clone());
+        let start_cursor = self.history.cursor();
+        // Only clone the outgoing canvas when the history budget could evict it
+        // during the jump; otherwise diff against the retained snapshot directly.
+        let before = (self.preferences.history_transition_effects
+            && self.jump_may_evict_outgoing())
+        .then(|| self.canvas.clone());
         let revision = self.history.revision();
         let reached = self.history.jump_to(&mut self.canvas, target);
         if self.history.revision() == revision {
             return false;
         }
         let restored = (self.canvas.width(), self.canvas.height());
-        let bounds = before.and_then(|previous| {
-            if restored == size {
-                self.canvas.diff_bounds(&previous)
-            } else {
-                Some((0, 0, restored.0, restored.1))
+        let bounds = match before {
+            Some(previous) => {
+                if restored == size {
+                    self.canvas.diff_bounds(&previous)
+                } else {
+                    Some((0, 0, restored.0, restored.1))
+                }
             }
-        });
+            None => self.history_move_bounds(size, Some(start_cursor)),
+        };
         self.finish_history_move(bounds);
         let title = self.history_state_title(self.history.cursor());
         self.status_message = if reached {

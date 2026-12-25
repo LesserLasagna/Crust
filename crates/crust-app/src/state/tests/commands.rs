@@ -39,27 +39,23 @@ fn command_table_keeps_tool_order_hints_and_chords_consistent() {
     let mut chords = HashSet::new();
     let mut hints = HashSet::new();
     for entry in &COMMANDS {
+        let hint = entry.hint();
         // A hint is shown exactly when keys trigger the command, and only
         // shortcut commands can be triggered by keys.
-        assert_eq!(
-            entry.hint.is_empty(),
-            entry.chords.is_empty(),
-            "{}",
-            entry.label
-        );
+        assert_eq!(hint.is_empty(), entry.chords.is_empty(), "{}", entry.label);
         assert!(
             entry.chords.is_empty() || matches!(entry.command, OmniCommand::Shortcut(_)),
             "{}",
             entry.label
         );
-        if !entry.hint.is_empty() {
-            assert!(hints.insert(entry.hint), "duplicate hint {}", entry.hint);
+        if !hint.is_empty() {
             assert_eq!(
-                entry.hint.starts_with("Ctrl+"),
+                hint.starts_with("Ctrl+"),
                 entry.chords.iter().all(|chord| chord.ctrl),
                 "{}",
                 entry.label
             );
+            assert!(hints.insert(hint), "duplicate hint {}", entry.hint());
         }
         for chord in entry.chords {
             assert!(
@@ -72,8 +68,12 @@ fn command_table_keeps_tool_order_hints_and_chords_consistent() {
                 "{}",
                 entry.label
             );
-            // Global chords are matched on Ctrl alone, so none may require Shift.
-            assert!(!(chord.global && chord.shift), "{}", entry.label);
+            // Global chords are only Shift-qualified when exact_shift is set.
+            assert!(
+                !(chord.global && chord.shift && !chord.is_exact_shift()),
+                "{}",
+                entry.label
+            );
         }
     }
     for tool in tool_order() {
@@ -83,10 +83,21 @@ fn command_table_keeps_tool_order_hints_and_chords_consistent() {
             tool_label(tool)
         );
     }
+    assert_eq!(
+        EXTRA_SHORTCUTS
+            .iter()
+            .map(|extra| (extra.hint(), extra.label))
+            .collect::<Vec<_>>(),
+        vec![
+            ("Ctrl+K / Ctrl+Shift+P".to_owned(), "Command Palette"),
+            ("[ / ]".to_owned(), "Brush Size"),
+            ("Enter / Esc".to_owned(), "Confirm / Cancel or Close"),
+        ]
+    );
     assert!(
         EXTRA_SHORTCUTS
             .iter()
-            .all(|(keys, _)| !hints.contains(keys))
+            .all(|extra| !hints.contains(&extra.hint()))
     );
 }
 
@@ -200,18 +211,58 @@ fn chord_command_resolves_keys_through_the_table() {
         );
     }
     assert_eq!(chord_command(false, false, Key::Enter), None);
+}
 
-    let only = |key: Key| move |pressed: Key| pressed == key;
-    // Only the pixel grid and Settings chords fire from a focused non-text widget.
+#[test]
+fn global_chords_and_derived_hints_match_table_definitions() {
+    // Global chords include the pixel grid, Settings, and exact Omni Bar chords.
     assert_eq!(
-        global_chord_command(only(Key::G)),
+        global_chord_command(true, false, Key::G),
         Some(ShortcutCommand::TogglePixelGrid)
     );
     assert_eq!(
-        global_chord_command(only(Key::Comma)),
+        global_chord_command(true, false, Key::Comma),
         Some(ShortcutCommand::OpenSettings)
     );
+    assert_eq!(
+        global_chord_command(true, false, Key::K),
+        Some(ShortcutCommand::OpenOmniBar)
+    );
+    assert_eq!(
+        global_chord_command(true, true, Key::P),
+        Some(ShortcutCommand::OpenOmniBar)
+    );
+    // Exact-shift chords reject mismatched Shift; non-global chords stay ignored.
+    assert_eq!(global_chord_command(true, true, Key::K), None);
+    assert_eq!(global_chord_command(true, false, Key::P), None);
+    assert_eq!(global_chord_command(false, false, Key::G), None);
+    assert_eq!(chord_command(true, true, Key::K), None);
+    assert_eq!(chord_command(true, false, Key::P), None);
+    assert_eq!(
+        chord_command(true, false, Key::K),
+        Some(ShortcutCommand::OpenOmniBar)
+    );
+    assert_eq!(
+        chord_command(true, true, Key::P),
+        Some(ShortcutCommand::OpenOmniBar)
+    );
     for key in [Key::S, Key::Z, Key::N, Key::B, Key::Delete] {
-        assert_eq!(global_chord_command(only(key)), None);
+        assert_eq!(global_chord_command(true, false, key), None);
     }
+    // Redo derives both chords cleanly while aliased Delete/Zoom In omit hidden chords.
+    let hint_of = |command: ShortcutCommand| {
+        COMMANDS
+            .iter()
+            .find(|entry| entry.command == OmniCommand::Shortcut(command))
+            .map(super::super::commands::CommandEntry::hint)
+    };
+    assert_eq!(
+        hint_of(ShortcutCommand::Redo).as_deref(),
+        Some("Ctrl+Y / Ctrl+Shift+Z")
+    );
+    assert_eq!(
+        hint_of(ShortcutCommand::DeleteSelection).as_deref(),
+        Some("Del")
+    );
+    assert_eq!(hint_of(ShortcutCommand::ZoomIn).as_deref(), Some("Ctrl+="));
 }

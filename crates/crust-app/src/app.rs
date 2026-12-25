@@ -395,38 +395,6 @@ impl PaintApp {
         Self::key_down_event(i, egui::Key::Enter, |_| true)
     }
 
-    fn ctrl_key_pressed(i: &egui::InputState, key: egui::Key) -> bool {
-        (i.modifiers.command && i.key_pressed(key)) || Self::key_down_event(i, key, |m| m.command)
-    }
-
-    /// Whether `key` was pressed with `Ctrl`/`Cmd` held, `Shift` exactly as
-    /// `shift`, and no `Alt`, judged by the modifiers recorded on the key event
-    /// itself so a modifier released in the same frame cannot change which chord
-    /// is recognized.
-    fn exact_chord_pressed(i: &egui::InputState, key: egui::Key, shift: bool) -> bool {
-        Self::key_down_event(i, key, |m| m.command && m.shift == shift && !m.alt)
-    }
-
-    /// Returns the command of the earliest key press of this frame whose table
-    /// chord matches the modifiers recorded on that press and that `accept`
-    /// allows, so presses batched into one frame resolve in the order they were
-    /// typed and a modifier pressed later cannot turn an earlier key into a chord.
-    fn pressed_chord(
-        i: &egui::InputState,
-        accept: impl Fn(ShortcutCommand) -> bool,
-    ) -> Option<ShortcutCommand> {
-        i.events.iter().find_map(|event| match event {
-            egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } => chord_command(modifiers.command, modifiers.shift, *key)
-                .filter(|&command| accept(command)),
-            _ => None,
-        })
-    }
-
     fn shortcut_from_input(
         &self,
         i: &egui::InputState,
@@ -439,40 +407,49 @@ impl PaintApp {
         if self.state.modal != ActiveModal::None {
             return None;
         }
-        let ctrl = i.modifiers.command;
-        if !text_edit_focused
-            && let Some(command) = global_chord_command(|key| Self::ctrl_key_pressed(i, key))
-        {
-            return Some(command);
-        }
-        if !text_edit_focused
-            && (Self::exact_chord_pressed(i, egui::Key::K, false)
-                || Self::exact_chord_pressed(i, egui::Key::P, true))
-        {
-            return Some(ShortcutCommand::OpenOmniBar);
-        }
         if text_focus {
-            // Only the Save chords reach the canvas while its text draft is edited.
             let save = |command| matches!(command, ShortcutCommand::Save | ShortcutCommand::SaveAs);
-            return self
-                .state
-                .text_entry
-                .is_some()
-                .then(|| Self::pressed_chord(i, save))
-                .flatten();
+            return i.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } if !modifiers.alt => {
+                    let global = (!text_edit_focused)
+                        .then(|| global_chord_command(modifiers.command, modifiers.shift, *key))
+                        .flatten()
+                        .filter(|&cmd| !(*repeat && cmd == ShortcutCommand::OpenOmniBar));
+                    global.or_else(|| {
+                        self.state
+                            .text_entry
+                            .is_some()
+                            .then(|| chord_command(modifiers.command, modifiers.shift, *key))
+                            .flatten()
+                            .filter(|&cmd| save(cmd))
+                    })
+                }
+                _ => None,
+            });
         }
-        if let Some(clip_cmd) = i.events.iter().find_map(|event| match event {
+        if let Some(command) = i.events.iter().find_map(|event| match event {
             egui::Event::Cut => Some(ShortcutCommand::Cut),
             egui::Event::Copy => Some(ShortcutCommand::Copy),
             egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some(ShortcutCommand::Paste),
+            egui::Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } if !modifiers.alt => chord_command(modifiers.command, modifiers.shift, *key)
+                .filter(|&cmd| !(*repeat && cmd == ShortcutCommand::OpenOmniBar)),
             _ => None,
         }) {
-            return Some(clip_cmd);
-        }
-        if let Some(command) = Self::pressed_chord(i, |_| true) {
             return Some(command);
         }
-        if ctrl {
+        if i.modifiers.command || i.modifiers.alt {
             None
         } else if Self::fresh_enter_pressed(i) {
             // A held Enter that ran an Omni Bar command must not also commit.
@@ -498,7 +475,27 @@ impl PaintApp {
         let cmd = ctx.input(|i| self.shortcut_from_input(i, text_focus, text_edit_focused));
 
         if let Some(command) = cmd {
+            let modal_was_open = self.state.modal != ActiveModal::None;
             self.dispatch_shortcut(command);
+            // Strip the Escape that dismissed a modal so uncovered widgets (such
+            // as Place Text) do not see the already-consumed key press.
+            if modal_was_open
+                && command == ShortcutCommand::CancelOrCloseModal
+                && self.state.modal == ActiveModal::None
+            {
+                ctx.input_mut(|i| {
+                    i.events.retain(|event| {
+                        !matches!(
+                            event,
+                            egui::Event::Key {
+                                key: egui::Key::Escape,
+                                pressed: true,
+                                ..
+                            }
+                        )
+                    });
+                });
+            }
         }
     }
 
