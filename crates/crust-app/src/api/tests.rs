@@ -1039,4 +1039,76 @@ mod session_dir_privacy {
         assert!(!session_path.exists());
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn fallback_session_path_resolution_and_base_dir_privacy() {
+        use std::ffi::OsStr;
+
+        // XDG_RUNTIME_DIR wins when non-empty; empty/unset falls back to /tmp/crust-runtime-<uid>
+        assert_eq!(
+            super::super::resolve_session_path(Some(OsStr::new("/run/user/42")), Some(42)),
+            Some(std::path::PathBuf::from("/run/user/42/crust/session.json"))
+        );
+        assert_eq!(
+            super::super::resolve_session_path(None, Some(1000)),
+            Some(std::path::PathBuf::from(
+                "/tmp/crust-runtime-1000/crust/session.json"
+            ))
+        );
+        assert_eq!(
+            super::super::resolve_session_path(Some(OsStr::new("")), Some(1000)),
+            Some(std::path::PathBuf::from(
+                "/tmp/crust-runtime-1000/crust/session.json"
+            ))
+        );
+        assert_eq!(super::super::resolve_session_path(None, None), None);
+
+        // Symlinked crust-runtime-<uid> base is refused without touching target permissions
+        let base = temp_dir("fallback-base");
+        let real_target = base.join("real-target");
+        fs::create_dir_all(&real_target).unwrap();
+        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o755)).unwrap();
+        let runtime_link = base.join("crust-runtime-1000");
+        symlink(&real_target, &runtime_link).unwrap();
+        let session_path = runtime_link.join("crust").join("session.json");
+        assert!(
+            ApiServerHandle::start(ApiConfig {
+                session_path: Some(session_path),
+                write_session_file: true,
+                repaint_waker: None,
+            })
+            .is_err()
+        );
+        assert_eq!(
+            fs::symlink_metadata(&real_target)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        // Plain crust-runtime-<uid> base is restricted to 0700 alongside crust/ (0700) & session.json (0600)
+        let plain_runtime = base.join("crust-runtime-2000");
+        fs::create_dir_all(&plain_runtime).unwrap();
+        fs::set_permissions(&plain_runtime, fs::Permissions::from_mode(0o755)).unwrap();
+        let ok_session = plain_runtime.join("crust").join("session.json");
+        let (server, _bridge) = ApiServerHandle::start(ApiConfig {
+            session_path: Some(ok_session.clone()),
+            write_session_file: true,
+            repaint_waker: None,
+        })
+        .unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&plain_runtime)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        drop(server);
+        assert!(!ok_session.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
 }

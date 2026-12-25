@@ -1018,4 +1018,53 @@ mod discovery_trust {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn fallback_session_path_and_base_dir_trust_checks() {
+        use std::ffi::OsStr;
+
+        use crate::live::resolve_session_path;
+
+        assert_eq!(
+            resolve_session_path(Some(OsStr::new("/run/user/42")), Some(42)),
+            Some(std::path::PathBuf::from("/run/user/42/crust/session.json"))
+        );
+        assert_eq!(
+            resolve_session_path(None, Some(1000)),
+            Some(std::path::PathBuf::from(
+                "/tmp/crust-runtime-1000/crust/session.json"
+            ))
+        );
+        assert_eq!(
+            resolve_session_path(Some(OsStr::new("")), Some(1000)),
+            Some(std::path::PathBuf::from(
+                "/tmp/crust-runtime-1000/crust/session.json"
+            ))
+        );
+        assert_eq!(resolve_session_path(None, None), None);
+
+        let base = std::env::temp_dir().join(format!("crust-cli-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let runtime_base = base.join("crust-runtime-1000");
+        let crust_dir = runtime_base.join("crust");
+        fs::create_dir_all(&crust_dir).unwrap();
+        let file = crust_dir.join("session.json");
+        fs::write(&file, b"{}").unwrap();
+        set_mode(&file, 0o600);
+        set_mode(&crust_dir, 0o700);
+        set_mode(&runtime_base, 0o755);
+
+        let me = fs::metadata("/proc/self").unwrap().uid();
+        assert!(read_trusted_discovery(&file, Some(me)).is_ok());
+
+        // Group-writable crust-runtime-<uid> base is refused
+        set_mode(&runtime_base, 0o770);
+        let err = read_trusted_discovery(&file, Some(me)).unwrap_err();
+        match err {
+            DiscoveryError::Refused(e) => assert!(e.0.contains("writable by other users")),
+            DiscoveryError::Unreadable(e) => panic!("expected Refused, got {e}"),
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
