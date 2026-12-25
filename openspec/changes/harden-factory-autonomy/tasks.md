@@ -172,9 +172,11 @@
   tracking [#79](https://github.com/LesserLasagna/Crust/issues/79)):
   - Primary run
     [51802259320](https://github.com/LesserLasagna/Crust/actions/runs/51802259320):
-    - Admission (`board-intake` job
+    - Authorization (`board-intake` job
       [160147957638](https://github.com/LesserLasagna/Crust/actions/runs/51802259320/job/160147957638)):
       8s (`14:49:16Z`–`14:49:24Z`; authorize step 3s).
+    - Actual admission (`scripts/feature-pipeline start`) ran inside the
+      autonomous controller linked below; its individual timing is unavailable.
     - Online readiness & brokered worker isolation (`droid-pipeline` job
       [160148100013](https://github.com/LesserLasagna/Crust/actions/runs/51802259320/job/160148100013)):
       16s (`14:50:12Z`–`14:50:28Z`), `ready=true` (20/20 required checks
