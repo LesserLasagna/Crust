@@ -121,10 +121,10 @@ const expectedTag = (process.env.EXPECTED_RELEASE_TAG ?? "").trim();
 const expectedSha = (process.env.EXPECTED_RELEASE_SHA ?? "").trim();
 const expectedAssetDigestsRaw = (process.env.EXPECTED_ASSET_DIGESTS ?? "").trim();
 const timeoutRaw = (process.env.E2E_TIMEOUT_MS ?? "30000").trim();
-const timeoutMs = Number(timeoutRaw);
-if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+const timeoutMs = /^\d+$/.test(timeoutRaw) ? Number(timeoutRaw) : Number.NaN;
+if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) {
   console.error(
-    `e2e-wasm-smoke: FAILED: E2E_TIMEOUT_MS must be a positive number (got '${timeoutRaw}')`,
+    `e2e-wasm-smoke: FAILED: E2E_TIMEOUT_MS must be a positive integer (got '${timeoutRaw}')`,
   );
   process.exit(1);
 }
@@ -373,16 +373,45 @@ async function verifyLiveEdgeHeaders(origin) {
   }
 }
 
+async function withDeadline(description, promise, limitMs) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Timed out after ${limitMs}ms waiting for ${description}`)),
+          limitMs,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 async function pollUntil(description, checkFn, limitMs) {
   const deadline = Date.now() + limitMs;
   while (true) {
-    if (await checkFn()) {
-      return;
-    }
-    if (Date.now() >= deadline) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
       throw new Error(`Timed out after ${limitMs}ms waiting for ${description}`);
     }
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    const ok = await withDeadline(
+      description,
+      Promise.resolve().then(checkFn),
+      remaining,
+    );
+    if (ok) {
+      return;
+    }
+    const sleepMs = Math.min(50, Math.max(0, deadline - Date.now()));
+    if (sleepMs <= 0) {
+      throw new Error(`Timed out after ${limitMs}ms waiting for ${description}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, sleepMs));
   }
 }
 
@@ -395,28 +424,16 @@ async function waitForTitle(page, expectedTitle) {
 }
 
 async function waitTwoFrames(page) {
-  const limitMs = Math.min(timeoutMs, 15_000);
-  let timer = null;
-  try {
-    await Promise.race([
-      page.evaluate(
-        () =>
-          new Promise((resolve) => {
-            requestAnimationFrame(() => requestAnimationFrame(resolve));
-          }),
-      ),
-      new Promise((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`Timed out waiting for two animation frames (${limitMs}ms)`)),
-          limitMs,
-        );
-      }),
-    ]);
-  } finally {
-    if (timer !== null) {
-      clearTimeout(timer);
-    }
-  }
+  await withDeadline(
+    "two animation frames",
+    page.evaluate(
+      () =>
+        new Promise((resolve) => {
+          requestAnimationFrame(() => requestAnimationFrame(resolve));
+        }),
+    ),
+    Math.min(timeoutMs, 15_000),
+  );
 }
 
 function assertBuffersDiffer(a, b, description) {
