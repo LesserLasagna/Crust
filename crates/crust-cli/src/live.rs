@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crust_core::ImageTransform;
+use crust_core::{ImageTransform, MAX_PNG_FILE_BYTES};
 use serde_json::{Value, json};
 
 use crate::cli::{Command, GlobalOpts, format_color_hex};
@@ -85,6 +85,11 @@ pub(crate) fn format_png_output(
     json_mode: bool,
 ) -> Result<CliOutput, RuntimeError> {
     if let Some(dest) = out_path {
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_PNG_FILE_BYTES {
+            return Err(RuntimeError(format!(
+                "PNG file exceeds maximum supported size of {MAX_PNG_FILE_BYTES} bytes"
+            )));
+        }
         if let Some(parent) = dest.parent()
             && !parent.as_os_str().is_empty()
         {

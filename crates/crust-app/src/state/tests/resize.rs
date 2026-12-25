@@ -308,3 +308,57 @@ fn resize_commits_pending_text_and_clears_selection() {
     assert_eq!(state.canvas.width(), 20);
     assert_eq!(state.canvas.height(), 16);
 }
+
+#[test]
+fn rejected_over_budget_resize_preserves_pending_text_selection_and_history() {
+    // 1. Handle drag commit with pending text entry and selection.
+    let mut state = small_state(16, 16);
+    state.set_tool(Tool::Text);
+    state.begin_stroke(Point::new(1, 1), PointerButton::Primary);
+    state.set_text_entry_text("keep");
+    let bounds = SelectionRect::new(2, 2, 4, 4).unwrap();
+    state.selection = Some(ActiveSelection {
+        bounds,
+        floating: None,
+    });
+    let before_rgba = state.canvas.as_rgba().to_vec();
+    let before_dirty = state.canvas.is_dirty();
+    let before_undo = state.history.undo_len();
+
+    state.resize_drag = Some(crate::state::CanvasResizeDrag {
+        handle: ResizeHandle::BottomRight,
+        preview_width: 4097,
+        preview_height: 4096,
+    });
+    state.commit_canvas_resize();
+    assert!(state.text_entry.is_some());
+    assert_eq!(state.selection.as_ref().map(|s| s.bounds), Some(bounds));
+    assert_eq!((state.canvas.width(), state.canvas.height()), (16, 16));
+    assert_eq!(state.canvas.as_rgba(), before_rgba.as_slice());
+    assert_eq!(state.canvas.is_dirty(), before_dirty);
+    assert_eq!(state.history.undo_len(), before_undo);
+    assert!(state.status_message.contains("Resize failed"));
+
+    // 2. Modal confirm with both Crop and Stretch modes.
+    for mode in [ResizeMode::Crop, ResizeMode::Stretch] {
+        state.modal = ActiveModal::ResizeCanvas {
+            width_text: "4097".to_owned(),
+            height_text: "4096".to_owned(),
+            mode,
+            lock_aspect: false,
+            aspect_ratio: 1.0,
+            error: None,
+        };
+        state.confirm_resize_canvas();
+        assert!(state.text_entry.is_some());
+        assert_eq!(state.selection.as_ref().map(|s| s.bounds), Some(bounds));
+        assert_eq!((state.canvas.width(), state.canvas.height()), (16, 16));
+        assert_eq!(state.canvas.as_rgba(), before_rgba.as_slice());
+        assert_eq!(state.canvas.is_dirty(), before_dirty);
+        assert_eq!(state.history.undo_len(), before_undo);
+        assert!(matches!(
+            &state.modal,
+            ActiveModal::ResizeCanvas { error: Some(msg), .. } if msg.contains("4097x4096")
+        ));
+    }
+}

@@ -44,7 +44,12 @@ if args[:2] == ['api','user']:
     if (root/'cancel-admission').exists():
         os.kill(os.getppid(), signal.SIGTERM)
 elif args[0] == 'api' and '/collaborators/' in args[1]:
-    value = {'permission':'read' if (root/'unauthorized').exists() else 'write'}
+    if (root/'fail-permission-api').exists(): sys.exit(1)
+    login = args[1].split('/collaborators/')[1].split('/')[0]
+    if 'author_permission' in state and login == state.get('author', 'maintainer'):
+        value = {'permission': state['author_permission']}
+    else:
+        value = {'permission':'read' if (root/'unauthorized').exists() else 'write'}
 elif args[:2] == ['api','repos/LesserLasagna/Crust']:
     value = {'permissions':{'push':True}, 'allow_squash_merge':True}
     if '--include' in args: print('HTTP/2.0 200 OK\\nX-OAuth-Scopes: repo, workflow, project\\n')
@@ -83,7 +88,13 @@ elif args[0] == 'api' and args[1] == '--method':
     body = next(arg[5:] for arg in args if arg.startswith('body='))
     state['comments'][0]['body'] = body
 elif args[0] == 'api' and args[1].endswith('/issues/1001'):
-    value = {'number':1001, 'state':'closed' if state.get('closed') else 'open'}
+    if (root/'fail-issue-api').exists(): sys.exit(1)
+    value = state.get('issue_meta', {
+        'number': 1001,
+        'state': 'closed' if state.get('closed') else 'open',
+        'author_association': state.get('author_association', 'OWNER'),
+        'user': {'login': state.get('author', 'maintainer')},
+    })
 elif args[0] == 'api' and '/git/matching-refs/' in args[1]:
     value = state.get('legacy_refs', [])
 elif args[0] == 'api' and '/issues/comments/' in args[1]:
@@ -513,6 +524,92 @@ os.execv({shutil.which('git')!r}, [{shutil.which('git')!r},*sys.argv[1:]])
             self.docker.write_text(original_docker)
             self.docker.chmod(0o755)
 
+    def rejects_untrusted_issue_authors_before_reading_title_or_body(self):
+        cases = [
+            {"author_association": assoc, "author": "outsider", "author_permission": "admin"}
+            for assoc in ("NONE", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER",
+                          "CONTRIBUTOR", "MANNEQUIN", "", None, "UNKNOWN")
+        ] + [
+            {"author_association": "COLLABORATOR", "author": "reader", "author_permission": perm}
+            for perm in ("read", "triage", "none", None)
+        ] + [
+            {"author_association": "OWNER", "author": "github-actions[bot]", "author_permission": "admin"},
+            {"author_association": "OWNER", "author": "bad/login", "author_permission": "admin"},
+            {"issue_meta": {"number": 1001, "state": "open", "author_association": "OWNER"}},
+            {"issue_meta": {"number": 1001, "state": "open", "author_association": "OWNER",
+                            "user": {"login": "maintainer"}, "pull_request": {}}},
+            {"issue_meta": {"number": 9999, "state": "open", "author_association": "OWNER",
+                            "user": {"login": "maintainer"}}},
+            {"issue_meta": []},
+        ]
+        calls_log = self.directory / "forge-calls.jsonl"
+        for case in cases:
+            with self.subTest(case=case):
+                calls_log.unlink(missing_ok=True)
+                state = {"labels": [{"name": "feature-pipeline"}], "comments": [], "items": [], **case}
+                (self.directory / "forge-state.json").write_text(json.dumps(state))
+                with patch.dict(os.environ, self.env, clear=True):
+                    controller = Controller(self.tree, "LesserLasagna/Crust", 1001)
+                    with self.assertRaises(ValueError):
+                        controller.stage()
+                calls = list(map(json.loads, calls_log.read_text().splitlines()))
+                self.assertFalse(any(call[:2] == ["issue", "view"] for call in calls),
+                                 f"untrusted issue body was fetched for {case}: {calls}")
+
+        for flag in ("fail-issue-api", "fail-permission-api"):
+            with self.subTest(flag=flag):
+                calls_log.unlink(missing_ok=True)
+                (self.directory / "forge-state.json").write_text(json.dumps({
+                    "labels": [{"name": "feature-pipeline"}], "comments": [], "items": [],
+                    "author_association": "OWNER", "author": "maintainer", "author_permission": "admin",
+                }))
+                marker = self.directory / flag
+                marker.touch()
+                try:
+                    with patch.dict(os.environ, self.env, clear=True):
+                        controller = Controller(self.tree, "LesserLasagna/Crust", 1001)
+                        with self.assertRaises(ValueError):
+                            controller.stage()
+                    calls = list(map(json.loads, calls_log.read_text().splitlines()))
+                    self.assertFalse(any(call[:2] == ["issue", "view"] for call in calls))
+                finally:
+                    marker.unlink(missing_ok=True)
+
+        # End-to-end through the controller CLI: untrusted issue author is refused before worker/writes.
+        calls_log.unlink(missing_ok=True)
+        (self.directory / "forge-state.json").write_text(json.dumps({
+            "labels": [{"name": "feature-pipeline"}], "comments": [], "items": [],
+            "author_association": "NONE", "author": "outsider", "author_permission": "none",
+        }))
+        result = self.controller()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("issue author is not trusted", result.stderr)
+        calls = list(map(json.loads, calls_log.read_text().splitlines()))
+        self.assertFalse(any(call[:2] == ["issue", "view"] for call in calls))
+        self.assertFalse((self.directory / "calls.jsonl").exists())
+        self.assertFalse((self.tree / ".reports").exists())
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertEqual(state["comments"], [])
+        self.assertFalse(any(label["name"].startswith("stage:") for label in state["labels"]))
+
+    def accepts_trusted_issue_authors_with_write_access(self):
+        calls_log = self.directory / "forge-calls.jsonl"
+        for assoc in ("OWNER", "MEMBER", "COLLABORATOR"):
+            for perm in ("admin", "maintain", "write"):
+                with self.subTest(assoc=assoc, perm=perm):
+                    calls_log.unlink(missing_ok=True)
+                    (self.directory / "forge-state.json").write_text(json.dumps({
+                        "labels": [{"name": "feature-pipeline"}], "comments": [], "items": [],
+                        "author_association": assoc, "author": "insider", "author_permission": perm,
+                    }))
+                    with patch.dict(os.environ, self.env, clear=True):
+                        controller = Controller(self.tree, "LesserLasagna/Crust", 1001)
+                        issue, stage = controller.stage()
+                    self.assertEqual(issue["number"], 1001)
+                    self.assertEqual(stage, "triage")
+                    calls = list(map(json.loads, calls_log.read_text().splitlines()))
+                    self.assertTrue(any(call[:2] == ["issue", "view"] for call in calls))
+
     def rejects_checkpoint_authority_revoked_between_readbacks(self):
         prefix = "<!-- crust-factory-checkpoint:v1 issue=1001 stage=triage slug=issue-1001 wi=WI-1001 -->"
         (self.directory / "forge-state.json").write_text(json.dumps({
@@ -615,6 +712,8 @@ def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryControllerTests(name) for name in (
         "pauses_cleanly_on_worker_quota_and_preserves_crash_exit",
         "adopts_file_to_directory_and_directory_to_file_refactors",
+        "rejects_untrusted_issue_authors_before_reading_title_or_body",
+        "accepts_trusted_issue_authors_with_write_access",
         "rejects_checkpoint_authority_revoked_between_readbacks",
         "controller_children_reuse_both_inherited_factory_locks",
         "installs_stored_gh_login_in_a_private_git_credential_helper",

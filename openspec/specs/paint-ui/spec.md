@@ -59,12 +59,12 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 - THEN a stroke that never reaches the canvas leaves pixels, undo, redo, and the timeline untouched, and one that enters records a single pre-stroke snapshot when it first reaches the canvas, so one undo removes the whole stroke
 
 ### Requirement: Built-In Modals and PNG File Lifecycle
-`crust-app` SHALL provide built-in modals for `NewCanvas`, `ResizeCanvas` (via `Image -> Resize Canvas...` and `Edit -> Resize...`, offering `Crop / Extend` vs `Stretch (nearest-neighbor)`, optional `Lock aspect ratio`, and `1..=16384` validation), `OpenPath`, and `SaveAsPath` with inline errors, clearing `is_dirty()` on save and resetting history on `New` or `Open`.
+`crust-app` SHALL provide built-in modals for `NewCanvas`, `ResizeCanvas` (via `Image -> Resize Canvas...` and `Edit -> Resize...`, offering `Crop / Extend` vs `Stretch (nearest-neighbor)`, optional `Lock aspect ratio`, `1..=16384` per side, and `width * height * 4 <= 64 MiB`), `OpenPath`, and `SaveAsPath` with inline errors, clearing `is_dirty()` on save and resetting history on `New` or `Open`.
 
 #### Scenario: Invalid modal input preserves state and surfaces error
 - GIVEN an open `NewCanvas`, `ResizeCanvas`, `OpenPath`, or `SaveAsPath` modal
-- WHEN invalid dimensions (including `0` or `> 16384` for `ResizeCanvas`), empty paths, or unreadable PNG paths are confirmed
-- THEN the modal stays open with a descriptive inline `error` and leaves the existing canvas and undo history intact
+- WHEN invalid dimensions (including `0`, `> 16384`, or over-budget `width * height * 4 > 64 MiB` such as `4097x4096` or `16384x1025`), empty paths, or unreadable PNG paths are confirmed
+- THEN the modal stays open with a descriptive inline `error` and leaves the existing canvas, undo history, and pending edits intact
 
 #### Scenario: Resize modal applies Crop or Stretch with aspect lock and single undo
 - GIVEN an open `ResizeCanvas` modal with `Lock aspect ratio` toggled on or off
@@ -365,17 +365,17 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - THEN zero HTTP requests are initiated (`UpdateCheckState::WebManaged`), preserving `connect-src 'self'`, and the modal informs the user that `https://crust.lesserlasagna.com` updates automatically on reload with a link to GitHub Releases
 
 ### Requirement: Interactive Canvas Resize Handles and Preview
-`crust-app` SHALL render right, bottom, and bottom-right resize handles outside the canvas border (inert behind modals) with directional cursors, a non-mutating dashed outline preview, and live `WxH → PWxPH` status-bar dimensions while dragging, clamping to `1..=16384`. Releasing commits a single undoable `Crop / Extend` resize (ignoring no-ops); `Escape` cancels without mutating canvas or history.
+`crust-app` SHALL render right, bottom, and bottom-right resize handles outside the canvas border (inert behind modals) with directional cursors, a non-mutating dashed outline preview, and live `WxH → PWxPH` status-bar dimensions while dragging, clamping to `1..=16384`. Releasing commits a single undoable `Crop / Extend` resize within `width * height * 4 <= 64 MiB` (ignoring no-ops and rejecting over-budget sizes); `Escape` cancels cleanly.
 
 #### Scenario: Dragging edge or corner handle previews dimensions without mutating canvas
 - GIVEN a canvas with no modal open and a pointer drag starting on the right, bottom, or bottom-right resize handle
 - WHEN the pointer moves to a new target coordinate (including beyond canvas bounds or below `1`)
 - THEN `Right` updates only width, `Bottom` updates only height, `BottomRight` updates both clamped to `1..=16384`, `status_bar_summary()` shows `WxH → PWxPH`, a dashed outline previews the target bounds, and `canvas`, `is_dirty()`, and `history` stay unchanged
 
-#### Scenario: Releasing resize handle commits once or ignores no-op
+#### Scenario: Releasing resize handle commits once, rejects over-budget, or ignores no-op
 - GIVEN an active interactive canvas resize drag
-- WHEN the pointer releases at changed dimensions vs unchanged dimensions
-- THEN changed dimensions commit one `Crop / Extend` resize (filling exposed area with `secondary_color`) with a single undo/redo snapshot, while unchanged dimensions close the drag as a no-op
+- WHEN the pointer releases at changed in-budget dimensions, over-budget dimensions (`width * height * 4 > 64 MiB`, such as `4097x4096` or `16384x1025`), or unchanged dimensions
+- THEN in-budget changed dimensions commit one `Crop / Extend` resize (filling exposed area with `secondary_color`) with a single undo/redo snapshot, over-budget dimensions fail with a status error leaving canvas, undo history, and pending edits untouched, and unchanged dimensions close the drag as a no-op
 
 #### Scenario: Escape cancels active resize drag cleanly
 - GIVEN an active interactive canvas resize drag

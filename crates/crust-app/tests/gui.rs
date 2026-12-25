@@ -708,6 +708,124 @@ fn resize_canvas_modal_validates_upper_bound() {
 }
 
 #[test]
+fn new_and_resize_modals_reject_over_budget_dimensions_and_preserve_state() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+
+    // Make one edit so we also verify undo history stays intact.
+    mark_dirty_via_menu(&mut harness);
+
+    // 1. NewCanvas modal rejects 4097x4096 (exceeds 64 MiB RGBA budget).
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::N);
+    harness.run();
+    harness.get_by_label("Unsaved Changes");
+    harness.get_by_label("Discard").click();
+    harness.run();
+    harness.get_by_label("New Canvas");
+    harness
+        .get_by_label("Width:")
+        .set_text_value_accesskit("4097");
+    harness.run();
+    harness
+        .get_by_label("Height:")
+        .set_text_value_accesskit("4096");
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    harness.get_by_label_contains("4097x4096");
+    harness.get_by_label("New Canvas");
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert!(harness.query_by_label("New Canvas").is_none());
+    harness.get_by_label_contains("800x600 · Pencil (1 px) · 100%");
+    harness.get_by_label("◆ modified");
+
+    // 2. ResizeCanvas modal rejects 4097x4096 and leaves canvas and history intact.
+    harness.get_by_label("Image").click();
+    harness.run();
+    harness.get_by_label("Resize Canvas...").click();
+    harness.run();
+    harness.get_by_label("Resize Canvas");
+    harness
+        .get_by_label("Width:")
+        .set_text_value_accesskit("4097");
+    harness.run();
+    harness
+        .get_by_label("Height:")
+        .set_text_value_accesskit("4096");
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    harness.get_by_label_contains("4097x4096");
+    harness.get_by_label("Resize Canvas");
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert!(harness.query_by_label("Resize Canvas").is_none());
+    harness.get_by_label_contains("800x600 · Pencil (1 px) · 100%");
+    harness.get_by_label("◆ modified");
+
+    // Undo still reverts the prior edit cleanly.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    harness.run();
+    harness.get_by_label("Undid last edit");
+}
+
+#[test]
+fn open_png_modal_rejects_invalid_and_missing_png_files() {
+    let invalid_path = std::env::temp_dir().join(format!(
+        "crust-gui-invalid-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&invalid_path, b"not a valid png").unwrap();
+    let missing_path = std::env::temp_dir().join(format!(
+        "crust-gui-missing-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::O);
+    harness.run();
+    harness.get_by_label("Open PNG");
+
+    harness
+        .get_by_label("PNG file path:")
+        .set_text_value_accesskit(&invalid_path.display().to_string());
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    let _ = std::fs::remove_file(&invalid_path);
+    // Error appears in both the Open modal inline banner and the status bar.
+    assert!(
+        harness
+            .query_all_by_label_contains("PNG decode error")
+            .count()
+            >= 1
+    );
+    harness.get_by_label("Open PNG");
+    harness.get_by_label_contains("800x600 · Pencil (1 px) · 100%");
+
+    harness
+        .get_by_label("PNG file path:")
+        .set_text_value_accesskit(&missing_path.display().to_string());
+    harness.run();
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert!(harness.query_all_by_label_contains("PNG I/O error").count() >= 1);
+    harness.get_by_label("Open PNG");
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert!(harness.query_by_label("Open PNG").is_none());
+    harness.get_by_label_contains("800x600 · Pencil (1 px) · 100%");
+}
+
+#[test]
 fn settings_modal_opens_with_ctrl_comma_validates_switches_tabs_and_saves() {
     let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
 

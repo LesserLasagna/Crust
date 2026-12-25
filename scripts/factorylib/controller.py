@@ -22,6 +22,10 @@ from .quality import (Quality, RevisionNeeded, SECRETS, remove_owned_build,
                       volume_names)
 
 
+TRUSTED_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
+TRUSTED_PERMISSIONS = ("admin", "maintain", "write")
+
+
 class Controller:
     def __init__(self, tree, repository, issue):
         self.tree = Path(tree).resolve()
@@ -126,6 +130,7 @@ class Controller:
                   timeout=self.budget.remaining(self.policy["total_seconds"]))
 
     def stage(self):
+        self.verify_issue_author()
         value = self.forge.read("issue", "view", str(self.issue_number), "--repo", self.repository,
                                 "--json", "number,title,body,labels,state")
         if type(value.get("number")) is not int or value["number"] != self.issue_number:
@@ -167,18 +172,34 @@ class Controller:
                 f"collaborators/{login}/permission").get("permission")
         return self.permissions[login]
 
+    def trusted_author(self, association, author):
+        if association not in TRUSTED_ASSOCIATIONS:
+            return False
+        if not isinstance(author, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", author):
+            return False
+        # A failed permission lookup raises, so callers fail closed instead of
+        # treating an unverified author as trusted.
+        return self.permission(author) in TRUSTED_PERMISSIONS
+
+    def verify_issue_author(self):
+        self.permissions.clear()
+        meta = self.forge.api(f"issues/{self.issue_number}")
+        if not isinstance(meta, dict):
+            raise ValueError("issue author readback is malformed")
+        if type(meta.get("number")) is not int or meta["number"] != self.issue_number:
+            raise ValueError("issue readback identity mismatch")
+        if meta.get("pull_request") is not None:
+            raise ValueError("pull requests cannot be admitted as issues")
+        user = meta.get("user")
+        author = user.get("login", "") if isinstance(user, dict) else ""
+        if not self.trusted_author(meta.get("author_association"), author):
+            raise ValueError("issue author is not trusted; no factory admission")
+
     def trusted(self, comment):
         author = comment.get("user", {}).get("login", "")
         if author == "github-actions[bot]":
             return True
-        if comment.get("author_association") not in ("OWNER", "MEMBER", "COLLABORATOR"):
-            return False
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", author):
-            return False
-        # A failed permission lookup raises, so recovery fails closed instead of
-        # treating an existing checkpoint as absent.
-        return self.permission(author) in (
-            "admin", "maintain", "write")
+        return self.trusted_author(comment.get("author_association"), author)
 
     def merged_delivery_head(self, number, branch):
         if type(number) is not int:

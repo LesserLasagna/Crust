@@ -1,6 +1,6 @@
 //! Interactive canvas edge/corner resize handles and resize modal state transitions.
 
-use crust_core::{MAX_PNG_DIMENSION, ResizeMode};
+use crust_core::{Canvas, MAX_PNG_DIMENSION, ResizeMode};
 
 use super::{ActiveModal, PaintAppState, parse_dimensions};
 
@@ -135,6 +135,10 @@ impl PaintAppState {
         if new_w == self.canvas.width() && new_h == self.canvas.height() {
             return;
         }
+        if let Err(err) = Canvas::validate_dimensions(new_w, new_h) {
+            self.status_message = format!("Resize failed: {err}");
+            return;
+        }
         self.confirm_text_entry();
         self.cancel_stroke();
         self.commit_floating_selection();
@@ -251,7 +255,13 @@ impl PaintAppState {
                 return;
             };
             match parse_bounded_dimensions(width_text, height_text) {
-                Ok((w, h)) => (w, h, *mode),
+                Ok((w, h)) => {
+                    if let Err(err) = Canvas::validate_dimensions(w, h) {
+                        *error = Some(err.to_string());
+                        return;
+                    }
+                    (w, h, *mode)
+                }
                 Err(msg) => {
                     *error = Some(msg);
                     return;
