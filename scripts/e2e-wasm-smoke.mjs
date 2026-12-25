@@ -120,7 +120,14 @@ const REQUIRED_ASSET_PATHS = [
 const expectedTag = (process.env.EXPECTED_RELEASE_TAG ?? "").trim();
 const expectedSha = (process.env.EXPECTED_RELEASE_SHA ?? "").trim();
 const expectedAssetDigestsRaw = (process.env.EXPECTED_ASSET_DIGESTS ?? "").trim();
-const timeoutMs = Number.parseInt(process.env.E2E_TIMEOUT_MS ?? "30000", 10);
+const timeoutRaw = (process.env.E2E_TIMEOUT_MS ?? "30000").trim();
+const timeoutMs = Number(timeoutRaw);
+if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+  console.error(
+    `e2e-wasm-smoke: FAILED: E2E_TIMEOUT_MS must be a positive number (got '${timeoutRaw}')`,
+  );
+  process.exit(1);
+}
 
 if (expectedSha && !/^[0-9a-f]{40}$/.test(expectedSha)) {
   console.error(
@@ -366,11 +373,24 @@ async function verifyLiveEdgeHeaders(origin) {
   }
 }
 
+async function pollUntil(description, checkFn, limitMs) {
+  const deadline = Date.now() + limitMs;
+  while (true) {
+    if (await checkFn()) {
+      return;
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out after ${limitMs}ms waiting for ${description}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
 async function waitForTitle(page, expectedTitle) {
-  await page.waitForFunction(
-    (expected) => document.title === expected,
-    expectedTitle,
-    { timeout: Math.min(timeoutMs, 15000) },
+  await pollUntil(
+    `document.title === '${expectedTitle}'`,
+    async () => (await page.title()) === expectedTitle,
+    Math.min(timeoutMs, 15_000),
   );
 }
 
@@ -752,10 +772,10 @@ async function main() {
       timeout: timeoutMs,
     });
 
-    await page.waitForFunction(
-      () => document.documentElement.dataset.crustReady === "true",
-      null,
-      { timeout: timeoutMs },
+    await pollUntil(
+      "document.documentElement.dataset.crustReady === 'true'",
+      () => page.evaluate(() => document.documentElement.dataset.crustReady === "true"),
+      timeoutMs,
     );
 
     const errorBanner = await page.evaluate(() => {

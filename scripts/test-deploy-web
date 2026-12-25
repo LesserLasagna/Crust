@@ -467,6 +467,16 @@ printf 'ok: --env staging/prod mode selection and validation\n'
 if command -v node >/dev/null 2>&1; then
   node --check "$top/scripts/e2e-wasm-smoke.mjs"
   node --check "$top/scripts/lib/web-edge-policy.mjs"
+  if grep -q 'waitForFunction' "$top/scripts/e2e-wasm-smoke.mjs"; then
+    printf 'unexpected waitForFunction call in e2e-wasm-smoke.mjs (blocked by strict CSP)\n' >&2
+    exit 1
+  fi
+  for bad_timeout in abc 0 -1; do
+    if E2E_TIMEOUT_MS="$bad_timeout" node "$top/scripts/e2e-wasm-smoke.mjs" --url https://crust.lesserlasagna.com 2>/dev/null; then
+      printf 'expected e2e-wasm-smoke.mjs to reject invalid E2E_TIMEOUT_MS=%s\n' "$bad_timeout" >&2
+      exit 1
+    fi
+  done
   node "$top/scripts/e2e-wasm-smoke.mjs" --help >/dev/null
   if node "$top/scripts/e2e-wasm-smoke.mjs" --url http://crust.lesserlasagna.com 2>/dev/null; then
     printf 'expected e2e-wasm-smoke.mjs to reject non-HTTPS --url\n' >&2
