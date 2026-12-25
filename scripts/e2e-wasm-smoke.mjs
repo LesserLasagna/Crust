@@ -22,6 +22,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 
 import {
+  hasSetCookie,
   validateRedirect,
   validateSecurityHeaders,
   validateWasmMime,
@@ -261,32 +262,22 @@ function assertValidVersionManifest(manifest) {
   }
 }
 
-function hasProbeSetCookie(headers) {
-  if (typeof headers.getSetCookie === "function") {
-    return headers.getSetCookie().length > 0;
-  }
-  return headers.has("set-cookie");
-}
-
 async function verifyLiveEdgeHeaders(origin) {
   const httpOrigin = `http://${new URL(origin).host}/`;
   const redirectRes = await fetch(httpOrigin, {
     redirect: "manual",
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (hasProbeSetCookie(redirectRes.headers)) {
+  if (hasSetCookie(redirectRes.headers)) {
     throw new Error(`Unexpected Set-Cookie header on HTTP redirect probe (${httpOrigin})`);
   }
-  validateRedirect(redirectRes.status, redirectRes.headers.get("location"));
+  validateRedirect(redirectRes.status, redirectRes.headers.get("location"), origin);
 
   const indexRes = await fetch(`${origin}/`, {
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (indexRes.status !== 200) {
     throw new Error(`GET ${origin}/ returned HTTP ${indexRes.status}`);
-  }
-  if (hasProbeSetCookie(indexRes.headers)) {
-    throw new Error(`Unexpected Set-Cookie header on index probe (${origin}/)`);
   }
   validateSecurityHeaders(indexRes.headers);
 
@@ -297,7 +288,7 @@ async function verifyLiveEdgeHeaders(origin) {
   if (wasmRes.status !== 200) {
     throw new Error(`HEAD ${origin}/crust_app_bg.wasm returned HTTP ${wasmRes.status}`);
   }
-  if (hasProbeSetCookie(wasmRes.headers)) {
+  if (hasSetCookie(wasmRes.headers)) {
     throw new Error(`Unexpected Set-Cookie header on WASM probe (${origin}/crust_app_bg.wasm)`);
   }
   validateWasmMime(wasmRes.headers.get("content-type"));
@@ -336,6 +327,7 @@ function verifyExportedPngContainsDrawing(pngBytes) {
   let height = 0;
   let bitDepth = 0;
   let colorType = 0;
+  let sawIend = false;
   const idatChunks = [];
   while (offset + 8 <= pngBytes.length) {
     const length = pngBytes.readUInt32BE(offset);
@@ -354,9 +346,16 @@ function verifyExportedPngContainsDrawing(pngBytes) {
     } else if (type === "IDAT") {
       idatChunks.push(chunkData);
     } else if (type === "IEND") {
+      if (length !== 0) {
+        throw new Error(`Invalid IEND chunk length: ${length}`);
+      }
+      sawIend = true;
       break;
     }
     offset = dataEnd + 4;
+  }
+  if (!sawIend) {
+    throw new Error("Exported PNG is truncated (missing terminating IEND chunk)");
   }
   if (width !== 800 || height !== 600 || bitDepth !== 8 || colorType !== 6) {
     throw new Error(
@@ -457,11 +456,11 @@ async function runInteractiveTestPlan(page, box, versionJson) {
   await waitForTitle(page, dirtyTitle);
   await waitTwoFrames(page);
 
-  // 3. Zoom in, verify canvas changes, toggle Pixel Grid on/off, reset zoom.
+  // 3. Zoom in one frame per shortcut so none are batched/dropped, verify grid toggles at >= 400%.
   for (let i = 0; i < 5; i += 1) {
     await page.keyboard.press("Control+=");
+    await waitTwoFrames(page);
   }
-  await waitTwoFrames(page);
   const zoomedShot = await page.screenshot({ clip: centerClip });
   assertBuffersDiffer(drawnShot, zoomedShot, "Zoom In (Control+=)");
 
@@ -506,13 +505,18 @@ async function runInteractiveTestPlan(page, box, versionJson) {
     "History Timeline re-expanded via status bar chip",
   );
 
-  // 5. Switch to Fill tool (`g`), fill, verify pixel change, undo, switch back to Pencil (`b`).
-  const beforeFillShot = await page.screenshot({ clip: centerClip });
+  // 5. Switch to Fill tool (`g`) and verify two distant regions both flood-fill (a Pencil dot cannot).
+  const fillRegionA = { x: box.x + 280, y: box.y + 120, width: 32, height: 32 };
+  const fillRegionB = { x: box.x + 600, y: box.y + 420, width: 32, height: 32 };
+  const beforeFillA = await page.screenshot({ clip: fillRegionA });
+  const beforeFillB = await page.screenshot({ clip: fillRegionB });
   await page.keyboard.press("g");
   await page.mouse.click(startX - 40, startY + 40);
   await waitTwoFrames(page);
-  const afterFillShot = await page.screenshot({ clip: centerClip });
-  assertBuffersDiffer(beforeFillShot, afterFillShot, "Fill tool (`g`) click");
+  const afterFillA = await page.screenshot({ clip: fillRegionA });
+  const afterFillB = await page.screenshot({ clip: fillRegionB });
+  assertBuffersDiffer(beforeFillA, afterFillA, "Fill tool (`g`) region A");
+  assertBuffersDiffer(beforeFillB, afterFillB, "Fill tool (`g`) region B");
   await page.keyboard.press("Control+z");
   await page.keyboard.press("b");
   await waitTwoFrames(page);

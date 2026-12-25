@@ -500,6 +500,17 @@ if command -v node >/dev/null 2>&1; then
     --expect-sha 6066433 \
     --expect-archive-sha256 "$pinned_digest"
 
+  # Empty --expect-sha or --expect-archive-sha256 is rejected before calling cf.
+  reset_stubs
+  for bad_flag in --expect-sha --expect-archive-sha256; do
+    if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
+      "$top/scripts/deploy-web" --env staging --release v0.1.0-main.4.g6066433 "$bad_flag" "" 2>/dev/null; then
+      printf 'expected rejection for empty %s value\n' "$bad_flag" >&2
+      exit 1
+    fi
+    [ ! -f "$bin/cf.count" ]
+  done
+
   # Prefix-only or wrong --expect-sha is rejected before calling cf.
   reset_stubs
   for bad_sha in 6066 0000000; do
@@ -546,14 +557,21 @@ const validHeaders = {
   "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()",
 };
 
-validateRedirect(301, "https://crust.run/");
+validateRedirect(301, "https://crust.run/", "https://crust.run");
 validateSecurityHeaders(validHeaders);
 validateWasmMime("application/wasm");
 validateWasmMime("application/wasm; charset=utf-8");
 
 const mustFail = [
+  () => validateRedirect(301, "https://[invalid/", "https://crust.run"),
+  () => validateRedirect(301, "https://crust.run/", "https://crust.lesserlasagna.com"),
   () => validateWasmMime("application/wasmfoo"),
   () => validateSecurityHeaders({ ...validHeaders, "strict-transport-security": "max-age=0; includeSubDomains" }),
+  () =>
+    validateSecurityHeaders({
+      ...validHeaders,
+      "strict-transport-security": "max-age=31536000; max-age=0; includeSubDomains",
+    }),
   () => validateSecurityHeaders({ ...validHeaders, "cross-origin-opener-policy": "same-origin-allow-popups" }),
   () => validateSecurityHeaders({ ...validHeaders, "set-cookie": "a=b" }),
   () =>

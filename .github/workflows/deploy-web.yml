@@ -22,6 +22,7 @@ on:
       - scripts/test-deploy-web
       - scripts/e2e-wasm-smoke.mjs
       - scripts/lib/web-edge-policy.mjs
+      - scripts/resolve-release-sha
       - scripts/setup-playwright
       - .github/workflows/deploy-web.yml
       - .github/workflows/release.yml
@@ -117,7 +118,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
-      deployed: ${{ steps.deploy.outputs.deployed }}
       tag: ${{ steps.deploy.outputs.tag }}
       sha: ${{ steps.deploy.outputs.sha }}
       archive_sha256: ${{ steps.deploy.outputs.archive_sha256 }}
@@ -165,18 +165,7 @@ jobs:
           fi
           sha=$INPUT_SHA
           if [ -z "$sha" ]; then
-            ref_json=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}")
-            ref_type=$(printf '%s' "$ref_json" | jq -r '.object.type')
-            ref_sha=$(printf '%s' "$ref_json" | jq -r '.object.sha')
-            if [ "$ref_type" = "tag" ]; then
-              sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${ref_sha}" --jq '.object.sha')
-            else
-              sha=$ref_sha
-            fi
-          fi
-          if [ -z "$sha" ] || [ "$sha" = "null" ]; then
-            printf '::error::Unable to resolve authoritative commit SHA for release tag %s\n' "$tag" >&2
-            exit 1
+            sha=$(scripts/resolve-release-sha "$tag" "$GITHUB_REPOSITORY")
           fi
           archive_sha_file=$(mktemp)
           smoke_url_file=$(mktemp)
@@ -199,15 +188,12 @@ jobs:
             printf 'smoke_url=%s\n' "$smoke_url"
             if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -s "$archive_sha_file" ]; then
               printf 'archive_sha256=%s\n' "$(cat "$archive_sha_file")"
-              printf 'deployed=true\n'
-            else
-              printf 'deployed=false\n'
             fi
           } >>"$GITHUB_OUTPUT"
 
   e2e-staging:
     needs: deploy-staging
-    if: github.event_name != 'pull_request' && needs.deploy-staging.outputs.deployed == 'true'
+    if: github.event_name != 'pull_request' && needs.deploy-staging.outputs.archive_sha256 != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -239,7 +225,7 @@ jobs:
         || (
           (github.event_name != 'workflow_dispatch' || inputs.target == 'promote')
           && needs.deploy-staging.result == 'success'
-          && needs.deploy-staging.outputs.deployed == 'true'
+          && needs.deploy-staging.outputs.archive_sha256 != ''
           && needs.e2e-staging.result == 'success'
         )
       )
@@ -281,18 +267,7 @@ jobs:
             tag=$INPUT_TAG
             args=(--env prod --release "$tag")
             if [ "$ALLOW_LEGACY_MANIFEST" != "true" ]; then
-              ref_json=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}")
-              ref_type=$(printf '%s' "$ref_json" | jq -r '.object.type')
-              ref_sha=$(printf '%s' "$ref_json" | jq -r '.object.sha')
-              if [ "$ref_type" = "tag" ]; then
-                sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${ref_sha}" --jq '.object.sha')
-              else
-                sha=$ref_sha
-              fi
-              if [ -z "$sha" ] || [ "$sha" = "null" ]; then
-                printf '::error::Unable to resolve authoritative commit SHA for release tag %s\n' "$tag" >&2
-                exit 1
-              fi
+              sha=$(scripts/resolve-release-sha "$tag" "$GITHUB_REPOSITORY")
               args+=(--expect-sha "$sha")
             fi
           else

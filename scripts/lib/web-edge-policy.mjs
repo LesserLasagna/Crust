@@ -47,7 +47,7 @@ function getHeader(headers, name) {
   return "";
 }
 
-function hasSetCookie(headers) {
+export function hasSetCookie(headers) {
   if (headers instanceof Headers) {
     if (typeof headers.getSetCookie === "function") {
       return headers.getSetCookie().length > 0;
@@ -62,13 +62,24 @@ function hasSetCookie(headers) {
   return false;
 }
 
-export function validateRedirect(status, location) {
+export function validateRedirect(status, location, expectedOrigin = null) {
   const loc = String(location ?? "").trim();
   if (status !== 301 && status !== 308) {
     throw new Error(`Expected HTTP 301 or 308 redirect, got ${status}`);
   }
-  if (!/^https:\/\/\S+$/i.test(loc)) {
+  let parsed;
+  try {
+    parsed = new URL(loc);
+  } catch {
+    throw new Error(`Malformed HTTPS redirect Location header: '${loc}'`);
+  }
+  if (parsed.protocol !== "https:") {
     throw new Error(`Expected HTTPS redirect Location header, got '${loc}'`);
+  }
+  if (expectedOrigin && parsed.origin !== new URL(expectedOrigin).origin) {
+    throw new Error(
+      `HTTP redirect Location origin mismatch: got '${parsed.origin}', expected '${expectedOrigin}'`,
+    );
   }
 }
 
@@ -117,11 +128,25 @@ function validateHsts(hstsRaw) {
     .split(";")
     .map((t) => t.trim().toLowerCase())
     .filter(Boolean);
-  const maxAgeToken = tokens.find((t) => t.startsWith("max-age="));
-  if (!maxAgeToken) {
+  const seen = new Set();
+  const directives = new Map();
+  for (const token of tokens) {
+    const eq = token.indexOf("=");
+    const name = eq >= 0 ? token.slice(0, eq).trim() : token;
+    const value = eq >= 0 ? token.slice(eq + 1).trim() : "";
+    if (!name) {
+      throw new Error(`Strict-Transport-Security contains empty directive: '${hstsRaw}'`);
+    }
+    if (seen.has(name)) {
+      throw new Error(`Strict-Transport-Security contains duplicate directive '${name}': '${hstsRaw}'`);
+    }
+    seen.add(name);
+    directives.set(name, value);
+  }
+  if (!directives.has("max-age")) {
     throw new Error(`Strict-Transport-Security missing max-age: '${hstsRaw}'`);
   }
-  const rawAge = maxAgeToken.slice("max-age=".length);
+  const rawAge = directives.get("max-age");
   if (!/^\d+$/.test(rawAge)) {
     throw new Error(`Strict-Transport-Security invalid max-age: '${hstsRaw}'`);
   }
@@ -131,7 +156,7 @@ function validateHsts(hstsRaw) {
       `Strict-Transport-Security max-age too low (${age} < ${MIN_HSTS_MAX_AGE}): '${hstsRaw}'`,
     );
   }
-  if (!tokens.includes("includesubdomains")) {
+  if (!directives.has("includesubdomains")) {
     throw new Error(`Strict-Transport-Security missing includeSubDomains: '${hstsRaw}'`);
   }
 }
@@ -243,15 +268,15 @@ export async function resolveDomainForMode(configPath, mode) {
 
 async function runCli(argv) {
   const [cmd, ...rest] = argv;
-  if (cmd === "--check-headers" && rest.length === 3) {
-    const [redirectFile, indexFile, wasmFile] = rest;
+  if (cmd === "--check-headers" && (rest.length === 3 || rest.length === 4)) {
+    const [redirectFile, indexFile, wasmFile, expectedOrigin = null] = rest;
     const redirect = parseRawHttpHeaders(fs.readFileSync(redirectFile, "utf8"));
     const index = parseRawHttpHeaders(fs.readFileSync(indexFile, "utf8"));
     const wasm = parseRawHttpHeaders(fs.readFileSync(wasmFile, "utf8"));
     if (hasSetCookie(redirect.headers)) {
       throw new Error("Unexpected Set-Cookie header on HTTP redirect response");
     }
-    validateRedirect(redirect.status, getHeader(redirect.headers, "location"));
+    validateRedirect(redirect.status, getHeader(redirect.headers, "location"), expectedOrigin);
     if (index.status !== 200) {
       throw new Error(`Expected HTTP 200 for index response, got ${index.status}`);
     }
@@ -271,7 +296,7 @@ async function runCli(argv) {
     return;
   }
   throw new Error(
-    "Usage: web-edge-policy.mjs --check-headers <redirect> <index> <wasm> | --domain-for-mode <config> <mode>",
+    "Usage: web-edge-policy.mjs --check-headers <redirect> <index> <wasm> [expected_origin] | --domain-for-mode <config> <mode>",
   );
 }
 
