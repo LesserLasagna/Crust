@@ -188,16 +188,18 @@ function isDownloadBlockedContext() {
       }
     }
   } catch (_) {
-    return true;
+    // Cross-origin frameElement access throws SecurityError; do not assume
+    // <a download> is blocked when only cross-origin embedding hides frameElement.
+    return false;
   }
   return false;
 }
 
-function saveViaBlobFallback(suggestedName, payload, pickerErr) {
-  if ((pickerErr && pickerErr.name === "SecurityError") || isDownloadBlockedContext()) {
+function saveViaBlobFallback(suggestedName, payload) {
+  if (isDownloadBlockedContext()) {
     return {
       kind: 2,
-      error: (pickerErr && errorMessage(pickerErr)) || "Browser blocked download fallback",
+      error: "Browser blocked download fallback",
     };
   }
   const filename = normalizePngFilename(suggestedName);
@@ -212,7 +214,7 @@ function saveViaBlobFallback(suggestedName, payload, pickerErr) {
 export async function save_png_in_place(bytes) {
   const payload = new Uint8Array(bytes);
   if (!activeSaveHandle) {
-    return saveViaBlobFallback("untitled.png", payload, null);
+    return saveViaBlobFallback("untitled.png", payload);
   }
   const fallbackName = normalizePngFilename(activeSaveHandle.name || "untitled.png");
   try {
@@ -227,7 +229,7 @@ export async function save_png_in_place(bytes) {
     if (isAbortError(err)) {
       return { kind: 1 };
     }
-    return saveViaBlobFallback(fallbackName, payload, err);
+    return saveViaBlobFallback(fallbackName, payload);
   }
 }
 
@@ -238,7 +240,7 @@ export async function pick_save_png(suggestedName, bytes) {
     typeof window === "undefined" ||
     typeof window.showSaveFilePicker !== "function"
   ) {
-    return saveViaBlobFallback(chosenName, payload, null);
+    return saveViaBlobFallback(chosenName, payload);
   }
   try {
     const handle = await window.showSaveFilePicker({
@@ -263,7 +265,7 @@ export async function pick_save_png(suggestedName, bytes) {
     if (isAbortError(err)) {
       return { kind: 1 };
     }
-    return saveViaBlobFallback(chosenName, payload, err);
+    return saveViaBlobFallback(chosenName, payload);
   }
 }
 
@@ -395,23 +397,32 @@ pub(crate) enum WebIoEvent {
     OpenFailed(String),
     /// Browser save or download succeeded.
     Saved {
+        /// Monotonic save request sequence.
+        seq: u64,
         /// Document generation active when the save was queued.
         doc_gen: u64,
-        /// Hash of the canvas RGBA buffer at save dispatch time.
+        /// Hash of `(width, height, rgba)` at save dispatch time.
         snapshot_hash: u64,
         /// Basename written to handle or download.
         name: String,
     },
     /// Browser save or download failed.
     SaveFailed {
+        /// Monotonic save request sequence.
+        seq: u64,
         /// Document generation active when the save was queued.
         doc_gen: u64,
-        /// Hash of the canvas RGBA buffer at save dispatch time.
+        /// Hash of `(width, height, rgba)` at save dispatch time.
         snapshot_hash: u64,
         /// Human-readable error message.
         message: String,
     },
-    /// User cancelled a browser picker dialog.
+    /// User cancelled a browser save picker dialog.
+    SaveCancelled {
+        /// Monotonic save request sequence.
+        seq: u64,
+    },
+    /// User cancelled a browser open picker dialog.
     Cancelled,
 }
 
@@ -485,14 +496,20 @@ impl WebIoBridge {
         });
     }
 
-    fn dispatch_save_async<F>(&self, ctx: &egui::Context, doc_gen: u64, snapshot_hash: u64, fut: F)
-    where
+    fn dispatch_save_async<F>(
+        &self,
+        ctx: &egui::Context,
+        seq: u64,
+        doc_gen: u64,
+        snapshot_hash: u64,
+        fut: F,
+    ) where
         F: std::future::Future<Output = Result<JsValue, JsValue>> + 'static,
     {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let event = save_result_to_event(doc_gen, snapshot_hash, fut.await);
+            let event = save_result_to_event(seq, doc_gen, snapshot_hash, fut.await);
             let _ = tx.send(event);
             ctx.request_repaint();
         });
@@ -524,25 +541,28 @@ impl WebIoBridge {
                 });
             }
             WebFileIntent::SaveInPlace {
+                seq,
                 doc_gen,
                 snapshot_hash,
                 bytes,
             } => {
-                self.dispatch_save_async(ctx, doc_gen, snapshot_hash, async move {
+                self.dispatch_save_async(ctx, seq, doc_gen, snapshot_hash, async move {
                     js_save_png_in_place(&bytes).await
                 });
             }
             WebFileIntent::SaveAsPicker {
+                seq,
                 doc_gen,
                 snapshot_hash,
                 suggested_name,
                 bytes,
             } => {
-                self.dispatch_save_async(ctx, doc_gen, snapshot_hash, async move {
+                self.dispatch_save_async(ctx, seq, doc_gen, snapshot_hash, async move {
                     js_pick_save_png(&suggested_name, &bytes).await
                 });
             }
             WebFileIntent::Download {
+                seq,
                 doc_gen,
                 snapshot_hash,
                 filename,
@@ -551,12 +571,14 @@ impl WebIoBridge {
                 let err = js_download_png_blob(&filename, &bytes);
                 let event = if err.is_empty() {
                     WebIoEvent::Saved {
+                        seq,
                         doc_gen,
                         snapshot_hash,
                         name: filename,
                     }
                 } else {
                     WebIoEvent::SaveFailed {
+                        seq,
                         doc_gen,
                         snapshot_hash,
                         message: err,
@@ -592,6 +614,7 @@ impl WebIoBridge {
 }
 
 fn save_result_to_event(
+    seq: u64,
     doc_gen: u64,
     snapshot_hash: u64,
     res: Result<JsValue, JsValue>,
@@ -599,18 +622,21 @@ fn save_result_to_event(
     match res {
         Ok(val) => match js_result_kind(&val) {
             RESULT_OK => WebIoEvent::Saved {
+                seq,
                 doc_gen,
                 snapshot_hash,
                 name: js_result_name(&val),
             },
-            RESULT_CANCELLED => WebIoEvent::Cancelled,
+            RESULT_CANCELLED => WebIoEvent::SaveCancelled { seq },
             _ => WebIoEvent::SaveFailed {
+                seq,
                 doc_gen,
                 snapshot_hash,
                 message: js_result_error(&val),
             },
         },
         Err(err) => WebIoEvent::SaveFailed {
+            seq,
             doc_gen,
             snapshot_hash,
             message: format_js_error(&err),

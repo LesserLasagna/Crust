@@ -440,6 +440,7 @@ fn web_save_picker_fallback_and_abort_cancel_semantics() {
     state.request_new_canvas();
     state.confirm_unsaved_save_web(true, false);
     let Some(WebFileIntent::SaveAsPicker {
+        seq,
         doc_gen,
         snapshot_hash,
         ..
@@ -448,6 +449,7 @@ fn web_save_picker_fallback_and_abort_cancel_semantics() {
         panic!("expected SaveAsPicker");
     };
     state.finish_external_save_checked(
+        seq,
         doc_gen,
         snapshot_hash,
         "",
@@ -461,6 +463,7 @@ fn web_save_picker_fallback_and_abort_cancel_semantics() {
     state.request_new_canvas();
     state.confirm_unsaved_save_web(true, true);
     let Some(WebFileIntent::SaveInPlace {
+        seq,
         doc_gen,
         snapshot_hash,
         ..
@@ -471,11 +474,197 @@ fn web_save_picker_fallback_and_abort_cancel_semantics() {
     state.set_primary_color(Color::BLUE);
     state.begin_stroke(Point::new(1, 1), PointerButton::Primary);
     state.end_stroke();
-    state.finish_external_save_checked(doc_gen, snapshot_hash, ".png", Ok(()));
+    state.finish_external_save_checked(seq, doc_gen, snapshot_hash, ".png", Ok(()));
     assert!(state.canvas.is_dirty());
     assert_eq!(state.pending_after_save, None);
     assert_eq!(
         state.status_message,
         "Exported earlier snapshot as untitled.png (newer edits unsaved)"
     );
+}
+
+#[test]
+fn web_save_commits_pending_text_before_snapshot_and_guards_dimension_rotation_and_seq() {
+    use crust_core::{Canvas, Color, ImageTransform, Point, Tool};
+
+    // 1. Saving with uncommitted text commits it before capturing snapshot_hash so completion
+    //    marks the document clean.
+    let mut state = small_state(20, 12);
+    state.set_tool(Tool::Text);
+    state.begin_text_entry(Point::new(2, 2), PointerButton::Primary);
+    state.set_text_entry_text("HI");
+    state.queue_web_save(true, true);
+    let Some(WebFileIntent::SaveInPlace {
+        seq,
+        doc_gen,
+        snapshot_hash,
+        ..
+    }) = state.take_web_intent()
+    else {
+        panic!("expected SaveInPlace");
+    };
+    assert!(state.text_entry.is_none());
+    state.finish_external_save_checked(seq, doc_gen, snapshot_hash, "caption.png", Ok(()));
+    assert!(!state.canvas.is_dirty());
+    assert_eq!(state.active_path, Some(PathBuf::from("caption.png")));
+
+    // 2. Dimension-only change (rotating a uniform 4x2 canvas to 2x4) invalidates snapshot_hash.
+    let mut rect_state = super::super::PaintAppState::new();
+    rect_state.canvas = Canvas::new(4, 2, Color::WHITE).unwrap();
+    rect_state.canvas.mark_dirty();
+    rect_state.queue_web_save(true, true);
+    let Some(WebFileIntent::SaveInPlace {
+        seq: rot_seq,
+        doc_gen: rot_gen,
+        snapshot_hash: rot_hash,
+        ..
+    }) = rect_state.take_web_intent()
+    else {
+        panic!("expected SaveInPlace");
+    };
+    rect_state.apply_transform(ImageTransform::Rotate90Cw);
+    assert_eq!(
+        (rect_state.canvas.width(), rect_state.canvas.height()),
+        (2, 4)
+    );
+    rect_state.finish_external_save_checked(rot_seq, rot_gen, rot_hash, "rot.png", Ok(()));
+    assert!(rect_state.canvas.is_dirty());
+
+    // 3. Overlapping Save A and Save B (with dropped PNG attached to B): completing A first must
+    //    NOT clear B's pending_after_save / pending_dropped_file, and completing B opens the drop.
+    let dropped_png = Canvas::new(5, 5, Color::GREEN)
+        .unwrap()
+        .to_png_bytes()
+        .unwrap();
+    let mut overlap = dirty_state();
+    overlap.queue_web_save(true, true);
+    let Some(WebFileIntent::SaveInPlace {
+        seq: seq_a,
+        doc_gen: gen_a,
+        snapshot_hash: hash_a,
+        ..
+    }) = overlap.take_web_intent()
+    else {
+        panic!("expected Save A");
+    };
+
+    overlap.set_primary_color(Color::RED);
+    overlap.begin_stroke(Point::new(2, 2), PointerButton::Primary);
+    overlap.end_stroke();
+    overlap.request_open_dropped_png("dropped.png".to_owned(), dropped_png);
+    overlap.confirm_unsaved_save_web(true, true);
+    let Some(WebFileIntent::SaveInPlace {
+        seq: seq_b,
+        doc_gen: gen_b,
+        snapshot_hash: hash_b,
+        ..
+    }) = overlap.take_web_intent()
+    else {
+        panic!("expected Save B");
+    };
+    assert!(seq_b > seq_a);
+
+    // Save A cancellation or completion arriving late -> ignored, B's continuation remains intact.
+    overlap.cancel_external_save_op(seq_a);
+    assert_eq!(overlap.pending_after_save, Some(PendingAction::OpenDropped));
+    overlap.finish_external_save_checked(seq_a, gen_a, hash_a, "old.png", Ok(()));
+    assert!(overlap.canvas.is_dirty());
+    assert_eq!(overlap.pending_after_save, Some(PendingAction::OpenDropped));
+    assert!(overlap.pending_dropped_file.is_some());
+
+    // Save B completes -> opens dropped 5x5 PNG.
+    overlap.finish_external_save_checked(seq_b, gen_b, hash_b, "new.png", Ok(()));
+    assert_eq!((overlap.canvas.width(), overlap.canvas.height()), (5, 5));
+    assert!(!overlap.canvas.is_dirty());
+    assert_eq!(overlap.pending_after_save, None);
+}
+
+#[test]
+fn web_io_inline_js_exercises_fallback_abort_security_and_blocked_contexts() {
+    let src = include_str!("../../web_io.rs");
+    let start = src
+        .find("inline_js = r#\"")
+        .map(|i| i + "inline_js = r#\"".len())
+        .expect("inline_js start");
+    let end = src[start..].find("\"#)]").expect("inline_js end") + start;
+    let js_code = &src[start..end];
+
+    // Verify key contracts in the production inline JS source.
+    assert!(js_code.contains("function normalizePngFilename(filename)"));
+    assert!(js_code.contains("base.toLowerCase() === \".png\""));
+    assert!(js_code.contains("function isDownloadBlockedContext()"));
+    assert!(!js_code.contains("pickerErr && pickerErr.name === \"SecurityError\""));
+
+    // When Node.js is available (host environment), execute the production JS directly.
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let harness = format!(
+            r#"
+{js_code}
+let downloads = [];
+let blocked = false;
+globalThis.URL = {{ createObjectURL: () => "blob:1", revokeObjectURL: () => {{}} }};
+globalThis.Blob = class {{ constructor(p) {{ this.p = p; }} }};
+globalThis.HTMLAnchorElement = class {{}};
+globalThis.HTMLAnchorElement.prototype.download = "";
+globalThis.document = {{
+  body: {{
+    appendChild() {{}},
+    removeChild() {{}},
+  }},
+  createElement: () => ({{
+    style: {{}},
+    click() {{ downloads.push(this.download); }},
+    parentNode: globalThis.document.body,
+  }}),
+}};
+globalThis.window = {{ frameElement: null }};
+
+// 1. Absent picker -> <a download> fallback
+let r1 = await pick_save_png("art", [1, 2, 3]);
+if (r1.kind !== 0 || r1.name !== "art.png" || downloads[0] !== "art.png") throw new Error("absent picker failed");
+
+// 2. SecurityError from picker in download-permitted context -> fallback succeeds
+globalThis.window.showSaveFilePicker = async () => {{ const e = new Error("sec"); e.name = "SecurityError"; throw e; }};
+let r2 = await pick_save_png("cross", [1, 2, 3]);
+if (r2.kind !== 0 || r2.name !== "cross.png" || downloads[1] !== "cross.png") throw new Error("SecurityError fallback failed");
+
+// 3. Picker returns handle "chosen.png", write throws NotAllowedError -> fallback uses "chosen.png"
+globalThis.window.showSaveFilePicker = async () => ({{
+  name: "chosen.png",
+  async createWritable() {{ const e = new Error("denied"); e.name = "NotAllowedError"; throw e; }},
+}});
+let r3 = await pick_save_png("old.png", [1, 2, 3]);
+if (r3.kind !== 0 || r3.name !== "chosen.png" || downloads[2] !== "chosen.png") throw new Error("chosen.png fallback failed");
+
+// 4. AbortError -> cancelled without download
+globalThis.window.showSaveFilePicker = async () => {{ const e = new Error("abort"); e.name = "AbortError"; throw e; }};
+let r4 = await pick_save_png("cancel.png", [1, 2, 3]);
+if (r4.kind !== 1 || downloads.length !== 3) throw new Error("AbortError failed");
+
+// 5. Sandboxed iframe without allow-downloads -> blocked (kind 2), zero downloads
+globalThis.window.frameElement = {{ getAttribute: () => "allow-scripts" }};
+globalThis.window.showSaveFilePicker = undefined;
+let r5 = await pick_save_png("blocked.png", [1, 2, 3]);
+if (r5.kind !== 2 || downloads.length !== 3) throw new Error("blocked context failed");
+
+// 6. Bare ".png" normalizes to "untitled.png"
+globalThis.window.frameElement = null;
+let r6 = await pick_save_png(".png", [1, 2, 3]);
+if (r6.kind !== 0 || r6.name !== "untitled.png" || downloads[3] !== "untitled.png") throw new Error(".png norm failed");
+"#
+        );
+        let out = std::process::Command::new("node")
+            .args(["--input-type=module", "-e", &harness])
+            .output()
+            .expect("run node");
+        assert!(
+            out.status.success(),
+            "node JS harness failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
