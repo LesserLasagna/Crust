@@ -719,3 +719,80 @@ fn api_stroke_that_never_reaches_the_canvas_records_no_history() {
     assert_eq!(stroke(&mut state, entering), 200);
     assert_eq!((state.history.undo_len(), state.history.redo_len()), (1, 0));
 }
+
+#[cfg(unix)]
+mod session_dir_privacy {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::{ApiConfig, ApiServerHandle, temp_dir};
+
+    #[test]
+    fn server_start_refuses_symlinked_session_directory() {
+        let base = temp_dir("symlink-session");
+        let real_dir = base.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let link_dir = base.join("crust");
+        symlink(&real_dir, &link_dir).unwrap();
+
+        let res = ApiServerHandle::start(ApiConfig {
+            session_path: Some(link_dir.join("session.json")),
+            write_session_file: true,
+            repaint_waker: None,
+        });
+        assert!(
+            res.is_err(),
+            "expected server start to refuse symlinked directory"
+        );
+        assert!(!real_dir.join("session.json").exists());
+        assert_eq!(
+            fs::symlink_metadata(&real_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn server_start_restricts_plain_session_directory_to_0700() {
+        let base = temp_dir("plain-session");
+        let session_dir = base.join("crust");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let session_path = session_dir.join("session.json");
+
+        let (server, _bridge) = ApiServerHandle::start(ApiConfig {
+            session_path: Some(session_path.clone()),
+            write_session_file: true,
+            repaint_waker: None,
+        })
+        .unwrap();
+
+        assert_eq!(
+            fs::symlink_metadata(&session_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(&session_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        drop(server);
+        assert!(!session_path.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+}
