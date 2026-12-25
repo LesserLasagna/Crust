@@ -56,6 +56,8 @@ sys.path.insert(0, """ + repr(str(Path(__file__).resolve().parent)) + """)
 import fake_broker_docker as fb
 root = pathlib.Path(__file__).parent
 args = sys.argv[1:]
+if args[:2] == ['--context', 'default']:
+    args = args[2:]
 mode = (root/'mode').read_text() if (root/'mode').exists() else 'valid'
 if '--entrypoint' in args and args[args.index('--entrypoint')+1] == '/opt/droid':
     with (root/'probe-labels').open('a') as stream:
