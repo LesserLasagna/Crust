@@ -363,6 +363,7 @@ fn resized_back_and_forth(paint: bool) -> PaintAppState {
 fn interrupted_jump_that_stops_at_the_outgoing_size_highlights_only_the_difference() {
     // The 1x1 target is evicted on the way; the jump stops at the painted 6x1 state.
     let mut state = resized_back_and_forth(true);
+    assert_eq!(state.history.jump_outgoing_index(&state.canvas, 0), None);
     assert_eq!(state.history.cursor(), 4);
     assert!(!state.jump_to_history_state(0));
     assert_eq!(state.canvas.width(), 6);
@@ -371,6 +372,7 @@ fn interrupted_jump_that_stops_at_the_outgoing_size_highlights_only_the_differen
 
     // Stopping on pixels identical to the outgoing canvas highlights nothing.
     let mut state = resized_back_and_forth(false);
+    assert_eq!(state.history.jump_outgoing_index(&state.canvas, 0), None);
     let outgoing = state.canvas.clone();
     assert!(!state.jump_to_history_state(0));
     assert!(
@@ -380,6 +382,64 @@ fn interrupted_jump_that_stops_at_the_outgoing_size_highlights_only_the_differen
     );
     assert_eq!(state.canvas, outgoing);
     assert_eq!(state.history_flash_at(0.0), None);
+}
+
+#[test]
+fn non_evicting_jump_diffs_without_cloning_and_highlights_expected_bounds() {
+    let mut state = small_state(8, 8);
+    stroke(&mut state, Tool::Pencil, Point::new(1, 2), Point::new(1, 2));
+    stroke(&mut state, Tool::Pencil, Point::new(5, 6), Point::new(5, 6));
+    assert_eq!(state.history.jump_outgoing_index(&state.canvas, 0), Some(2));
+
+    assert!(state.jump_to_history_state(0));
+    assert_eq!(state.history_flash_at(0.0).map(|f| f.0), Some((1, 2, 5, 5)));
+    assert_eq!(state.history.jump_outgoing_index(&state.canvas, 2), Some(0));
+    assert!(state.jump_to_history_state(2));
+    assert_eq!(state.history_flash_at(0.0).map(|f| f.0), Some((1, 2, 5, 5)));
+
+    // Same invariant holds across a resize when total bytes stay within budget.
+    state
+        .history
+        .push_labeled(&state.canvas.clone(), "Resize Canvas");
+    state.canvas.resize(4, 4, Color::WHITE).unwrap();
+    assert_eq!(state.history.jump_outgoing_index(&state.canvas, 2), Some(3));
+    assert!(state.jump_to_history_state(2));
+    assert_eq!(state.history_flash_at(0.0).map(|f| f.0), Some((0, 0, 8, 8)));
+
+    // Byte-saturated same-size history also avoids cloning backward and forward.
+    let mut saturated = small_state(2, 2);
+    saturated.history = crust_core::History::with_byte_budget(10, 32);
+    stroke(
+        &mut saturated,
+        Tool::Pencil,
+        Point::new(0, 0),
+        Point::new(0, 0),
+    );
+    stroke(
+        &mut saturated,
+        Tool::Pencil,
+        Point::new(1, 1),
+        Point::new(1, 1),
+    );
+    assert_eq!(saturated.history.retained_bytes(), 32);
+    assert_eq!(
+        saturated.history.jump_outgoing_index(&saturated.canvas, 0),
+        Some(2)
+    );
+    assert!(saturated.jump_to_history_state(0));
+    assert_eq!(
+        saturated.history_flash_at(0.0).map(|f| f.0),
+        Some((0, 0, 2, 2))
+    );
+    assert_eq!(
+        saturated.history.jump_outgoing_index(&saturated.canvas, 2),
+        Some(0)
+    );
+    assert!(saturated.jump_to_history_state(2));
+    assert_eq!(
+        saturated.history_flash_at(0.0).map(|f| f.0),
+        Some((0, 0, 2, 2))
+    );
 }
 
 #[test]

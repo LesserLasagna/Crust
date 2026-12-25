@@ -69,14 +69,15 @@ fn omni_index_covers_every_tool_file_edit_view_transform_and_settings_command() 
                 .all(|other| other.command != entry.command && other.title() != entry.title())
         );
         if matches!(entry.command, OmniCommand::Shortcut(_)) {
-            assert!(!entry.hint.is_empty(), "{} has no hint", entry.label);
+            assert!(!entry.hint().is_empty(), "{} has no hint", entry.label);
         }
     }
     assert_eq!(
         COMMANDS
             .iter()
             .find(|e| e.label == "Settings...")
-            .map(|e| e.hint),
+            .map(super::super::commands::CommandEntry::hint)
+            .as_deref(),
         Some("Ctrl+,")
     );
 }

@@ -161,11 +161,14 @@ impl PaintAppState {
             return false;
         };
         let size = (self.canvas.width(), self.canvas.height());
-        // The outgoing pixels are kept even when the target has other dimensions:
-        // an interrupted jump can stop at a state of the outgoing size.
-        let before = self
+        let outgoing_after = self
             .preferences
             .history_transition_effects
+            .then(|| self.history.jump_outgoing_index(&self.canvas, target))
+            .flatten();
+        // Only clone the outgoing canvas when the jump can evict it; otherwise
+        // diff against its retained post-trimming snapshot directly.
+        let before = (self.preferences.history_transition_effects && outgoing_after.is_none())
             .then(|| self.canvas.clone());
         let revision = self.history.revision();
         let reached = self.history.jump_to(&mut self.canvas, target);
@@ -173,13 +176,16 @@ impl PaintAppState {
             return false;
         }
         let restored = (self.canvas.width(), self.canvas.height());
-        let bounds = before.and_then(|previous| {
-            if restored == size {
-                self.canvas.diff_bounds(&previous)
-            } else {
-                Some((0, 0, restored.0, restored.1))
+        let bounds = match before {
+            Some(previous) => {
+                if restored == size {
+                    self.canvas.diff_bounds(&previous)
+                } else {
+                    Some((0, 0, restored.0, restored.1))
+                }
             }
-        });
+            None => self.history_move_bounds(size, outgoing_after),
+        };
         self.finish_history_move(bounds);
         let title = self.history_state_title(self.history.cursor());
         self.status_message = if reached {
