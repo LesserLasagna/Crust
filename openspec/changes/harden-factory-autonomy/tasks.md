@@ -167,6 +167,66 @@
   at `1764a32` with `finding.severity` / alias validation, `securityReviewedBase`
   enforcement in `completed_review` and `scripts/patch-droid-retarget`, and
   green `verify-droid-retarget` (2,583 upstream Bun tests) and `just gate`.
+- Task 9.4 authorized live acceptance (disposable work item
+  [#179](https://github.com/LesserLasagna/Crust/issues/179) / `WI-032`,
+  tracking [#79](https://github.com/LesserLasagna/Crust/issues/79)):
+  - Primary run
+    [51802259320](https://github.com/LesserLasagna/Crust/actions/runs/51802259320):
+    - Authorization (`board-intake` job
+      [160147957638](https://github.com/LesserLasagna/Crust/actions/runs/51802259320/job/160147957638)):
+      8s (`14:49:16Z`–`14:49:24Z`; authorize step 3s).
+    - Actual admission (`scripts/feature-pipeline start`) ran inside the
+      autonomous controller linked below; its individual timing is unavailable.
+    - Online readiness & brokered worker isolation (`droid-pipeline` job
+      [160148100013](https://github.com/LesserLasagna/Crust/actions/runs/51802259320/job/160148100013)):
+      16s (`14:50:12Z`–`14:50:28Z`), `ready=true` (20/20 required checks
+      passed; 2 non-required `not-run`: `key-validity`, `end-to-end-delivery`).
+    - Autonomous controller (`Run autonomous Droid feature pipeline`, job
+      [160148100013](https://github.com/LesserLasagna/Crust/actions/runs/51802259320/job/160148100013)):
+      `3480.0s` elapsed (`14:50:31Z`–`15:48:36Z`, stopped at the 58-minute
+      total execution deadline): `triage` `99.8s`, `spec` `266.3s`, `implement`
+      `207.9s` (commit `926b4e6`); exact-head `gate`, independent `score`
+      (approving `926b4e6` and handoff archive commit `0014d4bc`), `handoff`
+      (pushing `0014d4bc` and publishing
+      [PR #197](https://github.com/LesserLasagna/Crust/pull/197)), and local
+      `main`-refresh (`7264efa4`, `main_refresh=1`, stopped before push) ran
+      within the remaining `2906.0s` (individual timings for `gate`, `score`,
+      and `handoff` are unavailable because `scripts/factorylib/controller.py`
+      only records `stage_seconds` for worker stages).
+  - Hosted [PR #197](https://github.com/LesserLasagna/Crust/pull/197) checks on
+    `0014d4bc`:
+    - `gate`: `5m49s`
+      ([job 160167472010](https://github.com/LesserLasagna/Crust/actions/runs/51808395307/job/160167472010))
+    - `droid-review` (current-head code/security review): `6m22s`
+      ([job 160167471306](https://github.com/LesserLasagna/Crust/actions/runs/51808395111/job/160167471306),
+      [summary comment](https://github.com/LesserLasagna/Crust/pull/197#issuecomment-8070118343),
+      2 P2 findings: bare cleanup guidance bypassing exact-name readiness
+      remediation, overstated label-audit claim in archived `design.md`)
+    - `analyze` / `CodeQL`: `5m45s`
+      ([job 160167471221](https://github.com/LesserLasagna/Crust/actions/runs/51808395234/job/160167471221))
+      / `2s`
+      ([check 160169838143](https://github.com/LesserLasagna/Crust/runs/160169838143))
+    - `test-pipeline`: `11m49s`
+      ([job 160167471546](https://github.com/LesserLasagna/Crust/actions/runs/51808395132/job/160167471546));
+      `verify-droid-retarget`: `2m52s`
+      ([job 160167471903](https://github.com/LesserLasagna/Crust/actions/runs/51808395132/job/160167471903))
+  - Three same-issue resumes each re-ran the full gate and both scorers on
+    `0014d4bc` (per-stage timings unavailable; `stage_seconds` empty) and
+    blocked on `"code-quality, spec-conformance requires revision"` because
+    handoff-stage resume revalidates quality without a revision path
+    ([#201](https://github.com/LesserLasagna/Crust/issues/201)):
+    - [51809775499](https://github.com/LesserLasagna/Crust/actions/runs/51809775499)
+      (controller `553.5s`, job `10m34s`)
+    - [51812579506](https://github.com/LesserLasagna/Crust/actions/runs/51812579506)
+      (controller `703.7s`, job `13m13s`)
+    - [51814770058](https://github.com/LesserLasagna/Crust/actions/runs/51814770058)
+      (controller `771.5s`, job `14m18s`)
+  - Not run: protected implementation merge, metadata merge, main readback,
+    issue closure, and cleanup. Issue
+    [#179](https://github.com/LesserLasagna/Crust/issues/179) remains open at
+    `stage:handoff` with
+    [PR #197](https://github.com/LesserLasagna/Crust/pull/197) open; task 9.4
+    stays incomplete (`[ ]`).
 
 ## 12. Atomic merge destination (#85)
 
