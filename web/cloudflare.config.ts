@@ -7,7 +7,7 @@ export default ({ mode = "production" }: { mode?: string } = {}) => {
     worker: {
       name: isStaging ? "crust-web-staging" : "crust-web",
       compatibilityDate: "2026-12-17",
-      domains: [isStaging ? "crust.lesserlasagna.com" : "crust.run"],
+      domains: [isStaging ? "staging.crust.run" : "crust.run"],
       observability: {
         enabled: true,
         logs: {

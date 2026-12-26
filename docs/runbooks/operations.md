@@ -286,7 +286,7 @@ Each published release containing `crust-web-wasm.tar.gz` promotes through
 (mode-aware Workers Static Assets with `web/_headers`):
 
 1. **`deploy-staging`:** deploys `crust-web-staging` to
-   **`https://crust.lesserlasagna.com`** (`cf deploy --mode staging`), verifies
+   **`https://staging.crust.run`** (`cf deploy --mode staging`), verifies
    the authoritative commit SHA, HTTPS redirects, strict security headers,
    `application/wasm`, and `/version.json`, and captures the archive SHA-256
    digest, per-asset SHA-256 digests, plus resolved staging URL for promotion.
@@ -305,8 +305,10 @@ Each published release containing `crust-web-wasm.tar.gz` promotes through
 
 - **Required GitHub Actions secret:** `CLOUDFLARE_API_TOKEN` with `Workers
   Scripts: Edit`, `Account Settings: Read`, plus `Workers Routes: Edit`,
-  `Zone: Read`, and `DNS: Edit` on both the `lesserlasagna.com` and `crust.run`
-  zones.
+  `Zone: Read`, and `DNS: Edit` on the `crust.run` zone (staging lives on
+  `staging.crust.run` with Bot Fight Mode and JavaScript Detections disabled so
+  CI runners are not challenged and zero inline scripts are injected into
+  `index.html`).
 - **Optional GitHub Actions secret:** `CLOUDFLARE_ACCOUNT_ID` (must never be
   set without `CLOUDFLARE_API_TOKEN`).
 - Automatic `release` triggers pass `--allow-unconfigured` so releases before the
@@ -337,7 +339,7 @@ Each published release containing `crust-web-wasm.tar.gz` promotes through
 
 #### Transport security and zero-knowledge privacy
 
-- **Cloudflare TLS settings (`lesserlasagna.com` zone):** keep SSL/TLS mode on
+- **Cloudflare TLS settings (`crust.run` zone):** keep SSL/TLS mode on
   **Full (strict)** with **Always Use HTTPS**, **Minimum TLS Version: 1.2**
   (TLS 1.3 enabled), and **Automatic HTTPS Rewrites** enabled on the zone.
 - **Hardened response headers (`web/_headers`):** sets
