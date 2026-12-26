@@ -325,15 +325,14 @@ Each published release containing `crust-web-wasm.tar.gz` promotes through
   `target=prod` with an **explicit** known-good release `tag` for emergency
   production rollback (blank `tag` is rejected on `target=prod`, and
   `allow_legacy_manifest=true` is restricted to `target=prod` so E2E promotion
-  cannot be bypassed). During initial cutover from a single-Worker deployment,
-  first check `gh release list` for any pre-cutover draft releases and delete
-  them (or never publish them via GitHub's `Publish` action, which runs the
-  historical workflow from the pre-cutover tag and can bypass staging —
-  recreate from a post-cutover tag or promote via `workflow_dispatch` on
-  `main`). Then run `target=prod` once with the currently live `crust.run` tag
-  to detach `crust.lesserlasagna.com` from `crust-web` before
-  `crust-web-staging` attaches it (avoiding Cloudflare custom domain HTTP `409`
-  / error `100116`). You can
+  cannot be bypassed). Before publishing any pre-cutover draft releases, check
+  `gh release list` and delete them (or never publish them via GitHub's
+  `Publish` action, which runs the historical workflow from the pre-cutover tag
+  and can bypass staging — recreate from a post-cutover tag or promote via
+  `workflow_dispatch` on `main`). No direct `target=prod` deploy is required to
+  attach `staging.crust.run` on `crust-web-staging` (any legacy
+  `crust.lesserlasagna.com` custom domain can be removed separately in the
+  Cloudflare dashboard if desired). You can
   also inspect/roll back versions inside `web/` via
   `cf workers deployments list` (`cf cli search "rollback worker"`).
 
