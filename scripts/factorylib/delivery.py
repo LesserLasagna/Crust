@@ -10,7 +10,7 @@ import tempfile
 import uuid
 
 from .forge import completed_review
-from .quality import SECRETS, remove_owned_containers
+from .quality import RevisionNeeded, SECRETS, remove_owned_containers
 from .forge import Forge
 from .protection import (approval_requirements, classic_protection_selection,
                          main_classic_rules, required_checks, validated_connection)
@@ -199,9 +199,58 @@ class Delivery:
         if marker not in (pr.get("body") or ""):
             raise ValueError("merged implementation PR is missing its factory delivery marker")
 
-    def quality(self):
-        self.c.quality().gate()
-        self.c.quality().score(self.issue)
+    def verify_work_item_status(self, *, require_handoff_status=True):
+        work = self.c.checkout / self.work
+        if not work.is_file() or work.is_symlink():
+            raise ValueError("delivery requires the assigned work-item file")
+        body = work.read_text()
+        exact_work_item(body, self.c.issue_number, self.c.state["branch"])
+        statuses = re.findall(r"^- \*\*Status\*\*: `([^`]+)`$", body, re.M)
+        allowed = ("handoff",) if require_handoff_status else ("triage", "spec", "implement", "score", "handoff")
+        if len(statuses) != 1 or statuses[0] not in allowed:
+            raise ValueError("handoff revision must keep work-item status nonterminal")
+
+    def verify_handoff_invariants(self, *, require_handoff_status=True):
+        change = self.c.checkout / "openspec/changes" / self.c.state["slug"]
+        if change.exists():
+            raise ValueError("handoff revision cannot recreate an active change directory")
+        archives = list((self.c.checkout / "openspec/changes/archive").glob(f"*-{self.c.state['slug']}"))
+        if len(archives) != 1 or not (archives[0] / "proposal.md").is_file():
+            raise ValueError("delivery requires one archived specification for this issue")
+        self.verify_work_item_status(require_handoff_status=require_handoff_status)
+        self.strict()
+
+    def revise_implementation(self, revision):
+        c = self.c
+        if c.state["attempts"]["revision"] >= c.policy["revision_attempts"]:
+            raise ValueError("revision budget exhausted; resume this issue after resolving findings") from None
+        c.state["attempts"]["revision"] += 1
+        c.state["reason"] = "Independent scorers require a bounded revision"
+        c.save()
+        c.publish()
+        feedback = c.revision_feedback(revision.findings, handoff=True)
+        c.adopt(c.worker(self.issue, "implement", feedback=feedback))
+        self.verify_handoff_invariants(require_handoff_status=True)
+        c.commit(f"fix(factory): revise issue-{c.issue_number}")
+
+    def quality(self, branch=None, kind=None):
+        allow_revision = kind == "implementation" and branch == self.c.state["branch"]
+        revised = False
+        while True:
+            self.c.quality().gate()
+            if revised:
+                self.push(branch, kind="implementation")
+            try:
+                self.c.quality().score(self.issue)
+                break
+            except RevisionNeeded as revision:
+                if not allow_revision:
+                    raise
+                self.revise_implementation(revision)
+                revised = True
+        if revised:
+            self.c.state["reason"] = "Both independent current-head scorer records approve"
+            self.c.save()
         self.c.quality().handoff()
 
     def push(self, branch, kind=None):
@@ -391,7 +440,7 @@ class Delivery:
         c.state["head"] = c.git("rev-parse", "HEAD")
         c.state["evidence"] = []
         c.save()
-        self.quality()
+        self.quality(branch=branch, kind=kind)
         self.push(branch, kind=kind)
         return True
 
@@ -609,7 +658,7 @@ class Delivery:
                 c.state["head"] = c.git("rev-parse", "HEAD")
                 c.state["evidence"] = []
             self.prepare_implementation(adopting=bool(existing))
-            self.quality()
+            self.quality(branch=branch, kind="implementation")
             self.push(branch, kind="implementation")
             implementation = self.merge(branch, self.ensure_pr(branch, "implementation"),
                                         "delivery_pr", "implementation")
@@ -638,7 +687,7 @@ class Delivery:
                     raise ValueError("metadata finalization changed files outside the assigned work-item")
                 self.strict()
                 c.commit(f"docs(factory): finalize issue-{c.issue_number}")
-            self.quality()
+            self.quality(branch=metadata_branch, kind="metadata")
             self.push(metadata_branch, kind="metadata")
             metadata = self.merge(metadata_branch, self.ensure_pr(metadata_branch, "metadata"),
                                   "metadata_pr", "metadata")

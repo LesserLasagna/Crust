@@ -246,13 +246,18 @@ if mode == 'new-dependency':
     (tree/'.factory/triage.json').unlink()
     (tree/'Cargo.toml').write_text('[package]\\nname="fixture"\\nversion="0.1.0"\\n[dependencies]\\nunapproved="1"\\n')
     result['files'] = ['Cargo.toml']
-if mode == 'implement-valid' or mode == 'revision-loop' and context['stage'] == 'implement':
+if mode == 'implement-valid' or mode in ('revision-loop', 'revise-until-marker') and context['stage'] == 'implement':
     (tree/'.factory/triage.json').unlink()
     (tree/'README.md').write_text(
-        (tree/'README.md').read_text()+'Revision implemented.\\n' if mode == 'revision-loop'
+        (tree/'README.md').read_text()+'Revision implemented.\\n' if mode in ('revision-loop', 'revise-until-marker')
         else 'Feature implemented.\\n')
     (tree/'README.md').chmod(0o755)
     result['files'] = ['README.md']
+if mode == 'revise-corrupt-status' and context['stage'] == 'implement':
+    (tree/'.factory/triage.json').unlink()
+    wi = 'factory/work-items/WI-1001-issue-1001.md'
+    (tree/wi).write_text((tree/wi).read_text().replace('- **Status**: `handoff`', '- **Status**: `done`'))
+    result['files'] = [wi]
 if mode == 'git-config':
     helper = root/'host-helper'
     helper.write_text('#!/bin/sh\\ntouch "$(dirname "$0")/host-helper-ran"\\n')
@@ -288,7 +293,15 @@ if context['stage'] == 'score':
     del result['files']
     result.update(scorer=context['scorer'], score=0.8)
     if mode.startswith('score='): result['score'] = float(mode.split('=',1)[1])
-    if mode in ('scorer-revise','revision-loop'): result['verdict'] = 'revise'
+    if mode in ('scorer-revise','revision-loop','revise-corrupt-status'): result['verdict'] = 'revise'
+    if mode == 'revise-until-marker' and 'Revision implemented.' not in (tree/'README.md').read_text():
+        result['verdict'] = 'revise'
+        result['findings'] = ['Resolve handoff finding on README.md.']
+    if mode == 'metadata-scorer-revise':
+        wi = tree/'factory/work-items/WI-1001-issue-1001.md'
+        if wi.is_file() and '- **Status**: `done`' in wi.read_text():
+            result['verdict'] = 'revise'
+            result['findings'] = ['Metadata scorer rejected.']
     if mode == 'scorer-finding': result['findings'] = ['Unresolved finding.']
     if mode == 'raw-issue': result['evidence'] = [context['issue_payload']['body']]
 if mode == 'oversize-evidence':

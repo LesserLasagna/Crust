@@ -1383,6 +1383,80 @@ os.execv(real,[real,*args])
         self.assertTrue(any(call == ["rm", "--force", "0123456789ab"] for call in recorded),
                         f"expected owned container cleanup in {recorded}")
 
+    def revises_and_delivers_when_handoff_resume_scorers_request_revision(self):
+        # Publish an existing open handoff PR first, then resume with a scorer rejection on that head.
+        (self.directory / "deny-atomic-push").touch()
+        first = self.controller()
+        self.assertNotEqual(first.returncode, 0)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["OPEN"])
+        (self.directory / "deny-atomic-push").unlink()
+        (self.directory / "mode").write_text("revise-until-marker")
+        resumed = self.controller(timeout=60)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 1)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        impl_calls = [call for call in calls if call["context"]["stage"] == "implement"]
+        self.assertEqual(len(impl_calls), 1)
+        self.assertIn("Resolve handoff finding on README.md.", impl_calls[0]["context"]["feedback"])
+        self.assertIn("openspec/changes/archive/", impl_calls[0]["context"]["feedback"])
+
+    def exhausts_persisted_revision_budget_during_handoff_resume_without_extra_launches(self):
+        (self.directory / "mode").write_text("revision-loop")
+        first = self.controller(timeout=60)
+        self.assertNotEqual(first.returncode, 0)
+        self.assertIn("revision budget exhausted", first.stderr)
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 3)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 3)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertFalse(state["closed"])
+        self.assertEqual(state["prs"], [])
+        second = self.controller(timeout=60)
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn("revision budget exhausted", second.stderr)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 3)
+
+    def revises_during_partial_handoff_transition_recovery(self):
+        (self.directory / "mode").write_text("revise-until-marker")
+        self.partial_transition("score", "handoff")
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 1)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        impl_calls = [call for call in calls if call["context"]["stage"] == "implement"]
+        self.assertEqual(len(impl_calls), 1)
+        self.assertIn("Resolve handoff finding on README.md.", impl_calls[0]["context"]["feedback"])
+
+    def does_not_launch_implementation_worker_when_metadata_scorers_request_revision(self):
+        (self.directory / "mode").write_text("metadata-scorer-revise")
+        result = self.controller(timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("requires revision", result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED"])
+        self.assertFalse(state["closed"])
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 0)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 0)
+
+    def rejects_handoff_revision_that_corrupts_work_item_status_before_commit(self):
+        (self.directory / "mode").write_text("revise-corrupt-status")
+        result = self.controller(timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("nonterminal", result.stderr)
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 1)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertFalse(state["closed"])
+        self.assertEqual(state["prs"], [])
+
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryDeliveryTests(name) for name in
@@ -1433,4 +1507,9 @@ def load_tests(loader, tests, pattern):
                               "recovers_squash_merged_pr_when_implementation_branch_was_deleted",
                               "rejects_closeout_when_another_repository_issue_fails_label_audit",
                               "requires_feature_pipeline_tests_for_unicode_factory_script_paths",
-                              "cleans_owned_validation_containers_on_sigterm_in_factory_delivery"))
+                              "cleans_owned_validation_containers_on_sigterm_in_factory_delivery",
+                              "revises_and_delivers_when_handoff_resume_scorers_request_revision",
+                              "exhausts_persisted_revision_budget_during_handoff_resume_without_extra_launches",
+                              "revises_during_partial_handoff_transition_recovery",
+                              "does_not_launch_implementation_worker_when_metadata_scorers_request_revision",
+                              "rejects_handoff_revision_that_corrupts_work_item_status_before_commit"))

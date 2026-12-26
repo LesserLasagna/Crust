@@ -295,7 +295,7 @@ class Controller:
             if stage in ("score", "handoff"):
                 self.quality().gate()
                 if stage == "handoff":
-                    self.quality().score(issue)
+                    self.score_partial_handoff(issue)
             self.pipeline("advance", "--to", stage, "--slug", slug,
                           "--reason", "Controller reverified partial remote transition")
         # Completed replay only re-verifies delivery; admission applies to open work.
@@ -495,11 +495,12 @@ class Controller:
         if len(remote) != 2 or remote[0] != self.git("rev-parse", "HEAD"):
             raise ValueError("checkpoint push readback failed; preserve this checkout")
 
-    def publish(self):
+    def publish(self, checkpoint_stage=None):
         self.permissions.clear()
         comments = self.forge.api(f"issues/{self.issue_number}/comments?per_page=100")
+        marker_stage = checkpoint_stage or self.state["stage"]
         prefix = (f"<!-- crust-factory-checkpoint:v1 issue={self.issue_number} "
-                  f"stage={self.state['stage']} slug={self.state['slug']} wi={self.state['work_item']} -->")
+                  f"stage={marker_stage} slug={self.state['slug']} wi={self.state['work_item']} -->")
         if len(comments) >= 100:
             raise ValueError("verified remote checkpoint comment is unavailable")
         matches = [comment for comment in comments
@@ -509,6 +510,7 @@ class Controller:
         comment = matches[0]
         remote = self.git("ls-remote", "--heads", "origin", f"refs/heads/{self.state['branch']}").split()
         value = dict(self.state)
+        value["stage"] = marker_stage
         # Finalization has its own PR head; the recoverable execution branch remains the implementation branch.
         # A squash merge may delete that branch, leaving the merged PR as its readback.
         value["head"] = remote[0] if remote else self.merged_delivery_head(
@@ -572,9 +574,8 @@ class Controller:
                     self.save()
                     self.publish()
                     self.advance("implement", "Independent scorers require a bounded revision")
-                    feedback = "Resolve these independent scorer findings:\n" + "\n".join(
-                        f"- {finding}" for finding in revision.findings)
-                    self.adopt(self.worker(issue, "implement", feedback=feedback[:16384]))
+                    feedback = self.revision_feedback(revision.findings)
+                    self.adopt(self.worker(issue, "implement", feedback=feedback))
                     self.commit(f"fix(factory): revise issue-{self.issue_number}")
                     self.quality().gate()
                     self.advance("score", "Controller verified the revised current-tip full gate")
@@ -582,6 +583,49 @@ class Controller:
         from .delivery import Delivery
         Delivery(self, issue).run()
         self.completed = True
+
+    def revision_feedback(self, findings, *, handoff=False):
+        header = (
+            "Resolve these independent scorer findings on the handoff branch "
+            "(the change specification is already archived under openspec/changes/archive/; "
+            "keep the archive valid and the work-item status at handoff):"
+            if handoff else "Resolve these independent scorer findings:"
+        )
+        body = header + "\n" + "\n".join(f"- {finding}" for finding in findings)
+        return body[:16384]
+
+    def score_partial_handoff(self, issue):
+        while True:
+            try:
+                self.quality().score(issue)
+                return
+            except RevisionNeeded as revision:
+                if self.state["attempts"]["revision"] >= self.policy["revision_attempts"]:
+                    raise ValueError(
+                        "revision budget exhausted; resume this issue after resolving findings"
+                    ) from None
+                self.state["attempts"]["revision"] += 1
+                self.state["reason"] = "Independent scorers require a bounded revision"
+                self.save()
+                self.push_checkpoint()
+                self.publish(checkpoint_stage="score")
+                change_dir = self.checkout / "openspec/changes" / self.state["slug"]
+                had_change = change_dir.exists()
+                feedback = self.revision_feedback(revision.findings, handoff=not had_change)
+                self.adopt(self.worker(issue, "implement", feedback=feedback))
+                from .delivery import Delivery
+                delivery = Delivery(self, issue)
+                if had_change:
+                    delivery.verify_work_item_status(require_handoff_status=False)
+                    binary = os.environ.get("FACTORY_INTAKE_BIN", str(ROOT / "scripts/factory-intake"))
+                    self.call([binary, "--tree", str(self.checkout), self.state["slug"]],
+                              cwd=self.checkout, env=self.clean_env())
+                else:
+                    delivery.verify_handoff_invariants(require_handoff_status=False)
+                self.commit(f"fix(factory): revise issue-{self.issue_number}")
+                self.quality().gate()
+                self.push_checkpoint()
+                self.publish(checkpoint_stage="score")
 
     def triage(self, issue):
         output = self.worker(issue, "triage")
