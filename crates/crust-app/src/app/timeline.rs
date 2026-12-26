@@ -85,11 +85,6 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
     } else {
         (theme::VIEWPORT, theme::BORDER_SUBTLE, theme::TEXT_SECONDARY)
     };
-    let tint = if tile.redoable {
-        egui::Color32::from_white_alpha(96)
-    } else {
-        egui::Color32::WHITE
-    };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, theme::RADIUS_FRAME, fill);
     painter.rect_stroke(
@@ -106,13 +101,17 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
         let img_rect = fit_rect(area, texture.resolution_vec2());
         let checker_uv =
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), (img_rect.size() / 8.0).to_pos2());
-        painter.image(tile.checker_id, img_rect, checker_uv, tint);
+        painter.image(tile.checker_id, img_rect, checker_uv, egui::Color32::WHITE);
         painter.image(
             texture.id(),
             img_rect,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            tint,
+            egui::Color32::WHITE,
         );
+        if tile.redoable {
+            let scrim = egui::Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), 159);
+            painter.rect_filled(img_rect, 0.0, scrim);
+        }
     }
     let galley = painter.layout(
         tile.title.to_owned(),
@@ -790,5 +789,116 @@ mod tests {
             thumb_mesh.0
         );
         out.textures_delta.clear();
+    }
+
+    fn assert_tile_scrim(
+        shapes: &[egui::epaint::ClippedShape],
+        checker_id: egui::TextureId,
+        thumb_id: egui::TextureId,
+        expected_scrim: Option<egui::Color32>,
+    ) {
+        let (thumb_idx, img_rect) = shapes
+            .iter()
+            .enumerate()
+            .find_map(|(idx, clipped)| match &clipped.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == thumb_id => {
+                    assert!(
+                        mesh.vertices
+                            .iter()
+                            .all(|v| v.color == egui::Color32::WHITE),
+                        "thumbnail mesh must use Color32::WHITE tint"
+                    );
+                    Some((idx, mesh.calc_bounds()))
+                }
+                _ => None,
+            })
+            .expect("thumbnail mesh painted");
+
+        let checker_idx = shapes
+            .iter()
+            .enumerate()
+            .find_map(|(idx, clipped)| match &clipped.shape {
+                egui::Shape::Mesh(mesh)
+                    if mesh.texture_id == checker_id && mesh.calc_bounds() == img_rect =>
+                {
+                    assert!(
+                        mesh.vertices
+                            .iter()
+                            .all(|v| v.color == egui::Color32::WHITE),
+                        "checkerboard mesh must use Color32::WHITE tint"
+                    );
+                    Some(idx)
+                }
+                _ => None,
+            })
+            .expect("checkerboard mesh painted at thumbnail bounds");
+        assert!(checker_idx < thumb_idx);
+
+        let scrim = shapes
+            .iter()
+            .enumerate()
+            .find_map(|(idx, clipped)| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.rect == img_rect && rect.fill != egui::Color32::TRANSPARENT =>
+                {
+                    Some((idx, rect.fill))
+                }
+                _ => None,
+            });
+        match expected_scrim {
+            Some(color) => {
+                let (scrim_idx, scrim_fill) = scrim.expect("expected dimming scrim over img_rect");
+                assert!(scrim_idx > thumb_idx, "scrim must paint after thumbnail");
+                assert_eq!(scrim_fill, color);
+            }
+            None => assert!(scrim.is_none(), "unexpected scrim on non-redoable tile"),
+        }
+    }
+
+    fn verify_redoable_scrim_for_background(bg: crust_core::Color, expect_transparent: bool) {
+        let ctx = egui::Context::default();
+        let size = egui::vec2(1024.0, 768.0);
+        let mut app = PaintApp::new();
+        app.state.canvas = crust_core::Canvas::new(8, 8, bg).unwrap();
+        app.state.texture_dirty = true;
+        dot(&mut app, 0);
+        assert!(app.state.undo());
+
+        let mut out = frame_sized(&ctx, &mut app, size, vec![]);
+        let checker_id = app
+            .checker_texture
+            .as_ref()
+            .expect("checker texture created")
+            .id();
+        let current_id = app
+            .timeline_thumbs
+            .current
+            .as_ref()
+            .expect("current thumb created")
+            .id();
+        let redo_id = app
+            .timeline_thumbs
+            .texture(1)
+            .expect("redoable state 1 thumb created")
+            .id();
+        let redo_img = uploaded_color_image(&out, redo_id).expect("redoable thumb uploaded");
+        let has_transparent = redo_img.pixels().iter().any(|p| p.a() == 0);
+        assert_eq!(has_transparent, expect_transparent);
+
+        let fill = crate::theme::VIEWPORT;
+        let expected = egui::Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), 159);
+        assert_tile_scrim(&out.shapes, checker_id, current_id, None);
+        assert_tile_scrim(&out.shapes, checker_id, redo_id, Some(expected));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn redoable_opaque_tile_uses_scrim_and_white_image_tints() {
+        verify_redoable_scrim_for_background(crust_core::Color::WHITE, false);
+    }
+
+    #[test]
+    fn redoable_transparent_tile_uses_scrim_and_white_image_tints() {
+        verify_redoable_scrim_for_background(crust_core::Color::TRANSPARENT, true);
     }
 }

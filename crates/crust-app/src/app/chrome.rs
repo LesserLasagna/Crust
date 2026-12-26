@@ -180,12 +180,10 @@ pub(super) fn compact_labeled_chip_button(
     a11y_label: &str,
     tooltip: &str,
 ) -> egui::Response {
-    let mode = if !enabled {
-        TileMode::Disabled
-    } else if selected == Some(true) {
-        TileMode::Selected
+    let mode = if enabled {
+        tile_mode_from_selected(selected == Some(true))
     } else {
-        TileMode::Normal
+        TileMode::Disabled
     };
     let (rect, resp, fg) = allocate_styled_tile(ui, size, mode);
     ui.painter().text(
@@ -553,7 +551,6 @@ impl PaintApp {
             let visuals = &mut ui.style_mut().visuals;
             visuals.widgets.inactive.bg_fill = theme::VIEWPORT;
             visuals.widgets.inactive.weak_bg_fill = theme::VIEWPORT;
-            visuals.slider_trailing_fill = true;
             if ui
                 .add(
                     egui::Slider::new(&mut size, MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE)
