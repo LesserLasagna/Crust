@@ -64,6 +64,7 @@ struct Tile<'a> {
     number: usize,
     title: &'static str,
     texture: Option<&'a egui::TextureHandle>,
+    checker_id: egui::TextureId,
     current: bool,
     redoable: bool,
 }
@@ -85,7 +86,7 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
         (theme::VIEWPORT, theme::BORDER_SUBTLE, theme::TEXT_SECONDARY)
     };
     let tint = if tile.redoable {
-        egui::Color32::from_white_alpha(96)
+        egui::Color32::from_gray(96)
     } else {
         egui::Color32::WHITE
     };
@@ -102,9 +103,13 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
             egui::pos2(rect.center().x, rect.min.y + 4.0 + THUMB_AREA.y / 2.0),
             THUMB_AREA,
         );
+        let thumb_rect = fit_rect(area, texture.resolution_vec2());
+        let checker_uv =
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), (thumb_rect.size() / 16.0).to_pos2());
+        painter.image(tile.checker_id, thumb_rect, checker_uv, tint);
         painter.image(
             texture.id(),
-            fit_rect(area, texture.resolution_vec2()),
+            thumb_rect,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             tint,
         );
@@ -154,7 +159,7 @@ impl PaintApp {
                 let name = format!("crust_history_{index}");
                 Some((
                     index,
-                    ctx.load_texture(name, image, egui::TextureOptions::LINEAR),
+                    ctx.load_texture(name, image, egui::TextureOptions::NEAREST),
                 ))
             })
             .collect();
@@ -182,12 +187,12 @@ impl PaintApp {
         }
         let image = thumbnail_image(self.state.committed_canvas());
         match &mut self.timeline_thumbs.current {
-            Some(handle) => handle.set(image, egui::TextureOptions::LINEAR),
+            Some(handle) => handle.set(image, egui::TextureOptions::NEAREST),
             None => {
                 self.timeline_thumbs.current = Some(ctx.load_texture(
                     "crust_history_current",
                     image,
-                    egui::TextureOptions::LINEAR,
+                    egui::TextureOptions::NEAREST,
                 ));
             }
         }
@@ -204,6 +209,7 @@ impl PaintApp {
         // The revision, not the index: at capacity a new edit keeps the same cursor index.
         let reveal = self.sync_timeline_thumbs(ui.ctx(), window.clone());
         self.sync_current_thumb(ui.ctx(), canvas_refreshed);
+        let checker_id = self.checker_texture(ui.ctx()).id();
         let cursor = self.state.history.cursor();
         let total = self.state.history.state_count();
         let enabled = self.state.modal == ActiveModal::None;
@@ -243,6 +249,7 @@ impl PaintApp {
                                                 } else {
                                                     self.timeline_thumbs.texture(index)
                                                 },
+                                                checker_id,
                                                 current: index == cursor,
                                                 redoable: index > cursor,
                                             };
@@ -668,5 +675,105 @@ mod tests {
         assert!(cached(&app).is_empty());
         assert!(app.timeline_thumbs.current.is_none());
         assert_eq!(app.timeline_thumbs.revision, None);
+    }
+
+    #[test]
+    fn timeline_thumbnails_use_nearest_filtering_and_checkerboard_backing() {
+        let ctx = egui::Context::default();
+        let size = egui::vec2(1024.0, 768.0);
+        let mut app = PaintApp::new();
+        dot(&mut app, 0);
+        let mut output = frame_sized(&ctx, &mut app, size, vec![]);
+
+        let thumb_id = app
+            .timeline_thumbs
+            .current
+            .as_ref()
+            .expect("current thumbnail exists")
+            .id();
+        let delta = output
+            .textures_delta
+            .set
+            .iter()
+            .find(|(id, _)| **id == thumb_id)
+            .expect("current thumbnail uploaded in textures_delta");
+        assert_eq!(
+            delta.1[0].options.magnification,
+            egui::TextureFilter::Nearest
+        );
+        assert_eq!(
+            delta.1[0].options.minification,
+            egui::TextureFilter::Nearest
+        );
+
+        let checker_id = app.checker_texture(&ctx).id();
+        let mut checker_meshes = Vec::new();
+        for clipped in &output.shapes {
+            if let egui::Shape::Mesh(mesh) = &clipped.shape {
+                if mesh.texture_id == checker_id {
+                    checker_meshes.push(mesh.clone());
+                }
+            } else if let egui::Shape::Vec(nested) = &clipped.shape {
+                for child in nested {
+                    if let egui::Shape::Mesh(mesh) = child
+                        && mesh.texture_id == checker_id
+                    {
+                        checker_meshes.push(mesh.clone());
+                    }
+                }
+            }
+        }
+        output.textures_delta.clear();
+        // 1 for main canvas viewport + at least 2 for Start and current timeline tiles.
+        assert!(
+            checker_meshes.len() >= 3,
+            "expected checkerboard backing on viewport and timeline tiles, got {}",
+            checker_meshes.len()
+        );
+        // Timeline checker UVs must use the same 16pt repeat scale as the viewport.
+        let small_checker = checker_meshes
+            .iter()
+            .find(|m| m.calc_bounds().width() < 100.0)
+            .expect("timeline checker mesh");
+        let bounds = small_checker.calc_bounds();
+        let max_uv = small_checker
+            .vertices
+            .iter()
+            .map(|v| v.uv.x)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (max_uv - bounds.width() / 16.0).abs() < 0.01,
+            "expected 16pt checker repeat (uv.x={}, width={})",
+            max_uv,
+            bounds.width()
+        );
+
+        // Undo so tile 1 becomes redoable; its snapshot mesh must stay opaque (alpha == 255)
+        // so the checkerboard does not bleed through opaque pixels.
+        assert!(app.state.undo());
+        let mut redo_out = frame_sized(&ctx, &mut app, size, vec![]);
+        let redo_id = app
+            .timeline_thumbs
+            .texture(1)
+            .expect("redoable tile 1 texture")
+            .id();
+        let redo_vertex_alpha = redo_out
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == redo_id => {
+                    Some(mesh.vertices[0].color)
+                }
+                egui::Shape::Vec(nested) => nested.iter().find_map(|child| match child {
+                    egui::Shape::Mesh(mesh) if mesh.texture_id == redo_id => {
+                        Some(mesh.vertices[0].color)
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .expect("redoable thumbnail mesh");
+        redo_out.textures_delta.clear();
+        assert_eq!(redo_vertex_alpha, egui::Color32::from_gray(96));
     }
 }

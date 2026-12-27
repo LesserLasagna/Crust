@@ -180,7 +180,12 @@ pub(super) fn compact_labeled_chip_button(
     a11y_label: &str,
     tooltip: &str,
 ) -> egui::Response {
-    let (rect, resp, fg) = allocate_styled_tile(ui, size, tile_mode_from_enabled(enabled));
+    let mode = if enabled {
+        tile_mode_from_selected(selected == Some(true))
+    } else {
+        TileMode::Disabled
+    };
+    let (rect, resp, fg) = allocate_styled_tile(ui, size, mode);
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -538,15 +543,19 @@ impl PaintApp {
 
     fn render_brush_section(&mut self, ui: &mut egui::Ui) {
         let size_badge = format!("{} px", self.state.style.size);
-        let label = section_header_row(ui, "BRUSH", &size_badge);
+        let label = section_header_row(ui, "STROKE", &size_badge);
         ui.add_space(3.0);
 
         let mut size = self.state.style.size;
-        if ui
-            .add(egui::Slider::new(&mut size, MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE).suffix(" px"))
-            .labelled_by(label)
-            .changed()
-        {
+        let slider_changed = ui
+            .scope(|ui| {
+                ui.visuals_mut().widgets.inactive.bg_fill = theme::VIEWPORT;
+                ui.add(egui::Slider::new(&mut size, MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE).suffix(" px"))
+                    .labelled_by(label)
+                    .changed()
+            })
+            .inner;
+        if slider_changed {
             self.state.set_brush_size(size);
         }
 
@@ -635,6 +644,8 @@ impl PaintApp {
 
         ui.add_space(4.0);
         egui::Grid::new("palette_16")
+            .num_columns(8)
+            .min_col_width(18.0)
             .spacing([2.0, 2.0])
             .show(ui, |ui| {
                 for (idx, color) in PALETTE_16.iter().copied().enumerate() {
