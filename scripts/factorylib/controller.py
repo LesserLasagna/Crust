@@ -16,7 +16,7 @@ from .evidence import load_result, validate_checkpoint, validate_result
 from .forge import Forge
 from .process import Budget, BudgetExhausted, Cancelled, run
 from .readiness import offline, Report
-from .worker import WorkerFailure, execute_worker, identity_fields, ROOT, verify_spec
+from .worker import WorkerFailure, execute_worker, ROOT, tree_work_item_identity, verify_spec
 from .quality import (Quality, RevisionNeeded, SECRETS, remove_owned_build,
                       volume_names)
 
@@ -386,21 +386,7 @@ class Controller:
         return slugs[0], items[0] if items else "-"
 
     def tree_identity(self, root, *, label):
-        line = f"- **GitHub Issue**: `#{self.issue_number}`"
-        found = []
-        for path in sorted((root / "factory/work-items").glob("WI-*.md")):
-            match = re.fullmatch(r"(WI-[0-9]+)-([a-z0-9][a-z0-9-]*)\.md", path.name)
-            if not match or path.is_symlink():
-                continue
-            issues, branches = identity_fields(path.read_text())
-            if line in issues:
-                expected_branch = f"- **Target Branch**: `feat/issue-{self.issue_number}-{match[2]}`"
-                if len(issues) != 1 or branches != [expected_branch]:
-                    raise ValueError(f"{label} work-item has an ambiguous identity; verify same-issue recovery")
-                found.append((match[2], match[1]))
-        if len(found) > 1:
-            raise ValueError(f"{label} has multiple work-items for this issue; verify same-issue recovery")
-        return found[0] if found else ("-", "-")
+        return tree_work_item_identity(root, self.issue_number, label=label)
 
     def main_identity(self):
         """A work-item already on the trusted main tree keeps its slug and identifier."""

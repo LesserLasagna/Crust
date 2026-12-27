@@ -16,7 +16,7 @@ from .forge import Forge
 from .protection import (approval_requirements, classic_protection_selection,
                          main_classic_rules, required_checks, validated_connection)
 from .process import BudgetExhausted, Cancelled, run
-from .worker import exact_work_item, ROOT
+from .worker import exact_work_item, ROOT, tree_work_item_identity
 
 
 PR_CHECKS_QUERY = (
@@ -137,8 +137,11 @@ def verify_done(tree, repository, issue, slug, execute=None):
         if failure:
             raise failure
     local = slug_work_items(Path(tree) / "factory/work-items", slug)
-    if len(local) != 1 or local[0].is_symlink() or not re.fullmatch(rf"WI-[0-9]+-{re.escape(slug)}\.md", local[0].name):
+    match = re.fullmatch(rf"(WI-[0-9]+)-{re.escape(slug)}\.md", local[0].name) if len(local) == 1 else None
+    if not match or local[0].is_symlink():
         raise ValueError("done requires one work-item with this issue identity")
+    if tree_work_item_identity(Path(tree), issue, label="main") != (slug, match[1]):
+        raise ValueError("done requires unique work-item ownership for this issue")
     body = forge.file(local[0].relative_to(tree).as_posix(), ref=main)
     if body != local[0].read_text() or body.splitlines().count("- **Status**: `done`") != 1:
         raise ValueError("done requires finalized matching work-item metadata on main")
@@ -208,6 +211,9 @@ class Delivery:
             raise ValueError("delivery requires a unique work-item identifier")
         body = work.read_text()
         exact_work_item(body, self.c.issue_number, self.c.state["branch"])
+        if tree_work_item_identity(self.c.checkout, self.c.issue_number, label="delivery") != (
+                self.c.state["slug"], self.c.state["work_item"]):
+            raise ValueError("delivery requires unique work-item ownership for this issue")
         statuses = re.findall(r"^- \*\*Status\*\*: `([^`]+)`$", body, re.M)
         if (len(statuses) != 1 or statuses[0] not in allowed
                 or re.findall(r"^- \*\*Status\*\*:", body, re.M) != ["- **Status**:"]):

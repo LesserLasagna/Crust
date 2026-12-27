@@ -1748,6 +1748,7 @@ os.execv(real,[real,*args])
         for mode, expected_error in (
             ("revise-nonnumeric-work-item", "exactly one work-item"),
             ("revise-duplicate-work-item-id", "unique work-item identifier"),
+            ("revise-duplicate-issue-work-item", "multiple work-items for this issue"),
         ):
             with self.subTest(mode=mode):
                 state = json.loads(state_path.read_text())
@@ -1825,6 +1826,18 @@ os.execv(real,[real,*args])
             raise AssertionError(f"unexpected command: {argv}")
 
         verify_done(tree, "LesserLasagna/Crust", 33, "io", execute=execute)
+
+        # A second canonical work item claiming the same issue #33 under a distinct suffix-sharing slug
+        # must be rejected by both handoff and terminal verification so recovery stays consistent.
+        duplicate_issue = work_dir / "WI-034-png-io.md"
+        duplicate_issue.write_text("- **Status**: `handoff`\n- **GitHub Issue**: `#33`\n"
+                                   "- **Target Branch**: `feat/issue-33-png-io`\n")
+        assigned.write_text(assigned_body)
+        with self.assertRaisesRegex(ValueError, "multiple work-items for this issue"):
+            delivery.verify_work_item_status()
+        assigned.write_text(done_body)
+        with self.assertRaisesRegex(ValueError, "multiple work-items for this issue"):
+            verify_done(tree, "LesserLasagna/Crust", 33, "io", execute=execute)
 
 
 def load_tests(loader, tests, pattern):

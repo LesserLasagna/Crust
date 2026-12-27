@@ -140,6 +140,25 @@ def exact_work_item(body, issue, branch):
         raise ValueError("work-item metadata does not match assigned issue and branch identity")
 
 
+def tree_work_item_identity(root, issue_number, *, label):
+    """Return the unique canonical (slug, work_item) claiming issue_number under root."""
+    line = f"- **GitHub Issue**: `#{issue_number}`"
+    found = []
+    for path in sorted((Path(root) / "factory/work-items").glob("WI-*.md")):
+        match = re.fullmatch(r"(WI-[0-9]+)-([a-z0-9][a-z0-9-]*)\.md", path.name)
+        if not match or path.is_symlink():
+            continue
+        issues, branches = identity_fields(path.read_text())
+        if line in issues:
+            expected_branch = f"- **Target Branch**: `feat/issue-{issue_number}-{match[2]}`"
+            if len(issues) != 1 or branches != [expected_branch]:
+                raise ValueError(f"{label} work-item has an ambiguous identity; verify same-issue recovery")
+            found.append((match[2], match[1]))
+    if len(found) > 1:
+        raise ValueError(f"{label} has multiple work-items for this issue; verify same-issue recovery")
+    return found[0] if found else ("-", "-")
+
+
 def verify_spec(checkout, expected, work_item):
     change = checkout / "openspec/changes" / expected["slug"]
     required = [change / name for name in ("proposal.md", "design.md", "tasks.md", ".openspec.yaml")]
