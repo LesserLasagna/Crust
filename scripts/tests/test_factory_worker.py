@@ -258,6 +258,11 @@ if mode == 'revise-corrupt-status' and context['stage'] == 'implement':
     wi = 'factory/work-items/WI-1001-issue-1001.md'
     (tree/wi).write_text((tree/wi).read_text().replace('- **Status**: `handoff`', '- **Status**: `done`'))
     result['files'] = [wi]
+if mode == 'revise-duplicate-unquoted-status' and context['stage'] == 'implement':
+    (tree/'.factory/triage.json').unlink()
+    wi = 'factory/work-items/WI-1001-issue-1001.md'
+    (tree/wi).write_text((tree/wi).read_text() + '- **Status**: done\\n')
+    result['files'] = [wi]
 if mode == 'git-config':
     helper = root/'host-helper'
     helper.write_text('#!/bin/sh\\ntouch "$(dirname "$0")/host-helper-ran"\\n')
@@ -293,7 +298,7 @@ if context['stage'] == 'score':
     del result['files']
     result.update(scorer=context['scorer'], score=0.8)
     if mode.startswith('score='): result['score'] = float(mode.split('=',1)[1])
-    if mode in ('scorer-revise','revision-loop','revise-corrupt-status'): result['verdict'] = 'revise'
+    if mode in ('scorer-revise','revision-loop','revise-corrupt-status','revise-duplicate-unquoted-status'): result['verdict'] = 'revise'
     if mode == 'revise-until-marker' and 'Revision implemented.' not in (tree/'README.md').read_text():
         result['verdict'] = 'revise'
         result['findings'] = ['Resolve handoff finding on README.md.']

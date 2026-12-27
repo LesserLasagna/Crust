@@ -40,6 +40,7 @@ class Controller:
         self.checkout = None
         self.state = None
         self.recovered = None
+        self.checkpoint_marker = None
         self.partial_stage = None
         self.completed = False
         self.authorized = False
@@ -321,7 +322,9 @@ class Controller:
         comments = self.forge.api(f"issues/{self.issue_number}/comments?per_page=100")
         if len(comments) >= 100:
             raise ValueError("checkpoint recovery exceeds bounded comment readback")
+        self.checkpoint_marker = None
         found = []
+        raw_markers = []
         pattern = (r"<!-- crust-factory-checkpoint:v1 issue=([0-9]+) stage=([a-z]+) "
                    r"slug=([a-z0-9-]+) wi=(WI-[0-9]+|-) -->")
         for comment in comments:
@@ -338,6 +341,7 @@ class Controller:
                         ("score", "implement"), ("score", "handoff"), ("handoff", "done")}:
                     raise ValueError("remote checkpoint is stale; verify same-issue recovery")
                 self.partial_stage = stage
+            raw_markers.append((match[3], match[4]))
             found.append((match[3], match[4]))
             state = re.search(r"<!-- crust-factory-state:v1 (\{[^\n]+\}) -->", comment["body"])
             if state:
@@ -347,6 +351,8 @@ class Controller:
                     found[-1] = (match[3], self.recovered["work_item"])
         if len(found) > 1:
             raise ValueError("issue has multiple trusted checkpoints")
+        if raw_markers:
+            self.checkpoint_marker = raw_markers[0]
         slug, work = found[0] if found else self.legacy_identity()
         if work == "-":
             main_slug, main_work = self.main_identity()
@@ -505,6 +511,12 @@ class Controller:
             raise ValueError("verified remote checkpoint comment is unavailable")
         matches = [comment for comment in comments
                    if comment.get("body", "").startswith(prefix) and self.trusted(comment)]
+        if not matches and checkpoint_stage and self.checkpoint_marker:
+            raw_slug, raw_wi = self.checkpoint_marker
+            raw_prefix = (f"<!-- crust-factory-checkpoint:v1 issue={self.issue_number} "
+                          f"stage={marker_stage} slug={raw_slug} wi={raw_wi} -->")
+            matches = [comment for comment in comments
+                       if comment.get("body", "").startswith(raw_prefix) and self.trusted(comment)]
         if len(matches) != 1:
             raise ValueError("verified remote checkpoint comment is unavailable")
         comment = matches[0]
@@ -522,6 +534,7 @@ class Controller:
         recovered = self.forge.api(f"issues/{self.issue_number}/comments?per_page=100")
         if not any(item.get("id") == comment["id"] and item.get("body") == body for item in recovered):
             raise ValueError("checkpoint publication readback failed; resume the same issue")
+        self.checkpoint_marker = (self.state["slug"], self.state["work_item"])
 
     def intake(self):
         verify_spec(self.checkout, self.state, self.state["work_item"])
@@ -568,10 +581,7 @@ class Controller:
                     self.quality().score(issue)
                     break
                 except RevisionNeeded as revision:
-                    if self.state["attempts"]["revision"] >= self.policy["revision_attempts"]:
-                        raise ValueError("revision budget exhausted; resume this issue after resolving findings") from None
-                    self.state["attempts"]["revision"] += 1
-                    self.save()
+                    self.consume_revision_attempt()
                     self.publish()
                     self.advance("implement", "Independent scorers require a bounded revision")
                     feedback = self.revision_feedback(revision.findings)
@@ -583,6 +593,16 @@ class Controller:
         from .delivery import Delivery
         Delivery(self, issue).run()
         self.completed = True
+
+    def consume_revision_attempt(self, *, reason=None):
+        if self.state["attempts"]["revision"] >= self.policy["revision_attempts"]:
+            raise ValueError(
+                "revision budget exhausted; resume this issue after resolving findings"
+            ) from None
+        self.state["attempts"]["revision"] += 1
+        if reason is not None:
+            self.state["reason"] = reason
+        self.save()
 
     def revision_feedback(self, findings, *, handoff=False):
         header = (
@@ -600,13 +620,7 @@ class Controller:
                 self.quality().score(issue)
                 return
             except RevisionNeeded as revision:
-                if self.state["attempts"]["revision"] >= self.policy["revision_attempts"]:
-                    raise ValueError(
-                        "revision budget exhausted; resume this issue after resolving findings"
-                    ) from None
-                self.state["attempts"]["revision"] += 1
-                self.state["reason"] = "Independent scorers require a bounded revision"
-                self.save()
+                self.consume_revision_attempt(reason="Independent scorers require a bounded revision")
                 self.push_checkpoint()
                 self.publish(checkpoint_stage="score")
                 change_dir = self.checkout / "openspec/changes" / self.state["slug"]
@@ -617,6 +631,7 @@ class Controller:
                 delivery = Delivery(self, issue)
                 if had_change:
                     delivery.verify_work_item_status(require_handoff_status=False)
+                    delivery.verify_active_change_tasks(change_dir)
                     binary = os.environ.get("FACTORY_INTAKE_BIN", str(ROOT / "scripts/factory-intake"))
                     self.call([binary, "--tree", str(self.checkout), self.state["slug"]],
                               cwd=self.checkout, env=self.clean_env())

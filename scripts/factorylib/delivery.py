@@ -169,12 +169,15 @@ class Delivery:
     def strict(self):
         self.openspec("validate", "--all", "--strict", "--no-interactive")
 
+    def verify_active_change_tasks(self, change):
+        tasks = change / "tasks.md"
+        if tasks.is_symlink() or not tasks.is_file() or re.search(r"^\s*- \[ \]", tasks.read_text(), re.M):
+            raise ValueError("implementation tasks remain incomplete; finish this change before handoff")
+
     def prepare_implementation(self, adopting=False):
         change = self.c.checkout / "openspec/changes" / self.c.state["slug"]
         if change.exists():
-            tasks = change / "tasks.md"
-            if not tasks.is_file() or re.search(r"^\s*- \[ \]", tasks.read_text(), re.M):
-                raise ValueError("implementation tasks remain incomplete; finish this change before handoff")
+            self.verify_active_change_tasks(change)
             self.openspec("archive", self.c.state["slug"], "--yes")
             if change.exists():
                 raise ValueError("OpenSpec archive postcondition failed")
@@ -187,7 +190,8 @@ class Delivery:
         statuses = re.findall(r"^- \*\*Status\*\*: `([^`]+)`$", body, re.M)
         # The previous runner marked its unmerged draft done; adoption corrects that to handoff.
         allowed = ("triage", "spec", "implement", "score", "handoff") + (("done",) if adopting else ())
-        if len(statuses) != 1 or statuses[0] not in allowed:
+        if (len(statuses) != 1 or statuses[0] not in allowed
+                or re.findall(r"^- \*\*Status\*\*:", body, re.M) != ["- **Status**:"]):
             raise ValueError("implementation work-item must remain nonterminal")
         work.write_text(re.sub(r"^- \*\*Status\*\*: `[^`]+`$", "- **Status**: `handoff`", body, flags=re.M))
         self.strict()
@@ -207,7 +211,8 @@ class Delivery:
         exact_work_item(body, self.c.issue_number, self.c.state["branch"])
         statuses = re.findall(r"^- \*\*Status\*\*: `([^`]+)`$", body, re.M)
         allowed = ("handoff",) if require_handoff_status else ("triage", "spec", "implement", "score", "handoff")
-        if len(statuses) != 1 or statuses[0] not in allowed:
+        if (len(statuses) != 1 or statuses[0] not in allowed
+                or re.findall(r"^- \*\*Status\*\*:", body, re.M) != ["- **Status**:"]):
             raise ValueError("handoff revision must keep work-item status nonterminal")
 
     def verify_handoff_invariants(self, *, require_handoff_status=True):
@@ -222,11 +227,7 @@ class Delivery:
 
     def revise_implementation(self, revision):
         c = self.c
-        if c.state["attempts"]["revision"] >= c.policy["revision_attempts"]:
-            raise ValueError("revision budget exhausted; resume this issue after resolving findings") from None
-        c.state["attempts"]["revision"] += 1
-        c.state["reason"] = "Independent scorers require a bounded revision"
-        c.save()
+        c.consume_revision_attempt(reason="Independent scorers require a bounded revision")
         c.publish()
         feedback = c.revision_feedback(revision.findings, handoff=True)
         c.adopt(c.worker(self.issue, "implement", feedback=feedback))

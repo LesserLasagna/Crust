@@ -1457,6 +1457,82 @@ os.execv(real,[real,*args])
         self.assertFalse(state["closed"])
         self.assertEqual(state["prs"], [])
 
+    def rejects_handoff_revision_that_adds_unquoted_duplicate_status_before_commit(self):
+        (self.directory / "mode").write_text("revise-duplicate-unquoted-status")
+        result = self.controller(timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("nonterminal", result.stderr)
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 1)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertFalse(state["closed"])
+        self.assertEqual(state["prs"], [])
+
+    def rejects_partial_handoff_active_change_revision_with_unchecked_tasks_before_commit(self):
+        branch = "feat/issue-1001-issue-1001"
+        self.push_branch_change(branch, "main", "openspec/changes/issue-1001/tasks.md", "- [ ] incomplete task\n")
+        before_head = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", branch], text=True, timeout=30).strip()
+        intake = self.directory / "intake"
+        intake.write_text("#!/bin/sh\nexit 0\n")
+        intake.chmod(0o755)
+        self.env["FACTORY_INTAKE_BIN"] = str(intake)
+        state_path = self.directory / "forge-state.json"
+        state = json.loads(state_path.read_text())
+        state["labels"] = [label for label in state["labels"] if not label["name"].startswith("stage:")]
+        state["labels"].append({"name": "stage:handoff"})
+        state["comments"] = [{
+            "id": 1, "user": {"login": "maintainer"}, "author_association": "OWNER",
+            "body": "<!-- crust-factory-checkpoint:v1 issue=1001 stage=score slug=issue-1001 wi=WI-1001 -->",
+        }]
+        state_path.write_text(json.dumps(state))
+        (self.directory / "mode").write_text("revise-until-marker")
+        result = self.controller(timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("incomplete", result.stderr)
+        after_head = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", branch], text=True, timeout=30).strip()
+        self.assertEqual(after_head, before_head)
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 1)
+
+    def revises_during_partial_handoff_recovery_from_legacy_work_item_marker(self):
+        branch = "feat/issue-1001-issue-1001"
+        self.push_branch_change(branch, "main", "NOTES.txt", "partial handoff fixture\n")
+        head = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", branch], text=True, timeout=30).strip()
+        base = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", "main"], text=True, timeout=30).strip()
+        structured = json.dumps({
+            "version": 1, "repository": "LesserLasagna/Crust", "issue": 1001,
+            "slug": "issue-1001", "work_item": "WI-1001", "actor": "maintainer",
+            "base": base, "head": head, "branch": branch, "stage": "score",
+            "delivery_pr": None, "metadata_pr": None,
+            "attempts": {"revision": 0, "main_refresh": 0},
+            "evidence": [], "blocker": None, "revision": 1,
+            "reason": None, "transition": None, "verified": {},
+        })
+        state_path = self.directory / "forge-state.json"
+        state = json.loads(state_path.read_text())
+        state["labels"] = [label for label in state["labels"] if not label["name"].startswith("stage:")]
+        state["labels"].append({"name": "stage:handoff"})
+        state["comments"] = [{
+            "id": 1, "user": {"login": "maintainer"}, "author_association": "OWNER",
+            "body": (
+                "<!-- crust-factory-checkpoint:v1 issue=1001 stage=score slug=issue-1001 wi=- -->\n"
+                f"<!-- crust-factory-state:v1 {structured} -->\n"
+            ),
+        }]
+        state_path.write_text(json.dumps(state))
+        (self.directory / "mode").write_text("revise-until-marker")
+        result = self.controller(timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads(state_path.read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 1)
+
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryDeliveryTests(name) for name in
@@ -1512,4 +1588,7 @@ def load_tests(loader, tests, pattern):
                               "exhausts_persisted_revision_budget_during_handoff_resume_without_extra_launches",
                               "revises_during_partial_handoff_transition_recovery",
                               "does_not_launch_implementation_worker_when_metadata_scorers_request_revision",
-                              "rejects_handoff_revision_that_corrupts_work_item_status_before_commit"))
+                              "rejects_handoff_revision_that_corrupts_work_item_status_before_commit",
+                              "rejects_handoff_revision_that_adds_unquoted_duplicate_status_before_commit",
+                              "rejects_partial_handoff_active_change_revision_with_unchecked_tasks_before_commit",
+                              "revises_during_partial_handoff_recovery_from_legacy_work_item_marker"))
