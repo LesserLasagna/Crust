@@ -28,12 +28,12 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 - THEN it holds a clean `800x600` white canvas, `Tool::Pencil`, brush size `1`, black foreground, white background, `1.0` zoom, and no active modal
 
 ### Requirement: Classic Paint Layout and Crisp Pixel Viewport
-`crust-app` SHALL present a top menu bar (`File`, `Edit`, `Image`, `View`, `Help`), a `176pt` left sidebar (tool tiles with `Pencil` for `B`, `STROKE` size slider with visible recessed rail, unclipped 8x2 `PALETTE_16`, FG/BG swatches, swap, RGB picker), bottom status bar, and nearest-neighbor `0.25x`-`16x` viewport with checkerboard backdrop.
+`crust-app` SHALL present a top menu bar (`File`, `Edit`, `Image`, `View`, `Help`), a `176pt` left sidebar (tool tiles with `Pencil` for `B`, `STROKE` size slider with visible recessed rail, unclipped 8x2 `PALETTE_16`, FG/BG swatches, swap, RGB picker), bottom status bar, and a central scrollable viewport with checkerboard backdrop and nearest-neighbor `0.25x`-`16x` zoom.
 
 #### Scenario: Left sidebar shows all 16 palette swatches, visible slider rail, and consistent Pencil/STROKE labels
 - GIVEN `PaintApp` rendered inside the `176pt` left sidebar
 - WHEN the tools, stroke-size, and palette sections are laid out
-- THEN all 16 `PALETTE_16` swatches render inside the sidebar bounds in an 8×2 grid without clipping, the stroke-size slider rail contrasts visibly against `PANEL` (`#292f44`) with a recessed `VIEWPORT` (`#131726`) track and `ACCENT_CORAL` trailing fill, and tool `B` uses `Pencil` consistently in tooltips (`Pencil (B)`) and the status bar (`Pencil`) while the size/fill section header reads `STROKE`
+- THEN all 16 `PALETTE_16` swatches render inside the sidebar bounds in an 8x2 grid without clipping, the stroke-size slider rail contrasts visibly against `PANEL` (`#292f44`) with a recessed `VIEWPORT` (`#131726`) track and `ACCENT_CORAL` trailing fill, and tool `B` uses `Pencil` consistently in the status bar and tooltip (`Pencil (B)` when shortcut hints are enabled, `Pencil` otherwise) while the size/fill section header reads `STROKE`
 
 #### Scenario: Nearest-neighbor zoom clamping and coordinate mapping
 - GIVEN a `PaintAppState` viewport
