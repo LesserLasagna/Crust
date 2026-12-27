@@ -830,8 +830,20 @@ cmd_advance() {
     printf 'replayed #%s at stage:%s\n' "$issue" "$target"
     return 0
   fi
-  [ -z "$cp_stage" ] || [ "$cp_stage" = "$current" ] ||
-    die "checkpoint stage conflicts with active labels; recover the partial transition first" 1
+  if [ -n "$cp_stage" ] && [ "$cp_stage" != "$current" ]; then
+    if [ "$target" = "blocked" ]; then
+      case "$cp_stage:$current" in
+        triage:spec | spec:implement | implement:score | score:implement | score:handoff | \
+          blocked:triage | blocked:spec | blocked:implement | blocked:score | blocked:handoff)
+          ;;
+        *)
+          die "checkpoint stage conflicts with active labels; recover the partial transition first" 1
+          ;;
+      esac
+    else
+      die "checkpoint stage conflicts with active labels; recover the partial transition first" 1
+    fi
+  fi
   [ "$current" != "done" ] || die "issue #$issue is already at terminal stage 'done'" 1
 
   if [ "$target" = "blocked" ]; then

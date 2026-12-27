@@ -1636,6 +1636,115 @@ os.execv(real,[real,*args])
         calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
         self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 0)
 
+    def resolves_branch_local_work_item_during_legacy_partial_handoff_revision_and_second_resume(self):
+        branch = "feat/issue-1001-issue-1001"
+        self.push_branch_change(branch, "main", "NOTES.txt", "branch-only work-item fixture\n")
+        # Remove the work-item from main so it exists only on the feature branch.
+        (self.tree / "factory/work-items/WI-1001-issue-1001.md").unlink()
+        subprocess.run(["git", "-C", str(self.tree), "add", "-A"], check=True, timeout=30)
+        tree = subprocess.check_output(["git", "-C", str(self.tree), "write-tree"], text=True, timeout=30).strip()
+        commit = (f"tree {tree}\nparent {self.head}\nauthor Fixture <fixture@example.test> 0 +0000\n"
+                  "committer Fixture <fixture@example.test> 0 +0000\n\nremove work item from main\n")
+        self.head = subprocess.check_output(
+            ["git", "-C", str(self.tree), "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=commit, text=True, timeout=30).strip()
+        subprocess.run(["git", "-C", str(self.tree), "update-ref", "refs/heads/main", self.head],
+                       check=True, timeout=30)
+        subprocess.run(["git", "-C", str(self.tree), "push", "-q", str(self.remote), "main"],
+                       check=True, timeout=30)
+        state_path = self.directory / "forge-state.json"
+        state = json.loads(state_path.read_text())
+        state["labels"] = [label for label in state["labels"] if not label["name"].startswith("stage:")]
+        state["labels"].append({"name": "stage:handoff"})
+        state["comments"] = [{
+            "id": 1, "user": {"login": "maintainer"}, "author_association": "OWNER",
+            "body": "<!-- crust-factory-checkpoint:v1 issue=1001 stage=score slug=issue-1001 wi=- -->",
+        }]
+        state_path.write_text(json.dumps(state))
+        (self.directory / "fail-implement-once").touch()
+        (self.directory / "mode").write_text("revise-until-marker-fail-once")
+        interrupted = self.controller(timeout=60)
+        self.assertNotEqual(interrupted.returncode, 0)
+        state = json.loads(state_path.read_text())
+        comment_body = state["comments"][0]["body"]
+        self.assertIn("wi=WI-1001 -->", comment_body)
+        self.assertIn('"work_item": "WI-1001"', comment_body)
+        self.assertNotIn('"work_item": "-"', comment_body)
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 1)
+        # Second resume must validate the persisted checkpoint and finish delivery cleanly.
+        resumed = self.controller(timeout=60)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        state = json.loads(state_path.read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 2)
+
+    def pauses_cleanly_on_quota_during_partial_handoff_revision(self):
+        branch = "feat/issue-1001-issue-1001"
+        self.push_branch_change(branch, "main", "NOTES.txt", "partial handoff quota fixture\n")
+        state_path = self.directory / "forge-state.json"
+        state = json.loads(state_path.read_text())
+        state["labels"] = [label for label in state["labels"] if not label["name"].startswith("stage:")]
+        state["labels"].append({"name": "stage:handoff"})
+        state["comments"] = [{
+            "id": 1, "user": {"login": "maintainer"}, "author_association": "OWNER",
+            "body": "<!-- crust-factory-checkpoint:v1 issue=1001 stage=score slug=issue-1001 wi=WI-1001 -->",
+        }]
+        state_path.write_text(json.dumps(state))
+        (self.directory / "mode").write_text("revise-quota-402")
+        self.env["FACTORY_NONFATAL_QUOTA"] = "1"
+        try:
+            result = self.controller(timeout=60)
+        finally:
+            self.env.pop("FACTORY_NONFATAL_QUOTA", None)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        state = json.loads(state_path.read_text())
+        labels = {label["name"] for label in state["labels"]}
+        self.assertIn("stage:blocked", labels)
+        self.assertNotIn("stage:handoff", labels)
+        self.assertFalse(state["closed"])
+        self.assertEqual(state["prs"], [])
+        comment_body = state["comments"][0]["body"]
+        self.assertIn("stage=blocked slug=issue-1001 wi=WI-1001 -->", comment_body)
+        self.assertIn('"stage": "blocked"', comment_body)
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["stage"], "blocked")
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 1)
+
+    def rejects_handoff_revision_that_adds_duplicate_work_item_for_slug_before_commit(self):
+        # Normal handoff resume path
+        (self.directory / "mode").write_text("revise-duplicate-work-item")
+        normal = self.controller(timeout=60)
+        self.assertNotEqual(normal.returncode, 0)
+        self.assertIn("exactly one work-item", normal.stderr)
+        state_path = self.directory / "forge-state.json"
+        state = json.loads(state_path.read_text())
+        self.assertFalse(state["closed"])
+        self.assertEqual(state["prs"], [])
+        # Partial handoff (score -> handoff) archived path
+        branch = "feat/issue-1001-issue-1001"
+        self.push_branch_change(branch, branch, "NOTES.txt", "duplicate wi fixture\n")
+        before_head = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", branch], text=True, timeout=30).strip()
+        state["labels"] = [label for label in state["labels"] if not label["name"].startswith("stage:")]
+        state["labels"].append({"name": "stage:handoff"})
+        state["comments"] = [{
+            "id": 1, "user": {"login": "maintainer"}, "author_association": "OWNER",
+            "body": "<!-- crust-factory-checkpoint:v1 issue=1001 stage=score slug=issue-1001 wi=WI-1001 -->",
+        }]
+        state_path.write_text(json.dumps(state))
+        partial = self.controller(timeout=60)
+        self.assertNotEqual(partial.returncode, 0)
+        self.assertIn("exactly one work-item", partial.stderr)
+        after_head = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", branch], text=True, timeout=30).strip()
+        self.assertEqual(after_head, before_head)
+        state = json.loads(state_path.read_text())
+        self.assertFalse(state["closed"])
+        self.assertEqual(state["prs"], [])
+
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryDeliveryTests(name) for name in
@@ -1697,4 +1806,7 @@ def load_tests(loader, tests, pattern):
                               "revises_during_partial_handoff_recovery_from_legacy_work_item_marker",
                               "preserves_gate_verified_refresh_head_when_revision_worker_is_interrupted",
                               "rejects_partial_handoff_active_change_revision_with_conflicting_archive_before_commit",
-                              "rejects_partial_handoff_active_change_without_spec_admission_before_worker_launch"))
+                              "rejects_partial_handoff_active_change_without_spec_admission_before_worker_launch",
+                              "resolves_branch_local_work_item_during_legacy_partial_handoff_revision_and_second_resume",
+                              "pauses_cleanly_on_quota_during_partial_handoff_revision",
+                              "rejects_handoff_revision_that_adds_duplicate_work_item_for_slug_before_commit"))

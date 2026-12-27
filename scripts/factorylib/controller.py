@@ -11,9 +11,8 @@ import tempfile
 import time
 import uuid
 
-from .contract import read_contract
+from .contract import read_contract, STAGES, unique_object
 from .evidence import load_result, validate_checkpoint, validate_result
-from .contract import unique_object
 from .forge import Forge
 from .process import Budget, BudgetExhausted, Cancelled, run
 from .readiness import offline, Report
@@ -265,6 +264,13 @@ class Controller:
                       "reason": None, "transition": None, "verified": {}}
         if self.partial_stage == "done":
             self.state["stage"] = "handoff"
+        if work_item == "-" and remote:
+            branch_slug, branch_work = self.tree_identity(self.checkout, label="branch")
+            if branch_work != "-":
+                if branch_slug != slug:
+                    raise ValueError("branch work-item slug conflicts with checkpoint identity")
+                work_item = branch_work
+                self.state["work_item"] = work_item
         if stage == "done" and work_item == "-":
             raise ValueError("terminal recovery requires a recorded work-item identity")
         merged_recovery = False
@@ -379,11 +385,10 @@ class Controller:
             raise ValueError("legacy branch has multiple work-items for its slug")
         return slugs[0], items[0] if items else "-"
 
-    def main_identity(self):
-        """A work-item already on the trusted main tree keeps its slug and identifier."""
+    def tree_identity(self, root, *, label):
         line = f"- **GitHub Issue**: `#{self.issue_number}`"
         found = []
-        for path in sorted((self.tree / "factory/work-items").glob("WI-*.md")):
+        for path in sorted((root / "factory/work-items").glob("WI-*.md")):
             match = re.fullmatch(r"(WI-[0-9]+)-([a-z0-9][a-z0-9-]*)\.md", path.name)
             if not match or path.is_symlink():
                 continue
@@ -391,11 +396,15 @@ class Controller:
             if line in issues:
                 expected_branch = f"- **Target Branch**: `feat/issue-{self.issue_number}-{match[2]}`"
                 if len(issues) != 1 or branches != [expected_branch]:
-                    raise ValueError("main work-item has an ambiguous identity; verify same-issue recovery")
+                    raise ValueError(f"{label} work-item has an ambiguous identity; verify same-issue recovery")
                 found.append((match[2], match[1]))
         if len(found) > 1:
-            raise ValueError("main has multiple work-items for this issue; verify same-issue recovery")
+            raise ValueError(f"{label} has multiple work-items for this issue; verify same-issue recovery")
         return found[0] if found else ("-", "-")
+
+    def main_identity(self):
+        """A work-item already on the trusted main tree keeps its slug and identifier."""
+        return self.tree_identity(self.tree, label="main")
 
     def worker(self, issue, stage, feedback="", scope=None):
         expected = {key: self.state[key] for key in ("repository", "issue", "slug", "head")}
@@ -502,6 +511,8 @@ class Controller:
             raise ValueError("checkpoint push readback failed; preserve this checkout")
 
     def publish(self, checkpoint_stage=None):
+        if not re.fullmatch(r"WI-[0-9]+", self.state["work_item"]):
+            raise ValueError("checkpoint publication requires a valid work-item identity")
         self.permissions.clear()
         comments = self.forge.api(f"issues/{self.issue_number}/comments?per_page=100")
         marker_stage = checkpoint_stage or self.state["stage"]
@@ -511,7 +522,7 @@ class Controller:
             raise ValueError("verified remote checkpoint comment is unavailable")
         matches = [comment for comment in comments
                    if comment.get("body", "").startswith(prefix) and self.trusted(comment)]
-        if not matches and checkpoint_stage and self.checkpoint_marker:
+        if not matches and self.checkpoint_marker:
             raw_slug, raw_wi = self.checkpoint_marker
             raw_prefix = (f"<!-- crust-factory-checkpoint:v1 issue={self.issue_number} "
                           f"stage={marker_stage} slug={raw_slug} wi={raw_wi} -->")
@@ -618,9 +629,10 @@ class Controller:
         return body[:16384]
 
     def score_partial_handoff(self, issue):
+        if not re.fullmatch(r"WI-[0-9]+", self.state["work_item"]):
+            raise ValueError("partial handoff recovery requires a valid work-item identity")
         from .delivery import Delivery
         delivery = Delivery(self, issue)
-        nonterminal = ("triage", "spec", "implement", "score", "handoff")
         nonterminal_error = "handoff revision must keep work-item status nonterminal"
         revised = False
         while True:
@@ -634,7 +646,7 @@ class Controller:
                 change_dir = self.checkout / "openspec/changes" / self.state["slug"]
                 had_change = change_dir.exists()
                 if had_change:
-                    delivery.verify_work_item_status(allowed=nonterminal, error=nonterminal_error)
+                    delivery.verify_work_item_status(allowed=STAGES, error=nonterminal_error)
                     self.run_intake()
                 self.consume_revision_attempt(reason="Independent scorers require a bounded revision")
                 self.push_checkpoint()
@@ -644,7 +656,7 @@ class Controller:
                 if had_change:
                     if not change_dir.exists():
                         raise ValueError("active-change revision cannot remove the active change directory")
-                    delivery.verify_work_item_status(allowed=nonterminal, error=nonterminal_error)
+                    delivery.verify_work_item_status(allowed=STAGES, error=nonterminal_error)
                     delivery.verify_active_change_tasks(change_dir)
                     delivery.verify_no_conflicting_archive()
                     self.run_intake()
@@ -703,6 +715,7 @@ def main(argv=None):
                   "execution operation timed out; resume the same issue" if isinstance(
                       error, subprocess.TimeoutExpired) else str(error))
         primary_failure = reason
+        paused = False
         if controller:
             controller.save(blocker=reason)
             if quota_pause and controller.authorized and controller.state:
@@ -714,6 +727,7 @@ def main(argv=None):
                     controller.state["transition"] = None
                     controller.save(blocker=reason)
                     controller.publish()
+                    paused = True
                 except (ValueError, OSError, subprocess.TimeoutExpired) as block_error:
                     print(f"::warning::Failed to label issue #{args.issue} as stage:blocked: {block_error}")
         if quota_pause:
@@ -729,7 +743,7 @@ def main(argv=None):
                         )
                 except OSError:
                     pass
-            result = 0 if os.environ.get("FACTORY_NONFATAL_QUOTA") == "1" else 75
+            result = (0 if os.environ.get("FACTORY_NONFATAL_QUOTA") == "1" else 75) if paused else 1
         else:
             print(f"run-droid-pipeline: blocked: {reason}", file=__import__("sys").stderr)
             result = 1

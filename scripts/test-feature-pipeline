@@ -867,6 +867,23 @@ assert_stage_is 58 spec
   fail "partial transition recovery must not duplicate comments"
 pass "partial stage writes resume from authoritative labels without duplicate checkpoints"
 
+init_issue 580 "feature-pipeline" "stage:handoff"
+printf '<!-- crust-factory-checkpoint:v1 issue=580 stage=score slug=partial-quota wi=WI-580 -->\n' \
+  >"$state_dir/issues/580/checkpoint"
+"$pipeline" advance 580 --to blocked --slug partial-quota --reason "Paused: quota reached" >/dev/null ||
+  fail "valid partial transition must allow pausing to blocked"
+assert_stage_is 580 blocked
+grep -q 'stage=blocked slug=partial-quota wi=WI-580 -->' "$state_dir/issues/580/checkpoint" ||
+  fail "blocked pause from partial transition must update checkpoint stage"
+init_issue 581 "feature-pipeline" "stage:handoff"
+printf '<!-- crust-factory-checkpoint:v1 issue=581 stage=triage slug=stale-partial wi=WI-581 -->\n' \
+  >"$state_dir/issues/581/checkpoint"
+if "$pipeline" advance 581 --to blocked --slug stale-partial --reason "Paused: quota reached" >/dev/null 2>&1; then
+  fail "invalid checkpoint mismatch must not transition directly to blocked"
+fi
+assert_stage_is 581 handoff
+pass "valid partial transitions pause cleanly to blocked while stale mismatches fail closed"
+
 init_issue 59 "feature-pipeline" "stage:handoff"
 if MOCK_DELIVERY_FAIL=1 "$pipeline" advance 59 --to done --slug unmerged >/dev/null 2>&1; then
   fail "strict specs alone must not make unmerged delivery done"

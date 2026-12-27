@@ -233,12 +233,13 @@
     `stage:handoff` with
     [PR #197](https://github.com/LesserLasagna/Crust/pull/197) open; task 9.4
     stays incomplete (`[ ]`).
-- Bounded revision path on handoff resume (#201): 11 new offline handoff-resume,
-  main-refresh interruption, partial-recovery, invariant, and metadata-exclusion
-  delivery tests in `scripts/tests/test_factory_delivery.py`, along with
+- Bounded revision path on handoff resume (#201): 14 new offline handoff-resume,
+  main-refresh interruption, partial-recovery, legacy branch-local identity,
+  quota-pause, work-item uniqueness, invariant, and metadata-exclusion delivery
+  tests in `scripts/tests/test_factory_delivery.py`, along with
   `test_factory_controller.py` (20 passed), `test_factory_worker.py` (15 passed,
   1 opt-in real-container smoke skipped), `scripts/test-feature-pipeline`
-  (40/40), `scripts/check-spec-first cross-specs` (14 specs, 134 requirements),
+  (41/41), `scripts/check-spec-first cross-specs` (14 specs, 134 requirements),
   `scripts/openspec validate --all --strict --no-interactive` (16/16), and
   `scripts/in-container just gate` (`gate: PASSED, every step ran`, 92.22% line
   coverage) all passed.

@@ -9,6 +9,7 @@ import time
 import tempfile
 import uuid
 
+from .contract import STAGES
 from .forge import completed_review
 from .quality import RevisionNeeded, SECRETS, remove_owned_containers
 from .forge import Forge
@@ -191,6 +192,11 @@ class Delivery:
         work = self.c.checkout / self.work
         if not work.is_file() or work.is_symlink():
             raise ValueError("delivery requires the assigned work-item file")
+        slug_pattern = re.compile(rf"WI-[0-9]+-{re.escape(self.c.state['slug'])}\.md")
+        matches = [path for path in (self.c.checkout / "factory/work-items").glob(f"WI-*-{self.c.state['slug']}.md")
+                   if slug_pattern.fullmatch(path.name)]
+        if matches != [work]:
+            raise ValueError("delivery requires exactly one work-item file for this slug")
         body = work.read_text()
         exact_work_item(body, self.c.issue_number, self.c.state["branch"])
         statuses = re.findall(r"^- \*\*Status\*\*: `([^`]+)`$", body, re.M)
@@ -208,7 +214,7 @@ class Delivery:
                 raise ValueError("OpenSpec archive postcondition failed")
         self.verify_archived_spec()
         # The previous runner marked its unmerged draft done; adoption corrects that to handoff.
-        allowed = ("triage", "spec", "implement", "score", "handoff") + (("done",) if adopting else ())
+        allowed = tuple(STAGES) + (("done",) if adopting else ())
         work, body = self.verify_work_item_status(
             allowed=allowed, error="implementation work-item must remain nonterminal")
         work.write_text(re.sub(r"^- \*\*Status\*\*: `[^`]+`$", "- **Status**: `handoff`", body, flags=re.M))
@@ -226,7 +232,7 @@ class Delivery:
         if change.exists():
             raise ValueError("handoff revision cannot recreate an active change directory")
         self.verify_archived_spec()
-        allowed = ("handoff",) if require_handoff_status else ("triage", "spec", "implement", "score", "handoff")
+        allowed = ("handoff",) if require_handoff_status else STAGES
         error = (
             "handoff revision must keep work-item status at handoff"
             if require_handoff_status else "handoff revision must keep work-item status nonterminal"
@@ -234,8 +240,9 @@ class Delivery:
         self.verify_work_item_status(allowed=allowed, error=error)
         self.strict()
 
-    def revise_implementation(self, revision, branch):
+    def revise_implementation(self, revision):
         c = self.c
+        branch = c.state["branch"]
         c.consume_revision_attempt(reason="Independent scorers require a bounded revision")
         # Preserve an already gate-verified head (such as a main refresh) before launching the worker
         # so an interrupted revision resumes from it instead of re-consuming a main-refresh attempt.
@@ -262,7 +269,7 @@ class Delivery:
             except RevisionNeeded as revision:
                 if not allow_revision:
                     raise
-                self.revise_implementation(revision, branch)
+                self.revise_implementation(revision)
                 revised = True
         if revised:
             self.c.state["reason"] = "Both independent current-head scorer records approve"

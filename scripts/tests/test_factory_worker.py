@@ -246,7 +246,7 @@ if mode == 'new-dependency':
     (tree/'.factory/triage.json').unlink()
     (tree/'Cargo.toml').write_text('[package]\\nname="fixture"\\nversion="0.1.0"\\n[dependencies]\\nunapproved="1"\\n')
     result['files'] = ['Cargo.toml']
-if mode == 'revise-integrated-main-fail-once' and context['stage'] == 'implement':
+if mode in ('revise-integrated-main-fail-once', 'revise-until-marker-fail-once') and context['stage'] == 'implement':
     marker = root/'fail-implement-once'
     if marker.exists():
         marker.unlink()
@@ -255,6 +255,9 @@ if mode == 'revise-integrated-main-fail-once' and context['stage'] == 'implement
     (tree/'README.md').write_text((tree/'README.md').read_text()+'Revision implemented.\\n')
     (tree/'README.md').chmod(0o755)
     result['files'] = ['README.md']
+if mode == 'revise-quota-402' and context['stage'] == 'implement':
+    print('Error during droid execution: 402 ' + json.dumps({'detail': '5-hour standard usage limit (resets in 1h)', 'status': 402}), file=sys.stderr)
+    sys.exit(1)
 if mode == 'implement-valid' or mode in ('revision-loop', 'revise-until-marker') and context['stage'] == 'implement':
     (tree/'.factory/triage.json').unlink()
     (tree/'README.md').write_text(
@@ -272,6 +275,11 @@ if mode == 'revise-duplicate-unquoted-status' and context['stage'] == 'implement
     wi = 'factory/work-items/WI-1001-issue-1001.md'
     (tree/wi).write_text((tree/wi).read_text() + '- **Status**: done\\n')
     result['files'] = [wi]
+if mode == 'revise-duplicate-work-item' and context['stage'] == 'implement':
+    (tree/'.factory/triage.json').unlink()
+    dup = 'factory/work-items/WI-9999-issue-1001.md'
+    (tree/dup).write_text('- **Status**: `handoff`\\n- **GitHub Issue**: `#1001`\\n- **Target Branch**: `feat/issue-1001-issue-1001`\\n')
+    result['files'] = [dup]
 if mode == 'git-config':
     helper = root/'host-helper'
     helper.write_text('#!/bin/sh\\ntouch "$(dirname "$0")/host-helper-ran"\\n')
@@ -307,11 +315,11 @@ if context['stage'] == 'score':
     del result['files']
     result.update(scorer=context['scorer'], score=0.8)
     if mode.startswith('score='): result['score'] = float(mode.split('=',1)[1])
-    if mode in ('scorer-revise','revision-loop','revise-corrupt-status','revise-duplicate-unquoted-status'): result['verdict'] = 'revise'
-    if mode == 'revise-until-marker' and 'Revision implemented.' not in (tree/'README.md').read_text():
+    if mode in ('scorer-revise','revision-loop','revise-corrupt-status','revise-duplicate-unquoted-status','revise-duplicate-work-item'): result['verdict'] = 'revise'
+    if mode in ('revise-until-marker','revise-until-marker-fail-once','revise-quota-402') and 'Revision implemented.' not in (tree/'README.md').read_text():
         result['verdict'] = 'revise'
         result['findings'] = ['Resolve handoff finding on README.md.']
-    if mode == 'revise-integrated-main-fail-once' and len(subprocess.check_output(['git','rev-list','--parents','-n','1','HEAD'], cwd=tree, text=True).split()) > 2 and 'Revision implemented.' not in (tree/'README.md').read_text():
+    if mode == 'revise-integrated-main-fail-once' and len(subprocess.check_output(['git','rev-list','--parents','-n','1','HEAD'], cwd=tree, text=True, timeout=30).split()) > 2 and 'Revision implemented.' not in (tree/'README.md').read_text():
         result['verdict'] = 'revise'
         result['findings'] = ['Resolve integrated main finding on README.md.']
     if mode == 'metadata-scorer-revise':
