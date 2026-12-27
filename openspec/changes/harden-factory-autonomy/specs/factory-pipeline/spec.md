@@ -98,12 +98,17 @@ A worker's successful process exit SHALL not complete a stage by itself. The con
 - THEN controller-owned operations remain constrained to the authorized issue and protected delivery policy
 
 ### Requirement: Bounded Execution and Recoverable Failure
-The controller SHALL persist sanitized identity, verified checkpoints, attempt counts, and blockers. Revision loops, external waits, and total execution SHALL have finite limits. Failure, timeout, or cancellation SHALL stop owned workers, preserve recoverable state, and report any unverified remote mutation instead of claiming success.
+The controller SHALL persist sanitized identity, verified checkpoints, attempt counts, and blockers. Revision loops, external waits, and total execution SHALL have finite limits. Scorer rejections during implementation handoff revalidation, main refresh, or partial handoff recovery SHALL enter the same bounded revision budget. Failure, timeout, or cancellation SHALL stop owned workers, preserve recoverable state, and report any unverified remote mutation instead of claiming success.
 
 #### Scenario: Resume after a failed hosted run
 - GIVEN a previous run stopped after a verified checkpoint
 - WHEN the same issue is resumed
 - THEN it reuses the issue, slug, branch, and PR and continues from verified remote state without recreating the work-item
+
+#### Scenario: Handoff resume routes scorer rejections through bounded revision
+- GIVEN a resumed implementation at handoff, main refresh, or partial handoff recovery whose independent scorers return `RevisionNeeded`
+- WHEN remaining revision budget allows another attempt
+- THEN the controller persists the incremented revision count before launch, passes scorer findings to the implementation worker, verifies handoff archive and work-item invariants, commits, re-runs the full gate, pushes the verified head, and re-scores without launching workers for metadata-only PRs
 
 #### Scenario: Exhaust revision or wait budget
 - GIVEN the configured attempt or time budget is exhausted

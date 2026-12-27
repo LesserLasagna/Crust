@@ -90,6 +90,12 @@
 - [x] 14.4 Update specification, design, README, and tasks evidence; run the
   factory suites, repeated process tests, and the full gate.
 
+## 15. Bounded revision path on handoff resume (#201)
+
+- [x] 15.1 Route `RevisionNeeded` during implementation `Delivery.quality()` (initial handoff resume and `Delivery.refresh()`) and `Controller.prepare()` partial `score -> handoff` reverification through the shared bounded revision budget, forwarding scorer findings to the `implement` worker, preserving handoff archive/work-item invariants, persisting the attempt count before worker launch, and leaving metadata-only PRs outside the revision loop.
+- [x] 15.2 Cover handoff-resume revision success, budget exhaustion without extra worker launches across resumes, partial `score -> handoff` revision recovery, and metadata-only rejection behavior in `scripts/tests/test_factory_delivery.py`.
+- [x] 15.3 Run the factory Python suite, `scripts/test-feature-pipeline`, `scripts/check-spec-first cross-specs`, `scripts/openspec validate --all --strict --no-interactive`, and `scripts/in-container just gate`.
+
 ## Verification evidence
 
 - Final Python factory suite: 91 tests, 90 passed and one opt-in real-container
@@ -227,6 +233,16 @@
     `stage:handoff` with
     [PR #197](https://github.com/LesserLasagna/Crust/pull/197) open; task 9.4
     stays incomplete (`[ ]`).
+- Bounded revision path on handoff resume (#201): 14 new offline handoff-resume,
+  main-refresh interruption, partial-recovery, legacy branch-local identity,
+  quota-pause, work-item uniqueness, invariant, and metadata-exclusion delivery
+  tests in `scripts/tests/test_factory_delivery.py`, along with
+  `test_factory_controller.py` (20 passed), `test_factory_worker.py` (15 passed,
+  1 opt-in real-container smoke skipped), `scripts/test-feature-pipeline`
+  (41/41), `scripts/check-spec-first cross-specs` (14 specs, 134 requirements),
+  `scripts/openspec validate --all --strict --no-interactive` (16/16), and
+  `scripts/in-container just gate` (`gate: PASSED, every step ran`, 92.22% line
+  coverage) all passed.
 
 ## 12. Atomic merge destination (#85)
 
