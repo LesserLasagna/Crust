@@ -1,6 +1,6 @@
 # Deploys Crust's WebAssembly release archive through Cloudflare Workers Static Assets
 # in three stages:
-#   1. deploy-staging: deploy to crust-web-staging (https://crust.lesserlasagna.com)
+#   1. deploy-staging: deploy to crust-web-staging (https://staging.crust.run)
 #   2. e2e-staging:    run live Playwright E2E test plan against staging
 #   3. deploy-prod:    promote the exact staging-verified archive to crust-web (https://crust.run)
 # Callable from release.yml via workflow_call, when a release is published by a

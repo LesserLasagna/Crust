@@ -159,7 +159,7 @@ fi
 grep -q 'crust-web-staging' "$top/web/cloudflare.config.ts"
 grep -q 'crust-web' "$top/web/cloudflare.config.ts"
 grep -q 'crust.run' "$top/web/cloudflare.config.ts"
-grep -q 'crust.lesserlasagna.com' "$top/web/cloudflare.config.ts"
+grep -q 'staging.crust.run' "$top/web/cloudflare.config.ts"
 if grep -qE '\b(entrypoint|kv_namespaces|r2_buckets|d1_databases)\b' "$top/web/cloudflare.config.ts"; then
   printf 'unexpected server persistence binding in web/cloudflare.config.ts\n' >&2
   exit 1
@@ -179,7 +179,7 @@ if (typeof loadConfig !== "function") {
 const staging = loadConfig({ mode: "staging" });
 if (
   staging?.worker?.name !== "crust-web-staging" ||
-  JSON.stringify(staging?.worker?.domains) !== JSON.stringify(["crust.lesserlasagna.com"])
+  JSON.stringify(staging?.worker?.domains) !== JSON.stringify(["staging.crust.run"])
 ) {
   throw new Error(`Unexpected staging config: ${JSON.stringify(staging)}`);
 }
@@ -267,7 +267,7 @@ printf 'ok: rejects corrupted release archive checksum\n'
 reset_stubs
 touch "$bin/wasm.badtype"
 if CLOUDFLARE_API_TOKEN=secret-token-value SMOKE_RETRIES=1 SMOKE_RETRY_DELAY=0 PATH="$bin:$PATH" \
-  "$top/scripts/deploy-web" --dir "$sample_bundle" --smoke-url https://crust.lesserlasagna.com 2>/dev/null; then
+  "$top/scripts/deploy-web" --dir "$sample_bundle" --smoke-url https://staging.crust.run 2>/dev/null; then
   printf 'expected smoke failure on non-wasm Content-Type\n' >&2
   exit 1
 fi
@@ -295,7 +295,7 @@ fi
 reset_stubs
 touch "$bin/index.bad"
 if CLOUDFLARE_API_TOKEN=secret-token-value SMOKE_RETRIES=1 SMOKE_RETRY_DELAY=0 PATH="$bin:$PATH" \
-  "$top/scripts/deploy-web" --dir "$sample_bundle" --smoke-url https://crust.lesserlasagna.com 2>/dev/null; then
+  "$top/scripts/deploy-web" --dir "$sample_bundle" --smoke-url https://staging.crust.run 2>/dev/null; then
   printf 'expected smoke failure when / returns HTTP failure\n' >&2
   exit 1
 fi
@@ -312,7 +312,7 @@ printf 'ok: --dry-run skips smoke checks and forwards --dry-run\n'
 # 9. Non-HTTPS --smoke-url is rejected before deployment.
 reset_stubs
 if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
-  "$top/scripts/deploy-web" --dir "$sample_bundle" --smoke-url http://crust.lesserlasagna.com 2>/dev/null; then
+  "$top/scripts/deploy-web" --dir "$sample_bundle" --smoke-url http://staging.crust.run 2>/dev/null; then
   printf 'expected rejection for insecure http:// --smoke-url\n' >&2
   exit 1
 fi
@@ -322,7 +322,7 @@ fi
 reset_stubs
 touch "$bin/redirect.bad"
 if CLOUDFLARE_API_TOKEN=secret-token-value SMOKE_RETRIES=1 SMOKE_RETRY_DELAY=0 PATH="$bin:$PATH" \
-  "$top/scripts/deploy-web" --dir "$sample_bundle" --smoke-url https://crust.lesserlasagna.com 2>/dev/null; then
+  "$top/scripts/deploy-web" --dir "$sample_bundle" --smoke-url https://staging.crust.run 2>/dev/null; then
   printf 'expected smoke failure when HTTP does not redirect to HTTPS\n' >&2
   exit 1
 fi
@@ -331,7 +331,7 @@ fi
 reset_stubs
 touch "$bin/headers.missing"
 if CLOUDFLARE_API_TOKEN=secret-token-value SMOKE_RETRIES=1 SMOKE_RETRY_DELAY=0 PATH="$bin:$PATH" \
-  "$top/scripts/deploy-web" --dir "$sample_bundle" --smoke-url https://crust.lesserlasagna.com 2>/dev/null; then
+  "$top/scripts/deploy-web" --dir "$sample_bundle" --smoke-url https://staging.crust.run 2>/dev/null; then
   printf 'expected smoke failure when hardened security headers are absent\n' >&2
   exit 1
 fi
@@ -444,7 +444,7 @@ if grep -qx 'https://crust.run/version.json' "$bin/curl.urls"; then
 fi
 printf 'ok: legacy rollback archive requires and honors --allow-legacy-manifest\n'
 
-# 17. --env staging targets crust-web-staging mode and crust.lesserlasagna.com smoke URL; --env rejects unknown values.
+# 17. --env staging targets crust-web-staging mode and staging.crust.run smoke URL; --env rejects unknown values.
 reset_stubs
 tar -C "$sample_bundle" -czf "$bin/release_assets/crust-web-wasm.tar.gz" .
 (cd "$bin/release_assets" && sha256sum crust-web-wasm.tar.gz >SHA256SUMS)
@@ -455,8 +455,8 @@ CLOUDFLARE_API_TOKEN=secret-token-value \
 [ "$(cat "$bin/cf.count")" = 1 ]
 grep -qx -- '--mode' "$bin/cf.1.args"
 grep -qx 'staging' "$bin/cf.1.args"
-grep -qx 'http://crust.lesserlasagna.com/' "$bin/curl.urls"
-grep -qx 'https://crust.lesserlasagna.com/version.json' "$bin/curl.urls"
+grep -qx 'http://staging.crust.run/' "$bin/curl.urls"
+grep -qx 'https://staging.crust.run/version.json' "$bin/curl.urls"
 
 reset_stubs
 if CLOUDFLARE_API_TOKEN=secret-token-value PATH="$bin:$PATH" \
@@ -477,24 +477,24 @@ if command -v node >/dev/null 2>&1; then
   fi
   for bad_timeout in abc 0 -1 1.5 0x10 1e3; do
     err_file="$tmpdir/bad_timeout.err"
-    if E2E_TIMEOUT_MS="$bad_timeout" node "$top/scripts/e2e-wasm-smoke.mjs" --url https://crust.lesserlasagna.com 2>"$err_file"; then
+    if E2E_TIMEOUT_MS="$bad_timeout" node "$top/scripts/e2e-wasm-smoke.mjs" --url https://staging.crust.run 2>"$err_file"; then
       printf 'expected e2e-wasm-smoke.mjs to reject invalid E2E_TIMEOUT_MS=%s\n' "$bad_timeout" >&2
       exit 1
     fi
     grep -q 'E2E_TIMEOUT_MS must be' "$err_file"
   done
   node "$top/scripts/e2e-wasm-smoke.mjs" --help >/dev/null
-  if node "$top/scripts/e2e-wasm-smoke.mjs" --url http://crust.lesserlasagna.com 2>/dev/null; then
+  if node "$top/scripts/e2e-wasm-smoke.mjs" --url http://staging.crust.run 2>/dev/null; then
     printf 'expected e2e-wasm-smoke.mjs to reject non-HTTPS --url\n' >&2
     exit 1
   fi
-  if node "$top/scripts/e2e-wasm-smoke.mjs" --url https://crust.lesserlasagna.com "$sample_bundle" 2>/dev/null; then
+  if node "$top/scripts/e2e-wasm-smoke.mjs" --url https://staging.crust.run "$sample_bundle" 2>/dev/null; then
     printf 'expected e2e-wasm-smoke.mjs to reject --url combined with BUNDLE_DIR\n' >&2
     exit 1
   fi
 
   # 19. --write-archive-sha256, --write-asset-digests, --write-smoke-url, --expect-archive-sha256, and --expect-sha.
-  if EXPECTED_RELEASE_SHA=6066433 node "$top/scripts/e2e-wasm-smoke.mjs" --url https://crust.lesserlasagna.com 2>/dev/null; then
+  if EXPECTED_RELEASE_SHA=6066433 node "$top/scripts/e2e-wasm-smoke.mjs" --url https://staging.crust.run 2>/dev/null; then
     printf 'expected e2e-wasm-smoke.mjs to reject abbreviated EXPECTED_RELEASE_SHA\n' >&2
     exit 1
   fi
@@ -512,7 +512,7 @@ if command -v node >/dev/null 2>&1; then
     --write-asset-digests "$asset_digests_out" \
     --write-smoke-url "$smoke_url_out"
   pinned_digest=$(cat "$archive_sha_out")
-  [ "$(cat "$smoke_url_out")" = "https://crust.lesserlasagna.com" ]
+  [ "$(cat "$smoke_url_out")" = "https://staging.crust.run" ]
   [ -n "$pinned_digest" ]
   jq -e 'keys | sort == ["/", "/boot.js", "/crust_app.js", "/crust_app_bg.wasm", "/version.json"]' "$asset_digests_out" >/dev/null
   jq -e 'all(.[]; type == "string" and test("^[0-9a-f]{64}$"))' "$asset_digests_out" >/dev/null
@@ -605,7 +605,7 @@ const mustFail = [
   () => validateRedirect(301, "https://[invalid/", "https://crust.run"),
   () => validateRedirect(301, ["https://crust.run/", "https://crust.run/other"], "https://crust.run"),
   () => validateRedirect(301, "https://crust.run/, https://crust.run/other", "https://crust.run"),
-  () => validateRedirect(301, "https://crust.run/", "https://crust.lesserlasagna.com"),
+  () => validateRedirect(301, "https://crust.run/", "https://staging.crust.run"),
   () => validateWasmMime("application/wasmfoo"),
   () => validateSecurityHeaders({ ...validHeaders, "strict-transport-security": "max-age=0; includeSubDomains" }),
   () =>

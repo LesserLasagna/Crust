@@ -7,12 +7,37 @@ Defines Crust's embedded loopback OpenAPI 3.1 HTTP/JSON server (`crust-api`) ena
 ## Surface Parity
 
 - Desktop GUI: embeds the `crust-api` server in `crust-app` so remote mutations drive `PaintAppState` identically to local input, trigger immediate repaints, and expose matching metadata (`About Crust`) and explicit on-demand update checking (`Check for Updates...`).
+- WebAssembly: browser builds run the equivalent document operations (including alpha-composited image placement, selection resizing, and aligned/outlined text rendering) locally in-browser via `PaintAppState` and `crust-core`; `api-only:` the loopback HTTP/JSON server (`127.0.0.1:0`, `session.json`, `/v1/*`) applies to native desktop builds only.
 - CLI/OpenAPI/MCP: `openapi/crust-api.yaml` defines the versioned HTTP/JSON contract (`/v1/meta`, `/v1/updates/check`, and document endpoints) consumed directly by `crust-cli` live mode and indirectly by `crust-mcp`.
 
 ## Requirements
 
+### Requirement: Canvas Image Placement Endpoint
+`crust-api` SHALL expose `POST /v1/canvas/place` in `openapi/crust-api.yaml` and `crates/crust-app/src/api/` accepting `{ "path": "<file.png>", "at": { "x": 0, "y": 0 }, "commit": false }`, decoding and validating the PNG via `Canvas::load_png` and `MAX_CANVAS_RGBA_BYTES`, placing an alpha-composited floating selection (or committing immediately when `commit` is `true`), and returning structured HTTP error codes (`400`/`404`/`413`/`422`) without mutating state on failure.
+
+#### Scenario: POST /v1/canvas/place places floating or committed image onto live canvas
+- GIVEN an authenticated `crust-api` session with an active `PaintAppState`
+- WHEN `POST /v1/canvas/place` is called with a valid PNG `path`, optional `at`, and `commit: false` vs `commit: true`
+- THEN `commit: false` places an alpha-composited floating selection at `at` (default `(0, 0)`), `commit: true` composites and commits a single `"Place Image"` undo snapshot, and missing or oversized PNG files return `404`/`413`/`422` without mutating canvas or history
+
+### Requirement: Selection Resize and Alpha-Aware Paste Endpoints
+`crust-api` SHALL expose `POST /v1/selection/resize` (`{ "width": u32, "height": u32 }`) and extend `POST /v1/selection/paste` (`at`, optional `width`/`height`, optional `alpha`) in `openapi/crust-api.yaml` and `crates/crust-app/src/api/`, validating bounds and scaling via `SelectionBuffer::resize_stretch`.
+
+#### Scenario: POST /v1/selection/resize and POST /v1/selection/paste resize and alpha-composite
+- GIVEN an authenticated `crust-api` session with an active selection or clipboard image
+- WHEN `POST /v1/selection/resize` is called with valid dimensions or `POST /v1/selection/paste` is called with `at`, `width`/`height`, and `alpha: true`
+- THEN the floating selection is resized with `SelectionBuffer::resize_stretch`, `alpha: true` enables Porter-Duff `source-over` compositing, and missing selections or invalid/over-budget dimensions return `400`/`404`/`413`/`422` without mutating state
+
+### Requirement: Aligned and Outlined Text Drawing Endpoint
+`crust-api` SHALL extend `POST /v1/draw/text` in `openapi/crust-api.yaml` and `crates/crust-app/src/api/` with optional `align` (`"left" | "center" | "right"`), `outline_width` (`0..=8`), and `outline_color` (`Color`) fields, rejecting invalid values (`400`/`422`) without mutating state.
+
+#### Scenario: POST /v1/draw/text applies alignment and outline or rejects invalid options
+- GIVEN an authenticated `crust-api` session
+- WHEN `POST /v1/draw/text` is called with `align: "center"`, `outline_width: 2`, and `outline_color` vs an invalid `align` or `outline_width: 9`
+- THEN valid requests rasterize via `draw_text_styled` with a single `"Place text"` history entry, and invalid requests return `400`/`422` without mutating canvas or history
+
 ### Requirement: Loopback OpenAPI Server and Session Discovery
-`crust-app` SHALL bind an ephemeral loopback HTTP/JSON server on `127.0.0.1:0`, write `$XDG_RUNTIME_DIR/crust/session.json` (mode `0600`) with `url`, `token`, and `pid`, remove it on clean shutdown, require `Authorization: Bearer <token>` on `/v1/*` routes, and serve `GET /openapi.yaml` and `GET /v1/health`.
+`crust-app` SHALL bind an ephemeral loopback HTTP/JSON server on `127.0.0.1:0`, write `$XDG_RUNTIME_DIR/crust/session.json` (or `/tmp/crust-runtime-<uid>/crust/session.json` on Linux when `XDG_RUNTIME_DIR` is unset, mode `0600`) with `url`, `token`, and `pid`, remove it on clean shutdown, require `Authorization: Bearer <token>` on `/v1/*` routes, and serve `GET /openapi.yaml` and `GET /v1/health`.
 
 #### Scenario: Live startup publishes loopback discovery file and enforces Bearer auth
 - GIVEN a desktop `crust` session starting on a system with `$XDG_RUNTIME_DIR` set
@@ -23,6 +48,11 @@ Defines Crust's embedded loopback OpenAPI 3.1 HTTP/JSON server (`crust-api`) ena
 - GIVEN a Unix desktop session where `$XDG_RUNTIME_DIR/crust` is a symbolic link instead of a plain directory, or a plain directory that cannot be restricted to `0700`
 - WHEN the embedded API server tries to publish `session.json`
 - THEN the write is refused without changing the permissions of a link target, no discovery file is created, and the desktop app keeps running without the embedded API, while a plain `crust` directory is restricted to `0700` before the file is written
+
+#### Scenario: Live startup falls back to per-user runtime directory when XDG_RUNTIME_DIR is unset
+- GIVEN a Linux desktop session where `XDG_RUNTIME_DIR` is unset or empty and `/proc/self` yields the current user's UID
+- WHEN the embedded API server binds cleanly
+- THEN `/tmp/crust-runtime-<uid>/crust/session.json` is published with `0700` directory permissions and `0600` file permissions (refusing symlinks or untrusted ownership) and removed on clean shutdown
 
 ### Requirement: Versioned Canvas, Drawing, Selection, Transform, and History Endpoints
 `crust-api` SHALL expose versioned routes for `/v1/state`, `/v1/canvas/png`, `/v1/canvas/{new,open,save,resize,clear}`, `/v1/draw/{stroke,shape,fill,text,eyedropper}`, `/v1/selection/{set,move,commit,cancel,cut,copy,paste,delete,crop}`, `/v1/transform`, `/v1/history/{undo,redo}`, and `/v1/view/zoom` with structured JSON payloads.

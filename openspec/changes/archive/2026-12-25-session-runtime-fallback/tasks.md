@@ -1,7 +1,7 @@
 # Tasks: Fallback `session.json` Path When `XDG_RUNTIME_DIR` Is Unset
 
 ## 1. Spec-First (`spec-architect`)
-- [x] Author `openspec/changes/2026-12-25-session-runtime-fallback/` (`proposal.md`, `design.md`, `tasks.md`, and delta `specs/`).
+- [x] Author `openspec/changes/archive/2026-12-25-session-runtime-fallback/` (`proposal.md`, `design.md`, `tasks.md`, and delta `specs/`).
 - [x] Validate with `scripts/check-spec-first cross-specs`.
 
 ## 2. Core + CLI + OpenAPI + MCP TDD (`core-cli-mcp`)

@@ -1,7 +1,7 @@
 # Tasks: WebAssembly Save `<a download>` Fallback
 
 ## 1. Spec-First (`spec-architect`)
-- [x] Author `openspec/changes/2026-12-25-wasm-save-fallback/` (`proposal.md`, `design.md`, `tasks.md`, and delta `specs/paint-ui/spec.md` modifying `WebAssembly Browser File Open, Save, and Drag-and-Drop`).
+- [x] Author `openspec/changes/archive/2026-12-25-wasm-save-fallback/` (`proposal.md`, `design.md`, `tasks.md`, and delta `specs/paint-ui/spec.md` modifying `WebAssembly Browser File Open, Save, and Drag-and-Drop`).
 - [x] Validate with `scripts/check-spec-first cross-specs`.
 
 ## 2. Core + CLI + OpenAPI + MCP Parity TDD (`core-cli-mcp`)

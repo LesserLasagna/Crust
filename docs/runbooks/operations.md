@@ -286,7 +286,7 @@ Each published release containing `crust-web-wasm.tar.gz` promotes through
 (mode-aware Workers Static Assets with `web/_headers`):
 
 1. **`deploy-staging`:** deploys `crust-web-staging` to
-   **`https://crust.lesserlasagna.com`** (`cf deploy --mode staging`), verifies
+   **`https://staging.crust.run`** (`cf deploy --mode staging`), verifies
    the authoritative commit SHA, HTTPS redirects, strict security headers,
    `application/wasm`, and `/version.json`, and captures the archive SHA-256
    digest, per-asset SHA-256 digests, plus resolved staging URL for promotion.
@@ -305,8 +305,10 @@ Each published release containing `crust-web-wasm.tar.gz` promotes through
 
 - **Required GitHub Actions secret:** `CLOUDFLARE_API_TOKEN` with `Workers
   Scripts: Edit`, `Account Settings: Read`, plus `Workers Routes: Edit`,
-  `Zone: Read`, and `DNS: Edit` on both the `lesserlasagna.com` and `crust.run`
-  zones.
+  `Zone: Read`, and `DNS: Edit` on the `crust.run` zone (staging lives on
+  `staging.crust.run` with Bot Fight Mode and JavaScript Detections disabled so
+  CI runners are not challenged and zero inline scripts are injected into
+  `index.html`).
 - **Optional GitHub Actions secret:** `CLOUDFLARE_ACCOUNT_ID` (must never be
   set without `CLOUDFLARE_API_TOKEN`).
 - Automatic `release` triggers pass `--allow-unconfigured` so releases before the
@@ -323,21 +325,20 @@ Each published release containing `crust-web-wasm.tar.gz` promotes through
   `target=prod` with an **explicit** known-good release `tag` for emergency
   production rollback (blank `tag` is rejected on `target=prod`, and
   `allow_legacy_manifest=true` is restricted to `target=prod` so E2E promotion
-  cannot be bypassed). During initial cutover from a single-Worker deployment,
-  first check `gh release list` for any pre-cutover draft releases and delete
-  them (or never publish them via GitHub's `Publish` action, which runs the
-  historical workflow from the pre-cutover tag and can bypass staging —
-  recreate from a post-cutover tag or promote via `workflow_dispatch` on
-  `main`). Then run `target=prod` once with the currently live `crust.run` tag
-  to detach `crust.lesserlasagna.com` from `crust-web` before
-  `crust-web-staging` attaches it (avoiding Cloudflare custom domain HTTP `409`
-  / error `100116`). You can
+  cannot be bypassed). Before publishing any pre-cutover draft releases, check
+  `gh release list` and delete them (or never publish them via GitHub's
+  `Publish` action, which runs the historical workflow from the pre-cutover tag
+  and can bypass staging — recreate from a post-cutover tag or promote via
+  `workflow_dispatch` on `main`). No direct `target=prod` deploy is required to
+  attach `staging.crust.run` on `crust-web-staging` (any legacy
+  `crust.lesserlasagna.com` custom domain can be removed separately in the
+  Cloudflare dashboard if desired). You can
   also inspect/roll back versions inside `web/` via
   `cf workers deployments list` (`cf cli search "rollback worker"`).
 
 #### Transport security and zero-knowledge privacy
 
-- **Cloudflare TLS settings (`lesserlasagna.com` zone):** keep SSL/TLS mode on
+- **Cloudflare TLS settings (`crust.run` zone):** keep SSL/TLS mode on
   **Full (strict)** with **Always Use HTTPS**, **Minimum TLS Version: 1.2**
   (TLS 1.3 enabled), and **Automatic HTTPS Rewrites** enabled on the zone.
 - **Hardened response headers (`web/_headers`):** sets

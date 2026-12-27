@@ -3,7 +3,7 @@
 //
 // Usage:
 //   node scripts/e2e-wasm-smoke.mjs [BUNDLE_DIR]
-//   node scripts/e2e-wasm-smoke.mjs --url https://crust.lesserlasagna.com
+//   node scripts/e2e-wasm-smoke.mjs --url https://staging.crust.run
 //
 // Options:
 //   --url URL     Run against a live HTTPS origin instead of a loopback bundle server
@@ -34,7 +34,7 @@ const require = createRequire(import.meta.url);
 
 const USAGE = `Usage:
   node scripts/e2e-wasm-smoke.mjs [BUNDLE_DIR]
-  node scripts/e2e-wasm-smoke.mjs --url https://crust.lesserlasagna.com
+  node scripts/e2e-wasm-smoke.mjs --url https://staging.crust.run
 
 Options:
   --url URL     Run against a live HTTPS origin instead of loopback BUNDLE_DIR
