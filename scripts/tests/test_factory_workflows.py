@@ -5,6 +5,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -496,6 +497,46 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             write_fixture(both_dir, v14_line + v15_line)
             with self.assertRaisesRegex(ValueError, "found 2"):
                 module.apply_patch(both_dir)
+
+    def requires_claude_fallback_invocation_to_match_trusted_helper_cli(self):
+        review = (WORKFLOWS / "droid-review.yml").read_text()
+        match = re.search(
+            r"- name: Run Claude Code Review Fallback\n"
+            r".*?\n\s+run: \|\n((?:          [^\n]*\n)+)",
+            review,
+            re.S,
+        )
+        self.assertIsNotNone(match)
+        script_body = "\n".join(line[10:] for line in match[1].splitlines())
+        self.assertIn("python3 -I ", script_body)
+        claude_bytes = (ROOT / "scripts/claude-review").read_bytes()
+        claude_digest = hashlib.sha256(claude_bytes).hexdigest()
+        self.assertIn(f'expected="{claude_digest}"', script_body)
+
+        inv_match = re.search(r'(python3 -I "\$script"(?:[^\n]*\\\n)*[^\n]+)', script_body)
+        self.assertIsNotNone(inv_match)
+        flat_cmd = inv_match[1].replace("\\\n", " ")
+        tokens = shlex.split(flat_cmd)
+        self.assertEqual(tokens[:3], ["python3", "-I", "$script"])
+        substitutions = {
+            "$PR_NUMBER": "229",
+            "${{ github.repository }}": "LesserLasagna/Crust",
+            "$HEAD_SHA": "a" * 40,
+            "$reason": "bun_setup_failed",
+        }
+        argv = [substitutions.get(tok, tok) for tok in tokens[3:]]
+
+        loader = SourceFileLoader("claude_review_cli_contract", str(ROOT / "scripts/claude-review"))
+        spec = spec_from_loader(loader.name, loader)
+        claude_mod = module_from_spec(spec)
+        loader.exec_module(claude_mod)
+
+        parsed = claude_mod.parse_args(argv)
+        self.assertEqual(parsed.pr, "229")
+        self.assertEqual(parsed.repo, "LesserLasagna/Crust")
+        self.assertEqual(parsed.head_sha, "a" * 40)
+        self.assertEqual(parsed.trusted_root, ".reports/review-base")
+        self.assertEqual(parsed.reason, "bun_setup_failed")
 
     def requires_dependabot_to_ignore_droid_action(self):
         dependabot = (ROOT / ".github/dependabot.yml").read_text()

@@ -124,19 +124,19 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           reason="usage_limit_or_unavailable"
           if [ "${{ steps.key.outputs.present }}" != "true" ]; then
             reason="missing_factory_api_key"
+          elif [ "${{ steps.bun.outcome }}" != "success" ]; then
+            reason="bun_setup_failed"
           fi
-          git fetch --no-tags --depth=1 origin "$BASE_SHA" "$HEAD_SHA"
           if [ -x .reports/review-base/scripts/claude-review ]; then
             script=".reports/review-base/scripts/claude-review"
           else
-            expected="d4d107b99055baaae42d8eafa5ec491074b0ff0517faf29a460e379ffe017067"
+            expected="43bdeddae84143303036b8e7aa1a4f063a5c5fadb92dfdba25fd58e005280840"
             actual="$(sha256sum scripts/claude-review | awk '{print $1}')"
             if [ "$actual" != "$expected" ]; then
               echo "::error::Refusing unverified PR-controlled claude-review during bootstrap"
@@ -147,7 +147,6 @@ jobs:
           python3 -I "$script" \
             --pr "$PR_NUMBER" \
             --repo "${{ github.repository }}" \
-            --base-sha "$BASE_SHA" \
             --head-sha "$HEAD_SHA" \
             --trusted-root .reports/review-base \
             --reason "$reason"
