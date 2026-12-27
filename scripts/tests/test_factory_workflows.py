@@ -3,12 +3,16 @@
 import hashlib
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import subprocess
+import sys
 import tempfile
 import unittest
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -541,6 +545,105 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertEqual(parsed.head_sha, "a" * 40)
         self.assertEqual(parsed.trusted_root, ".reports/review-base")
         self.assertEqual(parsed.reason, "bun_setup_failed")
+
+    def requires_verified_bun_download_to_reject_checksum_mismatch(self):
+        review = (WORKFLOWS / "droid-review.yml").read_text()
+        match = re.search(
+            r"- name: Setup Bun\n"
+            r".*?\n\s+run: \|\n((?:          [^\n]*\n)+)",
+            review,
+            re.S,
+        )
+        self.assertIsNotNone(match)
+        script_body = "\n".join(line[10:] for line in match[1].splitlines()) + "\n"
+        digests = dict(re.findall(r'asset="(bun-linux-x64(?:-baseline)?)"\n\s*expected="([0-9a-f]{64})"', script_body))
+        self.assertEqual(set(digests.keys()), {"bun-linux-x64", "bun-linux-x64-baseline"})
+
+        with tempfile.TemporaryDirectory(prefix="crust-bun-setup-") as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fixtures = root / "fixtures"
+            fixtures.mkdir()
+            for asset in digests:
+                zip_path = fixtures / f"{asset}.zip"
+                with zipfile.ZipFile(zip_path, "w") as zf:
+                    zf.writestr(f"{asset}/bun", "#!/bin/sh\necho fake-bun\n")
+
+            mode_file = root / "sha_mode"
+            unzip_marker = root / "unzip_called"
+            (fake_bin / "curl").write_text(
+                "#!/usr/bin/env python3\n"
+                "import shutil, sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "out = Path(args[args.index('-o') + 1])\n"
+                "url = [a for a in args if a.startswith('https://')][0]\n"
+                "name = url.rsplit('/', 1)[1]\n"
+                f"shutil.copyfile(Path({str(fixtures)!r}) / name, out)\n"
+            )
+            (fake_bin / "curl").chmod(0o755)
+            (fake_bin / "sha256sum").write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"mode = Path({str(mode_file)!r}).read_text().strip()\n"
+                f"digests = {digests!r}\n"
+                "target = Path(sys.argv[1])\n"
+                "asset = target.name.removesuffix('.zip')\n"
+                "digest = digests[asset] if mode == 'match' else '0' * 64\n"
+                "print(f'{digest}  {target}')\n"
+            )
+            (fake_bin / "sha256sum").chmod(0o755)
+            (fake_bin / "unzip").write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys, zipfile\n"
+                "from pathlib import Path\n"
+                f"Path({str(unzip_marker)!r}).write_text('called')\n"
+                "args = [a for a in sys.argv[1:] if a not in ('-q', '-o')]\n"
+                "d_idx = args.index('-d')\n"
+                "dest = Path(args[d_idx + 1])\n"
+                "zip_path, member = args[0], args[1]\n"
+                "with zipfile.ZipFile(zip_path) as zf:\n"
+                "    zf.extract(member, dest)\n"
+            )
+            (fake_bin / "unzip").chmod(0o755)
+
+            def run_setup(mode: str):
+                mode_file.write_text(mode)
+                if unzip_marker.exists():
+                    unzip_marker.unlink()
+                runner_temp = root / f"runner-{mode}"
+                runner_temp.mkdir(exist_ok=True)
+                gh_out = root / f"gh-out-{mode}"
+                gh_out.write_text("")
+                env = os.environ.copy()
+                env["PATH"] = f"{fake_bin}:{Path(sys.executable).parent}:{env.get('PATH', '/usr/bin:/bin')}"
+                env["RUNNER_TEMP"] = str(runner_temp)
+                env["GITHUB_OUTPUT"] = str(gh_out)
+                proc = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", script_body],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                return proc, gh_out.read_text(), runner_temp
+
+            bad_proc, bad_out, _ = run_setup("mismatch")
+            self.assertNotEqual(bad_proc.returncode, 0)
+            self.assertIn("::error::Bun release archive checksum mismatch", bad_proc.stdout)
+            self.assertFalse(unzip_marker.exists(), "unzip ran despite checksum mismatch")
+            self.assertEqual(bad_out, "", "bun-path was published despite checksum mismatch")
+
+            ok_proc, ok_out, ok_temp = run_setup("match")
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+            self.assertTrue(unzip_marker.exists())
+            self.assertRegex(ok_out, r"^bun-path=.+/bun-linux-x64(?:-baseline)?/bun\n$")
+            bun_path = Path(ok_out.strip().split("=", 1)[1])
+            self.assertTrue(bun_path.is_file())
+            self.assertEqual(stat.S_IMODE(bun_path.stat().st_mode), 0o755)
+            self.assertEqual(list(ok_temp.rglob("*.zip")), [])
 
     def requires_dependabot_to_ignore_droid_action(self):
         dependabot = (ROOT / ".github/dependabot.yml").read_text()
