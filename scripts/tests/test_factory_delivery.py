@@ -1769,6 +1769,63 @@ os.execv(real,[real,*args])
                 self.assertFalse(state["closed"])
                 self.assertEqual(state["prs"], [])
 
+    def allows_distinct_work_item_slugs_sharing_a_suffix(self):
+        from factorylib.delivery import Delivery
+        tree = Path(self.temp.name) / "suffix-slug-tree"
+        work_dir = tree / "factory/work-items"
+        work_dir.mkdir(parents=True)
+        other = work_dir / "WI-003-png-io.md"
+        other.write_text("- **Status**: `done`\n- **GitHub Issue**: `#3`\n"
+                         "- **Target Branch**: `feat/issue-3-png-io`\n")
+        assigned = work_dir / "WI-033-io.md"
+        assigned_body = ("- **Status**: `handoff`\n- **GitHub Issue**: `#33`\n"
+                         "- **Target Branch**: `feat/issue-33-io`\n")
+        assigned.write_text(assigned_body)
+
+        class StubController:
+            def __init__(self, checkout):
+                self.checkout = checkout
+                self.issue_number = 33
+                self.state = {"work_item": "WI-033", "slug": "io", "branch": "feat/issue-33-io"}
+
+        delivery = Delivery(StubController(tree), {"number": 33})
+        work, body = delivery.verify_work_item_status()
+        self.assertEqual(work, assigned)
+        self.assertEqual(body, assigned_body)
+
+        # Terminal verify_done() also accepts WI-033-io.md beside WI-003-png-io.md.
+        done_body = assigned_body.replace("`handoff`", "`done`")
+        assigned.write_text(done_body)
+        main = "d" * 40
+
+        def execute(argv, cwd=None, timeout=30, env=None, **kwargs):
+            if argv[0] == "docker":
+                return (0, "")
+            if argv[0] == "git":
+                return (0, "" if argv[1] == "status" else main + "\n")
+            if argv[0] == "gh" and argv[1:3] == ["pr", "list"]:
+                branch = argv[argv.index("--head") + 1]
+                kind = "implementation" if branch.startswith("feat/") else "metadata"
+                return (0, json.dumps([{
+                    "number": 33, "body": f"<!-- crust-factory-delivery:v1 issue=33 kind={kind} -->",
+                    "state": "MERGED", "mergedAt": "2026-12-27T00:00:00Z",
+                    "isCrossRepository": False, "headRefName": branch, "baseRefName": "main",
+                    "mergeCommit": {"oid": "e" * 40},
+                }]))
+            if argv[0] == "gh" and argv[1:3] == ["api", "repos/LesserLasagna/Crust/branches/main"]:
+                return (0, json.dumps({"commit": {"sha": main}}))
+            if argv[0] == "gh" and "compare/" in argv[2]:
+                return (0, json.dumps({"status": "ahead"}))
+            if argv[0] == "gh" and "contents/" in argv[2]:
+                return (0, json.dumps({"encoding": "base64",
+                                       "content": base64.b64encode(done_body.encode()).decode()}))
+            if argv[0] == str(ROOT / "scripts/openspec"):
+                Path(argv[argv.index("--backend-file") + 1]).write_text("local")
+                return (0, "")
+            raise AssertionError(f"unexpected command: {argv}")
+
+        verify_done(tree, "LesserLasagna/Crust", 33, "io", execute=execute)
+
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryDeliveryTests(name) for name in
@@ -1833,4 +1890,5 @@ def load_tests(loader, tests, pattern):
                               "rejects_partial_handoff_active_change_without_spec_admission_before_worker_launch",
                               "resolves_branch_local_work_item_during_legacy_partial_handoff_revision_and_second_resume",
                               "pauses_cleanly_on_quota_during_partial_handoff_revision",
-                              "rejects_handoff_revision_that_adds_duplicate_work_item_for_slug_before_commit"))
+                              "rejects_handoff_revision_that_adds_duplicate_work_item_for_slug_before_commit",
+                              "allows_distinct_work_item_slugs_sharing_a_suffix"))

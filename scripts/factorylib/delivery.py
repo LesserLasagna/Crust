@@ -72,6 +72,13 @@ def finalized(body):
     return re.sub(r"(?m)^" + re.escape(HANDOFF) + r"(?=\r?$)", DONE, body, count=1)
 
 
+def slug_work_items(work_items_dir, slug):
+    """Work-item files claiming this exact slug, without matching suffix-sharing distinct slugs."""
+    pattern = re.compile(rf"WI-[^-]+-{re.escape(slug)}\.md")
+    return sorted(path for path in work_items_dir.glob(f"WI-*-{slug}.md")
+                  if pattern.fullmatch(path.name))
+
+
 def verify_done(tree, repository, issue, slug, execute=None):
     tree = Path(tree).resolve()
     if type(issue) is not int or issue < 1 or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug):
@@ -129,8 +136,8 @@ def verify_done(tree, repository, issue, slug, execute=None):
                         failure = error
         if failure:
             raise failure
-    local = list((Path(tree) / "factory/work-items").glob(f"WI-*-{slug}.md"))
-    if len(local) != 1 or local[0].is_symlink():
+    local = slug_work_items(Path(tree) / "factory/work-items", slug)
+    if len(local) != 1 or local[0].is_symlink() or not re.fullmatch(rf"WI-[0-9]+-{re.escape(slug)}\.md", local[0].name):
         raise ValueError("done requires one work-item with this issue identity")
     body = forge.file(local[0].relative_to(tree).as_posix(), ref=main)
     if body != local[0].read_text() or body.splitlines().count("- **Status**: `done`") != 1:
@@ -193,7 +200,7 @@ class Delivery:
         if not work.is_file() or work.is_symlink():
             raise ValueError("delivery requires the assigned work-item file")
         work_items_dir = self.c.checkout / "factory/work-items"
-        matches = list(work_items_dir.glob(f"WI-*-{self.c.state['slug']}.md"))
+        matches = slug_work_items(work_items_dir, self.c.state["slug"])
         if matches != [work]:
             raise ValueError("delivery requires exactly one work-item file for this slug")
         id_matches = list(work_items_dir.glob(f"{self.c.state['work_item']}-*.md"))
