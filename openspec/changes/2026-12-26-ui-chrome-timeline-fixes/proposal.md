@@ -21,6 +21,7 @@ Live inspection of Crust (`v0.1.0-main.68.g102e542`) surfaced five UI/UX regress
 
 - `paint-ui`: adds explicit requirements for the 8×2 `PALETTE_16` grid fit, visible stroke slider track contrast, selected `Timeline` toggle chip styling, `NEAREST` + checkerboard timeline thumbnails, and `STROKE` section header naming consistency.
 - `canvas-core`, `crust-cli`, `crust-api`, `crust-mcp`: unaffected (`PALETTE_16`, `Tool::Pencil`, and `History` APIs remain unchanged).
+- `png-io`, `quality-gate`, `factory-pipeline`, `error-insight`, `release-observability`, `alerting`, `product-analytics`, `code-review`, `telemetry`: unaffected; the timeline checkerboard backing is display-only and does not alter saved PNG pixels, telemetry events, or CI/pipeline contracts.
 
 ## Surface Parity
 

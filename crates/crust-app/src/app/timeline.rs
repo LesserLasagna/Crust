@@ -86,7 +86,7 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
         (theme::VIEWPORT, theme::BORDER_SUBTLE, theme::TEXT_SECONDARY)
     };
     let tint = if tile.redoable {
-        egui::Color32::from_white_alpha(96)
+        egui::Color32::from_gray(96)
     } else {
         egui::Color32::WHITE
     };
@@ -105,7 +105,7 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
         );
         let thumb_rect = fit_rect(area, texture.resolution_vec2());
         let checker_uv =
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), (thumb_rect.size() / 8.0).to_pos2());
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), (thumb_rect.size() / 16.0).to_pos2());
         painter.image(tile.checker_id, thumb_rect, checker_uv, tint);
         painter.image(
             texture.id(),
@@ -707,18 +707,18 @@ mod tests {
         );
 
         let checker_id = app.checker_texture(&ctx).id();
-        let mut checker_meshes = 0usize;
+        let mut checker_meshes = Vec::new();
         for clipped in &output.shapes {
             if let egui::Shape::Mesh(mesh) = &clipped.shape {
                 if mesh.texture_id == checker_id {
-                    checker_meshes += 1;
+                    checker_meshes.push(mesh.clone());
                 }
             } else if let egui::Shape::Vec(nested) = &clipped.shape {
                 for child in nested {
                     if let egui::Shape::Mesh(mesh) = child
                         && mesh.texture_id == checker_id
                     {
-                        checker_meshes += 1;
+                        checker_meshes.push(mesh.clone());
                     }
                 }
             }
@@ -726,8 +726,54 @@ mod tests {
         output.textures_delta.clear();
         // 1 for main canvas viewport + at least 2 for Start and current timeline tiles.
         assert!(
-            checker_meshes >= 3,
-            "expected checkerboard backing on viewport and timeline tiles, got {checker_meshes}"
+            checker_meshes.len() >= 3,
+            "expected checkerboard backing on viewport and timeline tiles, got {}",
+            checker_meshes.len()
         );
+        // Timeline checker UVs must use the same 16pt repeat scale as the viewport.
+        let small_checker = checker_meshes
+            .iter()
+            .find(|m| m.calc_bounds().width() < 100.0)
+            .expect("timeline checker mesh");
+        let bounds = small_checker.calc_bounds();
+        let max_uv = small_checker
+            .vertices
+            .iter()
+            .map(|v| v.uv.x)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (max_uv - bounds.width() / 16.0).abs() < 0.01,
+            "expected 16pt checker repeat (uv.x={}, width={})",
+            max_uv,
+            bounds.width()
+        );
+
+        // Undo so tile 1 becomes redoable; its snapshot mesh must stay opaque (alpha == 255)
+        // so the checkerboard does not bleed through opaque pixels.
+        assert!(app.state.undo());
+        let mut redo_out = frame_sized(&ctx, &mut app, size, vec![]);
+        let redo_id = app
+            .timeline_thumbs
+            .texture(1)
+            .expect("redoable tile 1 texture")
+            .id();
+        let redo_vertex_alpha = redo_out
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == redo_id => {
+                    Some(mesh.vertices[0].color)
+                }
+                egui::Shape::Vec(nested) => nested.iter().find_map(|child| match child {
+                    egui::Shape::Mesh(mesh) if mesh.texture_id == redo_id => {
+                        Some(mesh.vertices[0].color)
+                    }
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .expect("redoable thumbnail mesh");
+        redo_out.textures_delta.clear();
+        assert_eq!(redo_vertex_alpha, egui::Color32::from_gray(96));
     }
 }
