@@ -187,7 +187,7 @@ class Delivery:
             raise ValueError("active change cannot coexist with an archived copy of the same slug")
 
     def verify_work_item_status(self, *, allowed=("handoff",),
-                                error="handoff revision must keep work-item status nonterminal"):
+                                error="handoff revision must keep work-item status at handoff"):
         work = self.c.checkout / self.work
         if not work.is_file() or work.is_symlink():
             raise ValueError("delivery requires the assigned work-item file")
@@ -227,7 +227,11 @@ class Delivery:
             raise ValueError("handoff revision cannot recreate an active change directory")
         self.verify_archived_spec()
         allowed = ("handoff",) if require_handoff_status else ("triage", "spec", "implement", "score", "handoff")
-        self.verify_work_item_status(allowed=allowed)
+        error = (
+            "handoff revision must keep work-item status at handoff"
+            if require_handoff_status else "handoff revision must keep work-item status nonterminal"
+        )
+        self.verify_work_item_status(allowed=allowed, error=error)
         self.strict()
 
     def revise_implementation(self, revision, branch):

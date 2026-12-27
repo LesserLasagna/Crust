@@ -621,15 +621,20 @@ class Controller:
         from .delivery import Delivery
         delivery = Delivery(self, issue)
         nonterminal = ("triage", "spec", "implement", "score", "handoff")
+        nonterminal_error = "handoff revision must keep work-item status nonterminal"
+        revised = False
         while True:
             try:
                 self.quality().score(issue)
+                if revised:
+                    self.state["reason"] = "Both independent current-head scorer records approve"
+                    self.save()
                 return
             except RevisionNeeded as revision:
                 change_dir = self.checkout / "openspec/changes" / self.state["slug"]
                 had_change = change_dir.exists()
                 if had_change:
-                    delivery.verify_work_item_status(allowed=nonterminal)
+                    delivery.verify_work_item_status(allowed=nonterminal, error=nonterminal_error)
                     self.run_intake()
                 self.consume_revision_attempt(reason="Independent scorers require a bounded revision")
                 self.push_checkpoint()
@@ -637,7 +642,9 @@ class Controller:
                 feedback = self.revision_feedback(revision.findings, handoff=not had_change)
                 self.adopt(self.worker(issue, "implement", feedback=feedback))
                 if had_change:
-                    delivery.verify_work_item_status(allowed=nonterminal)
+                    if not change_dir.exists():
+                        raise ValueError("active-change revision cannot remove the active change directory")
+                    delivery.verify_work_item_status(allowed=nonterminal, error=nonterminal_error)
                     delivery.verify_active_change_tasks(change_dir)
                     delivery.verify_no_conflicting_archive()
                     self.run_intake()
@@ -647,6 +654,7 @@ class Controller:
                 self.quality().gate()
                 self.push_checkpoint()
                 self.publish(checkpoint_stage="score")
+                revised = True
 
     def triage(self, issue):
         output = self.worker(issue, "triage")
