@@ -82,6 +82,11 @@ Online readiness SHALL inspect actual branch protection, relevant workflow enabl
 - WHEN online readiness assesses `review-evidence`
 - THEN `review-evidence` is reported as `not-run` (`required: false`) rather than falsely reporting `passed` or weakening strict `completed_review` run-to-PR provenance, while open reviewable PRs targeting `main` without valid current-head review evidence or truncated open PR pages remain `blocked` and delivery still enforces strict `completed_review` on the open PR before merge
 
+#### Scenario: Open reviewable PR review is stale only behind a review workflow update on main
+- GIVEN a non-truncated open PR page (`< 10` open PRs) has no open reviewable pull request passing `completed_review` against `main`'s current `.github/workflows/droid-review.yml`, and an open reviewable pull request targeting `main` has a trusted, non-skipped current-head combined code and security review whose `.github/workflows/droid-review.yml` matches its `base_sha` (the PR did not edit the review workflow) while `main` is strictly `ahead` of `base_sha` with an updated `.github/workflows/droid-review.yml`
+- WHEN online readiness assesses `review-evidence`
+- THEN `review-evidence` is reported as `not-run` (`required: false`) rather than falsely reporting `passed` or deadlocking pipeline startup before the controller can refresh the PR onto `main`, while PRs that edit `.github/workflows/droid-review.yml`, diverge from `main`, fail/skip review, or appear on a truncated open PR page remain `blocked` and delivery still enforces strict current-`main` `completed_review` before merge
+
 #### Scenario: Atomic destination bypass is missing or restricted
 - GIVEN an active ruleset restricting a two-parent `refs/heads/main` ref update (such as `pull_request`, `required_linear_history`, or `required_status_checks`), an unpaginated/truncated rule set, or an effective classic `branchProtectionRule` denies the controller's direct ref update
 - WHEN online delivery readiness runs

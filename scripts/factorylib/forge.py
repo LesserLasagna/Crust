@@ -107,7 +107,8 @@ def valid_findings(findings, *, require_resolved=True):
     return True
 
 
-def completed_review(forge, comments, head, pr_number, base_ref, base_sha, *, require_resolved=True):
+def completed_review(forge, comments, head, pr_number, base_ref, base_sha, *,
+                     require_resolved=True, workflow_ref="main"):
     security_pattern = (r"security review:\s*no findings\." if require_resolved
                         else r"security review:\s*(?:no findings\.|[1-9][0-9]*\s+(?:open\s+|security\s+)?findings?\b)")
     for comment in comments:
@@ -148,7 +149,7 @@ def completed_review(forge, comments, head, pr_number, base_ref, base_sha, *, re
                 continue
             # A head that edits the review workflow could attest to its own review.
             workflow = ".github/workflows/droid-review.yml"
-            if forge.file(workflow, ref=head) != forge.file(workflow):
+            if forge.file(workflow, ref=head) != forge.file(workflow, ref=workflow_ref):
                 continue
             jobs = forge.api(f"actions/runs/{marker[2]}/jobs?per_page=100")["jobs"]
             if len(jobs) >= 100:

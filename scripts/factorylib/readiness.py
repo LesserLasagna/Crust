@@ -404,6 +404,7 @@ def online(report, contract):
 
     def check_review_evidence():
         remediation = "Verify a real current-head code/security completion, not a skipped green job."
+        workflow = ".github/workflows/droid-review.yml"
         try:
             prs = forge.read(
                 "pr", "list", "--repo", contract["repository"], "--state", "open",
@@ -419,20 +420,57 @@ def online(report, contract):
                 and pr.get("isCrossRepository") is not True
                 and (pr.get("author") or {}).get("login") not in dependabot
             ]
+            stale_workflow = None
+            main_workflow = None
             for pr in open_reviewable:
                 try:
                     comments = forge.api(f"issues/{pr['number']}/comments?per_page=100")
                     if len(comments) >= 100:
                         continue
-                    run_id = completed_review(forge, comments, pr["headRefOid"], pr["number"],
-                                              "main", pr["baseRefOid"], require_resolved=False)
-                    report.add(
-                        "review-evidence", "passed",
-                        f"Actual trusted code/security review: https://github.com/{contract['repository']}/actions/runs/{run_id}",
-                    )
-                    return
+                    try:
+                        run_id = completed_review(forge, comments, pr["headRefOid"], pr["number"],
+                                                  "main", pr["baseRefOid"], require_resolved=False)
+                        report.add(
+                            "review-evidence", "passed",
+                            f"Actual trusted code/security review: https://github.com/{contract['repository']}/actions/runs/{run_id}",
+                        )
+                        return
+                    except ValueError:
+                        if stale_workflow is not None or len(prs) >= 10:
+                            continue
+                        head_sha = pr.get("headRefOid")
+                        base_sha = pr.get("baseRefOid")
+                        if (not isinstance(head_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", head_sha)
+                                or not isinstance(base_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", base_sha)):
+                            continue
+                        if main_workflow is None:
+                            main_workflow = forge.file(workflow)
+                        if forge.file(workflow, ref=head_sha) == main_workflow:
+                            continue
+                        run_id = completed_review(
+                            forge, comments, head_sha, pr["number"],
+                            "main", base_sha, require_resolved=False, workflow_ref=base_sha,
+                        )
+                        comparison = forge.read(
+                            "api", f"repos/{contract['repository']}/compare/{base_sha}...main",
+                            "--jq", "{status: .status}",
+                        )
+                        if isinstance(comparison, dict) and comparison.get("status") == "ahead":
+                            stale_workflow = (pr["number"], run_id)
                 except ValueError:
                     continue
+            if stale_workflow is not None and len(prs) < 10:
+                pr_number, run_id = stale_workflow
+                report.add(
+                    "review-evidence", "not-run",
+                    f"Open PR #{pr_number} has a verified base-commit review "
+                    f"https://github.com/{contract['repository']}/actions/runs/{run_id} "
+                    f"without modifying {workflow}, but main updated {workflow} after the PR base; "
+                    "delivery enforces strict current-main review evidence on the open PR before merge.",
+                    "Refresh an open non-draft same-repo PR onto main to verify current-main review-evidence directly.",
+                    required=False,
+                )
+                return
             if open_reviewable or len(prs) >= 10:
                 report.add("review-evidence", "blocked", "recent review evidence unavailable", remediation)
                 return
