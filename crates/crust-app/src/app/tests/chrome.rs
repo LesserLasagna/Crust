@@ -95,6 +95,20 @@ fn stroke_section_header_and_slider_rail_contrast() {
         has_viewport_rail,
         "stroke slider rail should use VIEWPORT fill for contrast against PANEL"
     );
+    let has_violet_numeric_border = shapes.iter().any(|shape| match shape {
+        egui::Shape::Rect(r) => {
+            r.rect.max.x <= 176.0
+                && r.rect.width() >= 24.0
+                && r.rect.width() <= 60.0
+                && r.rect.height() >= 14.0
+                && r.stroke.color == theme::BORDER_VIOLET
+        }
+        _ => false,
+    });
+    assert!(
+        has_violet_numeric_border,
+        "stroke numeric DragValue should retain BORDER_VIOLET outline"
+    );
 }
 
 #[test]
