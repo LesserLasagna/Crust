@@ -92,7 +92,7 @@ Every `Factory-AI/droid-action` reference under `.github/workflows/` (both `uses
 - THEN it reports a `workflows` finding at the offending step line naming the problem
 
 ### Requirement: Automated Claude Code Review Fallback
-When `Droid Auto Review` skips or fails (such as `usage_limit` quota exhaustion or missing `FACTORY_API_KEY`) in `.github/workflows/droid-review.yml`, and `ANTHROPIC_API_KEY` is configured, the workflow SHALL run a read-only **Claude Code** review across Standards and Spec axes on the PR diff and post the summary comment on the PR. If `ANTHROPIC_API_KEY` is absent, it MUST emit a notice and fail whenever Droid failed.
+When `Droid Auto Review` skips or fails (quota exhaustion, missing `FACTORY_API_KEY`, or failed `Setup Bun`) in `.github/workflows/droid-review.yml`, and `ANTHROPIC_API_KEY` is configured, the workflow SHALL run the trusted base `scripts/claude-review` fallback across Standards and Spec axes and post its PR summary. If `ANTHROPIC_API_KEY` is absent or the fallback fails, the job MUST emit a notice and fail whenever `FACTORY_API_KEY` was set and neither reviewer succeeded.
 
 #### Scenario: Droid hits usage limit and Anthropic key is configured
 - GIVEN a non-draft pull request where `Run Droid Auto Review` fails (for example due to `usage_limit`)
@@ -101,11 +101,18 @@ When `Droid Auto Review` skips or fails (such as `usage_limit` quota exhaustion 
 - THEN `scripts/claude-review` runs a read-only Standards and Spec review against the PR diff and posts the summary comment on the PR
 - AND the `droid-review` job completes green only after the fallback review succeeds
 
-#### Scenario: Droid fails and Anthropic key is absent
-- GIVEN a non-draft pull request where `Run Droid Auto Review` fails
-- AND `ANTHROPIC_API_KEY` is not configured
-- WHEN `.github/workflows/droid-review.yml` evaluates the fallback condition
-- THEN it emits a clear `::notice::` that Claude Code fallback was skipped due to missing `ANTHROPIC_API_KEY`
+#### Scenario: Bun setup fails and Anthropic key is configured
+- GIVEN a non-draft pull request with both `FACTORY_API_KEY` and `ANTHROPIC_API_KEY` configured where `Setup Bun` fails (for example during an upstream Bun download or checksum verification failure)
+- WHEN `.github/workflows/droid-review.yml` continues after the failure-tolerant `Setup Bun` step
+- THEN `Checkout pinned review action`, `Bind retargeted reviews to fresh code and security results`, and `Run Droid Auto Review` are skipped
+- AND `Run Claude Code Review Fallback` invokes the trusted base `scripts/claude-review` helper with `reason=bun_setup_failed` and supported CLI flags
+- AND the `droid-review` job completes green only after the fallback review succeeds
+
+#### Scenario: Neither reviewer succeeds with Factory key configured
+- GIVEN a non-draft pull request with `FACTORY_API_KEY` configured where `Setup Bun` or `Run Droid Auto Review` fails
+- AND either `ANTHROPIC_API_KEY` is absent or `Run Claude Code Review Fallback` exits nonzero (while the workflow is not cancelled)
+- WHEN `.github/workflows/droid-review.yml` evaluates the final `!cancelled()` fail-closed step
+- THEN it emits a clear `::notice::` that neither reviewer succeeded
 - AND the `droid-review` job fails rather than reporting a false approval
 
 ## Cross-Spec Impact

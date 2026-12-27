@@ -3,11 +3,17 @@
 import hashlib
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+import json
+import os
 from pathlib import Path
 import re
+import shlex
+import stat
 import subprocess
+import sys
 import tempfile
 import unittest
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -72,15 +78,24 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertNotIn("contents: write", body)
         self.assertLess(body.index("docker login ghcr.io"), body.index("scripts/in-container just preflight"))
         self.assertLess(body.index("scripts/in-container just preflight"), body.index("repository: Factory-AI/droid-action"))
-        # Only the Droid step may continue-on-error so the Claude fallback can run, and
-        # the job must still fail closed when neither review completes successfully.
-        self.assertEqual(body.count("continue-on-error"), 1)
+        # Only Setup Bun and the Droid step may continue-on-error so a Bun setup or
+        # Droid failure reaches the Claude fallback while the job still fails closed
+        # when neither review completes successfully.
+        self.assertEqual(body.count("continue-on-error"), 2)
         self.assertRegex(
             body,
-            r"- name: Run Droid Auto Review\n\s+id: droid\n\s+if: steps\.key\.outputs\.present == 'true'\n\s+continue-on-error: true",
+            r"- name: Setup Bun\n\s+id: bun\n\s+if: steps\.key\.outputs\.present == 'true'\n\s+continue-on-error: true",
+        )
+        self.assertRegex(
+            body,
+            r"- name: Run Droid Auto Review\n\s+id: droid\n\s+if: steps\.key\.outputs\.present == 'true' && steps\.bun\.outcome == 'success'\n\s+continue-on-error: true",
         )
         self.assertIn(
-            "if: steps.key.outputs.present == 'true' && steps.droid.outcome != 'success' && steps.claude.outcome != 'success'",
+            "if: (steps.key.outputs.present != 'true' || steps.bun.outcome != 'success' || steps.droid.outcome == 'failure') && steps.anthropic_key.outputs.present == 'true'",
+            body,
+        )
+        self.assertIn(
+            'if: "!cancelled() && steps.key.outputs.present == \'true\' && steps.droid.outcome != \'success\' && steps.claude.outcome != \'success\'"',
             body,
         )
         self.assertIn("exit 1", body[body.index("Fail when Droid review failed without Claude fallback"):])
@@ -103,6 +118,12 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                          {"opened", "edited", "reopened", "synchronize", "ready_for_review"})
         self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", body)
         self.assertIn("run: .reports/review-base/scripts/in-container just preflight", body)
+        # The credentialed review job must never restore PR-writable setup-bun caches;
+        # it fetches the pinned Bun release archive directly and verifies SHA-256 before extraction.
+        self.assertNotIn("oven-sh/setup-bun", body)
+        self.assertIn("https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/${asset}.zip", body)
+        self.assertLess(body.index('sha256sum "${tmp}/${asset}.zip"'), body.index('unzip -q -o "${tmp}/${asset}.zip"'))
+        self.assertIn("path_to_bun_executable: ${{ steps.bun.outputs.bun-path }}", body)
 
     def requires_non_mutating_readiness_and_sanitized_reports(self):
         body = job(self.text, "droid-pipeline")
@@ -485,6 +506,205 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             write_fixture(both_dir, v14_line + v15_line)
             with self.assertRaisesRegex(ValueError, "found 2"):
                 module.apply_patch(both_dir)
+
+    def requires_claude_fallback_invocation_to_match_trusted_helper_cli(self):
+        review = (WORKFLOWS / "droid-review.yml").read_text()
+        match = re.search(
+            r"- name: Run Claude Code Review Fallback\n"
+            r".*?\n\s+run: \|\n((?:          [^\n]*\n)+)",
+            review,
+            re.S,
+        )
+        self.assertIsNotNone(match)
+        script_body = "\n".join(line[10:] for line in match[1].splitlines())
+        self.assertIn("python3 -I ", script_body)
+        claude_bytes = (ROOT / "scripts/claude-review").read_bytes()
+        claude_digest = hashlib.sha256(claude_bytes).hexdigest()
+        self.assertIn(f'expected="{claude_digest}"', script_body)
+
+        inv_match = re.search(r'(python3 -I "\$script"(?:[^\n]*\\\n)*[^\n]+)', script_body)
+        self.assertIsNotNone(inv_match)
+        flat_cmd = inv_match[1].replace("\\\n", " ")
+        tokens = shlex.split(flat_cmd)
+        self.assertEqual(tokens[:3], ["python3", "-I", "$script"])
+        substitutions = {
+            "$PR_NUMBER": "229",
+            "${{ github.repository }}": "LesserLasagna/Crust",
+            "$HEAD_SHA": "a" * 40,
+            "$reason": "bun_setup_failed",
+        }
+        argv = [substitutions.get(tok, tok) for tok in tokens[3:]]
+
+        loader = SourceFileLoader("claude_review_cli_contract", str(ROOT / "scripts/claude-review"))
+        spec = spec_from_loader(loader.name, loader)
+        claude_mod = module_from_spec(spec)
+        loader.exec_module(claude_mod)
+
+        parsed = claude_mod.parse_args(argv)
+        self.assertEqual(parsed.pr, "229")
+        self.assertEqual(parsed.repo, "LesserLasagna/Crust")
+        self.assertEqual(parsed.head_sha, "a" * 40)
+        self.assertEqual(parsed.trusted_root, ".reports/review-base")
+        self.assertEqual(parsed.reason, "bun_setup_failed")
+
+    def requires_verified_bun_download_to_reject_checksum_mismatch(self):
+        review = (WORKFLOWS / "droid-review.yml").read_text()
+        verify = job(self.text, "verify-droid-retarget")
+        review_ver = re.search(
+            r"https://github\.com/oven-sh/bun/releases/download/bun-v([0-9]+\.[0-9]+\.[0-9]+)/\$\{asset\}\.zip",
+            review,
+        )
+        verify_ver = re.search(r"(?m)^\s*bun-version:\s*([0-9]+\.[0-9]+\.[0-9]+)\s*$", verify)
+        self.assertIsNotNone(review_ver)
+        self.assertIsNotNone(verify_ver)
+        self.assertEqual(review_ver[1], verify_ver[1])
+        bun_version = review_ver[1]
+
+        match = re.search(
+            r"- name: Setup Bun\n"
+            r".*?\n\s+run: \|\n((?:          [^\n]*\n)+)",
+            review,
+            re.S,
+        )
+        self.assertIsNotNone(match)
+        script_body = "\n".join(line[10:] for line in match[1].splitlines()) + "\n"
+        digests = dict(re.findall(r'asset="(bun-linux-x64(?:-baseline)?)"\n\s*expected="([0-9a-f]{64})"', script_body))
+        self.assertEqual(set(digests.keys()), {"bun-linux-x64", "bun-linux-x64-baseline"})
+
+        with tempfile.TemporaryDirectory(prefix="crust-bun-setup-") as tmp:
+            root = Path(tmp)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fixtures = root / "fixtures"
+            fixtures.mkdir()
+            for asset in digests:
+                zip_path = fixtures / f"{asset}.zip"
+                with zipfile.ZipFile(zip_path, "w") as zf:
+                    zf.writestr(f"{asset}/bun", "#!/bin/sh\necho fake-bun\n")
+
+            mode_file = root / "sha_mode"
+            curl_argv_file = root / "curl_argv.json"
+            sha_argv_file = root / "sha_argv.json"
+            unzip_argv_file = root / "unzip_argv.json"
+            (fake_bin / "curl").write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, shutil, sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                f"Path({str(curl_argv_file)!r}).write_text(json.dumps(args))\n"
+                "out = Path(args[args.index('-o') + 1])\n"
+                "url = [a for a in args if a.startswith('https://')][0]\n"
+                "name = url.rsplit('/', 1)[1]\n"
+                f"shutil.copyfile(Path({str(fixtures)!r}) / name, out)\n"
+            )
+            (fake_bin / "curl").chmod(0o755)
+            (fake_bin / "sha256sum").write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                f"Path({str(sha_argv_file)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+                f"mode = Path({str(mode_file)!r}).read_text().strip()\n"
+                f"digests = {digests!r}\n"
+                "target = Path(sys.argv[1])\n"
+                "asset = target.name.removesuffix('.zip')\n"
+                "digest = digests[asset] if mode == 'match' else '0' * 64\n"
+                "print(f'{digest}  {target}')\n"
+            )
+            (fake_bin / "sha256sum").chmod(0o755)
+            (fake_bin / "unzip").write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys, zipfile\n"
+                "from pathlib import Path\n"
+                f"Path({str(unzip_argv_file)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+                "args = [a for a in sys.argv[1:] if a not in ('-q', '-o')]\n"
+                "d_idx = args.index('-d')\n"
+                "dest = Path(args[d_idx + 1])\n"
+                "zip_path, member = args[0], args[1]\n"
+                "with zipfile.ZipFile(zip_path) as zf:\n"
+                "    zf.extract(member, dest)\n"
+            )
+            (fake_bin / "unzip").chmod(0o755)
+
+            def run_setup(mode: str):
+                mode_file.write_text(mode)
+                for p in (curl_argv_file, sha_argv_file, unzip_argv_file):
+                    if p.exists():
+                        p.unlink()
+                runner_temp = root / f"runner-{mode}"
+                runner_temp.mkdir(exist_ok=True)
+                gh_out = root / f"gh-out-{mode}"
+                gh_out.write_text("")
+                env = os.environ.copy()
+                env["PATH"] = f"{fake_bin}:{Path(sys.executable).parent}:{env.get('PATH', '/usr/bin:/bin')}"
+                env["RUNNER_TEMP"] = str(runner_temp)
+                env["GITHUB_OUTPUT"] = str(gh_out)
+                proc = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", script_body],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                return proc, gh_out.read_text(), runner_temp
+
+            bad_proc, bad_out, bad_temp = run_setup("mismatch")
+            self.assertNotEqual(bad_proc.returncode, 0)
+            self.assertIn("::error::Bun release archive checksum mismatch", bad_proc.stdout)
+            self.assertFalse(unzip_argv_file.exists(), "unzip ran despite checksum mismatch")
+            self.assertEqual(bad_out, "", "bun-path was published despite checksum mismatch")
+            bad_curl_argv = json.loads(curl_argv_file.read_text())
+            bad_dest = Path(bad_curl_argv[-1])
+            bad_asset = bad_dest.name.removesuffix(".zip")
+            self.assertIn(bad_asset, digests)
+            self.assertTrue(bad_dest.is_relative_to(bad_temp))
+            self.assertEqual(
+                bad_curl_argv,
+                [
+                    "-fsSL",
+                    "--retry",
+                    "3",
+                    "--retry-delay",
+                    "2",
+                    "--max-time",
+                    "60",
+                    f"https://github.com/oven-sh/bun/releases/download/bun-v{bun_version}/{bad_asset}.zip",
+                    "-o",
+                    str(bad_dest),
+                ],
+            )
+            self.assertEqual(json.loads(sha_argv_file.read_text()), [str(bad_dest)])
+
+            ok_proc, ok_out, ok_temp = run_setup("match")
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+            self.assertTrue(unzip_argv_file.exists())
+            self.assertRegex(ok_out, r"^bun-path=.+/bun-linux-x64(?:-baseline)?/bun\n$")
+            bun_path = Path(ok_out.strip().split("=", 1)[1])
+            self.assertTrue(bun_path.is_file())
+            self.assertEqual(stat.S_IMODE(bun_path.stat().st_mode), 0o755)
+            self.assertEqual(list(ok_temp.rglob("*.zip")), [])
+            ok_curl_argv = json.loads(curl_argv_file.read_text())
+            ok_dest = Path(ok_curl_argv[-1])
+            ok_asset = ok_dest.name.removesuffix(".zip")
+            self.assertEqual(
+                ok_curl_argv,
+                [
+                    "-fsSL",
+                    "--retry",
+                    "3",
+                    "--retry-delay",
+                    "2",
+                    "--max-time",
+                    "60",
+                    f"https://github.com/oven-sh/bun/releases/download/bun-v{bun_version}/{ok_asset}.zip",
+                    "-o",
+                    str(ok_dest),
+                ],
+            )
+            self.assertEqual(json.loads(sha_argv_file.read_text()), [str(ok_dest)])
+            self.assertEqual(
+                json.loads(unzip_argv_file.read_text()),
+                ["-q", "-o", str(ok_dest), f"{ok_asset}/bun", "-d", str(ok_dest.parent)],
+            )
 
     def requires_dependabot_to_ignore_droid_action(self):
         dependabot = (ROOT / ".github/dependabot.yml").read_text()

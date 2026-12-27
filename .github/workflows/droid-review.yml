@@ -69,8 +69,34 @@ jobs:
       - name: Verify the pinned review environment
         if: steps.key.outputs.present == 'true'
         run: .reports/review-base/scripts/in-container just preflight
-      - name: Checkout pinned review action
+      - name: Setup Bun
+        id: bun
         if: steps.key.outputs.present == 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if grep -qw avx2 /proc/cpuinfo; then
+            asset="bun-linux-x64"
+            expected="94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb"
+          else
+            asset="bun-linux-x64-baseline"
+            expected="dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463"
+          fi
+          tmp="$(mktemp -d "${RUNNER_TEMP}/bun-XXXXXX")"
+          curl -fsSL --retry 3 --retry-delay 2 --max-time 60 \
+            "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/${asset}.zip" \
+            -o "${tmp}/${asset}.zip"
+          actual="$(sha256sum "${tmp}/${asset}.zip" | awk '{print $1}')"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Bun release archive checksum mismatch (${asset}.zip)"
+            exit 1
+          fi
+          unzip -q -o "${tmp}/${asset}.zip" "${asset}/bun" -d "$tmp"
+          rm -f "${tmp}/${asset}.zip"
+          chmod 0755 "${tmp}/${asset}/bun"
+          echo "bun-path=${tmp}/${asset}/bun" >>"$GITHUB_OUTPUT"
+      - name: Checkout pinned review action
+        if: steps.key.outputs.present == 'true' && steps.bun.outcome == 'success'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Factory-AI/droid-action
@@ -80,7 +106,7 @@ jobs:
       # The pinned action remembers only the head, not its base. Edited events
       # must bypass both diff memory and the automatic security-review cache.
       - name: Bind retargeted reviews to fresh code and security results
-        if: steps.key.outputs.present == 'true'
+        if: steps.key.outputs.present == 'true' && steps.bun.outcome == 'success'
         run: |
           set -euo pipefail
           if [ -x .reports/review-base/scripts/patch-droid-retarget ]; then
@@ -98,12 +124,13 @@ jobs:
           fi
       - name: Run Droid Auto Review
         id: droid
-        if: steps.key.outputs.present == 'true'
+        if: steps.key.outputs.present == 'true' && steps.bun.outcome == 'success'
         continue-on-error: true
         uses: ./.reports/droid-action
         with:
           factory_api_key: ${{ secrets.FACTORY_API_KEY }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
+          path_to_bun_executable: ${{ steps.bun.outputs.bun-path }}
           automatic_review: true
           review_auto_triggers: opened,edited,reopened,synchronize,ready_for_review
           automatic_security_review: true
@@ -111,24 +138,24 @@ jobs:
           allowed_bots: factory-droid
       - name: Run Claude Code Review Fallback
         id: claude
-        if: (steps.key.outputs.present != 'true' || steps.droid.outcome == 'failure') && steps.anthropic_key.outputs.present == 'true'
+        if: (steps.key.outputs.present != 'true' || steps.bun.outcome != 'success' || steps.droid.outcome == 'failure') && steps.anthropic_key.outputs.present == 'true'
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           reason="usage_limit_or_unavailable"
           if [ "${{ steps.key.outputs.present }}" != "true" ]; then
             reason="missing_factory_api_key"
+          elif [ "${{ steps.bun.outcome }}" != "success" ]; then
+            reason="bun_setup_failed"
           fi
-          git fetch --no-tags --depth=1 origin "$BASE_SHA" "$HEAD_SHA"
           if [ -x .reports/review-base/scripts/claude-review ]; then
             script=".reports/review-base/scripts/claude-review"
           else
-            expected="d4d107b99055baaae42d8eafa5ec491074b0ff0517faf29a460e379ffe017067"
+            expected="43bdeddae84143303036b8e7aa1a4f063a5c5fadb92dfdba25fd58e005280840"
             actual="$(sha256sum scripts/claude-review | awk '{print $1}')"
             if [ "$actual" != "$expected" ]; then
               echo "::error::Refusing unverified PR-controlled claude-review during bootstrap"
@@ -139,12 +166,11 @@ jobs:
           python3 -I "$script" \
             --pr "$PR_NUMBER" \
             --repo "${{ github.repository }}" \
-            --base-sha "$BASE_SHA" \
             --head-sha "$HEAD_SHA" \
             --trusted-root .reports/review-base \
             --reason "$reason"
       - name: Fail when Droid review failed without Claude fallback
-        if: steps.key.outputs.present == 'true' && steps.droid.outcome != 'success' && steps.claude.outcome != 'success'
+        if: "!cancelled() && steps.key.outputs.present == 'true' && steps.droid.outcome != 'success' && steps.claude.outcome != 'success'"
         run: |
           echo "::notice::Droid Auto Review did not complete and Claude Code fallback did not succeed (check ANTHROPIC_API_KEY)."
           exit 1
