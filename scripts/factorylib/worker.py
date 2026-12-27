@@ -146,7 +146,7 @@ def tree_work_item_identity(root, issue_number, *, label):
     found = []
     for path in sorted((Path(root) / "factory/work-items").glob("WI-*.md")):
         match = re.fullmatch(r"(WI-[0-9]+)-([a-z0-9][a-z0-9-]*)\.md", path.name)
-        if not match or path.is_symlink():
+        if not match or path.is_symlink() or not path.is_file():
             continue
         issues, branches = identity_fields(path.read_text())
         if line in issues:

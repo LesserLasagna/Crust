@@ -382,6 +382,8 @@ if args[:3] == ['remote','set-url','origin']:
 if args[-2:] in (['var','GIT_AUTHOR_IDENT'], ['var','GIT_COMMITTER_IDENT']):
     print('Fixture <fixture@example.test> 0 +0000')
     sys.exit(0)
+if args[:2] == ['merge','--no-edit'] and (root/'real-merge').exists():
+    os.execv(real,[real,'-c','user.name=Fixture','-c','user.email=fixture@example.test',*args])
 if args[0] == 'commit' or args[:2] == ['merge','--no-edit']:
     tree=subprocess.check_output([real,'write-tree'],text=True).strip()
     parent=subprocess.check_output([real,'rev-parse','HEAD'],text=True).strip()
@@ -1827,6 +1829,15 @@ os.execv(real,[real,*args])
 
         verify_done(tree, "LesserLasagna/Crust", 33, "io", execute=execute)
 
+        # An unrelated directory whose name matches WI-NNN-<slug>.md must not abort ownership scans.
+        nested_dir = work_dir / "WI-035-extra-io.md"
+        nested_dir.mkdir()
+        (nested_dir / "notes.md").write_text("unrelated directory artifact\n")
+        assigned.write_text(assigned_body)
+        self.assertEqual(delivery.verify_work_item_status(), (assigned, assigned_body))
+        assigned.write_text(done_body)
+        verify_done(tree, "LesserLasagna/Crust", 33, "io", execute=execute)
+
         # A second canonical work item claiming the same issue #33 under a distinct suffix-sharing slug
         # must be rejected by both handoff and terminal verification so recovery stays consistent.
         duplicate_issue = work_dir / "WI-034-png-io.md"
@@ -1838,6 +1849,30 @@ os.execv(real,[real,*args])
         assigned.write_text(done_body)
         with self.assertRaisesRegex(ValueError, "multiple work-items for this issue"):
             verify_done(tree, "LesserLasagna/Crust", 33, "io", execute=execute)
+
+    def rejects_main_refresh_that_introduces_duplicate_work_item_ownership_before_push(self):
+        branch = "feat/issue-1001-issue-1001"
+        (self.directory / "deny-atomic-push").touch()
+        initial = self.controller(timeout=60)
+        self.assertNotEqual(initial.returncode, 0)
+        (self.directory / "deny-atomic-push").unlink()
+        before_head = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", branch], text=True, timeout=30).strip()
+        # Advance main with a second canonical work item claiming issue #1001 under a distinct slug.
+        (self.directory / "real-merge").touch()
+        self.push_branch_change(
+            "main", "main", "factory/work-items/WI-9999-other-slug.md",
+            "- **Status**: `handoff`\n- **GitHub Issue**: `#1001`\n"
+            "- **Target Branch**: `feat/issue-1001-other-slug`\n")
+        resumed = self.controller(timeout=60)
+        self.assertNotEqual(resumed.returncode, 0)
+        self.assertIn("multiple work-items for this issue", resumed.stderr)
+        after_head = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", branch], text=True, timeout=30).strip()
+        self.assertEqual(after_head, before_head)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertFalse(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["OPEN"])
 
 
 def load_tests(loader, tests, pattern):
@@ -1904,4 +1939,5 @@ def load_tests(loader, tests, pattern):
                               "resolves_branch_local_work_item_during_legacy_partial_handoff_revision_and_second_resume",
                               "pauses_cleanly_on_quota_during_partial_handoff_revision",
                               "rejects_handoff_revision_that_adds_duplicate_work_item_for_slug_before_commit",
-                              "allows_distinct_work_item_slugs_sharing_a_suffix"))
+                              "allows_distinct_work_item_slugs_sharing_a_suffix",
+                              "rejects_main_refresh_that_introduces_duplicate_work_item_ownership_before_push"))

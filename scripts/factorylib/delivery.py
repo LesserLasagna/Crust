@@ -138,14 +138,14 @@ def verify_done(tree, repository, issue, slug, execute=None):
             raise failure
     local = slug_work_items(Path(tree) / "factory/work-items", slug)
     match = re.fullmatch(rf"(WI-[0-9]+)-{re.escape(slug)}\.md", local[0].name) if len(local) == 1 else None
-    if not match or local[0].is_symlink():
+    if not match or local[0].is_symlink() or not local[0].is_file():
         raise ValueError("done requires one work-item with this issue identity")
-    if tree_work_item_identity(Path(tree), issue, label="main") != (slug, match[1]):
-        raise ValueError("done requires unique work-item ownership for this issue")
     body = forge.file(local[0].relative_to(tree).as_posix(), ref=main)
     if body != local[0].read_text() or body.splitlines().count("- **Status**: `done`") != 1:
         raise ValueError("done requires finalized matching work-item metadata on main")
     exact_work_item(body, issue, f"feat/issue-{issue}-{slug}")
+    if tree_work_item_identity(Path(tree), issue, label="main") != (slug, match[1]):
+        raise ValueError("done requires unique work-item ownership for this issue")
     if forge.api("branches/main")["commit"]["sha"] != main:
         raise ValueError("main changed during terminal validation; validate the current main checkout")
 
@@ -477,6 +477,11 @@ class Delivery:
             c.save()
             c.publish()
             c.git("merge", "--no-edit", "origin/main")
+            if kind == "implementation":
+                self.verify_handoff_invariants(require_handoff_status=True)
+            elif kind == "metadata":
+                self.verify_work_item_status(
+                    allowed=("done",), error="metadata refresh must keep work-item status at done")
         c.state["head"] = c.git("rev-parse", "HEAD")
         c.state["evidence"] = []
         c.save()
