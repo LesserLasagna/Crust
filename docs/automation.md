@@ -89,6 +89,18 @@ Remote readback is authoritative, and saved reports cannot fabricate passing
 evidence. Hosted recovery preserves published checkpoints, not unpublished
 edits. Local failed checkouts remain available for diagnosis.
 
+During handoff resume, main refresh, and partial score-to-handoff recovery, if
+independent scorers return `revise` on the implementation head, the controller
+consumes one attempt from the shared persisted `attempts.revision` budget
+(capped by `factory/runtime-policy.json`), preserves any already gate-verified
+head before worker launch, runs a bounded `implement` revision with the scorer
+findings, re-verifies handoff artifacts (archived spec, nonterminal work-item
+status, active-change tasks/intake when unarchived), re-runs the full gate,
+pushes the revised head, and re-scores. Because a revision replaces the PR head,
+fresh CI and trusted Droid review evidence are required for the new head before
+merge. Scorer rejections on metadata-only PRs stay outside the implementation
+revision loop and stop without launching an implementation worker.
+
 `factory/runtime-policy.json` is the budget source: three revision attempts,
 three main-refresh attempts, ten minutes per worker/external wait, and a
 58-minute controller deadline. The hosted job allows 80 minutes for setup and

@@ -536,11 +536,14 @@ class Controller:
             raise ValueError("checkpoint publication readback failed; resume the same issue")
         self.checkpoint_marker = (self.state["slug"], self.state["work_item"])
 
-    def intake(self):
-        verify_spec(self.checkout, self.state, self.state["work_item"])
+    def run_intake(self):
         binary = os.environ.get("FACTORY_INTAKE_BIN", str(ROOT / "scripts/factory-intake"))
         self.call([binary, "--tree", str(self.checkout), self.state["slug"]], cwd=self.checkout,
                   env=self.clean_env())
+
+    def intake(self):
+        verify_spec(self.checkout, self.state, self.state["work_item"])
+        self.run_intake()
 
     def run(self):
         actor = self.authorize()
@@ -615,26 +618,29 @@ class Controller:
         return body[:16384]
 
     def score_partial_handoff(self, issue):
+        from .delivery import Delivery
+        delivery = Delivery(self, issue)
+        nonterminal = ("triage", "spec", "implement", "score", "handoff")
         while True:
             try:
                 self.quality().score(issue)
                 return
             except RevisionNeeded as revision:
+                change_dir = self.checkout / "openspec/changes" / self.state["slug"]
+                had_change = change_dir.exists()
+                if had_change:
+                    delivery.verify_work_item_status(allowed=nonterminal)
+                    self.run_intake()
                 self.consume_revision_attempt(reason="Independent scorers require a bounded revision")
                 self.push_checkpoint()
                 self.publish(checkpoint_stage="score")
-                change_dir = self.checkout / "openspec/changes" / self.state["slug"]
-                had_change = change_dir.exists()
                 feedback = self.revision_feedback(revision.findings, handoff=not had_change)
                 self.adopt(self.worker(issue, "implement", feedback=feedback))
-                from .delivery import Delivery
-                delivery = Delivery(self, issue)
                 if had_change:
-                    delivery.verify_work_item_status(require_handoff_status=False)
+                    delivery.verify_work_item_status(allowed=nonterminal)
                     delivery.verify_active_change_tasks(change_dir)
-                    binary = os.environ.get("FACTORY_INTAKE_BIN", str(ROOT / "scripts/factory-intake"))
-                    self.call([binary, "--tree", str(self.checkout), self.state["slug"]],
-                              cwd=self.checkout, env=self.clean_env())
+                    delivery.verify_no_conflicting_archive()
+                    self.run_intake()
                 else:
                     delivery.verify_handoff_invariants(require_handoff_status=False)
                 self.commit(f"fix(factory): revise issue-{self.issue_number}")

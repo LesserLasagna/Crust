@@ -1533,6 +1533,104 @@ os.execv(real,[real,*args])
         report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
         self.assertEqual(report["checkpoint"]["attempts"]["revision"], 1)
 
+    def preserves_gate_verified_refresh_head_when_revision_worker_is_interrupted(self):
+        branch = "feat/issue-1001-issue-1001"
+        # First create an open handoff PR on the original main.
+        (self.directory / "deny-atomic-push").touch()
+        initial = self.controller(timeout=60)
+        self.assertNotEqual(initial.returncode, 0)
+        (self.directory / "deny-atomic-push").unlink()
+        # Simulate two prior main refreshes so the next refresh is the final allowed attempt.
+        state_path = self.directory / "forge-state.json"
+        state = json.loads(state_path.read_text())
+        for comment in state["comments"]:
+            if "<!-- crust-factory-state:v1 " in comment["body"]:
+                prefix, rest = comment["body"].split("<!-- crust-factory-state:v1 ", 1)
+                payload_text, suffix = rest.split(" -->", 1)
+                payload = json.loads(payload_text)
+                payload["attempts"]["main_refresh"] = 2
+                comment["body"] = f"{prefix}<!-- crust-factory-state:v1 {json.dumps(payload)} -->{suffix}"
+        state_path.write_text(json.dumps(state))
+        # Advance main so refresh must integrate it; approve original head, reject integrated head, fail worker once.
+        self.push_branch_change("main", "main", "MAIN.txt", "moved main\n")
+        moved_main = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", "main"], text=True, timeout=30).strip()
+        (self.directory / "fail-implement-once").touch()
+        (self.directory / "mode").write_text("revise-integrated-main-fail-once")
+        interrupted = self.controller(timeout=60)
+        self.assertNotEqual(interrupted.returncode, 0)
+        # Gate-verified integrated head must already be pushed to origin/branch before worker launch.
+        remote_head = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", branch], text=True, timeout=30).strip()
+        ancestry = subprocess.run(
+            ["git", "--git-dir", str(self.remote), "merge-base", "--is-ancestor", moved_main, remote_head],
+            timeout=30)
+        self.assertEqual(ancestry.returncode, 0)
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"], {"revision": 1, "main_refresh": 3})
+        # Resuming must NOT exhaust main_refresh; it rescores the integrated head and finishes within revision budget.
+        resumed = self.controller(timeout=60)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        state = json.loads(state_path.read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"], {"revision": 2, "main_refresh": 3})
+
+    def rejects_partial_handoff_active_change_revision_with_conflicting_archive_before_commit(self):
+        branch = "feat/issue-1001-issue-1001"
+        self.push_branch_change(branch, "main", "openspec/changes/issue-1001/tasks.md", "- [x] completed task\n")
+        before_head = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", branch], text=True, timeout=30).strip()
+        intake = self.directory / "intake"
+        intake.write_text("#!/bin/sh\nexit 0\n")
+        intake.chmod(0o755)
+        self.env["FACTORY_INTAKE_BIN"] = str(intake)
+        state_path = self.directory / "forge-state.json"
+        state = json.loads(state_path.read_text())
+        state["labels"] = [label for label in state["labels"] if not label["name"].startswith("stage:")]
+        state["labels"].append({"name": "stage:handoff"})
+        state["comments"] = [{
+            "id": 1, "user": {"login": "maintainer"}, "author_association": "OWNER",
+            "body": "<!-- crust-factory-checkpoint:v1 issue=1001 stage=score slug=issue-1001 wi=WI-1001 -->",
+        }]
+        state_path.write_text(json.dumps(state))
+        (self.directory / "mode").write_text("revise-until-marker")
+        result = self.controller(timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("coexist", result.stderr)
+        after_head = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", branch], text=True, timeout=30).strip()
+        self.assertEqual(after_head, before_head)
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 1)
+
+    def rejects_partial_handoff_active_change_without_spec_admission_before_worker_launch(self):
+        branch = "feat/issue-1001-issue-1001"
+        self.push_branch_change(branch, "main", "openspec/changes/issue-1001/tasks.md", "- [x] completed task\n")
+        before_head = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", branch], text=True, timeout=30).strip()
+        state_path = self.directory / "forge-state.json"
+        state = json.loads(state_path.read_text())
+        state["labels"] = [label for label in state["labels"] if not label["name"].startswith("stage:")]
+        state["labels"].append({"name": "stage:handoff"})
+        state["comments"] = [{
+            "id": 1, "user": {"login": "maintainer"}, "author_association": "OWNER",
+            "body": "<!-- crust-factory-checkpoint:v1 issue=1001 stage=score slug=issue-1001 wi=WI-1001 -->",
+        }]
+        state_path.write_text(json.dumps(state))
+        (self.directory / "mode").write_text("revise-until-marker")
+        result = self.controller(timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("factory-intake", result.stderr)
+        after_head = subprocess.check_output(
+            ["git", "--git-dir", str(self.remote), "rev-parse", branch], text=True, timeout=30).strip()
+        self.assertEqual(after_head, before_head)
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 0)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 0)
+
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryDeliveryTests(name) for name in
@@ -1591,4 +1689,7 @@ def load_tests(loader, tests, pattern):
                               "rejects_handoff_revision_that_corrupts_work_item_status_before_commit",
                               "rejects_handoff_revision_that_adds_unquoted_duplicate_status_before_commit",
                               "rejects_partial_handoff_active_change_revision_with_unchecked_tasks_before_commit",
-                              "revises_during_partial_handoff_recovery_from_legacy_work_item_marker"))
+                              "revises_during_partial_handoff_recovery_from_legacy_work_item_marker",
+                              "preserves_gate_verified_refresh_head_when_revision_worker_is_interrupted",
+                              "rejects_partial_handoff_active_change_revision_with_conflicting_archive_before_commit",
+                              "rejects_partial_handoff_active_change_without_spec_admission_before_worker_launch"))

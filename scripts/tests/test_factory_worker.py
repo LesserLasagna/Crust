@@ -246,6 +246,15 @@ if mode == 'new-dependency':
     (tree/'.factory/triage.json').unlink()
     (tree/'Cargo.toml').write_text('[package]\\nname="fixture"\\nversion="0.1.0"\\n[dependencies]\\nunapproved="1"\\n')
     result['files'] = ['Cargo.toml']
+if mode == 'revise-integrated-main-fail-once' and context['stage'] == 'implement':
+    marker = root/'fail-implement-once'
+    if marker.exists():
+        marker.unlink()
+        sys.exit(1)
+    (tree/'.factory/triage.json').unlink()
+    (tree/'README.md').write_text((tree/'README.md').read_text()+'Revision implemented.\\n')
+    (tree/'README.md').chmod(0o755)
+    result['files'] = ['README.md']
 if mode == 'implement-valid' or mode in ('revision-loop', 'revise-until-marker') and context['stage'] == 'implement':
     (tree/'.factory/triage.json').unlink()
     (tree/'README.md').write_text(
@@ -302,6 +311,9 @@ if context['stage'] == 'score':
     if mode == 'revise-until-marker' and 'Revision implemented.' not in (tree/'README.md').read_text():
         result['verdict'] = 'revise'
         result['findings'] = ['Resolve handoff finding on README.md.']
+    if mode == 'revise-integrated-main-fail-once' and len(subprocess.check_output(['git','rev-list','--parents','-n','1','HEAD'], cwd=tree, text=True).split()) > 2 and 'Revision implemented.' not in (tree/'README.md').read_text():
+        result['verdict'] = 'revise'
+        result['findings'] = ['Resolve integrated main finding on README.md.']
     if mode == 'metadata-scorer-revise':
         wi = tree/'factory/work-items/WI-1001-issue-1001.md'
         if wi.is_file() and '- **Status**: `done`' in wi.read_text():

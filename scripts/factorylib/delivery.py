@@ -174,6 +174,31 @@ class Delivery:
         if tasks.is_symlink() or not tasks.is_file() or re.search(r"^\s*- \[ \]", tasks.read_text(), re.M):
             raise ValueError("implementation tasks remain incomplete; finish this change before handoff")
 
+    def matching_archives(self):
+        return list((self.c.checkout / "openspec/changes/archive").glob(f"*-{self.c.state['slug']}"))
+
+    def verify_archived_spec(self):
+        archives = self.matching_archives()
+        if len(archives) != 1 or not (archives[0] / "proposal.md").is_file():
+            raise ValueError("delivery requires one archived specification for this issue")
+
+    def verify_no_conflicting_archive(self):
+        if self.matching_archives():
+            raise ValueError("active change cannot coexist with an archived copy of the same slug")
+
+    def verify_work_item_status(self, *, allowed=("handoff",),
+                                error="handoff revision must keep work-item status nonterminal"):
+        work = self.c.checkout / self.work
+        if not work.is_file() or work.is_symlink():
+            raise ValueError("delivery requires the assigned work-item file")
+        body = work.read_text()
+        exact_work_item(body, self.c.issue_number, self.c.state["branch"])
+        statuses = re.findall(r"^- \*\*Status\*\*: `([^`]+)`$", body, re.M)
+        if (len(statuses) != 1 or statuses[0] not in allowed
+                or re.findall(r"^- \*\*Status\*\*:", body, re.M) != ["- **Status**:"]):
+            raise ValueError(error)
+        return work, body
+
     def prepare_implementation(self, adopting=False):
         change = self.c.checkout / "openspec/changes" / self.c.state["slug"]
         if change.exists():
@@ -181,18 +206,11 @@ class Delivery:
             self.openspec("archive", self.c.state["slug"], "--yes")
             if change.exists():
                 raise ValueError("OpenSpec archive postcondition failed")
-        archives = list((self.c.checkout / "openspec/changes/archive").glob(f"*-{self.c.state['slug']}"))
-        if len(archives) != 1 or not (archives[0] / "proposal.md").is_file():
-            raise ValueError("delivery requires one archived specification for this issue")
-        work = self.c.checkout / self.work
-        body = work.read_text()
-        exact_work_item(body, self.c.issue_number, self.c.state["branch"])
-        statuses = re.findall(r"^- \*\*Status\*\*: `([^`]+)`$", body, re.M)
+        self.verify_archived_spec()
         # The previous runner marked its unmerged draft done; adoption corrects that to handoff.
         allowed = ("triage", "spec", "implement", "score", "handoff") + (("done",) if adopting else ())
-        if (len(statuses) != 1 or statuses[0] not in allowed
-                or re.findall(r"^- \*\*Status\*\*:", body, re.M) != ["- **Status**:"]):
-            raise ValueError("implementation work-item must remain nonterminal")
+        work, body = self.verify_work_item_status(
+            allowed=allowed, error="implementation work-item must remain nonterminal")
         work.write_text(re.sub(r"^- \*\*Status\*\*: `[^`]+`$", "- **Status**: `handoff`", body, flags=re.M))
         self.strict()
         if self.c.git("status", "--porcelain"):
@@ -203,32 +221,25 @@ class Delivery:
         if marker not in (pr.get("body") or ""):
             raise ValueError("merged implementation PR is missing its factory delivery marker")
 
-    def verify_work_item_status(self, *, require_handoff_status=True):
-        work = self.c.checkout / self.work
-        if not work.is_file() or work.is_symlink():
-            raise ValueError("delivery requires the assigned work-item file")
-        body = work.read_text()
-        exact_work_item(body, self.c.issue_number, self.c.state["branch"])
-        statuses = re.findall(r"^- \*\*Status\*\*: `([^`]+)`$", body, re.M)
-        allowed = ("handoff",) if require_handoff_status else ("triage", "spec", "implement", "score", "handoff")
-        if (len(statuses) != 1 or statuses[0] not in allowed
-                or re.findall(r"^- \*\*Status\*\*:", body, re.M) != ["- **Status**:"]):
-            raise ValueError("handoff revision must keep work-item status nonterminal")
-
     def verify_handoff_invariants(self, *, require_handoff_status=True):
         change = self.c.checkout / "openspec/changes" / self.c.state["slug"]
         if change.exists():
             raise ValueError("handoff revision cannot recreate an active change directory")
-        archives = list((self.c.checkout / "openspec/changes/archive").glob(f"*-{self.c.state['slug']}"))
-        if len(archives) != 1 or not (archives[0] / "proposal.md").is_file():
-            raise ValueError("delivery requires one archived specification for this issue")
-        self.verify_work_item_status(require_handoff_status=require_handoff_status)
+        self.verify_archived_spec()
+        allowed = ("handoff",) if require_handoff_status else ("triage", "spec", "implement", "score", "handoff")
+        self.verify_work_item_status(allowed=allowed)
         self.strict()
 
-    def revise_implementation(self, revision):
+    def revise_implementation(self, revision, branch):
         c = self.c
         c.consume_revision_attempt(reason="Independent scorers require a bounded revision")
-        c.publish()
+        # Preserve an already gate-verified head (such as a main refresh) before launching the worker
+        # so an interrupted revision resumes from it instead of re-consuming a main-refresh attempt.
+        remote = c.git("ls-remote", "--heads", "origin", f"refs/heads/{branch}").split()
+        if len(remote) != 2 or remote[0] != c.state["head"]:
+            self.push(branch, kind="implementation")
+        else:
+            c.publish()
         feedback = c.revision_feedback(revision.findings, handoff=True)
         c.adopt(c.worker(self.issue, "implement", feedback=feedback))
         self.verify_handoff_invariants(require_handoff_status=True)
@@ -247,12 +258,14 @@ class Delivery:
             except RevisionNeeded as revision:
                 if not allow_revision:
                     raise
-                self.revise_implementation(revision)
+                self.revise_implementation(revision, branch)
                 revised = True
         if revised:
             self.c.state["reason"] = "Both independent current-head scorer records approve"
             self.c.save()
+            self.c.publish()
         self.c.quality().handoff()
+        return revised
 
     def push(self, branch, kind=None):
         self.c.git("push", "origin", f"HEAD:refs/heads/{branch}", timeout=self.c.budget.remaining(600))
@@ -441,8 +454,8 @@ class Delivery:
         c.state["head"] = c.git("rev-parse", "HEAD")
         c.state["evidence"] = []
         c.save()
-        self.quality(branch=branch, kind=kind)
-        self.push(branch, kind=kind)
+        if not self.quality(branch=branch, kind=kind):
+            self.push(branch, kind=kind)
         return True
 
     def merged(self, number, head):
@@ -659,8 +672,8 @@ class Delivery:
                 c.state["head"] = c.git("rev-parse", "HEAD")
                 c.state["evidence"] = []
             self.prepare_implementation(adopting=bool(existing))
-            self.quality(branch=branch, kind="implementation")
-            self.push(branch, kind="implementation")
+            if not self.quality(branch=branch, kind="implementation"):
+                self.push(branch, kind="implementation")
             implementation = self.merge(branch, self.ensure_pr(branch, "implementation"),
                                         "delivery_pr", "implementation")
         metadata_branch = f"meta/issue-{c.issue_number}-{c.state['slug']}"
