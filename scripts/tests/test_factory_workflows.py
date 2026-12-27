@@ -3,6 +3,7 @@
 import hashlib
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+import json
 import os
 from pathlib import Path
 import re
@@ -548,6 +549,17 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
 
     def requires_verified_bun_download_to_reject_checksum_mismatch(self):
         review = (WORKFLOWS / "droid-review.yml").read_text()
+        verify = job(self.text, "verify-droid-retarget")
+        review_ver = re.search(
+            r"https://github\.com/oven-sh/bun/releases/download/bun-v([0-9]+\.[0-9]+\.[0-9]+)/\$\{asset\}\.zip",
+            review,
+        )
+        verify_ver = re.search(r"(?m)^\s*bun-version:\s*([0-9]+\.[0-9]+\.[0-9]+)\s*$", verify)
+        self.assertIsNotNone(review_ver)
+        self.assertIsNotNone(verify_ver)
+        self.assertEqual(review_ver[1], verify_ver[1])
+        bun_version = review_ver[1]
+
         match = re.search(
             r"- name: Setup Bun\n"
             r".*?\n\s+run: \|\n((?:          [^\n]*\n)+)",
@@ -571,12 +583,15 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                     zf.writestr(f"{asset}/bun", "#!/bin/sh\necho fake-bun\n")
 
             mode_file = root / "sha_mode"
-            unzip_marker = root / "unzip_called"
+            curl_argv_file = root / "curl_argv.json"
+            sha_argv_file = root / "sha_argv.json"
+            unzip_argv_file = root / "unzip_argv.json"
             (fake_bin / "curl").write_text(
                 "#!/usr/bin/env python3\n"
-                "import shutil, sys\n"
+                "import json, shutil, sys\n"
                 "from pathlib import Path\n"
                 "args = sys.argv[1:]\n"
+                f"Path({str(curl_argv_file)!r}).write_text(json.dumps(args))\n"
                 "out = Path(args[args.index('-o') + 1])\n"
                 "url = [a for a in args if a.startswith('https://')][0]\n"
                 "name = url.rsplit('/', 1)[1]\n"
@@ -585,8 +600,9 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             (fake_bin / "curl").chmod(0o755)
             (fake_bin / "sha256sum").write_text(
                 "#!/usr/bin/env python3\n"
-                "import sys\n"
+                "import json, sys\n"
                 "from pathlib import Path\n"
+                f"Path({str(sha_argv_file)!r}).write_text(json.dumps(sys.argv[1:]))\n"
                 f"mode = Path({str(mode_file)!r}).read_text().strip()\n"
                 f"digests = {digests!r}\n"
                 "target = Path(sys.argv[1])\n"
@@ -597,9 +613,9 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             (fake_bin / "sha256sum").chmod(0o755)
             (fake_bin / "unzip").write_text(
                 "#!/usr/bin/env python3\n"
-                "import sys, zipfile\n"
+                "import json, sys, zipfile\n"
                 "from pathlib import Path\n"
-                f"Path({str(unzip_marker)!r}).write_text('called')\n"
+                f"Path({str(unzip_argv_file)!r}).write_text(json.dumps(sys.argv[1:]))\n"
                 "args = [a for a in sys.argv[1:] if a not in ('-q', '-o')]\n"
                 "d_idx = args.index('-d')\n"
                 "dest = Path(args[d_idx + 1])\n"
@@ -611,8 +627,9 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
 
             def run_setup(mode: str):
                 mode_file.write_text(mode)
-                if unzip_marker.exists():
-                    unzip_marker.unlink()
+                for p in (curl_argv_file, sha_argv_file, unzip_argv_file):
+                    if p.exists():
+                        p.unlink()
                 runner_temp = root / f"runner-{mode}"
                 runner_temp.mkdir(exist_ok=True)
                 gh_out = root / f"gh-out-{mode}"
@@ -630,20 +647,64 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 )
                 return proc, gh_out.read_text(), runner_temp
 
-            bad_proc, bad_out, _ = run_setup("mismatch")
+            bad_proc, bad_out, bad_temp = run_setup("mismatch")
             self.assertNotEqual(bad_proc.returncode, 0)
             self.assertIn("::error::Bun release archive checksum mismatch", bad_proc.stdout)
-            self.assertFalse(unzip_marker.exists(), "unzip ran despite checksum mismatch")
+            self.assertFalse(unzip_argv_file.exists(), "unzip ran despite checksum mismatch")
             self.assertEqual(bad_out, "", "bun-path was published despite checksum mismatch")
+            bad_curl_argv = json.loads(curl_argv_file.read_text())
+            bad_dest = Path(bad_curl_argv[-1])
+            bad_asset = bad_dest.name.removesuffix(".zip")
+            self.assertIn(bad_asset, digests)
+            self.assertTrue(bad_dest.is_relative_to(bad_temp))
+            self.assertEqual(
+                bad_curl_argv,
+                [
+                    "-fsSL",
+                    "--retry",
+                    "3",
+                    "--retry-delay",
+                    "2",
+                    "--max-time",
+                    "60",
+                    f"https://github.com/oven-sh/bun/releases/download/bun-v{bun_version}/{bad_asset}.zip",
+                    "-o",
+                    str(bad_dest),
+                ],
+            )
+            self.assertEqual(json.loads(sha_argv_file.read_text()), [str(bad_dest)])
 
             ok_proc, ok_out, ok_temp = run_setup("match")
             self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
-            self.assertTrue(unzip_marker.exists())
+            self.assertTrue(unzip_argv_file.exists())
             self.assertRegex(ok_out, r"^bun-path=.+/bun-linux-x64(?:-baseline)?/bun\n$")
             bun_path = Path(ok_out.strip().split("=", 1)[1])
             self.assertTrue(bun_path.is_file())
             self.assertEqual(stat.S_IMODE(bun_path.stat().st_mode), 0o755)
             self.assertEqual(list(ok_temp.rglob("*.zip")), [])
+            ok_curl_argv = json.loads(curl_argv_file.read_text())
+            ok_dest = Path(ok_curl_argv[-1])
+            ok_asset = ok_dest.name.removesuffix(".zip")
+            self.assertEqual(
+                ok_curl_argv,
+                [
+                    "-fsSL",
+                    "--retry",
+                    "3",
+                    "--retry-delay",
+                    "2",
+                    "--max-time",
+                    "60",
+                    f"https://github.com/oven-sh/bun/releases/download/bun-v{bun_version}/{ok_asset}.zip",
+                    "-o",
+                    str(ok_dest),
+                ],
+            )
+            self.assertEqual(json.loads(sha_argv_file.read_text()), [str(ok_dest)])
+            self.assertEqual(
+                json.loads(unzip_argv_file.read_text()),
+                ["-q", "-o", str(ok_dest), f"{ok_asset}/bun", "-d", str(ok_dest.parent)],
+            )
 
     def requires_dependabot_to_ignore_droid_action(self):
         dependabot = (ROOT / ".github/dependabot.yml").read_text()
