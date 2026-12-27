@@ -1,7 +1,7 @@
 # Tasks: Add Favicon to WebAssembly Bundle
 
 ## 1. Spec-First (`spec-architect`)
-- [x] Author `openspec/changes/2026-12-25-web-favicon/` (`proposal.md`, `design.md`, `tasks.md`, and delta `specs/paint-ui/spec.md` modifying `WebAssembly Browser Entry Point`).
+- [x] Author `openspec/changes/archive/2026-12-25-web-favicon/` (`proposal.md`, `design.md`, `tasks.md`, and delta `specs/paint-ui/spec.md` modifying `WebAssembly Browser Entry Point`).
 - [x] Validate with `scripts/check-spec-first cross-specs`.
 
 ## 2. WebAssembly Bundle TDD (`app-wasm`)

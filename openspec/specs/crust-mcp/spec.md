@@ -7,9 +7,34 @@ Defines Crust's full-fledged Model Context Protocol server (`crust-mcp`) exposin
 ## Surface Parity
 
 - Desktop GUI: interoperates with live `crust-app` sessions through `crust-cli` and `crust-api` so MCP tool calls update the desktop canvas live, target headless PNG files via `--file`, or inspect version metadata and explicit update checks (`About Crust` / `Check for Updates...`).
+- WebAssembly: browser builds run the equivalent document operations (including alpha-composited image placement, selection resizing, and aligned/outlined text rendering) locally in-browser via `PaintAppState` and `crust-core`; `mcp-only:` the stdio JSON-RPC MCP server delegating to `crust-cli` applies to native desktop/CLI builds only.
 - CLI/OpenAPI/MCP: maps the full `crust-cli` operation set (`canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`, `version`, `update`) to typed MCP tools (`crust_get_meta`, `crust_check_updates`, and document tools) backed strictly by `crust-cli --json`.
 
 ## Requirements
+
+### Requirement: Canvas Image Placement Tool
+`crust-mcp` SHALL register the `canvas_place` MCP tool accepting `path` (required string), optional `at` (`{ x, y }`), optional `commit` (boolean), and optional `file` (headless target PNG), delegating strictly via argv to `crust-cli canvas place --json` with bounded timeout and zero shell interpolation.
+
+#### Scenario: MCP canvas_place tool delegates to crust-cli canvas place
+- GIVEN an initialized `crust-mcp` stdio session
+- WHEN `tools/call` invokes `canvas_place` with `path`, optional `at`, optional `commit`, and optional `file`
+- THEN `crust-mcp` spawns `crust-cli canvas place --path <path> [--at <x>,<y>] [--commit] [--file <file>] --json` and returns structured JSON tool content (or `isError: true` on CLI failure)
+
+### Requirement: Selection Resize and Alpha-Aware Paste Tools
+`crust-mcp` SHALL register `selection_resize` (`width`, `height`) and extend `selection_paste` (`at`, optional `width`, `height`, `alpha`), delegating strictly via argv to `crust-cli select resize --json` and `crust-cli select paste --json` with bounded timeouts and zero shell interpolation.
+
+#### Scenario: MCP selection_resize and selection_paste delegate to crust-cli
+- GIVEN an initialized `crust-mcp` stdio session
+- WHEN `tools/call` invokes `selection_resize` or `selection_paste` with `width`, `height`, and `alpha`
+- THEN `crust-mcp` spawns `crust-cli select resize` or `crust-cli select paste` with the corresponding argv flags and `--json` and returns structured JSON tool content (or `isError: true` on failure)
+
+### Requirement: Aligned and Outlined Text Drawing Tool
+`crust-mcp` SHALL extend the `draw_text` tool schema with optional `align` (`"left" | "center" | "right"`), `outline_width` (`0..=8`), and `outline_color` (`#RRGGBB` / `#RRGGBBAA`), delegating strictly via argv to `crust-cli draw text --json` with zero shell interpolation.
+
+#### Scenario: MCP draw_text passes alignment and outline flags to crust-cli
+- GIVEN an initialized `crust-mcp` stdio session
+- WHEN `tools/call` invokes `draw_text` with `align`, `outline_width`, and `outline_color`
+- THEN `crust-mcp` spawns `crust-cli draw text` with `--align`, `--outline-width`, `--outline-color`, and `--json` and returns structured JSON tool content (or `isError: true` on validation failure)
 
 ### Requirement: MCP Stdio Protocol and CLI-Backed Tool Execution
 `crust-mcp` SHALL implement the JSON-RPC 2.0 MCP stdio protocol (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`) covering the full `crust-cli` operation set (`canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`) and delegating every tool strictly to `crust-cli --json` via direct argv spawning with bounded timeouts and zero shell interpolation.

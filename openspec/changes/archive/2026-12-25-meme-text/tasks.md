@@ -1,7 +1,7 @@
 # Tasks: Enhance Text Tool for Memes
 
 ## 1. Spec-First (`spec-architect`)
-- [x] Author `openspec/changes/2026-12-25-meme-text/` (`proposal.md`, `design.md`, `tasks.md`, and delta `specs/`).
+- [x] Author `openspec/changes/archive/2026-12-25-meme-text/` (`proposal.md`, `design.md`, `tasks.md`, and delta `specs/`).
 - [x] Validate with `scripts/check-spec-first cross-specs`.
 
 ## 2. Core + CLI + OpenAPI + MCP TDD (`core-cli-mcp`)
