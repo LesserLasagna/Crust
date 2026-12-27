@@ -186,7 +186,10 @@ class Delivery:
             raise ValueError("implementation tasks remain incomplete; finish this change before handoff")
 
     def matching_archives(self):
-        return list((self.c.checkout / "openspec/changes/archive").glob(f"*-{self.c.state['slug']}"))
+        slug = self.c.state["slug"]
+        pattern = re.compile(rf"[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}-{re.escape(slug)}")
+        return sorted(path for path in (self.c.checkout / "openspec/changes/archive").glob(f"*-{slug}")
+                      if pattern.fullmatch(path.name))
 
     def verify_archived_spec(self):
         archives = self.matching_archives()

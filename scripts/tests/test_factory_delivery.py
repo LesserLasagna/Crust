@@ -383,7 +383,7 @@ if args[-2:] in (['var','GIT_AUTHOR_IDENT'], ['var','GIT_COMMITTER_IDENT']):
     print('Fixture <fixture@example.test> 0 +0000')
     sys.exit(0)
 if args[:2] == ['merge','--no-edit'] and (root/'real-merge').exists():
-    os.execv(real,[real,'-c','user.name=Fixture','-c','user.email=fixture@example.test',*args])
+    os.execv(real,[real,'-c','user.name=Fixture','-c','user.email=fixture@example.test','-c','commit.gpgsign=false',*args,'--no-gpg-sign'])
 if args[0] == 'commit' or args[:2] == ['merge','--no-edit']:
     tree=subprocess.check_output([real,'write-tree'],text=True).strip()
     parent=subprocess.check_output([real,'rev-parse','HEAD'],text=True).strip()
@@ -1791,10 +1791,31 @@ os.execv(real,[real,*args])
                 self.issue_number = 33
                 self.state = {"work_item": "WI-033", "slug": "io", "branch": "feat/issue-33-io"}
 
+        archive_root = tree / "openspec/changes/archive"
+        unrelated_archive = archive_root / "2026-12-17-web-file-io"
+        unrelated_archive.mkdir(parents=True)
+        (unrelated_archive / "proposal.md").write_text("# unrelated archive\n")
+
         delivery = Delivery(StubController(tree), {"number": 33})
         work, body = delivery.verify_work_item_status()
         self.assertEqual(work, assigned)
         self.assertEqual(body, assigned_body)
+        # Suffix-sharing unrelated archive (2026-12-17-web-file-io) must not conflict with active io.
+        delivery.verify_no_conflicting_archive()
+        with self.assertRaisesRegex(ValueError, "one archived specification"):
+            delivery.verify_archived_spec()
+        exact_archive = archive_root / "2026-12-27-io"
+        exact_archive.mkdir()
+        (exact_archive / "proposal.md").write_text("# io archive\n")
+        delivery.verify_archived_spec()
+        with self.assertRaisesRegex(ValueError, "coexist"):
+            delivery.verify_no_conflicting_archive()
+        duplicate_archive = archive_root / "2026-12-28-io"
+        duplicate_archive.mkdir()
+        (duplicate_archive / "proposal.md").write_text("# duplicate io archive\n")
+        with self.assertRaisesRegex(ValueError, "one archived specification"):
+            delivery.verify_archived_spec()
+        shutil.rmtree(duplicate_archive)
 
         # Terminal verify_done() also accepts WI-033-io.md beside WI-003-png-io.md.
         done_body = assigned_body.replace("`handoff`", "`done`")
