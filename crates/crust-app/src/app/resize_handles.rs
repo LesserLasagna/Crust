@@ -140,6 +140,7 @@ pub(super) fn draw_and_handle_resize_handles(
     state: &mut PaintAppState,
 ) {
     let modal_open = state.modal != ActiveModal::None;
+    let palette = theme::active_palette(ui.ctx());
     let painter = ui.painter();
 
     for handle in ALL_HANDLES {
@@ -170,18 +171,12 @@ pub(super) fn draw_and_handle_resize_handles(
             }
         }
 
-        let (fill, border_color) = if hovered_or_active {
-            (theme::ACCENT_CORAL, theme::ACCENT_CORAL)
+        let (outer, inner) = if hovered_or_active {
+            (palette.accent_coral, palette.spark)
         } else {
-            (theme::PANEL, theme::BORDER_VIOLET)
+            (palette.border_violet, palette.viewport)
         };
-        painter.rect_filled(visual_rect, 0.0, fill);
-        painter.rect_stroke(
-            visual_rect,
-            0.0,
-            egui::Stroke::new(theme::HAIRLINE_WIDTH, border_color),
-            egui::StrokeKind::Inside,
-        );
+        theme::paint_square_handle(painter, visual_rect, outer, inner);
     }
 
     if let Some(drag) = state.resize_drag {

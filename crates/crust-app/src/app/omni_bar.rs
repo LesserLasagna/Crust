@@ -20,15 +20,16 @@ fn command_row(
     selected: bool,
     width: f32,
 ) -> egui::Response {
+    let palette = theme::active_palette(ui.ctx());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let (fill, stroke, text) = if selected {
-            (theme::SURFACE_HOVER, theme::ACCENT_LAVENDER, theme::TEXT)
+            (palette.surface_hover, palette.accent_lavender, palette.text)
         } else {
             (
                 egui::Color32::TRANSPARENT,
                 egui::Color32::TRANSPARENT,
-                theme::TEXT_SECONDARY,
+                palette.text_secondary,
             )
         };
         let hint_text = entry.hint();
@@ -37,7 +38,7 @@ fn command_row(
         let galley = ui.painter().layout_no_wrap(
             hint_text.clone(),
             egui::FontId::monospace(10.5),
-            theme::STEEL,
+            palette.steel,
         );
         let min_title_width = 64.0_f32.min(row_width * 0.5);
         let desired_hint = if hint_text.is_empty() {
@@ -51,7 +52,7 @@ fn command_row(
             .truncate()
             .fill(fill)
             .stroke(egui::Stroke::new(theme::HAIRLINE_WIDTH, stroke))
-            .corner_radius(theme::RADIUS_FRAME);
+            .corner_radius(palette.radius_frame);
         let response = ui.add_sized(
             egui::vec2(title_width, ui.spacing().interact_size.y),
             button,
@@ -70,7 +71,7 @@ fn command_row(
                 rect.center().y - galley.size().y / 2.0,
             ),
             galley,
-            theme::STEEL,
+            palette.steel,
         );
         response | hint
     })
@@ -138,15 +139,16 @@ impl PaintApp {
         let list_height = (viewport.height() - 220.0).clamp(96.0, 300.0);
         let mut clicked = None;
 
+        let palette = theme::active_palette(ctx);
         let window = egui::Window::new("Command Palette")
             .title_bar(false)
-            .frame(theme::modal_frame())
+            .frame(palette.modal_frame())
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_TOP, [0.0, 72.0])
             .show(ctx, |ui| {
                 ui.set_width(width);
-                let label = ui.label(mono("COMMAND PALETTE", 11.0, theme::SPARK).strong());
+                let label = ui.label(mono("COMMAND PALETTE", 11.0, palette.spark).strong());
                 let field = ui
                     .add(
                         egui::TextEdit::singleline(&mut query)
@@ -172,7 +174,7 @@ impl PaintApp {
                 let matches = omni_matches(&query);
                 ui.add_space(6.0);
                 if matches.is_empty() {
-                    ui.label(mono("No matching commands", 11.0, theme::TEXT_SECONDARY));
+                    ui.label(mono("No matching commands", 11.0, palette.text_secondary));
                 }
                 egui::ScrollArea::vertical()
                     .max_height(list_height)
@@ -195,6 +197,9 @@ impl PaintApp {
                         }
                     });
             });
+        if let Some(inner) = &window {
+            theme::paint_window_brackets(ctx, &inner.response, palette);
+        }
 
         if let Some(command) = clicked {
             self.state.close_omni_bar();
@@ -350,13 +355,12 @@ mod tests {
             },
         );
         output.textures_delta.clear();
+        let hover_fill = crate::theme::active_palette(&ctx).surface_hover;
         let title_rect = output
             .shapes
             .iter()
             .find_map(|c| match &c.shape {
-                egui::Shape::Rect(r)
-                    if r.fill == crate::theme::SURFACE_HOVER && r.rect.width() > 40.0 =>
-                {
+                egui::Shape::Rect(r) if r.fill == hover_fill && r.rect.width() > 40.0 => {
                     Some(r.rect)
                 }
                 _ => None,
@@ -399,9 +403,7 @@ mod tests {
                 .shapes
                 .iter()
                 .find_map(|c| match &c.shape {
-                    egui::Shape::Rect(r)
-                        if r.fill == crate::theme::SURFACE_HOVER && r.rect.width() > 40.0 =>
-                    {
+                    egui::Shape::Rect(r) if r.fill == hover_fill && r.rect.width() > 40.0 => {
                         Some(r.rect)
                     }
                     _ => None,

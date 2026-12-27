@@ -55,6 +55,52 @@ impl ChromeDensity {
     }
 }
 
+/// Visual UI theme selectable in `Settings -> Interface`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiTheme {
+    /// Tactile pixel-terminal `Dawn × Signalis` `v1.1` theme (WCAG AA, `0px` radii, corner brackets).
+    #[default]
+    DawnSignalis,
+    /// Legacy `Nocturne Forge` theme (`4px`/`8px` radii, violet hairlines).
+    NocturneForge,
+}
+
+impl UiTheme {
+    /// All supported UI themes in display order.
+    pub const ALL: [Self; 2] = [Self::DawnSignalis, Self::NocturneForge];
+
+    /// Returns the canonical serialized name (`"dawn_signalis"` or `"nocturne_forge"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DawnSignalis => "dawn_signalis",
+            Self::NocturneForge => "nocturne_forge",
+        }
+    }
+
+    /// Returns the human-readable theme label shown in Settings.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DawnSignalis => "Dawn × Signalis",
+            Self::NocturneForge => "Nocturne Forge",
+        }
+    }
+
+    /// Parses a persisted UI theme value, falling back to [`Self::DawnSignalis`].
+    #[must_use]
+    pub const fn from_str_lossy(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("nocturne_forge")
+            || raw.eq_ignore_ascii_case("nocturne-forge")
+            || raw.eq_ignore_ascii_case("nocturne")
+        {
+            Self::NocturneForge
+        } else {
+            Self::DawnSignalis
+        }
+    }
+}
+
 /// Persistent application preferences configured via `Settings...` (`Ctrl+,`).
 #[derive(Debug, Clone, PartialEq)]
 #[expect(
@@ -84,6 +130,8 @@ pub struct UserPreferences {
     pub chrome_density: ChromeDensity,
     /// Whether keyboard shortcut badges appear on tool tiles.
     pub show_shortcut_hints: bool,
+    /// Active UI color and geometry theme (`DawnSignalis` or `NocturneForge`).
+    pub theme: UiTheme,
     /// Opt-in remote telemetry preference (default `false`; `CRUST_TELEMETRY` env overrides).
     pub telemetry_opt_in: bool,
 }
@@ -102,6 +150,7 @@ impl Default for UserPreferences {
             history_transition_effects: true,
             chrome_density: ChromeDensity::Standard,
             show_shortcut_hints: true,
+            theme: UiTheme::default(),
             telemetry_opt_in: false,
         }
     }
@@ -151,6 +200,7 @@ impl UserPreferences {
             "interface": {
                 "chrome_density": clean.chrome_density.as_str(),
                 "show_shortcut_hints": clean.show_shortcut_hints,
+                "theme": clean.theme.as_str(),
             },
             "privacy": {
                 "telemetry_opt_in": clean.telemetry_opt_in,
@@ -237,6 +287,9 @@ impl UserPreferences {
                 .and_then(serde_json::Value::as_bool)
             {
                 prefs.show_shortcut_hints = hints;
+            }
+            if let Some(theme) = iface.get("theme").and_then(serde_json::Value::as_str) {
+                prefs.theme = UiTheme::from_str_lossy(theme);
             }
         }
         if let Some(opt_in) = root
@@ -615,7 +668,7 @@ export function write_preferences_json(payload) {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChromeDensity, DEFAULT_PIXEL_GRID_ZOOM, MAX_HISTORY_LIMIT, MIN_HISTORY_LIMIT,
+        ChromeDensity, DEFAULT_PIXEL_GRID_ZOOM, MAX_HISTORY_LIMIT, MIN_HISTORY_LIMIT, UiTheme,
         UserPreferences, format_hex_rgb, parse_hex_rgb,
     };
     use crust_core::{Color, MAX_PNG_DIMENSION};
@@ -634,11 +687,36 @@ mod tests {
             history_transition_effects: false,
             chrome_density: ChromeDensity::Compact,
             show_shortcut_hints: false,
+            theme: UiTheme::NocturneForge,
             telemetry_opt_in: true,
         };
         let encoded = custom.to_json_string();
         let decoded = UserPreferences::from_json_str(&encoded);
         assert_eq!(decoded, custom);
+    }
+
+    #[test]
+    fn legacy_v1_json_without_theme_defaults_to_dawn_signalis() {
+        let legacy = r#"{
+            "version": 1,
+            "interface": {
+                "chrome_density": "compact",
+                "show_shortcut_hints": false
+            }
+        }"#;
+        let parsed = UserPreferences::from_json_str(legacy);
+        assert_eq!(parsed.chrome_density, ChromeDensity::Compact);
+        assert!(!parsed.show_shortcut_hints);
+        assert_eq!(parsed.theme, UiTheme::DawnSignalis);
+        assert_eq!(
+            UiTheme::from_str_lossy("nocturne_forge"),
+            UiTheme::NocturneForge
+        );
+        assert_eq!(
+            UiTheme::from_str_lossy("nocturne-forge"),
+            UiTheme::NocturneForge
+        );
+        assert_eq!(UiTheme::from_str_lossy("unknown"), UiTheme::DawnSignalis);
     }
 
     #[test]

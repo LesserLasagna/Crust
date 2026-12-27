@@ -141,6 +141,7 @@ pub(super) fn draw_and_handle_selection_handles(
     };
 
     let modal_open = state.modal != ActiveModal::None;
+    let palette = theme::active_palette(ui.ctx());
     let painter = ui.painter();
 
     for handle in ALL_SELECTION_HANDLES {
@@ -180,17 +181,11 @@ pub(super) fn draw_and_handle_selection_handles(
             }
         }
 
-        let (fill, border_color) = if hovered_or_active {
-            (theme::ACCENT_CORAL, theme::ACCENT_CORAL)
+        let (outer, inner) = if hovered_or_active {
+            (palette.accent_coral, palette.viewport)
         } else {
-            (theme::PANEL, theme::SPARK)
+            (palette.spark, palette.viewport)
         };
-        painter.rect_filled(visual_rect, 0.0, fill);
-        painter.rect_stroke(
-            visual_rect,
-            0.0,
-            egui::Stroke::new(theme::HAIRLINE_WIDTH, border_color),
-            egui::StrokeKind::Inside,
-        );
+        theme::paint_square_handle(painter, visual_rect, outer, inner);
     }
 }

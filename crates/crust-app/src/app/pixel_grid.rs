@@ -38,7 +38,8 @@ pub(super) fn paint_pixel_grid(
     if !visible.is_positive() {
         return;
     }
-    let stroke = egui::Stroke::new(1.0 / painter.pixels_per_point(), theme::PIXEL_GRID);
+    let palette = theme::active_palette(painter.ctx());
+    let stroke = egui::Stroke::new(1.0 / painter.pixels_per_point(), palette.pixel_grid);
     for x in boundary_positions(width, rect.min.x, zoom, visible.min.x, visible.max.x) {
         let x = painter.round_to_pixel_center(x);
         painter.line_segment(
@@ -97,6 +98,7 @@ mod tests {
         height: u32,
     ) -> Vec<([egui::Pos2; 2], egui::Stroke)> {
         let ctx = egui::Context::default();
+        let grid_color = theme::active_palette(&ctx).pixel_grid;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.painter().with_clip_rect(clip);
             paint_pixel_grid(&painter, rect, 4.0, width, height);
@@ -106,9 +108,7 @@ mod tests {
             .shapes
             .into_iter()
             .filter_map(|clipped| match clipped.shape {
-                egui::Shape::LineSegment { points, stroke }
-                    if stroke.color == theme::PIXEL_GRID =>
-                {
+                egui::Shape::LineSegment { points, stroke } if stroke.color == grid_color => {
                     Some((points, stroke))
                 }
                 _ => None,

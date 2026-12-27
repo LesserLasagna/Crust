@@ -554,30 +554,35 @@ fn headless_render_active_selection_and_shortcuts() {
 
 #[test]
 fn headless_forge_theme_is_applied() {
+    let ds = crate::theme::ThemePalette::dawn_signalis();
     let ctx = egui::Context::default();
     let mut app = PaintApp::new_with_ctx(&ctx);
-    assert!(app.theme_applied);
+    assert_eq!(
+        app.applied_theme,
+        Some(crate::preferences::UiTheme::DawnSignalis)
+    );
     run_frame(&ctx, &mut app, egui::RawInput::default());
 
     let style = ctx.global_style();
     assert!(style.visuals.dark_mode);
-    assert_eq!(style.visuals.panel_fill, crate::theme::GROUND);
-    assert_eq!(style.visuals.window_fill, crate::theme::PANEL);
-    assert_eq!(style.visuals.extreme_bg_color, crate::theme::VIEWPORT);
-    assert_eq!(style.visuals.selection.bg_fill, crate::theme::ACCENT_CORAL);
+    assert_eq!(style.visuals.panel_fill, ds.ground);
+    assert_eq!(style.visuals.window_fill, ds.panel);
+    assert_eq!(style.visuals.extreme_bg_color, ds.viewport);
+    assert_eq!(style.visuals.selection.bg_fill, ds.accent_coral);
+    assert_eq!(style.visuals.window_corner_radius, egui::CornerRadius::ZERO);
     assert_eq!(style.visuals.window_shadow, egui::Shadow::NONE);
     assert_eq!(style.visuals.popup_shadow, egui::Shadow::NONE);
     assert!(style.animation_time.abs() < f32::EPSILON);
 
     let ctx_lazy = egui::Context::default();
     let mut lazy_app = PaintApp::new();
-    assert!(!lazy_app.theme_applied);
+    assert_eq!(lazy_app.applied_theme, None);
     run_frame(&ctx_lazy, &mut lazy_app, egui::RawInput::default());
-    assert!(lazy_app.theme_applied);
     assert_eq!(
-        ctx_lazy.global_style().visuals.panel_fill,
-        crate::theme::GROUND
+        lazy_app.applied_theme,
+        Some(crate::preferences::UiTheme::DawnSignalis)
     );
+    assert_eq!(ctx_lazy.global_style().visuals.panel_fill, ds.ground);
 }
 
 fn close_request_input() -> egui::RawInput {
@@ -658,6 +663,7 @@ fn headless_viewport_close_interception_and_confirm_unsaved() {
 }
 
 fn grid_line_count(ctx: &egui::Context, app: &mut PaintApp) -> usize {
+    let grid_color = crate::theme::active_palette(ctx).pixel_grid;
     let mut output = ctx.run_ui(viewport_input(Vec::new()), |ui| app.render_ui(ui));
     output.textures_delta.clear();
     output
@@ -666,7 +672,7 @@ fn grid_line_count(ctx: &egui::Context, app: &mut PaintApp) -> usize {
         .filter(|clipped| {
             matches!(
                 &clipped.shape,
-                egui::Shape::LineSegment { stroke, .. } if stroke.color == crate::theme::PIXEL_GRID
+                egui::Shape::LineSegment { stroke, .. } if stroke.color == grid_color
             )
         })
         .count()
@@ -764,8 +770,9 @@ fn walk_shapes(
             }
         }
         egui::Shape::Rect(rect) => {
-            if rect.fill == crate::theme::SURFACE_HOVER
-                && rect.stroke.color == crate::theme::ACCENT_LAVENDER
+            let ds = crate::theme::ThemePalette::dawn_signalis();
+            if rect.fill == ds.surface_hover
+                && rect.stroke.color == ds.accent_lavender
                 && rect.stroke.width > 0.0
             {
                 highlight_rects.push(rect.rect);
@@ -848,14 +855,18 @@ fn headless_menu_hover_and_open_header_highlight_painted() {
     // Popup opens cleanly on the following frame after toggle.
     let open_shapes = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
     let (_, open_texts) = extract_highlights_and_texts(&open_shapes);
-    let new_item_pos = open_texts
-        .iter()
-        .find(|(label, _)| label == "New... (Ctrl+N)")
-        .expect("missing opened File dropdown item")
-        .1
-        .center();
+    let text_center = |needle: &str| {
+        open_texts
+            .iter()
+            .find(|(label, _)| label == needle)
+            .unwrap_or_else(|| panic!("missing opened File dropdown text {needle}"))
+            .1
+            .center()
+    };
+    let new_item_pos = text_center("New...");
+    assert!(text_center("Ctrl+N").x > new_item_pos.x);
 
-    // Moving pointer onto "New... (Ctrl+N)" keeps "File" header highlighted AND highlights the item.
+    // Moving pointer onto "New..." keeps "File" header highlighted AND highlights the item.
     let item_hover_shapes = run_frame_shapes(
         &ctx,
         &mut app,

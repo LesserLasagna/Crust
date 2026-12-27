@@ -7,7 +7,7 @@ use super::chrome::mono;
 use super::{PaintApp, forge_primary_button, forge_secondary_button, to_color32};
 use crate::preferences::{
     ChromeDensity, MAX_HISTORY_LIMIT, MAX_PIXEL_GRID_ZOOM, MIN_HISTORY_LIMIT, MIN_PIXEL_GRID_ZOOM,
-    format_hex_rgb, parse_hex_rgb,
+    UiTheme, format_hex_rgb, parse_hex_rgb,
 };
 use crate::state::{
     ActiveModal, COMMANDS, CommandEntry, EXTRA_SHORTCUTS, SettingsDraft, SettingsSection,
@@ -29,8 +29,9 @@ fn section_tab_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::R
 }
 
 fn render_canvas_section(ui: &mut egui::Ui, draft: &mut SettingsDraft, just_opened: bool) -> bool {
+    let palette = theme::active_palette(ui.ctx());
     let mut acted = false;
-    ui.label(mono("CANVAS & DEFAULTS", 11.0, theme::SPARK).strong());
+    ui.label(mono("CANVAS & DEFAULTS", 11.0, palette.spark).strong());
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let label = ui.label("Default width (px):");
@@ -54,17 +55,17 @@ fn render_canvas_section(ui: &mut egui::Ui, draft: &mut SettingsDraft, just_open
         if let Some(parsed) = parse_hex_rgb(&draft.background_hex_text) {
             ui.painter().rect(
                 swatch,
-                theme::RADIUS_FRAME,
+                palette.radius_frame,
                 to_color32(parsed),
-                theme::hairline_stroke(),
+                palette.hairline_stroke(),
                 egui::StrokeKind::Inside,
             );
         } else {
             ui.painter().rect(
                 swatch,
-                theme::RADIUS_FRAME,
-                theme::GROUND,
-                egui::Stroke::new(theme::HAIRLINE_WIDTH, theme::STATUS_ERROR),
+                palette.radius_frame,
+                palette.ground,
+                egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.status_error),
                 egui::StrokeKind::Inside,
             );
             ui.painter().text(
@@ -72,7 +73,7 @@ fn render_canvas_section(ui: &mut egui::Ui, draft: &mut SettingsDraft, just_open
                 egui::Align2::CENTER_CENTER,
                 "?",
                 egui::FontId::monospace(11.0),
-                theme::STATUS_ERROR,
+                palette.status_error,
             );
         }
     });
@@ -99,7 +100,7 @@ fn render_canvas_section(ui: &mut egui::Ui, draft: &mut SettingsDraft, just_open
         ui.label(mono(
             format!("({MIN_PIXEL_GRID_ZOOM:.1}..={MAX_PIXEL_GRID_ZOOM:.1})"),
             10.5,
-            theme::TEXT_SECONDARY,
+            palette.text_secondary,
         ));
     });
     acted
@@ -112,7 +113,8 @@ fn render_history_section(
     redo_len: usize,
     max_snapshots: usize,
 ) -> bool {
-    ui.label(mono("HISTORY", 11.0, theme::SPARK).strong());
+    let palette = theme::active_palette(ui.ctx());
+    ui.label(mono("HISTORY", 11.0, palette.spark).strong());
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         let label = ui.label("Max undo/redo snapshots:");
@@ -121,7 +123,7 @@ fn render_history_section(
         ui.label(mono(
             format!("({MIN_HISTORY_LIMIT}..={MAX_HISTORY_LIMIT})"),
             10.5,
-            theme::TEXT_SECONDARY,
+            palette.text_secondary,
         ));
     });
     ui.add_space(4.0);
@@ -140,23 +142,31 @@ fn render_history_section(
             "Current session: Undo {undo_len} · Redo {redo_len} · Total {total}/{max_snapshots}"
         ),
         11.0,
-        theme::TEXT_SECONDARY,
+        palette.text_secondary,
     ));
     ui.label(
         egui::RichText::new(
             "Lowering the limit trims only the oldest snapshots immediately; memory usage is \
              also bounded automatically.",
         )
-        .color(theme::TEXT_SECONDARY)
+        .color(palette.text_secondary)
         .size(11.0),
     );
     acted
 }
 
 fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool {
+    let palette = theme::active_palette(ui.ctx());
     let mut acted = false;
-    ui.label(mono("INTERFACE", 11.0, theme::SPARK).strong());
+    ui.label(mono("INTERFACE", 11.0, palette.spark).strong());
     ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Theme:");
+        for theme in UiTheme::ALL {
+            let rb = ui.radio_value(&mut draft.theme, theme, theme.label());
+            acted |= rb.clicked() || rb.changed();
+        }
+    });
     ui.horizontal_wrapped(|ui| {
         ui.label("Chrome density:");
         let std_rb = ui.radio_value(
@@ -173,7 +183,7 @@ fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> boo
     );
     acted |= hints_cb.clicked() || hints_cb.changed();
     ui.add_space(6.0);
-    ui.label(mono("KEYBOARD SHORTCUTS", 11.0, theme::SPARK).strong());
+    ui.label(mono("KEYBOARD SHORTCUTS", 11.0, palette.spark).strong());
     ui.add_space(2.0);
     egui::Grid::new("settings_shortcuts_grid")
         .num_columns(2)
@@ -198,8 +208,8 @@ fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> boo
                         .map(|entry| (entry.hint(), format!("{} tool", entry.label))),
                 );
             for (keys, desc) in rows {
-                ui.label(mono(keys, 10.5, theme::STEEL));
-                ui.label(mono(desc, 10.5, theme::TEXT_SECONDARY));
+                ui.label(mono(keys, 10.5, palette.steel));
+                ui.label(mono(desc, 10.5, palette.text_secondary));
                 ui.end_row();
             }
         });
@@ -214,7 +224,8 @@ fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> boo
     )
 )]
 fn render_privacy_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool {
-    ui.label(mono("PRIVACY & TELEMETRY", 11.0, theme::SPARK).strong());
+    let palette = theme::active_palette(ui.ctx());
+    ui.label(mono("PRIVACY & TELEMETRY", 11.0, palette.spark).strong());
     ui.add_space(4.0);
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -231,7 +242,7 @@ fn render_privacy_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool 
             } else {
                 "Environment override active: CRUST_TELEMETRY overrides telemetry OFF"
             };
-            ui.label(mono(status, 11.0, theme::STATUS_WAITING));
+            ui.label(mono(status, 11.0, palette.status_waiting));
         }
         ui.add_space(4.0);
         ui.label(
@@ -240,7 +251,7 @@ fn render_privacy_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool 
                  collector credentials. Crust never sends pixels, filenames, or local paths \
                  (see PRIVACY.md).",
             )
-            .color(theme::TEXT_SECONDARY)
+            .color(palette.text_secondary)
             .size(11.0),
         );
         acted
@@ -259,7 +270,7 @@ fn render_privacy_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool 
                 "Web builds run 100% client-side with zero outbound telemetry or analytics \
                  beacons (strict connect-src 'self'). Preferences stay in browser localStorage.",
             )
-            .color(theme::TEXT_SECONDARY)
+            .color(palette.text_secondary)
             .size(11.0),
         );
         false
@@ -322,7 +333,8 @@ impl PaintApp {
 
             if let Some(msg) = &draft.error {
                 ui.add_space(6.0);
-                ui.colored_label(theme::STATUS_ERROR, msg.as_str());
+                let palette = theme::active_palette(ui.ctx());
+                ui.colored_label(palette.status_error, msg.as_str());
             }
             ui.add_space(8.0);
         }

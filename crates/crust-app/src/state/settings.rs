@@ -9,7 +9,7 @@ use super::resize::parse_bounded_dimensions;
 use super::{ActiveModal, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, PaintAppState};
 use crate::preferences::{
     ChromeDensity, MAX_HISTORY_LIMIT, MAX_PIXEL_GRID_ZOOM, MIN_HISTORY_LIMIT, MIN_PIXEL_GRID_ZOOM,
-    UserPreferences, format_hex_rgb, parse_hex_rgb,
+    UiTheme, UserPreferences, format_hex_rgb, parse_hex_rgb,
 };
 
 /// Active section tab inside the `Settings...` modal dialog.
@@ -81,6 +81,8 @@ pub(crate) struct SettingsDraft {
     pub(crate) chrome_density: ChromeDensity,
     /// Whether shortcut badges appear on tool tiles.
     pub(crate) show_shortcut_hints: bool,
+    /// Editable active UI theme (`DawnSignalis` or `NocturneForge`).
+    pub(crate) theme: UiTheme,
     /// Opt-in remote telemetry preference.
     pub(crate) telemetry_opt_in: bool,
     /// Snapshot of `telemetry_opt_in` when this draft opened, used to avoid
@@ -108,6 +110,7 @@ impl SettingsDraft {
             history_transition_effects: prefs.history_transition_effects,
             chrome_density: prefs.chrome_density,
             show_shortcut_hints: prefs.show_shortcut_hints,
+            theme: prefs.theme,
             telemetry_opt_in: prefs.telemetry_opt_in,
             initial_telemetry_opt_in: prefs.telemetry_opt_in,
             error: None,
@@ -184,6 +187,7 @@ impl SettingsDraft {
             history_transition_effects: self.history_transition_effects,
             chrome_density: self.chrome_density,
             show_shortcut_hints: self.show_shortcut_hints,
+            theme: self.theme,
             telemetry_opt_in: self.telemetry_opt_in,
         }
         .sanitized())

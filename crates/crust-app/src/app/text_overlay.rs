@@ -98,8 +98,9 @@ impl PaintApp {
             Self::consume_text_enter(ctx, field_id)
         };
 
+        let palette = theme::active_palette(ctx);
         let window = egui::Window::new("Place Text")
-            .frame(theme::modal_frame())
+            .frame(palette.modal_frame())
             .collapsible(false)
             .resizable(false)
             .fixed_pos(pos)
@@ -145,6 +146,7 @@ impl PaintApp {
             });
 
         if let Some(inner) = window {
+            theme::paint_window_brackets(ctx, &inner.response, palette);
             self.sync_text_overlay_rect(ctx, inner.response.rect);
         }
 

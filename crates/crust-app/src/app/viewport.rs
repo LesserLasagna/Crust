@@ -141,8 +141,9 @@ impl PaintApp {
     }
 
     pub(super) fn ui_viewport(&mut self, ui: &mut egui::Ui) {
+        let palette = theme::active_palette(ui.ctx());
         egui::CentralPanel::default()
-            .frame(theme::viewport_panel_frame())
+            .frame(palette.viewport_panel_frame())
             .show(ui, |ui| {
                 let viewport_rect = ui.max_rect();
                 let bg_response = ui.interact(
@@ -204,9 +205,18 @@ impl PaintApp {
                     ui.painter().rect_stroke(
                         rect,
                         0.0,
-                        theme::hairline_stroke(),
+                        palette.hairline_stroke(),
                         egui::StrokeKind::Outside,
                     );
+                    if palette.use_corner_brackets {
+                        theme::paint_corner_brackets(
+                            ui.painter(),
+                            rect.expand(theme::HAIRLINE_WIDTH),
+                            8.0,
+                            theme::HAIRLINE_WIDTH,
+                            palette.spark,
+                        );
+                    }
 
                     self.paint_selection_outline(&painter, rect);
                     self.paint_history_flash(&painter, rect);
@@ -220,28 +230,37 @@ impl PaintApp {
                 if self.texture.is_none()
                     && let Some(err) = &self.texture_error
                 {
-                    let wrap_width = (viewport_rect.width() - 24.0).max(1.0);
-                    let galley = ui.painter().layout(
-                        err.clone(),
-                        egui::FontId::proportional(14.0),
-                        theme::STATUS_ERROR,
-                        wrap_width,
-                    );
-                    let pos = egui::pos2(
-                        galley.size().x.mul_add(-0.5, viewport_rect.center().x),
-                        galley.size().y.mul_add(-0.5, viewport_rect.center().y),
-                    );
-                    let bg_rect = egui::Rect::from_min_size(pos, galley.size()).expand(8.0);
-                    let vp_painter = ui.painter_at(viewport_rect);
-                    vp_painter.rect_filled(bg_rect, theme::RADIUS_FRAME, theme::PANEL);
-                    vp_painter.rect_stroke(
-                        bg_rect,
-                        theme::RADIUS_FRAME,
-                        theme::hairline_stroke(),
-                        egui::StrokeKind::Outside,
-                    );
-                    vp_painter.galley(pos, galley, theme::STATUS_ERROR);
+                    paint_texture_error(ui, viewport_rect, palette, err);
                 }
             });
     }
+}
+
+fn paint_texture_error(
+    ui: &egui::Ui,
+    viewport_rect: egui::Rect,
+    palette: theme::ThemePalette,
+    err: &str,
+) {
+    let wrap_width = (viewport_rect.width() - 24.0).max(1.0);
+    let galley = ui.painter().layout(
+        err.to_owned(),
+        egui::FontId::proportional(14.0),
+        palette.status_error,
+        wrap_width,
+    );
+    let pos = egui::pos2(
+        galley.size().x.mul_add(-0.5, viewport_rect.center().x),
+        galley.size().y.mul_add(-0.5, viewport_rect.center().y),
+    );
+    let bg_rect = egui::Rect::from_min_size(pos, galley.size()).expand(8.0);
+    let vp_painter = ui.painter_at(viewport_rect);
+    vp_painter.rect_filled(bg_rect, palette.radius_frame, palette.panel);
+    vp_painter.rect_stroke(
+        bg_rect,
+        palette.radius_frame,
+        palette.hairline_stroke(),
+        egui::StrokeKind::Outside,
+    );
+    vp_painter.galley(pos, galley, palette.status_error);
 }

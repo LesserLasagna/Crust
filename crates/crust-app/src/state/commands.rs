@@ -372,6 +372,19 @@ pub(crate) const CANCEL_CHORD: Chord = Chord::bare(Key::Escape);
 const BRUSH_SIZE_CHORDS: [Chord; 2] = [DECREASE_BRUSH_CHORD, INCREASE_BRUSH_CHORD];
 const CONFIRM_CANCEL_CHORDS: [Chord; 2] = [CONFIRM_CHORD, CANCEL_CHORD];
 
+/// Returns the `View` menu label and primary shortcut hint derived from [`OMNI_BAR_CHORDS`].
+#[must_use]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn omni_bar_menu_parts() -> (&'static str, String) {
+    (
+        "Command Palette...",
+        primary_hint(&OMNI_BAR_CHORDS).unwrap_or_default(),
+    )
+}
+
 /// Returns the `View` menu label for the Command Palette derived from
 /// [`OMNI_BAR_CHORDS`].
 #[must_use]
@@ -431,7 +444,27 @@ fn command_entry(command: OmniCommand) -> Option<&'static CommandEntry> {
     COMMANDS.iter().find(|entry| entry.command == command)
 }
 
+/// Returns `(menu_label, primary_hint, a11y_label)` for `command`.
+#[must_use]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn menu_parts(command: OmniCommand) -> (&'static str, String, String) {
+    command_entry(command).map_or_else(
+        || ("", String::new(), String::new()),
+        |entry| {
+            (
+                entry.menu,
+                primary_hint(entry.chords).unwrap_or_default(),
+                entry.menu_text(),
+            )
+        },
+    )
+}
+
 /// Returns the menu item text of `command` (empty when it is not in the table).
+#[cfg(test)]
 #[must_use]
 #[expect(
     clippy::redundant_pub_crate,

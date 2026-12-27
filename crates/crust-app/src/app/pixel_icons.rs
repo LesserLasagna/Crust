@@ -132,17 +132,70 @@ pub(super) const fn tool_bitmap(tool: Tool) -> [&'static str; 10] {
     }
 }
 
-/// Compact 7x7 icons for top-bar and palette utility actions.
+/// Compact 7x7 icons for top-bar, status, timeline, palette, and transform actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "selection and transform glyphs are part of the canonical 7x7 kit ready for menu/toolbar slots"
+    )
+)]
 pub(super) enum ActionGlyph {
     Undo,
     Redo,
     Swap,
     Save,
     Saved,
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+    PixelGrid,
+    ChevronDown,
+    ChevronUp,
+    OmniBar,
+    ResetColors,
+    Plus,
+    Minus,
+    Clean,
+    Modified,
+    RotateCw,
+    RotateCcw,
+    FlipH,
+    FlipV,
+    Crop,
+    Invert,
 }
 
-/// Returns a 7x7 pixel bitmap for compact action controls.
+/// All [`ActionGlyph`] variants in canonical order.
+#[cfg(test)]
+const ALL_ACTION_GLYPHS: [ActionGlyph; 23] = [
+    ActionGlyph::Undo,
+    ActionGlyph::Redo,
+    ActionGlyph::Swap,
+    ActionGlyph::Save,
+    ActionGlyph::Saved,
+    ActionGlyph::ZoomIn,
+    ActionGlyph::ZoomOut,
+    ActionGlyph::ZoomFit,
+    ActionGlyph::PixelGrid,
+    ActionGlyph::ChevronDown,
+    ActionGlyph::ChevronUp,
+    ActionGlyph::OmniBar,
+    ActionGlyph::ResetColors,
+    ActionGlyph::Plus,
+    ActionGlyph::Minus,
+    ActionGlyph::Clean,
+    ActionGlyph::Modified,
+    ActionGlyph::RotateCw,
+    ActionGlyph::RotateCcw,
+    ActionGlyph::FlipH,
+    ActionGlyph::FlipV,
+    ActionGlyph::Crop,
+    ActionGlyph::Invert,
+];
+
+/// Returns a 7x7 pixel bitmap (`'#'` = primary, `'*'` = accent, `'.'` = off) for compact controls.
 #[must_use]
 pub(super) const fn action_bitmap(glyph: ActionGlyph) -> [&'static str; 7] {
     match glyph {
@@ -161,15 +214,72 @@ pub(super) const fn action_bitmap(glyph: ActionGlyph) -> [&'static str; 7] {
         ActionGlyph::Saved => [
             ".......", "......#", ".....##", "#...##.", "##.##..", ".###...", "..#....",
         ],
+        ActionGlyph::ZoomIn => [
+            ".###...", "#.*.#..", "#***#..", "#.*.#..", ".###...", "....#..", ".....##",
+        ],
+        ActionGlyph::ZoomOut => [
+            ".###...", "#...#..", "#***#..", "#...#..", ".###...", "....#..", ".....##",
+        ],
+        ActionGlyph::ZoomFit => [
+            "##...##", "#.....#", ".......", "...*...", ".......", "#.....#", "##...##",
+        ],
+        ActionGlyph::PixelGrid => [
+            ".#...#.", "#######", ".#...#.", ".#...#.", ".#...#.", "#######", ".#...#.",
+        ],
+        ActionGlyph::ChevronDown => [
+            ".......", ".......", "#.....#", ".#...#.", "..#.#..", "...#...", ".......",
+        ],
+        ActionGlyph::ChevronUp => [
+            ".......", "...#...", "..#.#..", ".#...#.", "#.....#", ".......", ".......",
+        ],
+        ActionGlyph::OmniBar => [
+            ".......", "#......", ".#.....", "..#....", ".#.....", "#..***.", ".......",
+        ],
+        ActionGlyph::ResetColors => [
+            "####...", "#..#...", "#..#...", "#..****", "####..*", "...*..*", "...****",
+        ],
+        ActionGlyph::Plus => [
+            ".......", "...#...", "...#...", ".#####.", "...#...", "...#...", ".......",
+        ],
+        ActionGlyph::Minus => [
+            ".......", ".......", ".......", ".#####.", ".......", ".......", ".......",
+        ],
+        ActionGlyph::Clean => [
+            ".......", "...###.", "..#...#", ".#..*..", "..#...#", "...###.", ".......",
+        ],
+        ActionGlyph::Modified => [
+            "...#...", "..###..", ".#####.", "###*###", ".#####.", "..###..", "...#...",
+        ],
+        ActionGlyph::RotateCw => [
+            "..###..", ".#...#.", "#....##", "#...###", "#......", ".#...#.", "..###..",
+        ],
+        ActionGlyph::RotateCcw => [
+            "..###..", ".#...#.", "##....#", "###...#", "......#", ".#...#.", "..###..",
+        ],
+        ActionGlyph::FlipH => [
+            "...#...", ".#.#.#.", "##.#.##", "###.###", "##.#.##", ".#.#.#.", "...#...",
+        ],
+        ActionGlyph::FlipV => [
+            "...#...", "..###..", ".#####.", ".......", "#######", ".#####.", "..###..",
+        ],
+        ActionGlyph::Crop => [
+            ".#.....", "######.", ".#...#.", ".#...#.", ".#...#.", ".######", ".....#.",
+        ],
+        ActionGlyph::Invert => [
+            "#######", "######.", "#####..", "####...", "###...#", "##...##", "#######",
+        ],
     }
 }
 
-/// Renders a crisp bitmap inside `bounds` snapped to physical-pixel cells.
-pub(super) fn paint_bitmap(
+/// Renders a crisp bitmap inside `bounds` snapped to physical-pixel cells, supporting
+/// `'#'` (`primary`) and optional `'*'` (`accent`, falling back to `primary`).
+pub(super) fn paint_bitmap_with(
     painter: &egui::Painter,
     bounds: egui::Rect,
     rows: &[&str],
-    color: egui::Color32,
+    cell_points: f32,
+    primary: egui::Color32,
+    accent: Option<egui::Color32>,
 ) {
     let row_count = rows.len();
     let col_count = rows.first().map_or(0, |row| row.len());
@@ -177,7 +287,7 @@ pub(super) fn paint_bitmap(
         return;
     }
     let ppp = painter.pixels_per_point().max(1.0);
-    let phys_cell = (BASE_CELL_POINTS * ppp).round().max(1.0);
+    let phys_cell = (cell_points.max(0.5) * ppp).round().max(1.0);
     let cell = phys_cell / ppp;
 
     #[expect(
@@ -188,40 +298,53 @@ pub(super) fn paint_bitmap(
     let snap = |val: f32| (val * ppp).round() / ppp;
     let origin_x = snap(grid_w.mul_add(-0.5, bounds.center().x)).max(bounds.min.x);
     let origin_y = snap(grid_h.mul_add(-0.5, bounds.center().y)).max(bounds.min.y);
+    let accent_color = accent.unwrap_or(primary);
 
     for (r, row) in rows.iter().enumerate() {
         for (c, byte) in row.bytes().enumerate() {
-            if byte == b'#' {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "icon grid coordinates are <= 16 pixels"
-                )]
-                let (x0, y0, x1, y1) = (
-                    (c as f32).mul_add(cell, origin_x),
-                    (r as f32).mul_add(cell, origin_y),
-                    ((c + 1) as f32).mul_add(cell, origin_x),
-                    ((r + 1) as f32).mul_add(cell, origin_y),
-                );
-                let cell_rect = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
-                painter.rect_filled(cell_rect, 0.0, color);
-            }
+            let color = match byte {
+                b'#' => primary,
+                b'*' => accent_color,
+                _ => continue,
+            };
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "icon grid coordinates are <= 16 pixels"
+            )]
+            let (x0, y0, x1, y1) = (
+                (c as f32).mul_add(cell, origin_x),
+                (r as f32).mul_add(cell, origin_y),
+                ((c + 1) as f32).mul_add(cell, origin_x),
+                ((r + 1) as f32).mul_add(cell, origin_y),
+            );
+            let cell_rect = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
+            painter.rect_filled(cell_rect, 0.0, color);
         }
     }
 }
 
+/// Renders a crisp bitmap inside `bounds` snapped to physical-pixel cells.
+pub(super) fn paint_bitmap(
+    painter: &egui::Painter,
+    bounds: egui::Rect,
+    rows: &[&str],
+    color: egui::Color32,
+) {
+    paint_bitmap_with(painter, bounds, rows, BASE_CELL_POINTS, color, None);
+}
+
 /// Renders the cute 5x5 pixel Crust brand mark in `bounds`.
 pub(super) fn paint_brand_mark(painter: &egui::Painter, bounds: egui::Rect) {
-    const LOGO: [&str; 5] = [".###.", "##..#", "#...#", "##..#", ".###."];
-    paint_bitmap(painter, bounds, &LOGO, theme::ACCENT_CORAL);
-    let ppp = painter.pixels_per_point().max(1.0);
-    let cell = (BASE_CELL_POINTS * ppp).round().max(1.0) / ppp;
-    let snap = |val: f32| (val * ppp).round() / ppp;
-    let dot_min = egui::pos2(
-        snap(bounds.center().x - cell * 0.5),
-        snap(bounds.center().y - cell * 0.5),
+    const LOGO: [&str; 5] = [".###.", "##..#", "#.*.#", "##..#", ".###."];
+    let palette = theme::active_palette(painter.ctx());
+    paint_bitmap_with(
+        painter,
+        bounds,
+        &LOGO,
+        BASE_CELL_POINTS,
+        palette.accent_coral,
+        Some(palette.spark),
     );
-    let dot = egui::Rect::from_min_size(dot_min, egui::vec2(cell, cell));
-    painter.rect_filled(dot, 0.0, theme::SPARK);
 }
 
 #[cfg(test)]
@@ -231,7 +354,10 @@ mod tests {
     use crust_core::Tool;
     use eframe::egui;
 
-    use super::{ActionGlyph, action_bitmap, paint_bitmap, paint_brand_mark, tool_bitmap};
+    use super::{
+        ALL_ACTION_GLYPHS, ActionGlyph, action_bitmap, paint_bitmap, paint_bitmap_with,
+        paint_brand_mark, tool_bitmap,
+    };
     use crate::state::{tool_hotkey, tool_order};
 
     #[test]
@@ -257,24 +383,19 @@ mod tests {
     #[test]
     fn action_bitmaps_and_painter_handle_empty_and_fractional_dpi() {
         let mut seen_maps = HashSet::new();
-        for glyph in [
-            ActionGlyph::Undo,
-            ActionGlyph::Redo,
-            ActionGlyph::Swap,
-            ActionGlyph::Save,
-            ActionGlyph::Saved,
-        ] {
+        for glyph in ALL_ACTION_GLYPHS {
             let map = action_bitmap(glyph);
-            assert!(seen_maps.insert(map));
+            assert!(seen_maps.insert(map), "duplicate bitmap for {glyph:?}");
             let mut active_pixels = 0_usize;
             for row in map {
                 assert_eq!(row.len(), 7);
-                assert!(row.bytes().all(|b| b == b'#' || b == b'.'));
-                active_pixels += row.bytes().filter(|&b| b == b'#').count();
+                assert!(row.bytes().all(|b| matches!(b, b'#' | b'*' | b'.')));
+                active_pixels += row.bytes().filter(|&b| matches!(b, b'#' | b'*')).count();
             }
             assert!(active_pixels >= 5, "action {glyph:?} bitmap too sparse");
         }
 
+        let accent = egui::Color32::from_rgb(0xfe, 0xe4, 0x84);
         for scale in [1.0_f32, 1.25_f32] {
             let ctx = egui::Context::default();
             ctx.set_pixels_per_point(scale);
@@ -288,12 +409,25 @@ mod tests {
                     &tool_bitmap(Tool::Pencil),
                     egui::Color32::WHITE,
                 );
+                paint_bitmap_with(
+                    painter,
+                    rect,
+                    &action_bitmap(ActionGlyph::Modified),
+                    1.0,
+                    egui::Color32::WHITE,
+                    Some(accent),
+                );
                 for glyph in [ActionGlyph::Undo, ActionGlyph::Save, ActionGlyph::Saved] {
                     paint_bitmap(painter, rect, &action_bitmap(glyph), egui::Color32::WHITE);
                 }
                 paint_brand_mark(painter, rect);
             });
             output.textures_delta.clear();
+            let painted_accent = output
+                .shapes
+                .iter()
+                .any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == accent));
+            assert!(painted_accent, "expected '*' accent pixel at scale {scale}");
         }
     }
 }
