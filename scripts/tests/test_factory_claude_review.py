@@ -22,45 +22,34 @@ def load_module():
 
 
 class ClaudeReviewTests(unittest.TestCase):
-    def test_build_prompt_uses_trusted_root_and_rejects_oversized_diff(self):
+    def test_build_prompt_uses_trusted_root_only_and_rejects_oversized_diff(self):
         mod = load_module()
-        with tempfile.TemporaryDirectory() as tmp_trusted, tempfile.TemporaryDirectory() as tmp_pr:
+        with tempfile.TemporaryDirectory() as tmp_trusted:
             trusted = Path(tmp_trusted)
-            pr_root = Path(tmp_pr)
             (trusted / "AGENTS.md").write_text("# Trusted Agents\nNo unwrap.", encoding="utf-8")
             (trusted / "docs").mkdir()
             (trusted / "docs" / "code-review.md").write_text("# Policy", encoding="utf-8")
-            (pr_root / "AGENTS.md").write_text("UNTRUSTED OVERRIDE", encoding="utf-8")
 
             spec_dir = trusted / "openspec" / "specs" / "code-review"
             spec_dir.mkdir(parents=True)
             (spec_dir / "spec.md").write_text("# code-review\n### Requirement: Fallback", encoding="utf-8")
 
-            pr_change = pr_root / "openspec" / "changes" / "c1"
-            pr_change.mkdir(parents=True)
-            (pr_change / "proposal.md").write_text("# Change Proposal", encoding="utf-8")
-
             prompt = mod.build_review_prompt(
                 trusted_root=trusted,
-                pr_root=pr_root,
                 pr_number="219",
                 pr_title="feat(ci): fallback",
                 diff_text="diff --git a/foo.rs b/foo.rs\n+ok\n",
-                changed_files=["openspec/changes/c1/proposal.md"],
             )
             self.assertIn("No unwrap.", prompt)
-            self.assertNotIn("UNTRUSTED OVERRIDE", prompt)
-            self.assertIn("# Change Proposal", prompt)
+            self.assertIn("### Requirement: Fallback", prompt)
 
             oversized = "+" * (mod.MAX_DIFF_CHARS + 1)
             with self.assertRaises(ValueError):
                 mod.build_review_prompt(
                     trusted_root=trusted,
-                    pr_root=pr_root,
                     pr_number="219",
                     pr_title="feat(ci): fallback",
                     diff_text=oversized,
-                    changed_files=[],
                 )
 
     def test_request_claude_review_rejects_max_tokens_truncation(self):
@@ -81,8 +70,6 @@ class ClaudeReviewTests(unittest.TestCase):
                 return False
 
         def fake_urlopen(req, timeout=0):
-            captured["url"] = req.full_url
-            captured["headers"] = dict(req.header_items())
             captured["body"] = json.loads(req.data.decode("utf-8"))
             return FakeResponse(
                 {
@@ -108,7 +95,7 @@ class ClaudeReviewTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 mod.request_claude_review(api_key="test-key", model=mod.DEFAULT_MODEL, prompt="Review")
 
-    def test_main_requires_api_key_and_posts_comment(self):
+    def test_main_verifies_head_sha_and_posts_comment(self):
         mod = load_module()
         with mock.patch.dict(os.environ, {}, clear=True):
             buf = io.StringIO()
@@ -116,25 +103,35 @@ class ClaudeReviewTests(unittest.TestCase):
                 rc = mod.main([
                     "--pr", "219",
                     "--repo", "LesserLasagna/Crust",
-                    "--base-sha", "base123",
                     "--head-sha", "head456",
                     "--trusted-root", str(REPO_ROOT),
                 ])
             self.assertEqual(rc, 2)
             self.assertIn("ANTHROPIC_API_KEY", buf.getvalue())
 
+        with (
+            mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-test"}, clear=False),
+            mock.patch.object(mod, "fetch_pr_meta", return_value=("feat: test", "other999")),
+        ):
+            rc = mod.main([
+                "--pr", "219",
+                "--repo", "LesserLasagna/Crust",
+                "--head-sha", "head456",
+                "--trusted-root", str(REPO_ROOT),
+            ])
+            self.assertEqual(rc, 1)
+
         posted = {}
         with (
             mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-test"}, clear=False),
-            mock.patch.object(mod, "fetch_commit_diff", return_value=("diff --git a/a b/a\n+ok\n", [])),
-            mock.patch.object(mod, "fetch_pr_title", return_value="feat: test"),
+            mock.patch.object(mod, "fetch_pr_meta", return_value=("feat: test", "head456")),
+            mock.patch.object(mod, "fetch_pr_diff", return_value="diff --git a/a b/a\n+ok\n"),
             mock.patch.object(mod, "request_claude_review", return_value="LGTM"),
             mock.patch.object(mod, "post_pr_comment", side_effect=lambda repo, pr, body: posted.update({"repo": repo, "pr": pr, "body": body})),
         ):
             rc = mod.main([
                 "--pr", "219",
                 "--repo", "LesserLasagna/Crust",
-                "--base-sha", "base123",
                 "--head-sha", "head456",
                 "--trusted-root", str(REPO_ROOT),
                 "--reason", "usage_limit",

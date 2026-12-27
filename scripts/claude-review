@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only Claude Code fallback PR reviewer across Standards and Spec axes."""
+"""Read-only Claude fallback PR reviewer across Standards and Spec axes."""
 
 from __future__ import annotations
 
@@ -31,32 +31,13 @@ def _read_safe_text(root: Path, rel_path: Path, max_chars: int) -> str:
     return f"{text[:max_chars]}\n\n[truncated at {max_chars} chars]"
 
 
-def _collect_spec_context(trusted_root: Path, pr_root: Path, changed_files: list[str]) -> str:
+def _collect_spec_context(trusted_root: Path) -> str:
     parts: list[str] = []
     remaining = MAX_SPEC_CHARS
-    seen: set[Path] = set()
-
-    # Prioritize OpenSpec files touched by the PR (from PR checkout if safe, else trusted root)
-    for rel_str in changed_files:
-        rel = Path(rel_str)
-        if not rel_str.startswith("openspec/") or rel in seen:
-            continue
-        seen.add(rel)
-        snippet = _read_safe_text(pr_root, rel, min(3_000, remaining))
-        if snippet:
-            entry = f"### {rel_str} (PR)\n{snippet}"
-            parts.append(entry)
-            remaining -= len(entry)
-            if remaining <= 0:
-                return "\n\n".join(parts)
-
     specs_dir = trusted_root / "openspec" / "specs"
     if specs_dir.is_dir():
         for spec_file in sorted(specs_dir.glob("*/spec.md")):
             rel = spec_file.relative_to(trusted_root)
-            if rel in seen:
-                continue
-            seen.add(rel)
             snippet = _read_safe_text(trusted_root, rel, min(2_000, remaining))
             if not snippet:
                 continue
@@ -71,11 +52,9 @@ def _collect_spec_context(trusted_root: Path, pr_root: Path, changed_files: list
 def build_review_prompt(
     *,
     trusted_root: Path,
-    pr_root: Path,
     pr_number: str,
     pr_title: str,
     diff_text: str,
-    changed_files: list[str],
 ) -> str:
     if len(diff_text) > MAX_DIFF_CHARS:
         raise ValueError(
@@ -83,7 +62,7 @@ def build_review_prompt(
         )
     agents_md = _read_safe_text(trusted_root, Path("AGENTS.md"), 12_000)
     code_review_md = _read_safe_text(trusted_root, Path("docs/code-review.md"), 6_000)
-    specs_summary = _collect_spec_context(trusted_root, pr_root, changed_files)
+    specs_summary = _collect_spec_context(trusted_root)
 
     return (
         f"You are performing a read-only Claude fallback review for PR #{pr_number}: {pr_title}.\n"
@@ -133,34 +112,33 @@ def request_claude_review(*, api_key: str, model: str, prompt: str) -> str:
     return text
 
 
-def fetch_commit_diff(pr_root: Path, base_sha: str, head_sha: str) -> tuple[str, list[str]]:
-    diff_proc = subprocess.run(
-        ["git", "-C", str(pr_root), "diff", "--no-color", base_sha, head_sha],
+def fetch_pr_meta(repo: str, pr_number: str) -> tuple[str, str]:
+    proc = subprocess.run(
+        ["gh", "pr", "view", pr_number, "--repo", repo, "--json", "title,headRefOid"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    data = json.loads(proc.stdout)
+    return str(data["title"]).strip(), str(data["headRefOid"]).strip()
+
+
+def fetch_pr_diff(repo: str, pr_number: str) -> str:
+    proc = subprocess.run(
+        [
+            "gh",
+            "api",
+            f"repos/{repo}/pulls/{pr_number}",
+            "-H",
+            "Accept: application/vnd.github.v3.diff",
+        ],
         check=True,
         capture_output=True,
         text=True,
         timeout=60,
     )
-    names_proc = subprocess.run(
-        ["git", "-C", str(pr_root), "diff", "--name-only", base_sha, head_sha],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    changed = [line.strip() for line in names_proc.stdout.splitlines() if line.strip()]
-    return diff_proc.stdout, changed
-
-
-def fetch_pr_title(repo: str, pr_number: str) -> str:
-    proc = subprocess.run(
-        ["gh", "pr", "view", pr_number, "--repo", repo, "--json", "title", "--jq", ".title"],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    return proc.stdout.strip()
+    return proc.stdout
 
 
 def post_pr_comment(repo: str, pr_number: str, body: str) -> None:
@@ -188,10 +166,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run read-only Claude fallback PR review.")
     parser.add_argument("--pr", required=True, help="Pull request number")
     parser.add_argument("--repo", required=True, help="GitHub owner/repo")
-    parser.add_argument("--base-sha", required=True, help="Pull request base commit SHA")
     parser.add_argument("--head-sha", required=True, help="Pull request head commit SHA")
     parser.add_argument("--reason", default="usage_limit", help="Fallback trigger reason")
-    parser.add_argument("--pr-root", default=".", help="Path to PR repository checkout")
     parser.add_argument("--trusted-root", required=True, help="Path to trusted base repository checkout")
     parser.add_argument(
         "--model",
@@ -208,18 +184,19 @@ def main(argv: list[str]) -> int:
         print("claude-review: ANTHROPIC_API_KEY is required", file=sys.stderr)
         return 2
 
-    pr_root = Path(args.pr_root).resolve()
     trusted_root = Path(args.trusted_root).resolve()
     try:
-        pr_title = fetch_pr_title(args.repo, str(args.pr))
-        diff_text, changed_files = fetch_commit_diff(pr_root, args.base_sha, args.head_sha)
+        pr_title, live_head = fetch_pr_meta(args.repo, str(args.pr))
+        if live_head != args.head_sha:
+            raise RuntimeError(
+                f"PR head advanced from {args.head_sha} to {live_head}; refusing stale fallback review"
+            )
+        diff_text = fetch_pr_diff(args.repo, str(args.pr))
         prompt = build_review_prompt(
             trusted_root=trusted_root,
-            pr_root=pr_root,
             pr_number=str(args.pr),
             pr_title=pr_title,
             diff_text=diff_text,
-            changed_files=changed_files,
         )
         review_body = request_claude_review(api_key=api_key, model=args.model, prompt=prompt)
         comment = format_pr_comment(
@@ -229,7 +206,7 @@ def main(argv: list[str]) -> int:
             reason=args.reason,
         )
         post_pr_comment(args.repo, str(args.pr), comment)
-    except (subprocess.SubprocessError, urllib.error.URLError, OSError, ValueError, RuntimeError) as exc:
+    except (subprocess.SubprocessError, urllib.error.URLError, OSError, ValueError, RuntimeError, KeyError) as exc:
         print(f"claude-review: failed: {exc}", file=sys.stderr)
         return 1
     return 0
