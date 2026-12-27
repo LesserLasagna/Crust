@@ -288,28 +288,20 @@ fn clamp_u64_to_usize(val: u64, min: usize, max: usize) -> usize {
 /// Formats an opaque RGB color as `#RRGGBB`.
 #[must_use]
 pub fn format_hex_rgb(color: Color) -> String {
-    format!("#{:02X}{:02X}{:02X}", color.r, color.g, color.b)
+    color.to_hex_rgb()
 }
 
 /// Parses an `#RRGGBB` (or `RRGGBB`) hex string into an opaque [`Color`].
 #[must_use]
 pub fn parse_hex_rgb(raw: &str) -> Option<Color> {
-    let trimmed = raw.trim();
-    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
-    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let r = u8::from_str_radix(hex.get(0..2)?, 16).ok()?;
-    let g = u8::from_str_radix(hex.get(2..4)?, 16).ok()?;
-    let b = u8::from_str_radix(hex.get(4..6)?, 16).ok()?;
-    Some(Color::rgb(r, g, b))
+    Color::from_hex_rgb(raw)
 }
 
 /// Resolves the platform user preferences file path from environment variables,
 /// ignoring relative directory roots so preferences never depend on the working directory.
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use]
-pub fn default_preferences_path_from<S: Into<std::ffi::OsString>>(
+fn default_preferences_path_from<S: Into<std::ffi::OsString>>(
     mut lookup: impl FnMut(&str) -> Option<S>,
 ) -> Option<PathBuf> {
     let absolute_dir = |val: Option<S>| -> Option<PathBuf> {

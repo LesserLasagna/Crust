@@ -28,6 +28,7 @@ pub(super) const OPENAPI_ROUTES: &[(&str, &str)] = &[
     ("GET", "/v1/canvas/png"),
     ("POST", "/v1/canvas/new"),
     ("POST", "/v1/canvas/open"),
+    ("POST", "/v1/canvas/place"),
     ("POST", "/v1/canvas/save"),
     ("POST", "/v1/canvas/resize"),
     ("POST", "/v1/canvas/clear"),
@@ -43,6 +44,7 @@ pub(super) const OPENAPI_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/selection/cut"),
     ("POST", "/v1/selection/copy"),
     ("POST", "/v1/selection/paste"),
+    ("POST", "/v1/selection/resize"),
     ("POST", "/v1/selection/delete"),
     ("POST", "/v1/selection/crop"),
     ("POST", "/v1/transform"),
@@ -59,6 +61,7 @@ pub(super) fn parse_route(method: &str, path: &str, body: &[u8]) -> Result<ApiCo
         ("GET", "/v1/canvas/png") => Ok(ApiCommand::GetCanvasPng),
         ("POST", "/v1/canvas/new") => schema::parse_canvas_new(body),
         ("POST", "/v1/canvas/open") => schema::parse_canvas_open(body),
+        ("POST", "/v1/canvas/place") => schema::parse_canvas_place(body),
         ("POST", "/v1/canvas/save") => schema::parse_canvas_save(body),
         ("POST", "/v1/canvas/resize") => schema::parse_canvas_resize(body),
         ("POST", "/v1/canvas/clear") => schema::parse_canvas_clear(body),
@@ -86,6 +89,7 @@ pub(super) fn parse_route(method: &str, path: &str, body: &[u8]) -> Result<ApiCo
             Ok(ApiCommand::SelectionCopy)
         }
         ("POST", "/v1/selection/paste") => schema::parse_selection_paste(body),
+        ("POST", "/v1/selection/resize") => schema::parse_selection_resize(body),
         ("POST", "/v1/selection/delete") => {
             schema::reject_unknown_fields(&schema::parse_optional_object(body)?, &[])?;
             Ok(ApiCommand::SelectionDelete)
@@ -111,6 +115,7 @@ pub(super) fn parse_route(method: &str, path: &str, body: &[u8]) -> Result<ApiCo
             _,
             "/v1/canvas/new"
             | "/v1/canvas/open"
+            | "/v1/canvas/place"
             | "/v1/canvas/save"
             | "/v1/canvas/resize"
             | "/v1/canvas/clear"
@@ -126,6 +131,7 @@ pub(super) fn parse_route(method: &str, path: &str, body: &[u8]) -> Result<ApiCo
             | "/v1/selection/cut"
             | "/v1/selection/copy"
             | "/v1/selection/paste"
+            | "/v1/selection/resize"
             | "/v1/selection/delete"
             | "/v1/selection/crop"
             | "/v1/transform"
@@ -141,14 +147,7 @@ pub(super) fn parse_route(method: &str, path: &str, body: &[u8]) -> Result<ApiCo
 }
 
 pub(super) fn format_rgba_hex(color: Color) -> String {
-    if color.a == 255 {
-        format!("#{:02X}{:02X}{:02X}", color.r, color.g, color.b)
-    } else {
-        format!(
-            "#{:02X}{:02X}{:02X}{:02X}",
-            color.r, color.g, color.b, color.a
-        )
-    }
+    color.to_hex_rgba()
 }
 
 const fn tool_name(tool: Tool) -> &'static str {
@@ -302,6 +301,7 @@ fn execute_command_inner(
             fill,
         } => exec_canvas_new(state, width, height, fill),
         ApiCommand::CanvasOpen { path } => exec_canvas_open(state, &path),
+        ApiCommand::CanvasPlace { path, at, commit } => exec_canvas_place(state, &path, at, commit),
         ApiCommand::CanvasSave { path } => exec_canvas_save(state, path),
         ApiCommand::CanvasResize {
             width,
@@ -322,6 +322,7 @@ fn execute_command_inner(
         | ApiCommand::SelectionCut
         | ApiCommand::SelectionCopy
         | ApiCommand::SelectionPaste { .. }
+        | ApiCommand::SelectionResize { .. }
         | ApiCommand::SelectionDelete
         | ApiCommand::SelectionCrop => exec_selection_command(state, &cmd),
         ApiCommand::Transform { operation, target } => exec_transform(state, operation, target),
@@ -365,7 +366,20 @@ fn exec_draw_command(state: &mut PaintAppState, cmd: ApiCommand) -> Result<HttpR
             text,
             scale,
             color,
-        } => Ok(exec_draw_text(state, x, y, &text, scale, color)),
+            align,
+            outline_width,
+            outline_color,
+        } => Ok(exec_draw_text(
+            state,
+            x,
+            y,
+            &text,
+            scale,
+            color,
+            align,
+            outline_width,
+            outline_color,
+        )),
         ApiCommand::DrawEyedropper { x, y, slot } => exec_eyedropper(state, x, y, slot),
         _ => Err(ApiError::bad_request(
             "invalid_command",
@@ -429,10 +443,28 @@ fn exec_selection_command(
             state.copy_selection();
             Ok(mutation_ok(state, state.status_message.clone()))
         }
-        ApiCommand::SelectionPaste { at } => {
+        ApiCommand::SelectionPaste {
+            at,
+            width,
+            height,
+            alpha,
+        } => {
+            let target_size = width.zip(height);
             state
-                .paste_selection_checked(at)
+                .paste_selection_with_options(at, target_size, alpha)
                 .map_err(|msg| ApiError::unprocessable("paste_failed", msg))?;
+            Ok(mutation_ok(state, state.status_message.clone()))
+        }
+        ApiCommand::SelectionResize { width, height } => {
+            if state.selection.is_none() {
+                return Err(ApiError::unprocessable(
+                    "no_selection",
+                    "No active selection",
+                ));
+            }
+            state
+                .resize_active_selection(width, height)
+                .map_err(|msg| ApiError::unprocessable("resize_failed", msg))?;
             Ok(mutation_ok(state, state.status_message.clone()))
         }
         ApiCommand::SelectionDelete => {
@@ -528,6 +560,40 @@ fn exec_canvas_open(state: &mut PaintAppState, path: &str) -> Result<HttpRespons
     state.modal = ActiveModal::None;
     state.texture_dirty = true;
     state.status_message = format!("Opened {path} ({w}x{h})");
+    Ok(mutation_ok(state, state.status_message.clone()))
+}
+
+fn exec_canvas_place(
+    state: &mut PaintAppState,
+    path: &str,
+    at: Option<Point>,
+    commit: bool,
+) -> Result<HttpResponse, ApiError> {
+    let loaded = match Canvas::load_png(path) {
+        Ok(canvas) => canvas,
+        Err(IoError::Io(err)) if err.kind() == ErrorKind::NotFound => {
+            return Err(ApiError::not_found(
+                "file_not_found",
+                format!("PNG file not found: {path}"),
+            ));
+        }
+        Err(IoError::Io(err))
+            if err.kind() == ErrorKind::InvalidData
+                && err.to_string().contains("maximum supported size") =>
+        {
+            return Err(ApiError::payload_too_large(err.to_string()));
+        }
+        Err(err) => return Err(ApiError::unprocessable("place_failed", err.to_string())),
+    };
+    let w = loaded.width();
+    let h = loaded.height();
+    state
+        .place_imported_canvas(&loaded, at)
+        .map_err(|msg| ApiError::unprocessable("place_failed", msg))?;
+    if commit {
+        state.commit_floating_selection();
+        state.status_message = format!("Placed and committed {path} ({w}x{h})");
+    }
     Ok(mutation_ok(state, state.status_message.clone()))
 }
 
@@ -756,6 +822,10 @@ fn exec_draw_fill(
     Ok(mutation_ok(state, "Applied flood fill"))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "API handler forwards all DrawTextRequest parameters cleanly"
+)]
 fn exec_draw_text(
     state: &mut PaintAppState,
     x: i32,
@@ -763,12 +833,21 @@ fn exec_draw_text(
     text: &str,
     scale: u32,
     color: Option<Color>,
+    align: crust_core::TextAlign,
+    outline_width: u32,
+    outline_color: Option<Color>,
 ) -> HttpResponse {
     state.set_tool(Tool::Text);
     state.set_font_size(scale.saturating_mul(8));
-    let draw_color = color.unwrap_or(state.primary_color);
+    let style = crust_core::TextStyle {
+        color: color.unwrap_or(state.primary_color),
+        font_size: state.font_size,
+        align,
+        outline_width,
+        outline_color: outline_color.unwrap_or(Color::BLACK),
+    };
     let mut next = state.canvas.clone();
-    if next.draw_text(Point::new(x, y), text, draw_color, state.font_size)
+    if next.draw_text_styled(Point::new(x, y), text, style)
         && next.as_rgba() != state.canvas.as_rgba()
     {
         state.history.push_labeled(&state.canvas, "Text");

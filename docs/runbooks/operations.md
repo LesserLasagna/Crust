@@ -278,32 +278,67 @@ with their git tags.
   network error or non-404 HTTP status fails closed without deleting anything;
   pass `--skip-live-check` only for deliberate manual maintenance.
 
-### Cloudflare WebAssembly hosting (`crust.lesserlasagna.com`)
+### Cloudflare WebAssembly hosting (staging & production)
 
-Each published release containing `crust-web-wasm.tar.gz` deploys automatically
-to **`https://crust.lesserlasagna.com`** via [deploy-web](../../scripts/deploy-web)
-and `web/cloudflare.config.ts` (`crust-web` Workers Static Assets with
-`web/_headers`):
+Each published release containing `crust-web-wasm.tar.gz` promotes through
+[deploy-web.yml](../../.github/workflows/deploy-web.yml),
+[deploy-web](../../scripts/deploy-web), and `web/cloudflare.config.ts`
+(mode-aware Workers Static Assets with `web/_headers`):
+
+1. **`deploy-staging`:** deploys `crust-web-staging` to
+   **`https://staging.crust.run`** (`cf deploy --mode staging`), verifies
+   the authoritative commit SHA, HTTPS redirects, strict security headers,
+   `application/wasm`, and `/version.json`, and captures the archive SHA-256
+   digest, per-asset SHA-256 digests, plus resolved staging URL for promotion.
+2. **`e2e-staging`:** runs `scripts/e2e-wasm-smoke.mjs --url <staging-url>`
+   with exact `EXPECTED_RELEASE_TAG`, `EXPECTED_RELEASE_SHA`, and
+   `EXPECTED_ASSET_DIGESTS` (edge headers, live asset digest verification
+   against the exact staged archive, canvas mount, `/version.json` match,
+   interactive stroke/undo/redo/zoom/grid/Omni Bar/timeline/fill/PNG download
+   checks, zero cookies including `Set-Cookie`/`HttpOnly`, zero console/page
+   errors, zero non-origin requests or popups/WebSockets). Any failure stops
+   promotion before production is touched.
+3. **`deploy-prod`:** promotes the exact staging-verified archive (enforcing
+   both `--expect-sha` and `--expect-archive-sha256`) to `crust-web` at
+   **`https://crust.run`** (`cf deploy --mode production`) and runs post-deploy
+   smoke checks.
 
 - **Required GitHub Actions secret:** `CLOUDFLARE_API_TOKEN` with `Workers
-  Scripts: Edit`, `Workers Routes: Edit`, `Zone: Read`, and `DNS: Edit` on the
-  `lesserlasagna.com` zone.
+  Scripts: Edit`, `Account Settings: Read`, plus `Workers Routes: Edit`,
+  `Zone: Read`, and `DNS: Edit` on the `crust.run` zone (staging lives on
+  `staging.crust.run` with Bot Fight Mode and JavaScript Detections disabled so
+  CI runners are not challenged and zero inline scripts are injected into
+  `index.html`).
 - **Optional GitHub Actions secret:** `CLOUDFLARE_ACCOUNT_ID` (must never be
   set without `CLOUDFLARE_API_TOKEN`).
 - Automatic `release` triggers pass `--allow-unconfigured` so releases before the
   Cloudflare token is provisioned succeed with a workflow notice; manual
   `workflow_dispatch` triggers require `CLOUDFLARE_API_TOKEN` and fail loudly
-  when missing or when post-deploy HTTP/`application/wasm` smoke checks fail.
+  when missing or when staging E2E or post-deploy smoke checks fail.
 - **Manual deploy from release or local bundle:**
-  `scripts/deploy-web --release vX.Y.Z` (or `scripts/deploy-web --dir
-  .reports/wasm-dist --local-auth` after `cf auth login`).
-- **Rollback:** dispatch `.github/workflows/deploy-web.yml` with an earlier
-  known-good release `tag`, or inspect/roll back versions inside `web/` via
+  `scripts/deploy-web --env staging --release vX.Y.Z` (or `--env prod`, or
+  `scripts/deploy-web --env staging --dir .reports/wasm-dist --local-auth` after
+  `cf auth login`).
+- **Rollback & staging-only dispatch:** dispatch
+  `.github/workflows/deploy-web.yml` with `target=staging` to test staging
+  only, `target=promote` for full staging -> E2E -> prod promotion, or
+  `target=prod` with an **explicit** known-good release `tag` for emergency
+  production rollback (blank `tag` is rejected on `target=prod`, and
+  `allow_legacy_manifest=true` is restricted to `target=prod` so E2E promotion
+  cannot be bypassed). Before publishing any pre-cutover draft releases, check
+  `gh release list` and delete them (or never publish them via GitHub's
+  `Publish` action, which runs the historical workflow from the pre-cutover tag
+  and can bypass staging — recreate from a post-cutover tag or promote via
+  `workflow_dispatch` on `main`). No direct `target=prod` deploy is required to
+  attach `staging.crust.run` on `crust-web-staging` (any legacy
+  `crust.lesserlasagna.com` custom domain can be removed separately in the
+  Cloudflare dashboard if desired). You can
+  also inspect/roll back versions inside `web/` via
   `cf workers deployments list` (`cf cli search "rollback worker"`).
 
 #### Transport security and zero-knowledge privacy
 
-- **Cloudflare TLS settings (`lesserlasagna.com` zone):** keep SSL/TLS mode on
+- **Cloudflare TLS settings (`crust.run` zone):** keep SSL/TLS mode on
   **Full (strict)** with **Always Use HTTPS**, **Minimum TLS Version: 1.2**
   (TLS 1.3 enabled), and **Automatic HTTPS Rewrites** enabled on the zone.
 - **Hardened response headers (`web/_headers`):** sets

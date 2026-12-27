@@ -3,15 +3,16 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
 
-use crust_core::{Color, ImageTransform, ResizeMode, Tool};
+use crust_core::{Color, ImageTransform, ResizeMode};
 use eframe::egui;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::clipboard::ArboardClipboard;
 use crate::clipboard::ImageClipboard;
 use crate::state::{
-    ActiveModal, COMMANDS, CommandEntry, OmniCommand, PaintAppState, PendingAction, PointerButton,
-    ShortcutCommand, chord_command, global_chord_command, menu_text,
+    ActiveModal, CANCEL_CHORD, COMMANDS, CONFIRM_CHORD, CommandEntry, DECREASE_BRUSH_CHORD,
+    INCREASE_BRUSH_CHORD, OmniCommand, PaintAppState, PendingAction, ShortcutCommand,
+    chord_command, global_chord_command, menu_text, omni_bar_menu_text,
 };
 use crate::theme;
 #[cfg(not(target_arch = "wasm32"))]
@@ -27,9 +28,11 @@ mod omni_bar;
 mod pixel_grid;
 mod pixel_icons;
 mod resize_handles;
+mod selection_handles;
 mod settings;
 mod text_overlay;
 mod timeline;
+mod viewport;
 
 /// Converts a [`Color`] to [`egui::Color32`].
 fn to_color32(color: Color) -> egui::Color32 {
@@ -49,6 +52,7 @@ enum OpenModalKind {
     NewCanvas,
     ResizeCanvas,
     OpenPath,
+    PlaceImagePath,
     SaveAsPath,
     About,
     CheckUpdates,
@@ -63,6 +67,7 @@ const fn modal_kind(modal: &ActiveModal) -> OpenModalKind {
         ActiveModal::NewCanvas { .. } => OpenModalKind::NewCanvas,
         ActiveModal::ResizeCanvas { .. } => OpenModalKind::ResizeCanvas,
         ActiveModal::OpenPath { .. } => OpenModalKind::OpenPath,
+        ActiveModal::PlaceImagePath { .. } => OpenModalKind::PlaceImagePath,
         ActiveModal::SaveAsPath { .. } => OpenModalKind::SaveAsPath,
         ActiveModal::About => OpenModalKind::About,
         ActiveModal::CheckUpdates => OpenModalKind::CheckUpdates,
@@ -163,7 +168,14 @@ pub struct PaintApp {
 
 impl Default for PaintApp {
     fn default() -> Self {
-        let state = PaintAppState::default();
+        Self::from_state(PaintAppState::default(), false)
+    }
+}
+
+impl PaintApp {
+    /// Builds a [`PaintApp`] directly around `state` without allocating a throwaway default canvas.
+    #[must_use]
+    fn from_state(state: PaintAppState, theme_applied: bool) -> Self {
         let last_title = state.window_title();
         Self {
             state,
@@ -172,7 +184,7 @@ impl Default for PaintApp {
             checker_texture: None,
             timeline_thumbs: timeline::TimelineThumbs::default(),
             last_title,
-            theme_applied: false,
+            theme_applied,
             last_modal_kind: OpenModalKind::None,
             canvas_rect: None,
             text_overlay_entry_id: None,
@@ -189,9 +201,7 @@ impl Default for PaintApp {
             web_clipboard: WebClipboardBridge::default(),
         }
     }
-}
 
-impl PaintApp {
     /// Creates a new [`PaintApp`] with default state.
     #[must_use]
     pub fn new() -> Self {
@@ -207,17 +217,11 @@ impl PaintApp {
         let app = {
             let mut state = PaintAppState::with_preferences(prefs);
             state.set_clipboard_backend(Box::new(ArboardClipboard::default()));
-            let last_title = state.window_title();
             #[cfg_attr(
                 test,
                 expect(unused_mut, reason = "api_server is populated only outside tests")
             )]
-            let mut app = Self {
-                state,
-                last_title,
-                theme_applied: true,
-                ..Self::default()
-            };
+            let mut app = Self::from_state(state, true);
             #[cfg(not(test))]
             {
                 let wake_ctx = ctx.clone();
@@ -235,16 +239,7 @@ impl PaintApp {
             app
         };
         #[cfg(target_arch = "wasm32")]
-        let app = {
-            let state = PaintAppState::with_preferences(prefs);
-            let last_title = state.window_title();
-            Self {
-                state,
-                last_title,
-                theme_applied: true,
-                ..Self::default()
-            }
-        };
+        let app = Self::from_state(PaintAppState::with_preferences(prefs), true);
         app
     }
 
@@ -342,40 +337,54 @@ impl PaintApp {
     }
 
     fn forward_text_clipboard_events(&mut self, ctx: &egui::Context) {
-        let (want_copy, want_cut, want_paste) = ctx.input(|i| {
-            let ctrl = i.modifiers.command;
+        let is_ctrl = |m: &egui::Modifiers| m.command && !m.alt;
+        let (copy_pos, cut_pos, paste_pos) = ctx.input(|i| {
             let has_copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
             let has_cut = i.events.iter().any(|e| matches!(e, egui::Event::Cut));
             let has_paste = i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
             (
-                ctrl && i.key_pressed(egui::Key::C) && !has_copy,
-                ctrl && i.key_pressed(egui::Key::X) && !has_cut,
-                ctrl && i.key_pressed(egui::Key::V) && !has_paste,
+                (!has_copy)
+                    .then(|| Self::key_down_pos(i, egui::Key::C, is_ctrl))
+                    .flatten(),
+                (!has_cut)
+                    .then(|| Self::key_down_pos(i, egui::Key::X, is_ctrl))
+                    .flatten(),
+                (!has_paste)
+                    .then(|| Self::key_down_pos(i, egui::Key::V, is_ctrl))
+                    .flatten(),
             )
         });
-        if want_copy {
-            ctx.input_mut(|i| i.events.push(egui::Event::Copy));
+        let paste_text = paste_pos
+            .and_then(|_| self.state.read_clipboard_text())
+            .filter(|text| !text.is_empty())
+            .map(|text| text.replace("\r\n", "\n"));
+        let mut inserts: Vec<(usize, egui::Event)> = Vec::new();
+        if let Some(pos) = copy_pos {
+            inserts.push((pos, egui::Event::Copy));
         }
-        if want_cut {
-            ctx.input_mut(|i| i.events.push(egui::Event::Cut));
+        if let Some(pos) = cut_pos {
+            inserts.push((pos, egui::Event::Cut));
         }
-        if want_paste
-            && let Some(text) = self.state.read_clipboard_text()
-            && !text.is_empty()
-        {
-            let normalized = text.replace("\r\n", "\n");
-            ctx.input_mut(|i| i.events.push(egui::Event::Paste(normalized)));
+        if let (Some(pos), Some(text)) = (paste_pos, paste_text) {
+            inserts.push((pos, egui::Event::Paste(text)));
         }
+        // Insert from highest index downward so earlier insertions cannot shift later positions.
+        inserts.sort_by_key(|a| std::cmp::Reverse(a.0));
+        ctx.input_mut(|i| {
+            for (pos, event) in inserts {
+                i.events.insert(pos, event);
+            }
+        });
     }
 
-    /// Whether a non-repeat `key` press whose own modifier snapshot satisfies
-    /// `accept` arrived this frame.
-    fn key_down_event(
+    /// Returns the index of the first non-repeat `key` press whose own modifier
+    /// snapshot satisfies `accept`.
+    fn key_down_pos(
         i: &egui::InputState,
         key: egui::Key,
         accept: impl Fn(&egui::Modifiers) -> bool,
-    ) -> bool {
-        i.events.iter().any(|event| {
+    ) -> Option<usize> {
+        i.events.iter().position(|event| {
             matches!(
                 event,
                 egui::Event::Key {
@@ -389,42 +398,20 @@ impl PaintApp {
         })
     }
 
+    /// Whether a non-repeat `key` press whose own modifier snapshot satisfies
+    /// `accept` arrived this frame.
+    fn key_down_event(
+        i: &egui::InputState,
+        key: egui::Key,
+        accept: impl Fn(&egui::Modifiers) -> bool,
+    ) -> bool {
+        Self::key_down_pos(i, key, accept).is_some()
+    }
+
     /// Whether `Enter` was freshly pressed (not an auto-repeat of a held key), so
     /// the press that confirmed one overlay cannot also confirm the next.
     fn fresh_enter_pressed(i: &egui::InputState) -> bool {
-        Self::key_down_event(i, egui::Key::Enter, |_| true)
-    }
-
-    fn ctrl_key_pressed(i: &egui::InputState, key: egui::Key) -> bool {
-        (i.modifiers.command && i.key_pressed(key)) || Self::key_down_event(i, key, |m| m.command)
-    }
-
-    /// Whether `key` was pressed with `Ctrl`/`Cmd` held, `Shift` exactly as
-    /// `shift`, and no `Alt`, judged by the modifiers recorded on the key event
-    /// itself so a modifier released in the same frame cannot change which chord
-    /// is recognized.
-    fn exact_chord_pressed(i: &egui::InputState, key: egui::Key, shift: bool) -> bool {
-        Self::key_down_event(i, key, |m| m.command && m.shift == shift && !m.alt)
-    }
-
-    /// Returns the command of the earliest key press of this frame whose table
-    /// chord matches the modifiers recorded on that press and that `accept`
-    /// allows, so presses batched into one frame resolve in the order they were
-    /// typed and a modifier pressed later cannot turn an earlier key into a chord.
-    fn pressed_chord(
-        i: &egui::InputState,
-        accept: impl Fn(ShortcutCommand) -> bool,
-    ) -> Option<ShortcutCommand> {
-        i.events.iter().find_map(|event| match event {
-            egui::Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-                ..
-            } => chord_command(modifiers.command, modifiers.shift, *key)
-                .filter(|&command| accept(command)),
-            _ => None,
-        })
+        Self::key_down_event(i, CONFIRM_CHORD.key, |_| true)
     }
 
     fn shortcut_from_input(
@@ -433,57 +420,80 @@ impl PaintApp {
         text_focus: bool,
         text_edit_focused: bool,
     ) -> Option<ShortcutCommand> {
-        if Self::key_down_event(i, egui::Key::Escape, |_| true) {
+        if Self::key_down_event(i, CANCEL_CHORD.key, |_| true) {
             return Some(ShortcutCommand::CancelOrCloseModal);
         }
         if self.state.modal != ActiveModal::None {
             return None;
         }
-        let ctrl = i.modifiers.command;
-        if !text_edit_focused
-            && let Some(command) = global_chord_command(|key| Self::ctrl_key_pressed(i, key))
-        {
-            return Some(command);
-        }
-        if !text_edit_focused
-            && (Self::exact_chord_pressed(i, egui::Key::K, false)
-                || Self::exact_chord_pressed(i, egui::Key::P, true))
-        {
-            return Some(ShortcutCommand::OpenOmniBar);
-        }
         if text_focus {
-            // Only the Save chords reach the canvas while its text draft is edited.
             let save = |command| matches!(command, ShortcutCommand::Save | ShortcutCommand::SaveAs);
-            return self
-                .state
-                .text_entry
-                .is_some()
-                .then(|| Self::pressed_chord(i, save))
-                .flatten();
+            let undo_redo =
+                |command| matches!(command, ShortcutCommand::Undo | ShortcutCommand::Redo);
+            return i.events.iter().find_map(|event| match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } if !modifiers.alt => {
+                    let global = (!text_edit_focused)
+                        .then(|| global_chord_command(modifiers.command, modifiers.shift, *key))
+                        .flatten()
+                        .filter(|&cmd| !(*repeat && cmd == ShortcutCommand::OpenOmniBar));
+                    let non_text_undo_redo = (!text_edit_focused)
+                        .then(|| chord_command(modifiers.command, modifiers.shift, *key))
+                        .flatten()
+                        .filter(|&cmd| undo_redo(cmd));
+                    global.or(non_text_undo_redo).or_else(|| {
+                        self.state
+                            .text_entry
+                            .is_some()
+                            .then(|| chord_command(modifiers.command, modifiers.shift, *key))
+                            .flatten()
+                            .filter(|&cmd| save(cmd))
+                    })
+                }
+                _ => None,
+            });
         }
-        if let Some(clip_cmd) = i.events.iter().find_map(|event| match event {
+        i.events.iter().find_map(|event| match event {
             egui::Event::Cut => Some(ShortcutCommand::Cut),
             egui::Event::Copy => Some(ShortcutCommand::Copy),
             egui::Event::Paste(_) | egui::Event::PasteImage(_) => Some(ShortcutCommand::Paste),
+            egui::Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } if !modifiers.alt => {
+                if let Some(command) = chord_command(modifiers.command, modifiers.shift, *key)
+                    .filter(|&cmd| !(*repeat && cmd == ShortcutCommand::OpenOmniBar))
+                {
+                    return Some(command);
+                }
+                if !modifiers.command {
+                    if *key == CONFIRM_CHORD.key
+                        && !*repeat
+                        && (!modifiers.shift || self.state.text_entry.is_none())
+                    {
+                        // A held Enter that ran an Omni Bar command must not also commit,
+                        // and Shift+Enter is reserved for multiline newlines while a text draft is open.
+                        return Some(ShortcutCommand::ConfirmSelection);
+                    }
+                    if *key == DECREASE_BRUSH_CHORD.key {
+                        return Some(ShortcutCommand::DecreaseBrushSize);
+                    }
+                    if *key == INCREASE_BRUSH_CHORD.key {
+                        return Some(ShortcutCommand::IncreaseBrushSize);
+                    }
+                }
+                None
+            }
             _ => None,
-        }) {
-            return Some(clip_cmd);
-        }
-        if let Some(command) = Self::pressed_chord(i, |_| true) {
-            return Some(command);
-        }
-        if ctrl {
-            None
-        } else if Self::fresh_enter_pressed(i) {
-            // A held Enter that ran an Omni Bar command must not also commit.
-            Some(ShortcutCommand::ConfirmSelection)
-        } else if i.key_pressed(egui::Key::OpenBracket) {
-            Some(ShortcutCommand::DecreaseBrushSize)
-        } else if i.key_pressed(egui::Key::CloseBracket) {
-            Some(ShortcutCommand::IncreaseBrushSize)
-        } else {
-            None
-        }
+        })
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -498,7 +508,42 @@ impl PaintApp {
         let cmd = ctx.input(|i| self.shortcut_from_input(i, text_focus, text_edit_focused));
 
         if let Some(command) = cmd {
+            let modal_was_open = self.state.modal != ActiveModal::None;
             self.dispatch_shortcut(command);
+            // Discard keyboard input up through the Escape that dismissed a modal
+            // so earlier events (and Escape itself) never reach uncovered widgets.
+            if modal_was_open
+                && command == ShortcutCommand::CancelOrCloseModal
+                && self.state.modal == ActiveModal::None
+            {
+                ctx.input_mut(|i| {
+                    if let Some(pos) = Self::key_down_pos(i, CANCEL_CHORD.key, |_| true) {
+                        let mut idx = 0;
+                        i.events.retain(|event| {
+                            let cur = idx;
+                            idx += 1;
+                            if cur > pos {
+                                return true;
+                            }
+                            !matches!(
+                                event,
+                                egui::Event::Key { pressed: true, .. }
+                                    | egui::Event::Text(_)
+                                    | egui::Event::Ime(_)
+                                    | egui::Event::Copy
+                                    | egui::Event::Cut
+                                    | egui::Event::Paste(_)
+                                    | egui::Event::PasteImage(_)
+                            )
+                        });
+                    }
+                });
+                // Re-run clipboard translation for post-Escape events when the
+                // dismissal uncovered an active Place Text draft.
+                if !text_focus && self.state.text_entry.is_some() {
+                    self.forward_text_clipboard_events(ctx);
+                }
+            }
         }
     }
 
@@ -578,17 +623,60 @@ impl PaintApp {
                 WebIoEvent::Opened { name, bytes } => {
                     let _ = self.state.open_png_bytes(&name, &bytes);
                 }
+                WebIoEvent::Placed {
+                    doc_gen,
+                    seq,
+                    bytes,
+                } => {
+                    self.state
+                        .place_png_bytes_for_generation(doc_gen, seq, &bytes);
+                }
+                WebIoEvent::PlaceFailed {
+                    doc_gen,
+                    seq,
+                    message,
+                } => {
+                    self.state.fail_external_place_op(doc_gen, seq, message);
+                }
+                WebIoEvent::PlaceCancelled { doc_gen, seq } => {
+                    self.state.cancel_external_place_op(doc_gen, seq);
+                }
                 WebIoEvent::DroppedOpened { name, bytes } => {
                     self.state.request_open_dropped_png(name, bytes);
                 }
                 WebIoEvent::OpenFailed(msg) => {
                     self.state.status_message = msg;
                 }
-                WebIoEvent::Saved { name } => {
-                    self.state.finish_external_save(&name, Ok(()));
+                WebIoEvent::Saved {
+                    seq,
+                    doc_gen,
+                    snapshot_hash,
+                    name,
+                } => {
+                    self.state.finish_external_save_checked(
+                        seq,
+                        doc_gen,
+                        snapshot_hash,
+                        &name,
+                        Ok(()),
+                    );
                 }
-                WebIoEvent::SaveFailed(msg) => {
-                    self.state.finish_external_save("", Err(msg));
+                WebIoEvent::SaveFailed {
+                    seq,
+                    doc_gen,
+                    snapshot_hash,
+                    message,
+                } => {
+                    self.state.finish_external_save_checked(
+                        seq,
+                        doc_gen,
+                        snapshot_hash,
+                        "",
+                        Err(message),
+                    );
+                }
+                WebIoEvent::SaveCancelled { seq } => {
+                    self.state.cancel_external_save_op(seq);
                 }
                 WebIoEvent::Cancelled => {
                     self.state.cancel_external_file_op();
@@ -691,14 +779,11 @@ impl PaintApp {
 
     fn ui_file_menu(&mut self, ui: &mut egui::Ui) {
         Self::menu_button(ui, "File", |ui| {
-            for command in [
-                ShortcutCommand::New,
-                ShortcutCommand::Open,
-                ShortcutCommand::Save,
-                ShortcutCommand::SaveAs,
-            ] {
-                self.menu_shortcut(ui, command, true);
-            }
+            self.menu_shortcut(ui, ShortcutCommand::New, true);
+            self.menu_shortcut(ui, ShortcutCommand::Open, true);
+            self.menu_command(ui, OmniCommand::PlaceImage, true);
+            self.menu_shortcut(ui, ShortcutCommand::Save, true);
+            self.menu_shortcut(ui, ShortcutCommand::SaveAs, true);
             #[cfg(not(target_arch = "wasm32"))]
             {
                 ui.separator();
@@ -789,7 +874,7 @@ impl PaintApp {
                 ui.close();
             }
             ui.separator();
-            if ui.button("Command Palette... (Ctrl+K)").clicked() {
+            if ui.button(omni_bar_menu_text()).clicked() {
                 self.state.open_omni_bar();
                 ui.close();
             }
@@ -916,177 +1001,6 @@ impl PaintApp {
         }
     }
 
-    /// Returns whether `Shift` was held on the pointer-release event that stopped the drag.
-    fn drag_stop_shift(response: &egui::Response, fallback: bool) -> bool {
-        let stopped_button = [egui::PointerButton::Primary, egui::PointerButton::Secondary]
-            .into_iter()
-            .find(|&button| response.drag_stopped_by(button));
-        let Some(button) = stopped_button else {
-            return fallback;
-        };
-        response.ctx.input(|i| {
-            i.events
-                .iter()
-                .rev()
-                .find_map(|event| match event {
-                    egui::Event::PointerButton {
-                        button: event_button,
-                        pressed: false,
-                        modifiers,
-                        ..
-                    } if *event_button == button => Some(modifiers.shift),
-                    _ => None,
-                })
-                .unwrap_or(fallback)
-        })
-    }
-
-    fn handle_viewport_pointer(&mut self, response: &egui::Response, rect: egui::Rect) {
-        if self.state.modal != ActiveModal::None || self.state.resize_drag.is_some() {
-            return;
-        }
-        let shift = response.ctx.input(|i| i.modifiers.shift);
-        let drag_stopped = response.drag_stopped();
-        let active_shift = if drag_stopped {
-            Self::drag_stop_shift(response, shift)
-        } else {
-            shift
-        };
-        if self.state.set_shape_constraint(active_shift) {
-            response.ctx.request_repaint();
-        }
-        let point = response
-            .hover_pos()
-            .or_else(|| response.interact_pointer_pos())
-            .and_then(|pos| {
-                let rel = pos - rect.min;
-                self.state.canvas_point_from_offset(rel.x, rel.y)
-            });
-        self.state.set_cursor_pos(point);
-
-        if let Some(p) = point {
-            if response.drag_started_by(egui::PointerButton::Primary) {
-                self.state.begin_stroke(p, PointerButton::Primary);
-            } else if response.clicked_by(egui::PointerButton::Primary) {
-                if self.state.tool == Tool::Select {
-                    if !self.state.selection_contains(p) {
-                        self.state.commit_floating_selection();
-                    }
-                } else {
-                    self.state.begin_stroke(p, PointerButton::Primary);
-                    self.state.end_stroke();
-                }
-            } else if response.drag_started_by(egui::PointerButton::Secondary) {
-                self.state.begin_stroke(p, PointerButton::Secondary);
-            } else if response.clicked_by(egui::PointerButton::Secondary) {
-                self.state.begin_stroke(p, PointerButton::Secondary);
-                self.state.end_stroke();
-            } else if response.dragged() {
-                self.state.continue_stroke(p);
-            }
-        }
-        if drag_stopped {
-            self.state.end_stroke();
-            let _ = self.state.set_shape_constraint(shift);
-        }
-    }
-
-    fn ui_viewport(&mut self, ui: &mut egui::Ui) {
-        egui::CentralPanel::default()
-            .frame(theme::viewport_panel_frame())
-            .show(ui, |ui| {
-                let viewport_rect = ui.max_rect();
-                egui::ScrollArea::both().show(ui, |ui| {
-                    #[expect(
-                        clippy::cast_precision_loss,
-                        reason = "canvas dimensions are <= 16_384 and fit exactly in f32"
-                    )]
-                    let canvas_size = egui::vec2(
-                        self.state.canvas.width() as f32 * self.state.zoom,
-                        self.state.canvas.height() as f32 * self.state.zoom,
-                    );
-                    let outer_size = canvas_size
-                        + egui::vec2(
-                            resize_handles::SCROLL_HANDLE_MARGIN,
-                            resize_handles::SCROLL_HANDLE_MARGIN,
-                        );
-                    let (outer_rect, _) = ui.allocate_exact_size(outer_size, egui::Sense::hover());
-                    let rect = egui::Rect::from_min_size(outer_rect.min, canvas_size);
-                    let response = ui.interact(
-                        rect,
-                        ui.scope_id().with("crust_canvas_viewport"),
-                        egui::Sense::click_and_drag(),
-                    );
-                    self.canvas_rect = Some(rect);
-
-                    let painter = ui.painter_at(rect);
-                    let ctx = ui.ctx().clone();
-                    let checker_id = self.checker_texture(&ctx).id();
-                    let uv = egui::Rect::from_min_max(
-                        egui::pos2(0.0, 0.0),
-                        (rect.size() / 16.0).to_pos2(),
-                    );
-                    painter.image(checker_id, rect, uv, egui::Color32::WHITE);
-
-                    if let Some(tex) = &self.texture {
-                        painter.image(
-                            tex.id(),
-                            rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
-                        );
-                    }
-                    if self.state.pixel_grid_visible() {
-                        pixel_grid::paint_pixel_grid(
-                            &painter,
-                            rect,
-                            self.state.zoom,
-                            self.state.canvas.width(),
-                            self.state.canvas.height(),
-                        );
-                    }
-                    ui.painter().rect_stroke(
-                        rect,
-                        0.0,
-                        theme::hairline_stroke(),
-                        egui::StrokeKind::Outside,
-                    );
-
-                    self.paint_selection_outline(&painter, rect);
-                    self.paint_history_flash(&painter, rect);
-                    resize_handles::draw_and_handle_resize_handles(ui, rect, &mut self.state);
-                    if self.texture_error.is_none() {
-                        self.handle_viewport_pointer(&response, rect);
-                    }
-                });
-                if self.texture.is_none()
-                    && let Some(err) = &self.texture_error
-                {
-                    let wrap_width = (viewport_rect.width() - 24.0).max(1.0);
-                    let galley = ui.painter().layout(
-                        err.clone(),
-                        egui::FontId::proportional(14.0),
-                        theme::STATUS_ERROR,
-                        wrap_width,
-                    );
-                    let pos = egui::pos2(
-                        galley.size().x.mul_add(-0.5, viewport_rect.center().x),
-                        galley.size().y.mul_add(-0.5, viewport_rect.center().y),
-                    );
-                    let bg_rect = egui::Rect::from_min_size(pos, galley.size()).expand(8.0);
-                    let vp_painter = ui.painter_at(viewport_rect);
-                    vp_painter.rect_filled(bg_rect, theme::RADIUS_FRAME, theme::PANEL);
-                    vp_painter.rect_stroke(
-                        bg_rect,
-                        theme::RADIUS_FRAME,
-                        theme::hairline_stroke(),
-                        egui::StrokeKind::Outside,
-                    );
-                    vp_painter.galley(pos, galley, theme::STATUS_ERROR);
-                }
-            });
-    }
-
     fn ui_resize_canvas_modal_body(&mut self, ui: &mut egui::Ui, just_opened: bool) {
         let mut width_changed = false;
         let mut height_changed = false;
@@ -1173,6 +1087,7 @@ impl PaintApp {
                 self.ui_resize_canvas_modal_body(ui, just_opened);
             }
             ActiveModal::OpenPath { path_text, error }
+            | ActiveModal::PlaceImagePath { path_text, error }
             | ActiveModal::SaveAsPath { path_text, error } => {
                 #[cfg(target_arch = "wasm32")]
                 let field_label = "PNG filename:";
@@ -1279,6 +1194,7 @@ impl PaintApp {
                 ActiveModal::NewCanvas { .. } => self.state.confirm_new_canvas(),
                 ActiveModal::ResizeCanvas { .. } => self.state.confirm_resize_canvas(),
                 ActiveModal::OpenPath { .. } => self.state.confirm_open_path(),
+                ActiveModal::PlaceImagePath { .. } => self.state.confirm_place_image_path(),
                 ActiveModal::SaveAsPath { .. } => {
                     #[cfg(not(target_arch = "wasm32"))]
                     self.state.confirm_save_as_path();
@@ -1329,6 +1245,7 @@ impl PaintApp {
             ActiveModal::NewCanvas { .. } => "New Canvas",
             ActiveModal::ResizeCanvas { .. } => "Resize Canvas",
             ActiveModal::OpenPath { .. } => "Open PNG",
+            ActiveModal::PlaceImagePath { .. } => "Import / Place Image",
             #[cfg(target_arch = "wasm32")]
             ActiveModal::SaveAsPath { .. } => "Download PNG",
             #[cfg(not(target_arch = "wasm32"))]

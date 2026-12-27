@@ -442,9 +442,30 @@ impl Canvas {
             return Ok(());
         }
 
+        let new_pixels = Self::stretch_rgba_pixels(
+            &self.pixels,
+            self.width,
+            self.height,
+            new_width,
+            new_height,
+        )?;
+        self.width = new_width;
+        self.height = new_height;
+        self.pixels = new_pixels;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub(crate) fn stretch_rgba_pixels(
+        src_pixels: &[u8],
+        old_width: u32,
+        old_height: u32,
+        new_width: u32,
+        new_height: u32,
+    ) -> Result<Vec<u8>, CanvasError> {
         let new_byte_len = Self::checked_byte_len(new_width, new_height)?;
-        let src_cols = u64::from(self.width);
-        let src_rows = u64::from(self.height);
+        let src_cols = u64::from(old_width);
+        let src_rows = u64::from(old_height);
         let dst_cols = u64::from(new_width);
         let dst_rows = u64::from(new_height);
 
@@ -452,7 +473,7 @@ impl Canvas {
             width: new_width,
             height: new_height,
         };
-        let old_stride = Self::checked_stride(self.width, self.height)?;
+        let old_stride = Self::checked_stride(old_width, old_height)?;
         let new_stride = Self::checked_stride(new_width, new_height)?;
 
         let mut new_pixels = vec![0_u8; new_byte_len];
@@ -475,19 +496,14 @@ impl Canvas {
                     .and_then(|bx| dst_row_start.checked_add(bx))
                     .ok_or_else(overflow)?;
                 if let (Some(src), Some(dst)) = (
-                    self.pixels.get(src_offset..src_offset.saturating_add(4)),
+                    src_pixels.get(src_offset..src_offset.saturating_add(4)),
                     new_pixels.get_mut(dst_offset..dst_offset.saturating_add(4)),
                 ) {
                     dst.copy_from_slice(src);
                 }
             }
         }
-
-        self.width = new_width;
-        self.height = new_height;
-        self.pixels = new_pixels;
-        self.dirty = true;
-        Ok(())
+        Ok(new_pixels)
     }
 
     /// Fills the axis-aligned rectangle `[x0, x1) x [y0, y1)` clipped to the canvas bounds.

@@ -11,13 +11,12 @@ import tempfile
 import time
 import uuid
 
-from .contract import read_contract
+from .contract import read_contract, STAGES, unique_object
 from .evidence import load_result, validate_checkpoint, validate_result
-from .contract import unique_object
 from .forge import Forge
 from .process import Budget, BudgetExhausted, Cancelled, run
 from .readiness import offline, Report
-from .worker import WorkerFailure, execute_worker, identity_fields, ROOT, verify_spec
+from .worker import WorkerFailure, execute_worker, ROOT, tree_work_item_identity, verify_spec
 from .quality import (Quality, RevisionNeeded, SECRETS, remove_owned_build,
                       volume_names)
 
@@ -40,6 +39,7 @@ class Controller:
         self.checkout = None
         self.state = None
         self.recovered = None
+        self.checkpoint_marker = None
         self.partial_stage = None
         self.completed = False
         self.authorized = False
@@ -264,6 +264,13 @@ class Controller:
                       "reason": None, "transition": None, "verified": {}}
         if self.partial_stage == "done":
             self.state["stage"] = "handoff"
+        if work_item == "-" and remote:
+            branch_slug, branch_work = self.tree_identity(self.checkout, label="branch")
+            if branch_work != "-":
+                if branch_slug != slug:
+                    raise ValueError("branch work-item slug conflicts with checkpoint identity")
+                work_item = branch_work
+                self.state["work_item"] = work_item
         if stage == "done" and work_item == "-":
             raise ValueError("terminal recovery requires a recorded work-item identity")
         merged_recovery = False
@@ -295,7 +302,7 @@ class Controller:
             if stage in ("score", "handoff"):
                 self.quality().gate()
                 if stage == "handoff":
-                    self.quality().score(issue)
+                    self.score_partial_handoff(issue)
             self.pipeline("advance", "--to", stage, "--slug", slug,
                           "--reason", "Controller reverified partial remote transition")
         # Completed replay only re-verifies delivery; admission applies to open work.
@@ -321,7 +328,9 @@ class Controller:
         comments = self.forge.api(f"issues/{self.issue_number}/comments?per_page=100")
         if len(comments) >= 100:
             raise ValueError("checkpoint recovery exceeds bounded comment readback")
+        self.checkpoint_marker = None
         found = []
+        raw_markers = []
         pattern = (r"<!-- crust-factory-checkpoint:v1 issue=([0-9]+) stage=([a-z]+) "
                    r"slug=([a-z0-9-]+) wi=(WI-[0-9]+|-) -->")
         for comment in comments:
@@ -338,6 +347,7 @@ class Controller:
                         ("score", "implement"), ("score", "handoff"), ("handoff", "done")}:
                     raise ValueError("remote checkpoint is stale; verify same-issue recovery")
                 self.partial_stage = stage
+            raw_markers.append((match[3], match[4]))
             found.append((match[3], match[4]))
             state = re.search(r"<!-- crust-factory-state:v1 (\{[^\n]+\}) -->", comment["body"])
             if state:
@@ -347,6 +357,8 @@ class Controller:
                     found[-1] = (match[3], self.recovered["work_item"])
         if len(found) > 1:
             raise ValueError("issue has multiple trusted checkpoints")
+        if raw_markers:
+            self.checkpoint_marker = raw_markers[0]
         slug, work = found[0] if found else self.legacy_identity()
         if work == "-":
             main_slug, main_work = self.main_identity()
@@ -373,23 +385,12 @@ class Controller:
             raise ValueError("legacy branch has multiple work-items for its slug")
         return slugs[0], items[0] if items else "-"
 
+    def tree_identity(self, root, *, label):
+        return tree_work_item_identity(root, self.issue_number, label=label)
+
     def main_identity(self):
         """A work-item already on the trusted main tree keeps its slug and identifier."""
-        line = f"- **GitHub Issue**: `#{self.issue_number}`"
-        found = []
-        for path in sorted((self.tree / "factory/work-items").glob("WI-*.md")):
-            match = re.fullmatch(r"(WI-[0-9]+)-([a-z0-9][a-z0-9-]*)\.md", path.name)
-            if not match or path.is_symlink():
-                continue
-            issues, branches = identity_fields(path.read_text())
-            if line in issues:
-                expected_branch = f"- **Target Branch**: `feat/issue-{self.issue_number}-{match[2]}`"
-                if len(issues) != 1 or branches != [expected_branch]:
-                    raise ValueError("main work-item has an ambiguous identity; verify same-issue recovery")
-                found.append((match[2], match[1]))
-        if len(found) > 1:
-            raise ValueError("main has multiple work-items for this issue; verify same-issue recovery")
-        return found[0] if found else ("-", "-")
+        return self.tree_identity(self.tree, label="main")
 
     def worker(self, issue, stage, feedback="", scope=None):
         expected = {key: self.state[key] for key in ("repository", "issue", "slug", "head")}
@@ -495,20 +496,30 @@ class Controller:
         if len(remote) != 2 or remote[0] != self.git("rev-parse", "HEAD"):
             raise ValueError("checkpoint push readback failed; preserve this checkout")
 
-    def publish(self):
+    def publish(self, checkpoint_stage=None):
+        if not re.fullmatch(r"WI-[0-9]+", self.state["work_item"]):
+            raise ValueError("checkpoint publication requires a valid work-item identity")
         self.permissions.clear()
         comments = self.forge.api(f"issues/{self.issue_number}/comments?per_page=100")
+        marker_stage = checkpoint_stage or self.state["stage"]
         prefix = (f"<!-- crust-factory-checkpoint:v1 issue={self.issue_number} "
-                  f"stage={self.state['stage']} slug={self.state['slug']} wi={self.state['work_item']} -->")
+                  f"stage={marker_stage} slug={self.state['slug']} wi={self.state['work_item']} -->")
         if len(comments) >= 100:
             raise ValueError("verified remote checkpoint comment is unavailable")
         matches = [comment for comment in comments
                    if comment.get("body", "").startswith(prefix) and self.trusted(comment)]
+        if not matches and self.checkpoint_marker:
+            raw_slug, raw_wi = self.checkpoint_marker
+            raw_prefix = (f"<!-- crust-factory-checkpoint:v1 issue={self.issue_number} "
+                          f"stage={marker_stage} slug={raw_slug} wi={raw_wi} -->")
+            matches = [comment for comment in comments
+                       if comment.get("body", "").startswith(raw_prefix) and self.trusted(comment)]
         if len(matches) != 1:
             raise ValueError("verified remote checkpoint comment is unavailable")
         comment = matches[0]
         remote = self.git("ls-remote", "--heads", "origin", f"refs/heads/{self.state['branch']}").split()
         value = dict(self.state)
+        value["stage"] = marker_stage
         # Finalization has its own PR head; the recoverable execution branch remains the implementation branch.
         # A squash merge may delete that branch, leaving the merged PR as its readback.
         value["head"] = remote[0] if remote else self.merged_delivery_head(
@@ -520,12 +531,16 @@ class Controller:
         recovered = self.forge.api(f"issues/{self.issue_number}/comments?per_page=100")
         if not any(item.get("id") == comment["id"] and item.get("body") == body for item in recovered):
             raise ValueError("checkpoint publication readback failed; resume the same issue")
+        self.checkpoint_marker = (self.state["slug"], self.state["work_item"])
 
-    def intake(self):
-        verify_spec(self.checkout, self.state, self.state["work_item"])
+    def run_intake(self):
         binary = os.environ.get("FACTORY_INTAKE_BIN", str(ROOT / "scripts/factory-intake"))
         self.call([binary, "--tree", str(self.checkout), self.state["slug"]], cwd=self.checkout,
                   env=self.clean_env())
+
+    def intake(self):
+        verify_spec(self.checkout, self.state, self.state["work_item"])
+        self.run_intake()
 
     def run(self):
         actor = self.authorize()
@@ -566,15 +581,11 @@ class Controller:
                     self.quality().score(issue)
                     break
                 except RevisionNeeded as revision:
-                    if self.state["attempts"]["revision"] >= self.policy["revision_attempts"]:
-                        raise ValueError("revision budget exhausted; resume this issue after resolving findings") from None
-                    self.state["attempts"]["revision"] += 1
-                    self.save()
+                    self.consume_revision_attempt()
                     self.publish()
                     self.advance("implement", "Independent scorers require a bounded revision")
-                    feedback = "Resolve these independent scorer findings:\n" + "\n".join(
-                        f"- {finding}" for finding in revision.findings)
-                    self.adopt(self.worker(issue, "implement", feedback=feedback[:16384]))
+                    feedback = self.revision_feedback(revision.findings)
+                    self.adopt(self.worker(issue, "implement", feedback=feedback))
                     self.commit(f"fix(factory): revise issue-{self.issue_number}")
                     self.quality().gate()
                     self.advance("score", "Controller verified the revised current-tip full gate")
@@ -582,6 +593,66 @@ class Controller:
         from .delivery import Delivery
         Delivery(self, issue).run()
         self.completed = True
+
+    def consume_revision_attempt(self, *, reason=None):
+        if self.state["attempts"]["revision"] >= self.policy["revision_attempts"]:
+            raise ValueError(
+                "revision budget exhausted; resume this issue after resolving findings"
+            ) from None
+        self.state["attempts"]["revision"] += 1
+        if reason is not None:
+            self.state["reason"] = reason
+        self.save()
+
+    def revision_feedback(self, findings, *, handoff=False):
+        header = (
+            "Resolve these independent scorer findings on the handoff branch "
+            "(the change specification is already archived under openspec/changes/archive/; "
+            "keep the archive valid and the work-item status at handoff):"
+            if handoff else "Resolve these independent scorer findings:"
+        )
+        body = header + "\n" + "\n".join(f"- {finding}" for finding in findings)
+        return body[:16384]
+
+    def score_partial_handoff(self, issue):
+        if not re.fullmatch(r"WI-[0-9]+", self.state["work_item"]):
+            raise ValueError("partial handoff recovery requires a valid work-item identity")
+        from .delivery import Delivery
+        delivery = Delivery(self, issue)
+        nonterminal_error = "handoff revision must keep work-item status nonterminal"
+        revised = False
+        while True:
+            try:
+                self.quality().score(issue)
+                if revised:
+                    self.state["reason"] = "Both independent current-head scorer records approve"
+                    self.save()
+                return
+            except RevisionNeeded as revision:
+                change_dir = self.checkout / "openspec/changes" / self.state["slug"]
+                had_change = change_dir.exists()
+                if had_change:
+                    delivery.verify_work_item_status(allowed=STAGES, error=nonterminal_error)
+                    self.run_intake()
+                self.consume_revision_attempt(reason="Independent scorers require a bounded revision")
+                self.push_checkpoint()
+                self.publish(checkpoint_stage="score")
+                feedback = self.revision_feedback(revision.findings, handoff=not had_change)
+                self.adopt(self.worker(issue, "implement", feedback=feedback))
+                if had_change:
+                    if not change_dir.exists():
+                        raise ValueError("active-change revision cannot remove the active change directory")
+                    delivery.verify_work_item_status(allowed=STAGES, error=nonterminal_error)
+                    delivery.verify_active_change_tasks(change_dir)
+                    delivery.verify_no_conflicting_archive()
+                    self.run_intake()
+                else:
+                    delivery.verify_handoff_invariants(require_handoff_status=False)
+                self.commit(f"fix(factory): revise issue-{self.issue_number}")
+                self.quality().gate()
+                self.push_checkpoint()
+                self.publish(checkpoint_stage="score")
+                revised = True
 
     def triage(self, issue):
         output = self.worker(issue, "triage")
@@ -630,6 +701,7 @@ def main(argv=None):
                   "execution operation timed out; resume the same issue" if isinstance(
                       error, subprocess.TimeoutExpired) else str(error))
         primary_failure = reason
+        paused = False
         if controller:
             controller.save(blocker=reason)
             if quota_pause and controller.authorized and controller.state:
@@ -641,6 +713,7 @@ def main(argv=None):
                     controller.state["transition"] = None
                     controller.save(blocker=reason)
                     controller.publish()
+                    paused = True
                 except (ValueError, OSError, subprocess.TimeoutExpired) as block_error:
                     print(f"::warning::Failed to label issue #{args.issue} as stage:blocked: {block_error}")
         if quota_pause:
@@ -656,7 +729,7 @@ def main(argv=None):
                         )
                 except OSError:
                     pass
-            result = 0 if os.environ.get("FACTORY_NONFATAL_QUOTA") == "1" else 75
+            result = (0 if os.environ.get("FACTORY_NONFATAL_QUOTA") == "1" else 75) if paused else 1
         else:
             print(f"run-droid-pipeline: blocked: {reason}", file=__import__("sys").stderr)
             result = 1

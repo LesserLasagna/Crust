@@ -58,6 +58,12 @@ pub trait CliRunner {
     /// # Errors
     /// Returns an error if spawning, pipe draining, or timeout enforcement fails.
     fn run(&self, argv: &[String]) -> Result<CliResult, String>;
+
+    /// Returns `true` when the runner injects a default `--file` target if no per-call
+    /// `--file` argument is supplied.
+    fn has_default_file(&self) -> bool {
+        false
+    }
 }
 
 /// Production [`CliRunner`] spawning `crust-cli` directly with `Command::new`.
@@ -112,6 +118,10 @@ impl SubprocessRunner {
 }
 
 impl CliRunner for SubprocessRunner {
+    fn has_default_file(&self) -> bool {
+        self.config.default_file.is_some()
+    }
+
     fn run(&self, argv: &[String]) -> Result<CliResult, String> {
         let full_argv = self.build_full_argv(argv);
         let mut child = Command::new(&self.config.cli_bin)

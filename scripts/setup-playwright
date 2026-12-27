@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Install the pinned Playwright package and Chromium runtime shared by CI E2E jobs.
+set -euo pipefail
+
+npm install --no-save playwright@1.52.0
+npx playwright install --with-deps chromium

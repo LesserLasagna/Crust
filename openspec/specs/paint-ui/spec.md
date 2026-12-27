@@ -19,6 +19,37 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 
 ## Requirements
 
+### Requirement: Import / Place Image onto Existing Canvas
+`crust-app` SHALL expose `File -> Import / Place Image...` and Omni Bar `File: Import / Place Image...` on desktop and `wasm32` to decode a PNG without replacing the document, validate `MAX_CANVAS_RGBA_BYTES` and `max_texture_side`, auto-expand with `secondary_color` if larger, and insert it at `(0, 0)` as a movable alpha-composited floating selection that commits as one `"Place Image"` undo step on `Enter`, click outside, or tool switch and cancels on `Escape`.
+
+#### Scenario: Desktop Import / Place Image modal validates PNG and places floating selection
+- GIVEN `PaintAppState` with an existing painted canvas
+- WHEN `File -> Import / Place Image...` (or Omni Bar `File: Import / Place Image...`) opens `ActiveModal::PlaceImagePath` and a valid PNG path is confirmed
+- THEN the modal closes, the decoded PNG appears at `(0, 0)` as a floating selection using `copy_rgba_with_composite_preview` (preserving underlying canvas pixels under transparent regions), and an invalid or oversized PNG keeps the modal open with an inline error without mutating the canvas or history
+
+#### Scenario: Placing a larger PNG auto-expands canvas and supports Escape cancel and single Undo
+- GIVEN a `10x10` painted canvas and a `20x15` PNG imported via `Import / Place Image...`
+- WHEN the PNG is placed, moved, and either canceled with `Escape` or committed with `Enter` / click outside followed by `Undo`
+- THEN `Escape` discards the floating selection and restores the original `10x10` canvas without pushing history, while committing auto-expands exposed pixels with `secondary_color`, composites the placed image, and a single `Undo` restores the original `10x10` canvas
+
+#### Scenario: WebAssembly Import / Place Image queues browser file picker and decodes client-side
+- GIVEN `PaintAppState` on `wasm32`
+- WHEN `File -> Import / Place Image...` or Omni Bar `File: Import / Place Image...` is triggered and `place_png_bytes` receives PNG bytes from `WebFileIntent::PlacePicker`
+- THEN `place_png_bytes` decodes via `Canvas::from_png_bytes` with zero network calls, inserts the alpha-composited floating selection identically to desktop, and surfaces decode or budget errors in `status_message` without mutating the canvas
+
+### Requirement: Interactive Selection Resize Handles and Alpha-Aware Paste
+`crust-app` SHALL render 8 corner/edge resize handles on active and floating selections across desktop and `wasm32` (inert behind modals), lifting stationary selections on drag, scaling via `SelectionBuffer::resize_stretch` with `Shift` aspect-ratio lock, moving on interior drag, compositing pasted RGBA patches with transparency via `composite_region`, committing in one undo step, and cancelling on `Escape`.
+
+#### Scenario: Dragging inside selection moves it and dragging resize handles scales with Shift lock
+- GIVEN an active or floating selection on desktop or `wasm32`
+- WHEN the user drags inside the selection bounds vs drags any of the 8 corner/edge handles (with or without `Shift`)
+- THEN dragging inside moves the floating selection without starting a new marquee, dragging a handle previews nearest-neighbor scaling (`Shift` preserves original aspect ratio) with the opposite anchor pinned, `Enter` or clicking outside commits a single undo step, and `Escape` restores the pre-drag canvas
+
+#### Scenario: Pasting RGBA image with transparency composites over underlying canvas
+- GIVEN a painted canvas and a pasted RGBA patch containing both transparent (`alpha = 0`) and opaque (`alpha = 255`) pixels
+- WHEN the patch is pasted as a floating selection and committed
+- THEN transparent pixels preserve the underlying canvas pixels in both the live preview and the committed canvas
+
 ### Requirement: Headless-Testable Application State Separation
 `crust-app` SHALL isolate tool selection, stroke lifecycle, zoom, color state, modal state, file orchestration, shortcuts, and status formatting inside `PaintAppState`, keeping `eframe::App` rendering glue minimal.
 
@@ -77,12 +108,17 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 - THEN `is_dirty()` clears on each save, `active_path` persists, and reloading restores exact pixels with cleared history
 
 ### Requirement: Keyboard Shortcuts with Modal Input Suppression
-`PaintAppState` SHALL support undo/redo (`Ctrl+Z`, `Ctrl+Y`, `Ctrl+Shift+Z`), file shortcuts (`Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`), tool keys (`B`, `E`, `G`, `L`, `R`, `O`, `I`), brush sizing (`[`, `]`), zoom (`Ctrl+=`, `Ctrl+-`, `Ctrl+0`), and `Escape`, suppressing non-`Escape` shortcuts while a modal is open.
+`PaintAppState` SHALL support undo/redo (`Ctrl+Z`, `Ctrl+Y`, `Ctrl+Shift+Z`), file shortcuts (`Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Ctrl+Shift+S`), tool keys (`B`, `E`, `G`, `L`, `R`, `O`, `I`), brush sizing (`[`, `]`), zoom (`Ctrl+=`, `Ctrl+-`, `Ctrl+0`), and `Escape`, reliably dispatching `Ctrl+Z`/`Ctrl+Y`/`Ctrl+Shift+Z` across desktop and `wasm32` when no modal or text field captures input, while suppressing non-`Escape` shortcuts behind modals.
 
 #### Scenario: Non-Escape shortcuts ignored during modal input
 - GIVEN an open modal in `PaintAppState`
 - WHEN `ShortcutCommand::SelectTool` or `ShortcutCommand::Undo` is dispatched
 - THEN the shortcut is ignored, whereas `ShortcutCommand::CancelOrCloseModal` closes the modal
+
+#### Scenario: Ctrl+Z and Ctrl+Y / Ctrl+Shift+Z reliably undo and redo after edits including Delete Selection
+- GIVEN a canvas on desktop or `wasm32` where an edit (such as `Delete Selection` or a brush/shape commit) was performed and no modal or text-input field is focused
+- WHEN `Ctrl+Z` and then `Ctrl+Y` (or `Ctrl+Shift+Z`) are pressed (even when non-text UI controls previously held focus)
+- THEN `Ctrl+Z` undoes the edit identically to clicking the Undo button, and `Ctrl+Y` / `Ctrl+Shift+Z` redoes it identically to clicking the Redo button
 
 ### Requirement: Rectangular Selection Tool and Floating Move Lifecycle
 `PaintAppState` SHALL support `Tool::Select` (`S` shortcut) to define a `SelectionRect`, lift pixels on drag inside the active selection (clearing origin with `secondary_color`), preview the floating move without committing until deselected or confirmed, and restore on `Escape`.
@@ -204,30 +240,35 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 - THEN the committed rectangle has equal width and height
 
 ### Requirement: Text Tool Placement Overlay
-`crust-app` SHALL expose `Tool::Text` as a `Text` tool button and the `T` shortcut; a primary click on the canvas SHALL open a `Place Text` overlay at that point with a text field and a `Font size` control (`8..=128` px), showing a live non-mutating preview and placement outline in `primary_color`.
+`crust-app` SHALL expose `Tool::Text` (`T`) opening a `Place Text` overlay on primary click with a multi-line text field (`Shift+Enter` newline), `Font size` (`8..=128` px), `Left`/`Center`/`Right` alignment, and foreground (`Text color:`) and outline (`0..=8` px, `Outline color:`) controls, showing a draggable, non-mutating live preview.
 
 #### Scenario: T shortcut and canvas click open the overlay
 - GIVEN the rendered application with no modal open
 - WHEN `T` is pressed and the canvas receives a primary click
-- THEN `Tool::Text` is active, the `Place Text` overlay shows a focused `Text:` field and a `Font size:` control, and the canvas stays clean
+- THEN `Tool::Text` is active, the `Place Text` overlay shows a focused multi-line `Text:` field, `Font size:`, alignment, `Text color:`, outline width, and `Outline color:` controls, and the canvas stays clean
 
 #### Scenario: Typing updates the live preview only
-- GIVEN an open text entry at `origin`
+- GIVEN an open text entry at `origin` with its current `TextStyle`
 - WHEN text is typed or the font size changes
-- THEN `display_rgba()` equals the canvas with `draw_text(origin, text, primary_color, font_size)` applied while `canvas.is_dirty()` and `history.can_undo()` stay unchanged
+- THEN `display_rgba()` equals `copy_rgba_with_text_preview_styled` at `origin` using the draft's current `TextStyle` (matching `draw_text(origin, text, primary_color, font_size)` when at default style) while `canvas.is_dirty()` and `history.can_undo()` stay unchanged
+
+#### Scenario: Style controls and preview drag update the live preview only
+- GIVEN an open text entry at `origin`
+- WHEN multi-line text (`Shift+Enter`) is typed, alignment or foreground/outline style changes, or the user drags inside the live preview bounds on the canvas
+- THEN `display_rgba()` equals `copy_rgba_with_text_preview_styled` at the updated `origin` and `TextStyle`, while `canvas.is_dirty()` and `history.can_undo()` stay unchanged
 
 ### Requirement: Text Commit and Cancel Lifecycle
-`PaintAppState` SHALL commit a text entry on `Enter`, `Place`, switching tools, saving, or clicking elsewhere with the Text tool, rasterizing it in `primary_color` and pushing exactly one `History` snapshot only when pixels change; `Escape`, `Cancel`, undo, redo, and other canvas-replacing actions SHALL discard it without mutating the canvas.
+`PaintAppState` SHALL commit a text entry on `Enter` (without `Shift`), `Place`, switching tools, saving, or clicking outside the preview with the Text tool, rasterizing it with `draw_text_styled` and pushing one `History` snapshot only when pixels change; `Escape`, `Cancel`, undo, redo, and canvas-replacing actions SHALL discard it cleanly.
 
 #### Scenario: Confirm rasterizes text as one undoable snapshot
-- GIVEN an open text entry containing visible text
-- WHEN `Enter` (or `Place`) confirms it
+- GIVEN an open text entry containing visible multi-line or outlined text
+- WHEN `Enter` (without `Shift`) or `Place` confirms it
 - THEN the canvas pixels equal the preview, `history.undo_len()` grows by exactly one, and a single `undo()` restores the pre-text canvas
 
 #### Scenario: Escape cancels placement without mutating the canvas
-- GIVEN an open text entry containing text
+- GIVEN an open text entry containing text (including after dragging the preview)
 - WHEN `Escape` (`CancelOrCloseModal`) or `Cancel` is triggered
-- THEN the entry closes, canvas pixels and `is_dirty()` are unchanged, and no history snapshot is pushed
+- THEN the entry closes, any `MoveText` drag clears, canvas pixels and `is_dirty()` are unchanged, and no history snapshot is pushed
 
 #### Scenario: Empty text confirms as a no-op
 - GIVEN an open text entry that is empty or whitespace-only
@@ -316,20 +357,25 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - THEN `SURFACE_HOVER` differs from both `GROUND` and `PANEL`, `widgets.hovered.weak_bg_fill` and `widgets.hovered.bg_fill` equal `SURFACE_HOVER` with `ACCENT_LAVENDER` stroke and `TEXT` foreground, and `widgets.open` uses `SURFACE_HOVER` weak fill and `ACCENT_LAVENDER` stroke
 
 ### Requirement: WebAssembly Browser Entry Point
-`crust-app` SHALL compile its library target (`cdylib` + `rlib`) cleanly for `wasm32-unknown-unknown` by gating native-only clipboard, telemetry, timing, and TCP dependencies behind `#[cfg(not(target_arch = "wasm32"))]`, and MUST export `start_crust` via `wasm-bindgen` paired with `web/index.html` mounting `PaintApp` onto `<canvas id="crust-canvas">`.
+`crust-app` SHALL compile its library target (`cdylib` + `rlib`) cleanly for `wasm32-unknown-unknown` by gating native-only clipboard, telemetry, timing, and TCP dependencies behind `#[cfg(not(target_arch = "wasm32"))]`, and MUST export `start_crust` via `wasm-bindgen` paired with `web/index.html` (referencing `/favicon.ico` staged in `wasm-dist`) mounting `PaintApp` onto `<canvas id="crust-canvas">`.
 
 #### Scenario: WebAssembly library and bindgen bundle build cleanly
 - GIVEN the `wasm32-unknown-unknown` target and `wasm-bindgen` installed in the devcontainer
 - WHEN `scripts/build-wasm` compiles `crust-app --lib` and runs `wasm-bindgen --target web`
-- THEN it outputs non-empty `index.html`, `crust_app.js`, and `crust_app_bg.wasm` files with zero warnings under `-D warnings`
+- THEN it outputs non-empty `index.html`, `favicon.ico`, `crust_app.js`, and `crust_app_bg.wasm` files with zero warnings under `-D warnings`
 
 #### Scenario: Browser runner mounts PaintApp onto canvas element
 - GIVEN `web/index.html` containing `<canvas id="crust-canvas">`
 - WHEN `start_crust("crust-canvas")` runs inside a WebAssembly-capable browser
 - THEN `eframe::WebRunner` locates the canvas element and mounts `PaintApp` without requiring OS filesystem or native OS clipboard APIs
 
+#### Scenario: WebAssembly bundle serves favicon without 404 console errors
+- GIVEN the staged `wasm-dist` bundle built by `scripts/build-wasm`
+- WHEN `index.html` is inspected and `/favicon.ico` is requested
+- THEN `index.html` includes `<link rel="icon"` pointing to `/favicon.ico` and `favicon.ico` is served with non-empty `.ico` bytes
+
 ### Requirement: WebAssembly Browser File Open, Save, and Drag-and-Drop
-`crust-app` on `wasm32` SHALL support PNG Open (`Ctrl+O` / `File -> Open`), PNG canvas drag-and-drop, Save (`Ctrl+S` / `File -> Save` / Save icon), and Save As (`Ctrl+Shift+S`) via browser pickers/downloads (`showOpenFilePicker`/`<input type="file">`, retained-handle `showSaveFilePicker`/`<a download>` Blob fallback), preserving `ConfirmUnsaved`, filename-only display, `Canvas::from_png_bytes`, and `beforeunload` dirty guarding.
+`crust-app` on `wasm32` SHALL support PNG Open (`Ctrl+O` / `File -> Open`), PNG canvas drag-and-drop, Save (`Ctrl+S` / `File -> Save` / Save icon), and Save As (`Ctrl+Shift+S`) via browser pickers/downloads (`showOpenFilePicker`/`<input type="file">`, retained-handle `showSaveFilePicker` with automatic `<a download>` Blob fallback on unavailability or non-`AbortError` failure), preserving `ConfirmUnsaved`, filename-only display, `Canvas::from_png_bytes`, and `beforeunload` dirty guarding.
 
 #### Scenario: Browser Open and drag-and-drop decode PNG bytes identically to desktop
 - GIVEN an encoded PNG selected via browser file picker or dropped onto the canvas viewport
@@ -341,13 +387,18 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - WHEN `Save` or `Save As` runs with File System Access support vs download fallback
 - THEN File System Access retains the chosen handle so subsequent `Save` writes in place and `Save As` opens a new picker, while download fallback normalizes `.png` filenames (prompting only when untitled on Save or on Save As), clears dirty state via `finish_external_save`, preserves `ConfirmUnsaved` (`Save` / `Discard` / `Cancel`) deferred continuation, and arms `beforeunload` only while `canvas.is_dirty()` is true
 
+#### Scenario: Browser Save falls back to download when showSaveFilePicker fails
+- GIVEN a modified canvas on `wasm32` where `showSaveFilePicker` is unavailable or rejects with a non-`AbortError` error (such as `InvalidStateError` or `"File picker already active"`) vs an explicit user `AbortError`
+- WHEN `Save` or `Save As` runs
+- THEN non-`AbortError` failures automatically trigger an `<a download>` PNG Blob download and clear `is_dirty()` via `finish_external_save` with clean status feedback, whereas `AbortError` cancels without downloading or clearing `is_dirty()`
+
 ### Requirement: Help Menu, About Dialog, On-Demand Update Check, and Wiki Link
 `crust-app` SHALL expose a `Help` menu (`About Crust`, `Check for Updates...`, `Wiki / Documentation`) showing build metadata and clickable links (`Repository`, `Releases`, `Wiki`), opening the Wiki in a new tab, and checking updates **only on explicit click** (desktop: non-blocking SemVer check on `releases/latest`; `wasm32`: zero network calls matching `connect-src 'self'`, reload notice + Releases link).
 
 #### Scenario: Help About dialog displays metadata and opens external documentation links
 - GIVEN `crust-app` on desktop or `wasm32`
 - WHEN the user opens `Help -> About Crust`
-- THEN `ActiveModal::About` displays running version (`CRUST_RELEASE_TAG` or `CARGO_PKG_VERSION`), target OS/arch metadata, `MIT` license, and clickable `Wiki`, `Releases`, and `Repository` links (`https://github.com/LesserLasagna/Crust/wiki`) launching via the desktop OS opener or browser tab, preserving unplaced text drafts and closing cleanly via `Close` or `Escape` without clobbering open document modals
+- THEN `ActiveModal::About` displays running version (`CRUST_RELEASE_TAG` or `CARGO_PKG_VERSION`), target OS/arch metadata, `MIT` license, and clickable `Wiki`, `Releases`, and `Repository` links (`https://github.com/LesserLasagna/Crust/wiki`) launching via the desktop OS opener or browser tab, preserving unplaced text drafts and any deferred document action (`pending_after_save` / `pending_dropped_file`) on open and close without clobbering open document modals (an unrelated background browser save keeps it open, while a deferred continuation takes over on completion)
 
 #### Scenario: Help Wiki action opens the repository Wiki without leaving the canvas
 - GIVEN `crust-app` with no blocking modal open
@@ -362,7 +413,7 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: WebAssembly update check honors strict zero-network privacy
 - GIVEN `crust-app` compiled for `wasm32-unknown-unknown`
 - WHEN the user selects `Help -> Check for Updates...`
-- THEN zero HTTP requests are initiated (`UpdateCheckState::WebManaged`), preserving `connect-src 'self'`, and the modal informs the user that `https://crust.lesserlasagna.com` updates automatically on reload with a link to GitHub Releases
+- THEN zero HTTP requests are initiated (`UpdateCheckState::WebManaged`), preserving `connect-src 'self'` and any deferred document action (`pending_after_save` / `pending_dropped_file`) on open and close (matching `About` and `OmniBar`), and the modal informs the user that Crust Web updates automatically on reload with a link to GitHub Releases
 
 ### Requirement: Interactive Canvas Resize Handles and Preview
 `crust-app` SHALL render right, bottom, and bottom-right resize handles outside the canvas border (inert behind modals) with directional cursors, a non-mutating dashed outline preview, and live `WxH → PWxPH` status-bar dimensions while dragging, clamping to `1..=16384`. Releasing commits a single undoable `Crop / Extend` resize within `width * height * 4 <= 64 MiB` (ignoring no-ops and rejecting over-budget sizes); `Escape` cancels cleanly.
@@ -383,11 +434,11 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - THEN the resize drag cancels, the preview clears, and canvas dimensions, pixels, selection, dirty state, and history remain unchanged
 
 ### Requirement: WebAssembly Browser Clipboard Image Copy and Paste
-`crust-app` on `wasm32` SHALL bridge `Copy` (`Ctrl+C`), `Cut` (`Ctrl+X`), and `Paste` (`Ctrl+V`) to the browser OS clipboard via `paste` events, `navigator.clipboard.read()`, and `navigator.clipboard.write()` (`image/png`), decoding client-side within `16384x16384`, `32 MiB` PNG, and `64 MiB` RGBA8 bounds with in-app fallback, undo/cancel parity, modal/text suppression, and zero network calls.
+`crust-app` on `wasm32` SHALL bridge `Copy` (`Ctrl+C`), `Cut` (`Ctrl+X`), and `Paste` (`Ctrl+V`, `Edit -> Paste`, and Omni Bar `Edit: Paste`) to the browser OS clipboard via `paste` events, `navigator.clipboard.read()`, and `navigator.clipboard.write()` (`image/png`) without suppression by prior `paste` deduplication flags, decoding within `16384x16384`, `32 MiB` PNG, and `64 MiB` RGBA8 bounds with in-app fallback, undo/cancel parity, modal/text suppression, and zero network calls.
 
 #### Scenario: Browser paste event and clipboard read place decoded image as floating selection
 - GIVEN a `wasm32` canvas with no modal or text input focused
-- WHEN a `paste` event delivers a supported image item (`image/png`, `image/jpeg`, `image/webp`, `image/gif`, or `image/bmp`) or `Ctrl+V` / `Edit -> Paste` reads one via `navigator.clipboard.read()` (transcoding supported non-PNG blobs to PNG client-side after header dimension preflight, prioritizing `image/png` and then supported formats over unsupported ones)
+- WHEN a `paste` event delivers a supported image item (`image/png`, `image/jpeg`, `image/webp`, `image/gif`, or `image/bmp`) or `Ctrl+V` / `Edit -> Paste` / Omni Bar `Edit: Paste` reads one via `navigator.clipboard.read()` (transcoding supported non-PNG blobs to PNG client-side after header dimension preflight, prioritizing `image/png` and then supported formats over unsupported ones)
 - THEN `decode_bounded_clipboard_png` enforces `1..=16384`, `32 MiB` PNG, and `64 MiB` RGBA8 limits, places the image as a floating selection at `(0, 0)` (auto-expanding with `secondary_color` if larger), `Escape` restores the pre-paste canvas, and committing supports a single undo step, while unsupported image formats are rejected without mutating the canvas
 
 #### Scenario: Browser copy and cut write PNG blob with graceful in-app fallback
@@ -396,9 +447,9 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - THEN the in-app clipboard updates immediately and `WebClipboardIntent::WritePng` writes `image/png` via `ClipboardItem`, while permission denial or unavailability preserves the in-app buffer (`ClipboardSync::LocalOnly`) with a non-failing status message
 
 #### Scenario: Browser paste suppresses modal/text conflicts and falls back cleanly
-- GIVEN an open modal, focused text input, empty/denied browser clipboard, or oversized/invalid image payload
-- WHEN a browser `paste` event or `Ctrl+V` / `Edit -> Paste` executes
-- THEN browser image paste is ignored while a modal or text input is active (preserving text paste), empty or denied reads fall back to the in-app clipboard or report a non-failing status, invalid or oversized payloads leave the canvas intact with an error status, and zero outbound network requests occur
+- GIVEN an open modal, focused text input, empty/denied browser clipboard, or oversized/invalid image payload (including after a prior browser `paste` event flag)
+- WHEN a browser `paste` event or `Ctrl+V` / `Edit -> Paste` / Omni Bar `Edit: Paste` executes
+- THEN browser image paste is ignored while a modal or text input is active (preserving text paste), empty or denied reads fall back to the in-app clipboard (`"Pasted selection"` status, single `"Paste"` undo step on commit) or report a non-failing status, invalid or oversized payloads leave the canvas intact with an error status, and zero outbound network requests occur
 
 ### Requirement: Application Settings Modal and Shortcut
 `crust-app` SHALL expose `Settings...` (`Edit -> Settings...` and `Ctrl+,` / `ShortcutCommand::OpenSettings`, ignored behind open modals and text inputs) styled with Nocturne Forge tokens across four sections (**Canvas & Defaults**, **History**, **Interface**, **Privacy & Telemetry**), validating numeric fields before saving and closing cleanly on `Cancel` or `Escape` without mutating active preferences.
@@ -406,7 +457,7 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: Ctrl+, and Edit menu open Settings and switch sections
 - GIVEN `PaintApp` with no modal open
 - WHEN `Ctrl+,` is pressed or `Edit -> Settings...` is clicked and the user switches between `Canvas & Defaults`, `History`, `Interface`, and `Privacy & Telemetry`
-- THEN `ActiveModal::Settings` opens, displays the configured defaults and keyboard shortcuts overview, suppresses canvas shortcuts while open, and closes on `Escape` or `Cancel` without modifying active preferences
+- THEN `ActiveModal::Settings` opens, displays the configured defaults and keyboard shortcuts overview, suppresses canvas shortcuts while open, preserves any deferred document action (`pending_after_save` / `pending_dropped_file`) on open and close (matching `OmniBar`; an unrelated background browser save keeps it open while a deferred continuation takes over on completion), and closes on `Escape` or `Cancel` without modifying active preferences
 
 #### Scenario: Settings validation rejects out-of-range fields and Save applies valid changes
 - GIVEN an open `ActiveModal::Settings` dialog
@@ -454,6 +505,11 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - WHEN `Escape` is pressed or the pointer clicks outside the Omni Bar
 - THEN the Omni Bar closes without executing a command and leaves the canvas, history, tool, selection, any open `Place Text` draft (inert behind the Omni Bar), any deferred document action, and preferences unchanged
 
+#### Scenario: Escape dismissing the Omni Bar followed by a fresh Enter places the text draft
+- GIVEN an open `Place Text` draft behind an open Omni Bar
+- WHEN `Escape` dismisses the Omni Bar and a fresh `Enter` (not an auto-repeat) arrives in the same frame, with or without intervening text
+- THEN the Omni Bar closes, any intervening text applies to the draft, and the fresh `Enter` commits and closes the draft, while an auto-repeat `Enter` leaves the draft open
+
 #### Scenario: A held Enter runs one command and commits nothing else
 - GIVEN an open Omni Bar over an open `Place Text` draft or a floating selection
 - WHEN `Enter` is pressed and held so the key auto-repeats after the highlighted command ran
@@ -467,7 +523,12 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: Only unmodified arrows navigate and the whole row is clickable
 - GIVEN an open Omni Bar with several matching commands
 - WHEN `Shift` or `Alt` is held with `Up` / `Down`, several unmodified arrows arrive in one frame, or a row's shortcut hint is clicked
-- THEN modified arrows leave the highlight unchanged, unmodified arrows move it by their net count after any typing of that frame, and a click anywhere across the row from its title to its hint runs that command
+- THEN modified arrows leave the highlight unchanged, unmodified arrows move it by their net count after any typing of that frame, and a click anywhere across the row from its title to its hint runs that command with zero unclickable gap between them
+
+#### Scenario: Narrow viewports fit every Omni Bar row without overflow
+- GIVEN a viewport narrower than `270` pt with the Omni Bar open
+- WHEN commands with wide shortcut hints (such as `Ctrl+Y / Ctrl+Shift+Z`) or long titles render
+- THEN every row stays contained within the palette width without horizontal overflow and the title button remains flush against its shortcut hint
 
 #### Scenario: The command index covers tools, file, edit, view, transforms, and Settings
 - GIVEN an open Omni Bar with an empty query
@@ -475,30 +536,35 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - THEN it lists tool selection (Select, Pencil, Eraser, Fill, Line, Rect, Ellipse, Eyedropper, Text), file operations (New, Open, Save, Save As), edit/history (Undo, Redo, Cut, Copy, Paste, Delete Selection, Clear Canvas, Resize Canvas), view (Zoom In, Zoom Out, Reset Zoom 100%, Toggle Pixel Grid), image transforms (Rotate 90° CW/CCW, Rotate 180°, Flip Horizontal/Vertical, Invert Colors), and application commands (Settings, About), each with its shortcut hint from the canonical bindings where one exists, and browser-reserved chords that never reach the page on `wasm32` stay reachable through the `View` menu entry
 
 ### Requirement: Single Command Table
-`crust-app` SHALL define the name, menu name, shortcut hint, and triggering keys of every Omni Bar command once, in one table, and derive from it the tool panel order, keyboard shortcut dispatch, the menu item text of those commands, the `Settings -> Interface` shortcut overview, and the Omni Bar rows, on desktop and `wasm32`. `Quit`, `Crop to Selection`, the `Help` menu, the Omni Bar launcher, `Enter`, `Esc`, and `[` / `]` stay outside the table.
+`crust-app` SHALL define the name, menu name, and triggering chords of every Omni Bar command once, in one table, deriving all shortcut hint strings (including the Omni Bar launcher and extra shortcuts), tool panel order, keyboard dispatch, menu item text, Settings shortcut overview, and Omni Bar rows from those chords on desktop and `wasm32`. Global chords use the same ordered event scan with each event's own modifiers, and `Alt` chords never trigger `Ctrl` or single-key shortcuts.
 
 #### Scenario: Menus, shortcuts, the Settings overview, and the Omni Bar agree
-- GIVEN the command table entry `Save As...` with hint `Ctrl+Shift+S`
+- GIVEN the command table entry `Save As...` with chord `Ctrl+Shift+S` and the Omni Bar launcher chords `Ctrl+K` / `Ctrl+Shift+P`
 - WHEN each surface is inspected separately, and `Ctrl+Shift+S` is pressed with no modal open
-- THEN the menu item reads `Save As... (Ctrl+Shift+S)`, the overview and the Omni Bar row show `Ctrl+Shift+S` beside `Save As...`, and the key press, the menu item, and the Omni Bar row run the same Save As path
+- THEN every shortcut hint string is derived from chord data without duplication, the menu item reads `Save As... (Ctrl+Shift+S)`, the overview and the Omni Bar row show `Ctrl+Shift+S` beside `Save As...`, and the key press, the menu item, and the Omni Bar row run the same Save As path
 
 #### Scenario: Presses batched into one frame run the earliest one
 - GIVEN no modal and no focused text field, with `Ctrl` held
-- WHEN `Z` and then `S` are pressed within one frame
-- THEN only Undo runs, each press is matched with the modifiers held when it was typed, and while a `Place Text` draft is being edited only the Save and Save As keys of the table reach the canvas
+- WHEN `Z` and then `S` (or `Z` and then `G`, or `G` before `Ctrl` is pressed) are sent within one frame
+- THEN only the earliest chord in event order runs (`Undo`, `Undo`, or `Fill` respectively), each press is matched with the modifiers held when it was typed, global chords follow the same ordered scan, `Ctrl+Alt+<key>` and `Alt+<key>` trigger nothing, and while a `Place Text` draft is being edited only the Save and Save As keys of the table reach the canvas
 
 #### Scenario: A Shift-specific chord wins and single keys need no modifier
 - GIVEN no modal and no focused text field
-- WHEN `Ctrl+Shift+Z`, `Ctrl+Z`, `Ctrl+G`, and `G` are pressed in turn
-- THEN they run Redo, Undo, Toggle Pixel Grid, and select the Fill tool respectively, and a single-key command never runs while `Ctrl` is held
+- WHEN `Ctrl+Shift+Z`, `Ctrl+Z`, `Ctrl+G`, `Ctrl+Shift+K`, `Ctrl+P`, and `G` are pressed in turn
+- THEN they run Redo, Undo, Toggle Pixel Grid, nothing, nothing, and select the Fill tool respectively, and a single-key command never runs while `Ctrl` is held
 
 ### Requirement: Miniature History Timeline
-`crust-app` SHALL render a compact Nocturne Forge history timeline strip above the status bar on desktop and `wasm32` (toggled by `View -> History Timeline` and the `Settings -> History` preference, default on) showing labelled thumbnail tiles for the retained undo/redo states nearest the cursor, highlighting the current state, dimming redoable states, and jumping to a clicked state through the same undo/redo path as `Ctrl+Z` / `Ctrl+Y`.
+`crust-app` SHALL render a compact history timeline strip above the status bar on desktop and `wasm32` (default on; toggled via `View -> History Timeline`, Omni Bar, `Settings -> History`, a strip `Collapse History Timeline` button outside horizontal scrolling, and a status bar `Toggle History Timeline` chip beside `Quick Redo`), showing labelled thumbnail tiles for retained states near the cursor and jumping through the `Ctrl+Z` / `Ctrl+Y` path.
 
 #### Scenario: Timeline lists labelled states and tracks the cursor
 - GIVEN a document with several edits made through different tools and one undo
 - WHEN the timeline strip is visible
-- THEN it shows one tile per retained state in order (the earliest as `Start`, later ones named after their action such as `Pencil`, `Fill`, or `Clear Canvas`), marks the cursor tile as current, shows redoable tiles after it, limits itself to the states nearest the cursor when history is long, scrolls the current tile into view when the cursor moves, draws the current tile from committed pixels (no text draft, shape preview, or floating selection), names a cut `Cut`, and disappears when hidden from the View menu or Settings
+- THEN it shows one tile per retained state in order (the earliest as `Start`, later ones named after their action such as `Pencil`, `Fill`, or `Clear Canvas`), marks the cursor tile as current, dims the redoable tiles after it, limits itself to the states nearest the cursor when history is long, scrolls the current tile into view when the cursor moves, draws the current tile from committed pixels (no text draft, shape preview, or floating selection), names a cut `Cut`, and disappears when hidden from the View menu, Settings, the strip collapse button, or the status bar toggle
+
+#### Scenario: Direct collapse and status bar toggle show and hide the timeline
+- GIVEN `PaintApp` rendered with the history timeline visible
+- WHEN the user clicks `Collapse History Timeline` on the strip (even when history overflows horizontally), then clicks `Toggle History Timeline` (`Timeline ▴`) in the bottom-right status bar to re-expand, clicks `Toggle History Timeline` (`Timeline ▾`) again to hide, or clicks either control while a modal or the Omni Bar is open
+- THEN the strip collapse button stays visible outside horizontal scrolling, collapsing hides the strip and drops cached thumbnail textures, both controls stay synchronized with `View -> History Timeline` and the Omni Bar, clicks stay inert while a modal or the Omni Bar is open, and `Toggle History Timeline` sits to the right of `Quick Redo` without overlapping status text at `640px` width
 
 #### Scenario: Clicking a tile jumps to that state
 - GIVEN a visible timeline with undo and redo states and no modal open
@@ -522,6 +588,11 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - GIVEN a timeline jump whose target is evicted on the way, so the jump stops at another state of the same dimensions as the outgoing canvas
 - WHEN the jump ends
 - THEN the highlight covers only the pixels that differ from the outgoing canvas, and nothing is highlighted when they are identical
+
+#### Scenario: Timeline jump avoids cloning when the outgoing state cannot be evicted
+- GIVEN a timeline jump with transition effects enabled
+- WHEN the history snapshot count and byte budget guarantee the outgoing state remains retained after the jump
+- THEN the diff compares directly against the retained outgoing snapshot without cloning the canvas, cloning only when eviction is possible
 
 ### Requirement: Renderer Texture Bounds Guard
 `crust-app` SHALL validate canvas dimensions against the active renderer's `max_texture_side` limit (capped at `MAX_PNG_DIMENSION`) and exact RGBA byte length before calling `ctx.load_texture` or updating the canvas texture handle, clearing stale textures, logging a warning, and displaying a non-panicking error state when oversized.

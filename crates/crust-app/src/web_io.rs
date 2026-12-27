@@ -58,7 +58,7 @@ function errorMessage(err) {
   return String(err || "Browser file operation failed");
 }
 
-function openWithInputElement() {
+function openWithInputElement(enforceMaxBytes) {
   return new Promise((resolve) => {
     if (typeof document === "undefined") {
       resolve({ kind: 2, error: "browser document is unavailable" });
@@ -96,12 +96,7 @@ function openWithInputElement() {
           finish({ kind: 1 });
           return;
         }
-        const buffer = await file.arrayBuffer();
-        finish({
-          kind: 0,
-          name: file.name || "image.png",
-          bytes: new Uint8Array(buffer),
-        });
+        finish(await readBoundedPngFile(file, enforceMaxBytes));
       } catch (err) {
         finish({ kind: 2, error: errorMessage(err) });
       }
@@ -114,7 +109,24 @@ function openWithInputElement() {
   });
 }
 
-export async function pick_open_png() {
+const MAX_PNG_FILE_BYTES = 64 * 1024 * 1024;
+
+async function readBoundedPngFile(file, enforceMaxBytes) {
+  if (enforceMaxBytes && typeof file.size === "number" && file.size > MAX_PNG_FILE_BYTES) {
+    return {
+      kind: 2,
+      error: `PNG file exceeds maximum supported size of ${MAX_PNG_FILE_BYTES} bytes`,
+    };
+  }
+  const buffer = await file.arrayBuffer();
+  return {
+    kind: 0,
+    name: file.name || "image.png",
+    bytes: new Uint8Array(buffer),
+  };
+}
+
+export async function pick_open_png(enforceMaxBytes) {
   if (
     typeof window !== "undefined" &&
     typeof window.showOpenFilePicker === "function"
@@ -134,12 +146,7 @@ export async function pick_open_png() {
         return { kind: 1 };
       }
       const file = await handle.getFile();
-      const buffer = await file.arrayBuffer();
-      return {
-        kind: 0,
-        name: file.name || "image.png",
-        bytes: new Uint8Array(buffer),
-      };
+      return await readBoundedPngFile(file, enforceMaxBytes);
     } catch (err) {
       if (isAbortError(err)) {
         return { kind: 1 };
@@ -147,42 +154,97 @@ export async function pick_open_png() {
       return { kind: 2, error: errorMessage(err) };
     }
   }
-  return await openWithInputElement();
+  return await openWithInputElement(enforceMaxBytes);
+}
+
+function normalizePngFilename(filename) {
+  const trimmed = typeof filename === "string" ? filename.trim() : "";
+  const base = trimmed || "untitled.png";
+  return base.toLowerCase() === ".png"
+    ? "untitled.png"
+    : base.toLowerCase().endsWith(".png")
+      ? base
+      : `${base}.png`;
+}
+
+function isDownloadBlockedContext() {
+  try {
+    if (typeof document === "undefined" || !document.body) {
+      return true;
+    }
+    if (
+      typeof HTMLAnchorElement !== "undefined" &&
+      !("download" in HTMLAnchorElement.prototype)
+    ) {
+      return true;
+    }
+    if (typeof window !== "undefined" && window.frameElement) {
+      const sandbox = window.frameElement.getAttribute("sandbox");
+      if (
+        sandbox !== null &&
+        !sandbox.toLowerCase().split(/\s+/).includes("allow-downloads")
+      ) {
+        return true;
+      }
+    }
+  } catch (_) {
+    // Cross-origin frameElement access throws SecurityError; do not assume
+    // <a download> is blocked when only cross-origin embedding hides frameElement.
+    return false;
+  }
+  return false;
+}
+
+function saveViaBlobFallback(suggestedName, payload) {
+  if (isDownloadBlockedContext()) {
+    return {
+      kind: 2,
+      error: "Browser blocked download fallback",
+    };
+  }
+  const filename = normalizePngFilename(suggestedName);
+  activeSaveHandle = null;
+  const err = download_png_blob(filename, payload);
+  if (err) {
+    return { kind: 2, error: err };
+  }
+  return { kind: 0, name: filename };
 }
 
 export async function save_png_in_place(bytes) {
   const payload = new Uint8Array(bytes);
   if (!activeSaveHandle) {
-    return { kind: 2, error: "No retained file handle available" };
+    return saveViaBlobFallback("untitled.png", payload);
   }
+  const fallbackName = normalizePngFilename(activeSaveHandle.name || "untitled.png");
   try {
     const writable = await activeSaveHandle.createWritable();
     await writable.write(payload);
     await writable.close();
     return {
       kind: 0,
-      name: activeSaveHandle.name || "untitled.png",
+      name: fallbackName,
     };
   } catch (err) {
     if (isAbortError(err)) {
       return { kind: 1 };
     }
-    return { kind: 2, error: errorMessage(err) };
+    return saveViaBlobFallback(fallbackName, payload);
   }
 }
 
 export async function pick_save_png(suggestedName, bytes) {
   const payload = new Uint8Array(bytes);
+  let chosenName = normalizePngFilename(suggestedName);
   if (
     typeof window === "undefined" ||
     typeof window.showSaveFilePicker !== "function"
   ) {
-    return { kind: 2, error: "File System Access API is unavailable" };
+    return saveViaBlobFallback(chosenName, payload);
   }
   try {
-    const fallbackName = suggestedName || "untitled.png";
     const handle = await window.showSaveFilePicker({
-      suggestedName: fallbackName,
+      suggestedName: chosenName,
       types: [
         {
           description: "PNG image",
@@ -190,30 +252,34 @@ export async function pick_save_png(suggestedName, bytes) {
         },
       ],
     });
+    chosenName = normalizePngFilename(handle.name || chosenName);
     const writable = await handle.createWritable();
     await writable.write(payload);
     await writable.close();
     activeSaveHandle = handle;
     return {
       kind: 0,
-      name: handle.name || fallbackName,
+      name: chosenName,
     };
   } catch (err) {
     if (isAbortError(err)) {
       return { kind: 1 };
     }
-    return { kind: 2, error: errorMessage(err) };
+    return saveViaBlobFallback(chosenName, payload);
   }
 }
 
 export function download_png_blob(filename, bytes) {
   try {
+    if (isDownloadBlockedContext()) {
+      return "Browser blocked download fallback";
+    }
     const payload = new Uint8Array(bytes);
     const blob = new Blob([payload], { type: "image/png" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = filename || "untitled.png";
+    link.download = normalizePngFilename(filename);
     link.style.display = "none";
     document.body.appendChild(link);
     link.click();
@@ -255,7 +321,7 @@ extern "C" {
     #[wasm_bindgen(js_name = "set_unsaved_guard")]
     fn js_set_unsaved_guard(dirty: bool);
     #[wasm_bindgen(catch, js_name = "pick_open_png")]
-    async fn js_pick_open_png() -> Result<JsValue, JsValue>;
+    async fn js_pick_open_png(enforce_max_bytes: bool) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = "save_png_in_place")]
     async fn js_save_png_in_place(bytes: &[u8]) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = "pick_save_png")]
@@ -295,6 +361,31 @@ pub(crate) enum WebIoEvent {
         /// Raw PNG bytes.
         bytes: Vec<u8>,
     },
+    /// Browser picker returned a PNG file payload to place onto the active canvas.
+    Placed {
+        /// Document generation active when the picker was requested.
+        doc_gen: u64,
+        /// Monotonic placement request sequence.
+        seq: u64,
+        /// Raw PNG bytes.
+        bytes: Vec<u8>,
+    },
+    /// Browser placement picker failed.
+    PlaceFailed {
+        /// Document generation active when the picker was requested.
+        doc_gen: u64,
+        /// Monotonic placement request sequence.
+        seq: u64,
+        /// Human-readable error message.
+        message: String,
+    },
+    /// User cancelled a browser placement picker dialog.
+    PlaceCancelled {
+        /// Document generation active when the picker was requested.
+        doc_gen: u64,
+        /// Monotonic placement request sequence.
+        seq: u64,
+    },
     /// Dragged browser file finished reading asynchronously.
     DroppedOpened {
         /// Basename from dropped file handle.
@@ -306,12 +397,32 @@ pub(crate) enum WebIoEvent {
     OpenFailed(String),
     /// Browser save or download succeeded.
     Saved {
+        /// Monotonic save request sequence.
+        seq: u64,
+        /// Document generation active when the save was queued.
+        doc_gen: u64,
+        /// Hash of `(width, height, rgba)` at save dispatch time.
+        snapshot_hash: u64,
         /// Basename written to handle or download.
         name: String,
     },
     /// Browser save or download failed.
-    SaveFailed(String),
-    /// User cancelled a browser picker dialog.
+    SaveFailed {
+        /// Monotonic save request sequence.
+        seq: u64,
+        /// Document generation active when the save was queued.
+        doc_gen: u64,
+        /// Hash of `(width, height, rgba)` at save dispatch time.
+        snapshot_hash: u64,
+        /// Human-readable error message.
+        message: String,
+    },
+    /// User cancelled a browser save picker dialog.
+    SaveCancelled {
+        /// Monotonic save request sequence.
+        seq: u64,
+    },
+    /// User cancelled a browser open picker dialog.
     Cancelled,
 }
 
@@ -365,56 +476,113 @@ impl WebIoBridge {
         events
     }
 
+    fn dispatch_open_picker<F>(&self, ctx: &egui::Context, enforce_max_bytes: bool, map_result: F)
+    where
+        F: FnOnce(Result<(String, Vec<u8>), Option<String>>) -> WebIoEvent + 'static,
+    {
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let outcome = match js_pick_open_png(enforce_max_bytes).await {
+                Ok(res) => match js_result_kind(&res) {
+                    RESULT_OK => Ok((js_result_name(&res), js_result_bytes(&res))),
+                    RESULT_CANCELLED => Err(None),
+                    _ => Err(Some(js_result_error(&res))),
+                },
+                Err(err) => Err(Some(format_js_error(&err))),
+            };
+            let _ = tx.send(map_result(outcome));
+            ctx.request_repaint();
+        });
+    }
+
+    fn dispatch_save_async<F>(
+        &self,
+        ctx: &egui::Context,
+        seq: u64,
+        doc_gen: u64,
+        snapshot_hash: u64,
+        fut: F,
+    ) where
+        F: std::future::Future<Output = Result<JsValue, JsValue>> + 'static,
+    {
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let event = save_result_to_event(seq, doc_gen, snapshot_hash, fut.await);
+            let _ = tx.send(event);
+            ctx.request_repaint();
+        });
+    }
+
     /// Dispatches a queued [`WebFileIntent`] using non-blocking browser APIs.
     pub(crate) fn dispatch(&self, intent: WebFileIntent, ctx: &egui::Context) {
         match intent {
             WebFileIntent::OpenPicker => {
-                let tx = self.tx.clone();
-                let ctx = ctx.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let event = match js_pick_open_png().await {
-                        Ok(res) => match js_result_kind(&res) {
-                            RESULT_OK => WebIoEvent::Opened {
-                                name: js_result_name(&res),
-                                bytes: js_result_bytes(&res),
-                            },
-                            RESULT_CANCELLED => WebIoEvent::Cancelled,
-                            _ => WebIoEvent::OpenFailed(js_result_error(&res)),
-                        },
-                        Err(err) => WebIoEvent::OpenFailed(format_js_error(&err)),
-                    };
-                    let _ = tx.send(event);
-                    ctx.request_repaint();
+                self.dispatch_open_picker(ctx, false, |outcome| match outcome {
+                    Ok((name, bytes)) => WebIoEvent::Opened { name, bytes },
+                    Err(None) => WebIoEvent::Cancelled,
+                    Err(Some(msg)) => WebIoEvent::OpenFailed(msg),
                 });
             }
-            WebFileIntent::SaveInPlace { bytes } => {
-                let tx = self.tx.clone();
-                let ctx = ctx.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let event = save_result_to_event(js_save_png_in_place(&bytes).await);
-                    let _ = tx.send(event);
-                    ctx.request_repaint();
+            WebFileIntent::PlacePicker { doc_gen, seq } => {
+                self.dispatch_open_picker(ctx, true, move |outcome| match outcome {
+                    Ok((_, bytes)) => WebIoEvent::Placed {
+                        doc_gen,
+                        seq,
+                        bytes,
+                    },
+                    Err(None) => WebIoEvent::PlaceCancelled { doc_gen, seq },
+                    Err(Some(message)) => WebIoEvent::PlaceFailed {
+                        doc_gen,
+                        seq,
+                        message,
+                    },
+                });
+            }
+            WebFileIntent::SaveInPlace {
+                seq,
+                doc_gen,
+                snapshot_hash,
+                bytes,
+            } => {
+                self.dispatch_save_async(ctx, seq, doc_gen, snapshot_hash, async move {
+                    js_save_png_in_place(&bytes).await
                 });
             }
             WebFileIntent::SaveAsPicker {
+                seq,
+                doc_gen,
+                snapshot_hash,
                 suggested_name,
                 bytes,
             } => {
-                let tx = self.tx.clone();
-                let ctx = ctx.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let event =
-                        save_result_to_event(js_pick_save_png(&suggested_name, &bytes).await);
-                    let _ = tx.send(event);
-                    ctx.request_repaint();
+                self.dispatch_save_async(ctx, seq, doc_gen, snapshot_hash, async move {
+                    js_pick_save_png(&suggested_name, &bytes).await
                 });
             }
-            WebFileIntent::Download { filename, bytes } => {
+            WebFileIntent::Download {
+                seq,
+                doc_gen,
+                snapshot_hash,
+                filename,
+                bytes,
+            } => {
                 let err = js_download_png_blob(&filename, &bytes);
                 let event = if err.is_empty() {
-                    WebIoEvent::Saved { name: filename }
+                    WebIoEvent::Saved {
+                        seq,
+                        doc_gen,
+                        snapshot_hash,
+                        name: filename,
+                    }
                 } else {
-                    WebIoEvent::SaveFailed(err)
+                    WebIoEvent::SaveFailed {
+                        seq,
+                        doc_gen,
+                        snapshot_hash,
+                        message: err,
+                    }
                 };
                 let _ = self.tx.send(event);
                 ctx.request_repaint();
@@ -445,16 +613,34 @@ impl WebIoBridge {
     }
 }
 
-fn save_result_to_event(res: Result<JsValue, JsValue>) -> WebIoEvent {
+fn save_result_to_event(
+    seq: u64,
+    doc_gen: u64,
+    snapshot_hash: u64,
+    res: Result<JsValue, JsValue>,
+) -> WebIoEvent {
     match res {
         Ok(val) => match js_result_kind(&val) {
             RESULT_OK => WebIoEvent::Saved {
+                seq,
+                doc_gen,
+                snapshot_hash,
                 name: js_result_name(&val),
             },
-            RESULT_CANCELLED => WebIoEvent::Cancelled,
-            _ => WebIoEvent::SaveFailed(js_result_error(&val)),
+            RESULT_CANCELLED => WebIoEvent::SaveCancelled { seq },
+            _ => WebIoEvent::SaveFailed {
+                seq,
+                doc_gen,
+                snapshot_hash,
+                message: js_result_error(&val),
+            },
         },
-        Err(err) => WebIoEvent::SaveFailed(format_js_error(&err)),
+        Err(err) => WebIoEvent::SaveFailed {
+            seq,
+            doc_gen,
+            snapshot_hash,
+            message: format_js_error(&err),
+        },
     }
 }
 

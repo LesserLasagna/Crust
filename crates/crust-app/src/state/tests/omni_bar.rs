@@ -69,14 +69,15 @@ fn omni_index_covers_every_tool_file_edit_view_transform_and_settings_command() 
                 .all(|other| other.command != entry.command && other.title() != entry.title())
         );
         if matches!(entry.command, OmniCommand::Shortcut(_)) {
-            assert!(!entry.hint.is_empty(), "{} has no hint", entry.label);
+            assert!(!entry.hint().is_empty(), "{} has no hint", entry.label);
         }
     }
     assert_eq!(
         COMMANDS
             .iter()
             .find(|e| e.label == "Settings...")
-            .map(|e| e.hint),
+            .map(super::super::commands::CommandEntry::hint)
+            .as_deref(),
         Some("Ctrl+,")
     );
 }
@@ -281,4 +282,25 @@ fn opening_omni_bar_cancels_shape_preview_but_keeps_floating_selection() {
             .as_ref()
             .is_some_and(|s| s.floating.is_some())
     );
+}
+
+#[test]
+fn place_image_command_is_indexed_and_opens_flow_without_confirm_unsaved() {
+    let entry = COMMANDS
+        .iter()
+        .find(|e| e.command == OmniCommand::PlaceImage)
+        .expect("PlaceImage must be in COMMANDS");
+    assert_eq!(entry.title(), "File: Import / Place Image...");
+    assert_eq!(entry.menu_text(), "Import / Place Image...");
+
+    let mut state = small_state(8, 8);
+    assert!(state.canvas.set_pixel(1, 1, Color::RED));
+    assert!(state.canvas.is_dirty());
+
+    state.open_omni_bar();
+    state.set_omni_query("Place Image");
+    let command = state.take_omni_selection().unwrap();
+    assert_eq!(command, OmniCommand::PlaceImage);
+    state.run_omni_command(command);
+    assert!(matches!(state.modal, ActiveModal::PlaceImagePath { .. }));
 }

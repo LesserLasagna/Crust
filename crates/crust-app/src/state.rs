@@ -123,6 +123,13 @@ pub(crate) enum DragState {
         /// Previous pointer coordinate in canvas space.
         last_point: Point,
     },
+    /// Drag repositioning the live text entry preview before commit.
+    MoveText {
+        /// Previous pointer coordinate in canvas space.
+        last_point: Point,
+        /// Whether the pointer moved after press (distinguishes drag from click).
+        moved: bool,
+    },
 }
 
 /// Uncommitted floating pixel patch being moved or pasted.
@@ -140,6 +147,8 @@ pub(crate) struct FloatingSelection {
     pub(crate) offset: Point,
     /// History timeline label recorded when the patch is committed.
     pub(crate) action: &'static str,
+    /// Whether preview and commit use Porter-Duff `source-over` alpha compositing.
+    pub(crate) composite_alpha: bool,
 }
 
 /// Active rectangular selection bounds and optional floating pixel payload.
@@ -181,8 +190,9 @@ pub(crate) enum PendingAction {
     reason = "binary crate enforces rustc unreachable_pub"
 )]
 pub(crate) use commands::{
-    COMMANDS, CommandEntry, EXTRA_SHORTCUTS, OmniCommand, chord_command, global_chord_command,
-    menu_text, tool_hotkey, tool_order,
+    CANCEL_CHORD, COMMANDS, CONFIRM_CHORD, CommandEntry, DECREASE_BRUSH_CHORD, EXTRA_SHORTCUTS,
+    INCREASE_BRUSH_CHORD, OmniCommand, chord_command, global_chord_command, menu_text,
+    omni_bar_menu_text, tool_hotkey, tool_order,
 };
 #[expect(
     clippy::redundant_pub_crate,
@@ -259,6 +269,17 @@ pub(crate) enum ActiveModal {
         /// Validation or I/O error shown inside the dialog, if any.
         error: Option<String>,
     },
+    /// Import / Place Image PNG file path prompt.
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(test)),
+        expect(dead_code, reason = "local path place prompt is desktop-only")
+    )]
+    PlaceImagePath {
+        /// File path input text.
+        path_text: String,
+        /// Validation or I/O error shown inside the dialog, if any.
+        error: Option<String>,
+    },
     /// Save As PNG file path prompt.
     SaveAsPath {
         /// File path input text.
@@ -274,6 +295,16 @@ pub(crate) enum ActiveModal {
     Settings(SettingsDraft),
     /// Omni Bar command palette overlay (`Ctrl+K` / `Ctrl+Shift+P`).
     OmniBar(OmniBarDraft),
+}
+
+impl ActiveModal {
+    /// Returns `true` for auxiliary overlays unrelated to in-flight document saves/prompts.
+    pub(crate) const fn is_non_document(&self) -> bool {
+        matches!(
+            self,
+            Self::Settings(_) | Self::About | Self::CheckUpdates | Self::OmniBar(_)
+        )
+    }
 }
 
 /// Semantic commands triggered by keyboard shortcuts.
@@ -359,10 +390,8 @@ fn parse_dimensions(width_text: &str, height_text: &str) -> Result<(u32, u32), S
     Ok((w, h))
 }
 
-/// Whether a brush segment from `from` to `to` can touch `canvas`: its bounding
-/// box, grown by the extent of a brush stamp on each side, overlaps the canvas.
-/// Never misses a segment that paints; a diagonal one passing just outside a
-/// corner still counts.
+/// Returns whether a circular brush stroke from `from` to `to` with `style`
+/// paints at least one pixel on `canvas`.
 #[must_use]
 #[expect(
     clippy::redundant_pub_crate,
@@ -374,15 +403,7 @@ pub(crate) fn stroke_reaches_canvas(
     from: Point,
     to: Point,
 ) -> bool {
-    // A stamp of diameter `d` covers offsets `-(d - 1) / 2 ..= d / 2` around its center.
-    let diameter = i64::from(style.effective_size());
-    let (before, after) = ((diameter - 1) / 2, diameter / 2);
-    let (min_x, max_x) = (i64::from(from.x.min(to.x)), i64::from(from.x.max(to.x)));
-    let (min_y, max_y) = (i64::from(from.y.min(to.y)), i64::from(from.y.max(to.y)));
-    max_x + after >= 0
-        && max_y + after >= 0
-        && min_x - before < i64::from(canvas.width())
-        && min_y - before < i64::from(canvas.height())
+    canvas.stroke_reaches_canvas(from, to, style)
 }
 
 /// Returns a human-readable label for a [`Tool`].
@@ -461,6 +482,10 @@ pub(crate) struct PaintAppState {
     pub(crate) pending_web_clipboard_intents: VecDeque<WebClipboardIntent>,
     /// Monotonic document generation incremented whenever the active canvas is replaced.
     pub(crate) document_generation: u64,
+    /// Monotonic sequence counter for browser placement requests on the current document.
+    pub(crate) active_place_seq: u64,
+    /// Monotonic sequence counter for browser save requests.
+    pub(crate) active_save_seq: u64,
     /// Monotonic sequence number for browser clipboard paste requests/events.
     pub(crate) clipboard_paste_seq: u64,
     /// Monotonic sequence number for browser clipboard copy/cut writes.
@@ -469,6 +494,8 @@ pub(crate) struct PaintAppState {
     pub(crate) drag: Option<DragState>,
     /// Active interactive canvas edge/corner resize drag preview, if any.
     pub(crate) resize_drag: Option<CanvasResizeDrag>,
+    /// Active interactive selection edge/corner resize drag preview, if any.
+    pub(crate) selection_resize_drag: Option<selection_resize::SelectionResizeDrag>,
     /// Active rectangular selection (and optional floating payload), if any.
     pub(crate) selection: Option<ActiveSelection>,
     /// In-app RGBA8 clipboard buffer populated by `Copy` / `Cut`.
@@ -550,10 +577,13 @@ impl PaintAppState {
             pending_web_intent: None,
             pending_web_clipboard_intents: VecDeque::new(),
             document_generation: 0,
+            active_place_seq: 0,
+            active_save_seq: 0,
             clipboard_paste_seq: 0,
             clipboard_copy_seq: 0,
             drag: None,
             resize_drag: None,
+            selection_resize_drag: None,
             selection: None,
             clipboard: None,
             clipboard_sync: ClipboardSync::Synced,
@@ -611,13 +641,16 @@ impl PaintAppState {
 
     /// Sets the primary (foreground) color, refreshing any open text preview if it changed.
     pub(crate) const fn set_primary_color(&mut self, color: Color) {
-        let changed = self.primary_color.r != color.r
-            || self.primary_color.g != color.g
-            || self.primary_color.b != color.b
-            || self.primary_color.a != color.a;
         self.primary_color = color;
-        if changed && self.text_entry.is_some() {
-            self.texture_dirty = true;
+        if let Some(entry) = &mut self.text_entry {
+            let entry_changed = entry.color.r != color.r
+                || entry.color.g != color.g
+                || entry.color.b != color.b
+                || entry.color.a != color.a;
+            if entry_changed {
+                entry.color = color;
+                self.texture_dirty = true;
+            }
         }
     }
 
@@ -633,7 +666,8 @@ impl PaintAppState {
             || self.primary_color.b != self.secondary_color.b
             || self.primary_color.a != self.secondary_color.a;
         std::mem::swap(&mut self.primary_color, &mut self.secondary_color);
-        if changed && self.text_entry.is_some() {
+        if changed && let Some(entry) = &mut self.text_entry {
+            entry.color = self.primary_color;
             self.texture_dirty = true;
         }
     }
@@ -755,7 +789,19 @@ impl PaintAppState {
             Tool::Select => {
                 self.begin_select_stroke(point, button);
             }
-            Tool::Text => self.begin_text_entry(point, button),
+            Tool::Text => {
+                if button == PointerButton::Primary
+                    && self.text_entry.is_some()
+                    && self.text_entry_contains(point)
+                {
+                    self.drag = Some(DragState::MoveText {
+                        last_point: point,
+                        moved: false,
+                    });
+                } else {
+                    self.begin_text_entry(point, button);
+                }
+            }
         }
     }
 
@@ -802,6 +848,14 @@ impl PaintAppState {
     /// for rendering the dashed overlay during marquee drag or active selection.
     #[must_use]
     pub(crate) fn selection_outline_rect(&self) -> Option<(i64, i64, u32, u32)> {
+        if let Some(drag) = &self.selection_resize_drag {
+            return Some((
+                i64::from(drag.preview_offset.x),
+                i64::from(drag.preview_offset.y),
+                drag.preview_width,
+                drag.preview_height,
+            ));
+        }
         if let Some(DragState::SelectMarquee { start, current, .. }) = self.drag {
             let rect = SelectionRect::from_points_clamped(
                 start,
@@ -864,6 +918,7 @@ impl PaintAppState {
             patch,
             offset: Point::new(ox, oy),
             action: "Move Selection",
+            composite_alpha: false,
         });
     }
 
@@ -941,6 +996,21 @@ impl PaintAppState {
                     self.move_active_selection_by(dx, dy);
                 }
             }
+            Some(DragState::MoveText { last_point, moved }) => {
+                let dx = point.x.saturating_sub(last_point.x);
+                let dy = point.y.saturating_sub(last_point.y);
+                if (dx != 0 || dy != 0)
+                    && let Some(entry) = &mut self.text_entry
+                {
+                    *last_point = point;
+                    *moved = true;
+                    entry.origin = Point::new(
+                        entry.origin.x.saturating_add(dx),
+                        entry.origin.y.saturating_add(dy),
+                    );
+                    self.texture_dirty = true;
+                }
+            }
             Some(DragState::Shape { .. } | DragState::SelectMarquee { .. }) | None => {}
         }
     }
@@ -991,7 +1061,18 @@ impl PaintAppState {
                 }
                 self.texture_dirty = true;
             }
-            Some(DragState::Stroke { .. } | DragState::MoveSelection { .. }) | None => {}
+            Some(DragState::MoveText {
+                last_point,
+                moved: false,
+            }) => {
+                self.begin_text_entry(last_point, PointerButton::Primary);
+            }
+            Some(
+                DragState::Stroke { .. }
+                | DragState::MoveSelection { .. }
+                | DragState::MoveText { moved: true, .. },
+            )
+            | None => {}
         }
     }
 
@@ -1012,8 +1093,11 @@ impl PaintAppState {
     /// Cancels any active canvas-resize or pointer drag (discarding live shape and
     /// marquee previews) before an overlay opens, leaving open text drafts and
     /// floating selections untouched.
-    pub(crate) const fn cancel_drag_previews(&mut self) {
+    pub(crate) fn cancel_drag_previews(&mut self) {
         self.cancel_canvas_resize();
+        if self.selection_resize_drag.take().is_some() {
+            self.texture_dirty = true;
+        }
         if matches!(
             self.drag.take(),
             Some(DragState::Shape { .. } | DragState::SelectMarquee { .. })
@@ -1027,6 +1111,11 @@ impl PaintAppState {
     pub(crate) fn cancel_selection_or_drag(&mut self) {
         if self.resize_drag.is_some() {
             self.cancel_canvas_resize();
+            return;
+        }
+        if self.selection_resize_drag.take().is_some() {
+            self.texture_dirty = true;
+            "Canceled selection resize".clone_into(&mut self.status_message);
             return;
         }
         if self.text_entry.is_some() {
@@ -1056,6 +1145,7 @@ impl PaintAppState {
     /// and clears `self.selection`.
     pub(crate) fn commit_floating_selection(&mut self) {
         self.drag = None;
+        self.selection_resize_drag = None;
         let Some(active) = self.selection.take() else {
             return;
         };
@@ -1068,7 +1158,12 @@ impl PaintAppState {
             .origin_snapshot
             .unwrap_or_else(|| self.canvas.clone());
         self.history.push_labeled(&snapshot, label);
-        let _ = self.canvas.blit_region(floating.offset, &floating.patch);
+        let _ = if floating.composite_alpha {
+            self.canvas
+                .composite_region(floating.offset, &floating.patch)
+        } else {
+            self.canvas.blit_region(floating.offset, &floating.patch)
+        };
         self.canvas.mark_dirty();
         self.texture_dirty = true;
         "Committed selection".clone_into(&mut self.status_message);
@@ -1131,7 +1226,11 @@ impl PaintAppState {
                 .clone()
                 .unwrap_or_else(|| self.canvas.clone());
             let mut next = self.canvas.clone();
-            let _ = next.blit_region(floating.offset, &floating.patch);
+            let _ = if floating.composite_alpha {
+                next.composite_region(floating.offset, &floating.patch)
+            } else {
+                next.blit_region(floating.offset, &floating.patch)
+            };
             if next.crop(clamped).is_ok() {
                 let w = next.width();
                 let h = next.height();
@@ -1165,12 +1264,12 @@ impl PaintAppState {
     #[must_use]
     pub(crate) fn display_rgba(&mut self) -> &[u8] {
         if let Some(entry) = &self.text_entry {
-            self.canvas.copy_rgba_with_text_preview(
+            let style = self.text_entry_style(entry);
+            self.canvas.copy_rgba_with_text_preview_styled(
                 &mut self.preview_buf,
                 entry.origin,
                 &entry.text,
-                self.primary_color,
-                self.font_size,
+                style,
             );
             &self.preview_buf
         } else if let Some(DragState::Shape {
@@ -1191,11 +1290,19 @@ impl PaintAppState {
             );
             &self.preview_buf
         } else if let Some(floating) = self.selection.as_ref().and_then(|s| s.floating.as_ref()) {
-            self.canvas.copy_rgba_with_selection_preview(
-                &mut self.preview_buf,
-                floating.offset,
-                &floating.patch,
-            );
+            let (offset, patch) = self
+                .selection_resize_drag
+                .as_ref()
+                .map_or((floating.offset, &floating.patch), |drag| {
+                    (drag.preview_offset, &drag.preview_patch)
+                });
+            if floating.composite_alpha {
+                self.canvas
+                    .copy_rgba_with_composite_preview(&mut self.preview_buf, offset, patch);
+            } else {
+                self.canvas
+                    .copy_rgba_with_selection_preview(&mut self.preview_buf, offset, patch);
+            }
             &self.preview_buf
         } else {
             self.canvas.as_rgba()
@@ -1276,9 +1383,12 @@ impl PaintAppState {
     }
 
     /// Closes any active modal without applying changes.
+    /// Auxiliary non-document overlays keep deferred document continuations intact.
     pub(crate) fn close_modal(&mut self) {
-        self.pending_after_save = None;
-        self.pending_dropped_file = None;
+        if !self.modal.is_non_document() {
+            self.pending_after_save = None;
+            self.pending_dropped_file = None;
+        }
         self.modal = ActiveModal::None;
     }
 
@@ -1289,8 +1399,6 @@ impl PaintAppState {
         {
             return;
         }
-        self.pending_after_save = None;
-        self.pending_dropped_file = None;
         self.drag = None;
         self.modal = ActiveModal::About;
     }
@@ -1302,8 +1410,6 @@ impl PaintAppState {
         {
             return;
         }
-        self.pending_after_save = None;
-        self.pending_dropped_file = None;
         self.drag = None;
         #[cfg(target_arch = "wasm32")]
         {
@@ -1373,6 +1479,7 @@ mod omni_bar;
 mod persistence;
 mod pixel_grid;
 mod resize;
+mod selection_resize;
 mod settings;
 #[cfg(test)]
 mod tests;
@@ -1380,3 +1487,9 @@ mod text;
 mod timeline;
 mod transforms;
 mod web_clipboard;
+
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) use selection_resize::SelectionResizeHandle;

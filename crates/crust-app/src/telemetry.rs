@@ -25,17 +25,8 @@ pub struct Config {
 #[cfg(not(target_arch = "wasm32"))]
 impl Config {
     /// Returns an explicit process-level `CRUST_TELEMETRY` override if present:
-    /// `Some(true)` for `"1"`, `Some(false)` for any other set value, `None` when unset.
-    #[must_use]
-    pub fn env_consent_override_from(
-        mut lookup: impl FnMut(&str) -> Option<String>,
-    ) -> Option<bool> {
-        lookup("CRUST_TELEMETRY").map(|val| val == "1")
-    }
-
-    /// OS-string-aware variant of [`Self::env_consent_override_from`]: treats a
-    /// present non-UTF-8 `CRUST_TELEMETRY` value as `Some(false)` (fail-closed)
-    /// rather than absent.
+    /// `Some(true)` for `"1"`, `Some(false)` for any other set value (including
+    /// non-UTF-8 values, fail-closed), `None` when unset.
     #[must_use]
     pub fn env_consent_override_os(
         mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
@@ -56,8 +47,10 @@ impl Config {
         mut lookup: impl FnMut(&str) -> Option<String>,
         telemetry_opt_in: bool,
     ) -> Self {
-        let consent = Self::env_consent_override_from(&mut lookup).unwrap_or(telemetry_opt_in);
-        Self::build_with_consent(lookup, consent)
+        Self::from_os_lookup_with_preference(
+            |key| lookup(key).map(std::ffi::OsString::from),
+            telemetry_opt_in,
+        )
     }
 
     /// OS-string-aware variant of [`Self::from_lookup_with_preference`] that treats
@@ -459,13 +452,17 @@ mod tests {
         assert!(env_on.enabled());
         assert!(env_on.sentry_options().is_some());
 
-        assert_eq!(Config::env_consent_override_from(|_| None), None);
+        assert_eq!(Config::env_consent_override_os(|_| None), None);
         assert_eq!(
-            Config::env_consent_override_from(|k| (k == "CRUST_TELEMETRY").then(|| "0".to_owned())),
+            Config::env_consent_override_os(|k| {
+                (k == "CRUST_TELEMETRY").then(|| std::ffi::OsString::from("0"))
+            }),
             Some(false)
         );
         assert_eq!(
-            Config::env_consent_override_from(|k| (k == "CRUST_TELEMETRY").then(|| "1".to_owned())),
+            Config::env_consent_override_os(|k| {
+                (k == "CRUST_TELEMETRY").then(|| std::ffi::OsString::from("1"))
+            }),
             Some(true)
         );
 

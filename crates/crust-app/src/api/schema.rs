@@ -74,6 +74,11 @@ pub(super) enum ApiCommand {
     CanvasOpen {
         path: String,
     },
+    CanvasPlace {
+        path: String,
+        at: Option<Point>,
+        commit: bool,
+    },
     CanvasSave {
         path: Option<String>,
     },
@@ -112,6 +117,9 @@ pub(super) enum ApiCommand {
         text: String,
         scale: u32,
         color: Option<Color>,
+        align: crust_core::TextAlign,
+        outline_width: u32,
+        outline_color: Option<Color>,
     },
     DrawEyedropper {
         x: i32,
@@ -134,6 +142,13 @@ pub(super) enum ApiCommand {
     SelectionCopy,
     SelectionPaste {
         at: Option<Point>,
+        width: Option<u32>,
+        height: Option<u32>,
+        alpha: Option<bool>,
+    },
+    SelectionResize {
+        width: u32,
+        height: u32,
     },
     SelectionDelete,
     SelectionCrop,
@@ -228,33 +243,8 @@ fn parse_dimension(value: &Value, name: &str) -> Result<u32, ApiError> {
 }
 
 pub(super) fn parse_rgba_hex(raw: &str, name: &str) -> Result<Color, ApiError> {
-    let Some(hex) = raw.strip_prefix('#') else {
-        return Err(invalid_param(format!(
-            "'{name}' must match #RRGGBB or #RRGGBBAA"
-        )));
-    };
-    if !(hex.len() == 6 || hex.len() == 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(invalid_param(format!(
-            "'{name}' must match #RRGGBB or #RRGGBBAA"
-        )));
-    }
-    let r_hex = hex.get(0..2).ok_or_else(|| invalid_param("invalid hex"))?;
-    let g_hex = hex.get(2..4).ok_or_else(|| invalid_param("invalid hex"))?;
-    let b_hex = hex.get(4..6).ok_or_else(|| invalid_param("invalid hex"))?;
-    let r = u8::from_str_radix(r_hex, 16)
-        .map_err(|_| invalid_param(format!("'{name}' contains invalid hex")))?;
-    let g = u8::from_str_radix(g_hex, 16)
-        .map_err(|_| invalid_param(format!("'{name}' contains invalid hex")))?;
-    let b = u8::from_str_radix(b_hex, 16)
-        .map_err(|_| invalid_param(format!("'{name}' contains invalid hex")))?;
-    let a = if hex.len() == 8 {
-        let a_hex = hex.get(6..8).ok_or_else(|| invalid_param("invalid hex"))?;
-        u8::from_str_radix(a_hex, 16)
-            .map_err(|_| invalid_param(format!("'{name}' contains invalid hex")))?
-    } else {
-        255
-    };
-    Ok(Color::rgba(r, g, b, a))
+    Color::from_hex_rgba(raw)
+        .ok_or_else(|| invalid_param(format!("'{name}' must match #RRGGBB or #RRGGBBAA")))
 }
 
 fn parse_optional_color(map: &Map<String, Value>, key: &str) -> Result<Option<Color>, ApiError> {
@@ -292,18 +282,39 @@ pub(super) fn parse_canvas_new(body: &[u8]) -> Result<ApiCommand, ApiError> {
     })
 }
 
-pub(super) fn parse_canvas_open(body: &[u8]) -> Result<ApiCommand, ApiError> {
-    let map = parse_required_object(body)?;
-    reject_unknown_fields(&map, &["path"])?;
-    let path = required_field(&map, "path")?
+fn parse_required_path(map: &Map<String, Value>) -> Result<String, ApiError> {
+    let path = required_field(map, "path")?
         .as_str()
         .ok_or_else(|| invalid_param("'path' must be a string"))?;
     if path.is_empty() {
         return Err(invalid_param("'path' must not be empty"));
     }
+    Ok(path.to_owned())
+}
+
+pub(super) fn parse_canvas_open(body: &[u8]) -> Result<ApiCommand, ApiError> {
+    let map = parse_required_object(body)?;
+    reject_unknown_fields(&map, &["path"])?;
     Ok(ApiCommand::CanvasOpen {
-        path: path.to_owned(),
+        path: parse_required_path(&map)?,
     })
+}
+
+pub(super) fn parse_canvas_place(body: &[u8]) -> Result<ApiCommand, ApiError> {
+    let map = parse_required_object(body)?;
+    reject_unknown_fields(&map, &["path", "at", "commit"])?;
+    let path = parse_required_path(&map)?;
+    let at = match map.get("at") {
+        None => None,
+        Some(val) => Some(parse_point_value(val, "at")?),
+    };
+    let commit = match map.get("commit") {
+        None => false,
+        Some(val) => val
+            .as_bool()
+            .ok_or_else(|| invalid_param("'commit' must be a boolean"))?,
+    };
+    Ok(ApiCommand::CanvasPlace { path, at, commit })
 }
 
 pub(super) fn parse_canvas_save(body: &[u8]) -> Result<ApiCommand, ApiError> {
@@ -449,7 +460,19 @@ pub(super) fn parse_draw_fill(body: &[u8]) -> Result<ApiCommand, ApiError> {
 
 pub(super) fn parse_draw_text(body: &[u8]) -> Result<ApiCommand, ApiError> {
     let map = parse_required_object(body)?;
-    reject_unknown_fields(&map, &["x", "y", "text", "scale", "color"])?;
+    reject_unknown_fields(
+        &map,
+        &[
+            "x",
+            "y",
+            "text",
+            "scale",
+            "color",
+            "align",
+            "outline_width",
+            "outline_color",
+        ],
+    )?;
     let x = parse_i32_value(required_field(&map, "x")?, "x")?;
     let y = parse_i32_value(required_field(&map, "y")?, "y")?;
     let text = required_field(&map, "text")?
@@ -464,12 +487,27 @@ pub(super) fn parse_draw_text(body: &[u8]) -> Result<ApiCommand, ApiError> {
         Some(val) => parse_u32_range(val, "scale", 1, 16)?,
     };
     let color = parse_optional_color(&map, "color")?;
+    let align = match map.get("align") {
+        None => crust_core::TextAlign::Left,
+        Some(val) => val
+            .as_str()
+            .and_then(crust_core::TextAlign::from_wire)
+            .ok_or_else(|| invalid_param("'align' must be 'left', 'center', or 'right'"))?,
+    };
+    let outline_width = match map.get("outline_width") {
+        None => 0,
+        Some(val) => parse_u32_range(val, "outline_width", 0, crust_core::MAX_OUTLINE_WIDTH)?,
+    };
+    let outline_color = parse_optional_color(&map, "outline_color")?;
     Ok(ApiCommand::DrawText {
         x,
         y,
         text: text.to_owned(),
         scale,
         color,
+        align,
+        outline_width,
+        outline_color,
     })
 }
 
@@ -514,12 +552,46 @@ pub(super) fn parse_selection_move(body: &[u8]) -> Result<ApiCommand, ApiError> 
 
 pub(super) fn parse_selection_paste(body: &[u8]) -> Result<ApiCommand, ApiError> {
     let map = parse_optional_object(body)?;
-    reject_unknown_fields(&map, &["at"])?;
+    reject_unknown_fields(&map, &["at", "width", "height", "alpha"])?;
     let at = match map.get("at") {
         None => None,
         Some(val) => Some(parse_point_value(val, "at")?),
     };
-    Ok(ApiCommand::SelectionPaste { at })
+    let width = match map.get("width") {
+        None => None,
+        Some(val) => Some(parse_dimension(val, "width")?),
+    };
+    let height = match map.get("height") {
+        None => None,
+        Some(val) => Some(parse_dimension(val, "height")?),
+    };
+    if width.is_some() != height.is_some() {
+        return Err(ApiError::bad_request(
+            "invalid_params",
+            "Both 'width' and 'height' must be provided together",
+        ));
+    }
+    let alpha = match map.get("alpha") {
+        None => None,
+        Some(val) => Some(
+            val.as_bool()
+                .ok_or_else(|| invalid_param("'alpha' must be a boolean"))?,
+        ),
+    };
+    Ok(ApiCommand::SelectionPaste {
+        at,
+        width,
+        height,
+        alpha,
+    })
+}
+
+pub(super) fn parse_selection_resize(body: &[u8]) -> Result<ApiCommand, ApiError> {
+    let map = parse_required_object(body)?;
+    reject_unknown_fields(&map, &["width", "height"])?;
+    let width = parse_dimension(required_field(&map, "width")?, "width")?;
+    let height = parse_dimension(required_field(&map, "height")?, "height")?;
+    Ok(ApiCommand::SelectionResize { width, height })
 }
 
 pub(super) fn parse_transform(body: &[u8]) -> Result<ApiCommand, ApiError> {

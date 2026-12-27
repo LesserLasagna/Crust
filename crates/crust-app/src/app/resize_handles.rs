@@ -55,6 +55,14 @@ pub(super) fn handle_hit_rect(canvas_rect: egui::Rect, handle: ResizeHandle) -> 
     )
 }
 
+/// Returns whether `pos` hits any canvas resize handle hitbox.
+#[must_use]
+pub(super) fn hits_any_handle(canvas_rect: egui::Rect, pos: egui::Pos2) -> bool {
+    ALL_HANDLES
+        .into_iter()
+        .any(|handle| handle_hit_rect(canvas_rect, handle).contains(pos))
+}
+
 /// Returns the directional cursor icon for `handle`.
 #[must_use]
 pub(super) const fn handle_cursor(handle: ResizeHandle) -> egui::CursorIcon {
@@ -105,6 +113,25 @@ pub(super) fn paint_preview_outline(
     }
 }
 
+/// Converts an active pointer drag event's position to canvas pixel coordinates.
+#[must_use]
+pub(super) fn drag_canvas_coords(
+    response: &egui::Response,
+    canvas_rect: egui::Rect,
+    zoom: f32,
+) -> Option<(f32, f32)> {
+    if !zoom.is_finite() || zoom <= 0.0 {
+        return None;
+    }
+    let pos = response
+        .interact_pointer_pos()
+        .or_else(|| response.hover_pos())?;
+    Some((
+        (pos.x - canvas_rect.min.x) / zoom,
+        (pos.y - canvas_rect.min.y) / zoom,
+    ))
+}
+
 /// Renders and updates all three canvas resize handles outside `canvas_rect`.
 /// Handles remain visible but completely inert while any modal dialog is open.
 pub(super) fn draw_and_handle_resize_handles(
@@ -126,18 +153,12 @@ pub(super) fn draw_and_handle_resize_handles(
                 state.begin_canvas_resize(handle);
             }
             let is_active = state.resize_drag.is_some_and(|drag| drag.handle == handle);
-            if is_active && response.dragged() {
-                let pointer_pos = response
-                    .interact_pointer_pos()
-                    .or_else(|| response.hover_pos());
-                if let Some(pos) = pointer_pos {
-                    let zoom = state.zoom;
-                    if zoom.is_finite() && zoom > 0.0 {
-                        let canvas_x = (pos.x - canvas_rect.min.x) / zoom;
-                        let canvas_y = (pos.y - canvas_rect.min.y) / zoom;
-                        state.update_canvas_resize(canvas_x, canvas_y);
-                    }
-                }
+            if is_active
+                && response.dragged()
+                && let Some((canvas_x, canvas_y)) =
+                    drag_canvas_coords(&response, canvas_rect, state.zoom)
+            {
+                state.update_canvas_resize(canvas_x, canvas_y);
             }
             if is_active && response.drag_stopped() {
                 state.commit_canvas_resize();

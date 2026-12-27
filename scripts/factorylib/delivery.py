@@ -9,13 +9,14 @@ import time
 import tempfile
 import uuid
 
+from .contract import STAGES
 from .forge import completed_review
-from .quality import SECRETS, remove_owned_containers
+from .quality import RevisionNeeded, SECRETS, remove_owned_containers
 from .forge import Forge
 from .protection import (approval_requirements, classic_protection_selection,
                          main_classic_rules, required_checks, validated_connection)
 from .process import BudgetExhausted, Cancelled, run
-from .worker import exact_work_item, ROOT
+from .worker import exact_work_item, ROOT, tree_work_item_identity
 
 
 PR_CHECKS_QUERY = (
@@ -69,6 +70,13 @@ def finalized(body):
     if body.splitlines().count(HANDOFF) != 1 or re.findall(r"^- \*\*Status\*\*:", body, re.M) != ["- **Status**:"]:
         raise ValueError("code merged; finalization requires one handoff work-item status on main")
     return re.sub(r"(?m)^" + re.escape(HANDOFF) + r"(?=\r?$)", DONE, body, count=1)
+
+
+def slug_work_items(work_items_dir, slug):
+    """Work-item files claiming this exact slug, without matching suffix-sharing distinct slugs."""
+    pattern = re.compile(rf"WI-[^-]+-{re.escape(slug)}\.md")
+    return sorted(path for path in work_items_dir.glob(f"WI-*-{slug}.md")
+                  if pattern.fullmatch(path.name))
 
 
 def verify_done(tree, repository, issue, slug, execute=None):
@@ -128,13 +136,16 @@ def verify_done(tree, repository, issue, slug, execute=None):
                         failure = error
         if failure:
             raise failure
-    local = list((Path(tree) / "factory/work-items").glob(f"WI-*-{slug}.md"))
-    if len(local) != 1 or local[0].is_symlink():
+    local = slug_work_items(Path(tree) / "factory/work-items", slug)
+    match = re.fullmatch(rf"(WI-[0-9]+)-{re.escape(slug)}\.md", local[0].name) if len(local) == 1 else None
+    if not match or local[0].is_symlink() or not local[0].is_file():
         raise ValueError("done requires one work-item with this issue identity")
     body = forge.file(local[0].relative_to(tree).as_posix(), ref=main)
     if body != local[0].read_text() or body.splitlines().count("- **Status**: `done`") != 1:
         raise ValueError("done requires finalized matching work-item metadata on main")
     exact_work_item(body, issue, f"feat/issue-{issue}-{slug}")
+    if tree_work_item_identity(Path(tree), issue, label="main") != (slug, match[1]):
+        raise ValueError("done requires unique work-item ownership for this issue")
     if forge.api("branches/main")["commit"]["sha"] != main:
         raise ValueError("main changed during terminal validation; validate the current main checkout")
 
@@ -169,26 +180,61 @@ class Delivery:
     def strict(self):
         self.openspec("validate", "--all", "--strict", "--no-interactive")
 
+    def verify_active_change_tasks(self, change):
+        tasks = change / "tasks.md"
+        if tasks.is_symlink() or not tasks.is_file() or re.search(r"^\s*- \[ \]", tasks.read_text(), re.M):
+            raise ValueError("implementation tasks remain incomplete; finish this change before handoff")
+
+    def matching_archives(self):
+        slug = self.c.state["slug"]
+        pattern = re.compile(rf"[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}-{re.escape(slug)}")
+        return sorted(path for path in (self.c.checkout / "openspec/changes/archive").glob(f"*-{slug}")
+                      if pattern.fullmatch(path.name))
+
+    def verify_archived_spec(self):
+        archives = self.matching_archives()
+        if len(archives) != 1 or not (archives[0] / "proposal.md").is_file():
+            raise ValueError("delivery requires one archived specification for this issue")
+
+    def verify_no_conflicting_archive(self):
+        if self.matching_archives():
+            raise ValueError("active change cannot coexist with an archived copy of the same slug")
+
+    def verify_work_item_status(self, *, allowed=("handoff",),
+                                error="handoff revision must keep work-item status at handoff"):
+        work = self.c.checkout / self.work
+        if not work.is_file() or work.is_symlink():
+            raise ValueError("delivery requires the assigned work-item file")
+        work_items_dir = self.c.checkout / "factory/work-items"
+        matches = slug_work_items(work_items_dir, self.c.state["slug"])
+        if matches != [work]:
+            raise ValueError("delivery requires exactly one work-item file for this slug")
+        id_matches = list(work_items_dir.glob(f"{self.c.state['work_item']}-*.md"))
+        if id_matches != [work]:
+            raise ValueError("delivery requires a unique work-item identifier")
+        body = work.read_text()
+        exact_work_item(body, self.c.issue_number, self.c.state["branch"])
+        if tree_work_item_identity(self.c.checkout, self.c.issue_number, label="delivery") != (
+                self.c.state["slug"], self.c.state["work_item"]):
+            raise ValueError("delivery requires unique work-item ownership for this issue")
+        statuses = re.findall(r"^- \*\*Status\*\*: `([^`]+)`$", body, re.M)
+        if (len(statuses) != 1 or statuses[0] not in allowed
+                or re.findall(r"^- \*\*Status\*\*:", body, re.M) != ["- **Status**:"]):
+            raise ValueError(error)
+        return work, body
+
     def prepare_implementation(self, adopting=False):
         change = self.c.checkout / "openspec/changes" / self.c.state["slug"]
         if change.exists():
-            tasks = change / "tasks.md"
-            if not tasks.is_file() or re.search(r"^\s*- \[ \]", tasks.read_text(), re.M):
-                raise ValueError("implementation tasks remain incomplete; finish this change before handoff")
+            self.verify_active_change_tasks(change)
             self.openspec("archive", self.c.state["slug"], "--yes")
             if change.exists():
                 raise ValueError("OpenSpec archive postcondition failed")
-        archives = list((self.c.checkout / "openspec/changes/archive").glob(f"*-{self.c.state['slug']}"))
-        if len(archives) != 1 or not (archives[0] / "proposal.md").is_file():
-            raise ValueError("delivery requires one archived specification for this issue")
-        work = self.c.checkout / self.work
-        body = work.read_text()
-        exact_work_item(body, self.c.issue_number, self.c.state["branch"])
-        statuses = re.findall(r"^- \*\*Status\*\*: `([^`]+)`$", body, re.M)
+        self.verify_archived_spec()
         # The previous runner marked its unmerged draft done; adoption corrects that to handoff.
-        allowed = ("triage", "spec", "implement", "score", "handoff") + (("done",) if adopting else ())
-        if len(statuses) != 1 or statuses[0] not in allowed:
-            raise ValueError("implementation work-item must remain nonterminal")
+        allowed = tuple(STAGES) + (("done",) if adopting else ())
+        work, body = self.verify_work_item_status(
+            allowed=allowed, error="implementation work-item must remain nonterminal")
         work.write_text(re.sub(r"^- \*\*Status\*\*: `[^`]+`$", "- **Status**: `handoff`", body, flags=re.M))
         self.strict()
         if self.c.git("status", "--porcelain"):
@@ -199,10 +245,56 @@ class Delivery:
         if marker not in (pr.get("body") or ""):
             raise ValueError("merged implementation PR is missing its factory delivery marker")
 
-    def quality(self):
-        self.c.quality().gate()
-        self.c.quality().score(self.issue)
+    def verify_handoff_invariants(self, *, require_handoff_status=True):
+        change = self.c.checkout / "openspec/changes" / self.c.state["slug"]
+        if change.exists():
+            raise ValueError("handoff revision cannot recreate an active change directory")
+        self.verify_archived_spec()
+        allowed = ("handoff",) if require_handoff_status else STAGES
+        error = (
+            "handoff revision must keep work-item status at handoff"
+            if require_handoff_status else "handoff revision must keep work-item status nonterminal"
+        )
+        self.verify_work_item_status(allowed=allowed, error=error)
+        self.strict()
+
+    def revise_implementation(self, revision):
+        c = self.c
+        branch = c.state["branch"]
+        c.consume_revision_attempt(reason="Independent scorers require a bounded revision")
+        # Preserve an already gate-verified head (such as a main refresh) before launching the worker
+        # so an interrupted revision resumes from it instead of re-consuming a main-refresh attempt.
+        remote = c.git("ls-remote", "--heads", "origin", f"refs/heads/{branch}").split()
+        if len(remote) != 2 or remote[0] != c.state["head"]:
+            self.push(branch, kind="implementation")
+        else:
+            c.publish()
+        feedback = c.revision_feedback(revision.findings, handoff=True)
+        c.adopt(c.worker(self.issue, "implement", feedback=feedback))
+        self.verify_handoff_invariants(require_handoff_status=True)
+        c.commit(f"fix(factory): revise issue-{c.issue_number}")
+
+    def quality(self, branch=None, kind=None):
+        allow_revision = kind == "implementation" and branch == self.c.state["branch"]
+        revised = False
+        while True:
+            self.c.quality().gate()
+            if revised:
+                self.push(branch, kind="implementation")
+            try:
+                self.c.quality().score(self.issue)
+                break
+            except RevisionNeeded as revision:
+                if not allow_revision:
+                    raise
+                self.revise_implementation(revision)
+                revised = True
+        if revised:
+            self.c.state["reason"] = "Both independent current-head scorer records approve"
+            self.c.save()
+            self.c.publish()
         self.c.quality().handoff()
+        return revised
 
     def push(self, branch, kind=None):
         self.c.git("push", "origin", f"HEAD:refs/heads/{branch}", timeout=self.c.budget.remaining(600))
@@ -388,11 +480,16 @@ class Delivery:
             c.save()
             c.publish()
             c.git("merge", "--no-edit", "origin/main")
+            if kind == "implementation":
+                self.verify_handoff_invariants(require_handoff_status=True)
+            elif kind == "metadata":
+                self.verify_work_item_status(
+                    allowed=("done",), error="metadata refresh must keep work-item status at done")
         c.state["head"] = c.git("rev-parse", "HEAD")
         c.state["evidence"] = []
         c.save()
-        self.quality()
-        self.push(branch, kind=kind)
+        if not self.quality(branch=branch, kind=kind):
+            self.push(branch, kind=kind)
         return True
 
     def merged(self, number, head):
@@ -609,8 +706,8 @@ class Delivery:
                 c.state["head"] = c.git("rev-parse", "HEAD")
                 c.state["evidence"] = []
             self.prepare_implementation(adopting=bool(existing))
-            self.quality()
-            self.push(branch, kind="implementation")
+            if not self.quality(branch=branch, kind="implementation"):
+                self.push(branch, kind="implementation")
             implementation = self.merge(branch, self.ensure_pr(branch, "implementation"),
                                         "delivery_pr", "implementation")
         metadata_branch = f"meta/issue-{c.issue_number}-{c.state['slug']}"
@@ -638,7 +735,7 @@ class Delivery:
                     raise ValueError("metadata finalization changed files outside the assigned work-item")
                 self.strict()
                 c.commit(f"docs(factory): finalize issue-{c.issue_number}")
-            self.quality()
+            self.quality(branch=metadata_branch, kind="metadata")
             self.push(metadata_branch, kind="metadata")
             metadata = self.merge(metadata_branch, self.ensure_pr(metadata_branch, "metadata"),
                                   "metadata_pr", "metadata")

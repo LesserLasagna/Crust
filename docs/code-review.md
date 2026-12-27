@@ -77,8 +77,9 @@ Claude Code review) on its final head commit before merge. Ordinary workflow
 failures (such as a failed checkout, API error, usage quota or turn-budget
 exhaustion, or timeout) fail the `Droid Auto Review` job instead of finishing
 green, and a clean skip or generic subagent review alone is not an approval.
-When Droid skips or fails solely on usage quota, turn-budget exhaustion, the
-validation deadline, or availability:
+When `ANTHROPIC_API_KEY` is configured as a repository secret, [droid-review.yml](../.github/workflows/droid-review.yml) automatically invokes [scripts/claude-review](../scripts/claude-review) as a read-only **Claude Code** fallback whenever Droid skips or fails (such as `usage_limit`), posting the structured Standards and Spec review summary directly on the pull request. If `ANTHROPIC_API_KEY` is absent, the workflow emits a clear `::notice::` and still fails whenever Droid failed.
+
+When Droid skips or fails without an automated fallback completion:
 
 1. Inspect the failed run log to confirm it is not a repository or security
    issue, while still fixing any unrelated workflow errors normally.

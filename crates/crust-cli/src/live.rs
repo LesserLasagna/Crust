@@ -150,12 +150,33 @@ pub(crate) fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-fn default_session_path() -> Option<PathBuf> {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")?;
-    if dir.is_empty() {
-        return None;
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn resolve_session_path(
+    xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    uid: Option<u32>,
+) -> Option<PathBuf> {
+    if let Some(dir) = xdg_runtime_dir
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir).join("crust").join("session.json"));
     }
-    Some(PathBuf::from(dir).join("crust").join("session.json"))
+    let resolved_uid = uid?;
+    Some(
+        PathBuf::from(format!("/tmp/crust-runtime-{resolved_uid}"))
+            .join("crust")
+            .join("session.json"),
+    )
+}
+
+fn default_session_path() -> Option<PathBuf> {
+    #[cfg(unix)]
+    let uid = current_uid();
+    #[cfg(not(unix))]
+    let uid = None;
+    resolve_session_path(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), uid)
 }
 
 /// Returns the effective user id when the platform exposes it without `unsafe`
@@ -231,16 +252,30 @@ pub(crate) fn read_trusted_discovery(
     let Some(uid) = owner else {
         return Err(untrusted("the current user cannot be established"));
     };
+    let check_trusted_dir = |dir: &Path| -> Result<(), DiscoveryError> {
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            if !meta.file_type().is_dir() {
+                return Err(untrusted("its directory is a symlink or not a directory"));
+            }
+            if meta.uid() != uid {
+                return Err(untrusted("its directory belongs to another user"));
+            }
+            if meta.mode() & 0o022 != 0 {
+                return Err(untrusted("its directory is writable by other users"));
+            }
+        }
+        Ok(())
+    };
     // A missing directory or file is reported by the open below.
-    if let Some(meta) = path.parent().and_then(|dir| fs::symlink_metadata(dir).ok()) {
-        if !meta.file_type().is_dir() {
-            return Err(untrusted("its directory is a symlink or not a directory"));
-        }
-        if meta.uid() != uid {
-            return Err(untrusted("its directory belongs to another user"));
-        }
-        if meta.mode() & 0o022 != 0 {
-            return Err(untrusted("its directory is writable by other users"));
+    if let Some(parent) = path.parent() {
+        check_trusted_dir(parent)?;
+        if let Some(runtime_base) = parent.parent()
+            && runtime_base
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("crust-runtime-"))
+        {
+            check_trusted_dir(runtime_base)?;
         }
     }
     // Checked before opening so a symlink is never followed and a FIFO never blocks.
@@ -431,6 +466,13 @@ fn canvas_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<V
             Some(("POST", "/v1/canvas/new", Some(obj)))
         }
         Command::CanvasOpen(path) => Some(("POST", "/v1/canvas/open", Some(json!({"path": path})))),
+        Command::CanvasPlace { path, at, commit } => {
+            let mut obj = json!({"path": path, "commit": commit});
+            if let (Some(p), Some(m)) = (at, obj.as_object_mut()) {
+                m.insert("at".to_owned(), json!({"x": p.x, "y": p.y}));
+            }
+            Some(("POST", "/v1/canvas/place", Some(obj)))
+        }
         Command::CanvasSave(path) => {
             let body = path
                 .as_ref()
@@ -498,8 +540,25 @@ fn draw_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Val
         }
         Command::DrawText(spec) => {
             let mut obj = json!({"x": spec.x, "y": spec.y, "text": spec.text, "scale": spec.scale});
-            if let (Some(c), Some(m)) = (spec.color, obj.as_object_mut()) {
-                m.insert("color".to_owned(), Value::String(format_color_hex(c)));
+            if let Some(m) = obj.as_object_mut() {
+                if let Some(c) = spec.color {
+                    m.insert("color".to_owned(), Value::String(format_color_hex(c)));
+                }
+                if spec.align != crust_core::TextAlign::Left {
+                    m.insert(
+                        "align".to_owned(),
+                        Value::String(spec.align.as_str().to_owned()),
+                    );
+                }
+                if spec.outline_width > 0 {
+                    m.insert("outline_width".to_owned(), json!(spec.outline_width));
+                }
+                if let Some(oc) = spec.outline_color {
+                    m.insert(
+                        "outline_color".to_owned(),
+                        Value::String(format_color_hex(oc)),
+                    );
+                }
             }
             Some(("POST", "/v1/draw/text", Some(obj)))
         }
@@ -533,10 +592,32 @@ fn select_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<V
         Command::SelectCancel => Some(("POST", "/v1/selection/cancel", None)),
         Command::SelectCut => Some(("POST", "/v1/selection/cut", None)),
         Command::SelectCopy => Some(("POST", "/v1/selection/copy", None)),
-        Command::SelectPaste { at } => {
-            let body = at.map_or_else(|| json!({}), |p| json!({"at": {"x": p.x, "y": p.y}}));
+        Command::SelectPaste {
+            at,
+            width,
+            height,
+            alpha,
+        } => {
+            let mut body = json!({});
+            if let Some(m) = body.as_object_mut() {
+                if let Some(p) = at {
+                    m.insert("at".to_owned(), json!({"x": p.x, "y": p.y}));
+                }
+                if let (Some(w), Some(h)) = (width, height) {
+                    m.insert("width".to_owned(), json!(w));
+                    m.insert("height".to_owned(), json!(h));
+                }
+                if *alpha {
+                    m.insert("alpha".to_owned(), json!(true));
+                }
+            }
             Some(("POST", "/v1/selection/paste", Some(body)))
         }
+        Command::SelectResize { width, height } => Some((
+            "POST",
+            "/v1/selection/resize",
+            Some(json!({"width": width, "height": height})),
+        )),
         Command::SelectDelete => Some(("POST", "/v1/selection/delete", None)),
         Command::SelectCrop => Some(("POST", "/v1/selection/crop", None)),
         _ => None,

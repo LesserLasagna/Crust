@@ -9,6 +9,13 @@ use crate::clipboard::{ImageClipboard, validate_canvas_budget};
 
 /// History timeline label of a committed paste.
 pub(super) const PASTE_ACTION: &str = "Paste";
+pub(super) const PLACE_ACTION: &str = "Place Image";
+
+#[derive(Clone, Copy)]
+struct PlacementTarget {
+    origin: Point,
+    geom: crust_core::PlacementGeometry,
+}
 
 impl PaintAppState {
     /// Installs the system clipboard backend (called for desktop runs and clipboard tests).
@@ -69,10 +76,25 @@ impl PaintAppState {
     /// returning an error message if no image is available or limits are exceeded.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn paste_selection_checked(&mut self, at: Option<Point>) -> Result<(), String> {
+        self.paste_selection_with_options(at, None, None)
+    }
+
+    /// Pastes an image from the OS or in-app clipboard at `at` (default `(0, 0)`),
+    /// optionally scaling to `target_size` and configuring `alpha` compositing.
+    ///
+    /// # Errors
+    /// Returns an error if no clipboard image is available, scaling fails, or limits are exceeded.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn paste_selection_with_options(
+        &mut self,
+        at: Option<Point>,
+        target_size: Option<(u32, u32)>,
+        alpha: Option<bool>,
+    ) -> Result<(), String> {
         let Some(patch) = self.resolve_paste_patch() else {
             return Err(self.status_message.clone());
         };
-        self.place_pasted_patch(patch, at)
+        self.place_pasted_patch_with_options(patch, at, target_size, alpha)
     }
 
     /// Validates, expands the canvas if needed, and places `patch` as a floating selection
@@ -87,45 +109,171 @@ impl PaintAppState {
         patch: SelectionBuffer,
         at: Option<Point>,
     ) -> Result<(), String> {
-        let origin = at.unwrap_or_else(|| Point::new(0, 0));
+        self.place_pasted_patch_with_options(patch, at, None, None)
+    }
 
-        let projected_w = self.canvas.width().max(patch.width());
-        let projected_h = self.canvas.height().max(patch.height());
-        if let Err(msg) = validate_canvas_budget(projected_w, projected_h, self.max_texture_side) {
+    /// Validates, optionally scales, expands the canvas if needed, and places `patch` as a
+    /// floating selection at `at` (default `(0, 0)`).
+    ///
+    /// # Errors
+    /// Returns a human-readable error if resizing fails or projected bounds/budget are invalid.
+    pub(crate) fn place_pasted_patch_with_options(
+        &mut self,
+        patch: SelectionBuffer,
+        at: Option<Point>,
+        target_size: Option<(u32, u32)>,
+        alpha: Option<bool>,
+    ) -> Result<(), String> {
+        let patch = if let Some((w, h)) = target_size {
+            if let Err(msg) = validate_canvas_budget(w, h, self.max_texture_side) {
+                msg.clone_into(&mut self.status_message);
+                return Err(msg.to_owned());
+            }
+            patch
+                .resize_stretch(w, h)
+                .map_err(|err| format!("Paste resize failed: {err}"))?
+        } else {
+            patch
+        };
+        let target = self.preflight_placement(patch.width(), patch.height(), at, "Paste")?;
+        let composite_alpha = alpha.unwrap_or_else(|| patch.has_transparency());
+        self.place_floating_patch(
+            patch,
+            target,
+            PASTE_ACTION,
+            composite_alpha,
+            "Pasted selection".to_owned(),
+            "Paste",
+        )
+    }
+
+    /// Resizes the active selection (lifting a stationary selection first) to `width x height`
+    /// using nearest-neighbor resampling, keeping it floating for further edits or commit.
+    ///
+    /// # Errors
+    /// Returns an error if no selection is active, or if dimensions exceed renderer/core limits.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn resize_active_selection(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        if self.selection.is_none() {
+            return Err("No active selection".to_owned());
+        }
+        if let Err(msg) = validate_canvas_budget(width, height, self.max_texture_side) {
+            msg.clone_into(&mut self.status_message);
+            return Err(msg.to_owned());
+        }
+        self.lift_selection_if_stationary();
+        let Some(active) = &mut self.selection else {
+            return Err("No active selection".to_owned());
+        };
+        let Some(floating) = &mut active.floating else {
+            return Err("No active selection".to_owned());
+        };
+        let resized = floating
+            .patch
+            .resize_stretch(width, height)
+            .map_err(|err| format!("Selection resize failed: {err}"))?;
+        floating.patch = resized;
+        self.update_floating_selection_bounds();
+        self.texture_dirty = true;
+        self.status_message = format!("Resized selection to {width}x{height}");
+        Ok(())
+    }
+
+    /// Validates, expands the canvas if needed, and places an imported [`crust_core::Canvas`]
+    /// as an alpha-composited floating selection at `at` (default `(0, 0)`), preserving
+    /// single-step undo and `Escape` restore semantics.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if converting the imported canvas fails, if the projected
+    /// canvas exceeds pixel/memory or renderer texture limits, if dimensions overflow coordinate
+    /// bounds or do not intersect the canvas at `at`, or if auto-expanding the canvas fails.
+    pub(crate) fn place_imported_canvas(
+        &mut self,
+        imported: &crust_core::Canvas,
+        at: Option<Point>,
+    ) -> Result<(), String> {
+        let img_w = imported.width();
+        let img_h = imported.height();
+        let target = self.preflight_placement(img_w, img_h, at, "Place image")?;
+        let max_x = i32::try_from(img_w.saturating_sub(1))
+            .map_err(|_| "Place image width overflows coordinate bounds".to_owned())?;
+        let max_y = i32::try_from(img_h.saturating_sub(1))
+            .map_err(|_| "Place image height overflows coordinate bounds".to_owned())?;
+        let full = SelectionRect::from_points_clamped(
+            Point::new(0, 0),
+            Point::new(max_x, max_y),
+            img_w,
+            img_h,
+        )
+        .ok_or_else(|| "Place image failed: imported canvas is empty".to_owned())?;
+        let patch = imported
+            .copy_region(full)
+            .ok_or_else(|| "Place image failed: unable to copy imported pixels".to_owned())?;
+        self.place_floating_patch(
+            patch,
+            target,
+            PLACE_ACTION,
+            true,
+            format!("Placed {img_w}x{img_h} image"),
+            "Place image",
+        )
+    }
+
+    fn preflight_placement(
+        &mut self,
+        patch_w: u32,
+        patch_h: u32,
+        at: Option<Point>,
+        verb: &str,
+    ) -> Result<PlacementTarget, String> {
+        let origin = at.unwrap_or_else(|| Point::new(0, 0));
+        let geom = crust_core::compute_placement_geometry(
+            self.canvas.width(),
+            self.canvas.height(),
+            patch_w,
+            patch_h,
+            origin,
+        )
+        .map_err(|msg| format!("{verb} {msg}"))?;
+
+        if let Err(msg) = validate_canvas_budget(
+            geom.projected_width,
+            geom.projected_height,
+            self.max_texture_side,
+        ) {
             msg.clone_into(&mut self.status_message);
             return Err(msg.to_owned());
         }
 
-        let Ok(pw) = i32::try_from(patch.width()) else {
-            return Err("Pasted image width overflows coordinate bounds".to_owned());
-        };
-        let Ok(ph) = i32::try_from(patch.height()) else {
-            return Err("Pasted image height overflows coordinate bounds".to_owned());
-        };
-        let bounds = SelectionRect::from_points_clamped(
-            origin,
-            Point::new(
-                origin.x.saturating_add(pw.saturating_sub(1)),
-                origin.y.saturating_add(ph.saturating_sub(1)),
-            ),
-            projected_w,
-            projected_h,
-        )
-        .ok_or_else(|| "Pasted selection does not intersect the canvas".to_owned())?;
+        Ok(PlacementTarget { origin, geom })
+    }
 
+    fn place_floating_patch(
+        &mut self,
+        patch: SelectionBuffer,
+        target: PlacementTarget,
+        action: &'static str,
+        composite_alpha: bool,
+        status: String,
+        verb: &str,
+    ) -> Result<(), String> {
+        let PlacementTarget { origin, geom } = target;
         self.confirm_text_entry();
         self.cancel_stroke();
         self.commit_floating_selection();
 
-        let needs_expand =
-            patch.width() > self.canvas.width() || patch.height() > self.canvas.height();
-        let origin_snapshot = if needs_expand {
+        let origin_snapshot = if geom.needs_expand {
             let before = self.canvas.clone();
-            if let Err(err) = self
-                .canvas
-                .resize(projected_w, projected_h, self.secondary_color)
-            {
-                let msg = format!("Paste failed: {err}");
+            if let Err(err) = self.canvas.resize(
+                geom.projected_width,
+                geom.projected_height,
+                self.secondary_color,
+            ) {
+                let msg = format!("{verb} failed: {err}");
                 self.status_message.clone_from(&msg);
                 return Err(msg);
             }
@@ -136,16 +284,17 @@ impl PaintAppState {
 
         self.tool = Tool::Select;
         self.selection = Some(ActiveSelection {
-            bounds,
+            bounds: geom.bounds,
             floating: Some(FloatingSelection {
                 origin_snapshot,
                 patch,
                 offset: origin,
-                action: PASTE_ACTION,
+                action,
+                composite_alpha,
             }),
         });
         self.texture_dirty = true;
-        "Pasted selection".clone_into(&mut self.status_message);
+        self.status_message = status;
         Ok(())
     }
 

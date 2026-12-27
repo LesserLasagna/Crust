@@ -406,3 +406,49 @@ fn web_clipboard_shortcuts_are_suppressed_while_modal_is_open() {
     assert!(state.clipboard.is_none());
     assert!(state.selection.is_some());
 }
+
+#[test]
+fn web_edit_paste_after_copy_falls_back_to_in_app_buffer_with_single_undo() {
+    let mut state = small_state(6, 6);
+    assert!(state.canvas.set_pixel(1, 1, Color::RED));
+    assert!(state.canvas.set_pixel(2, 2, Color::BLUE));
+    select_rect(&mut state, Point::new(1, 1), Point::new(2, 2));
+
+    let copied = state
+        .canvas
+        .copy_region(SelectionRect::new(1, 1, 2, 2).unwrap())
+        .unwrap();
+    assert!(state.copy_to_web_clipboard(&copied, "Copied selection"));
+    let Some(WebClipboardIntent::WritePng { seq, .. }) = state.take_web_clipboard_intent() else {
+        panic!("expected WritePng");
+    };
+
+    // 1. LocalOnly (before write completes): paste_web_selection pastes immediately at (0,0).
+    state.paste_web_selection();
+    assert_eq!(state.selection_outline_rect(), Some((0, 0, 2, 2)));
+    assert_eq!(state.status_message, "Pasted selection");
+    state.commit_floating_selection();
+    assert_eq!(state.canvas.get_pixel(0, 0), Some(Color::RED));
+    assert_eq!(state.canvas.get_pixel(1, 1), Some(Color::BLUE));
+    assert_eq!(state.history.undo_len(), 1);
+    assert_eq!(state.history_state_title(state.history.cursor()), "Paste");
+    assert!(state.undo());
+    assert_eq!(state.canvas.get_pixel(0, 0), Some(Color::WHITE));
+
+    // 2. Synced + ReadImage denied: falls back to in-app clipboard and commits one "Paste" step.
+    state.finish_web_clipboard_copy_ok(seq);
+    state.paste_web_selection();
+    let Some(WebClipboardIntent::ReadImage {
+        seq: read_seq,
+        doc_gen,
+    }) = state.take_web_clipboard_intent()
+    else {
+        panic!("expected ReadImage");
+    };
+    state.finish_web_clipboard_paste_error(Some(read_seq), doc_gen, "NotAllowedError: denied");
+    assert_eq!(state.selection_outline_rect(), Some((0, 0, 2, 2)));
+    assert_eq!(state.status_message, "Pasted selection");
+    state.commit_floating_selection();
+    assert_eq!(state.history.undo_len(), 1);
+    assert_eq!(state.history_state_title(state.history.cursor()), "Paste");
+}

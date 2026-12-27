@@ -37,7 +37,9 @@ development environment. The isolated gate container has no display.
    on and check that the PNG has no grid lines.
    Check the history timeline above the status bar: each edit adds a named
    thumbnail, clicking an earlier or later one jumps there, and undo/redo
-   briefly outline the changed region. Hide it with View -> History Timeline.
+   briefly outline the changed region. Collapse it with the strip `▾` button,
+   the status bar `Timeline` toggle, or View -> History Timeline, and expand
+   it again with the status bar toggle or View -> History Timeline.
    Press Ctrl+K (or Ctrl+Shift+P, or View -> Command Palette...): type part
    of a command name, move with Up/Down, and run it with Enter or a click
    anywhere on its row. Hold Enter: the command runs once. With a text draft

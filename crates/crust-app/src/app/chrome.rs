@@ -171,6 +171,39 @@ fn compact_icon_action_button(
     )
 }
 
+pub(super) fn compact_labeled_chip_button(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    enabled: bool,
+    selected: Option<bool>,
+    text: &str,
+    a11y_label: &str,
+    tooltip: &str,
+) -> egui::Response {
+    let mode = if enabled {
+        tile_mode_from_selected(selected == Some(true))
+    } else {
+        TileMode::Disabled
+    };
+    let (rect, resp, fg) = allocate_styled_tile(ui, size, mode);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::monospace(11.0),
+        fg,
+    );
+    resp.widget_info(|| {
+        selected.map_or_else(
+            || egui::WidgetInfo::labeled(egui::Role::Button, enabled, a11y_label),
+            |is_selected| {
+                egui::WidgetInfo::selected(egui::Role::Button, enabled, is_selected, a11y_label)
+            },
+        )
+    });
+    resp.on_hover_text(tooltip)
+}
+
 fn compact_text_chip_button(
     ui: &mut egui::Ui,
     width: f32,
@@ -178,17 +211,15 @@ fn compact_text_chip_button(
     label: &str,
     tooltip: &str,
 ) -> egui::Response {
-    let (rect, resp, fg) =
-        allocate_styled_tile(ui, egui::vec2(width, 22.0), tile_mode_from_enabled(enabled));
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
+    compact_labeled_chip_button(
+        ui,
+        egui::vec2(width, 22.0),
+        enabled,
+        None,
         label,
-        egui::FontId::monospace(11.0),
-        fg,
-    );
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-    resp.on_hover_text(tooltip)
+        label,
+        tooltip,
+    )
 }
 
 fn compact_preset_pill(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
@@ -512,15 +543,19 @@ impl PaintApp {
 
     fn render_brush_section(&mut self, ui: &mut egui::Ui) {
         let size_badge = format!("{} px", self.state.style.size);
-        let label = section_header_row(ui, "BRUSH", &size_badge);
+        let label = section_header_row(ui, "STROKE", &size_badge);
         ui.add_space(3.0);
 
         let mut size = self.state.style.size;
-        if ui
-            .add(egui::Slider::new(&mut size, MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE).suffix(" px"))
-            .labelled_by(label)
-            .changed()
-        {
+        let slider_changed = ui
+            .scope(|ui| {
+                ui.visuals_mut().widgets.inactive.bg_fill = theme::VIEWPORT;
+                ui.add(egui::Slider::new(&mut size, MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE).suffix(" px"))
+                    .labelled_by(label)
+                    .changed()
+            })
+            .inner;
+        if slider_changed {
             self.state.set_brush_size(size);
         }
 
@@ -609,6 +644,8 @@ impl PaintApp {
 
         ui.add_space(4.0);
         egui::Grid::new("palette_16")
+            .num_columns(8)
+            .min_col_width(18.0)
             .spacing([2.0, 2.0])
             .show(ui, |ui| {
                 for (idx, color) in PALETTE_16.iter().copied().enumerate() {
@@ -644,14 +681,34 @@ impl PaintApp {
         let can_undo = self.state.history.can_undo();
         let can_redo = self.state.history.can_redo();
         let modal_open = self.state.modal != ActiveModal::None;
+        let show_timeline = self.state.show_history_timeline;
         let mut history_cmd = None;
+        let mut toggle_timeline = false;
         let resp = egui::Panel::bottom("status_bar")
             .show_separator_line(false)
             .frame(theme::ground_panel_frame())
             .show(ui, |ui| {
-                // Lay out fixed Undo/Redo controls from the right first so flexible status text
-                // truncates strictly within the remaining left space without overlapping them.
+                // Lay out fixed right-side controls first so flexible status text truncates
+                // strictly within the remaining left space without overlapping them.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (timeline_text, timeline_tooltip) = if show_timeline {
+                        ("Timeline ▾", "Hide history timeline")
+                    } else {
+                        ("Timeline ▴", "Show history timeline")
+                    };
+                    let timeline_resp = compact_labeled_chip_button(
+                        ui,
+                        egui::vec2(82.0, 22.0),
+                        !modal_open,
+                        Some(show_timeline),
+                        timeline_text,
+                        "Toggle History Timeline",
+                        timeline_tooltip,
+                    );
+                    if timeline_resp.clicked() {
+                        timeline_resp.surrender_focus();
+                        toggle_timeline = true;
+                    }
                     history_cmd = render_history_actions_ui(ui, can_undo, can_redo, !modal_open);
                     let left_rect = ui.available_rect_before_wrap();
                     ui.allocate_ui_with_layout(
@@ -665,6 +722,9 @@ impl PaintApp {
                 });
             })
             .response;
+        if toggle_timeline {
+            self.state.toggle_history_timeline();
+        }
         if let Some(cmd) = history_cmd {
             self.state.handle_shortcut(cmd);
         }

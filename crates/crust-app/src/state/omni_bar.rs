@@ -132,6 +132,7 @@ impl PaintAppState {
             OmniCommand::Transform(transform) => self.apply_transform(transform),
             OmniCommand::ClearCanvas => self.clear_canvas(),
             OmniCommand::ResizeCanvas => self.open_resize_modal(),
+            OmniCommand::PlaceImage => self.request_place_image(),
             OmniCommand::ToggleHistoryTimeline => self.toggle_history_timeline(),
             OmniCommand::About => self.open_about_modal(),
         }

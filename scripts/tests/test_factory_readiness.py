@@ -1688,6 +1688,113 @@ trap _test_inject_startup_sigterm DEBUG
                 checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(checks["review-evidence"]["state"], "blocked")
+        # When main updated .github/workflows/droid-review.yml after an open PR branched
+        # off its base commit (so head matches base_sha, base_sha is an ancestor of main,
+        # and the PR's base-commit review otherwise passes completed_review), online
+        # readiness reports review-evidence as not-run (required=False) so pipeline
+        # startup is not deadlocked before refreshing the PR onto main.
+        stale_review_wf = (self.tree / ".github/workflows/droid-review.yml").read_bytes() + b"\n# older base\n"
+        stale_b64 = base64.b64encode(stale_review_wf).decode()
+        stale_case = json.loads(json.dumps(baseline))
+        stale_case[f"repos/LesserLasagna/Crust/contents/.github/workflows/droid-review.yml?ref={head}"] = {
+            "encoding": "base64", "content": stale_b64,
+        }
+        stale_case[f"repos/LesserLasagna/Crust/contents/.github/workflows/droid-review.yml?ref={base_sha}"] = {
+            "encoding": "base64", "content": stale_b64,
+        }
+        stale_case[f"repos/LesserLasagna/Crust/compare/{base_sha}...main"] = {"status": "ahead"}
+        stale_case["repos/LesserLasagna/Crust/issues/40/comments?per_page=100"] = [{
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                f"<!-- droid-review-summary:v1 -->\n<!-- droid-review-state:v1 {open_finding_state} -->\n"
+                f"Security review: 1 open finding.\n"
+                f"<!-- droid-review-completed:v1 head={head} run=7 attempt=1 -->"
+            ),
+        }]
+        # Also include an earlier unrelated failing PR to match production (e.g. failed PR + stale PR).
+        failing_head = "e" * 40
+        stale_case["pulls"] = [
+            {"number": 42, "state": "OPEN", "isDraft": False, "isCrossRepository": False,
+             "author": {"login": "maintainer"}, "headRefOid": failing_head,
+             "baseRefName": "main", "baseRefOid": base_sha},
+            {"number": 40, "state": "OPEN", "isDraft": False, "isCrossRepository": False,
+             "author": {"login": "maintainer"}, "headRefOid": head,
+             "baseRefName": "main", "baseRefOid": base_sha},
+        ]
+        stale_case["repos/LesserLasagna/Crust/issues/42/comments?per_page=100"] = []
+        stale_case[f"repos/LesserLasagna/Crust/contents/.github/workflows/droid-review.yml?ref={failing_head}"] = {
+            "encoding": "base64",
+            "content": base64.b64encode((self.tree / ".github/workflows/droid-review.yml").read_bytes()).decode(),
+        }
+        response_path.write_text(json.dumps(stale_case))
+        result = self.readiness("--online")
+        checks = self.assert_ready(result)
+        self.assertEqual(checks["review-evidence"]["state"], "not-run")
+        self.assertFalse(checks["review-evidence"]["required"])
+        # If another open PR passes against current main, review-evidence still upgrades to passed.
+        current_head = "f" * 40
+        current_state = json.dumps({"head": current_head, "securityReviewedHead": current_head,
+                                    "securityReviewedBase": base_sha, "findings": []})
+        upgrade_case = json.loads(json.dumps(stale_case))
+        upgrade_case["pulls"].append(
+            {"number": 43, "state": "OPEN", "isDraft": False, "isCrossRepository": False,
+             "author": {"login": "maintainer"}, "headRefOid": current_head,
+             "baseRefName": "main", "baseRefOid": base_sha},
+        )
+        upgrade_case["repos/LesserLasagna/Crust/issues/43/comments?per_page=100"] = [{
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                f"<!-- droid-review-summary:v1 -->\n<!-- droid-review-state:v1 {current_state} -->\n"
+                f"Security review: no findings.\n"
+                f"<!-- droid-review-completed:v1 head={current_head} run=8 attempt=1 -->"
+            ),
+        }]
+        upgrade_case[f"repos/LesserLasagna/Crust/contents/.github/workflows/droid-review.yml?ref={current_head}"] = {
+            "encoding": "base64",
+            "content": base64.b64encode((self.tree / ".github/workflows/droid-review.yml").read_bytes()).decode(),
+        }
+        upgrade_case["repos/LesserLasagna/Crust/actions/runs/8"] = {
+            "status": "completed", "conclusion": "success", "event": "pull_request",
+            "head_sha": current_head, "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+            "pull_requests": [{"number": 43, "base": {"ref": "main", "sha": base_sha}}],
+        }
+        upgrade_case["repos/LesserLasagna/Crust/actions/runs/8/jobs?per_page=100"] = (
+            baseline["repos/LesserLasagna/Crust/actions/runs/7/jobs?per_page=100"]
+        )
+        response_path.write_text(json.dumps(upgrade_case))
+        result = self.readiness("--online")
+        checks = self.assert_ready(result)
+        self.assertEqual(checks["review-evidence"]["state"], "passed")
+        # Stale-workflow fallback must remain strictly fail-closed when the PR itself
+        # modified droid-review.yml, base_sha is not strictly behind main, the review
+        # itself is invalid, or the open PR page is truncated.
+        for label, mutate in (
+            ("pr-edited-workflow", lambda d: d.__setitem__(
+                f"repos/LesserLasagna/Crust/contents/.github/workflows/droid-review.yml?ref={head}",
+                {"encoding": "base64", "content": base64.b64encode(stale_review_wf + b"# pr edit\n").decode()})),
+            ("base-diverged-from-main", lambda d: d.__setitem__(
+                f"repos/LesserLasagna/Crust/compare/{base_sha}...main", {"status": "diverged"})),
+            ("base-identical-to-main", lambda d: d.__setitem__(
+                f"repos/LesserLasagna/Crust/compare/{base_sha}...main", {"status": "identical"})),
+            ("stale-review-skipped", lambda d: d["repos/LesserLasagna/Crust/actions/runs/7"].__setitem__(
+                "conclusion", "skipped")),
+            ("stale-truncated-open-pr-page", lambda d: d.__setitem__(
+                "pulls", d["pulls"] + [
+                    {"number": 50 + idx, "state": "OPEN", "isDraft": True, "isCrossRepository": False,
+                     "author": {"login": "maintainer"}, "headRefOid": head,
+                     "baseRefName": "main", "baseRefOid": base_sha}
+                    for idx in range(8)
+                ])),
+        ):
+            with self.subTest(stale_workflow_blocked=label):
+                case = json.loads(json.dumps(stale_case))
+                mutate(case)
+                response_path.write_text(json.dumps(case))
+                result = self.readiness("--online")
+                checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(checks["review-evidence"]["state"], "blocked")
+                self.assertTrue(checks["review-evidence"]["required"])
 
 
     def blocks_candidate_preflight_launcher_and_scrubs_credentials_after_manifest_failure(self):

@@ -76,6 +76,79 @@ impl History {
         self.max_snapshots
     }
 
+    /// Returns the timeline index where the outgoing `current` canvas will sit
+    /// after jumping from the current cursor to `index`, or `None` if the jump
+    /// is invalid or would evict `current` along the way.
+    #[must_use]
+    pub fn jump_outgoing_index(&self, current: &Canvas, index: usize) -> Option<usize> {
+        let cursor = self.cursor();
+        let count = self.state_count();
+        if self.max_snapshots == 0 || index >= count || index == cursor {
+            return None;
+        }
+        let live_bytes = current.as_rgba().len();
+        if live_bytes > self.max_bytes {
+            return None;
+        }
+        // Mirror stack byte sizes via `state_canvas` without cloning pixels.
+        let mut undo: VecDeque<(usize, bool)> = (0..cursor)
+            .filter_map(|i| {
+                self.state_canvas(i, current)
+                    .map(|c| (c.as_rgba().len(), false))
+            })
+            .collect();
+        let mut redo: VecDeque<(usize, bool)> = (cursor + 1..count)
+            .rev()
+            .filter_map(|i| {
+                self.state_canvas(i, current)
+                    .map(|c| (c.as_rgba().len(), false))
+            })
+            .collect();
+        let mut total_bytes = self.retained_bytes();
+        let mut live = (live_bytes, true);
+        let backwards = index < cursor;
+        for _ in 0..cursor.abs_diff(index) {
+            let next = if backwards {
+                undo.pop_back()?
+            } else {
+                redo.pop_back()?
+            };
+            total_bytes = total_bytes.saturating_sub(next.0);
+            if live.0 > self.max_bytes {
+                if backwards {
+                    redo.clear();
+                } else {
+                    undo.clear();
+                }
+            } else {
+                total_bytes = total_bytes.saturating_add(live.0);
+                if backwards {
+                    redo.push_back(live);
+                } else {
+                    undo.push_back(live);
+                }
+                while undo.len() + redo.len() > self.max_snapshots || total_bytes > self.max_bytes {
+                    let dropped = if backwards {
+                        undo.pop_front().or_else(|| redo.pop_front())
+                    } else {
+                        redo.pop_front().or_else(|| undo.pop_front())
+                    };
+                    let Some((bytes, _)) = dropped else {
+                        break;
+                    };
+                    total_bytes = total_bytes.saturating_sub(bytes);
+                }
+            }
+            live = next;
+        }
+        if let Some(pos) = undo.iter().position(|(_, is_out)| *is_out) {
+            return Some(pos);
+        }
+        redo.iter()
+            .position(|(_, is_out)| *is_out)
+            .map(|pos| undo.len() + redo.len() - pos)
+    }
+
     /// Returns a counter that changes whenever the retained states or the cursor
     /// change, so callers can cache data derived from the timeline.
     #[must_use]
@@ -602,5 +675,45 @@ mod tests {
     fn history_push_color(history: &mut History, canvas: &mut Canvas, color: Color) {
         history.push(canvas);
         canvas.set_pixel(0, 0, color);
+    }
+
+    #[test]
+    fn jump_outgoing_index_handles_byte_saturated_and_mixed_size_histories() {
+        // Four 2x2 snapshots (16 bytes each) saturate the 64-byte budget.
+        let mut history = History::with_byte_budget(10, 64);
+        let mut canvas = Canvas::new(2, 2, Color::rgb(1, 0, 0)).unwrap();
+        for shade in 2..=5 {
+            history_push_color(&mut history, &mut canvas, Color::rgb(shade, 0, 0));
+        }
+        assert_eq!(history.retained_bytes(), 64);
+        assert_eq!(history.jump_outgoing_index(&canvas, 0), Some(4));
+        assert_eq!(history.jump_outgoing_index(&canvas, 2), Some(4));
+        assert!(history.jump_to(&mut canvas, 0));
+        assert_eq!(history.jump_outgoing_index(&canvas, 4), Some(0));
+        assert_eq!(history.jump_outgoing_index(&canvas, 1), Some(0));
+
+        // Mixed-size history: undo [24, 24, 4] + live 24 in 64 bytes.
+        // Jumping back to state 1 drops only the oldest 24-byte undo entry;
+        // outgoing stays redoable at post-trimming index 2.
+        let mut mixed = History::with_byte_budget(10, 64);
+        let mut doc = Canvas::new(6, 1, Color::rgb(10, 0, 0)).unwrap(); // 24 bytes
+        mixed.push(&doc);
+        doc.set_pixel(0, 0, Color::rgb(20, 0, 0));
+        mixed.push(&doc);
+        doc.resize(1, 1, Color::rgb(30, 0, 0)).unwrap(); // 4 bytes
+        mixed.push(&doc);
+        doc.resize(6, 1, Color::rgb(40, 0, 0)).unwrap(); // 24 bytes
+        let outgoing = doc.clone();
+        assert_eq!(mixed.jump_outgoing_index(&doc, 1), Some(2));
+        assert!(mixed.jump_to(&mut doc, 1));
+        assert_eq!(mixed.state_canvas(2, &doc), Some(&outgoing));
+
+        // Growing the live canvas past the budget evicts outgoing on step 0.
+        doc.resize(17, 1, Color::WHITE).unwrap(); // 68 bytes > 64
+        assert_eq!(mixed.jump_outgoing_index(&doc, 0), None);
+        assert_eq!(mixed.jump_outgoing_index(&doc, mixed.cursor()), None);
+        assert_eq!(mixed.jump_outgoing_index(&doc, 99), None);
+        let zero = History::with_byte_budget(0, 64);
+        assert_eq!(zero.jump_outgoing_index(&doc, 0), None);
     }
 }
