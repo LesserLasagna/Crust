@@ -102,17 +102,17 @@ When `Droid Auto Review` skips or fails (quota exhaustion, missing `FACTORY_API_
 - AND the `droid-review` job completes green only after the fallback review succeeds
 
 #### Scenario: Bun setup fails and Anthropic key is configured
-- GIVEN a non-draft pull request with both `FACTORY_API_KEY` and `ANTHROPIC_API_KEY` configured where `Setup Bun` fails (for example during an upstream Bun download outage on a cache miss)
+- GIVEN a non-draft pull request with both `FACTORY_API_KEY` and `ANTHROPIC_API_KEY` configured where `Setup Bun` fails (for example during an upstream Bun download or checksum verification failure)
 - WHEN `.github/workflows/droid-review.yml` continues after the failure-tolerant `Setup Bun` step
 - THEN `Checkout pinned review action`, `Bind retargeted reviews to fresh code and security results`, and `Run Droid Auto Review` are skipped
 - AND `Run Claude Code Review Fallback` invokes the trusted base `scripts/claude-review` helper with `reason=bun_setup_failed` and supported CLI flags
 - AND the `droid-review` job completes green only after the fallback review succeeds
 
-#### Scenario: Bun setup or Droid fails and Anthropic key is absent
-- GIVEN a non-draft pull request with `FACTORY_API_KEY` configured where either `Setup Bun` or `Run Droid Auto Review` fails
-- AND `ANTHROPIC_API_KEY` is not configured
-- WHEN `.github/workflows/droid-review.yml` evaluates the fallback and fail-closed steps
-- THEN it emits a clear `::notice::` that Claude Code fallback was skipped due to missing `ANTHROPIC_API_KEY`
+#### Scenario: Neither reviewer succeeds with Factory key configured
+- GIVEN a non-draft pull request with `FACTORY_API_KEY` configured where `Setup Bun` or `Run Droid Auto Review` fails
+- AND either `ANTHROPIC_API_KEY` is absent or `Run Claude Code Review Fallback` exits nonzero (while the workflow is not cancelled)
+- WHEN `.github/workflows/droid-review.yml` evaluates the final `!cancelled()` fail-closed step
+- THEN it emits a clear `::notice::` that neither reviewer succeeded
 - AND the `droid-review` job fails rather than reporting a false approval
 
 ## Cross-Spec Impact

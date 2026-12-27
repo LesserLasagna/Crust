@@ -90,7 +90,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             body,
         )
         self.assertIn(
-            "if: steps.key.outputs.present == 'true' && steps.droid.outcome != 'success' && steps.claude.outcome != 'success'",
+            'if: "!cancelled() && steps.key.outputs.present == \'true\' && steps.droid.outcome != \'success\' && steps.claude.outcome != \'success\'"',
             body,
         )
         self.assertIn("exit 1", body[body.index("Fail when Droid review failed without Claude fallback"):])
@@ -113,7 +113,11 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                          {"opened", "edited", "reopened", "synchronize", "ready_for_review"})
         self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", body)
         self.assertIn("run: .reports/review-base/scripts/in-container just preflight", body)
-        self.assertIn("uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0", body)
+        # The credentialed review job must never restore PR-writable setup-bun caches;
+        # it fetches the pinned Bun release archive directly and verifies SHA-256 before extraction.
+        self.assertNotIn("oven-sh/setup-bun", body)
+        self.assertIn("https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/${asset}.zip", body)
+        self.assertLess(body.index('sha256sum "${tmp}/${asset}.zip"'), body.index('unzip -q -o "${tmp}/${asset}.zip"'))
         self.assertIn("path_to_bun_executable: ${{ steps.bun.outputs.bun-path }}", body)
 
     def requires_non_mutating_readiness_and_sanitized_reports(self):

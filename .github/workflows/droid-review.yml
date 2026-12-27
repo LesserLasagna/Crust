@@ -73,9 +73,28 @@ jobs:
         id: bun
         if: steps.key.outputs.present == 'true'
         continue-on-error: true
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.5
+        run: |
+          set -euo pipefail
+          if grep -qw avx2 /proc/cpuinfo; then
+            asset="bun-linux-x64"
+            expected="94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb"
+          else
+            asset="bun-linux-x64-baseline"
+            expected="dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463"
+          fi
+          tmp="$(mktemp -d "${RUNNER_TEMP}/bun-XXXXXX")"
+          curl -fsSL --retry 3 --retry-delay 2 --max-time 60 \
+            "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/${asset}.zip" \
+            -o "${tmp}/${asset}.zip"
+          actual="$(sha256sum "${tmp}/${asset}.zip" | awk '{print $1}')"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::Bun release archive checksum mismatch (${asset}.zip)"
+            exit 1
+          fi
+          unzip -q -o "${tmp}/${asset}.zip" "${asset}/bun" -d "$tmp"
+          rm -f "${tmp}/${asset}.zip"
+          chmod 0755 "${tmp}/${asset}/bun"
+          echo "bun-path=${tmp}/${asset}/bun" >>"$GITHUB_OUTPUT"
       - name: Checkout pinned review action
         if: steps.key.outputs.present == 'true' && steps.bun.outcome == 'success'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -151,7 +170,7 @@ jobs:
             --trusted-root .reports/review-base \
             --reason "$reason"
       - name: Fail when Droid review failed without Claude fallback
-        if: steps.key.outputs.present == 'true' && steps.droid.outcome != 'success' && steps.claude.outcome != 'success'
+        if: "!cancelled() && steps.key.outputs.present == 'true' && steps.droid.outcome != 'success' && steps.claude.outcome != 'success'"
         run: |
           echo "::notice::Droid Auto Review did not complete and Claude Code fallback did not succeed (check ANTHROPIC_API_KEY)."
           exit 1
