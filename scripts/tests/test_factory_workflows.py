@@ -72,12 +72,21 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertNotIn("contents: write", body)
         self.assertLess(body.index("docker login ghcr.io"), body.index("scripts/in-container just preflight"))
         self.assertLess(body.index("scripts/in-container just preflight"), body.index("repository: Factory-AI/droid-action"))
-        # Only the Droid step may continue-on-error so the Claude fallback can run, and
-        # the job must still fail closed when neither review completes successfully.
-        self.assertEqual(body.count("continue-on-error"), 1)
+        # Only Setup Bun and the Droid step may continue-on-error so a Bun setup or
+        # Droid failure reaches the Claude fallback while the job still fails closed
+        # when neither review completes successfully.
+        self.assertEqual(body.count("continue-on-error"), 2)
         self.assertRegex(
             body,
-            r"- name: Run Droid Auto Review\n\s+id: droid\n\s+if: steps\.key\.outputs\.present == 'true'\n\s+continue-on-error: true",
+            r"- name: Setup Bun\n\s+id: bun\n\s+if: steps\.key\.outputs\.present == 'true'\n\s+continue-on-error: true",
+        )
+        self.assertRegex(
+            body,
+            r"- name: Run Droid Auto Review\n\s+id: droid\n\s+if: steps\.key\.outputs\.present == 'true' && steps\.bun\.outcome == 'success'\n\s+continue-on-error: true",
+        )
+        self.assertIn(
+            "if: (steps.key.outputs.present != 'true' || steps.bun.outcome != 'success' || steps.droid.outcome == 'failure') && steps.anthropic_key.outputs.present == 'true'",
+            body,
         )
         self.assertIn(
             "if: steps.key.outputs.present == 'true' && steps.droid.outcome != 'success' && steps.claude.outcome != 'success'",
