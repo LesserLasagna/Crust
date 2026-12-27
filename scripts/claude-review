@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+"""Read-only Claude Code fallback PR reviewer across Standards and Spec axes."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+DEFAULT_MODEL = "claude-sonnet-4-20250514"
+DEFAULT_MAX_DIFF_CHARS = 80_000
+ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
+
+
+def _read_truncated(path: Path, max_chars: int) -> str:
+    if not path.is_file():
+        return ""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if len(text) <= max_chars:
+        return text
+    return f"{text[:max_chars]}\n\n[truncated at {max_chars} chars]"
+
+
+def _collect_spec_summaries(repo_root: Path, max_chars: int = 12_000) -> str:
+    parts: list[str] = []
+    remaining = max_chars
+    specs_dir = repo_root / "openspec" / "specs"
+    if specs_dir.is_dir():
+        for spec_file in sorted(specs_dir.glob("*/spec.md")):
+            snippet = _read_truncated(spec_file, min(2_000, remaining))
+            if not snippet:
+                continue
+            rel = spec_file.relative_to(repo_root)
+            entry = f"### {rel}\n{snippet}"
+            parts.append(entry)
+            remaining -= len(entry)
+            if remaining <= 0:
+                break
+    return "\n\n".join(parts)
+
+
+def build_review_prompt(
+    *,
+    repo_root: Path,
+    pr_number: str,
+    pr_title: str,
+    diff_text: str,
+    max_diff_chars: int = DEFAULT_MAX_DIFF_CHARS,
+) -> str:
+    agents_md = _read_truncated(repo_root / "AGENTS.md", 12_000)
+    specs_summary = _collect_spec_summaries(repo_root)
+    if len(diff_text) > max_diff_chars:
+        bounded_diff = (
+            f"{diff_text[:max_diff_chars]}\n\n"
+            f"[diff truncated at {max_diff_chars} of {len(diff_text)} chars]"
+        )
+    else:
+        bounded_diff = diff_text
+
+    return (
+        f"You are performing a read-only Claude Code fallback review for PR #{pr_number}: {pr_title}.\n"
+        "Review ONLY along these two axes and cite concrete file paths/lines for any finding:\n"
+        "1. **Standards**: AGENTS.md rules, Rust safety (no unsafe, no unwrap/expect/panic! in shipping code), "
+        "doc comments (# Errors/# Panics), test naming (no test_ prefix), Conventional Commits, workflow trust boundary.\n"
+        "2. **Spec**: OpenSpec spec-first compliance, Surface Parity across Desktop/WASM/CLI-OpenAPI-MCP (or explicit escape hatch), "
+        "and consistency with openspec/specs/.\n\n"
+        "Format your response in concise Markdown with sections:\n"
+        "### Standards\n### Spec\n### Blocking Findings (if any)\n\n"
+        f"## Repository Standards (AGENTS.md)\n{agents_md}\n\n"
+        f"## Living OpenSpec Summaries\n{specs_summary}\n\n"
+        f"## Pull Request Diff\n```diff\n{bounded_diff}\n```\n"
+    )
+
+
+def request_claude_review(*, api_key: str, model: str, prompt: str) -> str:
+    payload = json.dumps(
+        {
+            "model": model,
+            "max_tokens": 1800,
+            "temperature": 0,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        ANTHROPIC_URL,
+        data=payload,
+        method="POST",
+        headers={
+            "content-type": "application/json",
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        raw = resp.read().decode("utf-8")
+    data = json.loads(raw)
+    chunks = [
+        block.get("text", "")
+        for block in data.get("content", [])
+        if isinstance(block, dict) and block.get("type") == "text"
+    ]
+    text = "\n".join(c for c in chunks if c).strip()
+    if not text:
+        raise RuntimeError("Anthropic response contained no text content")
+    return text
+
+
+def fetch_pr_diff(repo: str, pr_number: str) -> str:
+    proc = subprocess.run(
+        ["gh", "pr", "diff", pr_number, "--repo", repo],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return proc.stdout
+
+
+def fetch_pr_title(repo: str, pr_number: str) -> str:
+    proc = subprocess.run(
+        ["gh", "pr", "view", pr_number, "--repo", repo, "--json", "title", "--jq", ".title"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return proc.stdout.strip()
+
+
+def post_pr_comment(repo: str, pr_number: str, body: str) -> None:
+    subprocess.run(
+        ["gh", "pr", "comment", pr_number, "--repo", repo, "--body-file", "-"],
+        input=body,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def format_pr_comment(*, head_sha: str, model: str, review_body: str, reason: str) -> str:
+    return (
+        f"## Claude Code Review (Fallback)\n\n"
+        f"- **Trigger**: Droid unavailable (`{reason}`)\n"
+        f"- **Head commit**: `{head_sha}`\n"
+        f"- **Model**: `{model}`\n\n"
+        f"{review_body.strip()}\n"
+    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run read-only Claude Code fallback PR review.")
+    parser.add_argument("--pr", required=True, help="Pull request number")
+    parser.add_argument("--repo", required=True, help="GitHub owner/repo")
+    parser.add_argument("--head-sha", required=True, help="Pull request head commit SHA")
+    parser.add_argument("--reason", default="usage_limit", help="Fallback trigger reason")
+    parser.add_argument("--repo-root", default=".", help="Path to repository checkout")
+    parser.add_argument(
+        "--model",
+        default=os.environ.get("CLAUDE_REVIEW_MODEL", DEFAULT_MODEL),
+        help="Anthropic model identifier",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if not api_key:
+        print("claude-review: ANTHROPIC_API_KEY is required", file=sys.stderr)
+        return 2
+
+    repo_root = Path(args.repo_root).resolve()
+    try:
+        pr_title = fetch_pr_title(args.repo, str(args.pr))
+        diff_text = fetch_pr_diff(args.repo, str(args.pr))
+        prompt = build_review_prompt(
+            repo_root=repo_root,
+            pr_number=str(args.pr),
+            pr_title=pr_title,
+            diff_text=diff_text,
+        )
+        review_body = request_claude_review(api_key=api_key, model=args.model, prompt=prompt)
+        comment = format_pr_comment(
+            head_sha=args.head_sha,
+            model=args.model,
+            review_body=review_body,
+            reason=args.reason,
+        )
+        post_pr_comment(args.repo, str(args.pr), comment)
+    except (subprocess.SubprocessError, urllib.error.URLError, OSError, ValueError, RuntimeError) as exc:
+        print(f"claude-review: failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
