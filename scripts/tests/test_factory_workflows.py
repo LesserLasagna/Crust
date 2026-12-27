@@ -72,7 +72,18 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
         self.assertNotIn("contents: write", body)
         self.assertLess(body.index("docker login ghcr.io"), body.index("scripts/in-container just preflight"))
         self.assertLess(body.index("scripts/in-container just preflight"), body.index("repository: Factory-AI/droid-action"))
-        self.assertNotIn("continue-on-error", body)
+        # Only the Droid step may continue-on-error so the Claude fallback can run, and
+        # the job must still fail closed when neither review completes successfully.
+        self.assertEqual(body.count("continue-on-error"), 1)
+        self.assertRegex(
+            body,
+            r"- name: Run Droid Auto Review\n\s+id: droid\n\s+if: steps\.key\.outputs\.present == 'true'\n\s+continue-on-error: true",
+        )
+        self.assertIn(
+            "if: steps.key.outputs.present == 'true' && steps.droid.outcome != 'success' && steps.claude.outcome != 'success'",
+            body,
+        )
+        self.assertIn("exit 1", body[body.index("Fail when Droid review failed without Claude fallback"):])
         self.assertIn("automatic_security_review: true", body)
         self.assertIn("uses: ./.reports/droid-action", body)
         self.assertRegex(body, r"(?m)repository:\s+Factory-AI/droid-action\n\s+ref:\s+[0-9a-f]{40}(?:\s+#.*)?$")

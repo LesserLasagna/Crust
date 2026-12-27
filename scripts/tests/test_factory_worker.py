@@ -275,9 +275,13 @@ if mode == 'revise-duplicate-unquoted-status' and context['stage'] == 'implement
     wi = 'factory/work-items/WI-1001-issue-1001.md'
     (tree/wi).write_text((tree/wi).read_text() + '- **Status**: done\\n')
     result['files'] = [wi]
-if mode == 'revise-duplicate-work-item' and context['stage'] == 'implement':
+if mode in ('revise-duplicate-work-item', 'revise-nonnumeric-work-item', 'revise-duplicate-work-item-id') and context['stage'] == 'implement':
     (tree/'.factory/triage.json').unlink()
-    dup = 'factory/work-items/WI-9999-issue-1001.md'
+    dup = {
+        'revise-duplicate-work-item': 'factory/work-items/WI-9999-issue-1001.md',
+        'revise-nonnumeric-work-item': 'factory/work-items/WI-draft-issue-1001.md',
+        'revise-duplicate-work-item-id': 'factory/work-items/WI-1001-other-item.md',
+    }[mode]
     (tree/dup).write_text('- **Status**: `handoff`\\n- **GitHub Issue**: `#1001`\\n- **Target Branch**: `feat/issue-1001-issue-1001`\\n')
     result['files'] = [dup]
 if mode == 'git-config':
@@ -315,7 +319,7 @@ if context['stage'] == 'score':
     del result['files']
     result.update(scorer=context['scorer'], score=0.8)
     if mode.startswith('score='): result['score'] = float(mode.split('=',1)[1])
-    if mode in ('scorer-revise','revision-loop','revise-corrupt-status','revise-duplicate-unquoted-status','revise-duplicate-work-item'): result['verdict'] = 'revise'
+    if mode in ('scorer-revise','revision-loop','revise-corrupt-status','revise-duplicate-unquoted-status','revise-duplicate-work-item','revise-nonnumeric-work-item','revise-duplicate-work-item-id'): result['verdict'] = 'revise'
     if mode in ('revise-until-marker','revise-until-marker-fail-once','revise-quota-402') and 'Revision implemented.' not in (tree/'README.md').read_text():
         result['verdict'] = 'revise'
         result['findings'] = ['Resolve handoff finding on README.md.']

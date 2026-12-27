@@ -89,6 +89,16 @@ is_valid_stage() {
   esac
 }
 
+is_recoverable_nonterminal_transition() {
+  case "$1:$2" in
+    triage:spec | spec:implement | implement:score | score:implement | score:handoff | \
+      blocked:triage | blocked:spec | blocked:implement | blocked:score | blocked:handoff)
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
+}
+
 fetch_issue_labels() {
   local issue=$1 repo=$2
   "$gh_bin" issue view "$issue" --repo "$repo" --json labels --jq '.labels[].name'
@@ -795,24 +805,28 @@ cmd_advance() {
   if [ "$current" = "$target" ]; then
     [ -n "$cp_id" ] || die "same-stage replay requires matching verified checkpoint" 1
     if [ "$cp_stage" != "$target" ]; then
-      case "$cp_stage:$target" in
-        triage:spec | spec:implement | implement:score | score:handoff | handoff:done)
-          run_stage_guard "$target" "$slug" "$code_score" "$spec_score" "$issue" "$repo"
-          ;;
-        score:implement)
-          [ -n "${reason//[[:space:]]/}" ] || die "revision recovery requires --reason" 2
-          run_stage_guard "$target" "$slug" "$code_score" "$spec_score" "$issue" "$repo"
-          ;;
-        blocked:triage | blocked:spec | blocked:implement | blocked:score | blocked:handoff)
-          [ -n "${reason//[[:space:]]/}" ] || die "leaving 'blocked' requires non-empty --reason" 2
-          run_stage_guard "$target" "$slug" "$code_score" "$spec_score" "$issue" "$repo"
-          ;;
-        done:*) die "done is terminal" 1 ;;
-        *:blocked)
-          [ -n "${reason//[[:space:]]/}" ] || die "blocked recovery requires --reason" 2
-          ;;
-        *) die "checkpoint does not describe a valid partial transition" 1 ;;
-      esac
+      if is_recoverable_nonterminal_transition "$cp_stage" "$target"; then
+        case "$cp_stage:$target" in
+          score:implement)
+            [ -n "${reason//[[:space:]]/}" ] || die "revision recovery requires --reason" 2
+            ;;
+          blocked:*)
+            [ -n "${reason//[[:space:]]/}" ] || die "leaving 'blocked' requires non-empty --reason" 2
+            ;;
+        esac
+        run_stage_guard "$target" "$slug" "$code_score" "$spec_score" "$issue" "$repo"
+      else
+        case "$cp_stage:$target" in
+          handoff:done)
+            run_stage_guard "$target" "$slug" "$code_score" "$spec_score" "$issue" "$repo"
+            ;;
+          done:*) die "done is terminal" 1 ;;
+          *:blocked)
+            [ -n "${reason//[[:space:]]/}" ] || die "blocked recovery requires --reason" 2
+            ;;
+          *) die "checkpoint does not describe a valid partial transition" 1 ;;
+        esac
+      fi
       write_checkpoint "$issue" "$repo" "$target" "$slug" "$cp_wi" \
         "$cp_stage -> $target (recovered partial transition)${reason:+ | reason: $reason}"
       read_checkpoint "$issue" "$repo"
@@ -831,16 +845,7 @@ cmd_advance() {
     return 0
   fi
   if [ -n "$cp_stage" ] && [ "$cp_stage" != "$current" ]; then
-    if [ "$target" = "blocked" ]; then
-      case "$cp_stage:$current" in
-        triage:spec | spec:implement | implement:score | score:implement | score:handoff | \
-          blocked:triage | blocked:spec | blocked:implement | blocked:score | blocked:handoff)
-          ;;
-        *)
-          die "checkpoint stage conflicts with active labels; recover the partial transition first" 1
-          ;;
-      esac
-    else
+    if [ "$target" != "blocked" ] || ! is_recoverable_nonterminal_transition "$cp_stage" "$current"; then
       die "checkpoint stage conflicts with active labels; recover the partial transition first" 1
     fi
   fi

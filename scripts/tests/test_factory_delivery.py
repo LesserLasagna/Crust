@@ -1744,6 +1744,30 @@ os.execv(real,[real,*args])
         state = json.loads(state_path.read_text())
         self.assertFalse(state["closed"])
         self.assertEqual(state["prs"], [])
+        # Nonnumeric same-slug file (WI-draft-issue-1001.md) and duplicate WI-NNN ID under another slug
+        for mode, expected_error in (
+            ("revise-nonnumeric-work-item", "exactly one work-item"),
+            ("revise-duplicate-work-item-id", "unique work-item identifier"),
+        ):
+            with self.subTest(mode=mode):
+                state = json.loads(state_path.read_text())
+                state["labels"] = [label for label in state["labels"] if not label["name"].startswith("stage:")]
+                state["labels"].append({"name": "stage:handoff"})
+                state["comments"] = [{
+                    "id": 1, "user": {"login": "maintainer"}, "author_association": "OWNER",
+                    "body": "<!-- crust-factory-checkpoint:v1 issue=1001 stage=score slug=issue-1001 wi=WI-1001 -->",
+                }]
+                state_path.write_text(json.dumps(state))
+                (self.directory / "mode").write_text(mode)
+                rejected = self.controller(timeout=60)
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn(expected_error, rejected.stderr)
+                after_head = subprocess.check_output(
+                    ["git", "--git-dir", str(self.remote), "rev-parse", branch], text=True, timeout=30).strip()
+                self.assertEqual(after_head, before_head)
+                state = json.loads(state_path.read_text())
+                self.assertFalse(state["closed"])
+                self.assertEqual(state["prs"], [])
 
 
 def load_tests(loader, tests, pattern):

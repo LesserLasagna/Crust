@@ -192,11 +192,13 @@ class Delivery:
         work = self.c.checkout / self.work
         if not work.is_file() or work.is_symlink():
             raise ValueError("delivery requires the assigned work-item file")
-        slug_pattern = re.compile(rf"WI-[0-9]+-{re.escape(self.c.state['slug'])}\.md")
-        matches = [path for path in (self.c.checkout / "factory/work-items").glob(f"WI-*-{self.c.state['slug']}.md")
-                   if slug_pattern.fullmatch(path.name)]
+        work_items_dir = self.c.checkout / "factory/work-items"
+        matches = list(work_items_dir.glob(f"WI-*-{self.c.state['slug']}.md"))
         if matches != [work]:
             raise ValueError("delivery requires exactly one work-item file for this slug")
+        id_matches = list(work_items_dir.glob(f"{self.c.state['work_item']}-*.md"))
+        if id_matches != [work]:
+            raise ValueError("delivery requires a unique work-item identifier")
         body = work.read_text()
         exact_work_item(body, self.c.issue_number, self.c.state["branch"])
         statuses = re.findall(r"^- \*\*Status\*\*: `([^`]+)`$", body, re.M)
