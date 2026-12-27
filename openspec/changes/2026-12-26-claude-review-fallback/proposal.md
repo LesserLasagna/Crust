@@ -6,7 +6,7 @@ When `Factory-AI/droid-action` in `.github/workflows/droid-review.yml` reaches i
 
 ## Proposed Change
 
-- Add an automatic **Claude Code** review fallback to `.github/workflows/droid-review.yml` backed by a self-contained, offline-tested helper (`scripts/claude-review` + `scripts/tests/test_claude_review.py`).
+- Add an automatic **Claude Code** review fallback to `.github/workflows/droid-review.yml` backed by a self-contained, offline-tested helper (`scripts/claude-review` + `scripts/tests/test_factory_claude_review.py`).
 - When `Run Droid Auto Review` fails (or `FACTORY_API_KEY` is unset) and `ANTHROPIC_API_KEY` is configured, `.github/workflows/droid-review.yml` runs `scripts/claude-review` in read-only mode across **Standards** (`AGENTS.md`, `docs/code-review.md`) and **Spec** (`openspec/`) axes on the PR diff and posts a structured review summary comment on the PR.
 - If `ANTHROPIC_API_KEY` is not configured, emit a clear `::notice::` explaining the fallback was skipped and fail the job if Droid failed (never treating a skipped/failed review as an approval).
 - Preserve the existing `pull_request` + `persist-credentials: false` trust boundary and trusted-base script execution pattern.
