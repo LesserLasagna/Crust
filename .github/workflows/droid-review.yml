@@ -37,14 +37,24 @@ jobs:
           else
             echo "::notice::FACTORY_API_KEY is not set; skipping Droid review."
           fi
+      - name: Check for the Anthropic API key
+        id: anthropic_key
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -n "$ANTHROPIC_API_KEY" ]; then
+            echo "present=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "::notice::ANTHROPIC_API_KEY is not set; automated Claude Code fallback is disabled."
+          fi
       - name: Checkout repository
-        if: steps.key.outputs.present == 'true'
+        if: steps.key.outputs.present == 'true' || steps.anthropic_key.outputs.present == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           persist-credentials: false
       - name: Checkout trusted preflight scripts
-        if: steps.key.outputs.present == 'true'
+        if: steps.key.outputs.present == 'true' || steps.anthropic_key.outputs.present == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
@@ -87,7 +97,9 @@ jobs:
             python3 -I scripts/patch-droid-retarget .reports/droid-action
           fi
       - name: Run Droid Auto Review
+        id: droid
         if: steps.key.outputs.present == 'true'
+        continue-on-error: true
         uses: ./.reports/droid-action
         with:
           factory_api_key: ${{ secrets.FACTORY_API_KEY }}
@@ -97,3 +109,42 @@ jobs:
           automatic_security_review: true
           review_validator_max_turns: '100'
           allowed_bots: factory-droid
+      - name: Run Claude Code Review Fallback
+        id: claude
+        if: (steps.key.outputs.present != 'true' || steps.droid.outcome == 'failure') && steps.anthropic_key.outputs.present == 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          reason="usage_limit_or_unavailable"
+          if [ "${{ steps.key.outputs.present }}" != "true" ]; then
+            reason="missing_factory_api_key"
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE_SHA" "$HEAD_SHA"
+          if [ -x .reports/review-base/scripts/claude-review ]; then
+            script=".reports/review-base/scripts/claude-review"
+          else
+            expected="d4d107b99055baaae42d8eafa5ec491074b0ff0517faf29a460e379ffe017067"
+            actual="$(sha256sum scripts/claude-review | awk '{print $1}')"
+            if [ "$actual" != "$expected" ]; then
+              echo "::error::Refusing unverified PR-controlled claude-review during bootstrap"
+              exit 1
+            fi
+            script="scripts/claude-review"
+          fi
+          python3 -I "$script" \
+            --pr "$PR_NUMBER" \
+            --repo "${{ github.repository }}" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --trusted-root .reports/review-base \
+            --reason "$reason"
+      - name: Fail when Droid review failed without Claude fallback
+        if: steps.key.outputs.present == 'true' && steps.droid.outcome != 'success' && steps.claude.outcome != 'success'
+        run: |
+          echo "::notice::Droid Auto Review did not complete and Claude Code fallback did not succeed (check ANTHROPIC_API_KEY)."
+          exit 1
