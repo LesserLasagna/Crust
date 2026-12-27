@@ -7,6 +7,7 @@ Defines Crust's embedded loopback OpenAPI 3.1 HTTP/JSON server (`crust-api`) ena
 ## Surface Parity
 
 - Desktop GUI: embeds the `crust-api` server in `crust-app` so remote mutations drive `PaintAppState` identically to local input, trigger immediate repaints, and expose matching metadata (`About Crust`) and explicit on-demand update checking (`Check for Updates...`).
+- WebAssembly: browser builds run the equivalent document operations (including alpha-composited image placement, selection resizing, and aligned/outlined text rendering) locally in-browser via `PaintAppState` and `crust-core`; `api-only:` the loopback HTTP/JSON server (`127.0.0.1:0`, `session.json`, `/v1/*`) applies to native desktop builds only.
 - CLI/OpenAPI/MCP: `openapi/crust-api.yaml` defines the versioned HTTP/JSON contract (`/v1/meta`, `/v1/updates/check`, and document endpoints) consumed directly by `crust-cli` live mode and indirectly by `crust-mcp`.
 
 ## Requirements

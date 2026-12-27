@@ -7,6 +7,7 @@ Defines Crust's full-fledged Model Context Protocol server (`crust-mcp`) exposin
 ## Surface Parity
 
 - Desktop GUI: interoperates with live `crust-app` sessions through `crust-cli` and `crust-api` so MCP tool calls update the desktop canvas live, target headless PNG files via `--file`, or inspect version metadata and explicit update checks (`About Crust` / `Check for Updates...`).
+- WebAssembly: browser builds run the equivalent document operations (including alpha-composited image placement, selection resizing, and aligned/outlined text rendering) locally in-browser via `PaintAppState` and `crust-core`; `mcp-only:` the stdio JSON-RPC MCP server delegating to `crust-cli` applies to native desktop/CLI builds only.
 - CLI/OpenAPI/MCP: maps the full `crust-cli` operation set (`canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`, `version`, `update`) to typed MCP tools (`crust_get_meta`, `crust_check_updates`, and document tools) backed strictly by `crust-cli --json`.
 
 ## Requirements

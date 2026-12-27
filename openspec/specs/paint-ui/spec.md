@@ -248,9 +248,9 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 - THEN `Tool::Text` is active, the `Place Text` overlay shows a focused multi-line `Text:` field, `Font size:`, alignment, `Text color:`, outline width, and `Outline color:` controls, and the canvas stays clean
 
 #### Scenario: Typing updates the live preview only
-- GIVEN an open text entry at `origin`
+- GIVEN an open text entry at `origin` with its current `TextStyle`
 - WHEN text is typed or the font size changes
-- THEN `display_rgba()` equals the canvas with `draw_text(origin, text, primary_color, font_size)` applied while `canvas.is_dirty()` and `history.can_undo()` stay unchanged
+- THEN `display_rgba()` equals `copy_rgba_with_text_preview_styled` at `origin` using the draft's current `TextStyle` (matching `draw_text(origin, text, primary_color, font_size)` when at default style) while `canvas.is_dirty()` and `history.can_undo()` stay unchanged
 
 #### Scenario: Style controls and preview drag update the live preview only
 - GIVEN an open text entry at `origin`
