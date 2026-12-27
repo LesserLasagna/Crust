@@ -447,88 +447,6 @@ pub(crate) const PIXEL_GRID: egui::Color32 = egui::Color32::from_rgba_unmultipli
     0x80,
 );
 
-/// Returns the standard `1px` violet hairline stroke.
-#[cfg(test)]
-#[must_use]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) const fn hairline_stroke() -> egui::Stroke {
-    egui::Stroke {
-        width: HAIRLINE_WIDTH,
-        color: BORDER_VIOLET,
-    }
-}
-
-/// Returns a low-contrast `1px` structural border stroke for resting chrome elements.
-#[cfg(test)]
-#[must_use]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) const fn subtle_stroke() -> egui::Stroke {
-    egui::Stroke {
-        width: HAIRLINE_WIDTH,
-        color: BORDER_SUBTLE,
-    }
-}
-
-/// Returns the [`egui::Frame`] used for top/bottom ground chrome bars.
-#[cfg(test)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) fn ground_panel_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(GROUND)
-        .inner_margin(egui::Margin::symmetric(8, 4))
-        .shadow(egui::Shadow::NONE)
-}
-
-/// Returns the [`egui::Frame`] used for the left tool and palette sidebar.
-#[cfg(test)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) fn side_panel_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(PANEL)
-        .inner_margin(egui::Margin::same(8))
-        .shadow(egui::Shadow::NONE)
-}
-
-/// Returns the [`egui::Frame`] used for the central canvas surround viewport.
-#[cfg(test)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) fn viewport_panel_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(VIEWPORT)
-        .inner_margin(egui::Margin::same(8))
-        .shadow(egui::Shadow::NONE)
-}
-
-/// Returns the [`egui::Frame`] used for modal dialog windows (`PANEL`, `BORDER_VIOLET`, `8px`, no shadow).
-#[cfg(test)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) fn modal_frame() -> egui::Frame {
-    egui::Frame::new()
-        .fill(PANEL)
-        .stroke(hairline_stroke())
-        .corner_radius(egui::CornerRadius::same(RADIUS_MODAL))
-        .inner_margin(egui::Margin::same(16))
-        .shadow(egui::Shadow::NONE)
-}
-
 /// Builds [`egui::Visuals`] for the specified [`UiTheme`].
 #[must_use]
 #[expect(
@@ -612,17 +530,6 @@ pub(crate) fn visuals_for(theme: UiTheme) -> egui::Visuals {
     visuals
 }
 
-/// Builds the dark-only Factory UI (`forge` over `nocturne`) [`egui::Visuals`].
-#[cfg(test)]
-#[must_use]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) fn forge_visuals() -> egui::Visuals {
-    visuals_for(UiTheme::NocturneForge)
-}
-
 /// Applies hover fill and `accent_lavender` hover stroke for `theme` inside dropdown menus.
 #[expect(
     clippy::redundant_pub_crate,
@@ -646,48 +553,30 @@ pub(crate) fn menu_style_for(theme: UiTheme, style: &mut egui::Style) {
     style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(palette.radius_frame);
 }
 
-/// Applies Dawn × Signalis hover fill and `accent_lavender` hover stroke inside dropdown menus.
+/// Returns the font definitions applied by [`apply_theme`] (default `egui` fonts without `"Hack"` fallback).
+#[must_use]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) fn dawn_signalis_menu_style(style: &mut egui::Style) {
-    menu_style_for(UiTheme::DawnSignalis, style);
+pub(crate) fn theme_font_definitions() -> egui::FontDefinitions {
+    egui::FontDefinitions::default()
 }
 
-/// Applies Forge-over-Nocturne hover fill and `ACCENT_LAVENDER` hover stroke inside dropdown menus.
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) fn crust_menu_style(style: &mut egui::Style) {
-    menu_style_for(UiTheme::NocturneForge, style);
-}
-
-/// Applies `theme` to `ctx` with zero motion and default crisp `egui` fonts (no `"Hack"` fallback).
+/// Applies `theme` to `ctx` with zero motion and [`theme_font_definitions`] (no `"Hack"` fallback).
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
 pub(crate) fn apply_theme(ctx: &egui::Context, theme: UiTheme) {
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique(ACTIVE_THEME_KEY), theme));
-    ctx.set_fonts(egui::FontDefinitions::default());
+    ctx.set_fonts(theme_font_definitions());
     ctx.set_theme(egui::Theme::Dark);
     ctx.all_styles_mut(|style| {
         style.visuals = visuals_for(theme);
         style.animation_time = 0.0;
         style.scroll_animation = egui::style::ScrollAnimation::none();
     });
-}
-
-/// Applies the dark-only Factory UI (`forge` over `nocturne`) theme to `ctx` with zero motion.
-#[cfg(test)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) fn apply_forge_theme(ctx: &egui::Context) {
-    apply_theme(ctx, UiTheme::NocturneForge);
 }
 
 #[cfg(test)]
@@ -697,13 +586,14 @@ mod tests {
     use super::{
         ACCENT_CORAL, ACCENT_LAVENDER, BORDER_SUBTLE, BORDER_VIOLET, GROUND, HAIRLINE_WIDTH, PANEL,
         PIXEL_GRID, RADIUS_FRAME, RADIUS_MODAL, SPARK, STATUS_ERROR, STATUS_LIVE, STATUS_WAITING,
-        STEEL, SURFACE_HOVER, TEXT, TEXT_SECONDARY, VIEWPORT, apply_forge_theme, crust_menu_style,
-        forge_visuals, ground_panel_frame, hairline_stroke, modal_frame, side_panel_frame,
-        subtle_stroke, viewport_panel_frame,
+        STEEL, SURFACE_HOVER, TEXT, TEXT_SECONDARY, ThemePalette, VIEWPORT, apply_theme,
+        menu_style_for, theme_font_definitions, visuals_for,
     };
+    use crate::preferences::UiTheme;
 
     #[test]
     fn nocturne_forge_palette_tokens_match_spec() {
+        let nf = ThemePalette::nocturne_forge();
         assert_eq!(GROUND, egui::Color32::from_rgb(0x20, 0x25, 0x38));
         assert_eq!(PANEL, egui::Color32::from_rgb(0x29, 0x2f, 0x44));
         assert_eq!(VIEWPORT, egui::Color32::from_rgb(0x13, 0x17, 0x26));
@@ -712,7 +602,7 @@ mod tests {
         assert_eq!(BORDER_VIOLET, egui::Color32::from_rgb(0x91, 0x84, 0xd9));
         assert_eq!(BORDER_SUBTLE, egui::Color32::from_rgb(0x3a, 0x41, 0x5c));
         assert_eq!(
-            subtle_stroke(),
+            nf.subtle_stroke(),
             egui::Stroke::new(HAIRLINE_WIDTH, BORDER_SUBTLE)
         );
         assert_eq!(ACCENT_LAVENDER, egui::Color32::from_rgb(0xa7, 0xa1, 0xdb));
@@ -736,14 +626,15 @@ mod tests {
         assert_eq!(RADIUS_MODAL, 8);
         assert!((HAIRLINE_WIDTH - 1.0).abs() < f32::EPSILON);
         assert_eq!(
-            hairline_stroke(),
+            nf.hairline_stroke(),
             egui::Stroke::new(HAIRLINE_WIDTH, BORDER_VIOLET)
         );
     }
 
     #[test]
     fn forge_visuals_match_nocturne_tokens() {
-        let visuals = forge_visuals();
+        let nf = ThemePalette::nocturne_forge();
+        let visuals = visuals_for(UiTheme::NocturneForge);
         assert!(visuals.dark_mode);
         assert_eq!(visuals.panel_fill, GROUND);
         assert_eq!(visuals.window_fill, PANEL);
@@ -756,7 +647,7 @@ mod tests {
         assert_eq!(visuals.warn_fg_color, STATUS_WAITING);
         assert_eq!(visuals.error_fg_color, STATUS_ERROR);
 
-        assert_eq!(visuals.window_stroke, hairline_stroke());
+        assert_eq!(visuals.window_stroke, nf.hairline_stroke());
         assert_eq!(
             visuals.window_corner_radius,
             egui::CornerRadius::same(RADIUS_MODAL)
@@ -789,16 +680,17 @@ mod tests {
 
     #[test]
     fn panel_and_modal_frames_have_no_shadows_and_exact_radii() {
-        assert_eq!(ground_panel_frame().fill, GROUND);
-        assert_eq!(ground_panel_frame().shadow, egui::Shadow::NONE);
-        assert_eq!(side_panel_frame().fill, PANEL);
-        assert_eq!(side_panel_frame().shadow, egui::Shadow::NONE);
-        assert_eq!(viewport_panel_frame().fill, VIEWPORT);
-        assert_eq!(viewport_panel_frame().shadow, egui::Shadow::NONE);
+        let nf = ThemePalette::nocturne_forge();
+        assert_eq!(nf.ground_panel_frame().fill, GROUND);
+        assert_eq!(nf.ground_panel_frame().shadow, egui::Shadow::NONE);
+        assert_eq!(nf.side_panel_frame().fill, PANEL);
+        assert_eq!(nf.side_panel_frame().shadow, egui::Shadow::NONE);
+        assert_eq!(nf.viewport_panel_frame().fill, VIEWPORT);
+        assert_eq!(nf.viewport_panel_frame().shadow, egui::Shadow::NONE);
 
-        let modal = modal_frame();
+        let modal = nf.modal_frame();
         assert_eq!(modal.fill, PANEL);
-        assert_eq!(modal.stroke, hairline_stroke());
+        assert_eq!(modal.stroke, nf.hairline_stroke());
         assert_eq!(modal.corner_radius, egui::CornerRadius::same(RADIUS_MODAL));
         assert_eq!(modal.shadow, egui::Shadow::NONE);
     }
@@ -806,7 +698,7 @@ mod tests {
     #[test]
     fn apply_forge_theme_configures_context_without_animation() {
         let ctx = egui::Context::default();
-        apply_forge_theme(&ctx);
+        apply_theme(&ctx, UiTheme::NocturneForge);
 
         let style = ctx.global_style();
         assert!(style.visuals.dark_mode);
@@ -833,7 +725,7 @@ mod tests {
         assert_ne!(SURFACE_HOVER, GROUND);
         assert_ne!(SURFACE_HOVER, PANEL);
 
-        let visuals = forge_visuals();
+        let visuals = visuals_for(UiTheme::NocturneForge);
         assert_eq!(visuals.widgets.hovered.weak_bg_fill, SURFACE_HOVER);
         assert_eq!(visuals.widgets.hovered.bg_fill, SURFACE_HOVER);
         assert_eq!(visuals.widgets.hovered.bg_stroke.color, ACCENT_LAVENDER);
@@ -844,10 +736,10 @@ mod tests {
         assert_eq!(visuals.widgets.open.bg_stroke.color, ACCENT_LAVENDER);
 
         let mut menu_style = egui::Style {
-            visuals: forge_visuals(),
+            visuals: visuals_for(UiTheme::NocturneForge),
             ..Default::default()
         };
-        crust_menu_style(&mut menu_style);
+        menu_style_for(UiTheme::NocturneForge, &mut menu_style);
         assert_eq!(
             menu_style.visuals.widgets.hovered.weak_bg_fill,
             SURFACE_HOVER
@@ -937,8 +829,18 @@ mod tests {
 
     #[test]
     fn apply_theme_does_not_push_hack_font_fallback() {
-        let fonts = egui::FontDefinitions::default();
-        let proportional = fonts.families.get(&egui::FontFamily::Proportional).unwrap();
-        assert!(!proportional.iter().any(|name| name == "Hack"));
+        for theme in [UiTheme::DawnSignalis, UiTheme::NocturneForge] {
+            let ctx = egui::Context::default();
+            apply_theme(&ctx, theme);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.label("modified");
+            });
+            out.textures_delta.clear();
+            let fonts = theme_font_definitions();
+            let proportional = fonts.families.get(&egui::FontFamily::Proportional).unwrap();
+            assert!(!proportional.iter().any(|name| name == "Hack"));
+            let monospace = fonts.families.get(&egui::FontFamily::Monospace).unwrap();
+            assert!(!monospace.is_empty());
+        }
     }
 }

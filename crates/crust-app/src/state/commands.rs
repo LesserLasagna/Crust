@@ -463,17 +463,6 @@ pub(crate) fn menu_parts(command: OmniCommand) -> (&'static str, String, String)
     )
 }
 
-/// Returns the menu item text of `command` (empty when it is not in the table).
-#[cfg(test)]
-#[must_use]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) fn menu_text(command: OmniCommand) -> String {
-    command_entry(command).map_or_else(String::new, CommandEntry::menu_text)
-}
-
 /// Tools in the order the tool panel and the Omni Bar display them.
 #[expect(
     clippy::redundant_pub_crate,

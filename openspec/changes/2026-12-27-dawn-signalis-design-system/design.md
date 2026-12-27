@@ -16,8 +16,7 @@
 3. **Parameterized Bitmap Painter & `7×7` Chrome Glyph Kit**
    - `paint_bitmap_with(painter, bounds, rows, cell_points, primary, accent)` renders `'#'` in `primary` and `'*'` in `accent.unwrap_or(primary)` snapped to physical pixels; `paint_bitmap` wraps it with `BASE_CELL_POINTS` and `None`. `paint_brand_mark` reuses `paint_bitmap_with` for its spark center dot.
    - `ActionGlyph` expands with crisp `7×7` bitmaps: `ZoomIn`, `ZoomOut`, `ZoomFit`, `PixelGrid`, `ChevronDown`, `ChevronUp`, `OmniBar`, `ResetColors`, `Plus`, `Minus`, `Clean`, `Modified`, `RotateCw`, `RotateCcw`, `FlipH`, `FlipV`, `Crop`, and `Invert`.
-   - Raw Unicode glyphs in `chrome.rs` (`+`, `-`, `Timeline ▾`/`▴`, `◆`/`✔`) and `timeline.rs` (`▾`) are replaced by pixel-art `ActionGlyph` bitmaps while preserving existing AccessKit labels for screen readers and `egui_kittest`. The `"Hack"` font fallback in `theme.rs` is removed.
-   - `PaintAppState::status_bar_summary()` retains its textual format (`"◆ modified"` / `"✔ clean"`) so state unit tests and the summary contract remain intact; `chrome.rs` strips the leading glyph when painting and renders `ActionGlyph::Modified` / `ActionGlyph::Clean` beside the word.
+   - Raw Unicode glyphs in `chrome.rs` (`+`, `-`, `Timeline ▾`/`▴`, `◆`/`✔`) and `timeline.rs` (`▾`) are replaced by pixel-art `ActionGlyph` bitmaps. The status badge strips the leading Unicode glyph for both visual rendering and AccessKit labels (`"modified"` / `"clean"`), while zoom/timeline controls keep their existing accessible labels and `PaintAppState::status_bar_summary()` retains its text format (`"◆ modified"` / `"✔ clean"`). The `"Hack"` font fallback in `theme.rs` is removed.
 
 4. **Quiet Borderless Top Menu Bar & Right-Aligned Shortcut Hints**
    - Top menu triggers (`File`, `Edit`, `Image`, `View`, `Help`) render transparent and borderless at rest (`GROUND`, no resting stroke) and highlight with `surface_hover` + `accent_lavender` when hovered or open.

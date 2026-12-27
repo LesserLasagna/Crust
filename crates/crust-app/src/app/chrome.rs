@@ -158,6 +158,7 @@ fn compact_icon_button(ui: &mut egui::Ui, spec: CompactIconSpec<'_>) -> egui::Re
     resp.on_hover_text(spec.tooltip)
 }
 
+/// Renders a standard `24×22` pixel-icon action button with accessible label and tooltip.
 pub(super) fn compact_icon_action_button(
     ui: &mut egui::Ui,
     glyph: ActionGlyph,
@@ -218,12 +219,11 @@ pub(super) fn quiet_menu_button(
                     palette.accent_lavender,
                 ));
             }
-            let menu_style_fn: fn(&mut egui::Style) = match active_theme {
-                crate::preferences::UiTheme::DawnSignalis => theme::dawn_signalis_menu_style,
-                crate::preferences::UiTheme::NocturneForge => theme::crust_menu_style,
-            };
             egui::containers::menu::MenuButton::from_button(button)
-                .config(egui::containers::menu::MenuConfig::new().style(menu_style_fn))
+                .config(
+                    egui::containers::menu::MenuConfig::new()
+                        .style(move |s: &mut egui::Style| theme::menu_style_for(active_theme, s)),
+                )
                 .ui(ui, add_contents)
         })
         .inner;
@@ -982,7 +982,7 @@ impl PaintApp {
     fn render_status_bar_text(&self, ui: &mut egui::Ui, max_width: f32) {
         let palette = theme::active_palette(ui.ctx());
         let summary = self.state.status_bar_summary();
-        if let Some((facts, state_label)) = summary.rsplit_once(" · ") {
+        if let Some((facts, _)) = summary.rsplit_once(" · ") {
             let dirty = self.state.canvas.is_dirty();
             let (state_glyph, state_word, state_color) = if dirty {
                 (ActionGlyph::Modified, "modified", palette.status_waiting)
@@ -1045,9 +1045,8 @@ impl PaintApp {
                     word_galley,
                     state_color,
                 );
-                badge_resp.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Label, true, state_label)
-                });
+                badge_resp
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, state_word));
             });
         } else {
             ui.add(egui::Label::new(mono(summary, 11.5, palette.text)).truncate());

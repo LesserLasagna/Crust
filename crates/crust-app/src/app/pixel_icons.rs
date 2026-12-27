@@ -138,7 +138,7 @@ pub(super) const fn tool_bitmap(tool: Tool) -> [&'static str; 10] {
     not(test),
     expect(
         dead_code,
-        reason = "selection and transform glyphs are part of the canonical 7x7 kit ready for menu/toolbar slots"
+        reason = "full #209 7x7 chrome/action kit reserved for upcoming toolbar and contextual-options consumers (#210)"
     )
 )]
 pub(super) enum ActionGlyph {
@@ -166,34 +166,6 @@ pub(super) enum ActionGlyph {
     Crop,
     Invert,
 }
-
-/// All [`ActionGlyph`] variants in canonical order.
-#[cfg(test)]
-const ALL_ACTION_GLYPHS: [ActionGlyph; 23] = [
-    ActionGlyph::Undo,
-    ActionGlyph::Redo,
-    ActionGlyph::Swap,
-    ActionGlyph::Save,
-    ActionGlyph::Saved,
-    ActionGlyph::ZoomIn,
-    ActionGlyph::ZoomOut,
-    ActionGlyph::ZoomFit,
-    ActionGlyph::PixelGrid,
-    ActionGlyph::ChevronDown,
-    ActionGlyph::ChevronUp,
-    ActionGlyph::OmniBar,
-    ActionGlyph::ResetColors,
-    ActionGlyph::Plus,
-    ActionGlyph::Minus,
-    ActionGlyph::Clean,
-    ActionGlyph::Modified,
-    ActionGlyph::RotateCw,
-    ActionGlyph::RotateCcw,
-    ActionGlyph::FlipH,
-    ActionGlyph::FlipV,
-    ActionGlyph::Crop,
-    ActionGlyph::Invert,
-];
 
 /// Returns a 7x7 pixel bitmap (`'#'` = primary, `'*'` = accent, `'.'` = off) for compact controls.
 #[must_use]
@@ -355,10 +327,35 @@ mod tests {
     use eframe::egui;
 
     use super::{
-        ALL_ACTION_GLYPHS, ActionGlyph, action_bitmap, paint_bitmap, paint_bitmap_with,
-        paint_brand_mark, tool_bitmap,
+        ActionGlyph, action_bitmap, paint_bitmap, paint_bitmap_with, paint_brand_mark, tool_bitmap,
     };
     use crate::state::{tool_hotkey, tool_order};
+
+    const ALL_ACTION_GLYPHS: [ActionGlyph; 23] = [
+        ActionGlyph::Undo,
+        ActionGlyph::Redo,
+        ActionGlyph::Swap,
+        ActionGlyph::Save,
+        ActionGlyph::Saved,
+        ActionGlyph::ZoomIn,
+        ActionGlyph::ZoomOut,
+        ActionGlyph::ZoomFit,
+        ActionGlyph::PixelGrid,
+        ActionGlyph::ChevronDown,
+        ActionGlyph::ChevronUp,
+        ActionGlyph::OmniBar,
+        ActionGlyph::ResetColors,
+        ActionGlyph::Plus,
+        ActionGlyph::Minus,
+        ActionGlyph::Clean,
+        ActionGlyph::Modified,
+        ActionGlyph::RotateCw,
+        ActionGlyph::RotateCcw,
+        ActionGlyph::FlipH,
+        ActionGlyph::FlipV,
+        ActionGlyph::Crop,
+        ActionGlyph::Invert,
+    ];
 
     #[test]
     fn tool_bitmaps_and_hotkeys_are_distinct_and_uniform() {

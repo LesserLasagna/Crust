@@ -4,10 +4,14 @@ use crust_core::{ImageTransform, Tool};
 use eframe::egui::Key;
 
 use super::super::commands::{
-    COMMANDS, EXTRA_SHORTCUTS, OmniCommand, chord_command, global_chord_command, menu_text,
+    COMMANDS, EXTRA_SHORTCUTS, OmniCommand, chord_command, global_chord_command, menu_parts,
     omni_bar_menu_text, tool_hotkey, tool_order,
 };
 use super::super::{ShortcutCommand, tool_label};
+
+fn menu_text(command: OmniCommand) -> String {
+    menu_parts(command).2
+}
 
 fn command_label(command: OmniCommand) -> &'static str {
     COMMANDS

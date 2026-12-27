@@ -140,41 +140,63 @@ fn timeline_toggle_chip_uses_selected_fill_when_open() {
     assert_eq!(open_fill, palette.accent_coral);
 }
 
+fn run_events(
+    ctx: &egui::Context,
+    app: &mut PaintApp,
+    events: Vec<egui::Event>,
+) -> Vec<egui::Shape> {
+    fn push_shape(shape: &egui::Shape, out: &mut Vec<egui::Shape>) {
+        if let egui::Shape::Vec(nested) = shape {
+            for child in nested {
+                push_shape(child, out);
+            }
+        } else {
+            out.push(shape.clone());
+        }
+    }
+
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 768.0),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ui| app.render_ui(ui),
+    );
+    let mut shapes = Vec::new();
+    for clipped in &out.shapes {
+        push_shape(&clipped.shape, &mut shapes);
+    }
+    out.textures_delta.clear();
+    shapes
+}
+
 #[test]
-fn settings_theme_selector_previews_live_and_reverts_on_cancel() {
+fn resting_menu_triggers_are_borderless() {
     let ds = theme::ThemePalette::dawn_signalis();
-    let nf = theme::ThemePalette::nocturne_forge();
     let ctx = egui::Context::default();
     let mut app = PaintApp::new_with_ctx(&ctx);
-
-    let run = |app: &mut PaintApp| {
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1024.0, 768.0),
-                )),
-                ..Default::default()
-            },
-            |ui| app.render_ui(ui),
-        );
-        out.textures_delta.clear();
-        out.shapes
-    };
-
-    let initial_shapes = run(&mut app);
+    app.state
+        .set_preferences_storage(crate::state::PreferencesStorage::MemoryOnly);
+    // Isolate from any persisted developer/test preferences file on disk.
+    app.state
+        .apply_preferences(crate::preferences::UserPreferences::default());
+    let initial_shapes = run_events(&ctx, &mut app, vec![]);
     assert_eq!(ctx.global_style().visuals.panel_fill, ds.ground);
-    // Resting top menu triggers are transparent and borderless (no stroked resting button around "File").
+
     let file_rect = initial_shapes
         .iter()
-        .find_map(|c| match &c.shape {
+        .find_map(|s| match s {
             egui::Shape::Text(t) if t.galley.text() == "File" => {
                 Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
             }
             _ => None,
         })
         .expect("File menu label visible");
-    let has_resting_file_border = initial_shapes.iter().any(|c| match &c.shape {
+    let has_resting_file_border = initial_shapes.iter().any(|s| match s {
         egui::Shape::Rect(r) => {
             r.rect.contains(file_rect.center())
                 && r.rect.width() < 80.0
@@ -188,24 +210,113 @@ fn settings_theme_selector_previews_live_and_reverts_on_cancel() {
         !has_resting_file_border,
         "resting File menu trigger should be borderless"
     );
+}
 
-    // Live-switch preview via Settings draft, revert on cancel.
-    app.state.open_settings_modal();
-    if let crate::state::ActiveModal::Settings(draft) = &mut app.state.modal {
-        draft.theme = crate::preferences::UiTheme::NocturneForge;
-    }
-    let _ = run(&mut app);
-    assert_eq!(ctx.global_style().visuals.panel_fill, nf.ground);
-    assert_eq!(
-        ctx.global_style().visuals.window_corner_radius,
-        egui::CornerRadius::same(nf.radius_modal)
+#[test]
+fn settings_theme_selector_previews_live_reverts_and_saves() {
+    let ds = theme::ThemePalette::dawn_signalis();
+    let nf = theme::ThemePalette::nocturne_forge();
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new_with_ctx(&ctx);
+    app.state
+        .set_preferences_storage(crate::state::PreferencesStorage::MemoryOnly);
+    // Isolate from any persisted developer/test preferences file on disk.
+    app.state
+        .apply_preferences(crate::preferences::UserPreferences::default());
+
+    let preview_nocturne = |app: &mut PaintApp| {
+        app.state.open_settings_modal();
+        if let crate::state::ActiveModal::Settings(draft) = &mut app.state.modal {
+            draft.theme = crate::preferences::UiTheme::NocturneForge;
+        }
+        let shapes = run_events(&ctx, app, vec![]);
+        assert_eq!(ctx.global_style().visuals.panel_fill, nf.ground);
+        assert_eq!(
+            ctx.global_style().visuals.window_corner_radius,
+            egui::CornerRadius::same(nf.radius_modal)
+        );
+        shapes
+    };
+
+    // Escape reverts live preview to DawnSignalis.
+    let _ = preview_nocturne(&mut app);
+    let _ = run_events(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
     );
-    app.state.close_modal();
-    let _ = run(&mut app);
+    let _ = run_events(&ctx, &mut app, vec![]);
+    assert_eq!(app.state.modal, crate::state::ActiveModal::None);
+    assert_eq!(
+        app.state.preferences.theme,
+        crate::preferences::UiTheme::DawnSignalis
+    );
+    assert_eq!(ctx.global_style().visuals.panel_fill, ds.ground);
+
+    // Cancel button click reverts live preview to DawnSignalis.
+    let modal_shapes = preview_nocturne(&mut app);
+    let cancel_pos = modal_shapes
+        .iter()
+        .find_map(|s| match s {
+            egui::Shape::Text(t) if t.galley.text() == "Cancel" => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center())
+            }
+            _ => None,
+        })
+        .expect("Cancel button visible in Settings modal");
+    let _ = run_events(
+        &ctx,
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(cancel_pos),
+            egui::Event::PointerButton {
+                pos: cancel_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = run_events(
+        &ctx,
+        &mut app,
+        vec![egui::Event::PointerButton {
+            pos: cancel_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let _ = run_events(&ctx, &mut app, vec![]);
+    assert_eq!(app.state.modal, crate::state::ActiveModal::None);
+    assert_eq!(
+        app.state.preferences.theme,
+        crate::preferences::UiTheme::DawnSignalis
+    );
     assert_eq!(ctx.global_style().visuals.panel_fill, ds.ground);
     assert_eq!(
         ctx.global_style().visuals.window_corner_radius,
         egui::CornerRadius::ZERO
+    );
+
+    // Save commits NocturneForge and keeps it applied after close.
+    let _ = preview_nocturne(&mut app);
+    app.state.confirm_settings();
+    let _ = run_events(&ctx, &mut app, vec![]);
+    assert_eq!(
+        app.state.preferences.theme,
+        crate::preferences::UiTheme::NocturneForge
+    );
+    assert_eq!(ctx.global_style().visuals.panel_fill, nf.ground);
+    assert_eq!(
+        ctx.global_style().visuals.window_corner_radius,
+        egui::CornerRadius::same(nf.radius_modal)
     );
 }
 

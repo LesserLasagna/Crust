@@ -140,8 +140,7 @@ pub struct PaintApp {
     texture: Option<egui::TextureHandle>,
     /// Error recorded when the active canvas exceeds GPU texture upload bounds.
     texture_error: Option<String>,
-    checker_texture: Option<egui::TextureHandle>,
-    checker_theme: Option<UiTheme>,
+    checker_texture: Option<(UiTheme, egui::TextureHandle)>,
     /// Snapshot thumbnails of the miniature history timeline.
     timeline_thumbs: timeline::TimelineThumbs,
     last_title: String,
@@ -186,7 +185,6 @@ impl PaintApp {
             texture: None,
             texture_error: None,
             checker_texture: None,
-            checker_theme: None,
             timeline_thumbs: timeline::TimelineThumbs::default(),
             last_title,
             applied_theme,
@@ -913,7 +911,8 @@ impl PaintApp {
 
     fn checker_texture(&mut self, ctx: &egui::Context) -> &egui::TextureHandle {
         let active = theme::active_theme(ctx);
-        if self.checker_theme != Some(active) {
+        let stale = !matches!(&self.checker_texture, Some((t, _)) if *t == active);
+        if stale {
             let p = theme::palette_for(active);
             let a = p.ground;
             let b = p.panel;
@@ -938,17 +937,21 @@ impl PaintApp {
                     0xff,
                 ],
             );
-            self.checker_texture =
-                Some(ctx.load_texture("crust_checker", img, egui::TextureOptions::NEAREST_REPEAT));
-            self.checker_theme = Some(active);
+            let handle =
+                ctx.load_texture("crust_checker", img, egui::TextureOptions::NEAREST_REPEAT);
+            self.checker_texture = Some((active, handle));
         }
-        self.checker_texture.get_or_insert_with(|| {
+        let (_, handle) = self.checker_texture.get_or_insert_with(|| {
             let p = theme::palette_for(active);
             let a = p.ground;
             let img =
                 egui::ColorImage::from_rgba_unmultiplied([1, 1], &[a.r(), a.g(), a.b(), 0xff]);
-            ctx.load_texture("crust_checker", img, egui::TextureOptions::NEAREST_REPEAT)
-        })
+            (
+                active,
+                ctx.load_texture("crust_checker", img, egui::TextureOptions::NEAREST_REPEAT),
+            )
+        });
+        handle
     }
 
     /// Paints one axis-aligned outline edge clipped to `visible` before generating dashes.
