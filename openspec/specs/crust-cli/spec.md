@@ -4,6 +4,14 @@
 
 Defines Crust's full-featured CLI (`crust-cli`) providing complete scriptable parity across canvas, drawing, selection, transform, history, view, state, and OpenAPI operations.
 
+## Surface Parity
+
+- Desktop GUI: mirrors every canvas, drawing, selection, transform, history, view, version/metadata (`About Crust`), and explicit on-demand update check (`Check for Updates...`) capability of `crust-app` via either the live `crust-api` loopback server or offline `crust-core` headless execution.
+- CLI/OpenAPI/MCP: exposes the `canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`, `version`, `update`, and `openapi` command tree directly and backs all `crust-mcp` tool execution.
+- WebAssembly: `cli-only:` live session discovery and its trust checks apply to native `crust-cli` / `crust-mcp` only; browser builds publish no `session.json` and run no CLI.
+
+## Requirements
+
 ### Requirement: Canvas Image Placement Subcommand
 `crust-cli` SHALL expose `canvas place --path <file.png> [--at <x,y>] [--commit]` in both live HTTP session mode (`POST /v1/canvas/place`) and `--file <target.png>` headless mode, validating PNG bounds/budget via `Canvas::load_png`, auto-expanding the canvas if larger, and alpha-compositing the placed image at `--at` (default `0,0`).
 
@@ -27,14 +35,6 @@ Defines Crust's full-featured CLI (`crust-cli`) providing complete scriptable pa
 - GIVEN a target canvas (`--file` or live session) and multi-line text
 - WHEN `crust-cli draw text --x 40 --y 20 --text $'TOP\nBOTTOM' --align center --outline-width 2 --outline-color '#000000' --json` runs
 - THEN headless mode renders via `draw_text_styled`, live mode sends `align`, `outline_width`, and `outline_color` to `POST /v1/draw/text`, and invalid `--align` or `--outline-width 9` exits with code `2`
-
-## Surface Parity
-
-- Desktop GUI: mirrors every canvas, drawing, selection, transform, history, view, version/metadata (`About Crust`), and explicit on-demand update check (`Check for Updates...`) capability of `crust-app` via either the live `crust-api` loopback server or offline `crust-core` headless execution.
-- CLI/OpenAPI/MCP: exposes the `canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`, `version`, `update`, and `openapi` command tree directly and backs all `crust-mcp` tool execution.
-- WebAssembly: `cli-only:` live session discovery and its trust checks apply to native `crust-cli` / `crust-mcp` only; browser builds publish no `session.json` and run no CLI.
-
-## Requirements
 
 ### Requirement: Full-Coverage CLI Command Tree and JSON Output
 `crust-cli` SHALL expose `health`, `state`, `canvas`, `draw`, `select`, `transform`, `history`, `view`, and `openapi` subcommands providing full feature parity with `crust-app`, supporting `--json` structured output and deterministic exit codes (`0` ok, `1` runtime/API error, `2` usage/validation error).

@@ -4,6 +4,13 @@
 
 Defines Crust's embedded loopback OpenAPI 3.1 HTTP/JSON server (`crust-api`) enabling live desktop session inspection and deterministic remote control.
 
+## Surface Parity
+
+- Desktop GUI: embeds the `crust-api` server in `crust-app` so remote mutations drive `PaintAppState` identically to local input, trigger immediate repaints, and expose matching metadata (`About Crust`) and explicit on-demand update checking (`Check for Updates...`).
+- CLI/OpenAPI/MCP: `openapi/crust-api.yaml` defines the versioned HTTP/JSON contract (`/v1/meta`, `/v1/updates/check`, and document endpoints) consumed directly by `crust-cli` live mode and indirectly by `crust-mcp`.
+
+## Requirements
+
 ### Requirement: Canvas Image Placement Endpoint
 `crust-api` SHALL expose `POST /v1/canvas/place` in `openapi/crust-api.yaml` and `crates/crust-app/src/api/` accepting `{ "path": "<file.png>", "at": { "x": 0, "y": 0 }, "commit": false }`, decoding and validating the PNG via `Canvas::load_png` and `MAX_CANVAS_RGBA_BYTES`, placing an alpha-composited floating selection (or committing immediately when `commit` is `true`), and returning structured HTTP error codes (`400`/`404`/`413`/`422`) without mutating state on failure.
 
@@ -27,13 +34,6 @@ Defines Crust's embedded loopback OpenAPI 3.1 HTTP/JSON server (`crust-api`) ena
 - GIVEN an authenticated `crust-api` session
 - WHEN `POST /v1/draw/text` is called with `align: "center"`, `outline_width: 2`, and `outline_color` vs an invalid `align` or `outline_width: 9`
 - THEN valid requests rasterize via `draw_text_styled` with a single `"Place text"` history entry, and invalid requests return `400`/`422` without mutating canvas or history
-
-## Surface Parity
-
-- Desktop GUI: embeds the `crust-api` server in `crust-app` so remote mutations drive `PaintAppState` identically to local input, trigger immediate repaints, and expose matching metadata (`About Crust`) and explicit on-demand update checking (`Check for Updates...`).
-- CLI/OpenAPI/MCP: `openapi/crust-api.yaml` defines the versioned HTTP/JSON contract (`/v1/meta`, `/v1/updates/check`, and document endpoints) consumed directly by `crust-cli` live mode and indirectly by `crust-mcp`.
-
-## Requirements
 
 ### Requirement: Loopback OpenAPI Server and Session Discovery
 `crust-app` SHALL bind an ephemeral loopback HTTP/JSON server on `127.0.0.1:0`, write `$XDG_RUNTIME_DIR/crust/session.json` (or `/tmp/crust-runtime-<uid>/crust/session.json` on Linux when `XDG_RUNTIME_DIR` is unset, mode `0600`) with `url`, `token`, and `pid`, remove it on clean shutdown, require `Authorization: Bearer <token>` on `/v1/*` routes, and serve `GET /openapi.yaml` and `GET /v1/health`.

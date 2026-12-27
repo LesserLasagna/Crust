@@ -4,6 +4,20 @@
 
 Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools, non-mutating shape preview helpers, and bounded undo/redo history in `crust-core`.
 
+## Cross-Spec Impact
+
+- `paint-ui` consumes `crust_core::version::format_window_title` for native desktop window titles and browser `document.title` updates.
+- `paint-ui` consumes the `History` timeline metadata, `jump_to`, `Canvas::thumbnail`, and `Canvas::diff_bounds` for its miniature history timeline and undo/redo highlight.
+- `release-observability`, `crust-cli`, `crust-api`, and `crust-mcp` continue consuming `crust_core::version::release_version()` unchanged so all shipped surfaces agree on one canonical version string.
+
+## Surface Parity
+
+- Desktop GUI: `crust-app` renders and mutates `Canvas` directly on native desktop, including `ResizeMode` (`Crop`, `Stretch`), `Canvas::resize_stretch`, and versioned native window titles (`crust_core::version::format_window_title`).
+- WebAssembly: `crust-app` compiled for `wasm32-unknown-unknown` runs the exact same `crust-core` `Canvas`, `ResizeMode`, `History`, raster logic, and versioned browser `document.title` formatting 100% client-side.
+- CLI/OpenAPI/MCP: `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` expose the same `Canvas` operations, `crop`/`stretch` resize semantics (`crust-cli canvas resize`, `POST /v1/canvas/resize`, `crust-mcp canvas_resize`), and canonical `crust_core::version::release_version()` reporting unchanged.
+
+## Requirements
+
 ### Requirement: Alpha-Composited Image Placement and Preview
 `Canvas` SHALL provide `composite_region` and `copy_rgba_with_composite_preview` to composite a `SelectionBuffer` at a target `Point` using Porter-Duff `source-over` alpha blending with bounds clipping, preserving underlying pixels where source alpha is `0`, blending semi-transparent pixels accurately, marking `dirty` on `composite_region` when in-bounds pixels are written, and leaving `self` and `self.is_dirty()` untouched during `copy_rgba_with_composite_preview`.
 
@@ -32,20 +46,6 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - GIVEN a canvas and multi-line text `"HI\nWORLD"` with `TextAlign::Center` (or `Right`), `outline_width: 2`, `outline_color: Color::BLACK`, and `color: Color::WHITE`
 - WHEN `copy_rgba_with_text_preview_styled` and `draw_text_styled` run
 - THEN the preview buffer equals the committed canvas pixels, `"HI"` is centered (or right-aligned) relative to `"WORLD"`, outline pixels surround glyph blocks in black, foreground pixels remain white, and preview leaves `is_dirty()` `false`
-
-## Cross-Spec Impact
-
-- `paint-ui` consumes `crust_core::version::format_window_title` for native desktop window titles and browser `document.title` updates.
-- `paint-ui` consumes the `History` timeline metadata, `jump_to`, `Canvas::thumbnail`, and `Canvas::diff_bounds` for its miniature history timeline and undo/redo highlight.
-- `release-observability`, `crust-cli`, `crust-api`, and `crust-mcp` continue consuming `crust_core::version::release_version()` unchanged so all shipped surfaces agree on one canonical version string.
-
-## Surface Parity
-
-- Desktop GUI: `crust-app` renders and mutates `Canvas` directly on native desktop, including `ResizeMode` (`Crop`, `Stretch`), `Canvas::resize_stretch`, and versioned native window titles (`crust_core::version::format_window_title`).
-- WebAssembly: `crust-app` compiled for `wasm32-unknown-unknown` runs the exact same `crust-core` `Canvas`, `ResizeMode`, `History`, raster logic, and versioned browser `document.title` formatting 100% client-side.
-- CLI/OpenAPI/MCP: `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` expose the same `Canvas` operations, `crop`/`stretch` resize semantics (`crust-cli canvas resize`, `POST /v1/canvas/resize`, `crust-mcp canvas_resize`), and canonical `crust_core::version::release_version()` reporting unchanged.
-
-## Requirements
 
 ### Requirement: Color Representation and Classic 16-Color Palette
 `crust-core` SHALL provide an RGBA8 `Color` type with named standard constants, `[u8; 4]` byte conversions, canonical uppercase hex helpers (`from_hex_rgb`, `from_hex_rgba`, `to_hex_rgb`, `to_hex_rgba`), and a `PALETTE_16` constant containing 16 classic Paint colors.

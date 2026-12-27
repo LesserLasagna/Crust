@@ -4,6 +4,13 @@
 
 Defines Crust's full-fledged Model Context Protocol server (`crust-mcp`) exposing tools, resources, and prompts over stdio while delegating execution cleanly through `crust-cli`.
 
+## Surface Parity
+
+- Desktop GUI: interoperates with live `crust-app` sessions through `crust-cli` and `crust-api` so MCP tool calls update the desktop canvas live, target headless PNG files via `--file`, or inspect version metadata and explicit update checks (`About Crust` / `Check for Updates...`).
+- CLI/OpenAPI/MCP: maps the full `crust-cli` operation set (`canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`, `version`, `update`) to typed MCP tools (`crust_get_meta`, `crust_check_updates`, and document tools) backed strictly by `crust-cli --json`.
+
+## Requirements
+
 ### Requirement: Canvas Image Placement Tool
 `crust-mcp` SHALL register the `canvas_place` MCP tool accepting `path` (required string), optional `at` (`{ x, y }`), optional `commit` (boolean), and optional `file` (headless target PNG), delegating strictly via argv to `crust-cli canvas place --json` with bounded timeout and zero shell interpolation.
 
@@ -27,13 +34,6 @@ Defines Crust's full-fledged Model Context Protocol server (`crust-mcp`) exposin
 - GIVEN an initialized `crust-mcp` stdio session
 - WHEN `tools/call` invokes `draw_text` with `align`, `outline_width`, and `outline_color`
 - THEN `crust-mcp` spawns `crust-cli draw text` with `--align`, `--outline-width`, `--outline-color`, and `--json` and returns structured JSON tool content (or `isError: true` on validation failure)
-
-## Surface Parity
-
-- Desktop GUI: interoperates with live `crust-app` sessions through `crust-cli` and `crust-api` so MCP tool calls update the desktop canvas live, target headless PNG files via `--file`, or inspect version metadata and explicit update checks (`About Crust` / `Check for Updates...`).
-- CLI/OpenAPI/MCP: maps the full `crust-cli` operation set (`canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`, `version`, `update`) to typed MCP tools (`crust_get_meta`, `crust_check_updates`, and document tools) backed strictly by `crust-cli --json`.
-
-## Requirements
 
 ### Requirement: MCP Stdio Protocol and CLI-Backed Tool Execution
 `crust-mcp` SHALL implement the JSON-RPC 2.0 MCP stdio protocol (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`) covering the full `crust-cli` operation set (`canvas`, `draw`, `select`, `transform`, `history`, `view`, `state`) and delegating every tool strictly to `crust-cli --json` via direct argv spawning with bounded timeouts and zero shell interpolation.
