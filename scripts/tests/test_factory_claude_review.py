@@ -112,6 +112,8 @@ class ClaudeReviewTests(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-test"}, clear=False),
             mock.patch.object(mod, "fetch_pr_meta", return_value=("feat: test", "other999")),
+            mock.patch.object(mod, "fetch_pr_diff") as mock_diff,
+            mock.patch.object(mod, "request_claude_review") as mock_req,
         ):
             rc = mod.main([
                 "--pr", "219",
@@ -120,6 +122,8 @@ class ClaudeReviewTests(unittest.TestCase):
                 "--trusted-root", str(REPO_ROOT),
             ])
             self.assertEqual(rc, 1)
+            mock_diff.assert_not_called()
+            mock_req.assert_not_called()
 
         posted = {}
         with (
