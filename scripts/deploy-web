@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Verify and deploy Crust's WebAssembly bundle to Cloudflare Workers Static Assets
-# (`staging` -> `https://crust.lesserlasagna.com`, `prod` -> `https://crust.run`)
+# (`staging` -> `https://staging.crust.run`, `prod` -> `https://crust.run`)
 # using the official `cf` CLI.
 #
 # Usage:

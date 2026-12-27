@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines Crust's release observability: the release health dashboard kept as code (crash-free sessions, error count, and operation success rate per release), the operation transaction status it relies on, the shared `crust_core::version::release_version()` contract across Desktop GUI, WebAssembly `version.json`, CLI, and MCP, the fan-out/fan-in 2-output release pipeline with headless Playwright E2E smoke verification, staged continuous deployment (`https://crust.lesserlasagna.com` staging with live Playwright E2E test-plan gate promoting to `https://crust.run`), automated GitHub Wiki publishing, and release notifications/Sentry markers.
+Defines Crust's release observability: the release health dashboard kept as code (crash-free sessions, error count, and operation success rate per release), the operation transaction status it relies on, the shared `crust_core::version::release_version()` contract across Desktop GUI, WebAssembly `version.json`, CLI, and MCP, the fan-out/fan-in 2-output release pipeline with headless Playwright E2E smoke verification, staged continuous deployment (`https://staging.crust.run` staging with live Playwright E2E test-plan gate promoting to `https://crust.run`), automated GitHub Wiki publishing, and release notifications/Sentry markers.
 
 ## Cross-Spec Impact
 
@@ -13,7 +13,7 @@ Defines Crust's release observability: the release health dashboard kept as code
 ## Surface Parity
 
 - Desktop GUI: `crust` consumes `crust_core::version::release_version()` for `-V`/`--version`, initial and live native window titles (`<document>[*] - Crust v<version>`), `Help -> About Crust`, and Sentry telemetry (`crust@<version>`), preserving local document privacy.
-- WebAssembly: `scripts/build-wasm` stamps `version.json` (`tag`, `version`, `sha`) and the HTML-escaped `<title>Untitled - Crust v<version></title>` into `index.html` alongside `web/_headers`, `boot.js`, `crust_app.js`, and `crust_app_bg.wasm`; `web.rs` keeps `document.title` synchronized at startup and on live edits; `scripts/e2e-wasm-smoke.mjs` runs both on loopback against `/reports/wasm-dist` (in the optional `profiles: [e2e]` Playwright sidecar and `build-wasm`) and live against staging `https://crust.lesserlasagna.com` (`--url`) to verify edge TLS/security headers, zero console/page errors, visible `#crust-canvas`, `document.title` matching `/version.json`, interactive canvas/history/shortcut flows, zero cookies, and zero non-origin requests; `scripts/deploy-web` supports `--env staging|prod` (`crust-web-staging` -> `https://crust.lesserlasagna.com`, `crust-web` -> `https://crust.run`) and verifies live `/version.json` tag match.
+- WebAssembly: `scripts/build-wasm` stamps `version.json` (`tag`, `version`, `sha`) and the HTML-escaped `<title>Untitled - Crust v<version></title>` into `index.html` alongside `web/_headers`, `boot.js`, `crust_app.js`, and `crust_app_bg.wasm`; `web.rs` keeps `document.title` synchronized at startup and on live edits; `scripts/e2e-wasm-smoke.mjs` runs both on loopback against `/reports/wasm-dist` (in the optional `profiles: [e2e]` Playwright sidecar and `build-wasm`) and live against staging `https://staging.crust.run` (`--url`) to verify edge TLS/security headers, zero console/page errors, visible `#crust-canvas`, `document.title` matching `/version.json`, interactive canvas/history/shortcut flows, zero cookies, and zero non-origin requests; `scripts/deploy-web` supports `--env staging|prod` (`crust-web-staging` -> `https://staging.crust.run`, `crust-web` -> `https://crust.run`) and verifies live `/version.json` tag match.
 - CLI/OpenAPI/MCP: `crust-cli` (`-V`/`--version`, `version --json`) and `crust-mcp` (`-V`/`--version`, MCP `initialize` `serverInfo.version`) consume the same `crust_core::version::release_version()`, are packaged and version-asserted alongside `crust` in `crust-linux-x86_64.tar.gz`, and preserve existing `GET /v1/meta` OpenAPI contract compatibility.
 
 ## Requirements
@@ -94,7 +94,7 @@ Pushing to `main` SHALL run `.github/workflows/release.yml` as a fan-out/fan-in 
 - THEN `crust` (`-V`/`--version`, UI, Sentry `crust@<version>`), `crust-cli` (`-V`/`--version`, `version --json`), `crust-mcp` (`-V`/`--version`, MCP `initialize` `serverInfo`), and `version.json` all derive from the same release tag/version contract, while `rust-devcontainer` remains single-image with optional `profiles: [e2e]` Playwright sidecar in `.devcontainer/compose.yaml` mounting `/reports/wasm-dist` read-only
 
 ### Requirement: Continuous Deployment of WebAssembly Build to Cloudflare
-Publishing a release SHALL run `.github/workflows/deploy-web.yml` in three stages: `deploy-staging` (`crust-web-staging`, `https://crust.lesserlasagna.com`), `e2e-staging` (live Playwright test plan), and `deploy-prod` (`crust-web`, `https://crust.run`), pinning exact commit SHA and archive SHA-256 digest from staging to production, blocking production on staging failure, and exposing `workflow_dispatch` `target` (`promote|staging|prod`).
+Publishing a release SHALL run `.github/workflows/deploy-web.yml` in three stages: `deploy-staging` (`crust-web-staging`, `https://staging.crust.run`), `e2e-staging` (live Playwright test plan), and `deploy-prod` (`crust-web`, `https://crust.run`), pinning exact commit SHA and archive SHA-256 digest from staging to production, blocking production on staging failure, and exposing `workflow_dispatch` `target` (`promote|staging|prod`).
 
 #### Scenario: Staging deploys before live E2E test plan gates production promotion
 - GIVEN a published release containing `crust-web-wasm.tar.gz` and `SHA256SUMS` plus valid Cloudflare credentials
@@ -104,7 +104,7 @@ Publishing a release SHALL run `.github/workflows/deploy-web.yml` in three stage
 #### Scenario: Manual dispatch supports staging-only deploys and production rollback
 - GIVEN an operator dispatching `.github/workflows/deploy-web.yml`
 - WHEN `target=staging` or `target=prod` is selected
-- THEN `target=staging` deploys and tests only `https://crust.lesserlasagna.com` without modifying `crust.run`, `target=prod` requires an explicit non-blank release `tag` (verifying its exact commit SHA unless `allow_legacy_manifest=true`) for emergency rollback or cutover, `allow_legacy_manifest=true` is rejected outside `target=prod`, and unknown or wrongly cased `target` values fail closed
+- THEN `target=staging` deploys and tests only `https://staging.crust.run` without modifying `crust.run`, `target=prod` requires an explicit non-blank release `tag` (verifying its exact commit SHA unless `allow_legacy_manifest=true`) for emergency rollback or cutover, `allow_legacy_manifest=true` is rejected outside `target=prod`, and unknown or wrongly cased `target` values fail closed
 
 #### Scenario: Published release verifies checksums, deploys via cf, and passes smoke checks
 - GIVEN a published release containing `crust-web-wasm.tar.gz` and `SHA256SUMS` plus valid Cloudflare credentials
@@ -132,7 +132,7 @@ Publishing a release SHALL run `.github/workflows/deploy-web.yml` in three stage
 - THEN it verifies zero console/page errors, visible `#crust-canvas`, valid `/version.json`, and zero outbound non-loopback requests
 
 ### Requirement: Strict HTTPS and Zero-Knowledge Web Privacy
-`crust.run` and `crust.lesserlasagna.com` SHALL enforce HTTPS-only serving (`http://` -> `https://` `301`/`308`, HSTS, `upgrade-insecure-requests`), hardened `web/_headers` (`Content-Security-Policy` with `connect-src 'self'` and external `web/boot.js`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Permissions-Policy`), and strict zero-knowledge client-side isolation (no server storage bindings, third-party URLs, cookies, or `wasm32` telemetry).
+`crust.run` and `staging.crust.run` SHALL enforce HTTPS-only serving (`http://` -> `https://` `301`/`308`, HSTS, `upgrade-insecure-requests`), hardened `web/_headers` (`Content-Security-Policy` with `connect-src 'self'` and external `web/boot.js`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`, `Permissions-Policy`), and strict zero-knowledge client-side isolation (no server storage bindings, third-party URLs, cookies, or `wasm32` telemetry).
 
 #### Scenario: Deploy smoke verification enforces HTTPS redirect and security headers
 - GIVEN a deployed bundle at `https://crust.run` or an insecure `http://` `--smoke-url`
@@ -174,8 +174,8 @@ Publishing a release SHALL run `.github/workflows/deploy-web.yml` in three stage
 - THEN it serves the bundle strictly on `127.0.0.1`, verifies zero console/page errors, a visible non-zero `#crust-canvas`, `document.title` equal to `Untitled - Crust v<version>` matching `/version.json`, valid `/version.json`, and zero outbound non-loopback requests
 
 #### Scenario: Live Playwright E2E test plan validates edge headers, interactive canvas flows, and zero-knowledge isolation
-- GIVEN a live HTTPS staging deployment at `https://crust.lesserlasagna.com`
-- WHEN `scripts/e2e-wasm-smoke.mjs --url https://crust.lesserlasagna.com` runs with `EXPECTED_RELEASE_TAG`
+- GIVEN a live HTTPS staging deployment at `https://staging.crust.run`
+- WHEN `scripts/e2e-wasm-smoke.mjs --url https://staging.crust.run` runs with `EXPECTED_RELEASE_TAG`
 - THEN it verifies HTTP-to-HTTPS `301`/`308` redirect, hardened edge security headers, `application/wasm`, `#crust-canvas` mount, `/version.json` match, interactive stroke/undo/redo/shortcut title transitions, zero cookies, zero console/page errors, and zero outbound non-origin requests
 
 #### Scenario: Default devcontainer stack stays single-image without starting E2E
