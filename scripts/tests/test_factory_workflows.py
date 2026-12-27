@@ -103,6 +103,8 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                          {"opened", "edited", "reopened", "synchronize", "ready_for_review"})
         self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", body)
         self.assertIn("run: .reports/review-base/scripts/in-container just preflight", body)
+        self.assertIn("uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0", body)
+        self.assertIn("path_to_bun_executable: ${{ steps.bun.outputs.bun-path }}", body)
 
     def requires_non_mutating_readiness_and_sanitized_reports(self):
         body = job(self.text, "droid-pipeline")
