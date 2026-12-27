@@ -1,7 +1,7 @@
 # Tasks
 
 ## 1. Specification
-- [x] Author OpenSpec change `openspec/changes/2026-12-26-claude-review-fallback/` with `## Cross-Spec Impact` and `## Surface Parity`
+- [x] Author OpenSpec change `openspec/changes/archive/2026-12-26-claude-review-fallback/` with `## Cross-Spec Impact` and `## Surface Parity`
 - [x] Run `scripts/check-spec-first cross-specs`
 
 ## 2. TDD & Implementation

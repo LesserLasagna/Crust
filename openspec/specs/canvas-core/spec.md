@@ -4,6 +4,35 @@
 
 Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools, non-mutating shape preview helpers, and bounded undo/redo history in `crust-core`.
 
+### Requirement: Alpha-Composited Image Placement and Preview
+`Canvas` SHALL provide `composite_region` and `copy_rgba_with_composite_preview` to composite a `SelectionBuffer` at a target `Point` using Porter-Duff `source-over` alpha blending with bounds clipping, preserving underlying pixels where source alpha is `0`, blending semi-transparent pixels accurately, marking `dirty` on `composite_region` when in-bounds pixels are written, and leaving `self` and `self.is_dirty()` untouched during `copy_rgba_with_composite_preview`.
+
+#### Scenario: Composite transparent and semi-transparent patch over canvas
+- GIVEN a canvas with opaque painted pixels and a `SelectionBuffer` containing fully transparent (`alpha = 0`), semi-transparent (`0 < alpha < 255`), and opaque (`alpha = 255`) pixels
+- WHEN `composite_region(offset, &patch)` runs
+- THEN transparent patch pixels leave the underlying canvas pixels unchanged, opaque patch pixels replace them, semi-transparent pixels blend via Porter-Duff `source-over`, and `is_dirty()` becomes `true`
+
+#### Scenario: Composite preview is non-mutating and clips out-of-bounds offsets
+- GIVEN a clean canvas and a `SelectionBuffer` at a negative or partially out-of-bounds `Point`
+- WHEN `copy_rgba_with_composite_preview(&mut out, offset, &patch)` runs
+- THEN `out` contains the clipped Porter-Duff `source-over` preview while `self.as_rgba()` and `self.is_dirty()` remain unchanged
+
+### Requirement: Selection Buffer Nearest-Neighbor Resizing
+`SelectionBuffer` SHALL provide `resize_stretch(new_width, new_height)` using nearest-neighbor integer floor mapping (`src = dst * old / new`), validating `1..=MAX_PNG_DIMENSION` and `MAX_CANVAS_RGBA_BYTES` and returning a cloned buffer when dimensions are unchanged.
+
+#### Scenario: Resize selection buffer with nearest-neighbor resampling
+- GIVEN a `SelectionBuffer` with distinct RGBA8 pixels
+- WHEN `resize_stretch(new_w, new_h)` is called with valid target dimensions vs `0` or over-budget dimensions
+- THEN valid calls return a resized `SelectionBuffer` mapping each `(x, y)` to `(x * old_w / new_w, y * old_h / new_h)` (preserving alpha), while invalid dimensions return `CanvasError`
+
+### Requirement: Aligned and Outlined Multi-Line Text Rendering
+`crust-core` SHALL provide `TextAlign` (`Left`, `Center`, `Right`), `TextStyle` (`color`, `font_size`, `align`, `outline_width` clamped to `0..=8`, `outline_color`), `Canvas::draw_text_styled`, and `Canvas::copy_rgba_with_text_preview_styled`, rendering glyph outlines before foreground fills, aligning multi-line text to the widest line, and keeping preview non-mutating and pixel-identical to commit.
+
+#### Scenario: Multi-line alignment and outline render cleanly and preview matches commit
+- GIVEN a canvas and multi-line text `"HI\nWORLD"` with `TextAlign::Center` (or `Right`), `outline_width: 2`, `outline_color: Color::BLACK`, and `color: Color::WHITE`
+- WHEN `copy_rgba_with_text_preview_styled` and `draw_text_styled` run
+- THEN the preview buffer equals the committed canvas pixels, `"HI"` is centered (or right-aligned) relative to `"WORLD"`, outline pixels surround glyph blocks in black, foreground pixels remain white, and preview leaves `is_dirty()` `false`
+
 ## Cross-Spec Impact
 
 - `paint-ui` consumes `crust_core::version::format_window_title` for native desktop window titles and browser `document.title` updates.

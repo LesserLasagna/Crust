@@ -1,7 +1,7 @@
 # Tasks: Fix Edit -> Paste Menu Action on WebAssembly
 
 ## 1. Spec-First (`spec-architect`)
-- [x] Author `openspec/changes/2026-12-25-wasm-edit-paste/` (`proposal.md`, `design.md`, `tasks.md`, and delta `specs/paint-ui/spec.md` modifying `WebAssembly Browser Clipboard Image Copy and Paste`).
+- [x] Author `openspec/changes/archive/2026-12-25-wasm-edit-paste/` (`proposal.md`, `design.md`, `tasks.md`, and delta `specs/paint-ui/spec.md` modifying `WebAssembly Browser Clipboard Image Copy and Paste`).
 - [x] Validate with `scripts/check-spec-first cross-specs`.
 
 ## 2. Core + CLI + OpenAPI + MCP Parity TDD (`core-cli-mcp`)

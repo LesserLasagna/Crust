@@ -1,7 +1,7 @@
 # Tasks: Import / Place Image onto Existing Canvas
 
 ## 1. Spec-First (`spec-architect`)
-- [x] Author `openspec/changes/2026-12-25-import-place-image/` (`proposal.md`, `design.md`, `tasks.md`, and delta `specs/`).
+- [x] Author `openspec/changes/archive/2026-12-25-import-place-image/` (`proposal.md`, `design.md`, `tasks.md`, and delta `specs/`).
 - [x] Validate with `scripts/openspec validate --all --strict --no-interactive` and `scripts/check-spec-first cross-specs`.
 
 ## 2. Core + CLI + OpenAPI + MCP TDD (`core-cli-mcp`)
