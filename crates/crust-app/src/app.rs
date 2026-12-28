@@ -1,6 +1,5 @@
 //! Thin `eframe::App` declarative view rendering [`PaintAppState`].
 
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
 
 use crust_core::{Color, ImageTransform, ResizeMode};
@@ -16,7 +15,6 @@ use crate::state::{
     chord_command, global_chord_command, menu_parts, omni_bar_menu_parts,
 };
 use crate::theme;
-#[cfg(not(target_arch = "wasm32"))]
 use crate::updates::UpdateCheckState;
 #[cfg(target_arch = "wasm32")]
 use crate::web_clipboard::{WebClipboardBridge, WebClipboardEvent};
@@ -151,9 +149,16 @@ pub struct PaintApp {
     text_overlay_entry_id: Option<u64>,
     /// Measured screen rectangle of the `Place Text` overlay window from the latest frame.
     text_overlay_rect: Option<egui::Rect>,
-    /// Receiver for explicit desktop `Help -> Check for Updates...` worker results.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Receiver for desktop or `wasm32` update-check worker results.
     update_rx: Option<mpsc::Receiver<UpdateCheckState>>,
+    /// Whether a startup background update check should open the modal on completion.
+    pending_update_notify: bool,
+    /// Receiver for desktop verified self-update installation results.
+    #[cfg(not(target_arch = "wasm32"))]
+    self_update_rx: Option<mpsc::Receiver<Result<crate::updates::InstalledUpdate, String>>>,
+    /// Latest desktop self-update installation outcome, if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    self_update_status: Option<Result<crate::updates::InstalledUpdate, String>>,
     /// Embedded loopback `OpenAPI` server lifetime handle (`crust-api`).
     #[cfg(not(target_arch = "wasm32"))]
     api_server: Option<crate::api::ApiServerHandle>,
@@ -190,8 +195,12 @@ impl PaintApp {
             canvas_rect: None,
             text_overlay_entry_id: None,
             text_overlay_rect: None,
-            #[cfg(not(target_arch = "wasm32"))]
             update_rx: None,
+            pending_update_notify: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            self_update_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            self_update_status: None,
             #[cfg(not(target_arch = "wasm32"))]
             api_server: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -216,7 +225,7 @@ impl PaintApp {
     ) -> Self {
         theme::apply_theme(ctx, prefs.theme);
         #[cfg(not(target_arch = "wasm32"))]
-        let app = {
+        let mut app = {
             let mut state = PaintAppState::with_preferences(prefs);
             state.set_clipboard_backend(Box::new(ArboardClipboard::default()));
             #[cfg_attr(
@@ -241,7 +250,10 @@ impl PaintApp {
             app
         };
         #[cfg(target_arch = "wasm32")]
-        let app = Self::from_state(PaintAppState::with_preferences(prefs));
+        let mut app = Self::from_state(PaintAppState::with_preferences(prefs));
+        if app.state.preferences.auto_update {
+            app.spawn_background_update_check(ctx);
+        }
         app
     }
 
@@ -1094,6 +1106,12 @@ impl PaintApp {
                         "You have unsaved changes. Save before opening another file?"
                     }
                     PendingAction::Quit => "You have unsaved changes. Save before quitting?",
+                    PendingAction::RestartForUpdate => {
+                        "You have unsaved changes. Save before restarting to apply the update?"
+                    }
+                    PendingAction::ReloadForUpdate => {
+                        "You have unsaved changes. Save before reloading to apply the update?"
+                    }
                 };
                 ui.label(prompt);
             }
@@ -1329,12 +1347,14 @@ impl PaintApp {
             bridge.drain(&mut self.state);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if ctx.input(|i| i.viewport().close_requested()) && !self.state.should_quit {
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.state.exit_action == crate::state::ExitAction::None
+        {
             if self.state.canvas.is_dirty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.state.request_quit();
             } else {
-                self.state.should_quit = true;
+                self.state.exit_action = crate::state::ExitAction::Quit;
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -1342,7 +1362,6 @@ impl PaintApp {
             self.pump_web_io(&ctx);
             self.pump_web_clipboard(&ctx);
         }
-        #[cfg(not(target_arch = "wasm32"))]
         self.pump_update_check();
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
@@ -1360,7 +1379,6 @@ impl PaintApp {
             self.pump_web_io(&ctx);
             self.pump_web_clipboard(&ctx);
         }
-        #[cfg(not(target_arch = "wasm32"))]
         self.pump_update_check();
 
         let title = self.state.window_title();
@@ -1370,12 +1388,54 @@ impl PaintApp {
             crate::web::set_document_title(&title);
             self.last_title = title;
         }
+        #[cfg(target_arch = "wasm32")]
+        if self.state.should_reload_web {
+            self.state.should_reload_web = false;
+            self.web_io.sync_dirty_guard(false);
+            crate::web::reload_page();
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        if self.state.should_quit {
-            if let Some(mut server) = self.api_server.take() {
-                server.shutdown();
+        self.handle_exit_action(&ctx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn handle_exit_action(&mut self, ctx: &egui::Context) {
+        match self.state.exit_action.clone() {
+            crate::state::ExitAction::None => {}
+            crate::state::ExitAction::Quit => {
+                if let Some(mut server) = self.api_server.take() {
+                    server.shutdown();
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            crate::state::ExitAction::Restart(exe_path) => {
+                let had_api_server = self.api_server.is_some();
+                if let Some(mut server) = self.api_server.take() {
+                    server.shutdown();
+                }
+                match crate::updates::relaunch_executable(&exe_path) {
+                    Ok(()) => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(err) => {
+                        #[cfg(not(test))]
+                        if had_api_server {
+                            let wake_ctx = ctx.clone();
+                            let waker = std::sync::Arc::new(move || wake_ctx.request_repaint());
+                            if let Ok((server, bridge)) =
+                                crate::api::ApiServerHandle::start_default(Some(waker))
+                            {
+                                self.api_server = Some(server);
+                                self.api_bridge = Some(bridge);
+                            }
+                        }
+                        #[cfg(test)]
+                        let _ = had_api_server;
+                        self.state.exit_action = crate::state::ExitAction::None;
+                        self.state.status_message = format!("Restart failed: {err}");
+                    }
+                }
+            }
         }
     }
 }

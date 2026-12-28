@@ -560,3 +560,111 @@ fn active_selection_handle_commits_when_dragged_outside_visible_clip() {
         "canvas interaction must be restored after out-of-clip handle release"
     );
 }
+
+#[test]
+fn failed_update_relaunch_keeps_window_open_and_surfaces_error() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    app.state.exit_action = crate::state::ExitAction::Restart(std::path::PathBuf::from(
+        "/nonexistent/crust-updated-binary-for-test",
+    ));
+
+    let cmds = crate::app::tests::run_frame_commands(&ctx, &mut app, egui::RawInput::default());
+    assert_eq!(app.state.exit_action, crate::state::ExitAction::None);
+    assert!(!cmds.contains(&egui::ViewportCommand::Close));
+    assert!(
+        app.state.status_message.contains("Restart failed:"),
+        "expected restart error in status_message, got: {}",
+        app.state.status_message
+    );
+}
+
+#[test]
+fn auto_update_preference_controls_startup_check() {
+    let ctx = egui::Context::default();
+    let disabled = PaintApp::from_loaded_preferences(
+        &ctx,
+        UserPreferences {
+            auto_update: false,
+            ..UserPreferences::default()
+        },
+    );
+    assert!(disabled.update_rx.is_none());
+    assert_eq!(disabled.state.modal, ActiveModal::None);
+
+    let enabled = PaintApp::from_loaded_preferences(
+        &ctx,
+        UserPreferences {
+            auto_update: true,
+            ..UserPreferences::default()
+        },
+    );
+    assert!(enabled.update_rx.is_some());
+    assert_eq!(enabled.state.modal, ActiveModal::None);
+}
+
+#[test]
+fn dismissed_manual_update_check_retains_result_without_reopening() {
+    let mut app = PaintApp::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.state.open_check_updates_modal();
+    app.update_rx = Some(rx);
+    app.pending_update_notify = false;
+    app.state.close_modal();
+    assert_eq!(app.state.modal, ActiveModal::None);
+
+    tx.send(crate::updates::UpdateCheckState::UpdateAvailable {
+        current: "0.1.0".to_owned(),
+        latest: "9.9.9".to_owned(),
+        tag_name: "v9.9.9".to_owned(),
+        release_name: "v9.9.9".to_owned(),
+        release_url: crate::updates::RELEASES_URL.to_owned(),
+        notes_excerpt: None,
+    })
+    .unwrap();
+    app.pump_update_check();
+
+    assert_eq!(app.state.modal, ActiveModal::None);
+    assert!(matches!(
+        app.state.update_check,
+        crate::updates::UpdateCheckState::UpdateAvailable { ref latest, .. } if latest == "9.9.9"
+    ));
+}
+
+#[test]
+fn startup_update_notification_defers_until_active_shape_drag_finishes() {
+    let mut app = PaintApp::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.update_rx = Some(rx);
+    app.pending_update_notify = true;
+
+    app.state.set_tool(crust_core::Tool::Rect);
+    app.state.begin_stroke(
+        crust_core::Point::new(1, 1),
+        crate::state::PointerButton::Primary,
+    );
+    app.state.continue_stroke(crust_core::Point::new(5, 5));
+    assert!(app.state.drag.is_some());
+
+    tx.send(crate::updates::UpdateCheckState::UpdateAvailable {
+        current: "0.1.0".to_owned(),
+        latest: "9.9.9".to_owned(),
+        tag_name: "v9.9.9".to_owned(),
+        release_name: "v9.9.9".to_owned(),
+        release_url: crate::updates::RELEASES_URL.to_owned(),
+        notes_excerpt: None,
+    })
+    .unwrap();
+    app.pump_update_check();
+
+    assert_eq!(app.state.modal, ActiveModal::None);
+    assert!(app.state.drag.is_some());
+    assert!(app.pending_update_notify);
+
+    app.state.end_stroke();
+    assert!(app.state.drag.is_none());
+    app.pump_update_check();
+
+    assert_eq!(app.state.modal, ActiveModal::CheckUpdates);
+    assert!(!app.pending_update_notify);
+}

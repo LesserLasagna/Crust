@@ -236,6 +236,7 @@ pub(super) fn update_check_to_response(outcome: UpdateCheckState) -> HttpRespons
             release_name,
             release_url,
             notes_excerpt,
+            ..
         } => {
             let mut obj = json!({
                 "current_version": current,
