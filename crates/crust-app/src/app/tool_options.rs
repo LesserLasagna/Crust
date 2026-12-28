@@ -1,7 +1,9 @@
 //! Contextual `02 // <TOOL>` options panel, live stamp preview, pip gauge,
 //! pixel-dot brush presets, `Outline`/`Filled` toggles, and `03 // COLORS` controls.
 
-use crust_core::{Color, ImageTransform, MAX_FONT_SIZE, MIN_FONT_SIZE, PALETTE_16, Tool};
+use crust_core::{
+    Color, GLYPH_HEIGHT, ImageTransform, MAX_FONT_SIZE, MIN_FONT_SIZE, PALETTE_16, Tool,
+};
 use eframe::egui;
 
 use super::chrome::{
@@ -246,11 +248,44 @@ fn brush_drag_value(ui: &mut egui::Ui, current: u16, a11y_label: &str) -> Option
     changed.then_some(size)
 }
 
+/// Snaps a dragged or typed font size to a multiple of `GLYPH_HEIGHT` (`8` px)
+/// without letting upward drags or single-step increments round back down.
+#[must_use]
+pub(super) const fn snap_text_font_size(current: u32, raw: u32) -> u32 {
+    let clamped = if raw < MIN_FONT_SIZE {
+        MIN_FONT_SIZE
+    } else if raw > MAX_FONT_SIZE {
+        MAX_FONT_SIZE
+    } else {
+        raw
+    };
+    if clamped == current || clamped.is_multiple_of(GLYPH_HEIGHT) {
+        return clamped;
+    }
+    let snapped = if clamped > current {
+        clamped
+            .saturating_add(GLYPH_HEIGHT - 1)
+            .saturating_div(GLYPH_HEIGHT)
+            .saturating_mul(GLYPH_HEIGHT)
+    } else {
+        clamped
+            .saturating_div(GLYPH_HEIGHT)
+            .saturating_mul(GLYPH_HEIGHT)
+    };
+    if snapped < MIN_FONT_SIZE {
+        MIN_FONT_SIZE
+    } else if snapped > MAX_FONT_SIZE {
+        MAX_FONT_SIZE
+    } else {
+        snapped
+    }
+}
+
 /// Renders the six `10×10` symmetric pixel-dot brush size preset cards (`[1, 2, 4, 8, 16, 32]`).
-fn render_brush_dot_cards(ui: &mut egui::Ui, current_size: u16) -> Option<u16> {
+fn render_brush_dot_cards(ui: &mut egui::Ui, current_size: u16, horizontal: bool) -> Option<u16> {
     let palette = theme::active_palette(ui.ctx());
     let mut picked = None;
-    ui.horizontal_wrapped(|ui| {
+    let draw_cards = |ui: &mut egui::Ui, picked: &mut Option<u16>| {
         ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
         for preset in BRUSH_PRESETS {
             let selected = current_size == preset;
@@ -268,10 +303,15 @@ fn render_brush_dot_cards(ui: &mut egui::Ui, current_size: u16) -> Option<u16> {
                 egui::WidgetInfo::selected(egui::Role::Button, true, selected, &label)
             });
             if resp.on_hover_text(format!("{preset} px")).clicked() {
-                picked = Some(preset);
+                *picked = Some(preset);
             }
         }
-    });
+    };
+    if horizontal {
+        ui.horizontal(|ui| draw_cards(ui, &mut picked));
+    } else {
+        ui.horizontal_wrapped(|ui| draw_cards(ui, &mut picked));
+    }
     picked
 }
 
@@ -508,7 +548,8 @@ fn render_text_size_controls(
                     [50.0, 20.0],
                     egui::DragValue::new(&mut size)
                         .range(MIN_FONT_SIZE..=MAX_FONT_SIZE)
-                        .speed(0.25)
+                        .speed(f64::from(GLYPH_HEIGHT))
+                        .update_while_editing(false)
                         .suffix(" px"),
                 )
                 .labelled_by(label.id)
@@ -516,7 +557,7 @@ fn render_text_size_controls(
             })
             .inner;
         if changed {
-            *picked = Some(size);
+            *picked = Some(snap_text_font_size(current_size, size));
         }
     };
 
@@ -648,7 +689,7 @@ impl PaintApp {
         }
 
         ui.add_space(4.0);
-        if let Some(preset) = render_brush_dot_cards(ui, self.state.style.size) {
+        if let Some(preset) = render_brush_dot_cards(ui, self.state.style.size, false) {
             self.state.set_brush_size(preset);
         }
 
@@ -851,7 +892,7 @@ impl PaintApp {
         if let Some(next) = brush_drag_value(ui, size, "Brush size") {
             self.state.set_brush_size(next);
         }
-        if let Some(preset) = render_brush_dot_cards(ui, self.state.style.size) {
+        if let Some(preset) = render_brush_dot_cards(ui, self.state.style.size, true) {
             self.state.set_brush_size(preset);
         }
         if matches!(tool, Tool::Rect | Tool::Ellipse)

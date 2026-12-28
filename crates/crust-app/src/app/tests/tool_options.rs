@@ -2,7 +2,8 @@ use crust_core::{Color, Point, SelectionRect, Tool};
 use eframe::egui;
 
 use super::super::tool_options::{
-    PIP_STOPS, SIDEBAR_WIDTH, SLIM_RAIL_WIDTH, TEXT_SIZE_PRESETS, tool_options_header,
+    PIP_STOPS, SIDEBAR_WIDTH, SLIM_RAIL_WIDTH, TEXT_SIZE_PRESETS, snap_text_font_size,
+    tool_options_header,
 };
 use super::PaintApp;
 use crate::preferences::{UserPreferences, WorkspaceLayout};
@@ -395,4 +396,16 @@ fn saved_slim_rail_layout_loads_on_startup() {
         WorkspaceLayout::SlimRailTopStrip
     );
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn snap_text_font_size_steps_cleanly_by_glyph_height() {
+    assert_eq!(snap_text_font_size(8, 8), 8);
+    assert_eq!(snap_text_font_size(8, 9), 16);
+    assert_eq!(snap_text_font_size(8, 15), 16);
+    assert_eq!(snap_text_font_size(16, 15), 8);
+    assert_eq!(snap_text_font_size(16, 9), 8);
+    assert_eq!(snap_text_font_size(16, 24), 24);
+    assert_eq!(snap_text_font_size(8, 0), 8);
+    assert_eq!(snap_text_font_size(120, 999), 128);
 }

@@ -50,12 +50,12 @@
 #### Scenario: Ctrl+, and Edit menu open Settings and switch sections
 - GIVEN `PaintApp` with no modal open
 - WHEN `Ctrl+,` is pressed or `Edit -> Settings...` is clicked and the user switches between `Canvas & Defaults`, `History`, `Interface`, and `Privacy & Telemetry`
-- THEN `ActiveModal::Settings` opens, displays the configured defaults and keyboard shortcuts overview, suppresses canvas shortcuts while open, preserves any deferred document action (`pending_after_save` / `pending_dropped_file`) on open and close, and closes on `Escape` or `Cancel` without modifying active preferences
+- THEN `ActiveModal::Settings` opens, displays the configured defaults and keyboard shortcuts overview, suppresses canvas shortcuts while open, preserves any deferred document action (`pending_after_save` / `pending_dropped_file`) on open and close (matching `OmniBar`; an unrelated background browser save keeps it open while a deferred continuation takes over on completion), and closes on `Escape` or `Cancel` without modifying active preferences
 
 #### Scenario: Settings validation rejects out-of-range fields and Save applies valid changes
 - GIVEN an open `ActiveModal::Settings` dialog
-- WHEN invalid dimensions, brush size (`0` or `> 64`), pixel-grid threshold (`< 2.0` or `> 16.0`), or history limit (`0` or `> 512`) are submitted vs valid values
-- THEN invalid inputs keep the modal open with an inline error and unchanged preferences, while valid inputs update live state (including active `UiTheme` and `WorkspaceLayout`), persist preferences, and close the modal
+- WHEN invalid dimensions (`0`, `> 16384`, above the 64 MiB startup memory budget, or edited to exceed the renderer texture limit), brush size (`0` or `> 64`), pixel-grid threshold (`< 2.0` or `> 16.0`), or history limit (`0` or `> 512`) are submitted vs valid values
+- THEN invalid inputs keep the modal open with an inline error and unchanged preferences, while valid inputs update live state (brush size, pixel-grid toggle/threshold, history capacity, compact chrome / shortcut-hints flags, active theme, active workspace layout, and defaults for `New Canvas`), persist preferences, and close the modal; stored default dimensions already above the renderer texture limit do not block saving unrelated settings until they are edited, and any popup left open behind a newly opened modal (color picker, menu) is closed
 
 #### Scenario: Settings modal switches themes and workspace layout live and reverts on Cancel or Escape
 - GIVEN an open `ActiveModal::Settings` dialog on the `Interface` tab
@@ -67,8 +67,8 @@
 
 #### Scenario: Preferences round-trip through JSON storage and survive corrupt files
 - GIVEN a temporary preferences JSON path (desktop) or JSON payload (`wasm32`)
-- WHEN customized preferences (including `UiTheme` and `WorkspaceLayout`) are saved and reloaded vs when storage is missing, malformed, or omits `interface.theme` / `interface.workspace_layout`
-- THEN valid saved preferences reload identically, missing or malformed storage falls back to `UserPreferences::default()`, and omitted `interface.theme` / `interface.workspace_layout` default to `DawnSignalis` and `ContextualSidebar`
+- WHEN customized preferences (including `UiTheme` and `WorkspaceLayout`) are saved and reloaded vs when the file is missing, not a regular file (directory or FIFO), malformed JSON, omits `interface.theme` / `interface.workspace_layout`, or contains out-of-range or negative values
+- THEN valid saved preferences reload identically across sessions, omitted `interface.theme` / `interface.workspace_layout` default to `DawnSignalis` and `ContextualSidebar`, while missing, non-regular, or malformed storage falls back cleanly to `UserPreferences::default()` without blocking startup, out-of-range integer fields (negative or beyond `u64`) clamp to safe bounds, whole-number floats such as `32.0` keep their value, fractional values keep the default, a number the JSON parser rejects (such as `1e400`) makes the whole file malformed, a file swapped for a FIFO after the regular-file check is rejected on the opened handle (without blocking on Linux, except MIPS and SPARC targets), all without panicking, and a non-UTF-8 config root environment value still selects its own preferences file
 
 #### Scenario: Desktop preferences are stored privately
 - GIVEN a per-user `crust` configuration directory that already exists with group- or world-writable permissions on Unix
