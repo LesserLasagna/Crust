@@ -151,6 +151,8 @@ pub struct PaintApp {
     text_overlay_rect: Option<egui::Rect>,
     /// Receiver for desktop or `wasm32` update-check worker results.
     update_rx: Option<mpsc::Receiver<UpdateCheckState>>,
+    /// Whether a startup background update check should open the modal on completion.
+    pending_update_notify: bool,
     /// Receiver for desktop verified self-update installation results.
     #[cfg(not(target_arch = "wasm32"))]
     self_update_rx: Option<mpsc::Receiver<Result<crate::updates::InstalledUpdate, String>>>,
@@ -194,6 +196,7 @@ impl PaintApp {
             text_overlay_entry_id: None,
             text_overlay_rect: None,
             update_rx: None,
+            pending_update_notify: false,
             #[cfg(not(target_arch = "wasm32"))]
             self_update_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1392,6 +1395,11 @@ impl PaintApp {
             crate::web::reload_page();
         }
         #[cfg(not(target_arch = "wasm32"))]
+        self.handle_exit_action(&ctx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn handle_exit_action(&mut self, ctx: &egui::Context) {
         match self.state.exit_action.clone() {
             crate::state::ExitAction::None => {}
             crate::state::ExitAction::Quit => {
@@ -1401,14 +1409,28 @@ impl PaintApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             crate::state::ExitAction::Restart(exe_path) => {
+                let had_api_server = self.api_server.is_some();
+                if let Some(mut server) = self.api_server.take() {
+                    server.shutdown();
+                }
                 match crate::updates::relaunch_executable(&exe_path) {
                     Ok(()) => {
-                        if let Some(mut server) = self.api_server.take() {
-                            server.shutdown();
-                        }
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     Err(err) => {
+                        #[cfg(not(test))]
+                        if had_api_server {
+                            let wake_ctx = ctx.clone();
+                            let waker = std::sync::Arc::new(move || wake_ctx.request_repaint());
+                            if let Ok((server, bridge)) =
+                                crate::api::ApiServerHandle::start_default(Some(waker))
+                            {
+                                self.api_server = Some(server);
+                                self.api_bridge = Some(bridge);
+                            }
+                        }
+                        #[cfg(test)]
+                        let _ = had_api_server;
                         self.state.exit_action = crate::state::ExitAction::None;
                         self.state.status_message = format!("Restart failed: {err}");
                     }

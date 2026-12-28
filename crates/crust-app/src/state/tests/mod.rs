@@ -1089,3 +1089,52 @@ fn update_confirm_unsaved_guards_and_preserves_unplaced_text_entry() {
         ExitAction::Restart(PathBuf::from("/tmp/crust-next"))
     );
 }
+
+#[test]
+fn update_confirm_unsaved_guards_floating_selection() {
+    let mut state = small_state(16, 16);
+    assert!(!state.canvas.is_dirty());
+    let placed = Canvas::new(4, 4, Color::RED)
+        .unwrap()
+        .to_png_bytes()
+        .unwrap();
+    state.place_png_bytes(&placed).unwrap();
+    assert!(!state.canvas.is_dirty());
+    assert!(
+        state
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.floating.is_some())
+    );
+
+    state.request_update_restart(PathBuf::from("/tmp/crust-next"));
+    assert_eq!(
+        state.modal,
+        ActiveModal::ConfirmUnsaved {
+            action: PendingAction::RestartForUpdate
+        }
+    );
+    state.confirm_unsaved_cancel();
+    assert!(
+        state
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.floating.is_some())
+    );
+
+    state.request_update_reload();
+    assert_eq!(
+        state.modal,
+        ActiveModal::ConfirmUnsaved {
+            action: PendingAction::ReloadForUpdate
+        }
+    );
+    state.confirm_unsaved_cancel();
+    assert!(!state.should_reload_web);
+    assert!(
+        state
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.floating.is_some())
+    );
+}

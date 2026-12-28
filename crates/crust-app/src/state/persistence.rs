@@ -280,14 +280,18 @@ impl PaintAppState {
         if !matches!(action, PendingAction::RestartForUpdate) {
             self.pending_update_exe = None;
         }
-        let has_unplaced_text = matches!(
+        let has_uncommitted_draft = matches!(
             action,
             PendingAction::RestartForUpdate | PendingAction::ReloadForUpdate
-        ) && self
+        ) && (self
             .text_entry
             .as_ref()
-            .is_some_and(|entry| !entry.text.trim().is_empty());
-        if self.canvas.is_dirty() || has_unplaced_text {
+            .is_some_and(|entry| !entry.text.trim().is_empty())
+            || self
+                .selection
+                .as_ref()
+                .is_some_and(|sel| sel.floating.is_some()));
+        if self.canvas.is_dirty() || has_uncommitted_draft {
             self.modal = ActiveModal::ConfirmUnsaved { action };
         } else {
             self.execute_pending_action(action);

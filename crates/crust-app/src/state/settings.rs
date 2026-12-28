@@ -373,14 +373,17 @@ impl PaintAppState {
         // while this draft only modified unrelated settings. An opt-out of this instance
         // that failed to persist still wins; a failed opt-in is never replayed, so a
         // newer stored revocation cannot be overwritten.
+        let persisted = self.latest_persisted_preferences();
         if !consent_changed
             && !self.telemetry_opt_out_unsaved
-            && let Some(latest) = self.latest_persisted_telemetry_consent()
+            && let Some(latest) = &persisted
         {
-            validated.telemetry_opt_in = latest;
+            validated.telemetry_opt_in = latest.telemetry_opt_in;
         }
 
-        validated.auto_update = self.preferences.auto_update;
+        validated.auto_update = persisted
+            .as_ref()
+            .map_or(self.preferences.auto_update, |latest| latest.auto_update);
         self.apply_preferences(validated.clone());
         let save_result = self.persist_preferences(&validated);
         self.telemetry_opt_out_unsaved = save_result.is_err()
@@ -398,16 +401,14 @@ impl PaintAppState {
         }
     }
 
-    fn latest_persisted_telemetry_consent(&self) -> Option<bool> {
+    fn latest_persisted_preferences(&self) -> Option<crate::preferences::UserPreferences> {
         match &self.preferences_storage {
             PreferencesStorage::MemoryOnly => None,
             PreferencesStorage::PlatformDefault => {
-                Some(crate::preferences::load_user_preferences().telemetry_opt_in)
+                Some(crate::preferences::load_user_preferences())
             }
             #[cfg(all(not(target_arch = "wasm32"), test))]
-            PreferencesStorage::File(path) => {
-                Some(crate::preferences::load_from_path(path).telemetry_opt_in)
-            }
+            PreferencesStorage::File(path) => Some(crate::preferences::load_from_path(path)),
         }
     }
 
@@ -426,9 +427,9 @@ impl PaintAppState {
     /// Toggles and persists the `Help -> Auto-Update` preference.
     pub(crate) fn set_auto_update(&mut self, enabled: bool) {
         if !self.telemetry_opt_out_unsaved
-            && let Some(latest) = self.latest_persisted_telemetry_consent()
+            && let Some(latest) = self.latest_persisted_preferences()
         {
-            self.preferences.telemetry_opt_in = latest;
+            self.preferences.telemetry_opt_in = latest.telemetry_opt_in;
         }
         self.preferences.auto_update = enabled;
         let save_result = self.persist_preferences(&self.preferences);

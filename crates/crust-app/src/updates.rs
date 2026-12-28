@@ -817,13 +817,9 @@ pub(crate) fn check_install_writable(exe_path: &std::path::Path) -> Result<(), S
     }
 }
 
-/// Reserves a unique backup file owned by this update and copies `target` into it without
-/// removing `target`, then commits `staged` onto `target` in a single atomic rename.
+/// Commits `staged` onto `target` in a single atomic rename without requiring read access to `target`.
 #[cfg(not(target_arch = "wasm32"))]
 fn atomic_replace_binary(target: &std::path::Path, staged: &std::path::Path) -> Result<(), String> {
-    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-    static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
-
     let meta = std::fs::symlink_metadata(staged)
         .map_err(|err| format!("Staged binary missing at {}: {err}", staged.display()))?;
     if !meta.file_type().is_file() {
@@ -833,54 +829,8 @@ fn atomic_replace_binary(target: &std::path::Path, staged: &std::path::Path) -> 
         ));
     }
 
-    let owned_backup = if target.exists() {
-        let parent = target
-            .parent()
-            .ok_or_else(|| "Target executable has no parent directory.".to_owned())?;
-        let file_name = target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("crust");
-        let mut created_backup = None;
-        for _ in 0..32 {
-            let seq = BACKUP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-            let candidate = parent.join(format!("{file_name}.bak.{}.{seq}", std::process::id()));
-            if let Ok(file) = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                drop(file);
-                created_backup = Some(candidate);
-                break;
-            }
-        }
-        let backup = created_backup
-            .ok_or_else(|| "Failed to reserve a unique backup path for self-update.".to_owned())?;
-        if let Err(err) = std::fs::copy(target, &backup) {
-            let _ = std::fs::remove_file(&backup);
-            return Err(format!("Failed to copy existing binary to backup: {err}"));
-        }
-        Some(backup)
-    } else {
-        None
-    };
-
-    if let Err(err) = std::fs::rename(staged, target) {
-        if let Some(backup) = &owned_backup
-            && let Err(rm_err) = std::fs::remove_file(backup)
-        {
-            return Err(format!(
-                "Failed to install updated binary ({err}) and failed removing temporary backup {} ({rm_err}).",
-                backup.display()
-            ));
-        }
-        return Err(format!("Failed to install updated binary: {err}"));
-    }
-    if let Some(backup) = owned_backup {
-        let _ = std::fs::remove_file(&backup);
-    }
-    Ok(())
+    std::fs::rename(staged, target)
+        .map_err(|err| format!("Failed to install updated binary: {err}"))
 }
 
 /// Returns the canonical release archive filename for the current desktop target.
@@ -981,7 +931,6 @@ fn run_tar_bounded(
     timeout: Duration,
     max_stdout: usize,
 ) -> Result<Vec<u8>, String> {
-    use std::io::Read;
     let mut child = std::process::Command::new("tar")
         .args(args)
         .stdout(Stdio::piped())
@@ -989,40 +938,62 @@ fn run_tar_bounded(
         .spawn()
         .map_err(|err| format!("Failed to spawn tar: {err}"))?;
 
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
     let deadline = std::time::Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut out = Vec::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let mut limited = stdout.by_ref().take((max_stdout as u64) + 1);
-                    limited
-                        .read_to_end(&mut out)
-                        .map_err(|err| format!("Failed reading tar output: {err}"))?;
-                    if out.len() > max_stdout {
-                        return Err("Archive listing exceeded maximum output limit.".to_owned());
+
+    std::thread::scope(|scope| {
+        let stdout_handle = stdout_pipe.map(|pipe| {
+            scope.spawn(move || crust_core::io::read_limited_bytes(pipe, max_stdout as u64, 4096))
+        });
+        let stderr_handle = stderr_pipe.map(|pipe| {
+            scope.spawn(move || crust_core::io::read_limited_bytes(pipe, 64 * 1024, 512))
+        });
+
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("Archive inspection/extraction timed out.".to_owned());
                     }
+                    thread::sleep(Duration::from_millis(10));
                 }
-                if !status.success() {
-                    return Err(format!("tar exited with status {status}."));
-                }
-                return Ok(out);
-            }
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
+                Err(err) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err("Archive inspection/extraction timed out.".to_owned());
+                    return Err(format!("Failed polling tar process: {err}"));
                 }
-                thread::sleep(Duration::from_millis(20));
             }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Failed polling tar process: {err}"));
+        };
+
+        let out = match stdout_handle {
+            Some(handle) => match handle.join() {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(err)) if err.kind() == std::io::ErrorKind::InvalidData => {
+                    return Err("Archive listing exceeded maximum output limit.".to_owned());
+                }
+                Ok(Err(err)) => return Err(format!("Failed reading tar output: {err}")),
+                Err(_) => return Err("Tar stdout reader thread panicked.".to_owned()),
+            },
+            None => Vec::new(),
+        };
+
+        let stderr_bytes = stderr_handle.map_or_else(Vec::new, |handle| {
+            handle.join().ok().and_then(Result::ok).unwrap_or_default()
+        });
+
+        if !status.success() {
+            let err_msg = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+            if err_msg.is_empty() {
+                return Err(format!("tar exited with status {status}."));
             }
+            return Err(format!("tar exited with status {status}: {err_msg}"));
         }
-    }
+        Ok(out)
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1041,11 +1012,17 @@ fn validate_tar_listing(listing: &str) -> Result<(), String> {
             return Err(format!("Unsafe archive member type rejected: {line}"));
         }
         let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 6 {
+        // bsdtar (`-tvzf`) prints: perms nlink owner group size month day time name (>= 8 fields, parts[1] is digits).
+        // GNU tar (`-tvzf`) prints: perms owner/group size date time name (>= 6 fields, parts[1] is owner/group).
+        let is_bsdtar = parts
+            .get(1)
+            .is_some_and(|col| !col.is_empty() && col.bytes().all(|b| b.is_ascii_digit()));
+        let (min_cols, size_idx) = if is_bsdtar { (8, 4) } else { (6, 2) };
+        if parts.len() < min_cols {
             return Err(format!("Malformed tar listing line: {line}"));
         }
         let size: u64 = parts
-            .get(2)
+            .get(size_idx)
             .and_then(|s| s.parse::<u64>().ok())
             .ok_or_else(|| format!("Malformed member size in tar listing: {line}"))?;
         total_bytes = total_bytes
@@ -1252,5 +1229,4 @@ fn parse_web_version_json_for(
 }
 
 #[cfg(test)]
-#[path = "updates_tests.rs"]
 mod tests;

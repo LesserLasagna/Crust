@@ -21,7 +21,7 @@
 #### Scenario: WebAssembly update check honors strict zero-network privacy
 - GIVEN `crust-app` compiled for `wasm32-unknown-unknown`
 - WHEN the user selects `Help -> Check for Updates...`
-- THEN only a same-origin `/version.json` request (`mode: "same-origin"`, `redirect: "error"`, `connect-src 'self'`, zero third-party requests) is issued, preserving any deferred document action (`pending_after_save` / `pending_dropped_file`) on open and close, and transitioning to `UpdateAvailable` (`Reload to Update`) or `WebManaged`
+- THEN only a same-origin `/version.json` request (`mode: "same-origin"`, `redirect: "error"`, `connect-src 'self'`, zero third-party requests) is issued, preserving any deferred document action (`pending_after_save` / `pending_dropped_file`) on open and close, and transitioning to `UpdateAvailable` (`Reload to Update`), `UpToDate`, or `WebManaged`
 
 ## ADDED Requirements
 

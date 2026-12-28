@@ -297,3 +297,35 @@ fn parse_same_origin_version_json_detects_newer_web_release() {
         Ok(UpdateCheckState::UpToDate { .. })
     ));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn validate_tar_listing_accepts_bsdtar_and_gnu_formats() {
+    let gnu = "-rwxr-xr-x root/root 4096 2026-12-28 08:00 crust\n";
+    let bsd = "-rwxr-xr-x  0 root   root     4096 Dec 28 08:00 crust\n";
+    assert!(validate_tar_listing(gnu).is_ok());
+    assert!(validate_tar_listing(bsd).is_ok());
+
+    let bsd_oversized = "-rwxr-xr-x  0 root   root     200000000 Dec 28 08:00 crust\n";
+    assert!(validate_tar_listing(bsd_oversized).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_replace_binary_succeeds_for_execute_only_target() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = std::env::temp_dir().join(format!("crust_exec_only_replace_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let target = base.join("crust");
+    let staged = base.join("crust.staged");
+    std::fs::write(&target, b"old-bin").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o100)).unwrap();
+    std::fs::write(&staged, b"new-bin").unwrap();
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    atomic_replace_binary(&target, &staged).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"new-bin");
+    let _ = std::fs::remove_dir_all(&base);
+}

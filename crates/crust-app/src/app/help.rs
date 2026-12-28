@@ -41,6 +41,7 @@ impl PaintApp {
         if self.update_rx.is_some() {
             return;
         }
+        self.pending_update_notify = true;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.update_rx = Some(updates::spawn_update_check(ctx.clone()));
@@ -55,6 +56,7 @@ impl PaintApp {
     pub(super) fn trigger_update_check(&mut self, ctx: &egui::Context) {
         self.state.open_check_updates_modal();
         self.spawn_background_update_check(ctx);
+        self.pending_update_notify = false;
     }
 
     /// Polls any in-flight update check and desktop self-update installation without blocking UI rendering.
@@ -63,11 +65,19 @@ impl PaintApp {
             match rx.try_recv() {
                 Ok(outcome) => {
                     let found_update = matches!(outcome, UpdateCheckState::UpdateAvailable { .. });
-                    self.state.update_check = outcome;
                     self.update_rx = None;
-                    if found_update {
-                        self.state.open_check_updates_modal();
+                    if found_update && self.pending_update_notify {
+                        let drag_active = self.state.drag.is_some()
+                            || self.state.resize_drag.is_some()
+                            || self.state.selection_resize_drag.is_some();
+                        if !drag_active {
+                            self.pending_update_notify = false;
+                            self.state.open_check_updates_modal();
+                        }
+                    } else {
+                        self.pending_update_notify = false;
                     }
+                    self.state.update_check = outcome;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -81,7 +91,22 @@ impl PaintApp {
                     {
                         self.state.update_check = UpdateCheckState::WebManaged;
                     }
+                    self.pending_update_notify = false;
                     self.update_rx = None;
+                }
+            }
+        }
+        if self.update_rx.is_none() && self.pending_update_notify {
+            let drag_active = self.state.drag.is_some()
+                || self.state.resize_drag.is_some()
+                || self.state.selection_resize_drag.is_some();
+            if !drag_active {
+                self.pending_update_notify = false;
+                if matches!(
+                    self.state.update_check,
+                    UpdateCheckState::UpdateAvailable { .. }
+                ) {
+                    self.state.open_check_updates_modal();
                 }
             }
         }

@@ -400,6 +400,7 @@ fn stored_default_dimensions_above_the_texture_limit_do_not_block_unrelated_save
 }
 
 #[test]
+#[cfg(not(target_arch = "wasm32"))]
 fn set_auto_update_preserves_newer_telemetry_revocation() {
     let base = unique_temp_path("auto_update_revocation");
     std::fs::create_dir_all(&base).unwrap();
@@ -430,6 +431,42 @@ fn set_auto_update_preserves_newer_telemetry_revocation() {
     assert!(after.auto_update);
     assert!(!after.telemetry_opt_in);
     assert!(!first.preferences.telemetry_opt_in);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn confirm_settings_preserves_newer_auto_update_opt_out() {
+    let base = unique_temp_path("confirm_settings_auto_update_opt_out");
+    std::fs::create_dir_all(&base).unwrap();
+    let stored = base.join("preferences.json");
+
+    let initial = UserPreferences {
+        auto_update: true,
+        ..UserPreferences::default()
+    };
+    crate::preferences::save_to_path(&stored, &initial).unwrap();
+
+    let mut first = PaintAppState::with_preferences(load_from_path(&stored));
+    first.set_preferences_storage(PreferencesStorage::File(stored.clone()));
+    let mut second = PaintAppState::with_preferences(load_from_path(&stored));
+    second.set_preferences_storage(PreferencesStorage::File(stored.clone()));
+
+    // Instance 1 disables Auto-Update.
+    first.set_auto_update(false);
+    assert!(!load_from_path(&stored).auto_update);
+
+    // Instance 2 saves an unrelated Settings change; Auto-Update must stay false.
+    second.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut second.modal {
+        draft.brush_size_text = "6".to_owned();
+    }
+    second.confirm_settings();
+    let after = load_from_path(&stored);
+    assert_eq!(after.default_brush_size, 6);
+    assert!(!after.auto_update);
+    assert!(!second.preferences.auto_update);
 
     let _ = std::fs::remove_dir_all(&base);
 }
