@@ -298,67 +298,83 @@ for (const {
   assert.equal(run.state.securityReviewedBase, expectedBase, `${label}: securityReviewedBase mismatch`);
 }
 
-// 7. resolveDroidThread refreshes live participants before auto-resolution and fails closed on human replies or incomplete reads
+// 7. resolveDroidThread refreshes only the target thread by node ID before replying and again before resolving,
+// propagates transient refresh errors for retry, and preserves fixed-reply tracking across retries and reruns
 {
   const droidAuthor = { __typename: "Bot", login: "factory-droid", databaseId: 138933559 };
   const humanAuthor = { __typename: "User", login: "maintainer", databaseId: 42 };
   const markerBody = `<!-- droid-finding:v1 {"id":"f-live","sev":"P1"} -->`;
+  const fixedReply = (sha) => `✅ Fixed in ${sha.slice(0, 7)}.`;
   const viewerLoginFn = load("github/operations/review-lifecycle.ts", "viewerLogin", {});
   const trustedAuthorFn = load("github/operations/review-lifecycle.ts", "trustedAuthor", {
     process: { env: {} },
     DROID_APP_BOT_ID: 138933559,
   });
-  const listThreadsFn = load("github/operations/review-lifecycle.ts", "listDroidThreads", {
+  const loadByIdFn = load("github/operations/review-lifecycle.ts", "loadDroidThreadById", {
     viewerLogin: viewerLoginFn,
     trustedAuthor: trustedAuthorFn,
-    decodeFindingMarker: (body) => (body.includes("f-live") ? { id: "f-live", sev: "P1" } : null),
   });
   const resolveThread = load("github/operations/review-lifecycle.ts", "resolveDroidThread", {
-    fixedReplyBody: (sha) => `Fixed in ${sha}.`,
-    listDroidThreads: listThreadsFn,
+    fixedReplyBody: fixedReply,
+    loadDroidThreadById: loadByIdFn,
   });
 
   let replies = 0;
   let resolves = 0;
-  let liveNodes = [];
-  let failThreadRead = false;
+  let prWideScans = 0;
+  let byIdReads = 0;
+  const threadsById = new Map();
+  let failNextByIdReads = 0;
   let truncateCommentCursor = false;
+  let onReplyCreate = null;
+
   const resolveOctokit = {
     rest: {
       pulls: {
-        createReplyForReviewComment: async () => {
+        createReplyForReviewComment: async (req) => {
           replies += 1;
-          return { data: { id: 900 + replies } };
+          const created = { databaseId: 900 + replies, body: req.body, author: droidAuthor };
+          for (const node of threadsById.values()) {
+            if (node.comments.nodes[0]?.databaseId === req.comment_id) {
+              node.comments.nodes.push(created);
+            }
+          }
+          if (onReplyCreate) onReplyCreate();
+          return { data: { id: created.databaseId } };
         },
       },
     },
-    graphql: async (query) => {
+    graphql: async (query, input = {}) => {
       if (query.includes("DroidViewer")) return { viewer: { login: "factory-droid[bot]" } };
       if (query.includes("DroidReviewThreads")) {
-        if (failThreadRead) throw new Error("GraphQL refresh unavailable");
-        return {
-          repository: {
-            pullRequest: {
-              reviewThreads: {
-                nodes: liveNodes,
-                pageInfo: { hasNextPage: false, endCursor: null },
-              },
-            },
-          },
-        };
+        prWideScans += 1;
+        throw new Error("resolveDroidThread must not run PR-wide DroidReviewThreads scans");
+      }
+      if (query.includes("DroidReviewThreadById")) {
+        byIdReads += 1;
+        if (failNextByIdReads > 0) {
+          failNextByIdReads -= 1;
+          throw new Error("Transient GraphQL refresh unavailable");
+        }
+        return { node: threadsById.get(input.id) ?? null };
       }
       if (query.includes("DroidReviewThreadComments")) {
+        if (input.id === "T_unrelated") {
+          throw new Error("Unrelated thread extra page failed");
+        }
         if (truncateCommentCursor) {
           return { node: { comments: { nodes: [], pageInfo: { hasNextPage: true, endCursor: null } } } };
         }
         return { node: { comments: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } };
       }
       resolves += 1;
-      return { resolveReviewThread: { thread: { id: "T", isResolved: true } } };
+      const target = threadsById.get(input.id);
+      if (target) target.isResolved = true;
+      return { resolveReviewThread: { thread: { id: input.id, isResolved: true } } };
     },
   };
 
-  // 7a. Snapshot already contains a human reply -> neither reply nor resolve
+  // 7a. Snapshot already contains a human reply -> neither refresh, reply, nor resolve
   const humanThread = {
     nodeId: "T_human", commentId: 10, resolved: false,
     comments: [
@@ -371,6 +387,7 @@ for (const {
     thread: humanThread, head, reply: true,
   });
   assert.equal(humanThread.resolved, false, "auto-resolve must not resolve a human-participated thread");
+  assert.equal(byIdReads, 0, "human-participated snapshot should short-circuit before refresh");
   assert.equal(replies, 0, "auto-resolve must not reply on a human-participated thread");
   assert.equal(resolves, 0, "auto-resolve must not call resolveReviewThread on a human-participated thread");
 
@@ -383,84 +400,162 @@ for (const {
   assert.equal(emptyThread.resolved, false, "auto-resolve must fail closed on empty thread comments");
   assert.equal(resolves, 0, "auto-resolve must not resolve empty thread comments");
 
-  // 7c. Bot-only listed snapshot, then maintainer replies during awaited diff fetch before resolution
-  liveNodes = [{
-    id: "T_race", isResolved: false, path: "src/a.ts", line: 3,
+  // 7c. Bot-only snapshot, then maintainer replies before resolution -> neither reply nor resolve
+  threadsById.set("T_race_before", {
+    id: "T_race_before", isResolved: false,
     comments: {
-      nodes: [{ databaseId: 20, body: markerBody, url: "https://github.com/o/r/pull/7#discussion_r20", author: droidAuthor }],
+      nodes: [
+        { databaseId: 20, body: markerBody, author: droidAuthor },
+        { databaseId: 21, body: "Please keep this open while we discuss.", author: humanAuthor },
+      ],
       pageInfo: { hasNextPage: false, endCursor: null },
     },
-  }];
-  const [listedRaceThread] = await listThreadsFn({
-    octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
   });
-  assert.equal(listedRaceThread.comments.every((c) => c.byDroid), true, "initial listed snapshot must be bot-only");
-  await Promise.resolve().then(() => {
-    liveNodes[0].comments.nodes.push({
-      databaseId: 21, body: "Please keep this open while we discuss.", url: "https://github.com/o/r/pull/7#discussion_r21",
-      author: humanAuthor,
-    });
-  });
+  const raceBeforeThread = {
+    nodeId: "T_race_before", commentId: 20, resolved: false,
+    comments: [{ id: 20, body: markerBody, byDroid: true }],
+  };
   await resolveThread({
     octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
-    thread: listedRaceThread, head, reply: true,
+    thread: raceBeforeThread, head, reply: true,
   });
-  assert.equal(listedRaceThread.resolved, false, "live refresh must prevent auto-resolving a late maintainer reply");
+  assert.equal(raceBeforeThread.resolved, false, "live refresh must prevent auto-resolving a late maintainer reply");
   assert.equal(replies, 0, "live refresh must prevent posting fixed reply on a late maintainer reply");
   assert.equal(resolves, 0, "live refresh must prevent calling resolveReviewThread on a late maintainer reply");
 
-  // 7d. Incomplete or failing refresh readback fails closed without mutating
-  liveNodes = [{
-    id: "T_fail", isResolved: false, path: "src/a.ts", line: 3,
+  // 7d. Maintainer replies DURING createReplyForReviewComment -> post-reply refresh blocks resolveReviewThread
+  threadsById.set("T_race_mid_reply", {
+    id: "T_race_mid_reply", isResolved: false,
     comments: {
-      nodes: [{ databaseId: 22, body: markerBody, url: "https://github.com/o/r/pull/7#discussion_r22", author: droidAuthor }],
+      nodes: [{ databaseId: 22, body: markerBody, author: droidAuthor }],
       pageInfo: { hasNextPage: false, endCursor: null },
     },
-  }];
-  const [failReadThread] = await listThreadsFn({
-    octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
   });
-  failThreadRead = true;
+  const raceMidThread = {
+    nodeId: "T_race_mid_reply", commentId: 22, resolved: false,
+    comments: [{ id: 22, body: markerBody, byDroid: true }],
+  };
+  onReplyCreate = () => {
+    threadsById.get("T_race_mid_reply").comments.nodes.push({
+      databaseId: 23, body: "Wait, do not resolve this thread!", author: humanAuthor,
+    });
+  };
   await resolveThread({
     octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
-    thread: failReadThread, head, reply: true,
+    thread: raceMidThread, head, reply: true,
   });
-  failThreadRead = false;
-  assert.equal(failReadThread.resolved, false, "failed live refresh must fail closed");
-  assert.equal(replies, 0, "failed live refresh must not reply");
-  assert.equal(resolves, 0, "failed live refresh must not resolve");
+  onReplyCreate = null;
+  assert.equal(replies, 1, "reply was posted before the concurrent maintainer reply arrived");
+  assert.equal(raceMidThread.resolved, false, "post-reply refresh must prevent resolving after concurrent maintainer reply");
+  assert.equal(resolves, 0, "post-reply refresh must not call resolveReviewThread when maintainer replied during reply post");
 
-  liveNodes[0].comments.pageInfo = { hasNextPage: true, endCursor: "CURSOR_1" };
+  // 7e. Transient refresh failure throws (observable & retryable) and does NOT suppress the fixed reply on retry
+  threadsById.set("T_retry_reply", {
+    id: "T_retry_reply", isResolved: false,
+    comments: {
+      nodes: [{ databaseId: 24, body: markerBody, author: droidAuthor }],
+      pageInfo: { hasNextPage: false, endCursor: null },
+    },
+  });
+  const retryThread = {
+    nodeId: "T_retry_reply", commentId: 24, resolved: false,
+    comments: [{ id: 24, body: markerBody, byDroid: true }],
+  };
+  let replyAllowed = true;
+  failNextByIdReads = 1;
+  await assert.rejects(
+    resolveThread({
+      octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
+      thread: retryThread, head, reply: replyAllowed,
+      onReplyAttempt: () => { replyAllowed = false; },
+    }),
+    /Transient GraphQL refresh unavailable/,
+    "transient refresh error must throw so optionalGitHubOperation can retry and warn",
+  );
+  assert.equal(replyAllowed, true, "refresh failure before reply must keep reply enabled for retry");
+  assert.equal(retryThread.resolved, false, "failed refresh must not mark thread resolved");
+  await resolveThread({
+    octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
+    thread: retryThread, head, reply: replyAllowed,
+    onReplyAttempt: () => { replyAllowed = false; },
+  });
+  assert.equal(replyAllowed, false, "reply attempt callback must run once reply is actually posted");
+  assert.equal(retryThread.resolved, true, "retry after transient refresh failure must resolve bot-only thread");
+  assert.equal(replies, 2, "retry must still post the fixed reply");
+  assert.equal(resolves, 1, "retry must call resolveReviewThread once");
+
+  // 7f. Incomplete pagination throws instead of silently succeeding
+  threadsById.set("T_trunc", {
+    id: "T_trunc", isResolved: false,
+    comments: {
+      nodes: [{ databaseId: 26, body: markerBody, author: droidAuthor }],
+      pageInfo: { hasNextPage: true, endCursor: "CURSOR_1" },
+    },
+  });
+  const truncThread = {
+    nodeId: "T_trunc", commentId: 26, resolved: false,
+    comments: [{ id: 26, body: markerBody, byDroid: true }],
+  };
   truncateCommentCursor = true;
-  await resolveThread({
-    octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
-    thread: failReadThread, head, reply: true,
-  });
+  await assert.rejects(
+    resolveThread({
+      octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
+      thread: truncThread, head, reply: true,
+    }),
+    /review-comment page cursor/,
+    "incomplete pagination cursor must throw rather than silently stranding thread",
+  );
   truncateCommentCursor = false;
-  assert.equal(failReadThread.resolved, false, "incomplete comment pagination during live refresh must fail closed");
-  assert.equal(replies, 0, "incomplete pagination must not reply");
-  assert.equal(resolves, 0, "incomplete pagination must not resolve");
+  assert.equal(truncThread.resolved, false, "incomplete pagination must not resolve thread");
 
-  // 7e. Bot-only listed snapshot and bot-only live refresh still auto-resolves
-  liveNodes = [{
-    id: "T_bot", isResolved: false, path: "src/a.ts", line: 3,
+  // 7g. Two fixed targets succeed via target-only node queries even when an unrelated paginated thread would fail
+  threadsById.set("T_unrelated", {
+    id: "T_unrelated", isResolved: false,
     comments: {
-      nodes: [{ databaseId: 25, body: markerBody, url: "https://github.com/o/r/pull/7#discussion_r25", author: droidAuthor }],
+      nodes: [{ databaseId: 27, body: markerBody, author: droidAuthor }],
+      pageInfo: { hasNextPage: true, endCursor: "BAD_UNRELATED" },
+    },
+  });
+  threadsById.set("T_target_1", {
+    id: "T_target_1", isResolved: false,
+    comments: {
+      nodes: [{ databaseId: 28, body: markerBody, author: droidAuthor }],
       pageInfo: { hasNextPage: false, endCursor: null },
     },
-  }];
-  const [botThread] = await listThreadsFn({
-    octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
   });
-  await resolveThread({
-    octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
-    thread: botThread, head, reply: true,
+  threadsById.set("T_target_2", {
+    id: "T_target_2", isResolved: false,
+    comments: {
+      nodes: [{ databaseId: 29, body: markerBody, author: droidAuthor }],
+      pageInfo: { hasNextPage: false, endCursor: null },
+    },
   });
-  assert.equal(botThread.resolved, true, "auto-resolve must still resolve bot-only threads");
-  assert.equal(replies, 1, "auto-resolve should post fixed reply on bot-only thread");
-  assert.equal(resolves, 1, "auto-resolve should call resolveReviewThread on bot-only thread");
+  const target1 = { nodeId: "T_target_1", commentId: 28, resolved: false, comments: [{ id: 28, body: markerBody, byDroid: true }] };
+  const target2 = { nodeId: "T_target_2", commentId: 29, resolved: false, comments: [{ id: 29, body: markerBody, byDroid: true }] };
+  const byIdBeforeTargets = byIdReads;
+  await resolveThread({ octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7, thread: target1, head, reply: true });
+  await resolveThread({ octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7, thread: target2, head, reply: true });
+  assert.equal(target1.resolved, true, "first fixed target must resolve despite unrelated thread failure");
+  assert.equal(target2.resolved, true, "second fixed target must resolve despite unrelated thread failure");
+  assert.equal(prWideScans, 0, "resolveDroidThread must never perform PR-wide DroidReviewThreads scans");
+  assert.equal(byIdReads - byIdBeforeTargets, 4, "each replied target performs exactly pre-reply and post-reply node reads");
 
-  // 7f. Explicit manual resolve without head remains allowed
+  // 7h. Patched github-post-review.ts keeps fixed reply enabled on rerun when prior is resolved without the fixed reply
+  const postReviewSource = readFileSync(`${root}/src/entrypoints/github-post-review.ts`, "utf8");
+  assert.ok(
+    postReviewSource.includes('import { fixedReplyBody, lastFixedIn } from "../core/review/state-retention";'),
+    "github-post-review.ts must import fixedReplyBody",
+  );
+  assert.ok(
+    postReviewSource.includes("onReplyAttempt: () => {"),
+    "github-post-review.ts must clear reply only via onReplyAttempt once reply creation starts",
+  );
+  assert.ok(
+    postReviewSource.includes("!thread?.comments.some(") && postReviewSource.includes("comment.body === expectedReply"),
+    "github-post-review.ts must still post the fixed reply when prior state is resolved without the reply comment",
+  );
+
+  // 7i. Explicit manual resolve without head remains allowed
   const explicitThread = {
     nodeId: "T_explicit", commentId: 30, resolved: false,
     comments: [
@@ -473,6 +568,5 @@ for (const {
     thread: explicitThread,
   });
   assert.equal(explicitThread.resolved, true, "explicit manual resolve without head remains allowed");
-  assert.equal(resolves, 2, "explicit manual resolve should call resolveReviewThread");
 }
 console.log("pinned action: base-bound securityReviewedBase, strict pulls.get, unpatched-writer guard, trusted SECURITY_REVIEW_ENABLED, and human-reply auto-resolve protection regressions passed");

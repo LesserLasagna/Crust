@@ -256,10 +256,12 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             # Applying the patch transforms all four files atomically and fails closed on anchor drift.
             markers = root / "src/core/review/markers/index.ts"
             lc = root / "src/github/operations/review-lifecycle.ts"
+            post_review = root / "src/entrypoints/github-post-review.ts"
             tag = root / "src/tag/index.ts"
             action = root / "action.yml"
             markers.parent.mkdir(parents=True)
             lc.parent.mkdir(parents=True)
+            post_review.parent.mkdir(parents=True)
             tag.parent.mkdir(parents=True)
             markers_orig = (
                 "export type ReviewState = {\n"
@@ -300,6 +302,28 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "  reply?: boolean;\n"
                 "}): Promise<void> {\n"
                 "  if (options.thread.resolved) return;\n"
+                "  const reply =\n"
+                "    options.reply !== false && options.head\n"
+                "      ? fixedReplyBody(options.head)\n"
+                "      : undefined;\n"
+                "  if (\n"
+                "    reply &&\n"
+                "    !options.thread.comments.some((comment) => comment.body === reply)\n"
+                "  ) {\n"
+                "    const response =\n"
+                "      await options.octokit.rest.pulls.createReplyForReviewComment({\n"
+                "        owner: options.owner,\n"
+                "        repo: options.repo,\n"
+                "        pull_number: options.prNumber,\n"
+                "        comment_id: options.thread.commentId,\n"
+                "        body: reply,\n"
+                "      });\n"
+                "    options.thread.comments.push({\n"
+                "      id: response.data.id,\n"
+                "      body: reply,\n"
+                "      byDroid: true,\n"
+                "    });\n"
+                "  }\n"
                 "}\n"
             )
             tag_orig = (
@@ -318,8 +342,31 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 '          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \\\n' * 8
                 + "        REVIEW_SECURITY_ONLY: ${{ steps.prepare.outputs.review_security_only }}\n" * 8
             )
+            post_review_orig = (
+                'import { lastFixedIn } from "../core/review/state-retention";\n'
+                "async function post() {\n"
+                "        let reply =\n"
+                "          previous.find((prior) => prior.id === finding.id)?.state !==\n"
+                '          "resolved";\n'
+                "        if (thread && !thread.resolved)\n"
+                "          await optionalGitHubOperation(() => {\n"
+                "            const sendReply = reply;\n"
+                "            reply = false;\n"
+                "            return resolveDroidThread({\n"
+                "              octokit,\n"
+                "              owner: lifecycle.owner,\n"
+                "              repo: lifecycle.repo,\n"
+                "              prNumber: lifecycle.prNumber,\n"
+                "              thread,\n"
+                "              head: finding.fixedIn,\n"
+                "              reply: sendReply,\n"
+                "            });\n"
+                "          }, lifecycleWarning(lifecycle));\n"
+                "}\n"
+            )
             markers.write_text(markers_orig)
             lc.write_text(lc_orig)
+            post_review.write_text(post_review_orig)
             tag.write_text(tag_orig)
             action.write_text(action_orig)
             ok = subprocess.run([script, str(root)], capture_output=True, text=True, timeout=15)
@@ -332,6 +379,8 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             self.assertIn("state.securityReviewedBase !== targetBase", lc.read_text())
             self.assertIn("run.state.securityReviewedBase = run.base;", lc.read_text())
             self.assertIn("options.thread.comments.some((comment) => !comment.byDroid)", lc.read_text())
+            self.assertIn("loadDroidThreadById", lc.read_text())
+            self.assertIn("onReplyAttempt", post_review.read_text())
             self.assertNotIn("full: options.full,", lc.read_text())
             self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
             self.assertIn("await octokit.rest.pulls.get(", tag.read_text())
@@ -353,12 +402,14 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             # Drift in a later file leaves earlier files untouched.
             markers.write_text(markers_orig)
             lc.write_text(lc_orig)
+            post_review.write_text(post_review_orig)
             tag.write_text(tag_orig)
             action.write_text("runs:\n  steps: []\n")
             drift = subprocess.run([script, str(root)], capture_output=True, text=True, timeout=15)
             self.assertEqual(drift.returncode, 1)
             self.assertEqual(markers.read_text(), markers_orig)
             self.assertEqual(lc.read_text(), lc_orig)
+            self.assertEqual(post_review.read_text(), post_review_orig)
             self.assertEqual(tag.read_text(), tag_orig)
 
     def isolates_retarget_patch_python_from_pr_working_directory(self):
@@ -418,6 +469,52 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "  reply?: boolean;\n"
                 "}): Promise<void> {\n"
                 "  if (options.thread.resolved) return;\n"
+                "  const reply =\n"
+                "    options.reply !== false && options.head\n"
+                "      ? fixedReplyBody(options.head)\n"
+                "      : undefined;\n"
+                "  if (\n"
+                "    reply &&\n"
+                "    !options.thread.comments.some((comment) => comment.body === reply)\n"
+                "  ) {\n"
+                "    const response =\n"
+                "      await options.octokit.rest.pulls.createReplyForReviewComment({\n"
+                "        owner: options.owner,\n"
+                "        repo: options.repo,\n"
+                "        pull_number: options.prNumber,\n"
+                "        comment_id: options.thread.commentId,\n"
+                "        body: reply,\n"
+                "      });\n"
+                "    options.thread.comments.push({\n"
+                "      id: response.data.id,\n"
+                "      body: reply,\n"
+                "      byDroid: true,\n"
+                "    });\n"
+                "  }\n"
+                "}\n"
+            )
+            post_review = root / ".reports/droid-action/src/entrypoints/github-post-review.ts"
+            post_review.parent.mkdir(parents=True)
+            post_review.write_text(
+                'import { lastFixedIn } from "../core/review/state-retention";\n'
+                "async function post() {\n"
+                "        let reply =\n"
+                "          previous.find((prior) => prior.id === finding.id)?.state !==\n"
+                '          "resolved";\n'
+                "        if (thread && !thread.resolved)\n"
+                "          await optionalGitHubOperation(() => {\n"
+                "            const sendReply = reply;\n"
+                "            reply = false;\n"
+                "            return resolveDroidThread({\n"
+                "              octokit,\n"
+                "              owner: lifecycle.owner,\n"
+                "              repo: lifecycle.repo,\n"
+                "              prNumber: lifecycle.prNumber,\n"
+                "              thread,\n"
+                "              head: finding.fixedIn,\n"
+                "              reply: sendReply,\n"
+                "            });\n"
+                "          }, lifecycleWarning(lifecycle));\n"
                 "}\n"
             )
             tag = root / ".reports/droid-action/src/tag/index.ts"
@@ -497,6 +594,52 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "  reply?: boolean;\n"
                 "}): Promise<void> {\n"
                 "  if (options.thread.resolved) return;\n"
+                "  const reply =\n"
+                "    options.reply !== false && options.head\n"
+                "      ? fixedReplyBody(options.head)\n"
+                "      : undefined;\n"
+                "  if (\n"
+                "    reply &&\n"
+                "    !options.thread.comments.some((comment) => comment.body === reply)\n"
+                "  ) {\n"
+                "    const response =\n"
+                "      await options.octokit.rest.pulls.createReplyForReviewComment({\n"
+                "        owner: options.owner,\n"
+                "        repo: options.repo,\n"
+                "        pull_number: options.prNumber,\n"
+                "        comment_id: options.thread.commentId,\n"
+                "        body: reply,\n"
+                "      });\n"
+                "    options.thread.comments.push({\n"
+                "      id: response.data.id,\n"
+                "      body: reply,\n"
+                "      byDroid: true,\n"
+                "    });\n"
+                "  }\n"
+                "}\n"
+            )
+            post_review = root / "src/entrypoints/github-post-review.ts"
+            post_review.parent.mkdir(parents=True, exist_ok=True)
+            post_review.write_text(
+                'import { lastFixedIn } from "../core/review/state-retention";\n'
+                "async function post() {\n"
+                "        let reply =\n"
+                "          previous.find((prior) => prior.id === finding.id)?.state !==\n"
+                '          "resolved";\n'
+                "        if (thread && !thread.resolved)\n"
+                "          await optionalGitHubOperation(() => {\n"
+                "            const sendReply = reply;\n"
+                "            reply = false;\n"
+                "            return resolveDroidThread({\n"
+                "              octokit,\n"
+                "              owner: lifecycle.owner,\n"
+                "              repo: lifecycle.repo,\n"
+                "              prNumber: lifecycle.prNumber,\n"
+                "              thread,\n"
+                "              head: finding.fixedIn,\n"
+                "              reply: sendReply,\n"
+                "            });\n"
+                "          }, lifecycleWarning(lifecycle));\n"
                 "}\n"
             )
             close_indent = security_indent[:-2]

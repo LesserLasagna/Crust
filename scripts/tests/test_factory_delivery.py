@@ -75,7 +75,8 @@ class FactoryDeliveryTests(FactoryControllerTests):
         clauses = """
 elif args[:2] == ['pr','list']:
     branch = args[args.index('--head')+1]
-    value = [pr for pr in state['prs'] if pr['headRefName'] == branch]
+    base_filter = args[args.index('--base')+1] if '--base' in args else None
+    value = [pr for pr in state['prs'] if pr['headRefName'] == branch and (base_filter is None or pr.get('baseRefName') == base_filter)]
     if (root/'fork-pr').exists():
         value = value + [{'number':99, 'headRefName':branch, 'headRefOid':'c'*40, 'baseRefName':'main',
                           'isDraft':False, 'state':'OPEN', 'mergedAt':None, 'mergeCommit':None,
@@ -429,6 +430,12 @@ elif args[0] == 'api' and '/jobs?' in args[1]:
             'skipped' if (root/'skipped-review').exists() else 'success'}
         for name in ('Run Droid Auto Review','Verify the pinned review environment')]}]}
 elif args[0] == 'api' and '/actions/runs/' in args[1]:
+    if (root/'fail-actions-run-lookup').exists():
+        sys.exit(1)
+    if (root/'fail-actions-run-after-head').exists():
+        prior_h = (root/'fail-actions-run-after-head').read_text().strip()
+        if state.get('review_head') != prior_h:
+            sys.exit(1)
     value = {'status':'completed','conclusion':'success','event':'pull_request',
              'head_sha':'b'*40 if (root/'stale-review').exists() else state['review_head'],
              'path':'.github/workflows/droid-review.yml',
@@ -450,7 +457,15 @@ else:
     sys.exit(1)
 """
         source = self.forge.read_text().replace(
-            "elif args[:2] == ['pr','list']:\n    value = state.get('prs', [])\n", ""
+            "elif args[:2] == ['pr','list']:\n"
+            "    value = state.get('prs', [])\n"
+            "    if '--head' in args:\n"
+            "        h = args[args.index('--head')+1]\n"
+            "        value = [p for p in value if p.get('headRefName') == h]\n"
+            "    if '--base' in args:\n"
+            "        b = args[args.index('--base')+1]\n"
+            "        value = [p for p in value if p.get('baseRefName') == b]\n",
+            "",
         ).replace("else:\n    sys.exit(1)\n", clauses)
         source = source.replace(
             "    state['comments'][0]['body'] = body\n",
@@ -468,6 +483,28 @@ else:
                     'comments': {'pageInfo':{'hasNextPage':False},'nodes':[
                         {'author':{'__typename':'User','login':'maintainer'},'body':'Stop before launch.'}]},
                 })
+        if (root/'external-advance-on-checkpoint').exists():
+            branch_name = state['prs'][0]['headRefName']
+            parent_sha = subprocess.check_output(
+                ['git','--git-dir',str(root/'remote.git'),'rev-parse',branch_name], text=True).strip()
+            tree_sha = subprocess.check_output(
+                ['git','--git-dir',str(root/'remote.git'),'rev-parse',parent_sha+'^{tree}'], text=True).strip()
+            commit_body = chr(10).join([
+                'tree ' + tree_sha,
+                'parent ' + parent_sha,
+                'author Maintainer <maintainer@example.test> 0 +0000',
+                'committer Maintainer <maintainer@example.test> 0 +0000',
+                '',
+                'external branch advance',
+                '',
+            ])
+            ext_sha = subprocess.check_output(
+                ['git','--git-dir',str(root/'remote.git'),'hash-object','-t','commit','-w','--stdin'],
+                input=commit_body, text=True).strip()
+            subprocess.run(
+                ['git','--git-dir',str(root/'remote.git'),'update-ref','refs/heads/'+branch_name,ext_sha],
+                check=True)
+            (root/'external-advance-on-checkpoint').unlink()
 """,
         )
         source = source.replace("value = {}\n", """value = {}
@@ -555,6 +592,16 @@ for pr in state['prs']:
                 'finding':{'id':'f-doc-fix','title':'Fix README wording','severity':'P2',
                            'path':'README.md','line':1,'body':'Clarify README documentation wording.','state':st_val}
             })
+        if (root/'omit-review-after-head').exists() and not is_meta_pr:
+            prior_head = (root/'omit-review-after-head').read_text().strip()
+            if head != prior_head:
+                skip_draft_review = True
+            else:
+                summary['findings'].append({
+                    'id':'f-doc-fix','sev':'P2','state':'open',
+                    'finding':{'id':'f-doc-fix','title':'Fix README wording','severity':'P2',
+                               'path':'README.md','line':1,'body':'Clarify README documentation wording.','state':'open'}
+                })
         if (root/'bot-review-stale-after-clean').exists() and not is_meta_pr:
             summary['findings'].append({
                 'id':'f-stale','sev':'P2','state':'resolved',
@@ -2858,6 +2905,64 @@ os.execv(real,[real,*args])
                 self.setUp()
 
     def allows_draft_pr_with_open_bot_thread_after_scorer_revision_to_become_ready_and_await_review(self):
+        for mode, expected_revisions in (
+            ("revise-until-marker", 1),
+            ("revise-twice-until-marker", 2),
+        ):
+            with self.subTest(mode=mode):
+                (self.directory / "deny-atomic-push").touch()
+                first = self.controller(timeout=60)
+                self.assertNotEqual(first.returncode, 0)
+                (self.directory / "deny-atomic-push").unlink()
+                state_path = self.directory / "forge-state.json"
+                state = json.loads(state_path.read_text())
+                pr = state["prs"][0]
+                reviewed_head = pr["headRefOid"]
+                pr["isDraft"] = True
+                pr_key = str(pr["number"])
+                finding_json = json.dumps({
+                    "id": "f-doc-fix", "sev": "P2", "cat": "correctness",
+                    "head": reviewed_head, "title": "Fix README wording",
+                })
+                state.setdefault("pr_threads", {})[pr_key] = [{
+                    "id": "PRRT_draft_bot_1",
+                    "isResolved": False,
+                    "finding_id": "f-doc-fix",
+                    "finding_head": reviewed_head,
+                    "comments": {"pageInfo": {"hasNextPage": False}, "nodes": [{
+                        "author": {"__typename": "Bot", "login": "github-actions"},
+                        "body": (
+                            f"Finding.\n<!-- droid-finding:v1 {finding_json} -->\n"
+                            "<!-- factory-pr-inline-comment: run-type=droid-review -->"
+                        ),
+                    }]},
+                }]
+                # Set issue back to stage:score so scorer requests 1 or 2 revisions on reviewed_head / draft head.
+                state["labels"] = [label for label in state["labels"] if not label["name"].startswith("stage:")]
+                state["labels"].append({"name": "stage:score"})
+                comment_body = state["comments"][0]["body"]
+                state["comments"][0]["body"] = comment_body.replace(
+                    "stage=handoff", "stage=score"
+                ).replace('"stage": "handoff"', '"stage": "score"')
+                state_path.write_text(json.dumps(state))
+                (self.directory / "skip-review-for-draft-head").write_text(reviewed_head)
+                (self.directory / "mode").write_text(mode)
+                delivered = self.controller(timeout=60)
+                self.assertEqual(delivered.returncode, 0, delivered.stderr)
+                forge_calls = [json.loads(line) for line in (self.directory / "forge-calls.jsonl").read_text().splitlines()]
+                self.assertTrue(
+                    any(call[:2] == ["pr", "ready"] for call in forge_calls),
+                    "revised draft PR must transition ready for review and await exact-head review",
+                )
+                state_after = json.loads(state_path.read_text())
+                self.assertTrue(state_after["closed"])
+                report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+                self.assertEqual(report["checkpoint"]["attempts"]["revision"], expected_revisions)
+                self.tearDown()
+                self.setUp()
+
+    def rejects_review_verification_errors_for_both_prepush_fallback_and_pending_draft_adoption(self):
+        # Case 1: Pre-push fallback must NOT bypass a failed Actions run verification on the newly pushed head.
         (self.directory / "deny-atomic-push").touch()
         first = self.controller(timeout=60)
         self.assertNotEqual(first.returncode, 0)
@@ -2865,18 +2970,31 @@ os.execv(real,[real,*args])
         state_path = self.directory / "forge-state.json"
         state = json.loads(state_path.read_text())
         pr = state["prs"][0]
-        reviewed_head = pr["headRefOid"]
-        pr["isDraft"] = True
         pr_key = str(pr["number"])
+        branch = "feat/issue-1001-issue-1001"
+        scratch = self.directory / "verify-err-scratch"
+        subprocess.run(["git", "clone", str(self.remote), str(scratch)], check=True,
+                       capture_output=True, text=True, timeout=30)
+        subprocess.run(["git", "checkout", branch], cwd=scratch, check=True,
+                       capture_output=True, text=True, timeout=30)
+        wi = scratch / "factory/work-items/WI-1001-issue-1001.md"
+        wi.write_text(wi.read_text().replace("- **Status**: `handoff`", "- **Status**: `score`"))
+        subprocess.run(["git", "add", "--all"], cwd=scratch, check=True,
+                       capture_output=True, text=True, timeout=30)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                        "commit", "-m", "chore: score status for verification error check"],
+                       cwd=scratch, check=True, capture_output=True, text=True, timeout=30)
+        subprocess.run(["git", "push", "origin", f"HEAD:refs/heads/{branch}"], cwd=scratch,
+                       check=True, capture_output=True, text=True, timeout=30)
+        prior_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=scratch,
+                                             text=True, timeout=30).strip()
         finding_json = json.dumps({
             "id": "f-doc-fix", "sev": "P2", "cat": "correctness",
-            "head": reviewed_head, "title": "Fix README wording",
+            "head": prior_head, "title": "Fix README wording",
         })
         state.setdefault("pr_threads", {})[pr_key] = [{
-            "id": "PRRT_draft_bot_1",
+            "id": "PRRT_verify_err_1",
             "isResolved": False,
-            "finding_id": "f-doc-fix",
-            "finding_head": reviewed_head,
             "comments": {"pageInfo": {"hasNextPage": False}, "nodes": [{
                 "author": {"__typename": "Bot", "login": "github-actions"},
                 "body": (
@@ -2885,27 +3003,167 @@ os.execv(real,[real,*args])
                 ),
             }]},
         }]
-        # Set issue back to stage:score so scorer requests a revision on reviewed_head and pushes a new draft head.
-        state["labels"] = [label for label in state["labels"] if not label["name"].startswith("stage:")]
-        state["labels"].append({"name": "stage:score"})
-        comment_body = state["comments"][0]["body"]
-        state["comments"][0]["body"] = comment_body.replace(
-            "stage=handoff", "stage=score"
-        ).replace('"stage": "handoff"', '"stage": "score"')
+        old_head = pr["headRefOid"]
+        state["comments"][0]["body"] = state["comments"][0]["body"].replace(old_head, prior_head)
         state_path.write_text(json.dumps(state))
-        (self.directory / "skip-review-for-draft-head").write_text(reviewed_head)
-        (self.directory / "mode").write_text("revise-until-marker")
-        delivered = self.controller(timeout=60)
-        self.assertEqual(delivered.returncode, 0, delivered.stderr)
+        (self.directory / "dismiss-after-checkpoint-push").write_text(prior_head)
+        (self.directory / "fail-actions-run-after-head").write_text(prior_head)
+        (self.directory / "mode").write_text("revision-loop")
+        resumed = self.controller(timeout=60)
+        self.assertNotEqual(resumed.returncode, 0)
+        self.assertIn("forge read failed", resumed.stderr)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 0)
+
+        # Case 2: Pending-draft adoption must ALSO fail closed when review Actions verification fails.
+        self.tearDown()
+        self.setUp()
+        (self.directory / "deny-atomic-push").touch()
+        first2 = self.controller(timeout=60)
+        self.assertNotEqual(first2.returncode, 0)
+        (self.directory / "deny-atomic-push").unlink()
+        state_path = self.directory / "forge-state.json"
+        state = json.loads(state_path.read_text())
+        pr = state["prs"][0]
+        pr["isDraft"] = True
+        pr_key = str(pr["number"])
+        finding_json = json.dumps({
+            "id": "f-doc-fix", "sev": "P2", "cat": "correctness",
+            "head": pr["headRefOid"], "title": "Fix README wording",
+        })
+        state.setdefault("pr_threads", {})[pr_key] = [{
+            "id": "PRRT_verify_err_draft",
+            "isResolved": False,
+            "comments": {"pageInfo": {"hasNextPage": False}, "nodes": [{
+                "author": {"__typename": "Bot", "login": "github-actions"},
+                "body": (
+                    f"Finding.\n<!-- droid-finding:v1 {finding_json} -->\n"
+                    "<!-- factory-pr-inline-comment: run-type=droid-review -->"
+                ),
+            }]},
+        }]
+        state_path.write_text(json.dumps(state))
+        (self.directory / "fail-actions-run-lookup").touch()
+        draft_blocked = self.controller(timeout=60)
+        self.assertNotEqual(draft_blocked.returncode, 0)
+        self.assertIn("forge read failed", draft_blocked.stderr)
         forge_calls = [json.loads(line) for line in (self.directory / "forge-calls.jsonl").read_text().splitlines()]
-        self.assertTrue(
+        self.assertFalse(
             any(call[:2] == ["pr", "ready"] for call in forge_calls),
-            "handoff must transition the revised draft PR ready for review before awaiting exact-head review",
+            "failed review verification must not mark a draft PR ready",
         )
-        state_after = json.loads(state_path.read_text())
-        self.assertTrue(state_after["closed"])
-        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
-        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 1)
+
+    def rejects_external_head_drift_after_checkpoint_push_before_worker_launch(self):
+        (self.directory / "deny-atomic-push").touch()
+        first = self.controller(timeout=60)
+        self.assertNotEqual(first.returncode, 0)
+        (self.directory / "deny-atomic-push").unlink()
+        state_path = self.directory / "forge-state.json"
+        state = json.loads(state_path.read_text())
+        pr = state["prs"][0]
+        pr_key = str(pr["number"])
+        branch = "feat/issue-1001-issue-1001"
+        scratch = self.directory / "drift-scratch"
+        subprocess.run(["git", "clone", str(self.remote), str(scratch)], check=True,
+                       capture_output=True, text=True, timeout=30)
+        subprocess.run(["git", "checkout", branch], cwd=scratch, check=True,
+                       capture_output=True, text=True, timeout=30)
+        wi = scratch / "factory/work-items/WI-1001-issue-1001.md"
+        wi.write_text(wi.read_text().replace("- **Status**: `handoff`", "- **Status**: `score`"))
+        subprocess.run(["git", "add", "--all"], cwd=scratch, check=True,
+                       capture_output=True, text=True, timeout=30)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                        "commit", "-m", "chore: score status before external head drift"],
+                       cwd=scratch, check=True, capture_output=True, text=True, timeout=30)
+        subprocess.run(["git", "push", "origin", f"HEAD:refs/heads/{branch}"], cwd=scratch,
+                       check=True, capture_output=True, text=True, timeout=30)
+        prior_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=scratch,
+                                             text=True, timeout=30).strip()
+        finding_json = json.dumps({
+            "id": "f-doc-fix", "sev": "P2", "cat": "correctness",
+            "head": prior_head, "title": "Fix README wording",
+        })
+        state.setdefault("pr_threads", {})[pr_key] = [{
+            "id": "PRRT_drift_1",
+            "isResolved": False,
+            "comments": {"pageInfo": {"hasNextPage": False}, "nodes": [{
+                "author": {"__typename": "Bot", "login": "github-actions"},
+                "body": (
+                    f"Finding.\n<!-- droid-finding:v1 {finding_json} -->\n"
+                    "<!-- factory-pr-inline-comment: run-type=droid-review -->"
+                ),
+            }]},
+        }]
+        old_head = pr["headRefOid"]
+        state["comments"][0]["body"] = state["comments"][0]["body"].replace(old_head, prior_head)
+        state_path.write_text(json.dumps(state))
+        (self.directory / "omit-review-after-head").write_text(prior_head)
+        (self.directory / "external-advance-on-checkpoint").touch()
+        (self.directory / "mode").write_text("revision-loop")
+        blocked = self.controller(timeout=60)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("PR head changed after checkpoint push", blocked.stderr)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 0)
+
+    def rejects_retargeted_implementation_pr_on_resumed_implement_stage_before_worker_launch(self):
+        (self.directory / "deny-atomic-push").touch()
+        first = self.controller(timeout=60)
+        self.assertNotEqual(first.returncode, 0)
+        (self.directory / "deny-atomic-push").unlink()
+        state_path = self.directory / "forge-state.json"
+        state = json.loads(state_path.read_text())
+        pr = state["prs"][0]
+        pr["baseRefName"] = "release"
+        state.setdefault("pr_threads", {})[str(pr["number"])] = [{
+            "id": "PRRT_retargeted_human",
+            "isResolved": False,
+            "comments": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                {"author": {"__typename": "User", "login": "maintainer"}, "body": "Retargeted PR objection."}
+            ]},
+        }]
+        branch = "feat/issue-1001-issue-1001"
+        scratch = self.directory / "retargeted-impl-scratch"
+        subprocess.run(["git", "clone", str(self.remote), str(scratch)], check=True,
+                       capture_output=True, text=True, timeout=30)
+        subprocess.run(["git", "checkout", branch], cwd=scratch, check=True,
+                       capture_output=True, text=True, timeout=30)
+        archive_dir = next((scratch / "openspec/changes/archive").glob("*-issue-1001"))
+        active_dir = scratch / "openspec/changes/issue-1001"
+        shutil.move(str(archive_dir), str(active_dir))
+        for fname in ("proposal.md", "design.md", "tasks.md", ".openspec.yaml"):
+            (active_dir / fname).write_text("Complete fixture artifact.\n")
+        (active_dir / "specs/core").mkdir(parents=True, exist_ok=True)
+        (active_dir / "specs/core/spec.md").write_text("Complete capability fixture.\n")
+        wi = scratch / "factory/work-items/WI-1001-issue-1001.md"
+        wi.write_text(wi.read_text().replace("- **Status**: `handoff`", "- **Status**: `spec`"))
+        subprocess.run(["git", "add", "--all"], cwd=scratch, check=True,
+                       capture_output=True, text=True, timeout=30)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                        "commit", "-m", "chore: restore active implement stage for retarget test"], cwd=scratch,
+                       check=True, capture_output=True, text=True, timeout=30)
+        subprocess.run(["git", "push", "origin", f"HEAD:refs/heads/{branch}"], cwd=scratch,
+                       check=True, capture_output=True, text=True, timeout=30)
+        new_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=scratch,
+                                           text=True, timeout=30).strip()
+        state["labels"] = [label for label in state["labels"] if not label["name"].startswith("stage:")]
+        state["labels"].append({"name": "stage:implement"})
+        old_head = pr["headRefOid"]
+        state["comments"][0]["body"] = (
+            state["comments"][0]["body"].replace("stage=handoff", "stage=implement")
+            .replace('"stage": "handoff"', '"stage": "implement"')
+            .replace(old_head, new_head)
+        )
+        state_path.write_text(json.dumps(state))
+        intake_stub = self.directory / "intake-retarget-stub"
+        intake_stub.write_text("#!/bin/sh\nexit 0\n")
+        intake_stub.chmod(0o755)
+        self.env["FACTORY_INTAKE_BIN"] = str(intake_stub)
+        blocked = self.controller(timeout=60)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("delivery PR identity does not match the owned branch", blocked.stderr)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 0)
 
 
 def load_tests(loader, tests, pattern):
@@ -2996,4 +3254,7 @@ def load_tests(loader, tests, pattern):
                               "rejects_thread_resolved_between_list_and_detail_reads_when_human_replied",
                               "rejects_prepush_bot_id_fallback_when_completed_current_head_review_dismisses_finding",
                               "rejects_implement_stage_resume_when_objection_arrives_during_intake",
-                              "allows_draft_pr_with_open_bot_thread_after_scorer_revision_to_become_ready_and_await_review"))
+                              "allows_draft_pr_with_open_bot_thread_after_scorer_revision_to_become_ready_and_await_review",
+                              "rejects_review_verification_errors_for_both_prepush_fallback_and_pending_draft_adoption",
+                              "rejects_external_head_drift_after_checkpoint_push_before_worker_launch",
+                              "rejects_retargeted_implementation_pr_on_resumed_implement_stage_before_worker_launch"))

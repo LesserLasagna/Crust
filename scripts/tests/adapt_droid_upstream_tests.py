@@ -116,6 +116,33 @@ PUBLISHING_RESOLVE_REPLACEMENT = (
     "            },\n"
     "          };\n"
     "        }\n"
+    '        if (query.includes("DroidReviewThreadById")) {\n'
+    '          expect(input).toEqual({ id: "THREAD" });\n'
+    "          return {\n"
+    "            node: {\n"
+    '              id: "THREAD",\n'
+    "              isResolved: false,\n"
+    "              comments: {\n"
+    "                nodes: [\n"
+    "                  {\n"
+    "                    databaseId: 1,\n"
+    "                    body: encodeFindingMarker({\n"
+    '                      id: "known",\n'
+    '                      sev: "P1",\n'
+    "                    }),\n"
+    "                    author: droidAuthor,\n"
+    "                  },\n"
+    "                  ...Array.from({ length: 99 }, (_, n) => ({\n"
+    "                    databaseId: n + 2,\n"
+    '                    body: "Earlier bot reply",\n'
+    "                    author: droidAuthor,\n"
+    "                  })),\n"
+    "                ],\n"
+    '                pageInfo: { hasNextPage: true, endCursor: "NEXT" },\n'
+    "              },\n"
+    "            },\n"
+    "          };\n"
+    "        }\n"
     '        if (query.includes("DroidResolveThread")) {\n'
     "          if (++resolutions === 1)\n"
     '            throw new Error("Resolution response lost");\n'

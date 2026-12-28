@@ -568,7 +568,9 @@ class Controller:
         if current == "implement":
             self.intake()
             from .delivery import Delivery
-            Delivery(self, issue).ensure_no_blocking_pr_review_state()
+            Delivery(self, issue).ensure_no_blocking_pr_review_state(
+                promote_pending_draft=True,
+            )
             self.adopt(self.worker(issue, "implement"))
             self.commit(f"feat(factory): implement issue-{self.issue_number}")
             self.quality().gate()
@@ -585,7 +587,9 @@ class Controller:
                     self.quality().score(issue)
                     break
                 except RevisionNeeded as revision:
-                    verified_bot_ids = delivery.ensure_no_blocking_pr_review_state()
+                    verified_bot_ids = delivery.ensure_no_blocking_pr_review_state(
+                        promote_pending_draft=True,
+                    )
                     remote_before = self.git(
                         "ls-remote", "--heads", "origin", f"refs/heads/{self.state['branch']}"
                     ).split()
@@ -594,7 +598,7 @@ class Controller:
                     self.publish()
                     self.advance("implement", "Independent scorers require a bounded revision")
                     delivery.ensure_no_blocking_pr_review_state(
-                        pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
+                        pre_push_verified=(self.state["head"], verified_bot_ids) if pushed else None,
                     )
                     feedback = self.revision_feedback(revision.findings)
                     self.adopt(self.worker(issue, "implement", feedback=feedback))
@@ -652,7 +656,9 @@ class Controller:
                     self.save()
                 return
             except RevisionNeeded as revision:
-                verified_bot_ids = delivery.ensure_no_blocking_pr_review_state()
+                verified_bot_ids = delivery.ensure_no_blocking_pr_review_state(
+                    promote_pending_draft=True,
+                )
                 change_dir = self.checkout / "openspec/changes" / self.state["slug"]
                 had_change = change_dir.exists()
                 if had_change:
@@ -666,7 +672,7 @@ class Controller:
                 self.push_checkpoint()
                 self.publish(checkpoint_stage="score")
                 delivery.ensure_no_blocking_pr_review_state(
-                    pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
+                    pre_push_verified=(self.state["head"], verified_bot_ids) if pushed else None,
                 )
                 feedback = self.revision_feedback(revision.findings, handoff=not had_change)
                 self.adopt(self.worker(issue, "implement", feedback=feedback))

@@ -181,11 +181,16 @@ def review_finding_states(state):
     return states
 
 
+class ReviewEvidenceMissing(ValueError):
+    """Raised only when no trusted non-skipped current-head review summary exists."""
+
+
 def completed_review_details(forge, comments, head, pr_number, base_ref, base_sha, *,
                              require_resolved=True, workflow_ref="main"):
     clean_security = r"security review:\s*no findings\."
     any_security = r"security review:\s*(?:no findings\.|[1-9][0-9]*\s+(?:open\s+|security\s+)?findings?\b)"
     security_pattern = clean_security if require_resolved else any_security
+    saw_current_head_review = False
     for comment in comments:
         if comment.get("user", {}).get("login") not in TRUSTED_REVIEW_BOT_REST_LOGINS:
             continue
@@ -194,12 +199,6 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         state = re.search(r"<!-- droid-review-state:v1 (\{.*?\}) -->", body)
         if not marker or marker[1] != head or not state or "<!-- droid-review-summary:v1 -->" not in body:
             continue
-        value = json.loads(state[1])
-        if (not isinstance(value, dict) or value.get("head") != head
-                or value.get("securityReviewedHead") != head
-                or value.get("securityReviewedBase") != base_sha
-                or not valid_findings(value.get("findings"), require_resolved=require_resolved)):
-            continue
         # Inspect only visible top-level summary text outside HTML comments and collapsed
         # <details> blocks so persisted finding JSON cannot trip the skip check and a
         # skipped rerun cannot be credited for a historical summary under Previous review.
@@ -207,6 +206,13 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         summary_body = re.sub(r"<details\b[^>]*>.*?</details>", "", summary_body, flags=re.I | re.S)
         summary_body = re.split(r"<details\b", summary_body, maxsplit=1, flags=re.I)[0]
         if re.search(r"^\s*#{1,6}\s+[^\n]*\breview\s+skipped\b", summary_body, re.I | re.M):
+            continue
+        saw_current_head_review = True
+        value = json.loads(state[1])
+        if (not isinstance(value, dict) or value.get("head") != head
+                or value.get("securityReviewedHead") != head
+                or value.get("securityReviewedBase") != base_sha
+                or not valid_findings(value.get("findings"), require_resolved=require_resolved)):
             continue
         if not re.search(security_pattern, summary_body, re.I):
             continue
@@ -240,7 +246,9 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 and bool(re.search(clean_security, summary_body, re.I))
             )
             return int(marker[2]), value, is_resolved
-    raise ValueError("no trusted current-head completed code/security review")
+    if saw_current_head_review:
+        raise ValueError("current-head code/security review failed verification")
+    raise ReviewEvidenceMissing("no trusted current-head completed code/security review")
 
 
 def completed_review(forge, comments, head, pr_number, base_ref, base_sha, *,
