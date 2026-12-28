@@ -258,10 +258,11 @@ if mode in ('revise-integrated-main-fail-once', 'revise-until-marker-fail-once')
 if mode == 'revise-quota-402' and context['stage'] == 'implement':
     print('Error during droid execution: 402 ' + json.dumps({'detail': '5-hour standard usage limit (resets in 1h)', 'status': 402}), file=sys.stderr)
     sys.exit(1)
-if mode == 'implement-valid' or mode in ('revision-loop', 'revise-until-marker') and context['stage'] == 'implement':
+if mode == 'implement-valid' or mode in ('revision-loop', 'revise-until-marker', 'droid-review-fix') and context['stage'] == 'implement':
     (tree/'.factory/triage.json').unlink()
     (tree/'README.md').write_text(
-        (tree/'README.md').read_text()+'Revision implemented.\\n' if mode in ('revision-loop', 'revise-until-marker')
+        (tree/'README.md').read_text()+('Droid review fixed.\\n' if mode == 'droid-review-fix' else 'Revision implemented.\\n')
+        if mode in ('revision-loop', 'revise-until-marker', 'droid-review-fix')
         else 'Feature implemented.\\n')
     (tree/'README.md').chmod(0o755)
     result['files'] = ['README.md']

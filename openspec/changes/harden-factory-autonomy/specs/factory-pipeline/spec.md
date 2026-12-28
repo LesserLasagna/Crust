@@ -98,7 +98,7 @@ A worker's successful process exit SHALL not complete a stage by itself. The con
 - THEN controller-owned operations remain constrained to the authorized issue and protected delivery policy
 
 ### Requirement: Bounded Execution and Recoverable Failure
-The controller SHALL persist sanitized identity, verified checkpoints, attempt counts, and blockers. Revision loops, external waits, and total execution SHALL have finite limits. Scorer rejections during implementation handoff revalidation, main refresh, or partial handoff recovery SHALL enter the same bounded revision budget. Failure, timeout, or cancellation SHALL stop owned workers, preserve recoverable state, and report any unverified remote mutation instead of claiming success.
+The controller SHALL persist sanitized identity, checkpoints, attempt counts, and blockers under finite limits. Implementation scorer rejections and trusted current-head `droid-review` open findings with bot-only `droid-finding:v1` threads SHALL share the bounded revision budget; human or human-replied threads, metadata PRs, and exhausted budgets SHALL fail closed without resolving threads. Failure, timeout, or cancellation SHALL stop owned workers and preserve recoverable state.
 
 #### Scenario: Resume after a failed hosted run
 - GIVEN a previous run stopped after a verified checkpoint
@@ -109,6 +109,21 @@ The controller SHALL persist sanitized identity, verified checkpoints, attempt c
 - GIVEN a resumed implementation at handoff, main refresh, or partial handoff recovery whose independent scorers return `RevisionNeeded`
 - WHEN remaining revision budget allows another attempt
 - THEN the controller persists the incremented revision count before launch, passes scorer findings to the implementation worker, verifies handoff archive and work-item invariants, commits, re-runs the full gate, pushes the verified head, and re-scores without launching workers for metadata-only PRs
+
+#### Scenario: Implementation delivery routes trusted Droid review findings through bounded revision
+- GIVEN an open implementation PR whose trusted completed current-head `droid-review` reports actionable open findings and whose unresolved review threads are exclusively bot-authored `droid-finding:v1` threads with no human replies
+- WHEN remaining revision budget allows another attempt
+- THEN the controller persists the incremented revision count before worker launch, frames the review findings as untrusted data for the isolated `implement` worker, verifies handoff archive and work-item invariants, commits, passes the full gate and independent scorers, pushes the revised head, replies with the fix commit SHA and resolves only those addressed bot threads, and awaits fresh exact-head CI and `droid-review` evidence before merging
+
+#### Scenario: Human-authored or human-participated review threads fail closed
+- GIVEN an open delivery PR with any unresolved thread authored by or replied to by a non-bot account, or lacking a verified `droid-finding:v1` bot marker
+- WHEN delivery evaluates review readiness
+- THEN the controller fails closed without launching an implementation worker and without replying to or resolving any thread
+
+#### Scenario: Metadata PRs never enter Droid review revision
+- GIVEN an open metadata-only PR with an unresolved review thread or open `droid-review` finding
+- WHEN delivery evaluates review readiness
+- THEN the controller fails closed without launching an implementation worker and without resolving any thread
 
 #### Scenario: Exhaust revision or wait budget
 - GIVEN the configured attempt or time budget is exhausted

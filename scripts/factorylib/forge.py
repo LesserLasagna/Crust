@@ -107,10 +107,58 @@ def valid_findings(findings, *, require_resolved=True):
     return True
 
 
-def completed_review(forge, comments, head, pr_number, base_ref, base_sha, *,
-                     require_resolved=True, workflow_ref="main"):
-    security_pattern = (r"security review:\s*no findings\." if require_resolved
-                        else r"security review:\s*(?:no findings\.|[1-9][0-9]*\s+(?:open\s+|security\s+)?findings?\b)")
+def _clean_review_text(value, limit):
+    if not isinstance(value, str):
+        return ""
+    cleaned = re.sub(r"<!--.*?-->", " ", value, flags=re.S)
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:limit]
+
+
+def open_review_findings(state, *, max_findings=12):
+    """Extract bounded untrusted finding summaries from validated droid-review state."""
+    if not isinstance(state, dict) or not isinstance(state.get("findings"), list):
+        return []
+    summaries = []
+    seen = set()
+    for entry in state["findings"]:
+        if not isinstance(entry, dict) or entry.get("state") != "open":
+            continue
+        detail = entry.get("finding")
+        if not isinstance(detail, dict):
+            continue
+        finding_id = _clean_review_text(detail.get("id") or entry.get("id") or "", 120)
+        severity = detail.get("severity") or detail.get("sev") or entry.get("sev") or ""
+        title = _clean_review_text(detail.get("title"), 240)
+        body = _clean_review_text(detail.get("body"), 800)
+        if not title and not body:
+            continue
+        path = _clean_review_text(detail.get("path"), 240)
+        line = detail.get("line")
+        location = f"{path}:{line}" if path and isinstance(line, int) and line > 0 else path
+        key = (finding_id or title, location)
+        if key in seen:
+            continue
+        seen.add(key)
+        parts = [f"[{severity}]" if severity in ("P0", "P1", "P2") else "[finding]"]
+        if location:
+            parts.append(location)
+        if title:
+            parts.append(title)
+        prefix = " ".join(parts)
+        text = f"{prefix}: {body}" if body else prefix
+        summaries.append(text[:1200])
+        if len(summaries) >= max_findings:
+            break
+    return summaries
+
+
+def completed_review_details(forge, comments, head, pr_number, base_ref, base_sha, *,
+                             require_resolved=True, workflow_ref="main"):
+    clean_security = r"security review:\s*no findings\."
+    any_security = r"security review:\s*(?:no findings\.|[1-9][0-9]*\s+(?:open\s+|security\s+)?findings?\b)"
+    security_pattern = clean_security if require_resolved else any_security
     for comment in comments:
         if comment.get("user", {}).get("login") not in ("github-actions[bot]", "factory-droid[bot]"):
             continue
@@ -160,5 +208,18 @@ def completed_review(forge, comments, head, pr_number, base_ref, base_sha, *,
                                             if step.get("status") == "completed"
                                             and step.get("conclusion") == "success"}) for job in jobs):
                 continue
-            return int(marker[2])
+            is_resolved = (
+                valid_findings(value.get("findings"), require_resolved=True)
+                and bool(re.search(clean_security, summary_body, re.I))
+            )
+            return int(marker[2]), value, is_resolved
     raise ValueError("no trusted current-head completed code/security review")
+
+
+def completed_review(forge, comments, head, pr_number, base_ref, base_sha, *,
+                     require_resolved=True, workflow_ref="main"):
+    run_id, _, _ = completed_review_details(
+        forge, comments, head, pr_number, base_ref, base_sha,
+        require_resolved=require_resolved, workflow_ref=workflow_ref,
+    )
+    return run_id

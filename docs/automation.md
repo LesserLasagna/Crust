@@ -96,10 +96,17 @@ consumes one attempt from the shared persisted `attempts.revision` budget
 head before worker launch, runs a bounded `implement` revision with the scorer
 findings, re-verifies handoff artifacts (archived spec, nonterminal work-item
 status, active-change tasks/intake when unarchived), re-runs the full gate,
-pushes the revised head, and re-scores. Because a revision replaces the PR head,
-fresh CI and trusted Droid review evidence are required for the new head before
-merge. Scorer rejections on metadata-only PRs stay outside the implementation
-revision loop and stop without launching an implementation worker.
+pushes the revised head, and re-scores. During implementation delivery, if a
+trusted completed current-head Droid review reports actionable open findings
+and every unresolved review thread is strictly a bot-authored
+`droid-finding:v1` thread with no human replies, those findings enter the same
+bounded `attempts.revision` budget as untrusted review data; only after the
+revised commit passes handoff invariants, the full gate, independent scorers,
+and remote push does the controller reply with the fix commit and resolve those
+bot threads, then await fresh exact-head CI and Droid review before merge. Any
+human-authored or human-participated thread, any finding on a metadata-only PR,
+or an exhausted revision budget fails closed without launching a worker or
+resolving threads.
 
 `factory/runtime-policy.json` is the budget source: three revision attempts,
 three main-refresh attempts, ten minutes per worker/external wait, and a

@@ -199,8 +199,23 @@ elif args[:2] == ['api','graphql']:
             workflows = [dict(workflow, enabled=False) if workflow['name'] == 'Item closed' else workflow
                          for workflow in workflows]
         value = {'data':{'user':{'projectV2':{'workflows':{'nodes':workflows}}}}}
+    elif 'addPullRequestReviewThreadReply' in query:
+        tid = next(arg.split('=',1)[1] for arg in args if arg.startswith('threadId='))
+        reply_body = next(arg.split('=',1)[1] for arg in args if arg.startswith('body='))
+        state.setdefault('thread_replies', []).append({'threadId':tid, 'body':reply_body})
+        value = {'data':{'addPullRequestReviewThreadReply':{'comment':{'id':f'PRRC_{len(state["thread_replies"])}'}}}}
+    elif 'resolveReviewThread' in query:
+        tid = next(arg.split('=',1)[1] for arg in args if arg.startswith('threadId='))
+        state.setdefault('resolved_threads', []).append(tid)
+        for pr_threads in state.setdefault('pr_threads', {}).values():
+            for th in pr_threads:
+                if th.get('id') == tid:
+                    th['isResolved'] = True
+        value = {'data':{'resolveReviewThread':{'thread':{'id':tid, 'isResolved':True}}}}
     else:
-        pr = state['prs'][-1] if state['prs'] else {'headRefOid': ''}
+        num_arg = next((arg.split('=',1)[1] for arg in args if arg.startswith('number=')), None)
+        pr = next((item for item in state['prs'] if num_arg and item['number'] == int(num_arg)),
+                  state['prs'][-1] if state['prs'] else {'number': 0, 'headRefOid': '', 'headRefName': ''})
         decision = None
         if (root/'approved-pr').exists():
             decision = 'APPROVED'
@@ -220,12 +235,55 @@ elif args[:2] == ['api','graphql']:
             classic_rule = {'pattern':'main','requiresApprovingReviews':False,
                             'requiredApprovingReviewCount':0,'requiresCodeOwnerReviews':False,
                             'requireLastPushApproval':False,'requiresCommitSignatures':True}
+        pr_key = str(pr.get('number', 0))
+        pr_threads = state.setdefault('pr_threads', {}).setdefault(pr_key, [])
+        readme_text = ''
+        if pr.get('headRefOid'):
+            show = subprocess.run(['git','--git-dir',str(root/'remote.git'),'show',pr['headRefOid']+':README.md'],
+                                  capture_output=True, text=True)
+            readme_text = show.stdout if show.returncode == 0 else ''
+        is_meta = pr.get('headRefName', '').startswith('meta/')
+        needs_bot_thread = (
+            ((root/'bot-review-until-fixed').exists() and not is_meta and 'Droid review fixed.' not in readme_text)
+            or ((root/'bot-review-always-open').exists() and not is_meta)
+            or ((root/'bot-review-with-human-reply').exists() and not is_meta and 'Droid review fixed.' not in readme_text)
+            or ((root/'bot-review-on-metadata').exists() and is_meta)
+        )
+        if needs_bot_thread and not any(t.get('finding_head') == pr['headRefOid'] for t in pr_threads):
+            finding_json = json.dumps({'id':'f-doc-fix','sev':'P2','cat':'correctness','head':pr['headRefOid'],'title':'Fix README wording'})
+            th_comments = [{'author':{'__typename':'Bot','login':'github-actions'},
+                            'body':'Fix README wording.\\n<!-- droid-finding:v1 '+finding_json+' -->\\n<!-- factory-pr-inline-comment: run-type=droid-review -->'}]
+            if (root/'bot-review-with-human-reply').exists():
+                th_comments.append({'author':{'__typename':'User','login':'maintainer'},'body':'Wait for human sign-off.'})
+            pr_threads.append({
+                'id': f'PRRT_bot_{pr_key}_{len(pr_threads)+1}',
+                'isResolved': False,
+                'path': 'README.md',
+                'line': 1,
+                'finding_head': pr['headRefOid'],
+                'comments': {'pageInfo':{'hasNextPage':False},'nodes':th_comments},
+            })
+        if (root/'bot-review-stale-after-clean').exists() and not is_meta and not pr_threads:
+            stale_head = 'a' * 40
+            finding_json = json.dumps({'id':'f-stale','sev':'P2','cat':'correctness','head':stale_head,'title':'Old stale finding'})
+            pr_threads.append({
+                'id': f'PRRT_stale_{pr_key}',
+                'isResolved': False,
+                'path': 'README.md',
+                'line': 1,
+                'finding_head': stale_head,
+                'comments': {'pageInfo':{'hasNextPage':False},'nodes':[
+                    {'author':{'__typename':'Bot','login':'github-actions'},
+                     'body':'Stale finding.\\n<!-- droid-finding:v1 '+finding_json+' -->\\n<!-- factory-pr-inline-comment: run-type=droid-review -->'}]},
+            })
+        threads_out = [{'isResolved':False}] if (root/'unresolved-thread').exists() else pr_threads
+        has_unresolved = any(t.get('isResolved') is not True for t in threads_out)
+        merge_status = 'BLOCKED' if ((root/'merge-state-blocked').exists() or has_unresolved) else 'CLEAN'
         value = {'data':{'repository':{
             'pullRequest':{
                 'reviewDecision':decision,
-                'mergeStateStatus':'BLOCKED' if (root/'merge-state-blocked').exists() else 'CLEAN',
-                'reviewThreads':{'pageInfo':{'hasNextPage':False},'nodes':
-                    [{'isResolved':False}] if (root/'unresolved-thread').exists() else []},
+                'mergeStateStatus':merge_status,
+                'reviewThreads':{'pageInfo':{'hasNextPage':False},'nodes':threads_out},
                 'latestOpinionatedReviews':{'pageInfo':{'hasNextPage':False},'nodes':reviews}},
             'ref':{'name':'main','branchProtectionRule':classic_rule}}}}
 elif args[0] == 'api' and '/jobs?' in args[1]:
@@ -288,6 +346,19 @@ for pr in state['prs']:
             {'id':'resolved-1','sev':'P1','state':'resolved'},
             {'id':'dismissed-1','sev':'P2','state':'dismissed',
              'finding':{'id':'dismissed-1','severity':'P2','state':'dismissed'}}]}
+        readme_show = subprocess.run(['git','--git-dir',str(root/'remote.git'),'show',head+':README.md'],
+                                     capture_output=True, text=True)
+        readme_body = readme_show.stdout if readme_show.returncode == 0 else ''
+        is_meta_pr = pr.get('headRefName', '').startswith('meta/')
+        if (((root/'bot-review-until-fixed').exists() and not is_meta_pr and 'Droid review fixed.' not in readme_body)
+                or ((root/'bot-review-always-open').exists() and not is_meta_pr)
+                or ((root/'bot-review-with-human-reply').exists() and not is_meta_pr and 'Droid review fixed.' not in readme_body)
+                or ((root/'bot-review-on-metadata').exists() and is_meta_pr)):
+            summary['findings'].append({
+                'id':'f-doc-fix','sev':'P2','state':'open',
+                'finding':{'id':'f-doc-fix','title':'Fix README wording','severity':'P2',
+                           'path':'README.md','line':1,'body':'Clarify README documentation wording.','state':'open'}
+            })
         if (root/'open-review-finding').exists(): summary['findings'][0]['state'] = 'open'
         if (root/'nested-open-review-finding').exists(): summary['findings'][1]['finding']['state'] = 'open'
         if (root/'mismatched-nested-severity').exists(): summary['findings'][1]['finding']['severity'] = 'P1'
@@ -1895,6 +1966,104 @@ os.execv(real,[real,*args])
         self.assertFalse(state["closed"])
         self.assertEqual([pr["state"] for pr in state["prs"]], ["OPEN"])
 
+    def revises_and_resolves_bot_threads_when_droid_review_reports_open_findings(self):
+        (self.directory / "mode").write_text("droid-review-fix")
+        (self.directory / "bot-review-until-fixed").touch()
+        result = self.controller(timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
+        self.assertEqual(len(state.get("resolved_threads", [])), 1)
+        self.assertEqual(len(state.get("thread_replies", [])), 1)
+        self.assertIn("Addressed in ", state["thread_replies"][0]["body"])
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 1)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        impl_calls = [call for call in calls if call["context"]["stage"] == "implement"]
+        self.assertEqual(len(impl_calls), 1)
+        self.assertIn("untrusted review data", impl_calls[0]["context"]["feedback"])
+        self.assertIn("Fix README wording", impl_calls[0]["context"]["feedback"])
+
+    def revises_existing_open_pr_with_droid_review_findings_on_resume(self):
+        (self.directory / "deny-atomic-push").touch()
+        first = self.controller(timeout=60)
+        self.assertNotEqual(first.returncode, 0)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["OPEN"])
+        (self.directory / "deny-atomic-push").unlink()
+        (self.directory / "mode").write_text("droid-review-fix")
+        (self.directory / "bot-review-until-fixed").touch()
+        resumed = self.controller(timeout=60)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
+        self.assertEqual(len(state.get("resolved_threads", [])), 1)
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 1)
+
+    def rejects_human_participated_bot_thread_without_revising_or_resolving(self):
+        (self.directory / "mode").write_text("droid-review-fix")
+        (self.directory / "bot-review-with-human-reply").touch()
+        result = self.controller(timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("review threads are unresolved", result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertFalse(state["closed"])
+        self.assertEqual(state.get("resolved_threads", []), [])
+        self.assertEqual(state.get("thread_replies", []), [])
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 0)
+
+    def rejects_droid_review_findings_on_metadata_pr_without_launching_worker(self):
+        (self.directory / "mode").write_text("droid-review-fix")
+        (self.directory / "bot-review-on-metadata").touch()
+        result = self.controller(timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("review threads are unresolved", result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertFalse(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "OPEN"])
+        self.assertEqual(state.get("resolved_threads", []), [])
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 0)
+
+    def exhausts_revision_budget_when_droid_review_findings_persist(self):
+        (self.directory / "mode").write_text("droid-review-fix")
+        (self.directory / "bot-review-always-open").touch()
+        first = self.controller(timeout=60)
+        self.assertNotEqual(first.returncode, 0)
+        self.assertIn("revision budget exhausted", first.stderr)
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 3)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 3)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertFalse(state["closed"])
+        resolved_after_first = len(state.get("resolved_threads", []))
+        second = self.controller(timeout=60)
+        self.assertNotEqual(second.returncode, 0)
+        self.assertIn("revision budget exhausted", second.stderr)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 3)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertEqual(len(state.get("resolved_threads", [])), resolved_after_first)
+
+    def resolves_stale_prior_head_bot_threads_after_clean_current_head_droid_review(self):
+        (self.directory / "bot-review-stale-after-clean").touch()
+        result = self.controller(timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = json.loads((self.directory / "forge-state.json").read_text())
+        self.assertTrue(state["closed"])
+        self.assertEqual([pr["state"] for pr in state["prs"]], ["MERGED", "MERGED"])
+        self.assertEqual(len(state.get("resolved_threads", [])), 1)
+        self.assertIn("Verified resolved on ", state["thread_replies"][0]["body"])
+        report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+        self.assertEqual(report["checkpoint"]["attempts"]["revision"], 0)
+        calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+        self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 0)
+
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryDeliveryTests(name) for name in
@@ -1961,4 +2130,10 @@ def load_tests(loader, tests, pattern):
                               "pauses_cleanly_on_quota_during_partial_handoff_revision",
                               "rejects_handoff_revision_that_adds_duplicate_work_item_for_slug_before_commit",
                               "allows_distinct_work_item_slugs_sharing_a_suffix",
-                              "rejects_main_refresh_that_introduces_duplicate_work_item_ownership_before_push"))
+                              "rejects_main_refresh_that_introduces_duplicate_work_item_ownership_before_push",
+                              "revises_and_resolves_bot_threads_when_droid_review_reports_open_findings",
+                              "revises_existing_open_pr_with_droid_review_findings_on_resume",
+                              "rejects_human_participated_bot_thread_without_revising_or_resolving",
+                              "rejects_droid_review_findings_on_metadata_pr_without_launching_worker",
+                              "exhausts_revision_budget_when_droid_review_findings_persist",
+                              "resolves_stale_prior_head_bot_threads_after_clean_current_head_droid_review"))
