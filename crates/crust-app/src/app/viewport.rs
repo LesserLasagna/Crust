@@ -152,7 +152,8 @@ impl PaintApp {
                     egui::Sense::click(),
                 );
                 let mut canvas_rect = None;
-                egui::ScrollArea::both().show(ui, |ui| {
+                let mut selection_handle_visuals = Vec::new();
+                let scroll_out = egui::ScrollArea::both().show(ui, |ui| {
                     #[expect(
                         clippy::cast_precision_loss,
                         reason = "canvas dimensions are <= 16_384 and fit exactly in f32"
@@ -211,29 +212,21 @@ impl PaintApp {
 
                     self.paint_selection_outline(&painter, rect);
                     self.paint_history_flash(&painter, rect);
-                    selection_handles::draw_and_handle_selection_handles(ui, rect, &mut self.state);
+                    selection_handle_visuals =
+                        selection_handles::handle_selection_handles(ui, rect, &mut self.state);
                     resize_handles::draw_and_handle_resize_handles(ui, rect, &mut self.state);
                     if self.texture_error.is_none() {
                         self.handle_viewport_pointer(&response, rect);
                     }
                 });
-                if palette.use_corner_brackets
-                    && let Some(rect) = canvas_rect
-                {
-                    // Paint after ScrollArea so its post-pass clip does not trim the 1px L-reticles
-                    // on initial scroll, while bounding them to the viewport margin.
-                    let bracket_painter = ui.painter().with_clip_rect(
-                        ui.clip_rect()
-                            .intersect(viewport_rect.expand(theme::HAIRLINE_WIDTH)),
-                    );
-                    theme::paint_corner_brackets(
-                        &bracket_painter,
-                        rect.expand(theme::HAIRLINE_WIDTH),
-                        8.0,
-                        theme::HAIRLINE_WIDTH,
-                        palette.spark,
-                    );
-                }
+                paint_viewport_overlays(
+                    ui,
+                    viewport_rect,
+                    scroll_out.inner_rect,
+                    canvas_rect,
+                    &selection_handle_visuals,
+                    palette,
+                );
                 self.commit_floating_on_surrounding_click(&bg_response, canvas_rect);
                 if self.texture.is_none()
                     && let Some(err) = &self.texture_error
@@ -241,6 +234,41 @@ impl PaintApp {
                     paint_texture_error(ui, viewport_rect, palette, err);
                 }
             });
+    }
+}
+
+fn paint_viewport_overlays(
+    ui: &egui::Ui,
+    viewport_rect: egui::Rect,
+    scroll_inner_rect: egui::Rect,
+    canvas_rect: Option<egui::Rect>,
+    selection_handles: &[selection_handles::SelectionHandlePaint],
+    palette: theme::ThemePalette,
+) {
+    if palette.use_corner_brackets
+        && let Some(rect) = canvas_rect
+    {
+        // Paint after ScrollArea so its post-pass clip does not trim the 1px L-reticles
+        // on initial scroll, while bounding them to the viewport margin.
+        let bracket_painter = ui.painter().with_clip_rect(
+            ui.clip_rect()
+                .intersect(viewport_rect.expand(theme::HAIRLINE_WIDTH)),
+        );
+        theme::paint_corner_brackets(
+            &bracket_painter,
+            rect.expand(theme::HAIRLINE_WIDTH),
+            8.0,
+            palette.spark,
+        );
+    }
+    if !selection_handles.is_empty() {
+        // Paint selection resize handles above canvas L-reticles while keeping them
+        // clipped to the scroll viewport margin.
+        let handle_painter = ui.painter().with_clip_rect(
+            ui.clip_rect()
+                .intersect(scroll_inner_rect.expand(selection_handles::HANDLE_SIZE * 0.5)),
+        );
+        selection_handles::paint_selection_handles(&handle_painter, selection_handles, palette);
     }
 }
 

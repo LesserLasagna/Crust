@@ -4,7 +4,8 @@ use crust_core::{PALETTE_16, Tool};
 use eframe::egui;
 
 use super::pixel_icons::{
-    ActionGlyph, action_bitmap, paint_bitmap, paint_bitmap_with, paint_brand_mark, tool_bitmap,
+    ActionGlyph, action_bitmap, bitmap_logical_size, paint_bitmap, paint_bitmap_with,
+    paint_brand_mark, tool_bitmap,
 };
 use super::{PaintApp, from_color32, to_color32};
 use crate::preferences::{ChromeDensity, format_hex_rgb};
@@ -274,8 +275,12 @@ pub(super) fn menu_item_with_hint(
     hint: &str,
     enabled: bool,
     checked: Option<bool>,
-    a11y_label: &str,
 ) -> egui::Response {
+    let a11y_label = if hint.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label} ({hint})")
+    };
     let palette = theme::active_palette(ui.ctx());
     let text_color = if enabled {
         palette.text
@@ -351,9 +356,14 @@ pub(super) fn menu_item_with_hint(
     });
     resp.widget_info(|| {
         effective_checked.map_or_else(
-            || egui::WidgetInfo::labeled(egui::Role::Button, enabled, a11y_label),
+            || egui::WidgetInfo::labeled(egui::Role::Button, enabled, a11y_label.as_str()),
             |is_checked| {
-                egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, is_checked, a11y_label)
+                egui::WidgetInfo::selected(
+                    egui::Role::CheckBox,
+                    enabled,
+                    is_checked,
+                    a11y_label.as_str(),
+                )
             },
         )
     });
@@ -444,13 +454,7 @@ fn paint_tool_tile(
     let (rect, resp, fg_color) =
         allocate_styled_tile(ui, tile_size, tile_mode_from_selected(selected));
     if selected && palette.use_corner_brackets {
-        theme::paint_corner_brackets(
-            ui.painter(),
-            rect.shrink(1.0),
-            5.0,
-            theme::HAIRLINE_WIDTH,
-            palette.viewport,
-        );
+        theme::paint_corner_brackets(ui.painter(), rect.shrink(1.0), 5.0, palette.viewport);
     }
     let key_color = if selected {
         palette.viewport
@@ -1005,9 +1009,10 @@ impl PaintApp {
             let word_galley =
                 ui.painter()
                     .layout_no_wrap(state_word.to_owned(), font_id.clone(), state_color);
-            let icon_w = 7.0;
+            let bitmap = action_bitmap(state_glyph);
+            let icon_size = bitmap_logical_size(ui.painter(), &bitmap, 1.0);
             let icon_gap = 4.0;
-            let state_w = icon_w + icon_gap + word_galley.size().x;
+            let state_w = icon_size.x + icon_gap + word_galley.size().x;
             let msg_reserve = if self.state.status_message.is_empty() {
                 0.0
             } else {
@@ -1034,24 +1039,27 @@ impl PaintApp {
                     );
                 });
                 let (badge_rect, badge_resp) = ui.allocate_exact_size(
-                    egui::vec2(state_w, word_galley.size().y.max(12.0)),
+                    egui::vec2(state_w, word_galley.size().y.max(icon_size.y).max(12.0)),
                     egui::Sense::hover(),
                 );
                 let icon_rect = egui::Rect::from_center_size(
-                    egui::pos2(badge_rect.min.x + icon_w * 0.5, badge_rect.center().y),
-                    egui::vec2(icon_w, 7.0),
+                    egui::pos2(
+                        icon_size.x.mul_add(0.5, badge_rect.min.x),
+                        badge_rect.center().y,
+                    ),
+                    icon_size,
                 );
                 paint_bitmap_with(
                     ui.painter(),
                     icon_rect,
-                    &action_bitmap(state_glyph),
+                    &bitmap,
                     1.0,
                     state_color,
                     Some(state_color),
                 );
                 ui.painter().galley(
                     egui::pos2(
-                        badge_rect.min.x + icon_w + icon_gap,
+                        badge_rect.min.x + icon_size.x + icon_gap,
                         word_galley.size().y.mul_add(-0.5, badge_rect.center().y),
                     ),
                     word_galley,

@@ -334,14 +334,7 @@ fn menu_item_with_hint_renders_right_aligned_steel_shortcut_hint() {
             ..Default::default()
         },
         |ui| {
-            let _ = crate::app::chrome::menu_item_with_hint(
-                ui,
-                "Save",
-                "Ctrl+S",
-                true,
-                None,
-                "Save (Ctrl+S)",
-            );
+            let _ = crate::app::chrome::menu_item_with_hint(ui, "Save", "Ctrl+S", true, None);
         },
     );
     out.textures_delta.clear();
@@ -460,14 +453,7 @@ fn menu_checkbox_announces_toggled_true_on_click() {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     let test_item = |ui: &mut egui::Ui, was_checked: bool| {
-        crate::app::chrome::menu_item_with_hint(
-            ui,
-            "Pixel Grid",
-            "Ctrl+G",
-            true,
-            Some(was_checked),
-            "Pixel Grid (Ctrl+G)",
-        )
+        crate::app::chrome::menu_item_with_hint(ui, "Pixel Grid", "Ctrl+G", true, Some(was_checked))
     };
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0));
     let mut out = ctx.run_ui(
@@ -540,7 +526,6 @@ fn menu_checkbox_announces_toggled_false_on_enter() {
                 "",
                 true,
                 Some(true),
-                "History Timeline",
             );
             resp.request_focus();
         },
@@ -565,7 +550,6 @@ fn menu_checkbox_announces_toggled_false_on_enter() {
                 "",
                 true,
                 Some(true),
-                "History Timeline",
             );
             assert!(resp.clicked());
         },
@@ -612,7 +596,8 @@ fn modal_brackets_wait_for_visible_pass_and_canvas_brackets_stay_unclipped() {
     let ctx = egui::Context::default();
     let prev_max_passes = ctx.options(|o| o.max_passes);
     ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
-    let mut app = PaintApp::new_with_ctx(&ctx);
+    let mut app =
+        PaintApp::from_loaded_preferences(&ctx, crate::preferences::UserPreferences::default());
     app.state
         .set_preferences_storage(crate::state::PreferencesStorage::MemoryOnly);
     app.state.open_settings_modal();
@@ -630,7 +615,10 @@ fn modal_brackets_wait_for_visible_pass_and_canvas_brackets_stay_unclipped() {
 
     // 40x30 canvas at 100% zoom keeps all 4 L-reticle arms strictly inside their clip rect.
     let canvas_ctx = egui::Context::default();
-    let mut canvas_app = PaintApp::new_with_ctx(&canvas_ctx);
+    let mut canvas_app = PaintApp::from_loaded_preferences(
+        &canvas_ctx,
+        crate::preferences::UserPreferences::default(),
+    );
     canvas_app.state.canvas =
         crust_core::Canvas::new(40, 30, crust_core::Color::WHITE).expect("40x30 canvas");
     canvas_app.state.set_zoom(1.0);
@@ -693,4 +681,237 @@ fn startup_theme_loads_default_when_missing_and_honors_saved_nocturne_prefs() {
         Some(crate::preferences::UiTheme::NocturneForge)
     );
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn theme_transition_refreshes_root_ui_style_on_first_frame() {
+    let ds = theme::ThemePalette::dawn_signalis();
+    let nf = theme::ThemePalette::nocturne_forge();
+    let ctx = egui::Context::default();
+    let mut app =
+        PaintApp::from_loaded_preferences(&ctx, crate::preferences::UserPreferences::default());
+    app.state
+        .set_preferences_storage(crate::state::PreferencesStorage::MemoryOnly);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+
+    let mut settle = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| app.render_ui(ui),
+    );
+    settle.textures_delta.clear();
+
+    // Forward transition: Settings preview switches DawnSignalis -> NocturneForge.
+    app.state.open_settings_modal();
+    if let crate::state::ActiveModal::Settings(draft) = &mut app.state.modal {
+        draft.theme = crate::preferences::UiTheme::NocturneForge;
+    }
+    let mut root_panel_fill = None;
+    let mut forward = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            app.render_ui(ui);
+            root_panel_fill = Some(ui.style().visuals.panel_fill);
+        },
+    );
+    assert_eq!(root_panel_fill, Some(nf.ground));
+    assert!(
+        forward
+            .viewport_output
+            .values()
+            .any(|v| v.repaint_delay.is_zero()),
+        "theme transition should request an immediate repaint"
+    );
+    let has_nf_panel = forward
+        .shapes
+        .iter()
+        .any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == nf.panel));
+    assert!(
+        has_nf_panel,
+        "first forward frame should paint NF panel fill"
+    );
+    forward.textures_delta.clear();
+
+    // Revert transition: Cancel restores DawnSignalis on the very first frame.
+    app.state.modal = crate::state::ActiveModal::None;
+    let mut revert_panel_fill = None;
+    let mut revert = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            app.render_ui(ui);
+            revert_panel_fill = Some(ui.style().visuals.panel_fill);
+        },
+    );
+    assert_eq!(revert_panel_fill, Some(ds.ground));
+    let has_ds_ground = revert
+        .shapes
+        .iter()
+        .any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == ds.ground));
+    assert!(
+        has_ds_ground,
+        "first revert frame should paint DS ground fill"
+    );
+    revert.textures_delta.clear();
+}
+
+#[test]
+fn status_badge_icon_and_label_do_not_overlap_at_half_dpi() {
+    let ds = theme::ThemePalette::dawn_signalis();
+    let ctx = egui::Context::default();
+    let mut app =
+        PaintApp::from_loaded_preferences(&ctx, crate::preferences::UserPreferences::default());
+    app.state
+        .set_preferences_storage(crate::state::PreferencesStorage::MemoryOnly);
+    assert!(
+        app.state.canvas.set_pixel(0, 0, crust_core::Color::BLACK),
+        "mark canvas dirty"
+    );
+
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1024.0, 768.0),
+            )),
+            viewports: std::iter::once((
+                egui::ViewportId::ROOT,
+                egui::ViewportInfo {
+                    native_pixels_per_point: Some(0.5),
+                    ..Default::default()
+                },
+            ))
+            .collect(),
+            ..Default::default()
+        },
+        |ui| app.render_ui(ui),
+    );
+    out.textures_delta.clear();
+
+    let label_pos = out
+        .shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == "modified" => Some(t.pos),
+            _ => None,
+        })
+        .expect("modified status badge label rendered");
+    let icon_cells: Vec<egui::Rect> = out
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Rect(r)
+                if r.fill == ds.status_waiting
+                    && r.rect.center().y >= label_pos.y - 10.0
+                    && r.rect.center().y <= label_pos.y + 24.0
+                    && r.rect.width() <= 2.5
+                    && r.rect.height() <= 2.5 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!icon_cells.is_empty(), "status badge icon pixels rendered");
+    for cell in icon_cells {
+        assert!(
+            cell.max.x <= label_pos.x,
+            "status icon cell {cell:?} overlaps label at x={}",
+            label_pos.x
+        );
+    }
+}
+
+#[test]
+fn selection_handles_paint_above_canvas_corner_reticles() {
+    let ds = theme::ThemePalette::dawn_signalis();
+    let ctx = egui::Context::default();
+    let mut app =
+        PaintApp::from_loaded_preferences(&ctx, crate::preferences::UserPreferences::default());
+    app.state.canvas =
+        crust_core::Canvas::new(40, 30, crust_core::Color::WHITE).expect("40x30 canvas");
+    app.state.set_zoom(1.0);
+    app.state.texture_dirty = true;
+    app.state.selection = Some(crate::state::ActiveSelection {
+        bounds: crust_core::SelectionRect::new(0, 0, 40, 30).expect("full-canvas selection rect"),
+        floating: None,
+    });
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+
+    let mut first = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| app.render_ui(ui),
+    );
+    first.textures_delta.clear();
+    let nw_corner = app.canvas_rect.expect("canvas_rect populated").left_top();
+
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::PointerMoved(nw_corner)],
+            ..Default::default()
+        },
+        |ui| app.render_ui(ui),
+    );
+    out.textures_delta.clear();
+
+    let last_reticle = out
+        .shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match &c.shape {
+            egui::Shape::Rect(r)
+                if r.fill == ds.spark
+                    && ((r.rect.width() - 8.0).abs() < 0.1
+                        && (r.rect.height() - 1.0).abs() < 0.1
+                        || (r.rect.width() - 1.0).abs() < 0.1
+                            && (r.rect.height() - 8.0).abs() < 0.1) =>
+            {
+                Some(i)
+            }
+            _ => None,
+        })
+        .next_back()
+        .expect("canvas corner reticles rendered");
+
+    let handle_indices: Vec<usize> = out
+        .shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match &c.shape {
+            egui::Shape::Rect(r)
+                if (r.fill == ds.accent_coral || r.fill == ds.spark)
+                    && (r.rect.width() - 6.0).abs() < 0.1
+                    && (r.rect.height() - 6.0).abs() < 0.1 =>
+            {
+                Some(i)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(handle_indices.len(), 8, "all 8 selection handles rendered");
+    let has_hovered_nw = out.shapes.iter().any(|c| {
+        matches!(
+            &c.shape,
+            egui::Shape::Rect(r)
+                if r.fill == ds.accent_coral
+                    && (r.rect.width() - 6.0).abs() < 0.1
+                    && (r.rect.height() - 6.0).abs() < 0.1
+        )
+    });
+    assert!(has_hovered_nw, "hovered NW handle rendered in accent_coral");
+    assert!(
+        handle_indices[0] > last_reticle,
+        "selection handles ({handle_indices:?}) must paint after canvas reticles ({last_reticle})"
+    );
 }

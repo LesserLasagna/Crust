@@ -753,8 +753,8 @@ impl PaintApp {
     /// Adds the menu item of `command`, named from the command table with right-aligned
     /// shortcut hint, and runs the command through the path shared with its shortcut and Omni Bar.
     fn menu_command(&mut self, ui: &mut egui::Ui, command: OmniCommand, enabled: bool) {
-        let (label, hint, a11y) = menu_parts(command);
-        if chrome::menu_item_with_hint(ui, label, &hint, enabled, None, &a11y).clicked() {
+        let (label, hint, _) = menu_parts(command);
+        if chrome::menu_item_with_hint(ui, label, &hint, enabled, None).clicked() {
             self.run_omni_command(command);
             ui.close();
         }
@@ -774,7 +774,7 @@ impl PaintApp {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 ui.separator();
-                if chrome::menu_item_with_hint(ui, "Quit", "", true, None, "Quit").clicked() {
+                if chrome::menu_item_with_hint(ui, "Quit", "", true, None).clicked() {
                     self.state.request_quit();
                     ui.close();
                 }
@@ -794,15 +794,8 @@ impl PaintApp {
             self.menu_shortcut(ui, ShortcutCommand::Copy, true);
             self.menu_shortcut(ui, ShortcutCommand::Paste, true);
             self.menu_shortcut(ui, ShortcutCommand::DeleteSelection, has_selection);
-            if chrome::menu_item_with_hint(
-                ui,
-                "Crop to Selection",
-                "",
-                has_selection,
-                None,
-                "Crop to Selection",
-            )
-            .clicked()
+            if chrome::menu_item_with_hint(ui, "Crop to Selection", "", has_selection, None)
+                .clicked()
             {
                 self.state.crop_to_selection();
                 ui.close();
@@ -825,9 +818,7 @@ impl PaintApp {
                 .filter(transforms)
                 .chain(COMMANDS.iter().filter(resize))
             {
-                if chrome::menu_item_with_hint(ui, entry.label, "", true, None, entry.label)
-                    .clicked()
-                {
+                if chrome::menu_item_with_hint(ui, entry.label, "", true, None).clicked() {
                     self.run_omni_command(entry.command);
                     ui.close();
                 }
@@ -856,7 +847,7 @@ impl PaintApp {
                 self.menu_shortcut(ui, command, true);
             }
             ui.separator();
-            let (grid_label, grid_hint, grid_a11y) =
+            let (grid_label, grid_hint, _) =
                 menu_parts(OmniCommand::Shortcut(ShortcutCommand::TogglePixelGrid));
             if chrome::menu_item_with_hint(
                 ui,
@@ -864,21 +855,19 @@ impl PaintApp {
                 &grid_hint,
                 true,
                 Some(self.state.show_pixel_grid),
-                &grid_a11y,
             )
             .clicked()
             {
                 self.state.toggle_pixel_grid();
                 ui.close();
             }
-            let (tl_label, tl_hint, tl_a11y) = menu_parts(OmniCommand::ToggleHistoryTimeline);
+            let (tl_label, tl_hint, _) = menu_parts(OmniCommand::ToggleHistoryTimeline);
             if chrome::menu_item_with_hint(
                 ui,
                 tl_label,
                 &tl_hint,
                 true,
                 Some(self.state.show_history_timeline),
-                &tl_a11y,
             )
             .clicked()
             {
@@ -886,10 +875,8 @@ impl PaintApp {
                 ui.close();
             }
             ui.separator();
-            let (omni_label, omni_hint, omni_a11y) = omni_bar_menu_parts();
-            if chrome::menu_item_with_hint(ui, omni_label, &omni_hint, true, None, &omni_a11y)
-                .clicked()
-            {
+            let (omni_label, omni_hint, _) = omni_bar_menu_parts();
+            if chrome::menu_item_with_hint(ui, omni_label, &omni_hint, true, None).clicked() {
                 self.state.open_omni_bar();
                 ui.close();
             }
@@ -1332,6 +1319,8 @@ impl PaintApp {
         };
         if theme::applied_theme(&ctx) != Some(wanted_theme) {
             theme::apply_theme(&ctx, wanted_theme);
+            *ui.style_mut() = (*ctx.global_style()).clone();
+            ctx.request_repaint();
         }
         self.state
             .set_max_texture_side(ctx.input(|i| u32::try_from(i.max_texture_side).ok()));

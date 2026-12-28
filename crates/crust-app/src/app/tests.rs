@@ -666,7 +666,7 @@ fn headless_viewport_close_interception_and_confirm_unsaved() {
 }
 
 fn grid_line_count(ctx: &egui::Context, app: &mut PaintApp) -> usize {
-    let grid_color = crate::theme::active_palette(ctx).pixel_grid;
+    let grid_color = crate::theme::active_palette(ctx).pixel_grid_color();
     let mut output = ctx.run_ui(viewport_input(Vec::new()), |ui| app.render_ui(ui));
     output.textures_delta.clear();
     output

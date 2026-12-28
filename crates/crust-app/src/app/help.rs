@@ -14,35 +14,17 @@ impl PaintApp {
     /// Renders the top-level `Help` menu (`About Crust`, `Check for Updates...`, `Wiki`).
     pub(super) fn ui_help_menu(&mut self, ui: &mut egui::Ui) {
         quiet_menu_button(ui, "Help", |ui| {
-            if menu_item_with_hint(ui, "About Crust", "", true, None, "About Crust").clicked() {
+            if menu_item_with_hint(ui, "About Crust", "", true, None).clicked() {
                 self.state.open_about_modal();
                 ui.close();
             }
-            if menu_item_with_hint(
-                ui,
-                "Check for Updates...",
-                "",
-                true,
-                None,
-                "Check for Updates...",
-            )
-            .clicked()
-            {
+            if menu_item_with_hint(ui, "Check for Updates...", "", true, None).clicked() {
                 let ctx = ui.ctx().clone();
                 self.trigger_update_check(&ctx);
                 ui.close();
             }
             ui.separator();
-            if menu_item_with_hint(
-                ui,
-                "Wiki / Documentation",
-                "",
-                true,
-                None,
-                "Wiki / Documentation",
-            )
-            .clicked()
-            {
+            if menu_item_with_hint(ui, "Wiki / Documentation", "", true, None).clicked() {
                 let _ = updates::open_external_url(ui.ctx(), updates::WIKI_URL);
                 ui.close();
             }

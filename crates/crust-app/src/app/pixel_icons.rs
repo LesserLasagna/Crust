@@ -284,6 +284,32 @@ pub(super) const fn action_bitmap(glyph: ActionGlyph) -> [&'static str; 7] {
     }
 }
 
+fn physical_cell_metrics(painter: &egui::Painter, cell_points: f32) -> (f32, f32) {
+    let raw_ppp = painter.pixels_per_point();
+    let ppp = if raw_ppp > 0.0 { raw_ppp } else { 1.0 };
+    let phys_cell = (cell_points.max(0.5) * ppp).round().max(1.0);
+    (ppp, phys_cell / ppp)
+}
+
+/// Returns the logical size rendered by [`paint_bitmap_with`] for `rows` and `cell_points`.
+pub(super) fn bitmap_logical_size(
+    painter: &egui::Painter,
+    rows: &[&str],
+    cell_points: f32,
+) -> egui::Vec2 {
+    let row_count = rows.len();
+    let col_count = rows.first().map_or(0, |row| row.len());
+    if row_count == 0 || col_count == 0 {
+        return egui::Vec2::ZERO;
+    }
+    let (_, cell) = physical_cell_metrics(painter, cell_points);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "icon grid dimensions are <= 16 pixels"
+    )]
+    egui::vec2(col_count as f32 * cell, row_count as f32 * cell)
+}
+
 /// Renders a crisp bitmap inside `bounds` snapped to physical-pixel cells, supporting
 /// `'#'` (`primary`) and optional `'*'` (`accent`, falling back to `primary`).
 pub(super) fn paint_bitmap_with(
@@ -299,10 +325,7 @@ pub(super) fn paint_bitmap_with(
     if row_count == 0 || col_count == 0 {
         return;
     }
-    let raw_ppp = painter.pixels_per_point();
-    let ppp = if raw_ppp > 0.0 { raw_ppp } else { 1.0 };
-    let phys_cell = (cell_points.max(0.5) * ppp).round().max(1.0);
-    let cell = phys_cell / ppp;
+    let (ppp, cell) = physical_cell_metrics(painter, cell_points);
 
     #[expect(
         clippy::cast_precision_loss,
@@ -310,8 +333,10 @@ pub(super) fn paint_bitmap_with(
     )]
     let (grid_w, grid_h) = (col_count as f32 * cell, row_count as f32 * cell);
     let snap = |val: f32| (val * ppp).round() / ppp;
-    let origin_x = snap(grid_w.mul_add(-0.5, bounds.center().x)).max(bounds.min.x);
-    let origin_y = snap(grid_h.mul_add(-0.5, bounds.center().y)).max(bounds.min.y);
+    let origin_x = snap(grid_w.mul_add(-0.5, bounds.center().x))
+        .clamp(bounds.min.x, (bounds.max.x - grid_w).max(bounds.min.x));
+    let origin_y = snap(grid_h.mul_add(-0.5, bounds.center().y))
+        .clamp(bounds.min.y, (bounds.max.y - grid_h).max(bounds.min.y));
     let accent_color = accent.unwrap_or(primary);
 
     for (r, row) in rows.iter().enumerate() {

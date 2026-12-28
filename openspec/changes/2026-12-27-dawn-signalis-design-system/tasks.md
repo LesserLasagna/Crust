@@ -7,3 +7,4 @@
 - [x] Wire active palette, corner brackets, 2-tone square handles, pixel glyphs, quiet borderless menu triggers, and shared right-aligned `STEEL` shortcut menu helper across `app.rs`, `chrome.rs`, `timeline.rs`, `viewport.rs`, `resize_handles.rs`, `selection_handles.rs`, `settings.rs`, `help.rs`, `omni_bar.rs`, `text_overlay.rs`, and `pixel_grid.rs`.
 - [x] Update affected unit tests and add targeted theme/glyph/bracket/menu tests.
 - [x] Verify `just gate`, `cargo test -p crust-app --test gui --locked`, `scripts/build-wasm`, `scripts/test-deploy-web`, and OpenSpec checks.
+- [x] Update Auto-Wiki `User-Guide.md` generation in `scripts/build-wiki` to document `Settings -> Interface` theme selection (`Dawn × Signalis` / `Nocturne Forge`, live preview, `Save`, `Cancel`, `Escape`) and verify `scripts/build-wiki` + `scripts/test-build-wiki`.

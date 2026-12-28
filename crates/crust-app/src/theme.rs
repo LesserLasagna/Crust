@@ -43,8 +43,6 @@ pub(crate) struct ThemePalette {
     pub(crate) status_waiting: egui::Color32,
     /// Error semantic status accent (WCAG AA on ground and panel surfaces).
     pub(crate) status_error: egui::Color32,
-    /// Translucent pixel-grid overlay stroke color (`text_secondary` at 50% alpha).
-    pub(crate) pixel_grid: egui::Color32,
     /// Corner radius in logical pixels for buttons, menus, and input frames.
     pub(crate) radius_frame: u8,
     /// Corner radius in logical pixels for modal windows.
@@ -73,7 +71,6 @@ impl ThemePalette {
             status_live: STATUS_LIVE,
             status_waiting: STATUS_WAITING,
             status_error: STATUS_ERROR,
-            pixel_grid: PIXEL_GRID,
             radius_frame: RADIUS_FRAME,
             radius_modal: RADIUS_MODAL,
             use_corner_brackets: false,
@@ -83,14 +80,13 @@ impl ThemePalette {
     /// Returns the `Dawn × Signalis` `v1.1` WCAG AA pixel-terminal palette.
     #[must_use]
     pub(crate) const fn dawn_signalis() -> Self {
-        let text_secondary = egui::Color32::from_rgb(0x9e, 0xa6, 0xbe);
         Self {
             ground: egui::Color32::from_rgb(0x16, 0x19, 0x25),
             panel: egui::Color32::from_rgb(0x1f, 0x24, 0x36),
             viewport: egui::Color32::from_rgb(0x0d, 0x10, 0x1a),
             surface_hover: egui::Color32::from_rgb(0x2c, 0x32, 0x4b),
             text: egui::Color32::from_rgb(0xe8, 0xec, 0xf5),
-            text_secondary,
+            text_secondary: egui::Color32::from_rgb(0x9e, 0xa6, 0xbe),
             border_violet: egui::Color32::from_rgb(0x68, 0x72, 0x96),
             border_subtle: egui::Color32::from_rgb(0x32, 0x39, 0x52),
             accent_lavender: egui::Color32::from_rgb(0xa7, 0xa1, 0xdb),
@@ -100,16 +96,21 @@ impl ThemePalette {
             status_live: egui::Color32::from_rgb(0xe1, 0xe4, 0x9e),
             status_waiting: egui::Color32::from_rgb(0xff, 0xa4, 0x4e),
             status_error: egui::Color32::from_rgb(0xff, 0x66, 0x7a),
-            pixel_grid: egui::Color32::from_rgba_unmultiplied_const(
-                text_secondary.r(),
-                text_secondary.g(),
-                text_secondary.b(),
-                0x80,
-            ),
             radius_frame: 0,
             radius_modal: 0,
             use_corner_brackets: true,
         }
+    }
+
+    /// Returns the translucent pixel-grid overlay stroke color (`text_secondary` at 50% alpha).
+    #[must_use]
+    pub(crate) const fn pixel_grid_color(self) -> egui::Color32 {
+        egui::Color32::from_rgba_unmultiplied_const(
+            self.text_secondary.r(),
+            self.text_secondary.g(),
+            self.text_secondary.b(),
+            0x80,
+        )
     }
 
     /// Returns the standard `1px` hairline stroke for this palette.
@@ -217,14 +218,13 @@ pub(crate) fn paint_corner_brackets(
     painter: &egui::Painter,
     rect: egui::Rect,
     arm: f32,
-    thickness: f32,
     color: egui::Color32,
 ) {
     let clamped_arm = arm
         .min(rect.width() * 0.5)
         .min(rect.height() * 0.5)
         .max(0.0);
-    let t = thickness.max(0.0).min(clamped_arm);
+    let t = HAIRLINE_WIDTH.max(0.0).min(clamped_arm);
     if t <= 0.0 || clamped_arm <= 0.0 {
         return;
     }
@@ -295,7 +295,6 @@ pub(crate) fn paint_window_brackets(
             &ctx.layer_painter(response.layer_id),
             response.rect,
             8.0,
-            HAIRLINE_WIDTH,
             palette.spark,
         );
     }
@@ -445,19 +444,6 @@ pub(crate) const RADIUS_MODAL: u8 = 8;
 )]
 pub(crate) const HAIRLINE_WIDTH: f32 = 1.0;
 
-/// Translucent `TEXT_SECONDARY` (`#a6aab9` at 50% alpha) for the pixel grid overlay,
-/// visible over both light and dark canvas pixels.
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) const PIXEL_GRID: egui::Color32 = egui::Color32::from_rgba_unmultiplied_const(
-    TEXT_SECONDARY.r(),
-    TEXT_SECONDARY.g(),
-    TEXT_SECONDARY.b(),
-    0x80,
-);
-
 /// Builds [`egui::Visuals`] for the specified [`UiTheme`].
 #[must_use]
 #[expect(
@@ -596,9 +582,9 @@ mod tests {
 
     use super::{
         ACCENT_CORAL, ACCENT_LAVENDER, BORDER_SUBTLE, BORDER_VIOLET, GROUND, HAIRLINE_WIDTH, PANEL,
-        PIXEL_GRID, RADIUS_FRAME, RADIUS_MODAL, SPARK, STATUS_ERROR, STATUS_LIVE, STATUS_WAITING,
-        STEEL, SURFACE_HOVER, TEXT, TEXT_SECONDARY, ThemePalette, VIEWPORT, apply_theme,
-        menu_style_for, theme_font_definitions, visuals_for,
+        RADIUS_FRAME, RADIUS_MODAL, SPARK, STATUS_ERROR, STATUS_LIVE, STATUS_WAITING, STEEL,
+        SURFACE_HOVER, TEXT, TEXT_SECONDARY, ThemePalette, VIEWPORT, apply_theme, menu_style_for,
+        theme_font_definitions, visuals_for,
     };
     use crate::preferences::UiTheme;
 
@@ -624,11 +610,21 @@ mod tests {
         assert_eq!(STATUS_WAITING, egui::Color32::from_rgb(0xff, 0xa4, 0x4e));
         assert_eq!(STATUS_ERROR, egui::Color32::from_rgb(0xff, 0x7a, 0x73));
         assert_eq!(
-            PIXEL_GRID,
+            nf.pixel_grid_color(),
             egui::Color32::from_rgba_unmultiplied(
                 TEXT_SECONDARY.r(),
                 TEXT_SECONDARY.g(),
                 TEXT_SECONDARY.b(),
+                0x80,
+            )
+        );
+        let ds = ThemePalette::dawn_signalis();
+        assert_eq!(
+            ds.pixel_grid_color(),
+            egui::Color32::from_rgba_unmultiplied(
+                ds.text_secondary.r(),
+                ds.text_secondary.g(),
+                ds.text_secondary.b(),
                 0x80,
             )
         );
@@ -811,9 +807,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(40.0, 40.0));
-            paint_corner_brackets(ui.painter(), rect, 6.0, 1.0, ds.spark);
+            paint_corner_brackets(ui.painter(), rect, 6.0, ds.spark);
             let tiny = egui::Rect::from_min_size(egui::pos2(60.0, 10.0), egui::vec2(4.0, 4.0));
-            paint_corner_brackets(ui.painter(), tiny, 10.0, 1.0, ds.spark);
+            paint_corner_brackets(ui.painter(), tiny, 10.0, ds.spark);
             paint_square_handle(
                 ui.painter(),
                 egui::Rect::from_min_size(egui::pos2(80.0, 10.0), egui::vec2(7.0, 7.0)),
