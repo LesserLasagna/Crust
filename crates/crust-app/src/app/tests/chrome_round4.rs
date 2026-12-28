@@ -104,6 +104,24 @@ fn dropdown_stays_open_on_scrollbar_track_click_and_dismisses_on_esc_outside_and
 
     let open = open_edit_menu_at_290(&ctx, &mut app, screen);
     let (undo_rect, popup_clip) = find_text(&open, "Undo").expect("Undo visible in Edit");
+    let ds = theme::ThemePalette::dawn_signalis();
+    let popup_frame = open
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Rect(r)
+                if r.fill == ds.panel
+                    && r.rect.contains_rect(undo_rect)
+                    && r.rect.width() >= 190.0 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("Edit popup frame rendered");
+    assert!(
+        popup_frame.bottom() <= screen.max.y,
+        "Edit popup frame {popup_frame:?} must fit inside viewport {screen:?}"
+    );
     // Click near the bottom-right corner of the scrollable menu popup (below the thumb track).
     let track_pos = egui::pos2(popup_clip.right() - 4.0, popup_clip.bottom() - 8.0);
     assert!(track_pos.y > undo_rect.bottom());
@@ -158,7 +176,14 @@ fn dropdown_arrow_navigation_scrolls_newly_focused_settings_into_view() {
     app.state
         .set_preferences_storage(PreferencesStorage::MemoryOnly);
 
-    let _ = open_edit_menu_at_290(&ctx, &mut app, screen);
+    let initial_open = open_edit_menu_at_290(&ctx, &mut app, screen);
+    let initially_unclipped = find_text(&initial_open, "Settings...").is_some_and(|(r, c)| {
+        r.top() >= c.top() - 0.5 && r.bottom() <= c.bottom() + 0.5 && r.bottom() <= screen.bottom()
+    });
+    assert!(
+        !initially_unclipped,
+        "Settings... should start clipped outside the 290pt Edit dropdown scroll clip"
+    );
     // Navigate down across all Edit items until Settings... receives keyboard focus.
     let mut settings_visible = None;
     for _ in 0..16 {
@@ -309,7 +334,8 @@ fn compact_sidebar_tool_glyphs_stay_inside_tiles_at_quarter_dpi() {
             }
             _ => None,
         })
-        .fold(f32::INFINITY, f32::min);
+        .min_by(f32::total_cmp)
+        .expect("next row tile rendered below Select tile");
     assert!(
         next_row_top >= select_tile.bottom(),
         "next row tile starts at {next_row_top} above Select tile bottom {}",
@@ -452,4 +478,85 @@ fn visible_east_selection_grip_wins_drag_over_vertical_scrollbar() {
     );
     assert_eq!(app.state.canvas.width(), 500);
     assert_eq!(app.state.canvas.height(), 400);
+}
+
+#[test]
+fn active_selection_handle_commits_when_dragged_outside_visible_clip() {
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 400.0));
+    let mut app = PaintApp::from_loaded_preferences(&ctx, UserPreferences::default());
+    app.state
+        .set_preferences_storage(PreferencesStorage::MemoryOnly);
+    app.state.canvas =
+        crust_core::Canvas::new(120, 80, crust_core::Color::WHITE).expect("120x80 canvas");
+    app.state.set_zoom(4.0);
+    app.state.texture_dirty = true;
+    app.state.selection = Some(ActiveSelection {
+        bounds: crust_core::SelectionRect::new(0, 0, 20, 20).expect("initial selection"),
+        floating: None,
+    });
+    let _ = run_on(&ctx, &mut app, screen, 1.0, vec![]);
+    let _ = run_on(&ctx, &mut app, screen, 1.0, vec![]);
+    let canvas = app.canvas_rect.expect("canvas_rect populated");
+    let east_press = egui::pos2(
+        20.0_f32.mul_add(4.0, canvas.left()),
+        10.0_f32.mul_add(4.0, canvas.top()),
+    );
+    let outside_viewport = egui::pos2(screen.right() + 120.0, east_press.y);
+    let btn = |pos, pressed| {
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    };
+
+    let _ = run_on(
+        &ctx,
+        &mut app,
+        screen,
+        1.0,
+        vec![egui::Event::PointerMoved(east_press)],
+    );
+    let _ = run_on(&ctx, &mut app, screen, 1.0, btn(east_press, true));
+    let _ = run_on(
+        &ctx,
+        &mut app,
+        screen,
+        1.0,
+        vec![egui::Event::PointerMoved(outside_viewport)],
+    );
+    assert!(
+        app.state.selection_resize_drag.is_some(),
+        "selection resize drag should stay active while dragged outside clip"
+    );
+    let _ = run_on(&ctx, &mut app, screen, 1.0, btn(outside_viewport, false));
+    let _ = run_on(&ctx, &mut app, screen, 1.0, vec![]);
+
+    assert!(
+        app.state.selection_resize_drag.is_none(),
+        "releasing dragged handle outside visible_clip must clear selection_resize_drag"
+    );
+    let resized_w = app.state.selection_outline_rect().expect("selection").2;
+    assert!(
+        resized_w > 20,
+        "expected resized selection width > 20, got {resized_w}"
+    );
+    // Normal canvas drawing works immediately after release (not frozen).
+    app.state.tool = crust_core::Tool::Pencil;
+    let draw_pos = egui::pos2(canvas.left() + 6.0, canvas.top() + 6.0);
+    let _ = run_on(
+        &ctx,
+        &mut app,
+        screen,
+        1.0,
+        vec![egui::Event::PointerMoved(draw_pos)],
+    );
+    let _ = run_on(&ctx, &mut app, screen, 1.0, btn(draw_pos, true));
+    let _ = run_on(&ctx, &mut app, screen, 1.0, btn(draw_pos, false));
+    assert!(
+        app.state.canvas.is_dirty(),
+        "canvas interaction must be restored after out-of-clip handle release"
+    );
 }

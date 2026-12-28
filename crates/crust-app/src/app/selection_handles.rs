@@ -153,17 +153,28 @@ pub(super) fn handle_selection_handles(
     let mut visuals = Vec::with_capacity(ALL_SELECTION_HANDLES.len());
 
     for handle in ALL_SELECTION_HANDLES {
+        let is_drag_handle = state
+            .selection_resize_drag
+            .as_ref()
+            .is_some_and(|drag| drag.handle == handle);
         let center = handle_center(canvas_rect, outline, state.zoom, handle);
-        let hit_rect =
-            handle_hit_rect(canvas_rect, outline, state.zoom, handle).intersect(visible_clip);
+        let raw_hit_rect = handle_hit_rect(canvas_rect, outline, state.zoom, handle);
         let visual_rect =
             egui::Rect::from_center_size(center, egui::vec2(HANDLE_SIZE, HANDLE_SIZE));
-        if !visible_clip.intersects(visual_rect) {
+        let is_visible = visible_clip.intersects(visual_rect);
+        // Keep the active drag handle registered even after its preview leaves `visible_clip`
+        // so `drag_stopped()` always fires and commits instead of sticking.
+        if !is_visible && !is_drag_handle {
             continue;
         }
+        let hit_rect = if is_drag_handle {
+            raw_hit_rect
+        } else {
+            raw_hit_rect.intersect(visible_clip)
+        };
         let mut hovered_or_active = false;
 
-        if !modal_open && hit_rect.is_positive() {
+        if !modal_open && (is_drag_handle || hit_rect.is_positive()) {
             let response = ui.interact(
                 hit_rect,
                 handle_id(ui, handle),
@@ -197,10 +208,12 @@ pub(super) fn handle_selection_handles(
             }
         }
 
-        visuals.push(SelectionHandlePaint {
-            rect: visual_rect,
-            hovered_or_active,
-        });
+        if is_visible {
+            visuals.push(SelectionHandlePaint {
+                rect: visual_rect,
+                hovered_or_active,
+            });
+        }
     }
     visuals
 }
