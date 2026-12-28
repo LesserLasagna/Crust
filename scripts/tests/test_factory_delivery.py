@@ -3617,12 +3617,22 @@ os.execv(real,[real,*args])
                 FakeForge("in_progress"), [active_comment], head, 42, "main", base,
                 require_resolved=False,
             )
-        # Crashed/completed active marker does not stay falsely pending.
-        with self.assertRaises(ReviewEvidenceMissing):
+        # Completed-success active marker without completed summary yet stays pending
+        # so callers refresh the completed summary instead of taking a missing-evidence fallback.
+        with self.assertRaises(ReviewEvidencePending):
             completed_review_details(
-                FakeForge("completed", "failure"), [active_comment], head, 42, "main", base,
+                FakeForge("completed", "success"), [active_comment], head, 42, "main", base,
                 require_resolved=False,
             )
+        # Failed or cancelled active marker fails closed (never ReviewEvidenceMissing).
+        for conclusion in ("failure", "cancelled"):
+            with self.subTest(conclusion=conclusion):
+                with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+                    completed_review_details(
+                        FakeForge("completed", conclusion), [active_comment], head, 42, "main", base,
+                        require_resolved=False,
+                    )
+                self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
 
         class StubController:
             forge = FakeForge("in_progress")
@@ -3727,9 +3737,14 @@ os.execv(real,[real,*args])
         }
 
         class FakeForge:
+            def __init__(self, *, ancestor_status="ahead"):
+                self.ancestor_status = ancestor_status
+
             def api(self, endpoint):
                 if endpoint.startswith("issues/") and endpoint.endswith("/comments?per_page=100"):
                     return [stale_comment]
+                if endpoint == f"compare/{old_base}...{new_base}":
+                    return {"status": self.ancestor_status}
                 if endpoint == "actions/runs/840":
                     return {
                         "status": "completed", "conclusion": "success",
@@ -3745,7 +3760,12 @@ os.execv(real,[real,*args])
                 raise AssertionError(f"unexpected endpoint: {endpoint}")
 
             def file(self, path, ref="main"):
-                return "same-workflow"
+                # Current main updated droid-review.yml, while PR head still matches old_base.
+                if ref == "main":
+                    return "updated-main-workflow"
+                if ref in (head, old_base):
+                    return "historical-base-workflow"
+                raise AssertionError(f"unexpected workflow ref: {ref}")
 
         class StubController:
             forge = FakeForge()
@@ -3766,6 +3786,11 @@ os.execv(real,[real,*args])
         # Worker-launch guard (default) never authorizes a worker from stale-base evidence.
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
             delivery.ensure_no_blocking_pr_review_state()
+        # Non-ancestor reviewed base fails closed even when workflow matches.
+        StubController.forge = FakeForge(ancestor_status="diverged")
+        with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
+            delivery.ensure_no_blocking_pr_review_state(allow_stale_base_bot_threads=True)
+        StubController.forge = FakeForge(ancestor_status="ahead")
         # Unknown/dismissed bot thread still fails closed even on stale-base adoption.
         delivery.read_pr_threads = lambda _num: (head, {"reviewDecision": "REVIEW_REQUIRED"}, [{"finding_id": "f-unknown"}], [])
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
@@ -3834,6 +3859,395 @@ os.execv(real,[real,*args])
         self.assertIn("PR head changed after checkpoint push", resumed.stderr)
         after_calls = len(calls_path.read_text().splitlines()) if calls_path.exists() else 0
         self.assertEqual(after_calls, before_calls)
+
+    def parses_top_level_active_markers_and_enforces_session_precedence(self):
+        from factorylib.forge import ReviewEvidencePending, completed_review_details
+        head = "a" * 40
+        older_head = "9" * 40
+        base = "b" * 40
+        embedded_example_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                "```markdown\n"
+                f"<!-- droid-review-active:v1 head={older_head} run=800 -->\n"
+                "```\n"
+                f"<!-- droid-review-active:v1 head={head} run=830 -->\n"
+                "Reviewing current head...\n"
+            ),
+        }
+        old_completed_state = json.dumps({
+            "head": head, "securityReviewedHead": head, "securityReviewedBase": base,
+            "findings": [{"id": "f-1", "sev": "P2", "state": "open"}],
+        })
+        old_completed_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=820 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {old_completed_state} -->\n"
+                "Security review: 1 finding.\n"
+            ),
+        }
+        newer_active_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-active:v1 head={head} run=830 attempt=1 -->\n"
+                "Rerunning review...\n"
+            ),
+        }
+        same_session_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-active:v1 head={head} run=820 attempt=1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=820 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {old_completed_state} -->\n"
+                "Security review: 1 finding.\n"
+            ),
+        }
+
+        class FakeForge:
+            def __init__(self, run830_status="in_progress", run830_conclusion=None):
+                self.run830_status = run830_status
+                self.run830_conclusion = run830_conclusion
+
+            def api(self, endpoint):
+                if endpoint == "actions/runs/820":
+                    return {
+                        "status": "completed", "conclusion": "success",
+                        "event": "pull_request", "head_sha": head,
+                        "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                        "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                    }
+                if endpoint == "actions/runs/820/jobs?per_page=100":
+                    return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
+                        {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
+                        {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
+                    ]}]}
+                if endpoint == "actions/runs/830":
+                    return {
+                        "status": self.run830_status, "conclusion": self.run830_conclusion,
+                        "event": "pull_request", "head_sha": head,
+                        "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                        "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                    }
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            def file(self, path, ref="main"):
+                return "same-workflow"
+
+        # Embedded fenced older-head marker does not shadow real top-level current-head active marker.
+        with self.assertRaises(ReviewEvidencePending):
+            completed_review_details(
+                FakeForge(), [embedded_example_comment], head, 42, "main", base,
+                require_resolved=False,
+            )
+        # Newer active session takes precedence over older completed summary in either API order.
+        for ordered in (
+            [old_completed_comment, newer_active_comment],
+            [newer_active_comment, old_completed_comment],
+        ):
+            with self.subTest(case="pending", order=ordered[0]["body"][:40]):
+                with self.assertRaises(ReviewEvidencePending):
+                    completed_review_details(
+                        FakeForge("in_progress", None), ordered, head, 42, "main", base,
+                        require_resolved=False,
+                    )
+            with self.subTest(case="failed", order=ordered[0]["body"][:40]):
+                with self.assertRaisesRegex(ValueError, "failed verification"):
+                    completed_review_details(
+                        FakeForge("completed", "failure"), ordered, head, 42, "main", base,
+                        require_resolved=False,
+                    )
+        # Same-session active + completed markers for a completed/success run return completed details.
+        run_id, state_obj, is_resolved = completed_review_details(
+            FakeForge(), [same_session_comment], head, 42, "main", base,
+            require_resolved=False,
+        )
+        self.assertEqual(run_id, 820)
+        self.assertEqual(state_obj["findings"][0]["id"], "f-1")
+        self.assertFalse(is_resolved)
+
+    def rejects_droid_revision_when_findings_clear_or_pr_closes_during_checkpoint_publication(self):
+        from factorylib.delivery import Delivery, ReviewRevisionNeeded
+        head = "a" * 40
+        base = "b" * 40
+        finding_initial = [{"id": "f-1", "sev": "P2", "state": "open", "file": "a.py", "line": 1, "title": "Fix A"}]
+        finding_updated = [{"id": "f-2", "sev": "P1", "state": "open", "file": "b.py", "line": 2, "title": "Fix B"}]
+
+        for scenario in ("cleared", "closed", "updated"):
+            with self.subTest(scenario=scenario):
+                worker_calls = []
+                published = {"done": False}
+
+                class StubController:
+                    issue_number = 42
+                    policy = {"max_revision_passes": 2, "external_wait_seconds": 5}
+                    state = {
+                        "branch": "feat/issue-42-demo",
+                        "work_item": "WI-042",
+                        "slug": "demo",
+                        "head": head,
+                        "attempts": {"revision": 0, "main_refresh": 0},
+                        "evidence": [],
+                    }
+                    def consume_revision_attempt(self, *, reason):
+                        self.state["attempts"]["revision"] += 1
+                    def git(self, *args):
+                        if args[:2] == ("ls-remote", "--heads"):
+                            return f"{head}\trefs/heads/feat/issue-42-demo"
+                        return ""
+                    def save(self):
+                        pass
+                    def publish(self):
+                        published["done"] = True
+                    def commit(self, _msg):
+                        pass
+                    def revision_feedback(self, findings, *, handoff=False, source="scorer"):
+                        return f"{source}:{[f['id'] for f in findings]}"
+                    def worker(self, _issue, _stage, feedback=None):
+                        worker_calls.append(feedback)
+                        return {"ok": True}
+                    def adopt(self, _result):
+                        pass
+
+                delivery = Delivery(StubController(), {"number": 42})
+                delivery.prs = lambda _b: [{"number": 42, "state": "OPEN"}]
+                delivery.view = lambda _n: {
+                    "number": 42,
+                    "state": "CLOSED" if (scenario == "closed" and published["done"]) else "OPEN",
+                    "isDraft": False,
+                    "baseRefName": "main",
+                    "headRefOid": head,
+                    "baseRefOid": base,
+                }
+                delivery.ensure_no_blocking_pr_review_state = lambda **_kw: frozenset({"f-1"})
+                delivery.commit_stage = lambda *_a, **_kw: None
+                delivery.push_or_noop = lambda *_a, **_kw: False
+                delivery.verify_handoff_invariants = lambda **_kw: None
+
+                def fake_open_rev(_pr):
+                    if not published["done"]:
+                        return ReviewRevisionNeeded(finding_initial)
+                    if scenario == "cleared":
+                        return None
+                    if scenario == "updated":
+                        return ReviewRevisionNeeded(finding_updated)
+                    return ReviewRevisionNeeded(finding_initial)
+
+                delivery.open_droid_review_revision = fake_open_rev
+                rev = ReviewRevisionNeeded(finding_initial)
+
+                if scenario == "cleared":
+                    self.assertFalse(delivery.revise_implementation(rev, source="droid-review"))
+                    self.assertEqual(worker_calls, [])
+                elif scenario == "closed":
+                    with self.assertRaisesRegex(ValueError, "PR target, head, or draft state changed"):
+                        delivery.revise_implementation(rev, source="droid-review")
+                    self.assertEqual(worker_calls, [])
+                else:
+                    self.assertTrue(delivery.revise_implementation(rev, source="droid-review"))
+                    self.assertEqual(worker_calls, ["droid-review:['f-2']"])
+
+    def rejects_draft_promotion_when_maintainer_veto_arrives_during_evidence_lookup(self):
+        from factorylib.delivery import Delivery
+        head = "a" * 40
+        base = "b" * 40
+
+        for veto in ("human-thread", "changes-requested", "retarget"):
+            with self.subTest(veto=veto):
+                mutated = []
+                state_flag = {"after_comments": False}
+
+                class FakeForge:
+                    def api(self, endpoint):
+                        if endpoint.startswith("issues/") and endpoint.endswith("/comments?per_page=100"):
+                            state_flag["after_comments"] = True
+                            return []
+                        raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+                class StubController:
+                    forge = FakeForge()
+                    policy = {"external_wait_seconds": 5}
+                    state = {"branch": "feat/issue-42-demo", "work_item": "WI-042", "slug": "demo"}
+
+                delivery = Delivery(StubController(), {"number": 42})
+                delivery.prs = lambda _b: [{"number": 42, "state": "OPEN"}]
+                delivery.forge = lambda *args: mutated.append(args)
+
+                def read_threads(_num):
+                    if state_flag["after_comments"] and veto == "human-thread":
+                        return (head, {"reviewDecision": "REVIEW_REQUIRED"}, [{"finding_id": "f-1"}], [{"id": "T_human"}])
+                    if state_flag["after_comments"] and veto == "changes-requested":
+                        return (head, {"reviewDecision": "CHANGES_REQUESTED"}, [{"finding_id": "f-1"}], [])
+                    return (head, {"reviewDecision": "REVIEW_REQUIRED"}, [{"finding_id": "f-1"}], [])
+
+                def view_pr(num):
+                    return {
+                        "number": num, "state": "OPEN",
+                        "baseRefName": "release" if (state_flag["after_comments"] and veto == "retarget") else "main",
+                        "isDraft": True, "headRefOid": head, "baseRefOid": base,
+                    }
+
+                delivery.read_pr_threads = read_threads
+                delivery.view = view_pr
+                with self.assertRaises(ValueError):
+                    delivery.ensure_no_blocking_pr_review_state(promote_pending_draft=True)
+                self.assertEqual(mutated, [])
+
+    def enforces_promoted_draft_wait_deadline_transport_timeout_and_main_movement(self):
+        from unittest import mock
+        from factorylib.delivery import Delivery, StaleBaseDuringReviewWait
+        from factorylib.forge import Forge
+        head = "a" * 40
+        base = "b" * 40
+        moved_base = "c" * 40
+
+        # 1. Forge.bounded caps subprocess timeout to remaining wait budget and rejects expired budget.
+        seen_timeouts = []
+        clock = {"now": 100.0}
+
+        def fake_exec(cmd, timeout=30):
+            seen_timeouts.append(timeout)
+            return (0, "{}")
+
+        with mock.patch("factorylib.forge.time.monotonic", side_effect=lambda: clock["now"]):
+            forge = Forge("owner/repo", execute=fake_exec)
+            with forge.bounded(104.5):
+                forge.read("api", "repos/owner/repo")
+                clock["now"] = 104.5
+                with self.assertRaisesRegex(ValueError, "external wait budget exhausted"):
+                    forge.read("api", "repos/owner/repo")
+        self.assertEqual(seen_timeouts, [4.5])
+
+        # 2. Expired deadline after sleep stops polling before starting another read batch.
+        poll_calls = []
+        deliv_clock = iter([10.0, 10.5, 11.0, 16.0])
+
+        class Budget:
+            def remaining(self, _n):
+                return 60.0
+
+        class StubForge:
+            def api(self, endpoint):
+                if endpoint.startswith("issues/") and endpoint.endswith("/comments?per_page=100"):
+                    return []
+                raise AssertionError(endpoint)
+
+        class StubController:
+            forge = StubForge()
+            budget = Budget()
+            policy = {"external_wait_seconds": 5}
+            state = {"branch": "feat/issue-42-demo", "work_item": "WI-042", "slug": "demo"}
+
+        delivery = Delivery(StubController(), {"number": 42})
+        delivery.forge = lambda *args: None
+        delivery.read_pr_threads = lambda _n: (
+            poll_calls.append("threads") or (head, {"reviewDecision": "REVIEW_REQUIRED"}, [{"finding_id": "f-1"}], [])
+        )
+        delivery.view = lambda num: {
+            "number": num, "state": "OPEN", "baseRefName": "main",
+            "isDraft": False, "headRefOid": head, "baseRefOid": base,
+        }
+        with mock.patch("factorylib.delivery.time.monotonic", side_effect=deliv_clock), \
+                mock.patch("factorylib.delivery.time.sleep"):
+            with self.assertRaisesRegex(ValueError, "external wait budget exhausted"):
+                delivery._await_promoted_draft_review(42, head, expected_base=base)
+        self.assertEqual(len(poll_calls), 1)
+
+        # 3. Main movement while awaiting promoted-draft review raises StaleBaseDuringReviewWait promptly.
+        view_bases = iter([base, moved_base])
+        delivery.view = lambda num: {
+            "number": num, "state": "OPEN", "baseRefName": "main",
+            "isDraft": False, "headRefOid": head, "baseRefOid": next(view_bases),
+        }
+        with mock.patch("factorylib.delivery.time.sleep"):
+            with self.assertRaises(StaleBaseDuringReviewWait) as moved_ctx:
+                delivery._await_promoted_draft_review(42, head, expected_base=base)
+        self.assertEqual(moved_ctx.exception.stale_base, base)
+
+    def refreshes_stale_base_pr_with_bot_findings_before_scorer_revision_and_delivers(self):
+        from factorylib.delivery import Delivery
+        old_base = "b" * 40
+        new_base = "c" * 40
+        old_head = "a" * 40
+        refreshed_head = "d" * 40
+        events = []
+
+        class StubQuality:
+            def gate(self):
+                events.append("gate")
+
+        class StubController:
+            policy = {"max_revision_passes": 2, "external_wait_seconds": 5}
+            state = {
+                "stage": "handoff",
+                "branch": "feat/issue-42-demo",
+                "work_item": "WI-042",
+                "slug": "demo",
+                "head": old_head,
+                "attempts": {"revision": 0, "main_refresh": 0},
+                "evidence": [],
+            }
+            def git(self, *args):
+                events.append(f"git:{args[0]}")
+                if args[:2] == ("rev-parse", "HEAD"):
+                    return self.state["head"]
+                return ""
+            def quality(self):
+                return StubQuality()
+            def save(self):
+                pass
+            def publish(self, stage):
+                events.append(f"publish:{stage}")
+
+        ctrl = StubController()
+        delivery = Delivery(ctrl, {"number": 42})
+        delivery.prs = lambda _b: [{"number": 42, "state": "OPEN", "isDraft": False}]
+        delivery.ensure_no_blocking_pr_review_state = lambda *_a, **_kw: (
+            setattr(delivery, "_admitted_stale_base", old_base) or frozenset({"f-stale"})
+        )
+        delivery.prepare_implementation = lambda adopting=False: events.append(f"prepare:{adopting}")
+
+        def fake_apply_refresh(branch, stale_base=None, kind=None):
+            events.append(f"apply_refresh:{stale_base}")
+            ctrl.state["head"] = refreshed_head
+            return True
+
+        delivery._apply_main_refresh = fake_apply_refresh
+        delivery.push = lambda branch, kind=None: events.append(f"push:{ctrl.state['head']}")
+        delivery._await_review_evidence = lambda pr_num, expected_head, *, promote: (
+            events.append(f"await_review:{pr_num}:{expected_head}:promote={promote}") or frozenset()
+        )
+        delivery.view = lambda num: {
+            "number": num, "state": "OPEN", "isDraft": False,
+            "baseRefName": "main", "headRefOid": ctrl.state["head"], "baseRefOid": new_base,
+        }
+        delivery.open_droid_review_revision = lambda _pr: None
+        delivery.quality = lambda branch=None, kind=None: events.append(f"quality:{ctrl.state['head']}") or True
+
+        class DoneAfterQuality(Exception):
+            pass
+
+        def stop_at_merge(*_a, **_kw):
+            events.append("ensure_pr")
+            raise DoneAfterQuality()
+
+        delivery.ensure_pr = stop_at_merge
+        with self.assertRaises(DoneAfterQuality):
+            delivery.run()
+        self.assertIn(f"apply_refresh:{old_base}", events)
+        self.assertIn("gate", events)
+        self.assertIn(f"push:{refreshed_head}", events)
+        self.assertIn(f"await_review:42:{refreshed_head}:promote=False", events)
+        self.assertIn(f"quality:{refreshed_head}", events)
+        # Refresh + gate + push + fresh review must happen BEFORE quality/scorer can launch any worker.
+        self.assertLess(
+            events.index(f"await_review:42:{refreshed_head}:promote=False"),
+            events.index(f"quality:{refreshed_head}"),
+        )
 
 
 def load_tests(loader, tests, pattern):
@@ -3938,4 +4352,9 @@ def load_tests(loader, tests, pattern):
                               "classifies_active_droid_review_marker_as_pending_and_blocks_prepush_fallback",
                               "skips_droid_review_revision_without_charging_budget_when_findings_cleared_on_same_head",
                               "adopts_ready_pr_with_verified_stale_base_bot_threads_for_main_refresh_without_authorizing_worker",
-                              "rejects_resumed_implement_stage_when_pr_head_drifts_during_intake"))
+                              "rejects_resumed_implement_stage_when_pr_head_drifts_during_intake",
+                              "parses_top_level_active_markers_and_enforces_session_precedence",
+                              "rejects_droid_revision_when_findings_clear_or_pr_closes_during_checkpoint_publication",
+                              "rejects_draft_promotion_when_maintainer_veto_arrives_during_evidence_lookup",
+                              "enforces_promoted_draft_wait_deadline_transport_timeout_and_main_movement",
+                              "refreshes_stale_base_pr_with_bot_findings_before_scorer_revision_and_delivers"))
