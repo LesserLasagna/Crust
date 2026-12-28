@@ -4,8 +4,8 @@ use crust_core::{PALETTE_16, Tool};
 use eframe::egui;
 
 use super::pixel_icons::{
-    ActionGlyph, action_bitmap, bitmap_logical_size, paint_bitmap, paint_bitmap_with,
-    paint_brand_mark, tool_bitmap,
+    ActionGlyph, BASE_CELL_POINTS, action_bitmap, bitmap_logical_size, paint_bitmap,
+    paint_bitmap_with, paint_brand_mark, tool_bitmap,
 };
 use super::{PaintApp, from_color32, to_color32};
 use crate::preferences::{ChromeDensity, format_hex_rgb};
@@ -144,10 +144,19 @@ struct CompactIconSpec<'a> {
     active_fg: Option<egui::Color32>,
 }
 
+/// Returns the logical button size needed so a `24×22` icon action button encloses its
+/// bitmap at sub-1x DPI as well as `>= 1x`.
+pub(super) fn compact_icon_action_size(painter: &egui::Painter, glyph: ActionGlyph) -> egui::Vec2 {
+    let icon = bitmap_logical_size(painter, &action_bitmap(glyph), BASE_CELL_POINTS);
+    egui::vec2((icon.x + 6.0).max(24.0), (icon.y + 4.0).max(22.0))
+}
+
 fn compact_icon_button(ui: &mut egui::Ui, spec: CompactIconSpec<'_>) -> egui::Response {
+    let icon = bitmap_logical_size(ui.painter(), &action_bitmap(spec.glyph), BASE_CELL_POINTS);
+    let size = egui::vec2(spec.size.x.max(icon.x + 4.0), spec.size.y.max(icon.y + 4.0));
     let (rect, resp, fg) = allocate_styled_tile_with(
         ui,
-        spec.size,
+        size,
         tile_mode_from_enabled(spec.enabled),
         spec.rest_border,
         spec.active_fg,
@@ -159,7 +168,8 @@ fn compact_icon_button(ui: &mut egui::Ui, spec: CompactIconSpec<'_>) -> egui::Re
     resp.on_hover_text(spec.tooltip)
 }
 
-/// Renders a standard `24×22` pixel-icon action button with accessible label and tooltip.
+/// Renders a pixel-icon action button (`24×22` at `>= 1x` DPI, grown below `1x` to enclose its
+/// snapped bitmap) with accessible label and tooltip.
 pub(super) fn compact_icon_action_button(
     ui: &mut egui::Ui,
     glyph: ActionGlyph,
@@ -170,7 +180,7 @@ pub(super) fn compact_icon_action_button(
     compact_icon_button(
         ui,
         CompactIconSpec {
-            size: egui::vec2(24.0, 22.0),
+            size: compact_icon_action_size(ui.painter(), glyph),
             glyph,
             enabled,
             a11y_label,
@@ -190,9 +200,14 @@ pub(super) fn quiet_menu_button(
     let active_theme = theme::active_theme(ui.ctx());
     let palette = theme::palette_for(active_theme);
     let popup_key = ui.scope_id().with(("crust_menu_popup_id", label));
+    let bottom_key = ui.scope_id().with(("crust_menu_bottom_y", label));
     let is_open = ui
         .data(|d| d.get_temp::<egui::Id>(popup_key))
         .is_some_and(|popup_id| egui::Popup::is_id_open(ui.ctx(), popup_id));
+    let trigger_bottom = ui
+        .data(|d| d.get_temp::<f32>(bottom_key))
+        .unwrap_or_else(|| ui.cursor().min.y + 24.0);
+    let max_popup_h = (ui.ctx().content_rect().max.y - trigger_bottom - 16.0).max(48.0);
     let (resp, _) = ui
         .scope(|ui| {
             let visuals = &mut ui.style_mut().visuals;
@@ -225,22 +240,34 @@ pub(super) fn quiet_menu_button(
                     egui::containers::menu::MenuConfig::new()
                         .style(move |s: &mut egui::Style| theme::menu_style_for(active_theme, s)),
                 )
-                .ui(ui, add_contents)
+                .ui(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("crust_menu_scroll", label))
+                        .max_height(max_popup_h)
+                        .auto_shrink([true, true])
+                        .show(ui, add_contents);
+                })
         })
         .inner;
     let popup_id = egui::Popup::default_response_id(&resp);
-    ui.data_mut(|d| d.insert_temp(popup_key, popup_id));
+    ui.data_mut(|d| {
+        d.insert_temp(popup_key, popup_id);
+        d.insert_temp(bottom_key, resp.rect.max.y);
+    });
 }
 
 fn paint_menu_checkbox(
     painter: &egui::Painter,
     text_x: f32,
     center_y: f32,
+    box_side: f32,
     is_checked: bool,
     palette: ThemePalette,
 ) {
-    let box_rect =
-        egui::Rect::from_center_size(egui::pos2(text_x + 5.0, center_y), egui::vec2(12.0, 12.0));
+    let box_rect = egui::Rect::from_center_size(
+        egui::pos2(box_side.mul_add(0.5, text_x), center_y),
+        egui::vec2(box_side, box_side),
+    );
     painter.rect(
         box_rect,
         palette.radius_frame,
@@ -267,6 +294,35 @@ fn paint_menu_checkbox(
     }
 }
 
+fn menu_item_colors(palette: ThemePalette, enabled: bool) -> (egui::Color32, egui::Color32) {
+    if enabled {
+        (palette.text, palette.steel)
+    } else {
+        (
+            palette.text_secondary.gamma_multiply(0.55),
+            palette.steel.gamma_multiply(0.45),
+        )
+    }
+}
+
+fn announce_menu_item(resp: &egui::Response, enabled: bool, checked: Option<bool>, a11y: &str) {
+    let effective_checked = checked.map(|was_checked| {
+        if resp.clicked() {
+            !was_checked
+        } else {
+            was_checked
+        }
+    });
+    resp.widget_info(|| {
+        effective_checked.map_or_else(
+            || egui::WidgetInfo::labeled(egui::Role::Button, enabled, a11y),
+            |is_checked| {
+                egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, is_checked, a11y)
+            },
+        )
+    });
+}
+
 /// Renders one dropdown menu item with optional checkbox state and a right-aligned
 /// `steel` monospace shortcut hint matching Omni Bar styling.
 pub(super) fn menu_item_with_hint(
@@ -282,16 +338,7 @@ pub(super) fn menu_item_with_hint(
         format!("{label} ({hint})")
     };
     let palette = theme::active_palette(ui.ctx());
-    let text_color = if enabled {
-        palette.text
-    } else {
-        palette.text_secondary.gamma_multiply(0.55)
-    };
-    let hint_color = if enabled {
-        palette.steel
-    } else {
-        palette.steel.gamma_multiply(0.45)
-    };
+    let (text_color, hint_color) = menu_item_colors(palette, enabled);
     let label_galley = ui.painter().layout_no_wrap(
         label.to_owned(),
         egui::FontId::proportional(13.0),
@@ -300,7 +347,13 @@ pub(super) fn menu_item_with_hint(
     let hint_galley =
         ui.painter()
             .layout_no_wrap(hint.to_owned(), egui::FontId::monospace(10.5), hint_color);
-    let check_reserve = if checked.is_some() { 18.0 } else { 0.0 };
+    let check_icon = bitmap_logical_size(ui.painter(), &action_bitmap(ActionGlyph::Saved), 1.0);
+    let check_box_side = (check_icon.x.max(check_icon.y) + 2.0).max(12.0);
+    let check_reserve = if checked.is_some() {
+        check_box_side + 6.0
+    } else {
+        0.0
+    };
     let hint_reserve = if hint.is_empty() {
         0.0
     } else {
@@ -313,7 +366,12 @@ pub(super) fn menu_item_with_hint(
     } else {
         content_w.max(ui.available_width())
     };
-    let height = ui.spacing().interact_size.y.max(22.0);
+    let min_check_h = if checked.is_some() {
+        check_box_side + 4.0
+    } else {
+        0.0
+    };
+    let height = ui.spacing().interact_size.y.max(22.0).max(min_check_h);
     let sense = if enabled {
         egui::Sense::click()
     } else {
@@ -331,7 +389,14 @@ pub(super) fn menu_item_with_hint(
     }
     let mut text_x = rect.min.x + 8.0;
     if let Some(is_checked) = checked {
-        paint_menu_checkbox(ui.painter(), text_x, rect.center().y, is_checked, palette);
+        paint_menu_checkbox(
+            ui.painter(),
+            text_x,
+            rect.center().y,
+            check_box_side,
+            is_checked,
+            palette,
+        );
         text_x += check_reserve;
     }
     ui.painter().galley(
@@ -347,26 +412,7 @@ pub(super) fn menu_item_with_hint(
             hint_color,
         );
     }
-    let effective_checked = checked.map(|was_checked| {
-        if resp.clicked() {
-            !was_checked
-        } else {
-            was_checked
-        }
-    });
-    resp.widget_info(|| {
-        effective_checked.map_or_else(
-            || egui::WidgetInfo::labeled(egui::Role::Button, enabled, a11y_label.as_str()),
-            |is_checked| {
-                egui::WidgetInfo::selected(
-                    egui::Role::CheckBox,
-                    enabled,
-                    is_checked,
-                    a11y_label.as_str(),
-                )
-            },
-        )
-    });
+    announce_menu_item(&resp, enabled, checked, a11y_label.as_str());
     resp
 }
 
@@ -923,21 +969,34 @@ impl PaintApp {
                     } else {
                         (ActionGlyph::ChevronUp, "Show history timeline")
                     };
+                    let chevron_bitmap = action_bitmap(chevron);
+                    let icon_size = bitmap_logical_size(ui.painter(), &chevron_bitmap, 1.0);
+                    let gap = 4.0;
                     let mode = if modal_open {
                         TileMode::Disabled
                     } else {
                         tile_mode_from_selected(show_timeline)
                     };
+                    let fg_probe = match mode {
+                        TileMode::Selected => palette.viewport,
+                        TileMode::Disabled => palette.text_secondary.gamma_multiply(0.45),
+                        TileMode::Normal => palette.text,
+                    };
+                    let probe_galley = ui.painter().layout_no_wrap(
+                        "Timeline".to_owned(),
+                        egui::FontId::monospace(11.0),
+                        fg_probe,
+                    );
+                    let total_w = probe_galley.size().x + gap + icon_size.x;
+                    let chip_size =
+                        egui::vec2((total_w + 14.0).max(82.0), (icon_size.y + 6.0).max(22.0));
                     let (chip_rect, timeline_resp, chip_fg) =
-                        allocate_styled_tile(ui, egui::vec2(82.0, 22.0), mode);
+                        allocate_styled_tile(ui, chip_size, mode);
                     let galley = ui.painter().layout_no_wrap(
                         "Timeline".to_owned(),
                         egui::FontId::monospace(11.0),
                         chip_fg,
                     );
-                    let icon_w = 7.0;
-                    let gap = 4.0;
-                    let total_w = galley.size().x + gap + icon_w;
                     let start_x = chip_rect.center().x - total_w * 0.5;
                     ui.painter().galley(
                         egui::pos2(start_x, galley.size().y.mul_add(-0.5, chip_rect.center().y)),
@@ -946,19 +1005,12 @@ impl PaintApp {
                     );
                     let icon_rect = egui::Rect::from_center_size(
                         egui::pos2(
-                            start_x + galley.size().x + gap + icon_w * 0.5,
+                            icon_size.x.mul_add(0.5, start_x + galley.size().x + gap),
                             chip_rect.center().y,
                         ),
-                        egui::vec2(icon_w, 7.0),
+                        icon_size,
                     );
-                    paint_bitmap_with(
-                        ui.painter(),
-                        icon_rect,
-                        &action_bitmap(chevron),
-                        1.0,
-                        chip_fg,
-                        None,
-                    );
+                    paint_bitmap_with(ui.painter(), icon_rect, &chevron_bitmap, 1.0, chip_fg, None);
                     timeline_resp.widget_info(|| {
                         egui::WidgetInfo::selected(
                             egui::Role::Button,

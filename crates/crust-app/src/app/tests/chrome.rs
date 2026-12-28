@@ -915,3 +915,454 @@ fn selection_handles_paint_above_canvas_corner_reticles() {
         "selection handles ({handle_indices:?}) must paint after canvas reticles ({last_reticle})"
     );
 }
+
+#[test]
+fn selection_east_handle_wins_drag_over_canvas_resize_handle() {
+    let ds = theme::ThemePalette::dawn_signalis();
+    let ctx = egui::Context::default();
+    let mut app =
+        PaintApp::from_loaded_preferences(&ctx, crate::preferences::UserPreferences::default());
+    app.state.canvas =
+        crust_core::Canvas::new(40, 30, crust_core::Color::WHITE).expect("40x30 canvas");
+    app.state.set_zoom(1.0);
+    app.state.texture_dirty = true;
+    app.state.selection = Some(crate::state::ActiveSelection {
+        bounds: crust_core::SelectionRect::new(0, 0, 40, 30).expect("full-canvas selection rect"),
+        floating: None,
+    });
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+    let run = |app: &mut PaintApp, events: Vec<egui::Event>| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| app.render_ui(ui),
+        );
+        out.textures_delta.clear();
+        out.shapes
+    };
+
+    let _ = run(&mut app, vec![]);
+    let _ = run(&mut app, vec![]);
+    let canvas = app.canvas_rect.expect("canvas_rect populated");
+    let press = egui::pos2(canvas.right() + 2.5, canvas.center().y);
+    let drag_to = egui::pos2(canvas.right() - 10.5, canvas.center().y);
+
+    let _ = run(&mut app, vec![egui::Event::PointerMoved(press)]);
+    let _ = run(
+        &mut app,
+        vec![egui::Event::PointerButton {
+            pos: press,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let _ = run(&mut app, vec![egui::Event::PointerMoved(drag_to)]);
+    let _ = run(
+        &mut app,
+        vec![egui::Event::PointerButton {
+            pos: drag_to,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let final_shapes = run(&mut app, vec![]);
+
+    assert_eq!(app.state.canvas.width(), 40, "document width unchanged");
+    assert_eq!(app.state.canvas.height(), 30, "document height unchanged");
+    let sel_w = app
+        .state
+        .selection_outline_rect()
+        .expect("selection remains")
+        .2;
+    assert!(sel_w < 40, "expected selection width < 40, got {sel_w}");
+
+    let last_reticle = final_shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match &c.shape {
+            egui::Shape::Rect(r)
+                if r.fill == ds.spark
+                    && ((r.rect.width() - 8.0).abs() < 0.1
+                        && (r.rect.height() - 1.0).abs() < 0.1
+                        || (r.rect.width() - 1.0).abs() < 0.1
+                            && (r.rect.height() - 8.0).abs() < 0.1) =>
+            {
+                Some(i)
+            }
+            _ => None,
+        })
+        .next_back()
+        .expect("canvas corner reticles rendered");
+    let first_handle = final_shapes
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| match &c.shape {
+            egui::Shape::Rect(r)
+                if (r.fill == ds.accent_coral || r.fill == ds.spark)
+                    && (r.rect.width() - 6.0).abs() < 0.1
+                    && (r.rect.height() - 6.0).abs() < 0.1 =>
+            {
+                Some(i)
+            }
+            _ => None,
+        })
+        .expect("selection handles rendered");
+    assert!(first_handle > last_reticle);
+}
+
+fn assert_status_bar_glyphs_fit_at_dpi(
+    ds: theme::ThemePalette,
+    shapes: &[egui::epaint::ClippedShape],
+    ppp: f32,
+) -> egui::Rect {
+    let max_cell = (1.0 / ppp).max(1.0) + 0.2;
+    let (tl_rect, tl_color) = shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Timeline" => Some((
+                egui::Rect::from_min_size(t.pos, t.galley.size()),
+                t.override_text_color.unwrap_or(ds.viewport),
+            )),
+            _ => None,
+        })
+        .expect("Timeline chip text rendered");
+    let chip_rect = shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Rect(r)
+                if r.rect.contains_rect(tl_rect)
+                    && r.fill == ds.accent_coral
+                    && r.rect.width() < 200.0 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("Timeline toggle chip rect rendered");
+    let chevron_cells: Vec<egui::Rect> = shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Rect(r)
+                if r.fill == tl_color
+                    && r.rect.width() <= max_cell
+                    && r.rect.height() <= max_cell
+                    && r.rect.center().x > tl_rect.right()
+                    && r.rect.center().y >= chip_rect.top() - 30.0
+                    && r.rect.center().y <= chip_rect.bottom() + 30.0 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!chevron_cells.is_empty(), "chevron cells at ppp={ppp}");
+    let mut group_max_x = tl_rect.right();
+    for cell in &chevron_cells {
+        assert!(
+            chip_rect.expand(0.1).contains_rect(*cell),
+            "chevron cell {cell:?} escapes chip {chip_rect:?} at ppp={ppp}"
+        );
+        group_max_x = group_max_x.max(cell.right());
+    }
+    let group_center = f32::midpoint(tl_rect.left(), group_max_x);
+    assert!(
+        (group_center - chip_rect.center().x).abs() <= 2.5,
+        "Timeline group center {group_center} drifts from chip center {} at ppp={ppp}",
+        chip_rect.center().x
+    );
+    let mod_pos = shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == "modified" => Some(t.pos),
+            _ => None,
+        })
+        .expect("modified label rendered");
+    for c in shapes {
+        if let egui::Shape::Rect(r) = &c.shape
+            && r.fill == ds.status_waiting
+            && r.rect.width() <= max_cell
+            && r.rect.height() <= max_cell
+            && r.rect.center().y >= chip_rect.top() - 20.0
+            && r.rect.center().y <= chip_rect.bottom() + 20.0
+        {
+            assert!(
+                r.rect.max.x <= mod_pos.x,
+                "status icon {r:?} overlaps label at x={} (ppp={ppp})",
+                mod_pos.x
+            );
+        }
+    }
+    chip_rect
+}
+
+fn assert_collapse_and_checkbox_fit_at_dpi(
+    ds: theme::ThemePalette,
+    screen: egui::Rect,
+    chip_rect: egui::Rect,
+    shapes: &[egui::epaint::ClippedShape],
+    menu_shapes: &[egui::epaint::ClippedShape],
+    ppp: f32,
+) {
+    let max_cell = (1.0 / ppp).max(1.0) + 0.2;
+    let btn_max_cell = (2.0_f32 / ppp).max(2.0) + 0.2;
+    let collapse_btn = shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Rect(r)
+                if r.fill == ds.ground
+                    && r.rect.bottom() < chip_rect.top()
+                    && r.rect.left() > screen.width() - 80.0
+                    && r.rect.height() <= 40.0
+                    && r.rect.width() <= 44.0 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .next_back()
+        .expect("timeline collapse button rect rendered");
+    let collapse_cells: Vec<egui::Rect> = shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Rect(r)
+                if r.fill == ds.text
+                    && r.rect.width() <= btn_max_cell
+                    && r.rect.height() <= btn_max_cell
+                    && r.rect.center().x >= collapse_btn.left() - 20.0
+                    && r.rect.center().y >= collapse_btn.top() - 20.0
+                    && r.rect.center().y <= collapse_btn.bottom() + 20.0 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!collapse_cells.is_empty(), "collapse cells at ppp={ppp}");
+    for cell in collapse_cells {
+        assert!(
+            collapse_btn.expand(0.1).contains_rect(cell),
+            "collapse cell {cell:?} escapes button {collapse_btn:?} at ppp={ppp}"
+        );
+    }
+    let grid_rect = menu_shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Pixel Grid" => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+            }
+            _ => None,
+        })
+        .expect("Pixel Grid menu item rendered");
+    let check_box = menu_shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Rect(r)
+                if r.fill == ds.viewport
+                    && r.stroke.color == ds.accent_coral
+                    && r.rect.right() <= grid_rect.left()
+                    && (r.rect.center().y - grid_rect.center().y).abs() < 4.0 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("Pixel Grid checkbox rect rendered");
+    let check_cells: Vec<egui::Rect> = menu_shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Rect(r)
+                if r.fill == ds.accent_coral
+                    && r.rect.width() <= max_cell
+                    && r.rect.height() <= max_cell
+                    && r.rect.center().x <= grid_rect.left()
+                    && (r.rect.center().y - grid_rect.center().y).abs() < 20.0 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!check_cells.is_empty(), "check cells at ppp={ppp}");
+    for cell in check_cells {
+        assert!(
+            check_box.expand(0.1).contains_rect(cell),
+            "check cell {cell:?} escapes box {check_box:?} at ppp={ppp}"
+        );
+    }
+}
+
+#[test]
+fn compact_glyphs_fit_inside_controls_at_1x_half_and_quarter_dpi() {
+    let ds = theme::ThemePalette::dawn_signalis();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+
+    for ppp in [1.0_f32, 0.5, 0.25] {
+        let ctx = egui::Context::default();
+        let mut app =
+            PaintApp::from_loaded_preferences(&ctx, crate::preferences::UserPreferences::default());
+        app.state
+            .set_preferences_storage(crate::state::PreferencesStorage::MemoryOnly);
+        assert!(
+            app.state.canvas.set_pixel(0, 0, crust_core::Color::BLACK),
+            "mark canvas dirty"
+        );
+        app.state.show_pixel_grid = true;
+        app.state.show_history_timeline = true;
+        let run = |app: &mut PaintApp, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    viewports: std::iter::once((
+                        egui::ViewportId::ROOT,
+                        egui::ViewportInfo {
+                            native_pixels_per_point: Some(ppp),
+                            ..Default::default()
+                        },
+                    ))
+                    .collect(),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.render_ui(ui),
+            );
+            out.textures_delta.clear();
+            out.shapes
+        };
+
+        let _ = run(&mut app, vec![]);
+        let shapes = run(&mut app, vec![]);
+        let chip_rect = assert_status_bar_glyphs_fit_at_dpi(ds, &shapes, ppp);
+        let view_pos = shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "View" => {
+                    Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center())
+                }
+                _ => None,
+            })
+            .expect("View menu button rendered");
+        let _ = run(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(view_pos),
+                egui::Event::PointerButton {
+                    pos: view_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: view_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run(&mut app, vec![]);
+        let menu_shapes = run(&mut app, vec![]);
+        assert_collapse_and_checkbox_fit_at_dpi(ds, screen, chip_rect, &shapes, &menu_shapes, ppp);
+    }
+}
+
+fn primary_click_events(pos: egui::Pos2) -> Vec<egui::Event> {
+    vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
+#[test]
+fn edit_dropdown_scrolls_and_reaches_settings_at_290pt_height() {
+    let ctx = egui::Context::default();
+    let mut app =
+        PaintApp::from_loaded_preferences(&ctx, crate::preferences::UserPreferences::default());
+    app.state
+        .set_preferences_storage(crate::state::PreferencesStorage::MemoryOnly);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 290.0));
+    let run = |app: &mut PaintApp, events: Vec<egui::Event>| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| app.render_ui(ui),
+        );
+        out.textures_delta.clear();
+        out.shapes
+    };
+
+    let shapes = run(&mut app, vec![]);
+    let edit_pos = shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Edit" => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center())
+            }
+            _ => None,
+        })
+        .expect("Edit menu button rendered");
+    let _ = run(&mut app, primary_click_events(edit_pos));
+    let _ = run(&mut app, vec![]);
+    let open_shapes = run(&mut app, vec![]);
+    let undo_pos = open_shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Undo" => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center())
+            }
+            _ => None,
+        })
+        .expect("Undo visible in Edit dropdown");
+    let _ = run(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(undo_pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -320.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+            },
+        ],
+    );
+    let scrolled_shapes = run(&mut app, vec![]);
+    let (settings_rect, settings_clip) = scrolled_shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Settings..." => Some((
+                egui::Rect::from_min_size(t.pos, t.galley.size()),
+                c.clip_rect,
+            )),
+            _ => None,
+        })
+        .expect("Settings... reachable after scrolling Edit dropdown");
+    assert!(
+        settings_rect.bottom() <= screen.bottom()
+            && settings_rect.bottom() <= settings_clip.bottom() + 0.5,
+        "Settings... ({settings_rect:?}) clipped by viewport ({screen:?}) or {settings_clip:?}"
+    );
+    let _ = run(&mut app, primary_click_events(settings_rect.center()));
+    assert!(matches!(
+        app.state.modal,
+        crate::state::ActiveModal::Settings(_)
+    ));
+}

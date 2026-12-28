@@ -5,7 +5,7 @@ use eframe::egui;
 
 use crate::theme;
 
-const BASE_CELL_POINTS: f32 = 2.0;
+pub(super) const BASE_CELL_POINTS: f32 = 2.0;
 
 const SELECT_BMP: [&str; 10] = [
     "##.##.##..",

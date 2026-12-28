@@ -212,9 +212,12 @@ impl PaintApp {
 
                     self.paint_selection_outline(&painter, rect);
                     self.paint_history_flash(&painter, rect);
+                    // Register canvas resize handles before selection handles so overlapping
+                    // selection hitboxes win drag priority while selection handles still paint
+                    // above the corner reticles in `paint_viewport_overlays`.
+                    resize_handles::draw_and_handle_resize_handles(ui, rect, &mut self.state);
                     selection_handle_visuals =
                         selection_handles::handle_selection_handles(ui, rect, &mut self.state);
-                    resize_handles::draw_and_handle_resize_handles(ui, rect, &mut self.state);
                     if self.texture_error.is_none() {
                         self.handle_viewport_pointer(&response, rect);
                     }

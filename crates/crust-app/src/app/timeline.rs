@@ -5,7 +5,7 @@ use std::ops::Range;
 use eframe::egui;
 
 use super::PaintApp;
-use super::chrome::{compact_icon_action_button, mono};
+use super::chrome::{compact_icon_action_button, compact_icon_action_size, mono};
 use super::pixel_icons::ActionGlyph;
 use crate::state::ActiveModal;
 use crate::theme;
@@ -228,11 +228,14 @@ impl PaintApp {
             .show(ui, |ui| {
                 // Keep the collapse control pinned outside the horizontal scroll area
                 // while keeping the scroll area top-aligned so tile Y positions stay stable.
-                let collapse_reserve = 24.0 + ui.spacing().item_spacing.x;
+                let collapse_size =
+                    compact_icon_action_size(ui.painter(), ActionGlyph::ChevronDown);
+                let collapse_reserve = collapse_size.x + ui.spacing().item_spacing.x;
+                let row_height = TILE_SIZE.y.max(collapse_size.y);
                 let scroll_width = (ui.available_width() - collapse_reserve).max(0.0);
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(scroll_width, TILE_SIZE.y),
+                        egui::vec2(scroll_width, row_height),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             egui::ScrollArea::horizontal()
@@ -275,7 +278,7 @@ impl PaintApp {
                         },
                     );
                     ui.vertical(|ui| {
-                        ui.add_space((TILE_SIZE.y - 22.0) * 0.5);
+                        ui.add_space((row_height - collapse_size.y) * 0.5);
                         let collapse_resp = compact_icon_action_button(
                             ui,
                             ActionGlyph::ChevronDown,

@@ -753,7 +753,7 @@ impl PaintApp {
     /// Adds the menu item of `command`, named from the command table with right-aligned
     /// shortcut hint, and runs the command through the path shared with its shortcut and Omni Bar.
     fn menu_command(&mut self, ui: &mut egui::Ui, command: OmniCommand, enabled: bool) {
-        let (label, hint, _) = menu_parts(command);
+        let (label, hint) = menu_parts(command);
         if chrome::menu_item_with_hint(ui, label, &hint, enabled, None).clicked() {
             self.run_omni_command(command);
             ui.close();
@@ -847,7 +847,7 @@ impl PaintApp {
                 self.menu_shortcut(ui, command, true);
             }
             ui.separator();
-            let (grid_label, grid_hint, _) =
+            let (grid_label, grid_hint) =
                 menu_parts(OmniCommand::Shortcut(ShortcutCommand::TogglePixelGrid));
             if chrome::menu_item_with_hint(
                 ui,
@@ -861,7 +861,7 @@ impl PaintApp {
                 self.state.toggle_pixel_grid();
                 ui.close();
             }
-            let (tl_label, tl_hint, _) = menu_parts(OmniCommand::ToggleHistoryTimeline);
+            let (tl_label, tl_hint) = menu_parts(OmniCommand::ToggleHistoryTimeline);
             if chrome::menu_item_with_hint(
                 ui,
                 tl_label,
@@ -875,7 +875,7 @@ impl PaintApp {
                 ui.close();
             }
             ui.separator();
-            let (omni_label, omni_hint, _) = omni_bar_menu_parts();
+            let (omni_label, omni_hint) = omni_bar_menu_parts();
             if chrome::menu_item_with_hint(ui, omni_label, &omni_hint, true, None).clicked() {
                 self.state.open_omni_bar();
                 ui.close();
