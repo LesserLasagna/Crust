@@ -13,12 +13,12 @@
 - WHEN the user selects `Help -> Wiki / Documentation`
 - THEN `crust-app` opens `https://github.com/LesserLasagna/Crust/wiki` in a new browser tab without mutating canvas pixels or history
 
-#### Scenario: Desktop update check runs only on explicit click unless Auto-Update is enabled
+#### Scenario: Desktop update check runs only on explicit click and preserves zero startup calls
 - GIVEN `PaintApp` constructed cleanly on desktop with `auto_update == false` (default)
 - WHEN startup completes vs `Help -> Check for Updates...` receives a `releases/latest` JSON payload or transport error
 - THEN zero network connections occur on startup, `Checking` transitions non-blockingly into `UpToDate`, `UpdateAvailable` (matching SemVer `major.minor.patch[-prerelease]`), or `Error` (never blocking canvas editing on cancel/close), and untrusted `html_url` values fall back to the canonical repository releases URL
 
-#### Scenario: WebAssembly update check uses strictly same-origin version.json with zero third-party traffic
+#### Scenario: WebAssembly update check honors strict zero-network privacy
 - GIVEN `crust-app` compiled for `wasm32-unknown-unknown`
 - WHEN the user selects `Help -> Check for Updates...`
 - THEN only a same-origin `/version.json` request (`mode: "same-origin"`, `redirect: "error"`, `connect-src 'self'`, zero third-party requests) is issued, preserving any deferred document action (`pending_after_save` / `pending_dropped_file`) on open and close, and transitioning to `UpdateAvailable` (`Reload to Update`) or `WebManaged`
