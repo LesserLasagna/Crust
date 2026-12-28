@@ -27,6 +27,8 @@ Both accessibility themes use `radius_frame: 0`, `radius_modal: 0`, and `use_cor
 
 ### `UiTheme::A11yLight` (`dark_mode: false`, `"a11y_light"`, `"A11y Light (AAA)"`)
 
+Three small-text tokens (`accent_coral` / `status_error`, `spark`, and `status_waiting`) are darkened slightly from Figma Page `08` (`#B00020` -> `#A3001E`, `#7A4D00` -> `#6F4600`, `#8C3D00` -> `#823800`) so every small-text token achieves strict WCAG 2.1 AAA (`>= 7.0:1`) on both `ground` (`#F5F6FA`, used by the top bar and status bar) and `panel` (`#FFFFFF`).
+
 | Token | Hex | Contrast vs `ground` (`#F5F6FA`) | Contrast vs `panel` (`#FFFFFF`) | Contrast vs `viewport` (`#E4E7F0`) |
 | --- | --- | --- | --- | --- |
 | `ground` | `#F5F6FA` | — | — | — |
@@ -35,20 +37,20 @@ Both accessibility themes use `radius_frame: 0`, `radius_modal: 0`, and `use_cor
 | `surface_hover` | `#DCE1F2` | — | — | — |
 | `text` | `#0B0D14` | `17.97:1` | `19.41:1` | `15.70:1` |
 | `text_secondary` | `#3A4055` | `9.51:1` | `10.27:1` | `8.31:1` |
-| `text_inverse` | `#FFFFFF` | — (`7.33:1` on `accent_coral`, `11.71:1` on `accent_lavender`) | — | — |
+| `text_inverse` | `#FFFFFF` | — (`8.15:1` on `accent_coral`, `11.71:1` on `accent_lavender`) | — | — |
 | `border_violet` | `#2D3561` | `10.84:1` | `11.71:1` | `9.47:1` |
 | `border_subtle` | `#5C647D` | `5.44:1` | `5.88:1` | `4.75:1` |
 | `accent_lavender` | `#2D3561` | `10.84:1` | `11.71:1` | `9.47:1` |
-| `accent_coral` | `#B00020` | `6.78:1` | `7.33:1` | `5.93:1` |
-| `spark` | `#7A4D00` | `6.73:1` | `7.27:1` | `5.88:1` |
+| `accent_coral` | `#A3001E` | `7.55:1` | `8.15:1` | `6.59:1` |
+| `spark` | `#6F4600` | `7.62:1` | `8.23:1` | `6.66:1` |
 | `steel` | `#004B7C` | `8.46:1` | `9.14:1` | `7.39:1` |
 | `status_live` | `#1B5E20` | `7.29:1` | `7.87:1` | `6.37:1` |
-| `status_waiting` | `#8C3D00` | `6.99:1` | `7.55:1` | `6.10:1` |
-| `status_error` | `#B00020` | `6.78:1` | `7.33:1` | `5.93:1` |
+| `status_waiting` | `#823800` | `7.73:1` | `8.35:1` | `6.75:1` |
+| `status_error` | `#A3001E` | `7.55:1` | `8.15:1` | `6.59:1` |
 
 ## Dedicated `ThemePalette.text_inverse`
 
-Historically `palette.viewport` doubled as both the deep canvas backdrop and dark foreground text on `palette.accent_coral` fills. In light polarity (`A11yLight`), `viewport` (`#E4E7F0`) on `accent_coral` (`#B00020`) would degrade readability. Adding `ThemePalette.text_inverse` (`#131726` in `NocturneForge`, `#0D101A` in `DawnSignalis`, `#05060A` in `A11yDark`, `#FFFFFF` in `A11yLight`) preserves exact default rendering while guaranteeing `>= 7.33:1` text-on-accent contrast in both AAA themes.
+Historically `palette.viewport` doubled as both the deep canvas backdrop and dark foreground text on `palette.accent_coral` fills. In light polarity (`A11yLight`), `viewport` (`#E4E7F0`) on `accent_coral` (`#A3001E`) would degrade readability. Adding `ThemePalette.text_inverse` (`#131726` in `NocturneForge`, `#0D101A` in `DawnSignalis`, `#05060A` in `A11yDark`, `#FFFFFF` in `A11yLight`) preserves exact default rendering while guaranteeing `>= 7.40:1` (`8.15:1` in `A11yLight`) text-on-accent contrast in both AAA themes.
 
 ## Persisted Preferences & `AccessibilityConfig`
 
@@ -91,7 +93,7 @@ When `a11y.large_targets` is `true` (default themes stay completely unchanged at
 
 - `theme::paint_focus_ring(painter, rect, palette, a11y)` draws a static `2.0`-pt outer stroke (`StrokeKind::Outside`) in `palette.spark` with `palette.radius_frame` when `a11y.strong_focus_rings` is `true`.
 - Painted on `resp.has_focus()` across `allocate_styled_tile_with`, `quiet_menu_button`, `menu_item_with_hint`, `render_pip_gauge`, `render_fg_bg_stack`, `render_swatch_cell`, `timeline::paint_tile` (including when `tile.current && resp.has_focus()`), and `omni_bar::command_row`.
-- `visuals.selection.stroke` stays `Stroke::new(HAIRLINE_WIDTH, palette.text_inverse)` so selected text on `accent_coral` keeps WCAG AAA contrast (`7.40:1` dark, `7.33:1` light), while focused controls paint their static `2.0`-pt outer `palette.spark` ring via `paint_focus_ring`. `visuals.text_cursor.blink = !a11y.reduced_flash`.
+- `visuals.selection.stroke` stays `Stroke::new(HAIRLINE_WIDTH, palette.text_inverse)` so selected text on `accent_coral` keeps WCAG AAA contrast (`7.40:1` dark, `8.15:1` light), while focused controls paint their static `2.0`-pt outer `palette.spark` ring via `paint_focus_ring`. `visuals.text_cursor.blink = !a11y.reduced_flash`.
 - `history_flash` is suppressed in both `state/timeline.rs` (when saved `effective_accessibility().reduced_flash` is `true`) and `app/timeline.rs::paint_history_flash` (when active `theme::active_a11y(ctx).reduced_flash` is `true`, covering live Settings preview).
 - `PALETTE_16` swatches carry canonical 16-color names via `WidgetInfo::selected(Role::Button, true, is_primary, format!("{name} ({hex})"))` and tooltip; `render_fg_bg_stack` carries `WidgetInfo::labeled` naming active FG/BG hex values. Status badge and save indicator pair Icon + Shape + Word (`clean` / `modified`, `Saved` / `Save (unsaved)`).
 - `resize_handles.rs` uses `palette.spark` for the dashed preview outline instead of hardcoded `theme::SPARK`.

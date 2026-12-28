@@ -6,7 +6,7 @@
 #### Scenario: A11y Dark and Light palettes satisfy WCAG AAA contrast and use text_inverse
 - GIVEN `ThemePalette::a11y_dark()` and `ThemePalette::a11y_light()` applied to an `egui::Context`
 - WHEN contrast ratios, `dark_mode`, corner radii, and accent button foregrounds are inspected
-- THEN `A11yDark` has `dark_mode == true` and `A11yLight` has `dark_mode == false`, both use `0px` radii without corner brackets, panel text tokens reach `>= 7.22:1` and `border_subtle` reaches `>= 4.67:1`, and accent fills use `palette.text_inverse` (`>= 7.33:1`)
+- THEN `A11yDark` has `dark_mode == true` and `A11yLight` has `dark_mode == false`, both use `0px` radii without corner brackets, text/status/spark/steel tokens reach `>= 7.22:1` on both `ground` and `panel`, `border_subtle` reaches `>= 4.67:1`, and accent fills use `palette.text_inverse` (`>= 7.39:1`)
 
 ### Requirement: Accessibility Settings Controls, Readable Sans Floor, and Large Targets
 `crust-app` SHALL add `SettingsSection::Accessibility` with a master `Accessible UI mode (WCAG AAA high contrast)` toggle (coupling all three flags and switching non-A11y/A11y theme polarity), quick `A11y Dark (AAA)` / `A11y Light (AAA)` selectors, and granular toggles for offline readable sans (`FontFamily::Proportional`, `>= 12.0` pt floor) and `>= 28×28` pt targets across chrome, tool options, menu items, and `PALETTE_16` (`4×4` sidebar grid, `28×28` top strip).

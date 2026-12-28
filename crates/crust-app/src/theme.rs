@@ -186,12 +186,14 @@ impl ThemePalette {
             border_violet: egui::Color32::from_rgb(0x2d, 0x35, 0x61),
             border_subtle: egui::Color32::from_rgb(0x5c, 0x64, 0x7d),
             accent_lavender: egui::Color32::from_rgb(0x2d, 0x35, 0x61),
-            accent_coral: egui::Color32::from_rgb(0xb0, 0x00, 0x20),
-            spark: egui::Color32::from_rgb(0x7a, 0x4d, 0x00),
+            // Darkened slightly from Figma Page 08 (`#B00020`, `#7A4D00`, `#8C3D00`) so every
+            // small-text token achieves strict WCAG AAA (>= 7.0:1) on both `ground` and `panel`.
+            accent_coral: egui::Color32::from_rgb(0xa3, 0x00, 0x1e),
+            spark: egui::Color32::from_rgb(0x6f, 0x46, 0x00),
             steel: egui::Color32::from_rgb(0x00, 0x4b, 0x7c),
             status_live: egui::Color32::from_rgb(0x1b, 0x5e, 0x20),
-            status_waiting: egui::Color32::from_rgb(0x8c, 0x3d, 0x00),
-            status_error: egui::Color32::from_rgb(0xb0, 0x00, 0x20),
+            status_waiting: egui::Color32::from_rgb(0x82, 0x38, 0x00),
+            status_error: egui::Color32::from_rgb(0xa3, 0x00, 0x1e),
             radius_frame: 0,
             radius_modal: 0,
             use_corner_brackets: false,
@@ -343,33 +345,6 @@ pub(crate) fn paint_focus_ring(
             egui::StrokeKind::Outside,
         );
     }
-}
-
-/// Computes WCAG 2.1 relative luminance (`0.0..=1.0`) for an sRGB [`egui::Color32`].
-#[must_use]
-#[cfg(test)]
-fn relative_luminance(color: egui::Color32) -> f64 {
-    let channel = |byte: u8| -> f64 {
-        let s = f64::from(byte) / 255.0;
-        if s <= 0.03928 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.0722_f64.mul_add(
-        channel(color.b()),
-        0.2126_f64.mul_add(channel(color.r()), 0.7152 * channel(color.g())),
-    )
-}
-
-/// Computes the WCAG 2.1 contrast ratio (`1.0..=21.0`) between two sRGB colors.
-#[must_use]
-#[cfg(test)]
-fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
-    let la = relative_luminance(a);
-    let lb = relative_luminance(b);
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
 /// Returns the [`UiTheme`] last applied to `ctx`, defaulting to [`UiTheme::DawnSignalis`].
@@ -718,17 +693,6 @@ pub(crate) fn visuals_for_state(theme: UiTheme, a11y: AccessibilityConfig) -> eg
     visuals
 }
 
-/// Builds default [`egui::Visuals`] for the specified [`UiTheme`].
-#[must_use]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-#[cfg(test)]
-pub(crate) fn visuals_for(theme: UiTheme) -> egui::Visuals {
-    visuals_for_state(theme, AccessibilityConfig::default())
-}
-
 /// Applies hover fill and `accent_lavender` hover stroke for `theme` inside dropdown menus.
 #[expect(
     clippy::redundant_pub_crate,
@@ -810,11 +774,17 @@ pub(crate) fn apply_visual_state(ctx: &egui::Context, state: AppliedVisualState)
 }
 
 /// Applies `theme` with default accessibility overrides to `ctx`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "default-accessibility convenience wrapper used by theme and chrome tests"
+    )
+)]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-#[cfg(test)]
 pub(crate) fn apply_theme(ctx: &egui::Context, theme: UiTheme) {
     apply_visual_state(
         ctx,
@@ -833,9 +803,34 @@ mod tests {
         ACCENT_CORAL, ACCENT_LAVENDER, BORDER_SUBTLE, BORDER_VIOLET, GROUND, HAIRLINE_WIDTH, PANEL,
         RADIUS_FRAME, RADIUS_MODAL, SPARK, STATUS_ERROR, STATUS_LIVE, STATUS_WAITING, STEEL,
         SURFACE_HOVER, TEXT, TEXT_SECONDARY, ThemePalette, VIEWPORT, apply_theme, menu_style_for,
-        theme_font_definitions, visuals_for,
+        theme_font_definitions, visuals_for_state,
     };
-    use crate::preferences::UiTheme;
+    use crate::preferences::{AccessibilityConfig, UiTheme};
+
+    fn visuals_for(theme: UiTheme) -> egui::Visuals {
+        visuals_for_state(theme, AccessibilityConfig::default())
+    }
+
+    fn relative_luminance(color: egui::Color32) -> f64 {
+        let channel = |byte: u8| -> f64 {
+            let s = f64::from(byte) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.0722_f64.mul_add(
+            channel(color.b()),
+            0.2126_f64.mul_add(channel(color.r()), 0.7152 * channel(color.g())),
+        )
+    }
+
+    fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
 
     #[test]
     fn nocturne_forge_palette_tokens_match_spec() {
@@ -1102,8 +1097,6 @@ mod tests {
 
     #[test]
     fn a11y_dark_and_light_tokens_satisfy_wcag_aaa_contrast() {
-        use super::{ThemePalette, contrast_ratio};
-
         let dark = ThemePalette::a11y_dark();
         assert!(dark.dark_mode);
         assert_eq!((dark.radius_frame, dark.radius_modal), (0, 0));
@@ -1145,18 +1138,25 @@ mod tests {
             light.status_live,
             light.status_waiting,
             light.status_error,
+            light.accent_coral,
+            light.accent_lavender,
         ] {
             assert!(
-                contrast_ratio(fg, light.panel) >= 7.26,
+                contrast_ratio(fg, light.panel) >= 7.86,
                 "A11yLight fg {fg:?} on panel failed AAA: {}",
                 contrast_ratio(fg, light.panel)
+            );
+            assert!(
+                contrast_ratio(fg, light.ground) >= 7.28,
+                "A11yLight fg {fg:?} on ground failed AAA: {}",
+                contrast_ratio(fg, light.ground)
             );
         }
         assert!(contrast_ratio(light.border_subtle, light.panel) >= 5.87);
         assert!(contrast_ratio(light.border_subtle, light.ground) >= 5.44);
         assert!(contrast_ratio(light.border_subtle, light.viewport) >= 4.75);
         assert!(contrast_ratio(light.border_violet, light.panel) >= 11.70);
-        assert!(contrast_ratio(light.text_inverse, light.accent_coral) >= 7.32);
+        assert!(contrast_ratio(light.text_inverse, light.accent_coral) >= 8.15);
         assert!(contrast_ratio(light.text_inverse, light.accent_lavender) >= 11.70);
     }
 
@@ -1164,7 +1164,7 @@ mod tests {
     fn apply_visual_state_enforces_sans_floor_large_targets_and_no_blink() {
         use super::{
             AppliedVisualState, HAIRLINE_WIDTH, LARGE_TARGET_MIN, READABLE_SANS_MIN_PT,
-            active_a11y, apply_visual_state, chrome_font_id, contrast_ratio,
+            active_a11y, apply_visual_state, chrome_font_id,
         };
         use crate::preferences::AccessibilityConfig;
 
