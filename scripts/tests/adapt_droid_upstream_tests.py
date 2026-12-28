@@ -201,10 +201,23 @@ PUBLISHING_RESOLVE_REPLACEMENT = (
     "    expect(fresh.resolved).toBe(true);\n"
     "  });\n"
     "\n"
-    '  test("preserves supplied fixed-reply evidence when live node refresh is stale", async () => {\n'
+    '  it("preserves supplied fixed-reply evidence when live node refresh is stale", async () => {\n'
     "    let replies = 0;\n"
     "    let resolutions = 0;\n"
+    "    const droidAuthor = {\n"
+    '      __typename: "Bot",\n'
+    '      login: "factory-droid",\n'
+    "      databaseId: 138933559,\n"
+    "    };\n"
     "    const octokit = {\n"
+    "      rest: {\n"
+    "        pulls: {\n"
+    "          createReplyForReviewComment: async () => {\n"
+    "            replies += 1;\n"
+    "            return { data: { id: 1000 } };\n"
+    "          },\n"
+    "        },\n"
+    "      },\n"
     "      graphql: async (query: string) => {\n"
     '        if (query.includes("DroidReviewThreadById")) {\n'
     "          return {\n"
@@ -216,19 +229,15 @@ PUBLISHING_RESOLVE_REPLACEMENT = (
     "                nodes: [\n"
     "                  {\n"
     "                    databaseId: 1,\n"
-    '                    body: "<!-- droid-finding:v1 id=f-stale -->\\nOriginal finding",\n'
-    '                    author: { login: "factory-droid", __typename: "Bot" },\n'
+    '                    body: encodeFindingMarker({ id: "f-stale", sev: "P1" }),\n'
+    "                    author: droidAuthor,\n"
     "                  },\n"
     "                ],\n"
     "              },\n"
     "            },\n"
     "          };\n"
     "        }\n"
-    '        if (query.includes("addPullRequestReviewThreadReply")) {\n'
-    "          replies += 1;\n"
-    "          return {};\n"
-    "        }\n"
-    '        if (query.includes("resolveReviewThread")) {\n'
+    '        if (query.includes("DroidResolveThread")) {\n'
     "          resolutions += 1;\n"
     "          return { resolveReviewThread: { thread: { isResolved: true } } };\n"
     "        }\n"
@@ -236,21 +245,23 @@ PUBLISHING_RESOLVE_REPLACEMENT = (
     "      },\n"
     "    } as unknown as Octokits;\n"
     "    const thread = {\n"
-    '      id: "T_stale",\n'
-    "      resolved: false,\n"
+    '      nodeId: "T_stale",\n'
+    "      commentId: 1,\n"
     '      findingId: "f-stale",\n'
+    '      path: "src/a.ts",\n'
+    "      line: 3,\n"
+    '      url: "https://github.com/o/r/pull/7#discussion_r1",\n'
+    "      resolved: false,\n"
     "      comments: [\n"
     "        {\n"
     "          id: 1,\n"
-    '          body: "<!-- droid-finding:v1 id=f-stale -->\\nOriginal finding",\n'
-    '          author: "factory-droid[bot]",\n'
-    "          isBot: true,\n"
+    '          body: encodeFindingMarker({ id: "f-stale", sev: "P1" }),\n'
+    "          byDroid: true,\n"
     "        },\n"
     "        {\n"
     "          id: 2,\n"
-    "          body: `Fixed in commit ${HEAD}.`,\n"
-    '          author: "factory-droid[bot]",\n'
-    "          isBot: true,\n"
+    "          body: `✅ Fixed in ${HEAD.slice(0, 7)}.`,\n"
+    "          byDroid: true,\n"
     "        },\n"
     "      ],\n"
     "    };\n"
@@ -258,6 +269,72 @@ PUBLISHING_RESOLVE_REPLACEMENT = (
     "    await resolveDroidThread({ ...options, thread, head: HEAD });\n"
     "    expect(replies).toBe(0);\n"
     "    expect(resolutions).toBe(1);\n"
+    "    expect(thread.resolved).toBe(true);\n"
+    "  });\n"
+    "\n"
+    '  it("updates local thread.resolved when live readback shows thread already resolved", async () => {\n'
+    "    let replies = 0;\n"
+    "    let resolutions = 0;\n"
+    "    const droidAuthor = {\n"
+    '      __typename: "Bot",\n'
+    '      login: "factory-droid",\n'
+    "      databaseId: 138933559,\n"
+    "    };\n"
+    "    const octokit = {\n"
+    "      rest: {\n"
+    "        pulls: {\n"
+    "          createReplyForReviewComment: async () => {\n"
+    "            replies += 1;\n"
+    "            return { data: { id: 1000 } };\n"
+    "          },\n"
+    "        },\n"
+    "      },\n"
+    "      graphql: async (query: string) => {\n"
+    '        if (query.includes("DroidReviewThreadById")) {\n'
+    "          return {\n"
+    "            node: {\n"
+    '              id: "T_resolved",\n'
+    "              isResolved: true,\n"
+    "              comments: {\n"
+    "                pageInfo: { hasNextPage: false, endCursor: null },\n"
+    "                nodes: [\n"
+    "                  {\n"
+    "                    databaseId: 1,\n"
+    '                    body: encodeFindingMarker({ id: "f-done", sev: "P1" }),\n'
+    "                    author: droidAuthor,\n"
+    "                  },\n"
+    "                ],\n"
+    "              },\n"
+    "            },\n"
+    "          };\n"
+    "        }\n"
+    '        if (query.includes("DroidResolveThread")) {\n'
+    "          resolutions += 1;\n"
+    "          return { resolveReviewThread: { thread: { isResolved: true } } };\n"
+    "        }\n"
+    '        throw new Error(`Unexpected query: ${query}`);\n'
+    "      },\n"
+    "    } as unknown as Octokits;\n"
+    "    const thread = {\n"
+    '      nodeId: "T_resolved",\n'
+    "      commentId: 1,\n"
+    '      findingId: "f-done",\n'
+    '      path: "src/a.ts",\n'
+    "      line: 3,\n"
+    '      url: "https://github.com/o/r/pull/7#discussion_r1",\n'
+    "      resolved: false,\n"
+    "      comments: [\n"
+    "        {\n"
+    "          id: 1,\n"
+    '          body: encodeFindingMarker({ id: "f-done", sev: "P1" }),\n'
+    "          byDroid: true,\n"
+    "        },\n"
+    "      ],\n"
+    "    };\n"
+    '    const options = { octokit, owner: "o", repo: "r", prNumber: 7 };\n'
+    "    await resolveDroidThread({ ...options, thread, head: HEAD });\n"
+    "    expect(replies).toBe(0);\n"
+    "    expect(resolutions).toBe(0);\n"
     "    expect(thread.resolved).toBe(true);\n"
     "  });\n"
     "});"
@@ -431,7 +508,7 @@ LIFECYCLE_AMBIGUOUS_REPLACEMENT = (
     "        decodeReviewState(f.body())?.findings[0]?.finding?.fixedReplyState,\n"
     '      ).toBe(status === 500 ? "ambiguous" : "needed");\n'
     "      // Review 2 reloads flattened prior.fixedReplyState from persisted summary state.\n"
-    '      await f.prepare("2", true);\n'
+    "      await f.prepare(undefined, true);\n"
     "      await f.post([], []);\n"
     "      expect(reply).toHaveBeenCalledTimes(status === 500 ? 1 : 6);\n"
     "      expect(\n"
@@ -470,7 +547,7 @@ LIFECYCLE_AMBIGUOUS_REPLACEMENT = (
     '    ).toBe("needed");\n'
     "    // Review 2: thread listing succeeds -> posts fixed reply first, then resolves thread.\n"
     "    f.setThreads(false);\n"
-    '    await f.prepare("2", true);\n'
+    "    await f.prepare(undefined, true);\n"
     "    await f.post([], []);\n"
     "    expect(reply).toHaveBeenCalledTimes(1);\n"
     "    expect(\n"

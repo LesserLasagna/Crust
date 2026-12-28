@@ -588,7 +588,13 @@ class Controller:
                     self.quality().score(issue)
                     break
                 except RevisionNeeded as revision:
+                    initial_prs = delivery.prs(self.state["branch"])
+                    original_pr_number = (
+                        initial_prs[0]["number"]
+                        if initial_prs and initial_prs[0].get("state") == "OPEN" else None
+                    )
                     verified_bot_ids = delivery.ensure_no_blocking_pr_review_state(
+                        existing=initial_prs,
                         promote_pending_draft=True,
                     )
                     remote_before = self.git(
@@ -601,6 +607,7 @@ class Controller:
                     delivery.ensure_no_blocking_pr_review_state(
                         expected_head=self.state["head"],
                         pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
+                        expected_pr_number=original_pr_number,
                     )
                     feedback = self.revision_feedback(revision.findings)
                     self.adopt(self.worker(issue, "implement", feedback=feedback))
@@ -658,7 +665,13 @@ class Controller:
                     self.save()
                 return
             except RevisionNeeded as revision:
+                initial_prs = delivery.prs(self.state["branch"])
+                original_pr_number = (
+                    initial_prs[0]["number"]
+                    if initial_prs and initial_prs[0].get("state") == "OPEN" else None
+                )
                 verified_bot_ids = delivery.ensure_no_blocking_pr_review_state(
+                    existing=initial_prs,
                     promote_pending_draft=True,
                 )
                 change_dir = self.checkout / "openspec/changes" / self.state["slug"]
@@ -676,6 +689,7 @@ class Controller:
                 delivery.ensure_no_blocking_pr_review_state(
                     expected_head=self.state["head"],
                     pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
+                    expected_pr_number=original_pr_number,
                 )
                 feedback = self.revision_feedback(revision.findings, handoff=not had_change)
                 self.adopt(self.worker(issue, "implement", feedback=feedback))

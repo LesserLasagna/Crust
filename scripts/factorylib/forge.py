@@ -38,7 +38,8 @@ class Forge:
         finally:
             self._deadline = previous
 
-    def _effective_timeout(self, default=30):
+    def _effective_timeout(self):
+        default = 30
         if self._deadline is None:
             return default
         remaining = self._deadline - time.monotonic()
@@ -47,7 +48,7 @@ class Forge:
         return min(default, remaining)
 
     def read(self, *args):
-        code, output = self.execute([self.binary, *args], timeout=self._effective_timeout(30))
+        code, output = self.execute([self.binary, *args], timeout=self._effective_timeout())
         if code:
             raise ValueError("forge read failed; verify effective token access")
         return json.loads(output)
@@ -62,7 +63,7 @@ class Forge:
         for page in range(1, MAX_PAGES + 1):
             code, output = self.execute(
                 [self.binary, "api", f"{path}{separator}per_page={PER_PAGE}&page={page}", "--include"],
-                timeout=self._effective_timeout(30))
+                timeout=self._effective_timeout())
             if code:
                 raise ValueError("forge read failed; verify effective token access")
             headers, body = _split_http_envelope(output, "forge paginated response headers unavailable")
@@ -90,7 +91,7 @@ class Forge:
     def capabilities(self):
         code, output = self.execute(
             [self.binary, "api", f"repos/{self.repository}", "--include"],
-            timeout=self._effective_timeout(30))
+            timeout=self._effective_timeout())
         if code:
             raise ValueError("repository access unavailable")
         headers, body = _split_http_envelope(output, "repository capability headers unavailable")
@@ -240,11 +241,10 @@ def _standalone_markers(top_level_body, inner_pattern):
 
 
 def _matches_trusted_review_run(forge, run, head, pr_number, base_ref, base_sha, *,
-                                workflow_ref="main", attempt=None):
+                                workflow_ref="main"):
     workflow = ".github/workflows/droid-review.yml"
     if (run.get("event") != "pull_request" or run.get("head_sha") != head
-            or run.get("path") != workflow
-            or (attempt is not None and run.get("run_attempt") != attempt)):
+            or run.get("path") != workflow):
         return False
     if (not isinstance(base_ref, str) or not base_ref
             or not isinstance(base_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", base_sha)
@@ -257,16 +257,11 @@ def _matches_trusted_review_run(forge, run, head, pr_number, base_ref, base_sha,
     return forge.file(workflow, ref=head) == forge.file(workflow, ref=workflow_ref)
 
 
-def _is_verified_ancestor(forge, ancestor_sha, descendant_sha, is_trusted_ancestor=None):
-    if is_trusted_ancestor is not None:
-        return bool(is_trusted_ancestor(ancestor_sha, descendant_sha))
-    comparison = forge.api(f"compare/{ancestor_sha}...{descendant_sha}")
-    return isinstance(comparison, dict) and comparison.get("status") in ("ahead", "identical")
-
-
 def completed_review_details(forge, comments, head, pr_number, base_ref, base_sha, *,
                              require_resolved=True, workflow_ref="main",
                              allow_stale_base=False, is_trusted_ancestor=None):
+    if allow_stale_base and not callable(is_trusted_ancestor):
+        raise ValueError("stale-base review verification requires a trusted ancestry verifier")
     clean_security = r"security review:\s*no findings\."
     any_security = r"security review:\s*(?:no findings\.|[1-9][0-9]*\s+(?:open\s+|security\s+)?findings?\b)"
     security_pattern = clean_security if require_resolved else any_security
@@ -293,10 +288,16 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             active_run = forge.api(f"actions/runs/{active_run_id}")
             if not _matches_trusted_review_run(
                     forge, active_run, head, pr_number, base_ref, base_sha,
-                    workflow_ref=workflow_ref, attempt=active_attempt):
+                    workflow_ref=workflow_ref):
                 continue
-            run_attempt = active_run.get("run_attempt")
-            session_key = (active_run_id, run_attempt if isinstance(run_attempt, int) else (active_attempt or 0))
+            live_attempt = active_run.get("run_attempt")
+            if active_attempt is not None:
+                if not isinstance(live_attempt, int) or live_attempt < active_attempt:
+                    continue
+                session_attempt = live_attempt
+            else:
+                session_attempt = live_attempt if isinstance(live_attempt, int) else 0
+            session_key = (active_run_id, session_attempt)
             status = active_run.get("status")
             conclusion = active_run.get("conclusion")
             if status in PENDING_RUN_STATUSES and conclusion is None:
@@ -346,32 +347,53 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             # Review was produced against an earlier base SHA (for example before main moved);
             # treat (head, base_sha) as not yet reviewed rather than a verification failure.
             continue
+        if stale_base_match and allow_stale_base and not is_trusted_ancestor(reviewed_base, base_sha):
+            saw_current_head_review = True
+            continue
         target_base_sha = reviewed_base if (stale_base_match and allow_stale_base) else base_sha
         effective_workflow_ref = reviewed_base if (stale_base_match and allow_stale_base) else workflow_ref
         saw_current_head_review = True
-        if (not isinstance(value, dict) or value.get("head") != head
-                or value.get("securityReviewedHead") != head
-                or value.get("securityReviewedBase") != target_base_sha
-                or not valid_findings(value.get("findings"), require_resolved=require_resolved)):
-            continue
-        if stale_base_match and allow_stale_base:
-            if not _is_verified_ancestor(forge, reviewed_base, base_sha, is_trusted_ancestor):
-                continue
-        if not re.search(security_pattern, summary_body, re.I):
-            continue
         run_id = int(marker[2])
         attempt_num = int(marker[3])
         run = forge.api(f"actions/runs/{run_id}")
         if not _matches_trusted_review_run(
                 forge, run, head, pr_number, base_ref, target_base_sha,
-                workflow_ref=effective_workflow_ref, attempt=attempt_num):
+                workflow_ref=effective_workflow_ref):
+            continue
+        live_attempt = run.get("run_attempt")
+        if not isinstance(live_attempt, int) or live_attempt < attempt_num:
+            continue
+        status = run.get("status")
+        conclusion = run.get("conclusion")
+        if live_attempt > attempt_num:
+            # A newer rerun attempt of this workflow run supersedes the completed marker's attempt.
+            live_key = (run_id, live_attempt)
+            if ((status in PENDING_RUN_STATUSES and conclusion is None)
+                    or (status == "completed" and conclusion == "success")):
+                if best_pending is None or live_key > best_pending:
+                    best_pending = live_key
+            else:
+                if best_failed is None or live_key > best_failed:
+                    best_failed = live_key
             continue
         session_key = (run_id, attempt_num)
-        if run.get("status") in PENDING_RUN_STATUSES and run.get("conclusion") is None:
+        if status in PENDING_RUN_STATUSES and conclusion is None:
             if best_pending is None or session_key > best_pending:
                 best_pending = session_key
             continue
-        if run.get("status") == "completed" and run.get("conclusion") == "success":
+        if status == "completed" and conclusion == "success":
+            payload_valid = (
+                isinstance(value, dict)
+                and value.get("head") == head
+                and value.get("securityReviewedHead") == head
+                and value.get("securityReviewedBase") == target_base_sha
+                and valid_findings(value.get("findings"), require_resolved=require_resolved)
+                and bool(re.search(security_pattern, summary_body, re.I))
+            )
+            if not payload_valid:
+                if best_failed is None or session_key > best_failed:
+                    best_failed = session_key
+                continue
             jobs = forge.api(f"actions/runs/{run_id}/jobs?per_page=100")["jobs"]
             if len(jobs) >= 100:
                 if best_failed is None or session_key > best_failed:
