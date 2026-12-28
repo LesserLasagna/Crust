@@ -5,7 +5,7 @@ use std::sync::mpsc::TryRecvError;
 
 use eframe::egui;
 
-use super::chrome::mono;
+use super::chrome::{menu_item_with_hint, mono, quiet_menu_button};
 use super::{PaintApp, forge_secondary_button};
 use crate::theme;
 use crate::updates::{self, AppMetadata, UpdateCheckState};
@@ -13,18 +13,18 @@ use crate::updates::{self, AppMetadata, UpdateCheckState};
 impl PaintApp {
     /// Renders the top-level `Help` menu (`About Crust`, `Check for Updates...`, `Wiki`).
     pub(super) fn ui_help_menu(&mut self, ui: &mut egui::Ui) {
-        Self::menu_button(ui, "Help", |ui| {
-            if ui.button("About Crust").clicked() {
+        quiet_menu_button(ui, "Help", |ui| {
+            if menu_item_with_hint(ui, "About Crust", "", true, None).clicked() {
                 self.state.open_about_modal();
                 ui.close();
             }
-            if ui.button("Check for Updates...").clicked() {
+            if menu_item_with_hint(ui, "Check for Updates...", "", true, None).clicked() {
                 let ctx = ui.ctx().clone();
                 self.trigger_update_check(&ctx);
                 ui.close();
             }
             ui.separator();
-            if ui.button("Wiki / Documentation").clicked() {
+            if menu_item_with_hint(ui, "Wiki / Documentation", "", true, None).clicked() {
                 let _ = updates::open_external_url(ui.ctx(), updates::WIKI_URL);
                 ui.close();
             }
@@ -82,22 +82,27 @@ impl PaintApp {
 
     /// Renders the body of the `About Crust` modal. Returns `true` if a link button was clicked.
     pub(super) fn ui_about_modal_body(ui: &mut egui::Ui) -> bool {
+        let palette = theme::active_palette(ui.ctx());
         let meta = AppMetadata::current();
         let mut acted = false;
-        ui.label(mono(format!("Crust v{}", meta.version), 15.0, theme::SPARK));
+        ui.label(mono(
+            format!("Crust v{}", meta.version),
+            15.0,
+            palette.spark,
+        ));
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new("Fast, minimal pixel-art Paint application in Rust.")
-                .color(theme::TEXT_SECONDARY),
+                .color(palette.text_secondary),
         );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(mono("Target:", 12.0, theme::TEXT_SECONDARY));
-            ui.label(mono(&meta.target, 12.0, theme::TEXT));
+            ui.label(mono("Target:", 12.0, palette.text_secondary));
+            ui.label(mono(&meta.target, 12.0, palette.text));
         });
         ui.horizontal(|ui| {
-            ui.label(mono("License:", 12.0, theme::TEXT_SECONDARY));
-            ui.label(mono(meta.license, 12.0, theme::TEXT));
+            ui.label(mono("License:", 12.0, palette.text_secondary));
+            ui.label(mono(meta.license, 12.0, palette.text));
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -121,16 +126,17 @@ impl PaintApp {
     /// Renders the body of the `Check for Updates` modal. Returns `true` if an interactive
     /// button (such as `Retry`, `Check Now`, or a link) handled this frame's activation.
     pub(super) fn ui_check_updates_modal_body(&mut self, ui: &mut egui::Ui) -> bool {
+        let palette = theme::active_palette(ui.ctx());
         let mut acted = false;
         if self.is_update_check_in_flight() {
             ui.label(mono(
                 "Checking GitHub Releases for updates...",
                 13.0,
-                theme::STATUS_WAITING,
+                palette.status_waiting,
             ));
             ui.label(
                 egui::RichText::new("You can close this window at any time while checking.")
-                    .color(theme::TEXT_SECONDARY),
+                    .color(palette.text_secondary),
             );
             ui.add_space(6.0);
             return false;
@@ -154,7 +160,7 @@ impl PaintApp {
                 ui.label(mono(
                     format!("Crust v{current} is up to date (latest: v{latest})."),
                     13.0,
-                    theme::STATUS_LIVE,
+                    palette.status_live,
                 ));
                 ui.add_space(6.0);
                 if forge_secondary_button(ui, "Open Releases").clicked() {
@@ -179,7 +185,7 @@ impl PaintApp {
                 );
             }
             UpdateCheckState::Error(err) => {
-                ui.colored_label(theme::STATUS_ERROR, err);
+                ui.colored_label(palette.status_error, err);
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if forge_secondary_button(ui, "Retry").clicked() {
@@ -209,18 +215,19 @@ impl PaintApp {
         release_url: &str,
         notes_excerpt: Option<&str>,
     ) -> bool {
+        let palette = theme::active_palette(ui.ctx());
         let mut acted = false;
         ui.label(mono(
             format!("Update available: v{latest} (installed: v{current})"),
             13.0,
-            theme::SPARK,
+            palette.spark,
         ));
         ui.label(
-            egui::RichText::new(format!("Release: {release_name}")).color(theme::TEXT_SECONDARY),
+            egui::RichText::new(format!("Release: {release_name}")).color(palette.text_secondary),
         );
         if let Some(notes) = notes_excerpt {
             ui.add_space(6.0);
-            ui.label(mono(notes, 11.5, theme::TEXT));
+            ui.label(mono(notes, 11.5, palette.text));
         }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -237,6 +244,7 @@ impl PaintApp {
     }
 
     fn ui_web_managed_body(ui: &mut egui::Ui) -> bool {
+        let palette = theme::active_palette(ui.ctx());
         let meta = AppMetadata::current();
         let mut acted = false;
         ui.label(mono(
@@ -245,13 +253,13 @@ impl PaintApp {
                 meta.version
             ),
             13.0,
-            theme::STATUS_LIVE,
+            palette.status_live,
         ));
         ui.label(
             egui::RichText::new(
                 "Browser builds preserve zero-network CSP and make no outbound API calls.",
             )
-            .color(theme::TEXT_SECONDARY),
+            .color(palette.text_secondary),
         );
         ui.add_space(6.0);
         ui.horizontal(|ui| {

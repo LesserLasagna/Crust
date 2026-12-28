@@ -5,7 +5,8 @@ use std::ops::Range;
 use eframe::egui;
 
 use super::PaintApp;
-use super::chrome::{compact_labeled_chip_button, mono};
+use super::chrome::{compact_icon_action_button, compact_icon_action_size, mono};
+use super::pixel_icons::ActionGlyph;
 use crate::state::ActiveModal;
 use crate::theme;
 
@@ -70,6 +71,7 @@ struct Tile<'a> {
 }
 
 fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Response {
+    let palette = theme::active_palette(ui.ctx());
     let sense = if enabled {
         egui::Sense::click()
     } else {
@@ -77,13 +79,17 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
     };
     let (rect, resp) = ui.allocate_exact_size(TILE_SIZE, sense);
     let (fill, border, text) = if tile.current {
-        (theme::PANEL, theme::SPARK, theme::TEXT)
+        (palette.panel, palette.spark, palette.text)
     } else if resp.has_focus() && enabled {
-        (theme::SURFACE_HOVER, theme::ACCENT_LAVENDER, theme::TEXT)
+        (palette.surface_hover, palette.accent_lavender, palette.text)
     } else if resp.hovered() && enabled {
-        (theme::SURFACE_HOVER, theme::BORDER_VIOLET, theme::TEXT)
+        (palette.surface_hover, palette.border_violet, palette.text)
     } else {
-        (theme::VIEWPORT, theme::BORDER_SUBTLE, theme::TEXT_SECONDARY)
+        (
+            palette.viewport,
+            palette.border_subtle,
+            palette.text_secondary,
+        )
     };
     let tint = if tile.redoable {
         egui::Color32::from_gray(96)
@@ -91,10 +97,10 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
         egui::Color32::WHITE
     };
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, theme::RADIUS_FRAME, fill);
+    painter.rect_filled(rect, palette.radius_frame, fill);
     painter.rect_stroke(
         rect,
-        theme::RADIUS_FRAME,
+        palette.radius_frame,
         egui::Stroke::new(theme::HAIRLINE_WIDTH, border),
         egui::StrokeKind::Inside,
     );
@@ -215,17 +221,21 @@ impl PaintApp {
         let enabled = self.state.modal == ActiveModal::None;
         let mut jump = None;
         let mut collapse = false;
+        let palette = theme::active_palette(ui.ctx());
         egui::Panel::bottom("history_timeline")
             .show_separator_line(false)
-            .frame(theme::ground_panel_frame())
+            .frame(palette.ground_panel_frame())
             .show(ui, |ui| {
                 // Keep the collapse control pinned outside the horizontal scroll area
                 // while keeping the scroll area top-aligned so tile Y positions stay stable.
-                let collapse_reserve = 22.0 + ui.spacing().item_spacing.x;
+                let collapse_size =
+                    compact_icon_action_size(ui.painter(), ActionGlyph::ChevronDown);
+                let collapse_reserve = collapse_size.x + ui.spacing().item_spacing.x;
+                let row_height = TILE_SIZE.y.max(collapse_size.y);
                 let scroll_width = (ui.available_width() - collapse_reserve).max(0.0);
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(scroll_width, TILE_SIZE.y),
+                        egui::vec2(scroll_width, row_height),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             egui::ScrollArea::horizontal()
@@ -234,11 +244,11 @@ impl PaintApp {
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
-                                        ui.label(mono("TIMELINE", 10.5, theme::SPARK).strong());
+                                        ui.label(mono("TIMELINE", 10.5, palette.spark).strong());
                                         ui.label(mono(
                                             format!("{}/{total}", cursor + 1),
                                             10.5,
-                                            theme::TEXT_SECONDARY,
+                                            palette.text_secondary,
                                         ));
                                         for index in window {
                                             let tile = Tile {
@@ -268,13 +278,11 @@ impl PaintApp {
                         },
                     );
                     ui.vertical(|ui| {
-                        ui.add_space((TILE_SIZE.y - 22.0) * 0.5);
-                        let collapse_resp = compact_labeled_chip_button(
+                        ui.add_space((row_height - collapse_size.y) * 0.5);
+                        let collapse_resp = compact_icon_action_button(
                             ui,
-                            egui::vec2(22.0, 22.0),
+                            ActionGlyph::ChevronDown,
                             enabled,
-                            None,
-                            "▾",
                             "Collapse History Timeline",
                             "Hide history timeline",
                         );
@@ -312,11 +320,12 @@ impl PaintApp {
             to_screen(x, y),
             to_screen(x.saturating_add(width), y.saturating_add(height)),
         );
-        painter.rect_filled(area, 0.0, theme::SPARK.gamma_multiply(0.18 * opacity));
+        let palette = theme::active_palette(painter.ctx());
+        painter.rect_filled(area, 0.0, palette.spark.gamma_multiply(0.18 * opacity));
         painter.rect_stroke(
             area,
             0.0,
-            egui::Stroke::new(2.0, theme::SPARK.gamma_multiply(opacity)),
+            egui::Stroke::new(2.0, palette.spark.gamma_multiply(opacity)),
             egui::StrokeKind::Inside,
         );
         painter.ctx().request_repaint();
@@ -643,8 +652,21 @@ mod tests {
         }
         let mut initial = frame_sized(&ctx, &mut app, size, vec![]);
         initial.textures_delta.clear();
-        let (btn_pos, btn_clip) =
-            find_text_pos_and_clip(&initial.shapes, "▾").expect("strip collapse button visible");
+        let (btn_pos, btn_clip) = initial
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(r)
+                    if (r.rect.width() - 24.0).abs() < 0.5
+                        && (r.rect.height() - 22.0).abs() < 0.5
+                        && r.rect.right() > size.x - 40.0
+                        && r.rect.center().y < size.y - 30.0 =>
+                {
+                    Some((r.rect.center(), clipped.clip_rect))
+                }
+                _ => None,
+            })
+            .expect("strip collapse button visible");
         assert!(
             btn_pos.x >= btn_clip.left()
                 && btn_pos.x <= btn_clip.right()

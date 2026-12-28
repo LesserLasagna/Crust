@@ -191,9 +191,14 @@ pub(crate) enum PendingAction {
 )]
 pub(crate) use commands::{
     CANCEL_CHORD, COMMANDS, CONFIRM_CHORD, CommandEntry, DECREASE_BRUSH_CHORD, EXTRA_SHORTCUTS,
-    INCREASE_BRUSH_CHORD, OmniCommand, chord_command, global_chord_command, menu_text,
-    omni_bar_menu_text, tool_hotkey, tool_order,
+    INCREASE_BRUSH_CHORD, OmniCommand, chord_command, global_chord_command, menu_parts,
+    omni_bar_menu_parts, tool_hotkey, tool_order,
 };
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) use formatting::dirty_status_word;
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
