@@ -569,6 +569,7 @@ class Controller:
             self.intake()
             from .delivery import Delivery
             Delivery(self, issue).ensure_no_blocking_pr_review_state(
+                expected_head=self.state["head"],
                 promote_pending_draft=True,
             )
             self.adopt(self.worker(issue, "implement"))

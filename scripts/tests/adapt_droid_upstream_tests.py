@@ -370,7 +370,59 @@ LIFECYCLE_AMBIGUOUS_REPLACEMENT = (
     "      expect(\n"
     "        decodeReviewState(f.body())?.findings[0]?.finding?.fixedReplyState,\n"
     '      ).toBe(status === 500 ? "ambiguous" : "needed");\n'
+    "      // Review 2 reloads flattened prior.fixedReplyState from persisted summary state.\n"
+    "      await f.prepare();\n"
+    "      await f.post([], []);\n"
+    "      expect(reply).toHaveBeenCalledTimes(status === 500 ? 1 : 6);\n"
+    "      expect(\n"
+    "        f.calls.filter(\n"
+    "          (call) =>\n"
+    '            call.method === "graphql" &&\n'
+    '            call.input.query.includes("DroidResolveThread"),\n'
+    "        ),\n"
+    "      ).toHaveLength(0);\n"
+    "      expect(\n"
+    "        decodeReviewState(f.body())?.findings[0]?.finding?.fixedReplyState,\n"
+    '      ).toBe(status === 500 ? "ambiguous" : "needed");\n'
     "    }\n"
+    "  });\n"
+    '  it("incremental safety: preserves fixedReplyState when thread listing omits the thread and posts reply on retry", async () => {\n'
+    "    const f = fixture();\n"
+    "    // Review 1: thread listing returns no threads (e.g. transient optional listing failure).\n"
+    "    const reply = spyOn(\n"
+    "      f.octokit.rest.pulls,\n"
+    '      "createReplyForReviewComment",\n'
+    "    );\n"
+    "    await f.prepare();\n"
+    "    await f.post(\n"
+    "      [],\n"
+    "      [\n"
+    "        {\n"
+    '          id: "f-known",\n'
+    '          status: "fixed",\n'
+    '          evidence: "The timeout guard is restored.",\n'
+    "        },\n"
+    "      ],\n"
+    "    );\n"
+    "    expect(reply).toHaveBeenCalledTimes(0);\n"
+    "    expect(\n"
+    "      decodeReviewState(f.body())?.findings[0]?.finding?.fixedReplyState,\n"
+    '    ).toBe("needed");\n'
+    "    // Review 2: thread listing succeeds -> posts fixed reply first, then resolves thread.\n"
+    "    f.setThreads(false);\n"
+    "    await f.prepare();\n"
+    "    await f.post([], []);\n"
+    "    expect(reply).toHaveBeenCalledTimes(1);\n"
+    "    expect(\n"
+    "      f.calls.filter(\n"
+    "        (call) =>\n"
+    '          call.method === "graphql" &&\n'
+    '          call.input.query.includes("DroidResolveThread"),\n'
+    "      ),\n"
+    "    ).toHaveLength(1);\n"
+    "    expect(\n"
+    "      decodeReviewState(f.body())?.findings[0]?.finding?.fixedReplyState,\n"
+    "    ).toBeUndefined();\n"
     "  });"
 )
 UX_BY_ID_ANCHOR = (

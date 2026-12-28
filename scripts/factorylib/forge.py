@@ -192,8 +192,27 @@ class ReviewEvidencePending(ValueError):
 PENDING_RUN_STATUSES = frozenset({"queued", "in_progress", "pending", "waiting", "requested"})
 
 
+def _matches_trusted_review_run(forge, run, head, pr_number, base_ref, base_sha, *,
+                                workflow_ref="main", attempt=None):
+    workflow = ".github/workflows/droid-review.yml"
+    if (run.get("event") != "pull_request" or run.get("head_sha") != head
+            or run.get("path") != workflow
+            or (attempt is not None and run.get("run_attempt") != attempt)):
+        return False
+    if (not isinstance(base_ref, str) or not base_ref
+            or not isinstance(base_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", base_sha)
+            or not any(pr.get("number") == pr_number
+                       and pr.get("base", {}).get("ref") == base_ref
+                       and pr.get("base", {}).get("sha") == base_sha
+                       for pr in run.get("pull_requests", []))):
+        return False
+    # A head that edits the review workflow could attest to its own review.
+    return forge.file(workflow, ref=head) == forge.file(workflow, ref=workflow_ref)
+
+
 def completed_review_details(forge, comments, head, pr_number, base_ref, base_sha, *,
-                             require_resolved=True, workflow_ref="main"):
+                             require_resolved=True, workflow_ref="main",
+                             allow_stale_base=False):
     clean_security = r"security review:\s*no findings\."
     any_security = r"security review:\s*(?:no findings\.|[1-9][0-9]*\s+(?:open\s+|security\s+)?findings?\b)"
     security_pattern = clean_security if require_resolved else any_security
@@ -203,9 +222,23 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         if comment.get("user", {}).get("login") not in TRUSTED_REVIEW_BOT_REST_LOGINS:
             continue
         body = comment.get("body", "")
+        has_summary_marker = "<!-- droid-review-summary:v1 -->" in body
+        active_marker = re.search(
+            r"<!-- droid-review-active:v1 head=([a-f0-9]{40}) run=([0-9]+)(?: attempt=([0-9]+))? -->",
+            body,
+        )
+        if active_marker and active_marker[1] == head and has_summary_marker:
+            active_run = forge.api(f"actions/runs/{active_marker[2]}")
+            active_attempt = int(active_marker[3]) if active_marker[3] is not None else None
+            if (_matches_trusted_review_run(
+                    forge, active_run, head, pr_number, base_ref, base_sha,
+                    workflow_ref=workflow_ref, attempt=active_attempt)
+                    and active_run.get("status") in PENDING_RUN_STATUSES
+                    and active_run.get("conclusion") is None):
+                saw_pending_current_head_review = True
         marker = re.search(r"<!-- droid-review-completed:v1 head=([a-f0-9]{40}) run=([0-9]+) attempt=([0-9]+) -->", body)
         state = re.search(r"<!-- droid-review-state:v1 (\{.*?\}) -->", body)
-        if not marker or marker[1] != head or not state or "<!-- droid-review-summary:v1 -->" not in body:
+        if not marker or marker[1] != head or not state or not has_summary_marker:
             continue
         # Inspect only visible top-level summary text outside HTML comments, collapsed
         # <details> blocks, and any trailing Previous review section so persisted finding
@@ -220,38 +253,32 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         ):
             continue
         value = json.loads(state[1])
-        if (isinstance(value, dict)
-                and value.get("head") == head
-                and value.get("securityReviewedHead") == head
-                and isinstance(value.get("securityReviewedBase"), str)
-                and re.fullmatch(r"[a-f0-9]{40}", value["securityReviewedBase"])
-                and value["securityReviewedBase"] != base_sha):
+        reviewed_base = value.get("securityReviewedBase") if isinstance(value, dict) else None
+        stale_base_match = (
+            isinstance(value, dict)
+            and value.get("head") == head
+            and value.get("securityReviewedHead") == head
+            and isinstance(reviewed_base, str)
+            and re.fullmatch(r"[a-f0-9]{40}", reviewed_base) is not None
+            and reviewed_base != base_sha
+        )
+        if stale_base_match and not allow_stale_base:
             # Review was produced against an earlier base SHA (for example before main moved);
             # treat (head, base_sha) as not yet reviewed rather than a verification failure.
             continue
+        target_base_sha = reviewed_base if (stale_base_match and allow_stale_base) else base_sha
         saw_current_head_review = True
         if (not isinstance(value, dict) or value.get("head") != head
                 or value.get("securityReviewedHead") != head
-                or value.get("securityReviewedBase") != base_sha
+                or value.get("securityReviewedBase") != target_base_sha
                 or not valid_findings(value.get("findings"), require_resolved=require_resolved)):
             continue
         if not re.search(security_pattern, summary_body, re.I):
             continue
         run = forge.api(f"actions/runs/{marker[2]}")
-        if (run.get("event") != "pull_request" or run.get("head_sha") != head
-                or run.get("path") != ".github/workflows/droid-review.yml"
-                or run.get("run_attempt") != int(marker[3])):
-            continue
-        if (not isinstance(base_ref, str) or not base_ref
-                or not isinstance(base_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", base_sha)
-                or not any(pr.get("number") == pr_number
-                           and pr.get("base", {}).get("ref") == base_ref
-                           and pr.get("base", {}).get("sha") == base_sha
-                           for pr in run.get("pull_requests", []))):
-            continue
-        # A head that edits the review workflow could attest to its own review.
-        workflow = ".github/workflows/droid-review.yml"
-        if forge.file(workflow, ref=head) != forge.file(workflow, ref=workflow_ref):
+        if not _matches_trusted_review_run(
+                forge, run, head, pr_number, base_ref, target_base_sha,
+                workflow_ref=workflow_ref, attempt=int(marker[3])):
             continue
         if run.get("status") in PENDING_RUN_STATUSES and run.get("conclusion") is None:
             saw_pending_current_head_review = True

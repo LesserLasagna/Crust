@@ -349,7 +349,11 @@ POST_REVIEW_RESOLVE_REPLACEMENT = (
     '        let replyState: "needed" | "ambiguous" | "confirmed" =\n'
     '          prior?.state !== "resolved"\n'
     '            ? "needed"\n'
-    '            : (prior.finding?.fixedReplyState ?? "confirmed");\n'
+    '            : prior.fixedReplyState === "confirmed" ||\n'
+    '                prior.fixedReplyState === "ambiguous" ||\n'
+    '                prior.fixedReplyState === "needed"\n'
+    "              ? prior.fixedReplyState\n"
+    '              : "needed";\n'
     "        if (thread && !thread.resolved)\n"
     "          await optionalGitHubOperation(() => {\n"
     "            return resolveDroidThread({\n"
@@ -372,7 +376,7 @@ POST_REVIEW_RESOLVE_REPLACEMENT = (
     "        if (thread?.resolved) {\n"
     "          finding.pendingThreadAction = undefined;\n"
     "          finding.fixedReplyState = undefined;\n"
-    "        } else if (thread) {\n"
+    "        } else {\n"
     "          finding.fixedReplyState = replyState;\n"
     "        }"
 )

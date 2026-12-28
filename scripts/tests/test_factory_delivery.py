@@ -3494,6 +3494,347 @@ os.execv(real,[real,*args])
             with self.assertRaisesRegex(ValueError, "completed after wait deadline"):
                 delivery._await_promoted_draft_review(42, head)
 
+    def rejects_maintainer_veto_arriving_during_completed_review_evidence_lookup(self):
+        from factorylib.delivery import Delivery
+        head = "a" * 40
+        other_head = "d" * 40
+        base = "b" * 40
+        state_open = json.dumps({
+            "head": head, "securityReviewedHead": head, "securityReviewedBase": base,
+            "findings": [{"id": "f-1", "sev": "P2", "state": "open"}],
+        })
+        completed_comment = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=810 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {state_open} -->\n"
+                "Security review: 1 finding.\n"
+            ),
+        }
+        for mode, veto, expected_err in (
+            ("completed", "human-thread", "review threads are unresolved"),
+            ("completed", "changes-requested", "PR has requested changes"),
+            ("completed", "head-drift", "PR target, head, or draft state changed"),
+            ("prepush-fallback", "human-thread", "review threads are unresolved"),
+            ("prepush-fallback", "changes-requested", "PR has requested changes"),
+        ):
+            with self.subTest(mode=mode, veto=veto):
+                mutated = {"done": False}
+
+                class FakeForge:
+                    def api(self, endpoint):
+                        if endpoint.startswith("issues/") and endpoint.endswith("/comments?per_page=100"):
+                            if mode == "prepush-fallback":
+                                mutated["done"] = True
+                                return []
+                            return [completed_comment]
+                        if endpoint == "actions/runs/810":
+                            mutated["done"] = True
+                            return {
+                                "status": "completed", "conclusion": "success",
+                                "event": "pull_request", "head_sha": head,
+                                "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                                "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                            }
+                        if endpoint == "actions/runs/810/jobs?per_page=100":
+                            return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
+                                {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
+                                {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
+                            ]}]}
+                        raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+                    def file(self, path, ref="main"):
+                        return "same-workflow"
+
+                class StubController:
+                    forge = FakeForge()
+                    state = {"branch": "feat/issue-42-demo", "work_item": "WI-042", "slug": "demo"}
+
+                delivery = Delivery(StubController(), {"number": 42})
+                delivery.prs = lambda _branch: [{"number": 42, "state": "OPEN"}]
+
+                def read_threads(_num):
+                    if mutated["done"] and veto == "human-thread":
+                        return (head, {"reviewDecision": "REVIEW_REQUIRED"}, [], [{"id": "PRRT_human"}])
+                    if mutated["done"] and veto == "changes-requested":
+                        return (head, {"reviewDecision": "CHANGES_REQUESTED"}, [{"finding_id": "f-1"}], [])
+                    return (head, {"reviewDecision": "REVIEW_REQUIRED"}, [{"finding_id": "f-1"}], [])
+
+                def view_pr(num):
+                    return {
+                        "number": num, "state": "OPEN", "baseRefName": "main",
+                        "isDraft": False,
+                        "headRefOid": other_head if (mutated["done"] and veto == "head-drift") else head,
+                        "baseRefOid": base,
+                    }
+
+                delivery.read_pr_threads = read_threads
+                delivery.view = view_pr
+                with self.assertRaisesRegex(ValueError, expected_err):
+                    delivery.ensure_no_blocking_pr_review_state(
+                        expected_head=head,
+                        pre_push_verified_bot_ids=frozenset({"f-1"}) if mode == "prepush-fallback" else None,
+                    )
+
+    def classifies_active_droid_review_marker_as_pending_and_blocks_prepush_fallback(self):
+        from factorylib.delivery import Delivery
+        from factorylib.forge import ReviewEvidenceMissing, ReviewEvidencePending, completed_review_details
+        head = "a" * 40
+        base = "b" * 40
+        active_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-active:v1 head={head} run=820 -->\n"
+                "Reviewing current head...\n"
+            ),
+        }
+
+        class FakeForge:
+            def __init__(self, status, conclusion=None):
+                self.status = status
+                self.conclusion = conclusion
+
+            def api(self, endpoint):
+                if endpoint.startswith("issues/") and endpoint.endswith("/comments?per_page=100"):
+                    return [active_comment]
+                if endpoint == "actions/runs/820":
+                    return {
+                        "status": self.status, "conclusion": self.conclusion,
+                        "event": "pull_request", "head_sha": head,
+                        "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                        "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                    }
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            def file(self, path, ref="main"):
+                return "same-workflow"
+
+        # Active in-progress marker raises ReviewEvidencePending (never ReviewEvidenceMissing).
+        with self.assertRaises(ReviewEvidencePending):
+            completed_review_details(
+                FakeForge("in_progress"), [active_comment], head, 42, "main", base,
+                require_resolved=False,
+            )
+        # Crashed/completed active marker does not stay falsely pending.
+        with self.assertRaises(ReviewEvidenceMissing):
+            completed_review_details(
+                FakeForge("completed", "failure"), [active_comment], head, 42, "main", base,
+                require_resolved=False,
+            )
+
+        class StubController:
+            forge = FakeForge("in_progress")
+            state = {"branch": "feat/issue-42-demo", "work_item": "WI-042", "slug": "demo"}
+
+        delivery = Delivery(StubController(), {"number": 42})
+        delivery.prs = lambda _branch: [{"number": 42, "state": "OPEN"}]
+        delivery.read_pr_threads = lambda _num: (head, {"reviewDecision": "REVIEW_REQUIRED"}, [{"finding_id": "f-1"}], [])
+        delivery.view = lambda num: {
+            "number": num, "state": "OPEN", "baseRefName": "main",
+            "isDraft": False, "headRefOid": head, "baseRefOid": base,
+        }
+        with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
+            delivery.ensure_no_blocking_pr_review_state(
+                expected_head=head,
+                pre_push_verified_bot_ids=frozenset({"f-1"}),
+            )
+
+    def skips_droid_review_revision_without_charging_budget_when_findings_cleared_on_same_head(self):
+        from factorylib.delivery import Delivery, ReviewRevisionNeeded
+        head = "a" * 40
+        base = "b" * 40
+        clean_state = json.dumps({
+            "head": head, "securityReviewedHead": head, "securityReviewedBase": base,
+            "findings": [{"id": "f-1", "sev": "P2", "state": "resolved"}],
+        })
+        clean_comment = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=830 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {clean_state} -->\n"
+                "Security review: no findings.\n"
+            ),
+        }
+
+        class FakeForge:
+            def api(self, endpoint):
+                if endpoint.startswith("issues/") and endpoint.endswith("/comments?per_page=100"):
+                    return [clean_comment]
+                if endpoint == "actions/runs/830":
+                    return {
+                        "status": "completed", "conclusion": "success",
+                        "event": "pull_request", "head_sha": head,
+                        "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                        "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                    }
+                if endpoint == "actions/runs/830/jobs?per_page=100":
+                    return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
+                        {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
+                        {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
+                    ]}]}
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            def file(self, path, ref="main"):
+                return "same-workflow"
+
+        consumed = []
+        workers = []
+
+        class StubController:
+            forge = FakeForge()
+            repository = "owner/repo"
+            issue_number = 42
+            state = {"branch": "feat/issue-42-demo", "head": head, "work_item": "WI-042", "slug": "demo"}
+
+            def consume_revision_attempt(self, *, reason=None):
+                consumed.append(reason)
+
+            def worker(self, *args, **kwargs):
+                workers.append((args, kwargs))
+
+        delivery = Delivery(StubController(), {"number": 42})
+        delivery.prs = lambda _branch: [{"number": 42, "state": "OPEN"}]
+        delivery.read_pr_threads = lambda _num: (head, {"reviewDecision": "REVIEW_REQUIRED"}, [], [])
+        delivery.view = lambda num: {
+            "number": num, "state": "OPEN", "baseRefName": "main",
+            "isDraft": False, "headRefOid": head, "baseRefOid": base,
+        }
+        stale_revision = ReviewRevisionNeeded([{"id": "f-1", "sev": "P2", "title": "Stale finding"}])
+        self.assertFalse(delivery.revise_implementation(stale_revision, source="droid-review"))
+        self.assertEqual(consumed, [])
+        self.assertEqual(workers, [])
+
+    def adopts_ready_pr_with_verified_stale_base_bot_threads_for_main_refresh_without_authorizing_worker(self):
+        from factorylib.delivery import Delivery
+        head = "a" * 40
+        old_base = "b" * 40
+        new_base = "c" * 40
+        stale_open_state = json.dumps({
+            "head": head, "securityReviewedHead": head, "securityReviewedBase": old_base,
+            "findings": [{"id": "f-stale", "sev": "P2", "state": "open"}],
+        })
+        stale_comment = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=840 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {stale_open_state} -->\n"
+                "Security review: 1 finding.\n"
+            ),
+        }
+
+        class FakeForge:
+            def api(self, endpoint):
+                if endpoint.startswith("issues/") and endpoint.endswith("/comments?per_page=100"):
+                    return [stale_comment]
+                if endpoint == "actions/runs/840":
+                    return {
+                        "status": "completed", "conclusion": "success",
+                        "event": "pull_request", "head_sha": head,
+                        "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                        "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": old_base}}],
+                    }
+                if endpoint == "actions/runs/840/jobs?per_page=100":
+                    return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
+                        {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
+                        {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
+                    ]}]}
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            def file(self, path, ref="main"):
+                return "same-workflow"
+
+        class StubController:
+            forge = FakeForge()
+            state = {"branch": "feat/issue-42-demo", "work_item": "WI-042", "slug": "demo"}
+
+        delivery = Delivery(StubController(), {"number": 42})
+        delivery.prs = lambda _branch: [{"number": 42, "state": "OPEN"}]
+        delivery.read_pr_threads = lambda _num: (head, {"reviewDecision": "REVIEW_REQUIRED"}, [{"finding_id": "f-stale"}], [])
+        delivery.view = lambda num: {
+            "number": num, "state": "OPEN", "baseRefName": "main",
+            "isDraft": False, "headRefOid": head, "baseRefOid": new_base,
+        }
+        # Adoption guard allows verified stale-base bot threads so Delivery.run() can reach bounded main refresh.
+        self.assertEqual(
+            delivery.ensure_no_blocking_pr_review_state(allow_stale_base_bot_threads=True),
+            frozenset({"f-stale"}),
+        )
+        # Worker-launch guard (default) never authorizes a worker from stale-base evidence.
+        with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
+            delivery.ensure_no_blocking_pr_review_state()
+        # Unknown/dismissed bot thread still fails closed even on stale-base adoption.
+        delivery.read_pr_threads = lambda _num: (head, {"reviewDecision": "REVIEW_REQUIRED"}, [{"finding_id": "f-unknown"}], [])
+        with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
+            delivery.ensure_no_blocking_pr_review_state(allow_stale_base_bot_threads=True)
+
+    def rejects_resumed_implement_stage_when_pr_head_drifts_during_intake(self):
+        (self.directory / "deny-atomic-push").touch()
+        first = self.controller(timeout=60)
+        self.assertNotEqual(first.returncode, 0)
+        (self.directory / "deny-atomic-push").unlink()
+        state_path = self.directory / "forge-state.json"
+        state = json.loads(state_path.read_text())
+        branch = "feat/issue-1001-issue-1001"
+        scratch = self.directory / "impl-head-drift-scratch"
+        subprocess.run(["git", "clone", str(self.remote), str(scratch)], check=True,
+                       capture_output=True, text=True, timeout=30)
+        subprocess.run(["git", "checkout", branch], cwd=scratch, check=True,
+                       capture_output=True, text=True, timeout=30)
+        archive_dir = next((scratch / "openspec/changes/archive").glob("*-issue-1001"))
+        active_dir = scratch / "openspec/changes/issue-1001"
+        shutil.move(str(archive_dir), str(active_dir))
+        for fname in ("proposal.md", "design.md", "tasks.md", ".openspec.yaml"):
+            (active_dir / fname).write_text("Complete fixture artifact.\n")
+        (active_dir / "specs/core").mkdir(parents=True, exist_ok=True)
+        (active_dir / "specs/core/spec.md").write_text("Complete capability fixture.\n")
+        wi = scratch / "factory/work-items/WI-1001-issue-1001.md"
+        wi.write_text(wi.read_text().replace("- **Status**: `handoff`", "- **Status**: `spec`"))
+        subprocess.run(["git", "add", "--all"], cwd=scratch, check=True,
+                       capture_output=True, text=True, timeout=30)
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                        "commit", "-m", "chore: restore active implement stage"], cwd=scratch,
+                       check=True, capture_output=True, text=True, timeout=30)
+        subprocess.run(["git", "push", "origin", f"HEAD:refs/heads/{branch}"], cwd=scratch,
+                       check=True, capture_output=True, text=True, timeout=30)
+        new_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=scratch,
+                                           text=True, timeout=30).strip()
+        state["labels"] = [label for label in state["labels"] if not label["name"].startswith("stage:")]
+        state["labels"].append({"name": "stage:implement"})
+        comment_body = state["comments"][0]["body"]
+        old_head = state["prs"][0]["headRefOid"]
+        state["comments"][0]["body"] = (
+            comment_body.replace("stage=handoff", "stage=implement")
+            .replace('"stage": "handoff"', '"stage": "implement"')
+            .replace(old_head, new_head)
+        )
+        state_path.write_text(json.dumps(state))
+        # Advance the PR head externally DURING intake execution.
+        intake_wrapper = self.directory / "intake-head-drift"
+        intake_wrapper.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, subprocess\n"
+            f"scratch = pathlib.Path({str(scratch)!r})\n"
+            f"branch = {branch!r}\n"
+            "(scratch / 'external-drift.txt').write_text('external commit during intake\\n')\n"
+            "subprocess.run(['git', 'add', 'external-drift.txt'], cwd=scratch, check=True)\n"
+            "subprocess.run(['git', '-c', 'user.name=External', '-c', 'user.email=ext@example.test', "
+            "'commit', '-m', 'chore: external push during intake'], cwd=scratch, check=True)\n"
+            "subprocess.run(['git', 'push', 'origin', f'HEAD:refs/heads/{branch}'], cwd=scratch, check=True)\n"
+        )
+        intake_wrapper.chmod(0o755)
+        self.env["FACTORY_INTAKE_BIN"] = str(intake_wrapper)
+        calls_path = self.directory / "calls.jsonl"
+        before_calls = len(calls_path.read_text().splitlines()) if calls_path.exists() else 0
+        resumed = self.controller(timeout=60)
+        self.assertNotEqual(resumed.returncode, 0)
+        self.assertIn("PR head changed after checkpoint push", resumed.stderr)
+        after_calls = len(calls_path.read_text().splitlines()) if calls_path.exists() else 0
+        self.assertEqual(after_calls, before_calls)
+
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryDeliveryTests(name) for name in
@@ -3592,4 +3933,9 @@ def load_tests(loader, tests, pattern):
                               "waits_through_in_progress_review_run_on_promoted_draft_and_rejects_prepush_fallback",
                               "rejects_human_veto_arriving_during_promoted_draft_review_verification",
                               "verifies_published_review_even_when_bot_threads_are_empty",
-                              "rejects_promoted_draft_review_evidence_completed_after_wait_deadline"))
+                              "rejects_promoted_draft_review_evidence_completed_after_wait_deadline",
+                              "rejects_maintainer_veto_arriving_during_completed_review_evidence_lookup",
+                              "classifies_active_droid_review_marker_as_pending_and_blocks_prepush_fallback",
+                              "skips_droid_review_revision_without_charging_budget_when_findings_cleared_on_same_head",
+                              "adopts_ready_pr_with_verified_stale_base_bot_threads_for_main_refresh_without_authorizing_worker",
+                              "rejects_resumed_implement_stage_when_pr_head_drifts_during_intake"))
