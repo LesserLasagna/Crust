@@ -211,12 +211,28 @@ fn live_preview_switches_theme_and_cancel_reverts_cleanly() {
 fn tab_focus_on_current_timeline_tile_paints_static_2pt_outer_spark_ring() {
     let ctx = egui::Context::default();
     let mut app = isolated_app(&ctx, a11y_prefs(UiTheme::A11yDark));
-    run_frame(&ctx, &mut app, egui::vec2(1024.0, 768.0), 1.0);
+    let palette = theme::palette_for(UiTheme::A11yDark);
+    let init = run_frame(&ctx, &mut app, egui::vec2(1024.0, 768.0), 1.0);
 
-    // Tab forward until a focused control paints the 2pt outer spark ring.
-    let mut saw_focus_ring = false;
-    let spark = theme::palette_for(UiTheme::A11yDark).spark;
-    for _ in 0..40 {
+    // Locate the current timeline tile rect (64x54 filled with `panel` and stroked `spark` inside).
+    let current_tile_rect = init
+        .shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Rect(r)
+                if r.fill == palette.panel
+                    && (r.rect.width() - 64.0).abs() < 0.5
+                    && (r.rect.height() - 54.0).abs() < 0.5 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("current timeline tile rect rendered");
+
+    // Tab forward until focus specifically lands on the current timeline tile.
+    let mut saw_tile_focus_ring = false;
+    for _ in 0..80 {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::pos2(0.0, 0.0),
@@ -239,15 +255,17 @@ fn tab_focus_on_current_timeline_tile_paints_static_2pt_outer_spark_ring() {
                 egui::Shape::Rect(r)
                     if r.stroke_kind == egui::StrokeKind::Outside
                         && (r.stroke.width - theme::FOCUS_RING_WIDTH).abs() < f32::EPSILON
-                        && r.stroke.color == spark
+                        && r.stroke.color == palette.spark
+                        && (r.rect.min - current_tile_rect.min).length() < 0.5
+                        && (r.rect.max - current_tile_rect.max).length() < 0.5
             )
         }) {
-            saw_focus_ring = true;
+            saw_tile_focus_ring = true;
             break;
         }
     }
     assert!(
-        saw_focus_ring,
-        "expected static 2pt outer spark focus ring during Tab traversal"
+        saw_tile_focus_ring,
+        "expected static 2pt outer spark focus ring around current timeline tile {current_tile_rect:?}"
     );
 }

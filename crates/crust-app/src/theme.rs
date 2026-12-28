@@ -661,18 +661,10 @@ pub(crate) fn visuals_for_state(theme: UiTheme, a11y: AccessibilityConfig) -> eg
 
     visuals.selection = egui::style::Selection {
         bg_fill: palette.accent_coral,
-        stroke: egui::Stroke::new(
-            if a11y.strong_focus_rings {
-                FOCUS_RING_WIDTH
-            } else {
-                HAIRLINE_WIDTH
-            },
-            if a11y.strong_focus_rings {
-                palette.spark
-            } else {
-                palette.text_inverse
-            },
-        ),
+        // Keep `text_inverse` on `accent_coral` so selected text remains WCAG AAA
+        // (7.40:1 dark, 7.33:1 light); focused controls draw their 2pt `spark` ring
+        // separately via `paint_focus_ring`.
+        stroke: egui::Stroke::new(HAIRLINE_WIDTH, palette.text_inverse),
     };
 
     visuals.hyperlink_color = palette.steel;
@@ -1171,8 +1163,8 @@ mod tests {
     #[test]
     fn apply_visual_state_enforces_sans_floor_large_targets_and_no_blink() {
         use super::{
-            AppliedVisualState, FOCUS_RING_WIDTH, LARGE_TARGET_MIN, READABLE_SANS_MIN_PT,
-            active_a11y, apply_visual_state, chrome_font_id,
+            AppliedVisualState, HAIRLINE_WIDTH, LARGE_TARGET_MIN, READABLE_SANS_MIN_PT,
+            active_a11y, apply_visual_state, chrome_font_id, contrast_ratio,
         };
         use crate::preferences::AccessibilityConfig;
 
@@ -1183,23 +1175,28 @@ mod tests {
             strong_focus_rings: true,
             reduced_flash: true,
         };
-        apply_visual_state(
-            &ctx,
-            AppliedVisualState {
-                theme: UiTheme::A11yLight,
-                a11y,
-            },
-        );
+        for (theme, expected_dark) in [(UiTheme::A11yDark, true), (UiTheme::A11yLight, false)] {
+            apply_visual_state(&ctx, AppliedVisualState { theme, a11y });
+            let style = ctx.global_style();
+            assert_eq!(style.visuals.dark_mode, expected_dark);
+            assert!((style.visuals.selection.stroke.width - HAIRLINE_WIDTH).abs() < f32::EPSILON);
+            assert!(
+                contrast_ratio(
+                    style.visuals.selection.stroke.color,
+                    style.visuals.selection.bg_fill,
+                ) >= 7.0,
+                "selection stroke on bg_fill must stay WCAG AAA in {theme:?}"
+            );
+        }
         assert_eq!(active_a11y(&ctx), a11y);
         assert_eq!(ctx.theme(), egui::Theme::Light);
 
         let style = ctx.global_style();
         assert!(!style.visuals.dark_mode);
         assert!(!style.visuals.text_cursor.blink);
-        assert!((style.visuals.selection.stroke.width - FOCUS_RING_WIDTH).abs() < f32::EPSILON);
         assert_eq!(
             style.visuals.selection.stroke.color,
-            ThemePalette::a11y_light().spark
+            ThemePalette::a11y_light().text_inverse
         );
         assert!(style.spacing.interact_size.y >= LARGE_TARGET_MIN);
         for text_style in [
