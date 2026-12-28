@@ -7,7 +7,7 @@ use super::chrome::mono;
 use super::{PaintApp, forge_primary_button, forge_secondary_button, to_color32};
 use crate::preferences::{
     ChromeDensity, MAX_HISTORY_LIMIT, MAX_PIXEL_GRID_ZOOM, MIN_HISTORY_LIMIT, MIN_PIXEL_GRID_ZOOM,
-    UiTheme, format_hex_rgb, parse_hex_rgb,
+    UiTheme, WorkspaceLayout, format_hex_rgb, parse_hex_rgb,
 };
 use crate::state::{
     ActiveModal, COMMANDS, CommandEntry, EXTRA_SHORTCUTS, SettingsDraft, SettingsSection,
@@ -164,6 +164,14 @@ fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> boo
         ui.label("Theme:");
         for theme in UiTheme::ALL {
             let rb = ui.radio_value(&mut draft.theme, theme, theme.label());
+            acted |= rb.clicked() || rb.changed();
+        }
+    });
+    ui.add_space(2.0);
+    ui.label(mono("WORKSPACE LAYOUT", 10.5, palette.spark).strong());
+    ui.horizontal_wrapped(|ui| {
+        for layout in WorkspaceLayout::ALL {
+            let rb = ui.radio_value(&mut draft.workspace_layout, layout, layout.label());
             acted |= rb.clicked() || rb.changed();
         }
     });

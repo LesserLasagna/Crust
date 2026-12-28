@@ -101,6 +101,53 @@ impl UiTheme {
     }
 }
 
+/// Workspace panel layout selectable in `Settings -> Interface`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkspaceLayout {
+    /// `176.0` pt left sidebar holding tools, contextual options, and colors.
+    #[default]
+    ContextualSidebar,
+    /// Slim left tool rail paired with a scrollable horizontal top context strip.
+    SlimRailTopStrip,
+}
+
+impl WorkspaceLayout {
+    /// All supported workspace layouts in display order.
+    pub const ALL: [Self; 2] = [Self::ContextualSidebar, Self::SlimRailTopStrip];
+
+    /// Returns the canonical serialized name (`"contextual_sidebar"` or `"slim_rail_top_strip"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ContextualSidebar => "contextual_sidebar",
+            Self::SlimRailTopStrip => "slim_rail_top_strip",
+        }
+    }
+
+    /// Returns the human-readable layout label shown in Settings.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ContextualSidebar => "Contextual Sidebar",
+            Self::SlimRailTopStrip => "Slim Rail + Top Context Strip",
+        }
+    }
+
+    /// Parses a persisted workspace layout value, falling back to [`Self::ContextualSidebar`].
+    #[must_use]
+    pub const fn from_str_lossy(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case("slim_rail_top_strip")
+            || raw.eq_ignore_ascii_case("slim-rail-top-strip")
+            || raw.eq_ignore_ascii_case("slim_rail")
+            || raw.eq_ignore_ascii_case("slim")
+        {
+            Self::SlimRailTopStrip
+        } else {
+            Self::ContextualSidebar
+        }
+    }
+}
+
 /// Persistent application preferences configured via `Settings...` (`Ctrl+,`).
 #[derive(Debug, Clone, PartialEq)]
 #[expect(
@@ -132,6 +179,8 @@ pub struct UserPreferences {
     pub show_shortcut_hints: bool,
     /// Active UI color and geometry theme (`DawnSignalis` or `NocturneForge`).
     pub theme: UiTheme,
+    /// Workspace panel layout (`ContextualSidebar` or `SlimRailTopStrip`).
+    pub workspace_layout: WorkspaceLayout,
     /// Opt-in remote telemetry preference (default `false`; `CRUST_TELEMETRY` env overrides).
     pub telemetry_opt_in: bool,
     /// Opt-in automatic update checking/prompting preference (default `false`).
@@ -153,6 +202,7 @@ impl Default for UserPreferences {
             chrome_density: ChromeDensity::Standard,
             show_shortcut_hints: true,
             theme: UiTheme::default(),
+            workspace_layout: WorkspaceLayout::default(),
             telemetry_opt_in: false,
             auto_update: false,
         }
@@ -204,6 +254,7 @@ impl UserPreferences {
                 "chrome_density": clean.chrome_density.as_str(),
                 "show_shortcut_hints": clean.show_shortcut_hints,
                 "theme": clean.theme.as_str(),
+                "workspace_layout": clean.workspace_layout.as_str(),
             },
             "privacy": {
                 "telemetry_opt_in": clean.telemetry_opt_in,
@@ -296,6 +347,12 @@ impl UserPreferences {
             }
             if let Some(theme) = iface.get("theme").and_then(serde_json::Value::as_str) {
                 prefs.theme = UiTheme::from_str_lossy(theme);
+            }
+            if let Some(layout) = iface
+                .get("workspace_layout")
+                .and_then(serde_json::Value::as_str)
+            {
+                prefs.workspace_layout = WorkspaceLayout::from_str_lossy(layout);
             }
         }
         if let Some(opt_in) = root
@@ -682,7 +739,7 @@ export function write_preferences_json(payload) {
 mod tests {
     use super::{
         ChromeDensity, DEFAULT_PIXEL_GRID_ZOOM, MAX_HISTORY_LIMIT, MIN_HISTORY_LIMIT, UiTheme,
-        UserPreferences, format_hex_rgb, parse_hex_rgb,
+        UserPreferences, WorkspaceLayout, format_hex_rgb, parse_hex_rgb,
     };
     use crust_core::{Color, MAX_PNG_DIMENSION};
 
@@ -701,6 +758,7 @@ mod tests {
             chrome_density: ChromeDensity::Compact,
             show_shortcut_hints: false,
             theme: UiTheme::NocturneForge,
+            workspace_layout: WorkspaceLayout::SlimRailTopStrip,
             telemetry_opt_in: true,
             auto_update: true,
         };

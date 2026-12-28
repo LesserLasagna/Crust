@@ -1496,3 +1496,4 @@ mod chrome;
 mod chrome_round4;
 #[path = "tests/place.rs"]
 mod place;
+mod tool_options;

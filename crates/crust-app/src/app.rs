@@ -8,7 +8,7 @@ use eframe::egui;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::clipboard::ArboardClipboard;
 use crate::clipboard::ImageClipboard;
-use crate::preferences::UiTheme;
+use crate::preferences::{UiTheme, WorkspaceLayout};
 use crate::state::{
     ActiveModal, CANCEL_CHORD, COMMANDS, CONFIRM_CHORD, CommandEntry, DECREASE_BRUSH_CHORD,
     INCREASE_BRUSH_CHORD, OmniCommand, PaintAppState, PendingAction, ShortcutCommand,
@@ -31,6 +31,7 @@ mod selection_handles;
 mod settings;
 mod text_overlay;
 mod timeline;
+mod tool_options;
 mod viewport;
 
 /// Converts a [`Color`] to [`egui::Color32`].
@@ -899,8 +900,14 @@ impl PaintApp {
         self.render_top_bar(ui);
     }
 
-    fn ui_tool_panel(&mut self, ui: &mut egui::Ui) {
-        self.render_left_sidebar(ui);
+    fn ui_tool_panel(&mut self, ui: &mut egui::Ui, active_layout: WorkspaceLayout) {
+        match active_layout {
+            WorkspaceLayout::ContextualSidebar => self.render_left_sidebar(ui),
+            WorkspaceLayout::SlimRailTopStrip => {
+                self.render_top_options_strip(ui);
+                self.render_slim_tool_rail(ui);
+            }
+        }
     }
 
     fn ui_status_bar(&mut self, ui: &mut egui::Ui) {
@@ -1367,7 +1374,11 @@ impl PaintApp {
         self.handle_dropped_files(&ctx);
         self.close_popups_behind_new_modal(&ctx);
         self.ui_menu_bar(ui);
-        self.ui_tool_panel(ui);
+        let active_layout = match &self.state.modal {
+            ActiveModal::Settings(draft) => draft.workspace_layout,
+            _ => self.state.preferences.workspace_layout,
+        };
+        self.ui_tool_panel(ui, active_layout);
         self.ui_status_bar(ui);
         let canvas_refreshed = self.sync_texture(&ctx);
         self.ui_history_timeline(ui, canvas_refreshed);

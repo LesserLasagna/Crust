@@ -132,6 +132,92 @@ pub(super) const fn tool_bitmap(tool: Tool) -> [&'static str; 10] {
     }
 }
 
+const BRUSH_DOT_1: [&str; 10] = [
+    "..........",
+    "..........",
+    "..........",
+    "..........",
+    "....##....",
+    "....##....",
+    "..........",
+    "..........",
+    "..........",
+    "..........",
+];
+const BRUSH_DOT_2: [&str; 10] = [
+    "..........",
+    "..........",
+    "..........",
+    "....##....",
+    "...####...",
+    "...####...",
+    "....##....",
+    "..........",
+    "..........",
+    "..........",
+];
+const BRUSH_DOT_4: [&str; 10] = [
+    "..........",
+    "..........",
+    "..........",
+    "...####...",
+    "...####...",
+    "...####...",
+    "...####...",
+    "..........",
+    "..........",
+    "..........",
+];
+const BRUSH_DOT_8: [&str; 10] = [
+    "..........",
+    "..........",
+    "...####...",
+    "..######..",
+    "..######..",
+    "..######..",
+    "..######..",
+    "...####...",
+    "..........",
+    "..........",
+];
+const BRUSH_DOT_16: [&str; 10] = [
+    "..........",
+    "...####...",
+    "..######..",
+    ".########.",
+    ".########.",
+    ".########.",
+    ".########.",
+    "..######..",
+    "...####...",
+    "..........",
+];
+const BRUSH_DOT_32: [&str; 10] = [
+    "..######..",
+    ".########.",
+    "##########",
+    "##########",
+    "##########",
+    "##########",
+    "##########",
+    "##########",
+    ".########.",
+    "..######..",
+];
+
+/// Returns a symmetric 10x10 pixel-dot bitmap for brush diameter presets `[1, 2, 4, 8, 16, 32]`.
+#[must_use]
+pub(super) const fn brush_dot_bitmap(preset: u16) -> [&'static str; 10] {
+    match preset {
+        2 => BRUSH_DOT_2,
+        4 => BRUSH_DOT_4,
+        8 => BRUSH_DOT_8,
+        16 => BRUSH_DOT_16,
+        32 => BRUSH_DOT_32,
+        _ => BRUSH_DOT_1,
+    }
+}
+
 /// Compact 7x7 icons for top-bar, status, timeline, palette, and transform actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ActionGlyph {
@@ -167,10 +253,6 @@ pub(super) enum ActionGlyph {
         expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
     )]
     OmniBar,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
-    )]
     ResetColors,
     Plus,
     Minus,
@@ -186,26 +268,19 @@ pub(super) enum ActionGlyph {
         expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
     )]
     RotateCcw,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
-    )]
     FlipH,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
-    )]
     FlipV,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
-    )]
     Crop,
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
     )]
     Invert,
+    Cut,
+    Copy,
+    Paste,
+    ShapeOutline,
+    ShapeFilled,
 }
 
 /// Returns a 7x7 pixel bitmap (`'#'` = primary, `'*'` = accent, `'.'` = off) for compact controls.
@@ -280,6 +355,21 @@ pub(super) const fn action_bitmap(glyph: ActionGlyph) -> [&'static str; 7] {
         ],
         ActionGlyph::Invert => [
             "#######", "######.", "#####..", "####...", "###...#", "##...##", "#######",
+        ],
+        ActionGlyph::Cut => [
+            "#.....#", ".#...#.", "..#.#..", "...#...", ".##.##.", "#.#.#.#", ".#...#.",
+        ],
+        ActionGlyph::Copy => [
+            "####...", "#..#...", "#..####", "####..#", "...#..#", "...#..#", "...####",
+        ],
+        ActionGlyph::Paste => [
+            "..###..", "##*#*##", "#.....#", "#..#..#", "#.###.#", "#..#..#", "#######",
+        ],
+        ActionGlyph::ShapeOutline => [
+            "#######", "#.....#", "#.....#", "#.....#", "#.....#", "#.....#", "#######",
+        ],
+        ActionGlyph::ShapeFilled => [
+            "#######", "#######", "#######", "#######", "#######", "#######", "#######",
         ],
     }
 }
@@ -394,11 +484,12 @@ mod tests {
     use eframe::egui;
 
     use super::{
-        ActionGlyph, action_bitmap, paint_bitmap, paint_bitmap_with, paint_brand_mark, tool_bitmap,
+        ActionGlyph, action_bitmap, brush_dot_bitmap, paint_bitmap, paint_bitmap_with,
+        paint_brand_mark, tool_bitmap,
     };
-    use crate::state::{tool_hotkey, tool_order};
+    use crate::state::{BRUSH_PRESETS, tool_hotkey, tool_order};
 
-    const ALL_ACTION_GLYPHS: [ActionGlyph; 23] = [
+    const ALL_ACTION_GLYPHS: [ActionGlyph; 28] = [
         ActionGlyph::Undo,
         ActionGlyph::Redo,
         ActionGlyph::Swap,
@@ -422,7 +513,43 @@ mod tests {
         ActionGlyph::FlipV,
         ActionGlyph::Crop,
         ActionGlyph::Invert,
+        ActionGlyph::Cut,
+        ActionGlyph::Copy,
+        ActionGlyph::Paste,
+        ActionGlyph::ShapeOutline,
+        ActionGlyph::ShapeFilled,
     ];
+
+    #[test]
+    fn brush_dot_bitmaps_are_distinct_symmetric_and_monotonic() {
+        let mut seen = HashSet::new();
+        let mut prev_count = 0_usize;
+        for preset in BRUSH_PRESETS {
+            let map = brush_dot_bitmap(preset);
+            assert!(
+                seen.insert(map),
+                "duplicate brush dot bitmap for preset {preset}"
+            );
+            let mut count = 0_usize;
+            for (r, row) in map.iter().enumerate() {
+                assert_eq!(row.len(), 10);
+                assert!(row.bytes().all(|b| matches!(b, b'#' | b'.')));
+                let rev: String = row.chars().rev().collect();
+                assert_eq!(*row, rev.as_str(), "row {r} of preset {preset} not H-sym");
+                assert_eq!(
+                    *row,
+                    map[9 - r],
+                    "row {r} of preset {preset} not V-symmetric"
+                );
+                count += row.bytes().filter(|&b| b == b'#').count();
+            }
+            assert!(
+                count > prev_count,
+                "preset {preset} count {count} should exceed {prev_count}"
+            );
+            prev_count = count;
+        }
+    }
 
     #[test]
     fn tool_bitmaps_and_hotkeys_are_distinct_and_uniform() {
