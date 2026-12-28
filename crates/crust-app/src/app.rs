@@ -946,7 +946,7 @@ impl PaintApp {
         (active, handle)
     }
 
-    fn checker_texture(&mut self, ctx: &egui::Context) -> &egui::TextureHandle {
+    pub(super) fn checker_texture(&mut self, ctx: &egui::Context) -> &egui::TextureHandle {
         let active = theme::active_theme(ctx);
         if matches!(&self.checker_texture, Some((t, _)) if *t != active) {
             self.checker_texture = None;
@@ -1385,6 +1385,13 @@ impl PaintApp {
         self.ui_viewport(ui);
         self.ui_text_overlay(&ctx);
         self.ui_modals(&ctx);
+        let next_layout = match &self.state.modal {
+            ActiveModal::Settings(draft) => draft.workspace_layout,
+            _ => self.state.preferences.workspace_layout,
+        };
+        if next_layout != active_layout {
+            ctx.request_repaint();
+        }
         #[cfg(target_arch = "wasm32")]
         {
             self.pump_web_io(&ctx);

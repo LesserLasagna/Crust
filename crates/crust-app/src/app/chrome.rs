@@ -8,10 +8,14 @@ use super::pixel_icons::{
     ActionGlyph, BASE_CELL_POINTS, action_bitmap, bitmap_logical_size, paint_bitmap,
     paint_bitmap_with, paint_brand_mark, tool_bitmap,
 };
-use super::tool_options::{SIDEBAR_WIDTH, SLIM_RAIL_WIDTH};
 use crate::preferences::ChromeDensity;
 use crate::state::{ActiveModal, ShortcutCommand, tool_hotkey, tool_label, tool_order};
 use crate::theme::{self, ThemePalette};
+
+/// Canonical 176 pt width for `WorkspaceLayout::ContextualSidebar`.
+pub(super) const SIDEBAR_WIDTH: f32 = 176.0;
+/// Canonical 52 pt width for `WorkspaceLayout::SlimRailTopStrip`.
+pub(super) const SLIM_RAIL_WIDTH: f32 = 52.0;
 
 const TOOL_TILE_SIZE: egui::Vec2 = egui::vec2(49.0, 42.0);
 const COMPACT_TOOL_TILE_SIZE: egui::Vec2 = egui::vec2(49.0, 34.0);
@@ -479,6 +483,57 @@ fn compact_text_chip_button(
     )
 }
 
+#[derive(Clone, Copy)]
+struct ToolTileSpec {
+    tool: Tool,
+    selected: bool,
+    show_shortcut_hints: bool,
+    tile_size: egui::Vec2,
+    bracket_arm: f32,
+    draw_hotkey: bool,
+}
+
+fn render_tool_tile_common(
+    ui: &mut egui::Ui,
+    spec: ToolTileSpec,
+    icon_rect_for: impl FnOnce(egui::Rect) -> egui::Rect,
+) -> egui::Response {
+    let palette = theme::active_palette(ui.ctx());
+    let bitmap = tool_bitmap(spec.tool);
+    let (rect, resp, fg_color) =
+        allocate_styled_tile(ui, spec.tile_size, tile_mode_from_selected(spec.selected));
+    if spec.selected && palette.use_corner_brackets {
+        theme::paint_corner_brackets(
+            ui.painter(),
+            rect.shrink(1.0),
+            spec.bracket_arm,
+            palette.viewport,
+        );
+    }
+    paint_bitmap(ui.painter(), icon_rect_for(rect), &bitmap, fg_color);
+    if spec.draw_hotkey && spec.show_shortcut_hints {
+        let key_color = if spec.selected {
+            palette.viewport
+        } else {
+            palette.text_secondary
+        };
+        ui.painter().text(
+            egui::pos2(rect.max.x - 4.0, rect.max.y - 3.0),
+            egui::Align2::RIGHT_BOTTOM,
+            tool_hotkey(spec.tool),
+            egui::FontId::monospace(9.5),
+            key_color,
+        );
+    }
+    let label = tool_label(spec.tool);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, spec.selected, label));
+    if spec.show_shortcut_hints {
+        resp.on_hover_text(format!("{label} ({})", tool_hotkey(spec.tool)))
+    } else {
+        resp.on_hover_text(label)
+    }
+}
+
 fn paint_tool_tile(
     ui: &mut egui::Ui,
     tool: Tool,
@@ -486,7 +541,6 @@ fn paint_tool_tile(
     compact: bool,
     show_shortcut_hints: bool,
 ) -> egui::Response {
-    let palette = theme::active_palette(ui.ctx());
     let bitmap = tool_bitmap(tool);
     let icon = bitmap_logical_size(ui.painter(), &bitmap, BASE_CELL_POINTS);
     let icon_area = egui::vec2(TOOL_ICON_AREA.x.max(icon.x), TOOL_ICON_AREA.y.max(icon.y));
@@ -504,41 +558,24 @@ fn paint_tool_tile(
             base_tile.y
         },
     );
-    let (rect, resp, fg_color) =
-        allocate_styled_tile(ui, tile_size, tile_mode_from_selected(selected));
-    if selected && palette.use_corner_brackets {
-        theme::paint_corner_brackets(ui.painter(), rect.shrink(1.0), 5.0, palette.viewport);
-    }
-    let key_color = if selected {
-        palette.viewport
-    } else {
-        palette.text_secondary
-    };
-
     let y_offset = if show_shortcut_hints { -3.0 } else { 0.0 };
-    let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.center().x, rect.center().y + y_offset),
-        icon_area,
-    );
-    paint_bitmap(ui.painter(), icon_rect, &bitmap, fg_color);
-
-    if show_shortcut_hints {
-        ui.painter().text(
-            egui::pos2(rect.max.x - 4.0, rect.max.y - 3.0),
-            egui::Align2::RIGHT_BOTTOM,
-            tool_hotkey(tool),
-            egui::FontId::monospace(9.5),
-            key_color,
-        );
-    }
-
-    let label = tool_label(tool);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
-    if show_shortcut_hints {
-        resp.on_hover_text(format!("{label} ({})", tool_hotkey(tool)))
-    } else {
-        resp.on_hover_text(label)
-    }
+    render_tool_tile_common(
+        ui,
+        ToolTileSpec {
+            tool,
+            selected,
+            show_shortcut_hints,
+            tile_size,
+            bracket_arm: 5.0,
+            draw_hotkey: true,
+        },
+        |rect| {
+            egui::Rect::from_center_size(
+                egui::pos2(rect.center().x, rect.center().y + y_offset),
+                icon_area,
+            )
+        },
+    )
 }
 
 fn paint_slim_tool_tile(
@@ -547,24 +584,21 @@ fn paint_slim_tool_tile(
     selected: bool,
     show_shortcut_hints: bool,
 ) -> egui::Response {
-    let palette = theme::active_palette(ui.ctx());
     let bitmap = tool_bitmap(tool);
     let icon = bitmap_logical_size(ui.painter(), &bitmap, BASE_CELL_POINTS);
     let tile_size = egui::vec2(36.0_f32.max(icon.x + 8.0), 36.0_f32.max(icon.y + 8.0));
-    let (rect, resp, fg_color) =
-        allocate_styled_tile(ui, tile_size, tile_mode_from_selected(selected));
-    if selected && palette.use_corner_brackets {
-        theme::paint_corner_brackets(ui.painter(), rect.shrink(1.0), 4.0, palette.viewport);
-    }
-    let icon_rect = egui::Rect::from_center_size(rect.center(), icon);
-    paint_bitmap(ui.painter(), icon_rect, &bitmap, fg_color);
-    let label = tool_label(tool);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
-    if show_shortcut_hints {
-        resp.on_hover_text(format!("{label} ({})", tool_hotkey(tool)))
-    } else {
-        resp.on_hover_text(label)
-    }
+    render_tool_tile_common(
+        ui,
+        ToolTileSpec {
+            tool,
+            selected,
+            show_shortcut_hints,
+            tile_size,
+            bracket_arm: 4.0,
+            draw_hotkey: false,
+        },
+        |rect| egui::Rect::from_center_size(rect.center(), icon),
+    )
 }
 
 fn draw_panel_divider(ui: &egui::Ui, a: egui::Pos2, b: egui::Pos2) {
@@ -804,13 +838,18 @@ impl PaintApp {
             .frame(palette.side_panel_frame())
             .show(ui, |ui| {
                 ui.add_enabled_ui(!modal_open, |ui| {
-                    self.render_tools_grid(ui);
-                    ui.add_space(section_gap);
-                    ui.separator();
-                    self.render_tool_options_section(ui);
-                    ui.add_space(section_gap);
-                    ui.separator();
-                    self.render_colors_section(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt("contextual_sidebar_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.render_tools_grid(ui);
+                            ui.add_space(section_gap);
+                            ui.separator();
+                            self.render_tool_options_section(ui);
+                            ui.add_space(section_gap);
+                            ui.separator();
+                            self.render_colors_section(ui);
+                        });
                 });
             })
             .response;
@@ -846,7 +885,7 @@ impl PaintApp {
         let palette = theme::active_palette(ui.ctx());
         let show_hints = self.state.preferences.show_shortcut_hints;
         let modal_open = self.state.modal != ActiveModal::None;
-        let resp = egui::Panel::left("tool_panel")
+        let resp = egui::Panel::left("slim_tool_rail")
             .show_separator_line(false)
             .resizable(false)
             .exact_size(SLIM_RAIL_WIDTH)

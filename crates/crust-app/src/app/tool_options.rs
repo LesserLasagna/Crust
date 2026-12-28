@@ -15,32 +15,24 @@ use super::pixel_icons::{
 };
 use super::{PaintApp, from_color32, to_color32};
 use crate::preferences::format_hex_rgb;
-use crate::state::{BRUSH_PRESETS, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, OmniCommand, ShortcutCommand};
+use crate::state::{
+    BRUSH_PRESETS, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, OmniCommand, ShortcutCommand, tool_label,
+};
 use crate::theme::{self, ThemePalette};
 
-/// Canonical 176 pt width for `WorkspaceLayout::ContextualSidebar`.
-pub(super) const SIDEBAR_WIDTH: f32 = 176.0;
-/// Canonical 52 pt width for `WorkspaceLayout::SlimRailTopStrip`.
-pub(super) const SLIM_RAIL_WIDTH: f32 = 52.0;
 /// Discrete stops for the 8-block pixel pip gauge.
 pub(super) const PIP_STOPS: [u16; 8] = [1, 2, 4, 8, 12, 16, 32, 64];
 /// Font-size presets for `Tool::Text` (all multiples of `GLYPH_HEIGHT = 8`).
 pub(super) const TEXT_SIZE_PRESETS: [u32; 6] = [8, 16, 24, 32, 48, 64];
+/// Square logical edge (pt) for each `PALETTE_16` swatch cell.
+const PALETTE_SWATCH_SIZE: f32 = 18.0;
+/// Size in logical points of each repeating checker cell in the stamp preview.
+const STAMP_CHECKER_CELL_PT: f32 = 4.0;
 
-/// Section header string for the contextual tool options panel.
+/// Section header string for the contextual tool options panel, derived from [`tool_label`].
 #[must_use]
-pub(super) const fn tool_options_header(tool: Tool) -> &'static str {
-    match tool {
-        Tool::Pencil => "02 // PENCIL",
-        Tool::Eraser => "02 // ERASER",
-        Tool::Line => "02 // LINE",
-        Tool::Rect => "02 // RECT",
-        Tool::Ellipse => "02 // ELLIPSE",
-        Tool::Text => "02 // TEXT",
-        Tool::Select => "02 // SELECT",
-        Tool::Fill => "02 // FILL",
-        Tool::Eyedropper => "02 // EYEDROPPER",
-    }
+pub(super) fn tool_options_header(tool: Tool) -> String {
+    format!("02 // {}", tool_label(tool).to_ascii_uppercase())
 }
 
 /// Formats an RGB triplet telemetry string.
@@ -48,9 +40,47 @@ fn format_rgb(color: Color) -> String {
     format!("RGB({}, {}, {})", color.r, color.g, color.b)
 }
 
-/// Paints a live 1:1 checkerboard stamp preview with optional overflow spark tick.
+/// Returns inclusive horizontal pixel spans `(dy, dx_start, dx_end)` matching
+/// `Canvas::draw_brush_stamp` for a circular brush of diameter `size_px`.
+#[must_use]
+pub(super) fn brush_stamp_runs(size_px: u16) -> Vec<(i64, i64, i64)> {
+    let d = i64::from(size_px.max(1));
+    if d == 1 {
+        return vec![(0, 0, 0)];
+    }
+    let min_off = -((d - 1) / 2);
+    let max_off = d / 2;
+    let parity = (d - 1) % 2;
+    let r2 = d * d;
+    let mut runs = Vec::new();
+    for dy in min_off..=max_off {
+        let uy = 2 * dy - parity;
+        let uy2 = uy * uy;
+        let mut run_start = None;
+        let mut run_end = min_off;
+        for dx in min_off..=max_off {
+            let ux = 2 * dx - parity;
+            if ux * ux + uy2 <= r2 {
+                if run_start.is_none() {
+                    run_start = Some(dx);
+                }
+                run_end = dx;
+            } else if let Some(start) = run_start.take() {
+                runs.push((dy, start, run_end));
+            }
+        }
+        if let Some(start) = run_start {
+            runs.push((dy, start, run_end));
+        }
+    }
+    runs
+}
+
+/// Paints a live 1:1 stamp preview over the shared repeating checker texture,
+/// matching `Canvas::draw_brush_stamp` with an optional `spark` overflow tick.
 fn paint_stamp_preview(
     ui: &mut egui::Ui,
+    checker_id: egui::TextureId,
     side: f32,
     size_px: u16,
     stamp_color: Color,
@@ -67,73 +97,51 @@ fn paint_stamp_preview(
     );
 
     let inner = rect.shrink(2.0);
-    let cell = 4.0_f32;
+    let inner_painter = ui.painter_at(inner);
+    let uv = egui::Rect::from_min_max(
+        egui::pos2(0.0, 0.0),
+        (inner.size() / (STAMP_CHECKER_CELL_PT * 2.0)).to_pos2(),
+    );
+    inner_painter.image(checker_id, inner, uv, egui::Color32::WHITE);
+
+    let d = f32::from(size_px.max(1));
+    let origin_x = d.mul_add(-0.5, inner.center().x).round();
+    let origin_y = d.mul_add(-0.5, inner.center().y).round();
+    let offset_bias = f32::from((size_px.max(1) - 1) / 2);
+    let fill = to_color32(stamp_color);
+
     #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "stamp preview interior is strictly <= 40 pt"
+        clippy::cast_precision_loss,
+        reason = "brush stamp offsets are strictly within -32..=32"
     )]
-    let rows = (inner.height() / cell).ceil() as usize;
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "stamp preview interior is strictly <= 40 pt"
-    )]
-    let cols = (inner.width() / cell).ceil() as usize;
-    for row in 0..rows {
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "stamp preview grid is <= 16 cells per side"
-        )]
-        let y = (row as f32).mul_add(cell, inner.min.y);
-        let h = (inner.max.y - y).min(cell);
-        for col in 0..cols {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "stamp preview grid is <= 16 cells per side"
-            )]
-            let x = (col as f32).mul_add(cell, inner.min.x);
-            let w = (inner.max.x - x).min(cell);
-            let bg = if (row + col).is_multiple_of(2) {
-                palette.ground
-            } else {
-                palette.panel
-            };
-            ui.painter().rect_filled(
-                egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)),
-                0.0,
-                bg,
-            );
-        }
+    for (dy, dx_start, dx_end) in brush_stamp_runs(size_px) {
+        let x0 = origin_x + offset_bias + dx_start as f32;
+        let x1 = origin_x + offset_bias + dx_end as f32 + 1.0;
+        let y0 = origin_y + offset_bias + dy as f32;
+        let span = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y0 + 1.0));
+        inner_painter.rect_filled(span, 0.0, fill);
     }
 
-    let raw = f32::from(size_px).max(1.0);
-    let clamped_w = raw.min(inner.width());
-    let clamped_h = raw.min(inner.height());
-    let stamp = egui::Rect::from_center_size(inner.center(), egui::vec2(clamped_w, clamped_h));
-    let fill = to_color32(stamp_color);
-    let rim = if is_eraser {
-        palette.border_violet
-    } else {
-        palette.border_subtle
-    };
-    ui.painter().rect_filled(stamp, 0.0, fill);
-    ui.painter().rect_stroke(
-        stamp,
-        0.0,
-        egui::Stroke::new(theme::HAIRLINE_WIDTH, rim),
-        egui::StrokeKind::Inside,
-    );
+    if is_eraser {
+        let bbox = egui::Rect::from_min_size(egui::pos2(origin_x, origin_y), egui::vec2(d, d));
+        inner_painter.rect_stroke(
+            bbox,
+            0.0,
+            egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.border_violet),
+            egui::StrokeKind::Outside,
+        );
+    }
 
-    if raw > inner.width() || raw > inner.height() {
+    let overflows = d > inner.width() || d > inner.height();
+    if overflows {
         let tick = egui::Rect::from_min_size(
             egui::pos2(inner.max.x - 4.0, inner.min.y),
             egui::vec2(4.0, 4.0),
         );
-        ui.painter().rect_filled(tick, 0.0, palette.spark);
+        inner_painter.rect_filled(tick, 0.0, palette.spark);
     }
 
-    let label = if raw > inner.width() || raw > inner.height() {
+    let label = if overflows {
         format!("Stamp preview {size_px} px (overflow)")
     } else {
         format!("Stamp preview {size_px} px")
@@ -142,17 +150,130 @@ fn paint_stamp_preview(
     resp.on_hover_text(label)
 }
 
-/// Renders an 8-block chunky pixel pip gauge mapped to [`PIP_STOPS`].
+/// Returns the index into [`PIP_STOPS`] for the greatest stop `<= current_size`.
+fn pip_stop_index(current_size: u16) -> usize {
+    PIP_STOPS
+        .iter()
+        .rposition(|&stop| stop <= current_size)
+        .unwrap_or(0)
+}
+
+/// Resolves keyboard and AccessKit slider actions on the focused 8-block pip gauge.
+fn pip_gauge_non_pointer_update(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    current_size: u16,
+) -> Option<u16> {
+    use egui::accesskit::{Action, ActionData};
+
+    let idx = pip_stop_index(current_size);
+    let last_idx = PIP_STOPS.len() - 1;
+    let mut next = None;
+
+    ui.input(|input| {
+        for req in input.accesskit_action_requests(resp.id, Action::SetValue) {
+            if let Some(ActionData::NumericValue(val)) = req.data
+                && val.is_finite()
+            {
+                let clamped = val
+                    .round()
+                    .clamp(f64::from(MIN_BRUSH_SIZE), f64::from(MAX_BRUSH_SIZE));
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "clamped strictly inside [MIN_BRUSH_SIZE, MAX_BRUSH_SIZE]"
+                )]
+                let px = clamped as u16;
+                next = Some(px);
+            }
+        }
+        if next.is_none() {
+            let inc = input.num_accesskit_action_requests(resp.id, Action::Increment);
+            let dec = input.num_accesskit_action_requests(resp.id, Action::Decrement);
+            if inc > dec {
+                let target = idx.saturating_add(inc - dec).min(last_idx);
+                next = PIP_STOPS.get(target).copied();
+            } else if dec > inc {
+                let target = idx.saturating_sub(dec - inc);
+                next = PIP_STOPS.get(target).copied();
+            }
+        }
+    });
+
+    if next.is_none() && resp.has_focus() {
+        ui.input_mut(|input| {
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+                next = PIP_STOPS.first().copied();
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+                next = PIP_STOPS.last().copied();
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+            {
+                next = PIP_STOPS.get((idx + 1).min(last_idx)).copied();
+            } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+            {
+                next = PIP_STOPS.get(idx.saturating_sub(1)).copied();
+            }
+        });
+    }
+    next
+}
+
+/// Attaches AccessKit slider metadata and supported actions to the pip gauge node.
+fn attach_pip_gauge_a11y(ui: &egui::Ui, resp: &egui::Response, current_size: u16) {
+    use egui::accesskit::Action;
+
+    let label = format!("Brush size gauge {current_size} px");
+    resp.widget_info(|| egui::WidgetInfo::slider(true, f64::from(current_size), label.clone()));
+    ui.ctx().accesskit_node_builder(resp.id, |builder| {
+        builder.set_min_numeric_value(f64::from(MIN_BRUSH_SIZE));
+        builder.set_max_numeric_value(f64::from(MAX_BRUSH_SIZE));
+        builder.set_numeric_value(f64::from(current_size));
+        builder.set_value(format!("{current_size} px"));
+        builder.add_action(Action::SetValue);
+        if current_size < MAX_BRUSH_SIZE {
+            builder.add_action(Action::Increment);
+        }
+        if current_size > MIN_BRUSH_SIZE {
+            builder.add_action(Action::Decrement);
+        }
+    });
+}
+
+/// Locks arrow keys onto the focused pip gauge so focus stays on the slider.
+fn lock_pip_gauge_arrows(ui: &egui::Ui, id: egui::Id) {
+    ui.ctx().memory_mut(|m| {
+        m.set_focus_lock_filter(
+            id,
+            egui::EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..Default::default()
+            },
+        );
+    });
+}
+
+/// Renders an 8-block chunky pixel pip gauge mapped to [`PIP_STOPS`] with
+/// pointer, keyboard (`Arrow*`/`Home`/`End`), and AccessKit slider support.
 fn render_pip_gauge(ui: &mut egui::Ui, current_size: u16, width: f32) -> Option<u16> {
     let palette = theme::active_palette(ui.ctx());
     let height = 14.0_f32;
     let (rail, resp) =
         ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
+    let rail_stroke = if resp.has_focus() {
+        egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.spark)
+    } else if resp.hovered() {
+        egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.accent_lavender)
+    } else {
+        palette.subtle_stroke()
+    };
     ui.painter().rect(
         rail,
         palette.radius_frame,
         palette.viewport,
-        palette.subtle_stroke(),
+        rail_stroke,
         egui::StrokeKind::Inside,
     );
 
@@ -195,17 +316,22 @@ fn render_pip_gauge(ui: &mut egui::Ui, current_size: u16, width: f32) -> Option<
         );
     }
 
-    resp.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::Role::Slider,
-            true,
-            format!("Brush size gauge {current_size} px"),
-        )
-    });
-
+    attach_pip_gauge_a11y(ui, &resp, current_size);
+    if let Some(updated) = pip_gauge_non_pointer_update(ui, &resp, current_size) {
+        if resp.has_focus() {
+            lock_pip_gauge_arrows(ui, resp.id);
+        }
+        return Some(updated);
+    }
     if (resp.clicked() || resp.dragged())
         && let Some(pos) = resp.interact_pointer_pos()
     {
+        if resp.clicked() {
+            resp.request_focus();
+            lock_pip_gauge_arrows(ui, resp.id);
+        } else if resp.has_focus() {
+            lock_pip_gauge_arrows(ui, resp.id);
+        }
         let t = ((pos.x - inner.min.x) / inner.width().max(1.0)).clamp(0.0, 0.9999);
         #[expect(
             clippy::cast_possible_truncation,
@@ -215,75 +341,52 @@ fn render_pip_gauge(ui: &mut egui::Ui, current_size: u16, width: f32) -> Option<
         let idx = (t * count) as usize;
         return PIP_STOPS.get(idx).copied();
     }
+    if resp.has_focus() {
+        lock_pip_gauge_arrows(ui, resp.id);
+    }
     None
 }
 
-/// Renders a compact `DragValue` styled with `palette.border_violet` outline.
-fn brush_drag_value(ui: &mut egui::Ui, current: u16, a11y_label: &str) -> Option<u16> {
-    let palette = theme::active_palette(ui.ctx());
-    let mut size = current;
-    let changed = ui
-        .scope(|ui| {
-            let visuals = ui.visuals_mut();
-            visuals.widgets.inactive.bg_fill = palette.viewport;
-            visuals.widgets.inactive.weak_bg_fill = palette.viewport;
-            visuals.widgets.inactive.bg_stroke =
-                egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.border_violet);
-            visuals.widgets.hovered.bg_stroke =
-                egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.accent_lavender);
-            let resp = ui
-                .add_sized(
-                    [46.0, 20.0],
-                    egui::DragValue::new(&mut size)
-                        .range(MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE)
-                        .suffix(" px"),
-                )
-                .on_hover_text("Brush diameter (1..=64 px)");
-            resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::SpinButton, true, a11y_label)
-            });
-            resp.changed()
-        })
-        .inner;
-    changed.then_some(size)
+/// Applies high-contrast `viewport` fill and `border_violet` outline to a compact `DragValue`.
+fn styled_drag_value_scope<R>(
+    ui: &mut egui::Ui,
+    palette: ThemePalette,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.scope(|ui| {
+        let visuals = ui.visuals_mut();
+        visuals.widgets.inactive.bg_fill = palette.viewport;
+        visuals.widgets.inactive.weak_bg_fill = palette.viewport;
+        visuals.widgets.inactive.bg_stroke =
+            egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.border_violet);
+        visuals.widgets.hovered.bg_stroke =
+            egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.accent_lavender);
+        add(ui)
+    })
+    .inner
 }
 
-/// Snaps a dragged or typed font size to a multiple of `GLYPH_HEIGHT` (`8` px)
-/// without letting upward drags or single-step increments round back down.
-#[must_use]
-pub(super) const fn snap_text_font_size(current: u32, raw: u32) -> u32 {
-    let clamped = if raw < MIN_FONT_SIZE {
-        MIN_FONT_SIZE
-    } else if raw > MAX_FONT_SIZE {
-        MAX_FONT_SIZE
-    } else {
-        raw
-    };
-    if clamped == current || clamped.is_multiple_of(GLYPH_HEIGHT) {
-        return clamped;
-    }
-    let snapped = if clamped > current {
-        clamped
-            .saturating_add(GLYPH_HEIGHT - 1)
-            .saturating_div(GLYPH_HEIGHT)
-            .saturating_mul(GLYPH_HEIGHT)
-    } else {
-        clamped
-            .saturating_div(GLYPH_HEIGHT)
-            .saturating_mul(GLYPH_HEIGHT)
-    };
-    if snapped < MIN_FONT_SIZE {
-        MIN_FONT_SIZE
-    } else if snapped > MAX_FONT_SIZE {
-        MAX_FONT_SIZE
-    } else {
-        snapped
-    }
+/// Renders a compact `DragValue` styled with `palette.border_violet` outline.
+fn brush_drag_value(ui: &mut egui::Ui, current: u16) -> Option<u16> {
+    let palette = theme::active_palette(ui.ctx());
+    let mut size = current;
+    let changed = styled_drag_value_scope(ui, palette, |ui| {
+        let resp = ui
+            .add_sized(
+                [46.0, 20.0],
+                egui::DragValue::new(&mut size)
+                    .range(MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE)
+                    .suffix(" px"),
+            )
+            .on_hover_text("Brush diameter (1..=64 px)");
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, "Brush size"));
+        resp.changed()
+    });
+    changed.then_some(size)
 }
 
 /// Renders the six `10×10` symmetric pixel-dot brush size preset cards (`[1, 2, 4, 8, 16, 32]`).
 fn render_brush_dot_cards(ui: &mut egui::Ui, current_size: u16, horizontal: bool) -> Option<u16> {
-    let palette = theme::active_palette(ui.ctx());
     let mut picked = None;
     let draw_cards = |ui: &mut egui::Ui, picked: &mut Option<u16>| {
         ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
@@ -294,9 +397,6 @@ fn render_brush_dot_cards(ui: &mut egui::Ui, current_size: u16, horizontal: bool
             let card_size = egui::vec2((icon.x + 12.0).max(22.0), (icon.y + 12.0).max(22.0));
             let (rect, resp, fg) =
                 allocate_styled_tile(ui, card_size, tile_mode_from_selected(selected));
-            if selected && palette.use_corner_brackets {
-                theme::paint_corner_brackets(ui.painter(), rect.shrink(1.0), 4.0, palette.viewport);
-            }
             paint_bitmap_with(ui.painter(), rect, &bitmap, 1.0, fg, None);
             let label = format!("{preset}");
             resp.widget_info(|| {
@@ -423,6 +523,20 @@ enum SelectAction {
     FlipV,
 }
 
+/// Shared descriptor table for the six `Select` contextual action tiles.
+const fn select_action_descriptors(
+    has_selection: bool,
+) -> [(SelectAction, ActionGlyph, &'static str, bool); 6] {
+    [
+        (SelectAction::Cut, ActionGlyph::Cut, "Cut", has_selection),
+        (SelectAction::Copy, ActionGlyph::Copy, "Copy", true),
+        (SelectAction::Paste, ActionGlyph::Paste, "Paste", true),
+        (SelectAction::Crop, ActionGlyph::Crop, "Crop", has_selection),
+        (SelectAction::FlipH, ActionGlyph::FlipH, "Flip H", true),
+        (SelectAction::FlipV, ActionGlyph::FlipV, "Flip V", true),
+    ]
+}
+
 fn render_framed_hex_chip(ui: &mut egui::Ui, palette: ThemePalette, color: Color) {
     let hex = format_hex_rgb(color);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(64.0, 20.0), egui::Sense::hover());
@@ -535,29 +649,49 @@ fn render_text_size_controls(
         }
     };
     let draw_drag = |ui: &mut egui::Ui, picked: &mut Option<u32>| {
+        let min_scale = (MIN_FONT_SIZE / GLYPH_HEIGHT).max(1);
+        let max_scale = (MAX_FONT_SIZE / GLYPH_HEIGHT).max(min_scale);
+        let mut scale = (current_size / GLYPH_HEIGHT).clamp(min_scale, max_scale);
         let label = ui.label(mono("Text size:", 10.5, palette.text_secondary));
-        let mut size = current_size;
-        let changed = ui
-            .scope(|ui| {
-                let visuals = ui.visuals_mut();
-                visuals.widgets.inactive.bg_fill = palette.viewport;
-                visuals.widgets.inactive.weak_bg_fill = palette.viewport;
-                visuals.widgets.inactive.bg_stroke =
-                    egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.border_violet);
-                ui.add_sized(
-                    [50.0, 20.0],
-                    egui::DragValue::new(&mut size)
-                        .range(MIN_FONT_SIZE..=MAX_FONT_SIZE)
-                        .speed(f64::from(GLYPH_HEIGHT))
-                        .update_while_editing(false)
-                        .suffix(" px"),
-                )
-                .labelled_by(label.id)
-                .changed()
-            })
-            .inner;
+        let changed = styled_drag_value_scope(ui, palette, |ui| {
+            // Edit directly in glyph-height units (`1..=16`) so egui's internal drag
+            // accumulator never fights external snapping.
+            ui.add_sized(
+                [50.0, 20.0],
+                egui::DragValue::new(&mut scale)
+                    .range(min_scale..=max_scale)
+                    .speed(0.25)
+                    .update_while_editing(false)
+                    .custom_formatter(|val, _| {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "scale is clamped within 1..=16"
+                        )]
+                        let step = val
+                            .round()
+                            .clamp(f64::from(min_scale), f64::from(max_scale))
+                            as u32;
+                        format!("{} px", step.saturating_mul(GLYPH_HEIGHT))
+                    })
+                    .custom_parser(|text| {
+                        let stripped = text.trim().trim_end_matches("px").trim();
+                        let px: f64 = stripped.parse().ok()?;
+                        if !px.is_finite() {
+                            return None;
+                        }
+                        let step = (px / f64::from(GLYPH_HEIGHT))
+                            .round()
+                            .clamp(f64::from(min_scale), f64::from(max_scale));
+                        Some(step)
+                    }),
+            )
+            .labelled_by(label.id)
+            .on_hover_text("Text font size (multiples of 8 px, 8..=128 px)")
+            .changed()
+        });
         if changed {
-            *picked = Some(snap_text_font_size(current_size, size));
+            *picked = Some(scale.saturating_mul(GLYPH_HEIGHT));
         }
     };
 
@@ -659,6 +793,7 @@ impl PaintApp {
     }
 
     fn render_stroke_controls_sidebar(&mut self, ui: &mut egui::Ui, include_fill_toggle: bool) {
+        let checker_id = self.checker_texture(ui.ctx()).id();
         let is_eraser = self.state.tool == Tool::Eraser;
         let stamp_color = if is_eraser {
             self.state.secondary_color
@@ -669,10 +804,10 @@ impl PaintApp {
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            paint_stamp_preview(ui, 36.0, size, stamp_color, is_eraser);
+            paint_stamp_preview(ui, checker_id, 36.0, size, stamp_color, is_eraser);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
-                if let Some(next) = brush_drag_value(ui, size, "Brush size") {
+                if let Some(next) = brush_drag_value(ui, size) {
                     self.state.set_brush_size(next);
                 }
                 ui.horizontal(|ui| {
@@ -702,15 +837,7 @@ impl PaintApp {
     }
 
     fn render_select_grid_sidebar(&mut self, ui: &mut egui::Ui) {
-        let has_sel = self.state.selection.is_some();
-        let items = [
-            (SelectAction::Cut, ActionGlyph::Cut, "Cut", has_sel),
-            (SelectAction::Copy, ActionGlyph::Copy, "Copy", true),
-            (SelectAction::Paste, ActionGlyph::Paste, "Paste", true),
-            (SelectAction::Crop, ActionGlyph::Crop, "Crop", has_sel),
-            (SelectAction::FlipH, ActionGlyph::FlipH, "Flip H", true),
-            (SelectAction::FlipV, ActionGlyph::FlipV, "Flip V", true),
-        ];
+        let items = select_action_descriptors(self.state.selection.is_some());
         let mut fired = None;
         egui::Grid::new("select_options_grid")
             .num_columns(3)
@@ -748,7 +875,7 @@ impl PaintApp {
             ),
             Tool::Fill | Tool::Eyedropper => "RGB".to_owned(),
         };
-        section_header_row(ui, tool_options_header(tool), &badge);
+        section_header_row(ui, &tool_options_header(tool), &badge);
         ui.add_space(3.0);
 
         match tool {
@@ -834,11 +961,11 @@ impl PaintApp {
     fn render_palette_16_grid(&mut self, ui: &mut egui::Ui, palette: ThemePalette) {
         egui::Grid::new("palette_16")
             .num_columns(8)
-            .min_col_width(18.0)
+            .min_col_width(PALETTE_SWATCH_SIZE)
             .spacing([2.0, 2.0])
             .show(ui, |ui| {
                 for (idx, color) in PALETTE_16.iter().copied().enumerate() {
-                    self.render_swatch_cell(ui, palette, color, 18.0);
+                    self.render_swatch_cell(ui, palette, color);
                     if idx % 8 == 7 {
                         ui.end_row();
                     }
@@ -846,14 +973,11 @@ impl PaintApp {
             });
     }
 
-    fn render_swatch_cell(
-        &mut self,
-        ui: &mut egui::Ui,
-        palette: ThemePalette,
-        color: Color,
-        side: f32,
-    ) {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
+    fn render_swatch_cell(&mut self, ui: &mut egui::Ui, palette: ThemePalette, color: Color) {
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(PALETTE_SWATCH_SIZE, PALETTE_SWATCH_SIZE),
+            egui::Sense::click(),
+        );
         let border = if color == self.state.primary_color {
             egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.accent_coral)
         } else if color == self.state.secondary_color {
@@ -876,6 +1000,7 @@ impl PaintApp {
     }
 
     fn render_strip_stroke_controls(&mut self, ui: &mut egui::Ui, tool: Tool) {
+        let checker_id = self.checker_texture(ui.ctx()).id();
         let is_eraser = tool == Tool::Eraser;
         let stamp_color = if is_eraser {
             self.state.secondary_color
@@ -883,13 +1008,13 @@ impl PaintApp {
             self.state.primary_color
         };
         let size = self.state.style.size;
-        paint_stamp_preview(ui, 28.0, size, stamp_color, is_eraser);
+        paint_stamp_preview(ui, checker_id, 28.0, size, stamp_color, is_eraser);
         self.render_decrease_brush_button(ui, size);
         if let Some(stop) = render_pip_gauge(ui, size, 96.0) {
             self.state.set_brush_size(stop);
         }
         self.render_increase_brush_button(ui, size);
-        if let Some(next) = brush_drag_value(ui, size, "Brush size") {
+        if let Some(next) = brush_drag_value(ui, size) {
             self.state.set_brush_size(next);
         }
         if let Some(preset) = render_brush_dot_cards(ui, self.state.style.size, true) {
@@ -903,16 +1028,9 @@ impl PaintApp {
     }
 
     fn render_strip_select_actions(&mut self, ui: &mut egui::Ui) {
-        let has_sel = self.state.selection.is_some();
+        let items = select_action_descriptors(self.state.selection.is_some());
         let mut fired = None;
-        for (action, glyph, label, enabled) in [
-            (SelectAction::Cut, ActionGlyph::Cut, "Cut", has_sel),
-            (SelectAction::Copy, ActionGlyph::Copy, "Copy", true),
-            (SelectAction::Paste, ActionGlyph::Paste, "Paste", true),
-            (SelectAction::Crop, ActionGlyph::Crop, "Crop", has_sel),
-            (SelectAction::FlipH, ActionGlyph::FlipH, "Flip H", true),
-            (SelectAction::FlipV, ActionGlyph::FlipV, "Flip V", true),
-        ] {
+        for (action, glyph, label, enabled) in items {
             if select_action_tile(ui, glyph, label, enabled, 44.0).clicked() {
                 fired = Some(action);
             }

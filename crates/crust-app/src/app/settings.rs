@@ -314,6 +314,7 @@ impl PaintApp {
             ui.add_space(6.0);
 
             egui::ScrollArea::vertical()
+                .id_salt(("settings_section_scroll", draft.section as u8))
                 .max_height(max_scroll_height)
                 .show(ui, |ui| {
                     ui.set_max_width(max_width);
@@ -349,6 +350,7 @@ impl PaintApp {
 
         if let Some(section) = selected_section {
             self.state.set_settings_section(section);
+            ui.ctx().request_repaint();
         }
         body_acted
     }

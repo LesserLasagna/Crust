@@ -32,7 +32,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Classic Paint Layout and Crisp Pixel Viewport
-`crust-app` SHALL present a top menu bar (`File`, `Edit`, `Image`, `View`, `Help`), either a `176.0` pt `ContextualSidebar` (`02 // <TOOL>` options + `03 // COLORS`) or a `52.0` pt slim tool rail with scrollable top context strip (both exposing `PALETTE_16`, FG/BG swatches, swap, reset B/W, hex chip, and RGB picker), bottom status bar, and nearest-neighbor `0.25x` to `16x` viewport.
+`crust-app` SHALL present a top menu bar (`File`, `Edit`, `Image`, `View`, `Help`), either a `176.0` pt `ContextualSidebar` (`02 // <TOOL>` options + `03 // COLORS`) or a `52.0` pt slim tool rail with scrollable top context strip (both exposing `PALETTE_16`, FG/BG swatches, swap, reset B/W, hex chip, and RGB picker), bottom status bar, and central scrollable viewport with checkerboard backdrop and nearest-neighbor `0.25x` to `16x` zoom.
 
 #### Scenario: Nearest-neighbor zoom clamping and coordinate mapping
 - GIVEN a `PaintAppState` viewport
@@ -45,7 +45,7 @@
 - THEN `status_bar_summary()` and `window_title()` reflect cursor `(x, y)`, dimensions, tool, zoom percentage, file name, and a `*` dirty marker
 
 ### Requirement: Application Settings Modal and Shortcut
-`crust-app` SHALL expose `Settings...` (`Edit -> Settings...` and `Ctrl+,`) styled with the active `UiTheme` palette across **Canvas & Defaults**, **History**, **Interface** (including `UiTheme` and `WorkspaceLayout` live-preview selectors), and **Privacy & Telemetry**, validating numeric fields before saving and closing cleanly on `Cancel`/`Escape` without mutating active preferences.
+`crust-app` SHALL expose `Settings...` (`Edit -> Settings...` and `Ctrl+,`, ignored behind open modals and text inputs) styled with the active `UiTheme` palette across **Canvas & Defaults**, **History**, **Interface** (including `UiTheme` and `WorkspaceLayout` live-preview selectors), and **Privacy & Telemetry**, validating numeric fields before saving and closing cleanly on `Cancel`/`Escape` without mutating active preferences.
 
 #### Scenario: Ctrl+, and Edit menu open Settings and switch sections
 - GIVEN `PaintApp` with no modal open

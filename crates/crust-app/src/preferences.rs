@@ -136,7 +136,7 @@ impl WorkspaceLayout {
     /// Parses a persisted workspace layout value, falling back to [`Self::ContextualSidebar`].
     #[must_use]
     pub const fn from_str_lossy(raw: &str) -> Self {
-        if raw.eq_ignore_ascii_case("slim_rail_top_strip")
+        if raw.eq_ignore_ascii_case(Self::SlimRailTopStrip.as_str())
             || raw.eq_ignore_ascii_case("slim-rail-top-strip")
             || raw.eq_ignore_ascii_case("slim_rail")
             || raw.eq_ignore_ascii_case("slim")

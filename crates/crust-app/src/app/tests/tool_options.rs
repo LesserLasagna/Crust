@@ -1,10 +1,8 @@
-use crust_core::{Color, Point, SelectionRect, Tool};
+use crust_core::{Canvas, Color, Point, SelectionRect, Tool};
 use eframe::egui;
 
-use super::super::tool_options::{
-    PIP_STOPS, SIDEBAR_WIDTH, SLIM_RAIL_WIDTH, TEXT_SIZE_PRESETS, snap_text_font_size,
-    tool_options_header,
-};
+use super::super::chrome::{SIDEBAR_WIDTH, SLIM_RAIL_WIDTH};
+use super::super::tool_options::{PIP_STOPS, TEXT_SIZE_PRESETS, brush_stamp_runs};
 use super::PaintApp;
 use crate::preferences::{UserPreferences, WorkspaceLayout};
 use crate::state::{ActiveModal, ActiveSelection, PreferencesStorage, tool_order};
@@ -58,6 +56,25 @@ fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
     ]
 }
 
+fn key_tap(key: egui::Key) -> Vec<egui::Event> {
+    vec![
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]
+}
+
 fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
     shapes
         .iter()
@@ -68,8 +85,11 @@ fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
         .collect()
 }
 
-fn find_a11y_rect(tree: &egui::accesskit::TreeUpdate, label: &str) -> Option<(egui::Rect, bool)> {
-    tree.nodes.iter().find_map(|(_, node)| {
+fn find_a11y_node(
+    tree: &egui::accesskit::TreeUpdate,
+    label: &str,
+) -> Option<(egui::accesskit::NodeId, egui::Rect, bool)> {
+    tree.nodes.iter().find_map(|(id, node)| {
         if node.label() == Some(label) {
             let bounds = node.bounds()?;
             #[expect(
@@ -80,11 +100,15 @@ fn find_a11y_rect(tree: &egui::accesskit::TreeUpdate, label: &str) -> Option<(eg
                 egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
                 egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
             );
-            Some((rect, !node.is_disabled()))
+            Some((*id, rect, !node.is_disabled()))
         } else {
             None
         }
     })
+}
+
+fn find_a11y_rect(tree: &egui::accesskit::TreeUpdate, label: &str) -> Option<(egui::Rect, bool)> {
+    find_a11y_node(tree, label).map(|(_, rect, enabled)| (rect, enabled))
 }
 
 fn new_isolated_app(ctx: &egui::Context, layout: WorkspaceLayout) -> PaintApp {
@@ -98,6 +122,20 @@ fn new_isolated_app(ctx: &egui::Context, layout: WorkspaceLayout) -> PaintApp {
     app
 }
 
+fn expected_header_for(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Pencil => "02 // PENCIL",
+        Tool::Eraser => "02 // ERASER",
+        Tool::Line => "02 // LINE",
+        Tool::Rect => "02 // RECT",
+        Tool::Ellipse => "02 // ELLIPSE",
+        Tool::Text => "02 // TEXT",
+        Tool::Select => "02 // SELECT",
+        Tool::Fill => "02 // FILL",
+        Tool::Eyedropper => "02 // EYEDROPPER",
+    }
+}
+
 #[test]
 fn contextual_options_swap_headers_and_controls_across_all_nine_tools() {
     let ctx = egui::Context::default();
@@ -109,7 +147,7 @@ fn contextual_options_swap_headers_and_controls_across_all_nine_tools() {
         app.state.tool = tool;
         let (shapes, tree) = run_frame(&ctx, &mut app, screen, 1.0, vec![]);
         let texts = collect_texts(&shapes);
-        let expected_header = tool_options_header(tool);
+        let expected_header = expected_header_for(tool);
         assert!(
             texts.iter().any(|t| t == expected_header),
             "expected header {expected_header} for {tool:?}, got {texts:?}"
@@ -188,6 +226,93 @@ fn select_grid_enables_cut_and_crop_with_selection_and_dispatches_actions() {
 }
 
 #[test]
+fn brush_stamp_preview_matches_canvas_mask_and_reuses_checker_texture() {
+    // 1. Exact pixel-for-pixel mask parity with Canvas::draw_brush_stamp.
+    let side = 75_u32;
+    let center = Point::new(37, 37);
+    for size in [1_u16, 2, 4, 8, 16, 32, 64] {
+        let mut canvas = Canvas::new(side, side, Color::WHITE).expect("test canvas");
+        canvas.draw_brush_stamp(center, Color::BLACK, size);
+        let mut expected = std::collections::BTreeSet::new();
+        for y in 0..i32::try_from(side).expect("side fits in i32") {
+            for x in 0..i32::try_from(side).expect("side fits in i32") {
+                if canvas.get_pixel(x, y) == Some(Color::BLACK) {
+                    expected.insert((
+                        i64::from(x) - i64::from(center.x),
+                        i64::from(y) - i64::from(center.y),
+                    ));
+                }
+            }
+        }
+        let mut actual = std::collections::BTreeSet::new();
+        for (dy, dx_start, dx_end) in brush_stamp_runs(size) {
+            for dx in dx_start..=dx_end {
+                actual.insert((dx, dy));
+            }
+        }
+        assert_eq!(actual, expected, "stamp mask mismatch for size {size}");
+    }
+
+    // 2. Preview uses shared checker texture, preserves 1px/2px active color, and omits 8px corners.
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+    let mut app = new_isolated_app(&ctx, WorkspaceLayout::ContextualSidebar);
+    let checker_id = app.checker_texture(&ctx).id();
+    let active_fg = Color::rgb(0x12, 0x34, 0x56);
+    app.state.set_primary_color(active_fg);
+    let active_c32 = egui::Color32::from_rgb(0x12, 0x34, 0x56);
+
+    for size in [1_u16, 2, 8] {
+        app.state.set_brush_size(size);
+        let (shapes, tree) = run_frame(&ctx, &mut app, screen, 1.0, vec![]);
+        let tree = tree.expect("accesskit tree");
+        let (preview_rect, _) =
+            find_a11y_rect(&tree, &format!("Stamp preview {size} px")).expect("stamp preview");
+        let uses_checker = shapes.iter().any(|c| {
+            matches!(
+                &c.shape,
+                egui::Shape::Mesh(m)
+                    if m.texture_id == checker_id
+                        && preview_rect.contains(m.calc_bounds().center())
+            )
+        });
+        assert!(
+            uses_checker,
+            "stamp preview should reuse shared checker texture"
+        );
+
+        let stamp_rects: Vec<egui::Rect> = shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == active_c32 && preview_rect.contains_rect(r.rect) =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !stamp_rects.is_empty(),
+            "expected active color stamp pixels for {size} px"
+        );
+        if size == 8 {
+            let mut union = stamp_rects[0];
+            for r in &stamp_rects[1..] {
+                union = union.union(*r);
+            }
+            // Circular 8px mask must NOT cover its bounding-box corners.
+            let tl = union.min + egui::vec2(0.5, 0.5);
+            assert!(
+                !stamp_rects.iter().any(|r| r.contains(tl)),
+                "8 px circular stamp preview should leave corners transparent"
+            );
+        }
+    }
+}
+
+#[test]
 fn stamp_preview_overflow_tick_and_pip_gauge_update_brush_size() {
     let ds = theme::ThemePalette::dawn_signalis();
     let ctx = egui::Context::default();
@@ -216,6 +341,254 @@ fn stamp_preview_overflow_tick_and_pip_gauge_update_brush_size() {
     let left_stop = egui::pos2(gauge_rect.left() + 6.0, gauge_rect.center().y);
     let _ = run_frame(&ctx, &mut app, screen, 1.0, click_at(left_stop));
     assert_eq!(app.state.style.size, PIP_STOPS[0]);
+}
+
+#[test]
+fn pip_gauge_supports_keyboard_and_accesskit_slider_actions() {
+    use egui::accesskit::{Action, ActionData, ActionRequest};
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+    let mut app = new_isolated_app(&ctx, WorkspaceLayout::ContextualSidebar);
+    app.state.set_brush_size(1);
+
+    let (_, tree) = run_frame(&ctx, &mut app, screen, 1.0, vec![]);
+    let tree = tree.expect("accesskit tree");
+    let (gauge_id, gauge_rect, _) =
+        find_a11y_node(&tree, "Brush size gauge 1 px").expect("pip gauge node");
+    let node = tree
+        .nodes
+        .iter()
+        .find_map(|(id, n)| (*id == gauge_id).then_some(n))
+        .expect("gauge node");
+    assert_eq!(node.role(), egui::accesskit::Role::Slider);
+    assert_eq!(node.numeric_value(), Some(1.0));
+    assert_eq!(node.value(), Some("1 px"));
+    assert_eq!(node.min_numeric_value(), Some(1.0));
+    assert_eq!(node.max_numeric_value(), Some(64.0));
+
+    // Focus gauge by clicking it, then drive keyboard navigation.
+    let _ = run_frame(&ctx, &mut app, screen, 1.0, click_at(gauge_rect.center()));
+    // Center click selects stop near middle; Home resets to 1.
+    let _ = run_frame(&ctx, &mut app, screen, 1.0, key_tap(egui::Key::Home));
+    assert_eq!(app.state.style.size, PIP_STOPS[0]);
+    let _ = run_frame(&ctx, &mut app, screen, 1.0, key_tap(egui::Key::ArrowRight));
+    assert_eq!(app.state.style.size, PIP_STOPS[1]);
+    let _ = run_frame(&ctx, &mut app, screen, 1.0, key_tap(egui::Key::ArrowUp));
+    assert_eq!(app.state.style.size, PIP_STOPS[2]);
+    let _ = run_frame(&ctx, &mut app, screen, 1.0, key_tap(egui::Key::End));
+    assert_eq!(app.state.style.size, PIP_STOPS[PIP_STOPS.len() - 1]);
+    let _ = run_frame(&ctx, &mut app, screen, 1.0, key_tap(egui::Key::ArrowLeft));
+    assert_eq!(app.state.style.size, PIP_STOPS[PIP_STOPS.len() - 2]);
+    let _ = run_frame(&ctx, &mut app, screen, 1.0, key_tap(egui::Key::ArrowDown));
+    assert_eq!(app.state.style.size, PIP_STOPS[PIP_STOPS.len() - 3]);
+
+    // Drive AccessKit slider actions without pointer input.
+    let (_, tree) = run_frame(&ctx, &mut app, screen, 1.0, vec![]);
+    let cur = app.state.style.size;
+    let (cur_id, _, _) =
+        find_a11y_node(&tree.expect("tree"), &format!("Brush size gauge {cur} px"))
+            .expect("gauge node");
+    let _ = run_frame(
+        &ctx,
+        &mut app,
+        screen,
+        1.0,
+        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Increment,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: cur_id,
+            data: None,
+        })],
+    );
+    assert_eq!(app.state.style.size, PIP_STOPS[PIP_STOPS.len() - 2]);
+
+    let (_, tree) = run_frame(&ctx, &mut app, screen, 1.0, vec![]);
+    let cur = app.state.style.size;
+    let (cur_id, _, _) =
+        find_a11y_node(&tree.expect("tree"), &format!("Brush size gauge {cur} px"))
+            .expect("gauge node");
+    let _ = run_frame(
+        &ctx,
+        &mut app,
+        screen,
+        1.0,
+        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Decrement,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: cur_id,
+            data: None,
+        })],
+    );
+    assert_eq!(app.state.style.size, PIP_STOPS[PIP_STOPS.len() - 3]);
+
+    let (_, tree) = run_frame(&ctx, &mut app, screen, 1.0, vec![]);
+    let cur = app.state.style.size;
+    let (cur_id, _, _) =
+        find_a11y_node(&tree.expect("tree"), &format!("Brush size gauge {cur} px"))
+            .expect("gauge node");
+    let _ = run_frame(
+        &ctx,
+        &mut app,
+        screen,
+        1.0,
+        vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::SetValue,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: cur_id,
+            data: Some(ActionData::NumericValue(12.0)),
+        })],
+    );
+    assert_eq!(app.state.style.size, 12);
+}
+
+#[test]
+fn text_size_drag_value_increases_monotonically_without_fighting_snapping() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+    let mut app = new_isolated_app(&ctx, WorkspaceLayout::ContextualSidebar);
+    app.state.tool = Tool::Text;
+    app.state.set_font_size(8);
+
+    let (_, tree) = run_frame(&ctx, &mut app, screen, 1.0, vec![]);
+    let tree = tree.expect("accesskit tree");
+    let drag_rect = tree
+        .nodes
+        .iter()
+        .find_map(|(_, node)| {
+            let b = node.bounds()?;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "AccessKit bounds in tests fit cleanly inside f32"
+            )]
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(b.x0 as f32, b.y0 as f32),
+                egui::pos2(b.x1 as f32, b.y1 as f32),
+            );
+            (node.role() == egui::accesskit::Role::SpinButton && rect.max.x <= SIDEBAR_WIDTH)
+                .then_some(rect)
+        })
+        .expect("Text size DragValue showing 8 px");
+    let start = drag_rect.center();
+
+    let _ = run_frame(
+        &ctx,
+        &mut app,
+        screen,
+        1.0,
+        vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+
+    let mut prev = app.state.font_size;
+    // Consecutive small increasing drags including repeated positions (simulating smart-aim).
+    for dx in [2.0_f32, 4.0, 6.0, 6.0, 10.0, 14.0, 18.0, 18.0, 26.0, 34.0] {
+        let pos = egui::pos2(start.x + dx, start.y);
+        let _ = run_frame(
+            &ctx,
+            &mut app,
+            screen,
+            1.0,
+            vec![egui::Event::PointerMoved(pos)],
+        );
+        let cur = app.state.font_size;
+        assert!(
+            cur >= prev && cur.is_multiple_of(8),
+            "Text size regressed or broke multiple-of-8 invariant at dx={dx}: {prev} -> {cur}"
+        );
+        prev = cur;
+    }
+    let _ = run_frame(
+        &ctx,
+        &mut app,
+        screen,
+        1.0,
+        vec![egui::Event::PointerButton {
+            pos: egui::pos2(start.x + 34.0, start.y),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(
+        app.state.font_size > 8,
+        "expected increasing drag to raise Text size above 8 px, got {}",
+        app.state.font_size
+    );
+}
+
+#[test]
+fn contextual_sidebar_scrolls_last_palette_row_into_view_at_360pt_height() {
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 360.0));
+    let mut app = new_isolated_app(&ctx, WorkspaceLayout::ContextualSidebar);
+    app.state.tool = Tool::Ellipse;
+    let initial_primary = app.state.primary_color;
+
+    let last_swatch_color = crust_core::PALETTE_16[15];
+    let last_c32 = egui::Color32::from_rgb(
+        last_swatch_color.r,
+        last_swatch_color.g,
+        last_swatch_color.b,
+    );
+
+    // Scroll down over the left sidebar several ticks so the bottom palette row comes into view.
+    let sidebar_center = egui::pos2(SIDEBAR_WIDTH * 0.5, 180.0);
+    for _ in 0..8 {
+        let _ = run_frame(
+            &ctx,
+            &mut app,
+            screen,
+            1.0,
+            vec![
+                egui::Event::PointerMoved(sidebar_center),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -80.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                    source: egui::MouseWheelSource::Unknown,
+                },
+            ],
+        );
+    }
+    let (shapes, _) = run_frame(&ctx, &mut app, screen, 1.0, vec![]);
+    let last_swatch = shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Rect(r)
+                if r.fill == last_c32
+                    && (r.rect.width() - 18.0).abs() < 0.5
+                    && (r.rect.height() - 18.0).abs() < 0.5
+                    && r.rect.max.x <= SIDEBAR_WIDTH
+                    && c.clip_rect.contains(r.rect.center()) =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .next_back()
+        .expect("last palette swatch should scroll into view at 360 pt height");
+    assert!(
+        last_swatch.center().y <= 360.0,
+        "last palette swatch {last_swatch:?} still clipped below 360 pt"
+    );
+
+    let _ = run_frame(&ctx, &mut app, screen, 1.0, click_at(last_swatch.center()));
+    assert_ne!(last_swatch_color, initial_primary);
+    assert_eq!(
+        app.state.primary_color, last_swatch_color,
+        "clicking scrolled last palette swatch should set primary_color"
+    );
 }
 
 #[test]
@@ -290,19 +663,7 @@ fn slim_rail_top_strip_renders_all_sixteen_swatches_and_previews_live() {
     );
 
     // Escape reverts to ContextualSidebar.
-    let _ = run_frame(
-        &ctx,
-        &mut app,
-        screen,
-        1.0,
-        vec![egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }],
-    );
+    let _ = run_frame(&ctx, &mut app, screen, 1.0, key_tap(egui::Key::Escape));
     let (reverted_shapes, _) = run_frame(&ctx, &mut app, screen, 1.0, vec![]);
     assert_eq!(
         app.state.preferences.workspace_layout,
@@ -396,16 +757,4 @@ fn saved_slim_rail_layout_loads_on_startup() {
         WorkspaceLayout::SlimRailTopStrip
     );
     let _ = std::fs::remove_dir_all(&base);
-}
-
-#[test]
-fn snap_text_font_size_steps_cleanly_by_glyph_height() {
-    assert_eq!(snap_text_font_size(8, 8), 8);
-    assert_eq!(snap_text_font_size(8, 9), 16);
-    assert_eq!(snap_text_font_size(8, 15), 16);
-    assert_eq!(snap_text_font_size(16, 15), 8);
-    assert_eq!(snap_text_font_size(16, 9), 8);
-    assert_eq!(snap_text_font_size(16, 24), 24);
-    assert_eq!(snap_text_font_size(8, 0), 8);
-    assert_eq!(snap_text_font_size(120, 999), 128);
 }
