@@ -470,3 +470,68 @@ fn confirm_settings_preserves_newer_auto_update_opt_out() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn workspace_layout_roundtrips_defaults_when_omitted_and_resets() {
+    use crate::preferences::WorkspaceLayout;
+
+    // Omitted v1 JSON field defaults cleanly to ContextualSidebar.
+    let omitted = r#"{"version": 1, "interface": {"chrome_density": "compact"}}"#;
+    let parsed_omitted = UserPreferences::from_json_str(omitted);
+    assert_eq!(
+        parsed_omitted.workspace_layout,
+        WorkspaceLayout::ContextualSidebar
+    );
+    assert_eq!(parsed_omitted.chrome_density, ChromeDensity::Compact);
+
+    // Round-trip SlimRailTopStrip via JSON.
+    let custom = UserPreferences {
+        workspace_layout: WorkspaceLayout::SlimRailTopStrip,
+        ..UserPreferences::default()
+    };
+    let json = custom.to_json_string();
+    assert!(json.contains("\"workspace_layout\": \"slim_rail_top_strip\""));
+    let reloaded = UserPreferences::from_json_str(&json);
+    assert_eq!(reloaded.workspace_layout, WorkspaceLayout::SlimRailTopStrip);
+
+    // Reset Defaults in Settings draft restores ContextualSidebar.
+    let mut state = PaintAppState::new();
+    state.apply_preferences(custom);
+    state.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &state.modal {
+        assert_eq!(draft.workspace_layout, WorkspaceLayout::SlimRailTopStrip);
+    }
+    state.reset_settings_draft_to_defaults();
+    if let ActiveModal::Settings(draft) = &state.modal {
+        assert_eq!(draft.workspace_layout, WorkspaceLayout::ContextualSidebar);
+    }
+    state.confirm_settings();
+    assert_eq!(
+        state.preferences.workspace_layout,
+        WorkspaceLayout::ContextualSidebar
+    );
+}
+
+#[test]
+fn reset_colors_restores_black_and_white_and_syncs_open_text_entry() {
+    let mut state = PaintAppState::new();
+    state.set_primary_color(Color::RED);
+    state.set_secondary_color(Color::BLUE);
+    state.set_tool(Tool::Text);
+    state.begin_text_entry(Point::new(10, 10), PointerButton::Primary);
+    state.texture_dirty = false;
+
+    state.reset_colors();
+    assert_eq!(state.primary_color, Color::BLACK);
+    assert_eq!(state.secondary_color, Color::WHITE);
+    assert!(state.texture_dirty);
+    assert_eq!(
+        state.text_entry.as_ref().map(|e| e.color),
+        Some(Color::BLACK)
+    );
+
+    // Calling reset_colors again when already B/W leaves texture_dirty unchanged.
+    state.texture_dirty = false;
+    state.reset_colors();
+    assert!(!state.texture_dirty);
+}

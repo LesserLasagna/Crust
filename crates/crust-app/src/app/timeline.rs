@@ -755,7 +755,10 @@ mod tests {
         // Timeline checker UVs must use the same 16pt repeat scale as the viewport.
         let small_checker = checker_meshes
             .iter()
-            .find(|m| m.calc_bounds().width() < 100.0)
+            .find(|m| {
+                let bounds = m.calc_bounds();
+                bounds.min.x > super::super::chrome::SIDEBAR_WIDTH && bounds.width() < 100.0
+            })
             .expect("timeline checker mesh");
         let bounds = small_checker.calc_bounds();
         let max_uv = small_checker

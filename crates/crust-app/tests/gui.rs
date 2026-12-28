@@ -293,9 +293,9 @@ fn pixel_chrome_quick_controls_and_palette_swap() {
         (plus_rect.center().y - doc_chip_rect.center().y).abs() <= 8.0,
         "zoom controls should remain in the top bar: top={doc_chip_rect:?}, plus={plus_rect:?}"
     );
-    harness.get_by_label("Fill").click();
-    harness.run();
     harness.get_by_label("8").click();
+    harness.run();
+    harness.get_by_label("Fill").click();
     harness.run();
     harness.get_by_label("(-, -) · 800x600 · Fill (8 px) · 100% · Untitled · ");
 

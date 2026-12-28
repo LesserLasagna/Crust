@@ -9,7 +9,7 @@ use super::resize::parse_bounded_dimensions;
 use super::{ActiveModal, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, PaintAppState};
 use crate::preferences::{
     ChromeDensity, MAX_HISTORY_LIMIT, MAX_PIXEL_GRID_ZOOM, MIN_HISTORY_LIMIT, MIN_PIXEL_GRID_ZOOM,
-    UiTheme, UserPreferences, format_hex_rgb, parse_hex_rgb,
+    UiTheme, UserPreferences, WorkspaceLayout, format_hex_rgb, parse_hex_rgb,
 };
 
 /// Active section tab inside the `Settings...` modal dialog.
@@ -83,6 +83,8 @@ pub(crate) struct SettingsDraft {
     pub(crate) show_shortcut_hints: bool,
     /// Editable active UI theme (`DawnSignalis` or `NocturneForge`).
     pub(crate) theme: UiTheme,
+    /// Editable workspace panel layout (`ContextualSidebar` or `SlimRailTopStrip`).
+    pub(crate) workspace_layout: WorkspaceLayout,
     /// Opt-in remote telemetry preference.
     pub(crate) telemetry_opt_in: bool,
     /// Snapshot of `telemetry_opt_in` when this draft opened, used to avoid
@@ -111,6 +113,7 @@ impl SettingsDraft {
             chrome_density: prefs.chrome_density,
             show_shortcut_hints: prefs.show_shortcut_hints,
             theme: prefs.theme,
+            workspace_layout: prefs.workspace_layout,
             telemetry_opt_in: prefs.telemetry_opt_in,
             initial_telemetry_opt_in: prefs.telemetry_opt_in,
             error: None,
@@ -188,6 +191,7 @@ impl SettingsDraft {
             chrome_density: self.chrome_density,
             show_shortcut_hints: self.show_shortcut_hints,
             theme: self.theme,
+            workspace_layout: self.workspace_layout,
             telemetry_opt_in: self.telemetry_opt_in,
             auto_update: false,
         }

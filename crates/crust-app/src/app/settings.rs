@@ -7,7 +7,7 @@ use super::chrome::mono;
 use super::{PaintApp, forge_primary_button, forge_secondary_button, to_color32};
 use crate::preferences::{
     ChromeDensity, MAX_HISTORY_LIMIT, MAX_PIXEL_GRID_ZOOM, MIN_HISTORY_LIMIT, MIN_PIXEL_GRID_ZOOM,
-    UiTheme, format_hex_rgb, parse_hex_rgb,
+    UiTheme, WorkspaceLayout, format_hex_rgb, parse_hex_rgb,
 };
 use crate::state::{
     ActiveModal, COMMANDS, CommandEntry, EXTRA_SHORTCUTS, SettingsDraft, SettingsSection,
@@ -167,6 +167,14 @@ fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> boo
             acted |= rb.clicked() || rb.changed();
         }
     });
+    ui.add_space(2.0);
+    ui.label(mono("WORKSPACE LAYOUT", 10.5, palette.spark).strong());
+    ui.horizontal_wrapped(|ui| {
+        for layout in WorkspaceLayout::ALL {
+            let rb = ui.radio_value(&mut draft.workspace_layout, layout, layout.label());
+            acted |= rb.clicked() || rb.changed();
+        }
+    });
     ui.horizontal_wrapped(|ui| {
         ui.label("Chrome density:");
         let std_rb = ui.radio_value(
@@ -306,6 +314,7 @@ impl PaintApp {
             ui.add_space(6.0);
 
             egui::ScrollArea::vertical()
+                .id_salt(("settings_section_scroll", draft.section as u8))
                 .max_height(max_scroll_height)
                 .show(ui, |ui| {
                     ui.set_max_width(max_width);
@@ -341,6 +350,7 @@ impl PaintApp {
 
         if let Some(section) = selected_section {
             self.state.set_settings_section(section);
+            ui.ctx().request_repaint();
         }
         body_acted
     }

@@ -1,19 +1,21 @@
 //! Pixel-art / OpenCode-inspired declarative chrome sections for [`PaintApp`].
 
-use crust_core::{PALETTE_16, Tool};
+use crust_core::Tool;
 use eframe::egui;
 
+use super::PaintApp;
 use super::pixel_icons::{
     ActionGlyph, BASE_CELL_POINTS, action_bitmap, bitmap_logical_size, paint_bitmap,
     paint_bitmap_with, paint_brand_mark, tool_bitmap,
 };
-use super::{PaintApp, from_color32, to_color32};
-use crate::preferences::{ChromeDensity, format_hex_rgb};
-use crate::state::{
-    ActiveModal, BRUSH_PRESETS, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, ShortcutCommand, tool_hotkey,
-    tool_label, tool_order,
-};
+use crate::preferences::ChromeDensity;
+use crate::state::{ActiveModal, ShortcutCommand, tool_hotkey, tool_label, tool_order};
 use crate::theme::{self, ThemePalette};
+
+/// Canonical 176 pt width for `WorkspaceLayout::ContextualSidebar`.
+pub(super) const SIDEBAR_WIDTH: f32 = 176.0;
+/// Canonical 52 pt width for `WorkspaceLayout::SlimRailTopStrip`.
+pub(super) const SLIM_RAIL_WIDTH: f32 = 52.0;
 
 const TOOL_TILE_SIZE: egui::Vec2 = egui::vec2(49.0, 42.0);
 const COMPACT_TOOL_TILE_SIZE: egui::Vec2 = egui::vec2(49.0, 34.0);
@@ -28,7 +30,7 @@ pub(super) fn mono(text: impl Into<String>, size: f32, color: egui::Color32) -> 
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TileMode {
+pub(super) enum TileMode {
     Disabled,
     Normal,
     Selected,
@@ -72,7 +74,7 @@ fn tile_colors(
     (fill, stroke, fg)
 }
 
-fn section_header_row(ui: &mut egui::Ui, title: &str, right_badge: &str) -> egui::Id {
+pub(super) fn section_header_row(ui: &mut egui::Ui, title: &str, right_badge: &str) -> egui::Id {
     let palette = theme::active_palette(ui.ctx());
     ui.horizontal(|ui| {
         let id = ui.label(mono(title, 11.0, palette.spark).strong()).id;
@@ -109,7 +111,7 @@ fn allocate_styled_tile_with(
     (rect, resp, fg)
 }
 
-fn allocate_styled_tile(
+pub(super) fn allocate_styled_tile(
     ui: &mut egui::Ui,
     size: egui::Vec2,
     mode: TileMode,
@@ -117,7 +119,7 @@ fn allocate_styled_tile(
     allocate_styled_tile_with(ui, size, mode, None, None)
 }
 
-const fn tile_mode_from_enabled(enabled: bool) -> TileMode {
+pub(super) const fn tile_mode_from_enabled(enabled: bool) -> TileMode {
     if enabled {
         TileMode::Normal
     } else {
@@ -125,7 +127,7 @@ const fn tile_mode_from_enabled(enabled: bool) -> TileMode {
     }
 }
 
-const fn tile_mode_from_selected(selected: bool) -> TileMode {
+pub(super) const fn tile_mode_from_selected(selected: bool) -> TileMode {
     if selected {
         TileMode::Selected
     } else {
@@ -481,21 +483,55 @@ fn compact_text_chip_button(
     )
 }
 
-fn compact_preset_pill(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
-    let (rect, resp, text_color) = allocate_styled_tile(
-        ui,
-        egui::vec2(24.0, 22.0),
-        tile_mode_from_selected(selected),
-    );
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::FontId::monospace(11.0),
-        text_color,
-    );
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
-    resp
+#[derive(Clone, Copy)]
+struct ToolTileSpec {
+    tool: Tool,
+    selected: bool,
+    show_shortcut_hints: bool,
+    tile_size: egui::Vec2,
+    bracket_arm: f32,
+    draw_hotkey: bool,
+}
+
+fn render_tool_tile_common(
+    ui: &mut egui::Ui,
+    spec: ToolTileSpec,
+    icon_rect_for: impl FnOnce(egui::Rect) -> egui::Rect,
+) -> egui::Response {
+    let palette = theme::active_palette(ui.ctx());
+    let bitmap = tool_bitmap(spec.tool);
+    let (rect, resp, fg_color) =
+        allocate_styled_tile(ui, spec.tile_size, tile_mode_from_selected(spec.selected));
+    if spec.selected && palette.use_corner_brackets {
+        theme::paint_corner_brackets(
+            ui.painter(),
+            rect.shrink(1.0),
+            spec.bracket_arm,
+            palette.viewport,
+        );
+    }
+    paint_bitmap(ui.painter(), icon_rect_for(rect), &bitmap, fg_color);
+    if spec.draw_hotkey && spec.show_shortcut_hints {
+        let key_color = if spec.selected {
+            palette.viewport
+        } else {
+            palette.text_secondary
+        };
+        ui.painter().text(
+            egui::pos2(rect.max.x - 4.0, rect.max.y - 3.0),
+            egui::Align2::RIGHT_BOTTOM,
+            tool_hotkey(spec.tool),
+            egui::FontId::monospace(9.5),
+            key_color,
+        );
+    }
+    let label = tool_label(spec.tool);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, spec.selected, label));
+    if spec.show_shortcut_hints {
+        resp.on_hover_text(format!("{label} ({})", tool_hotkey(spec.tool)))
+    } else {
+        resp.on_hover_text(label)
+    }
 }
 
 fn paint_tool_tile(
@@ -505,7 +541,6 @@ fn paint_tool_tile(
     compact: bool,
     show_shortcut_hints: bool,
 ) -> egui::Response {
-    let palette = theme::active_palette(ui.ctx());
     let bitmap = tool_bitmap(tool);
     let icon = bitmap_logical_size(ui.painter(), &bitmap, BASE_CELL_POINTS);
     let icon_area = egui::vec2(TOOL_ICON_AREA.x.max(icon.x), TOOL_ICON_AREA.y.max(icon.y));
@@ -523,41 +558,47 @@ fn paint_tool_tile(
             base_tile.y
         },
     );
-    let (rect, resp, fg_color) =
-        allocate_styled_tile(ui, tile_size, tile_mode_from_selected(selected));
-    if selected && palette.use_corner_brackets {
-        theme::paint_corner_brackets(ui.painter(), rect.shrink(1.0), 5.0, palette.viewport);
-    }
-    let key_color = if selected {
-        palette.viewport
-    } else {
-        palette.text_secondary
-    };
-
     let y_offset = if show_shortcut_hints { -3.0 } else { 0.0 };
-    let icon_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.center().x, rect.center().y + y_offset),
-        icon_area,
-    );
-    paint_bitmap(ui.painter(), icon_rect, &bitmap, fg_color);
+    render_tool_tile_common(
+        ui,
+        ToolTileSpec {
+            tool,
+            selected,
+            show_shortcut_hints,
+            tile_size,
+            bracket_arm: 5.0,
+            draw_hotkey: true,
+        },
+        |rect| {
+            egui::Rect::from_center_size(
+                egui::pos2(rect.center().x, rect.center().y + y_offset),
+                icon_area,
+            )
+        },
+    )
+}
 
-    if show_shortcut_hints {
-        ui.painter().text(
-            egui::pos2(rect.max.x - 4.0, rect.max.y - 3.0),
-            egui::Align2::RIGHT_BOTTOM,
-            tool_hotkey(tool),
-            egui::FontId::monospace(9.5),
-            key_color,
-        );
-    }
-
-    let label = tool_label(tool);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
-    if show_shortcut_hints {
-        resp.on_hover_text(format!("{label} ({})", tool_hotkey(tool)))
-    } else {
-        resp.on_hover_text(label)
-    }
+fn paint_slim_tool_tile(
+    ui: &mut egui::Ui,
+    tool: Tool,
+    selected: bool,
+    show_shortcut_hints: bool,
+) -> egui::Response {
+    let bitmap = tool_bitmap(tool);
+    let icon = bitmap_logical_size(ui.painter(), &bitmap, BASE_CELL_POINTS);
+    let tile_size = egui::vec2(36.0_f32.max(icon.x + 8.0), 36.0_f32.max(icon.y + 8.0));
+    render_tool_tile_common(
+        ui,
+        ToolTileSpec {
+            tool,
+            selected,
+            show_shortcut_hints,
+            tile_size,
+            bracket_arm: 4.0,
+            draw_hotkey: false,
+        },
+        |rect| egui::Rect::from_center_size(rect.center(), icon),
+    )
 }
 
 fn draw_panel_divider(ui: &egui::Ui, a: egui::Pos2, b: egui::Pos2) {
@@ -784,7 +825,7 @@ impl PaintApp {
             .inner
     }
 
-    /// Renders the left pixel-art tool grid, brush size section, and palette sidebar.
+    /// Renders the left pixel-art tool grid, contextual options section, and colors section.
     pub(super) fn render_left_sidebar(&mut self, ui: &mut egui::Ui) {
         let palette = theme::active_palette(ui.ctx());
         let compact = self.state.preferences.chrome_density == ChromeDensity::Compact;
@@ -793,17 +834,80 @@ impl PaintApp {
         let resp = egui::Panel::left("tool_panel")
             .show_separator_line(false)
             .resizable(false)
-            .exact_size(176.0)
+            .exact_size(SIDEBAR_WIDTH)
             .frame(palette.side_panel_frame())
             .show(ui, |ui| {
                 ui.add_enabled_ui(!modal_open, |ui| {
-                    self.render_tools_grid(ui);
-                    ui.add_space(section_gap);
-                    ui.separator();
-                    self.render_brush_section(ui);
-                    ui.add_space(section_gap);
-                    ui.separator();
-                    self.render_palette_section(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt("contextual_sidebar_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.render_tools_grid(ui);
+                            ui.add_space(section_gap);
+                            ui.separator();
+                            self.render_tool_options_section(ui);
+                            ui.add_space(section_gap);
+                            ui.separator();
+                            self.render_colors_section(ui);
+                        });
+                });
+            })
+            .response;
+        draw_panel_divider(ui, resp.rect.right_top(), resp.rect.right_bottom());
+    }
+
+    /// Renders the scrollable horizontal top context strip for `SlimRailTopStrip`.
+    pub(super) fn render_top_options_strip(&mut self, ui: &mut egui::Ui) {
+        let palette = theme::active_palette(ui.ctx());
+        let modal_open = self.state.modal != ActiveModal::None;
+        let resp = egui::Panel::top("tool_options_strip")
+            .show_separator_line(false)
+            .frame(palette.side_panel_frame())
+            .show(ui, |ui| {
+                ui.add_enabled_ui(!modal_open, |ui| {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("tool_options_strip_scroll")
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                self.render_tool_options_strip_contents(ui);
+                            });
+                        });
+                });
+            })
+            .response;
+        draw_panel_divider(ui, resp.rect.left_bottom(), resp.rect.right_bottom());
+    }
+
+    /// Renders the slim 52 pt left tool rail for `SlimRailTopStrip`.
+    pub(super) fn render_slim_tool_rail(&mut self, ui: &mut egui::Ui) {
+        let palette = theme::active_palette(ui.ctx());
+        let show_hints = self.state.preferences.show_shortcut_hints;
+        let modal_open = self.state.modal != ActiveModal::None;
+        let resp = egui::Panel::left("slim_tool_rail")
+            .show_separator_line(false)
+            .resizable(false)
+            .exact_size(SLIM_RAIL_WIDTH)
+            .frame(palette.side_panel_frame())
+            .show(ui, |ui| {
+                ui.add_enabled_ui(!modal_open, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("slim_tool_rail_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                for tool in tool_order() {
+                                    let selected = self.state.tool == tool;
+                                    if paint_slim_tool_tile(ui, tool, selected, show_hints)
+                                        .clicked()
+                                    {
+                                        self.state.set_tool(tool);
+                                    }
+                                }
+                            });
+                        });
                 });
             })
             .response;
@@ -818,7 +922,7 @@ impl PaintApp {
         } else {
             String::new()
         };
-        section_header_row(ui, "TOOLS", &badge);
+        section_header_row(ui, "01 // TOOLS", &badge);
         ui.add_space(if compact { 2.0 } else { 4.0 });
         egui::Grid::new("pixel_tools_grid")
             .spacing([4.0, if compact { 2.0 } else { 4.0 }])
@@ -829,144 +933,6 @@ impl PaintApp {
                         self.state.set_tool(tool);
                     }
                     if idx % 3 == 2 {
-                        ui.end_row();
-                    }
-                }
-            });
-    }
-
-    fn render_brush_section(&mut self, ui: &mut egui::Ui) {
-        let palette = theme::active_palette(ui.ctx());
-        let size_badge = format!("{} px", self.state.style.size);
-        let label = section_header_row(ui, "STROKE", &size_badge);
-        ui.add_space(3.0);
-
-        let mut size = self.state.style.size;
-        let slider_changed = ui
-            .scope(|ui| {
-                ui.visuals_mut().widgets.inactive.bg_fill = palette.viewport;
-                ui.add(egui::Slider::new(&mut size, MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE).suffix(" px"))
-                    .labelled_by(label)
-                    .changed()
-            })
-            .inner;
-        if slider_changed {
-            self.state.set_brush_size(size);
-        }
-
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            for preset in BRUSH_PRESETS {
-                if compact_preset_pill(ui, self.state.style.size == preset, &format!("{preset}"))
-                    .clicked()
-                {
-                    self.state.set_brush_size(preset);
-                }
-            }
-        });
-
-        ui.add_space(3.0);
-        let mut filled = self.state.style.filled;
-        ui.add_enabled_ui(
-            matches!(self.state.tool, Tool::Rect | Tool::Ellipse),
-            |ui| {
-                if ui
-                    .checkbox(&mut filled, mono("Filled shape", 11.5, palette.text))
-                    .changed()
-                {
-                    self.state.set_filled(filled);
-                }
-            },
-        );
-    }
-
-    fn render_palette_section(&mut self, ui: &mut egui::Ui) {
-        let palette = theme::active_palette(ui.ctx());
-        let hex = format_hex_rgb(self.state.primary_color);
-        section_header_row(ui, "COLORS", &hex);
-        ui.add_space(4.0);
-
-        ui.horizontal(|ui| {
-            let (stack_rect, stack_resp) =
-                ui.allocate_exact_size(egui::vec2(34.0, 32.0), egui::Sense::click());
-            let bg_rect = egui::Rect::from_min_size(
-                egui::pos2(stack_rect.max.x - 20.0, stack_rect.max.y - 20.0),
-                egui::vec2(20.0, 20.0),
-            );
-            let fg_rect = egui::Rect::from_min_size(stack_rect.min, egui::vec2(20.0, 20.0));
-            let radius = egui::CornerRadius::same(palette.radius_frame.min(2));
-
-            ui.painter()
-                .rect_filled(bg_rect, radius, to_color32(self.state.secondary_color));
-            ui.painter().rect_stroke(
-                bg_rect,
-                radius,
-                palette.hairline_stroke(),
-                egui::StrokeKind::Inside,
-            );
-            ui.painter()
-                .rect_filled(fg_rect, radius, to_color32(self.state.primary_color));
-            ui.painter().rect_stroke(
-                fg_rect,
-                radius,
-                egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.accent_coral),
-                egui::StrokeKind::Inside,
-            );
-            if stack_resp
-                .on_hover_text("Click to swap FG / BG colors")
-                .clicked()
-            {
-                self.state.swap_colors();
-            }
-
-            let mut fg = to_color32(self.state.primary_color);
-            if ui.color_edit_button_srgba(&mut fg).changed() {
-                self.state.set_primary_color(from_color32(fg));
-            }
-
-            if compact_icon_action_button(
-                ui,
-                ActionGlyph::Swap,
-                true,
-                "Swap",
-                "Swap primary & secondary colors",
-            )
-            .clicked()
-            {
-                self.state.swap_colors();
-            }
-        });
-
-        ui.add_space(4.0);
-        egui::Grid::new("palette_16")
-            .num_columns(8)
-            .min_col_width(18.0)
-            .spacing([2.0, 2.0])
-            .show(ui, |ui| {
-                for (idx, color) in PALETTE_16.iter().copied().enumerate() {
-                    let (rect, resp) =
-                        ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
-                    let border = if color == self.state.primary_color {
-                        egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.accent_coral)
-                    } else if color == self.state.secondary_color {
-                        egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.accent_lavender)
-                    } else if resp.hovered() {
-                        egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.text)
-                    } else {
-                        palette.subtle_stroke()
-                    };
-                    let swatch_radius = palette.radius_frame.min(2);
-                    ui.painter()
-                        .rect_filled(rect, swatch_radius, to_color32(color));
-                    ui.painter()
-                        .rect_stroke(rect, swatch_radius, border, egui::StrokeKind::Inside);
-                    if resp.clicked_by(egui::PointerButton::Primary) {
-                        self.state.set_primary_color(color);
-                    } else if resp.clicked_by(egui::PointerButton::Secondary) {
-                        self.state.set_secondary_color(color);
-                    }
-                    if idx % 8 == 7 {
                         ui.end_row();
                     }
                 }

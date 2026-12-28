@@ -70,31 +70,34 @@ fn stroke_section_header_and_slider_rail_contrast() {
     let mut app = PaintApp::new();
     let shapes = render_shapes(&mut app);
 
-    let has_stroke = shapes
+    let has_pencil_header = shapes
         .iter()
-        .any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == "STROKE"));
+        .any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == "02 // PENCIL"));
     let has_brush = shapes
         .iter()
         .any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == "BRUSH"));
-    assert!(has_stroke, "sidebar should label the size section STROKE");
+    assert!(
+        has_pencil_header,
+        "sidebar should label the contextual Pencil options section 02 // PENCIL"
+    );
     assert!(
         !has_brush,
         "sidebar should not label the size section BRUSH"
     );
 
     let palette = theme::ThemePalette::dawn_signalis();
-    let has_viewport_rail = shapes.iter().any(|shape| match shape {
+    let has_viewport_pip_rail = shapes.iter().any(|shape| match shape {
         egui::Shape::Rect(r) => {
             r.rect.max.x <= 176.0
-                && r.rect.width() >= 40.0
-                && r.rect.height() <= 14.0
+                && r.rect.width() >= 100.0
+                && r.rect.height() <= 16.0
                 && r.fill == palette.viewport
         }
         _ => false,
     });
     assert!(
-        has_viewport_rail,
-        "stroke slider rail should use viewport fill for contrast against panel"
+        has_viewport_pip_rail,
+        "brush pip gauge rail should use viewport fill for contrast against panel"
     );
     let has_violet_numeric_border = shapes.iter().any(|shape| match shape {
         egui::Shape::Rect(r) => {
