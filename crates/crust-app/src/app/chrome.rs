@@ -107,20 +107,31 @@ pub(super) fn focus_scroll_pad(ctx: &egui::Context) -> i8 {
     }
 }
 
-/// Wraps scrollable contents with focus-ring margin when `strong_focus_and_reduced_flash` is on.
+/// Wraps scrollable contents in a stable `egui::Frame` whose margin expands when
+/// `strong_focus_and_reduced_flash` is on so widget IDs remain invariant across live toggles.
 pub(super) fn with_focus_scroll_clearance<R>(
     ui: &mut egui::Ui,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> R {
     let pad = focus_scroll_pad(ui.ctx());
-    if pad > 0 {
-        egui::Frame::new()
-            .inner_margin(egui::Margin::same(pad))
-            .show(ui, add_contents)
-            .inner
-    } else {
-        add_contents(ui)
+    egui::Frame::new()
+        .inner_margin(if pad > 0 {
+            egui::Margin::same(pad)
+        } else {
+            egui::Margin::ZERO
+        })
+        .show(ui, add_contents)
+        .inner
+}
+
+/// Paints a static `2.0`-pt outer focus ring on `resp` when it holds keyboard focus.
+pub(super) fn decorate_focus_ring(ui: &egui::Ui, resp: egui::Response) -> egui::Response {
+    if resp.has_focus() {
+        let palette = theme::active_palette(ui.ctx());
+        let a11y = theme::active_a11y(ui.ctx());
+        theme::paint_focus_ring(ui.painter(), resp.rect, palette, a11y);
     }
+    resp
 }
 
 /// Adds `edit` and paints a static `2.0`-pt outer focus ring when it holds keyboard focus.
@@ -129,12 +140,7 @@ pub(super) fn add_focus_ring_text_edit(
     edit: egui::TextEdit<'_>,
 ) -> egui::Response {
     let resp = ui.add(edit);
-    if resp.has_focus() {
-        let palette = theme::active_palette(ui.ctx());
-        let a11y = theme::active_a11y(ui.ctx());
-        theme::paint_focus_ring(ui.painter(), resp.rect, palette, a11y);
-    }
-    resp
+    decorate_focus_ring(ui, resp)
 }
 
 /// Scrolls `resp` (expanded by `FOCUS_SCROLL_CLEARANCE` so outer focus rings remain unclipped)

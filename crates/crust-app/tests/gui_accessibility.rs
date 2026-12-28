@@ -76,6 +76,70 @@ fn settings_accessibility_mode_previews_live_switches_polarity_and_cancels() {
 }
 
 #[test]
+fn checkbox_space_activation_preserves_keyboard_focus_across_live_preview() {
+    use eframe::egui::Key;
+
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.get_by_label("Edit").click();
+    harness.run();
+    harness.get_by_label("Settings... (Ctrl+,)").click();
+    harness.run();
+    harness.get_by_label("Accessibility").click();
+    harness.run();
+    harness.run_steps(2);
+
+    // Master checkbox: focus, activate with Space, advance preview frame, confirm focus stays.
+    let master_label = "Accessible UI mode (WCAG AAA high contrast)";
+    harness.get_by_label(master_label).focus();
+    harness.run();
+    assert!(harness.get_by_label(master_label).is_focused());
+    harness.key_press(Key::Space);
+    harness.run();
+    harness.run_steps(2);
+    assert_eq!(
+        harness
+            .get_by_label(master_label)
+            .accesskit_node()
+            .toggled(),
+        Some(Toggled::True)
+    );
+    assert!(
+        harness.get_by_label(master_label).is_focused(),
+        "master accessibility checkbox lost keyboard focus after Space live-preview toggle"
+    );
+
+    // Turn master back off with Space so the standalone checkbox is interactive again.
+    harness.key_press(Key::Space);
+    harness.run();
+    harness.run_steps(2);
+    assert_eq!(
+        harness
+            .get_by_label(master_label)
+            .accesskit_node()
+            .toggled(),
+        Some(Toggled::False)
+    );
+    assert!(harness.get_by_label(master_label).is_focused());
+
+    // Standalone strong-focus checkbox: focus, activate with Space, advance preview frame.
+    let focus_label = "Static 2px focus rings & reduced flash overlays";
+    harness.get_by_label(focus_label).focus();
+    harness.run();
+    assert!(harness.get_by_label(focus_label).is_focused());
+    harness.key_press(Key::Space);
+    harness.run();
+    harness.run_steps(2);
+    assert_eq!(
+        harness.get_by_label(focus_label).accesskit_node().toggled(),
+        Some(Toggled::True)
+    );
+    assert!(
+        harness.get_by_label(focus_label).is_focused(),
+        "standalone strong-focus checkbox lost keyboard focus after Space live-preview toggle"
+    );
+}
+
+#[test]
 fn palette_accesskit_names_status_redundancy_and_save_persistence() {
     let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
 

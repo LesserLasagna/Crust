@@ -85,14 +85,6 @@ enum ModalOutcome {
     Cancel,
 }
 
-fn focus_btn(ui: &egui::Ui, resp: egui::Response, palette: theme::ThemePalette) -> egui::Response {
-    if resp.has_focus() {
-        let a11y = theme::active_a11y(ui.ctx());
-        theme::paint_focus_ring(ui.painter(), resp.rect, palette, a11y);
-    }
-    resp
-}
-
 fn forge_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let palette = theme::active_palette(ui.ctx());
     let btn = egui::Button::new(egui::RichText::new(label).color(palette.text_inverse))
@@ -103,7 +95,7 @@ fn forge_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         ))
         .corner_radius(palette.radius_frame);
     let resp = ui.add(btn);
-    focus_btn(ui, resp, palette)
+    chrome::decorate_focus_ring(ui, resp)
 }
 
 fn forge_secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -112,7 +104,7 @@ fn forge_secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         .stroke(palette.hairline_stroke())
         .corner_radius(palette.radius_frame);
     let resp = ui.add(btn);
-    focus_btn(ui, resp, palette)
+    chrome::decorate_focus_ring(ui, resp)
 }
 
 /// Validates canvas dimensions against the active renderer's `max_texture_side`
@@ -1002,15 +994,9 @@ impl PaintApp {
             bg: egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.text),
             fg: egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.viewport),
             bg_dashed: false,
-            dash_len: 4.0,
         };
-        let tl = egui::pos2(min_x, min_y);
-        let tr = egui::pos2(max_x, min_y);
-        let br = egui::pos2(max_x, max_y);
-        let bl = egui::pos2(min_x, max_y);
-        for (start, end) in [(tl, tr), (tr, br), (bl, br), (tl, bl)] {
-            resize_handles::paint_clipped_outline_edge(painter, start, end, visible, style);
-        }
+        let outline = egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y));
+        resize_handles::paint_clipped_outline_rect(painter, outline, visible, style);
     }
 
     fn ui_resize_canvas_modal_body(&mut self, ui: &mut egui::Ui, just_opened: bool) {

@@ -14,8 +14,8 @@ pub(super) const RESIZE_HANDLE_HIT_SIZE: f32 = 11.0;
 /// Right and bottom margin reserved in the viewport `ScrollArea` so handles are never clipped.
 pub(super) const SCROLL_HANDLE_MARGIN: f32 = RESIZE_HANDLE_HIT_SIZE + 4.0;
 
-/// Dash length and gap length in logical pixels for the resize preview outline.
-const PREVIEW_DASH_LENGTH: f32 = 4.0;
+/// Dash length and gap length in logical pixels for clipped selection and resize-preview outlines.
+const OUTLINE_DASH_LENGTH: f32 = 4.0;
 
 /// Ordered list of interactive resize handles drawn outside the canvas border.
 pub(super) const ALL_HANDLES: [ResizeHandle; 3] = [
@@ -83,7 +83,7 @@ fn handle_id(ui: &egui::Ui, handle: ResizeHandle) -> egui::Id {
     ui.scope_id().with(("crust_resize_handle", tag))
 }
 
-/// Stroke styling for [`paint_clipped_outline_edge`].
+/// Stroke styling for [`paint_clipped_outline_rect`].
 #[derive(Clone, Copy)]
 pub(super) struct ClippedOutlineStyle {
     /// Background/backdrop stroke drawn beneath `fg`.
@@ -92,13 +92,11 @@ pub(super) struct ClippedOutlineStyle {
     pub(super) fg: egui::Stroke,
     /// When `true`, `bg` is drawn dashed in phase with `fg`; otherwise solid.
     pub(super) bg_dashed: bool,
-    /// Dash and gap length in logical pixels.
-    pub(super) dash_len: f32,
 }
 
 /// Paints an axis-aligned clipped dual-tone outline edge inside `visible`, preserving dash phase
 /// across clip boundaries so offscreen geometry is never allocated.
-pub(super) fn paint_clipped_outline_edge(
+fn paint_clipped_outline_edge(
     painter: &egui::Painter,
     start: egui::Pos2,
     end: egui::Pos2,
@@ -137,7 +135,7 @@ pub(super) fn paint_clipped_outline_edge(
     if a >= b {
         return;
     }
-    let period = style.dash_len * 2.0;
+    let period = OUTLINE_DASH_LENGTH * 2.0;
     let dash_start = if a > span_min {
         a - (a - span_min).rem_euclid(period)
     } else {
@@ -154,8 +152,8 @@ pub(super) fn paint_clipped_outline_edge(
         painter.add(egui::Shape::dashed_line(
             &[make(dash_start), make(b)],
             style.bg,
-            style.dash_len,
-            style.dash_len,
+            OUTLINE_DASH_LENGTH,
+            OUTLINE_DASH_LENGTH,
         ));
     } else {
         painter.line_segment([make(a), make(b)], style.bg);
@@ -163,9 +161,25 @@ pub(super) fn paint_clipped_outline_edge(
     painter.add(egui::Shape::dashed_line(
         &[make(dash_start), make(b)],
         style.fg,
-        style.dash_len,
-        style.dash_len,
+        OUTLINE_DASH_LENGTH,
+        OUTLINE_DASH_LENGTH,
     ));
+}
+
+/// Paints all four edges of `rect` clipped to `visible` using `style`.
+pub(super) fn paint_clipped_outline_rect(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    visible: egui::Rect,
+    style: ClippedOutlineStyle,
+) {
+    let tl = rect.left_top();
+    let tr = rect.right_top();
+    let br = rect.right_bottom();
+    let bl = rect.left_bottom();
+    for (start, end) in [(tl, tr), (tr, br), (bl, br), (tl, bl)] {
+        paint_clipped_outline_edge(painter, start, end, visible, style);
+    }
 }
 
 /// Paints the dashed `SPARK` preview outline for an active resize drag on an unclipped painter
@@ -189,16 +203,9 @@ pub(super) fn paint_preview_outline(
         bg: egui::Stroke::new(theme::HAIRLINE_WIDTH + 1.0, palette.text_inverse),
         fg: egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.spark),
         bg_dashed: true,
-        dash_len: PREVIEW_DASH_LENGTH,
     };
     let visible = painter.clip_rect().expand(style.bg.width);
-    let tl = target.left_top();
-    let tr = target.right_top();
-    let br = target.right_bottom();
-    let bl = target.left_bottom();
-    for (start, end) in [(tl, tr), (tr, br), (bl, br), (tl, bl)] {
-        paint_clipped_outline_edge(painter, start, end, visible, style);
-    }
+    paint_clipped_outline_rect(painter, target, visible, style);
 }
 
 /// Converts an active pointer drag event's position to canvas pixel coordinates.

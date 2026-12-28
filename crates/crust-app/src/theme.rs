@@ -327,7 +327,7 @@ pub(crate) fn applied_theme(ctx: &egui::Context) -> Option<UiTheme> {
 )]
 pub(crate) fn chrome_font_id(ctx: &egui::Context, base_size: f32) -> egui::FontId {
     if active_a11y(ctx).readable_sans {
-        egui::FontId::proportional(base_size.max(READABLE_SANS_MIN_PT))
+        proportional_font_id(ctx, base_size)
     } else {
         egui::FontId::monospace(base_size)
     }
