@@ -164,26 +164,11 @@ pub(crate) struct ActiveSelection {
     pub(crate) floating: Option<FloatingSelection>,
 }
 
-/// Deferred document action waiting on unsaved-changes confirmation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) enum PendingAction {
-    /// Open the New Canvas modal.
-    NewCanvas,
-    /// Open a PNG file via the path prompt (desktop) or browser file picker (`wasm32`).
-    OpenPath,
-    /// Open a drag-and-dropped PNG image buffer.
-    OpenDropped,
-    /// Close the application window.
-    #[cfg_attr(
-        all(target_arch = "wasm32", not(test)),
-        expect(dead_code, reason = "window quit is desktop-only")
-    )]
-    Quit,
-}
+pub(crate) use persistence::{ExitAction, PendingAction};
 
 #[expect(
     clippy::redundant_pub_crate,
@@ -513,8 +498,12 @@ pub(crate) struct PaintAppState {
     max_texture_side: Option<u32>,
     /// Whether the GPU canvas texture needs re-upload.
     pub(crate) texture_dirty: bool,
-    /// Set to `true` when the user triggers Quit.
-    pub(crate) should_quit: bool,
+    /// Pending window exit or update relaunch action.
+    pub(crate) exit_action: ExitAction,
+    /// Executable path to relaunch when [`PendingAction::RestartForUpdate`] executes.
+    pub(crate) pending_update_exe: Option<std::path::PathBuf>,
+    /// Set to `true` when `wasm32` should reload the browser page for a web update.
+    pub(crate) should_reload_web: bool,
     /// Whether `Shift` is held, constraining `Line`, `Rect`, and `Ellipse` drags.
     pub(crate) constrain_shapes: bool,
     /// Open Text tool entry awaiting commit or cancel, if any.
@@ -595,7 +584,9 @@ impl PaintAppState {
             system_clipboard: Box::new(NoopClipboard),
             max_texture_side: None,
             texture_dirty: true,
-            should_quit: false,
+            exit_action: ExitAction::None,
+            pending_update_exe: None,
+            should_reload_web: false,
             constrain_shapes: false,
             text_entry: None,
             next_text_entry_id: 1,
@@ -1395,32 +1386,6 @@ impl PaintAppState {
             self.pending_dropped_file = None;
         }
         self.modal = ActiveModal::None;
-    }
-
-    /// Opens the `Help -> About Crust` modal dialog when no document modal is active.
-    pub(crate) fn open_about_modal(&mut self) {
-        if self.modal != ActiveModal::None
-            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
-        {
-            return;
-        }
-        self.drag = None;
-        self.modal = ActiveModal::About;
-    }
-
-    /// Opens the `Help -> Check for Updates...` modal dialog when no document modal is active.
-    pub(crate) fn open_check_updates_modal(&mut self) {
-        if self.modal != ActiveModal::None
-            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
-        {
-            return;
-        }
-        self.drag = None;
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.update_check = UpdateCheckState::WebManaged;
-        }
-        self.modal = ActiveModal::CheckUpdates;
     }
 
     /// Dispatches a keyboard shortcut command.

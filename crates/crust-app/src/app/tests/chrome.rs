@@ -1367,3 +1367,29 @@ fn edit_dropdown_scrolls_and_reaches_settings_at_290pt_height() {
         crate::state::ActiveModal::Settings(_)
     ));
 }
+
+#[test]
+fn update_restart_and_reload_guard_dirty_canvas_with_confirm_unsaved() {
+    let mut app = PaintApp::new();
+    app.state.canvas.set_pixel(0, 0, crust_core::Color::BLACK);
+    assert!(app.state.canvas.is_dirty());
+
+    app.state
+        .request_update_restart(std::path::PathBuf::from("/tmp/crust-updated"));
+    assert_eq!(
+        app.state.modal,
+        crate::state::ActiveModal::ConfirmUnsaved {
+            action: crate::state::PendingAction::RestartForUpdate,
+        }
+    );
+    app.state.confirm_unsaved_cancel();
+    assert_eq!(app.state.modal, crate::state::ActiveModal::None);
+
+    app.state.request_update_reload();
+    assert_eq!(
+        app.state.modal,
+        crate::state::ActiveModal::ConfirmUnsaved {
+            action: crate::state::PendingAction::ReloadForUpdate,
+        }
+    );
+}

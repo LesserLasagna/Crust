@@ -134,6 +134,8 @@ pub struct UserPreferences {
     pub theme: UiTheme,
     /// Opt-in remote telemetry preference (default `false`; `CRUST_TELEMETRY` env overrides).
     pub telemetry_opt_in: bool,
+    /// Opt-in automatic update checking/prompting preference (default `false`).
+    pub auto_update: bool,
 }
 
 impl Default for UserPreferences {
@@ -152,6 +154,7 @@ impl Default for UserPreferences {
             show_shortcut_hints: true,
             theme: UiTheme::default(),
             telemetry_opt_in: false,
+            auto_update: false,
         }
     }
 }
@@ -204,6 +207,9 @@ impl UserPreferences {
             },
             "privacy": {
                 "telemetry_opt_in": clean.telemetry_opt_in,
+            },
+            "updates": {
+                "auto_update": clean.auto_update,
             },
         });
         serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned())
@@ -298,6 +304,13 @@ impl UserPreferences {
             .and_then(serde_json::Value::as_bool)
         {
             prefs.telemetry_opt_in = opt_in;
+        }
+        if let Some(auto_update) = root
+            .get("updates")
+            .and_then(|u| u.get("auto_update"))
+            .and_then(serde_json::Value::as_bool)
+        {
+            prefs.auto_update = auto_update;
         }
         prefs.sanitized()
     }
@@ -689,6 +702,7 @@ mod tests {
             show_shortcut_hints: false,
             theme: UiTheme::NocturneForge,
             telemetry_opt_in: true,
+            auto_update: true,
         };
         let encoded = custom.to_json_string();
         let decoded = UserPreferences::from_json_str(&encoded);
@@ -1041,5 +1055,23 @@ mod tests {
         assert_eq!(mode(&shared), 0o775);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn auto_update_preference_defaults_false_and_round_trips() {
+        let defaults = UserPreferences::default();
+        assert!(!defaults.auto_update);
+
+        let prefs = UserPreferences {
+            auto_update: true,
+            ..UserPreferences::default()
+        };
+        let json = prefs.to_json_string();
+        assert!(json.contains("\"auto_update\": true"));
+        let parsed = UserPreferences::from_json_str(&json);
+        assert!(parsed.auto_update);
+
+        let malformed = r#"{"version": 1, "updates": {"auto_update": "yes"}}"#;
+        assert!(!UserPreferences::from_json_str(malformed).auto_update);
     }
 }

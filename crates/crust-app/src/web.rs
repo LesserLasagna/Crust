@@ -12,6 +12,68 @@ pub(crate) fn set_document_title(title: &str) {
     }
 }
 
+#[wasm_bindgen(inline_js = r#"
+export function reload_browser_page() {
+    if (typeof window !== "undefined" && window.location) {
+        window.location.reload();
+    }
+}
+export async function fetch_same_origin_version_json() {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
+    try {
+        const resp = await fetch("/version.json", {
+            cache: "no-store",
+            credentials: "same-origin",
+            mode: "same-origin",
+            redirect: "error",
+            signal: controller ? controller.signal : undefined,
+        });
+        if (!resp.ok) {
+            return "";
+        }
+        return await resp.text();
+    } catch (_) {
+        return "";
+    } finally {
+        if (timer !== null) {
+            clearTimeout(timer);
+        }
+    }
+}
+"#)]
+extern "C" {
+    fn reload_browser_page();
+    async fn fetch_same_origin_version_json() -> wasm_bindgen::JsValue;
+}
+
+/// Reloads the current browser page on `wasm32`.
+pub(crate) fn reload_page() {
+    reload_browser_page();
+}
+
+/// Fetches same-origin `/version.json` (`connect-src 'self'`) without third-party requests.
+pub(crate) fn spawn_web_version_check(
+    ctx: eframe::egui::Context,
+) -> std::sync::mpsc::Receiver<crate::updates::UpdateCheckState> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    wasm_bindgen_futures::spawn_local(async move {
+        let raw = fetch_same_origin_version_json()
+            .await
+            .as_string()
+            .unwrap_or_default();
+        let outcome = if raw.trim().is_empty() {
+            crate::updates::UpdateCheckState::WebManaged
+        } else {
+            crate::updates::parse_web_version_json(&raw)
+                .unwrap_or(crate::updates::UpdateCheckState::WebManaged)
+        };
+        let _ = sender.send(outcome);
+        ctx.request_repaint();
+    });
+    receiver
+}
+
 /// Mounts the Crust editor onto the HTML `<canvas>` identified by `canvas_id`.
 ///
 /// # Errors
