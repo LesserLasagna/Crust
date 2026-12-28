@@ -152,7 +152,6 @@ impl PaintApp {
                     egui::Sense::click(),
                 );
                 let mut canvas_rect = None;
-                let mut selection_handle_visuals = Vec::new();
                 let scroll_out = egui::ScrollArea::both().show(ui, |ui| {
                     #[expect(
                         clippy::cast_precision_loss,
@@ -212,20 +211,31 @@ impl PaintApp {
 
                     self.paint_selection_outline(&painter, rect);
                     self.paint_history_flash(&painter, rect);
-                    // Register canvas resize handles before selection handles so overlapping
-                    // selection hitboxes win drag priority while selection handles still paint
-                    // above the corner reticles in `paint_viewport_overlays`.
+                    // Register canvas resize handles inside ScrollArea; selection handles are
+                    // registered and painted after ScrollArea so visible grips beat both canvas
+                    // resize handles and overlapping floating scrollbars.
                     resize_handles::draw_and_handle_resize_handles(ui, rect, &mut self.state);
-                    selection_handle_visuals =
-                        selection_handles::handle_selection_handles(ui, rect, &mut self.state);
                     if self.texture_error.is_none() {
                         self.handle_viewport_pointer(&response, rect);
                     }
                 });
+                let handle_clip = ui.clip_rect().intersect(
+                    scroll_out
+                        .inner_rect
+                        .expand(selection_handles::HANDLE_SIZE * 0.5),
+                );
+                let selection_handle_visuals = canvas_rect.map_or_else(Vec::new, |rect| {
+                    selection_handles::handle_selection_handles(
+                        ui,
+                        rect,
+                        handle_clip,
+                        &mut self.state,
+                    )
+                });
                 paint_viewport_overlays(
                     ui,
                     viewport_rect,
-                    scroll_out.inner_rect,
+                    handle_clip,
                     canvas_rect,
                     &selection_handle_visuals,
                     palette,
@@ -243,7 +253,7 @@ impl PaintApp {
 fn paint_viewport_overlays(
     ui: &egui::Ui,
     viewport_rect: egui::Rect,
-    scroll_inner_rect: egui::Rect,
+    handle_clip: egui::Rect,
     canvas_rect: Option<egui::Rect>,
     selection_handles: &[selection_handles::SelectionHandlePaint],
     palette: theme::ThemePalette,
@@ -265,12 +275,7 @@ fn paint_viewport_overlays(
         );
     }
     if !selection_handles.is_empty() {
-        // Paint selection resize handles above canvas L-reticles while keeping them
-        // clipped to the scroll viewport margin.
-        let handle_painter = ui.painter().with_clip_rect(
-            ui.clip_rect()
-                .intersect(scroll_inner_rect.expand(selection_handles::HANDLE_SIZE * 0.5)),
-        );
+        let handle_painter = ui.painter().with_clip_rect(handle_clip);
         selection_handles::paint_selection_handles(&handle_painter, selection_handles, palette);
     }
 }

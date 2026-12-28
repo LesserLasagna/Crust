@@ -207,7 +207,7 @@ pub(super) fn quiet_menu_button(
     let trigger_bottom = ui
         .data(|d| d.get_temp::<f32>(bottom_key))
         .unwrap_or_else(|| ui.cursor().min.y + 24.0);
-    let max_popup_h = (ui.ctx().content_rect().max.y - trigger_bottom - 16.0).max(48.0);
+    let max_popup_h = (ui.ctx().content_rect().max.y - trigger_bottom - 24.0).max(48.0);
     let (resp, _) = ui
         .scope(|ui| {
             let visuals = &mut ui.style_mut().visuals;
@@ -238,6 +238,7 @@ pub(super) fn quiet_menu_button(
             egui::containers::menu::MenuButton::from_button(button)
                 .config(
                     egui::containers::menu::MenuConfig::new()
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .style(move |s: &mut egui::Style| theme::menu_style_for(active_theme, s)),
                 )
                 .ui(ui, |ui| {
@@ -305,7 +306,20 @@ fn menu_item_colors(palette: ThemePalette, enabled: bool) -> (egui::Color32, egu
     }
 }
 
-fn announce_menu_item(resp: &egui::Response, enabled: bool, checked: Option<bool>, a11y: &str) {
+fn announce_menu_item(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    enabled: bool,
+    checked: Option<bool>,
+    a11y: &str,
+) {
+    let focus_key = resp.id.with("crust_menu_was_focused");
+    let was_focused = ui.data(|d| d.get_temp::<bool>(focus_key)).unwrap_or(false);
+    let has_focus = resp.has_focus();
+    if has_focus && !was_focused {
+        resp.scroll_to_me(None);
+    }
+    ui.data_mut(|d| d.insert_temp(focus_key, has_focus));
     let effective_checked = checked.map(|was_checked| {
         if resp.clicked() {
             !was_checked
@@ -412,7 +426,7 @@ pub(super) fn menu_item_with_hint(
             hint_color,
         );
     }
-    announce_menu_item(&resp, enabled, checked, a11y_label.as_str());
+    announce_menu_item(ui, &resp, enabled, checked, a11y_label.as_str());
     resp
 }
 
@@ -492,11 +506,23 @@ fn paint_tool_tile(
     show_shortcut_hints: bool,
 ) -> egui::Response {
     let palette = theme::active_palette(ui.ctx());
-    let tile_size = if compact {
+    let bitmap = tool_bitmap(tool);
+    let icon = bitmap_logical_size(ui.painter(), &bitmap, BASE_CELL_POINTS);
+    let icon_area = egui::vec2(TOOL_ICON_AREA.x.max(icon.x), TOOL_ICON_AREA.y.max(icon.y));
+    let base_tile = if compact {
         COMPACT_TOOL_TILE_SIZE
     } else {
         TOOL_TILE_SIZE
     };
+    let hint_pad = if show_shortcut_hints { 14.0 } else { 4.0 };
+    let tile_size = egui::vec2(
+        base_tile.x.max(icon_area.x + 8.0),
+        if icon.y > TOOL_ICON_AREA.y {
+            base_tile.y.max(icon_area.y + hint_pad)
+        } else {
+            base_tile.y
+        },
+    );
     let (rect, resp, fg_color) =
         allocate_styled_tile(ui, tile_size, tile_mode_from_selected(selected));
     if selected && palette.use_corner_brackets {
@@ -511,9 +537,9 @@ fn paint_tool_tile(
     let y_offset = if show_shortcut_hints { -3.0 } else { 0.0 };
     let icon_rect = egui::Rect::from_center_size(
         egui::pos2(rect.center().x, rect.center().y + y_offset),
-        TOOL_ICON_AREA,
+        icon_area,
     );
-    paint_bitmap(ui.painter(), icon_rect, &tool_bitmap(tool), fg_color);
+    paint_bitmap(ui.painter(), icon_rect, &bitmap, fg_color);
 
     if show_shortcut_hints {
         ui.painter().text(

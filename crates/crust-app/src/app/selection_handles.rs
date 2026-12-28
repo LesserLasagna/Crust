@@ -136,6 +136,7 @@ fn handle_id(ui: &egui::Ui, handle: SelectionResizeHandle) -> egui::Id {
 pub(super) fn handle_selection_handles(
     ui: &egui::Ui,
     canvas_rect: egui::Rect,
+    visible_clip: egui::Rect,
     state: &mut PaintAppState,
 ) -> Vec<SelectionHandlePaint> {
     if state.selection.is_none()
@@ -153,13 +154,21 @@ pub(super) fn handle_selection_handles(
 
     for handle in ALL_SELECTION_HANDLES {
         let center = handle_center(canvas_rect, outline, state.zoom, handle);
-        let hit_rect = handle_hit_rect(canvas_rect, outline, state.zoom, handle);
+        let hit_rect =
+            handle_hit_rect(canvas_rect, outline, state.zoom, handle).intersect(visible_clip);
         let visual_rect =
             egui::Rect::from_center_size(center, egui::vec2(HANDLE_SIZE, HANDLE_SIZE));
+        if !visible_clip.intersects(visual_rect) {
+            continue;
+        }
         let mut hovered_or_active = false;
 
-        if !modal_open {
-            let response = ui.interact(hit_rect, handle_id(ui, handle), egui::Sense::drag());
+        if !modal_open && hit_rect.is_positive() {
+            let response = ui.interact(
+                hit_rect,
+                handle_id(ui, handle),
+                egui::Sense::click_and_drag(),
+            );
             if response.drag_started_by(egui::PointerButton::Primary) {
                 state.begin_selection_resize(handle);
             }

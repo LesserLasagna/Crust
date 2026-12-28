@@ -653,6 +653,7 @@ fn modal_brackets_wait_for_visible_pass_and_canvas_brackets_stay_unclipped() {
     assert_eq!(visible_arms, 8);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn startup_theme_loads_default_when_missing_and_honors_saved_nocturne_prefs() {
     let base =

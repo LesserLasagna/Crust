@@ -556,10 +556,8 @@ fn headless_render_active_selection_and_shortcuts() {
 fn headless_forge_theme_is_applied() {
     let ds = crate::theme::ThemePalette::dawn_signalis();
     let ctx = egui::Context::default();
-    let missing =
-        std::env::temp_dir().join(format!("crust-missing-prefs-{}.json", std::process::id()));
     let mut app =
-        PaintApp::from_loaded_preferences(&ctx, crate::preferences::load_from_path(&missing));
+        PaintApp::from_loaded_preferences(&ctx, crate::preferences::UserPreferences::default());
     assert_eq!(
         crate::theme::applied_theme(&ctx),
         Some(crate::preferences::UiTheme::DawnSignalis)
@@ -1494,5 +1492,6 @@ fn clicking_texture_error_notice_leaves_hidden_canvas_untouched() {
 
 #[path = "tests/chrome.rs"]
 mod chrome;
+mod chrome_round4;
 #[path = "tests/place.rs"]
 mod place;
