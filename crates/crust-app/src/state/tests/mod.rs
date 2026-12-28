@@ -18,9 +18,9 @@ mod web_clipboard;
 mod web_io;
 
 use super::{
-    ActiveModal, DEFAULT_CANVAS_HEIGHT, DEFAULT_CANVAS_WIDTH, DEFAULT_ZOOM, MAX_BRUSH_SIZE,
-    MAX_ZOOM, MIN_BRUSH_SIZE, MIN_ZOOM, PaintAppState, PendingAction, PointerButton,
-    ShortcutCommand, ZOOM_PRESETS, tool_label,
+    ActiveModal, DEFAULT_CANVAS_HEIGHT, DEFAULT_CANVAS_WIDTH, DEFAULT_ZOOM, ExitAction,
+    MAX_BRUSH_SIZE, MAX_ZOOM, MIN_BRUSH_SIZE, MIN_ZOOM, PaintAppState, PendingAction,
+    PointerButton, ShortcutCommand, ZOOM_PRESETS, tool_label,
 };
 
 fn small_state(w: u32, h: u32) -> PaintAppState {
@@ -52,7 +52,7 @@ fn defaults_and_initialization() {
     assert!((state.zoom - DEFAULT_ZOOM).abs() < f32::EPSILON);
     assert_eq!(state.modal, ActiveModal::None);
     assert!(state.texture_dirty);
-    assert!(!state.should_quit);
+    assert_eq!(state.exit_action, ExitAction::None);
 }
 
 #[test]
@@ -694,7 +694,9 @@ fn trigger_pending_request(state: &mut PaintAppState, action: PendingAction) {
             state.request_open_dropped_png("dropped.png".to_owned(), png);
         }
         PendingAction::Quit => state.request_quit(),
-        PendingAction::RestartForUpdate => state.request_update_restart(),
+        PendingAction::RestartForUpdate => {
+            state.request_update_restart(PathBuf::from("/tmp/crust-updated"));
+        }
         PendingAction::ReloadForUpdate => state.request_update_reload(),
     }
 }
@@ -703,25 +705,27 @@ fn assert_pending_action_executed(state: &PaintAppState, action: PendingAction) 
     match action {
         PendingAction::NewCanvas => {
             assert!(matches!(state.modal, ActiveModal::NewCanvas { .. }));
-            assert!(!state.should_quit);
+            assert_eq!(state.exit_action, ExitAction::None);
         }
         PendingAction::OpenPath => {
             assert!(matches!(state.modal, ActiveModal::OpenPath { .. }));
-            assert!(!state.should_quit);
+            assert_eq!(state.exit_action, ExitAction::None);
         }
         PendingAction::OpenDropped => {
             assert_eq!(state.modal, ActiveModal::None);
-            assert!(!state.should_quit);
+            assert_eq!(state.exit_action, ExitAction::None);
             assert!(!state.canvas.is_dirty());
         }
         PendingAction::Quit => {
             assert_eq!(state.modal, ActiveModal::None);
-            assert!(state.should_quit);
+            assert_eq!(state.exit_action, ExitAction::Quit);
         }
         PendingAction::RestartForUpdate => {
             assert_eq!(state.modal, ActiveModal::None);
-            assert!(state.should_quit);
-            assert!(state.should_relaunch);
+            assert_eq!(
+                state.exit_action,
+                ExitAction::Restart(PathBuf::from("/tmp/crust-updated"))
+            );
         }
         PendingAction::ReloadForUpdate => {
             assert_eq!(state.modal, ActiveModal::None);
@@ -778,7 +782,7 @@ fn dirty_canvas_confirm_unsaved_cancel_preserves_edits_and_cancels_drag() {
         assert_eq!(state.modal, ActiveModal::None);
         assert_eq!(state.pending_after_save, None);
         assert!(state.canvas.is_dirty());
-        assert!(!state.should_quit);
+        assert_eq!(state.exit_action, ExitAction::None);
     }
 
     // Escape (CancelOrCloseModal) cancels ConfirmUnsaved and suppresses other shortcuts
@@ -862,7 +866,7 @@ fn confirm_unsaved_save_with_active_path_writes_png_and_continues() {
         }
     );
     assert!(bad_state.canvas.is_dirty());
-    assert!(!bad_state.should_quit);
+    assert_eq!(bad_state.exit_action, ExitAction::None);
     assert!(!bad_state.status_message.is_empty());
 }
 
@@ -924,7 +928,7 @@ fn cancel_save_as_and_direct_modal_openers_clear_pending_after_save() {
     state.close_modal();
     assert_eq!(state.modal, ActiveModal::None);
     assert_eq!(state.pending_after_save, None);
-    assert!(!state.should_quit);
+    assert_eq!(state.exit_action, ExitAction::None);
     assert!(state.canvas.is_dirty());
 
     // Direct modal openers clear any stale pending_after_save
@@ -1026,5 +1030,62 @@ fn help_modals_preserve_text_draft_and_document_dialogs() {
     assert_eq!(
         state.text_entry.as_ref().map(|entry| entry.text.as_str()),
         Some("draft")
+    );
+}
+
+#[test]
+fn update_confirm_unsaved_guards_and_preserves_unplaced_text_entry() {
+    // Clean canvas with non-empty unplaced text draft prompts ConfirmUnsaved on RestartForUpdate
+    // and preserves the draft if cancelled, clearing it only when discarded.
+    let mut state = small_state(16, 16);
+    assert!(!state.canvas.is_dirty());
+    state.set_tool(Tool::Text);
+    state.begin_stroke(Point::new(2, 2), PointerButton::Primary);
+    state.set_text_entry_text("draft");
+
+    state.request_update_restart(PathBuf::from("/tmp/crust-next"));
+    assert_eq!(
+        state.modal,
+        ActiveModal::ConfirmUnsaved {
+            action: PendingAction::RestartForUpdate
+        }
+    );
+    assert_eq!(
+        state.text_entry.as_ref().map(|entry| entry.text.as_str()),
+        Some("draft")
+    );
+    assert_eq!(state.exit_action, ExitAction::None);
+
+    state.confirm_unsaved_cancel();
+    assert_eq!(state.modal, ActiveModal::None);
+    assert_eq!(state.exit_action, ExitAction::None);
+    assert_eq!(state.pending_update_exe, None);
+    assert_eq!(
+        state.text_entry.as_ref().map(|entry| entry.text.as_str()),
+        Some("draft")
+    );
+
+    // ReloadForUpdate on clean canvas with unplaced text also guards and preserves on cancel.
+    state.request_update_reload();
+    assert_eq!(
+        state.modal,
+        ActiveModal::ConfirmUnsaved {
+            action: PendingAction::ReloadForUpdate
+        }
+    );
+    state.confirm_unsaved_cancel();
+    assert!(!state.should_reload_web);
+    assert_eq!(
+        state.text_entry.as_ref().map(|entry| entry.text.as_str()),
+        Some("draft")
+    );
+
+    // Discarding proceeds and clears the open text draft.
+    state.request_update_restart(PathBuf::from("/tmp/crust-next"));
+    state.confirm_unsaved_discard();
+    assert!(state.text_entry.is_none());
+    assert_eq!(
+        state.exit_action,
+        ExitAction::Restart(PathBuf::from("/tmp/crust-next"))
     );
 }

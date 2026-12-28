@@ -2,7 +2,7 @@ use crust_core::{Color, Point, Tool};
 use eframe::egui;
 
 use super::{OpenModalKind, PaintApp, from_color32, to_color32};
-use crate::state::{ActiveModal, PendingAction, PointerButton};
+use crate::state::{ActiveModal, ExitAction, PendingAction, PointerButton};
 
 fn key_press(key: egui::Key, ctrl: bool, shift: bool) -> egui::RawInput {
     let modifiers = egui::Modifiers {
@@ -211,7 +211,7 @@ fn headless_render_frames_modals_and_shortcuts() {
     app.state
         .begin_stroke(Point::new(2, 2), PointerButton::Primary);
     app.state.end_stroke();
-    app.state.should_quit = true;
+    app.state.exit_action = ExitAction::Quit;
     run_frame(&ctx, &mut app, egui::RawInput::default());
     assert!(!app.state.texture_dirty);
 
@@ -617,7 +617,7 @@ fn headless_viewport_close_interception_and_confirm_unsaved() {
     let clean_ctx = egui::Context::default();
     let mut clean_app = PaintApp::new();
     let clean_cmds = run_frame_commands(&clean_ctx, &mut clean_app, close_request_input());
-    assert!(clean_app.state.should_quit);
+    assert_eq!(clean_app.state.exit_action, ExitAction::Quit);
     assert_eq!(clean_app.state.modal, ActiveModal::None);
     assert!(clean_cmds.contains(&egui::ViewportCommand::Close));
     assert!(!clean_cmds.contains(&egui::ViewportCommand::CancelClose));
@@ -633,7 +633,7 @@ fn headless_viewport_close_interception_and_confirm_unsaved() {
     let dirty_cmds = run_frame_commands(&ctx, &mut app, close_request_input());
     assert!(dirty_cmds.contains(&egui::ViewportCommand::CancelClose));
     assert!(!dirty_cmds.contains(&egui::ViewportCommand::Close));
-    assert!(!app.state.should_quit);
+    assert_eq!(app.state.exit_action, ExitAction::None);
     assert_eq!(
         app.state.modal,
         ActiveModal::ConfirmUnsaved {
@@ -646,7 +646,7 @@ fn headless_viewport_close_interception_and_confirm_unsaved() {
     run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
     assert_eq!(app.state.modal, ActiveModal::None);
     assert_eq!(app.last_modal_kind, OpenModalKind::None);
-    assert!(!app.state.should_quit);
+    assert_eq!(app.state.exit_action, ExitAction::None);
 
     // Ctrl+N on dirty untitled canvas -> ConfirmUnsaved -> Enter -> SaveAsPath tracks variant
     run_frame(&ctx, &mut app, key_press(egui::Key::N, true, false));
@@ -1018,6 +1018,7 @@ fn headless_check_updates_modal_renders_and_closes_cleanly() {
         UpdateCheckState::UpdateAvailable {
             current: "0.1.0".to_owned(),
             latest: "0.2.0".to_owned(),
+            tag_name: "v0.2.0".to_owned(),
             release_name: "Crust 0.2.0".to_owned(),
             release_url: crate::updates::RELEASES_URL.to_owned(),
             notes_excerpt: Some("- Added Help menu".to_owned()),

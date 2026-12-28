@@ -1374,7 +1374,8 @@ fn update_restart_and_reload_guard_dirty_canvas_with_confirm_unsaved() {
     app.state.canvas.set_pixel(0, 0, crust_core::Color::BLACK);
     assert!(app.state.canvas.is_dirty());
 
-    app.state.request_update_restart();
+    app.state
+        .request_update_restart(std::path::PathBuf::from("/tmp/crust-updated"));
     assert_eq!(
         app.state.modal,
         crate::state::ActiveModal::ConfirmUnsaved {
@@ -1391,4 +1392,46 @@ fn update_restart_and_reload_guard_dirty_canvas_with_confirm_unsaved() {
             action: crate::state::PendingAction::ReloadForUpdate,
         }
     );
+}
+
+#[test]
+fn failed_update_relaunch_keeps_window_open_and_surfaces_error() {
+    let ctx = egui::Context::default();
+    let mut app = PaintApp::new();
+    app.state.exit_action = crate::state::ExitAction::Restart(std::path::PathBuf::from(
+        "/nonexistent/crust-updated-binary-for-test",
+    ));
+
+    let cmds = crate::app::tests::run_frame_commands(&ctx, &mut app, egui::RawInput::default());
+    assert_eq!(app.state.exit_action, crate::state::ExitAction::None);
+    assert!(!cmds.contains(&egui::ViewportCommand::Close));
+    assert!(
+        app.state.status_message.contains("Restart failed:"),
+        "expected restart error in status_message, got: {}",
+        app.state.status_message
+    );
+}
+
+#[test]
+fn auto_update_preference_controls_startup_check() {
+    let ctx = egui::Context::default();
+    let disabled = PaintApp::from_loaded_preferences(
+        &ctx,
+        crate::preferences::UserPreferences {
+            auto_update: false,
+            ..crate::preferences::UserPreferences::default()
+        },
+    );
+    assert!(disabled.update_rx.is_none());
+    assert_eq!(disabled.state.modal, crate::state::ActiveModal::None);
+
+    let enabled = PaintApp::from_loaded_preferences(
+        &ctx,
+        crate::preferences::UserPreferences {
+            auto_update: true,
+            ..crate::preferences::UserPreferences::default()
+        },
+    );
+    assert!(enabled.update_rx.is_some());
+    assert_eq!(enabled.state.modal, crate::state::ActiveModal::None);
 }

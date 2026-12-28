@@ -1,8 +1,5 @@
 //! Help menu and `About Crust` / `Check for Updates...` modal rendering for [`PaintApp`].
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::mpsc::TryRecvError;
-
 use eframe::egui;
 
 use super::chrome::{menu_item_with_hint, mono, quiet_menu_button};
@@ -23,9 +20,9 @@ impl PaintApp {
                 self.trigger_update_check(&ctx);
                 ui.close();
             }
-            let mut auto_update = self.state.preferences.auto_update;
-            if ui.checkbox(&mut auto_update, "Auto-Update").changed() {
-                self.state.set_auto_update(auto_update);
+            let auto_update = self.state.preferences.auto_update;
+            if menu_item_with_hint(ui, "Auto-Update", "", true, Some(auto_update)).clicked() {
+                self.state.set_auto_update(!auto_update);
             }
             ui.separator();
             if menu_item_with_hint(ui, "Wiki / Documentation", "", true, None).clicked() {
@@ -36,80 +33,71 @@ impl PaintApp {
     }
 
     const fn is_update_check_in_flight(&self) -> bool {
+        self.update_rx.is_some()
+    }
+
+    /// Spawns a non-blocking update check without opening the modal (used at startup when `Auto-Update` is enabled).
+    pub(super) fn spawn_background_update_check(&mut self, ctx: &egui::Context) {
+        if self.update_rx.is_some() {
+            return;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.update_rx.is_some()
+            self.update_rx = Some(updates::spawn_update_check(ctx.clone()));
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.web_update_rx.is_some()
+            self.update_rx = Some(crate::web::spawn_web_version_check(ctx.clone()));
         }
     }
 
     /// Starts an explicit on-demand update check (GitHub Releases on desktop, same-origin `/version.json` on `wasm32`).
     pub(super) fn trigger_update_check(&mut self, ctx: &egui::Context) {
         self.state.open_check_updates_modal();
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.update_rx.is_none() {
-            self.update_rx = Some(updates::spawn_update_check(ctx.clone()));
-        }
-        #[cfg(target_arch = "wasm32")]
-        if self.web_update_rx.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.web_update_rx = Some(rx);
-            crate::web::spawn_web_version_check(ctx.clone(), tx);
-        }
+        self.spawn_background_update_check(ctx);
     }
 
-    /// Polls any in-flight desktop update check and self-update installation without blocking UI rendering.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Polls any in-flight update check and desktop self-update installation without blocking UI rendering.
     pub(super) fn pump_update_check(&mut self) {
         if let Some(rx) = &self.update_rx {
             match rx.try_recv() {
                 Ok(outcome) => {
+                    let found_update = matches!(outcome, UpdateCheckState::UpdateAvailable { .. });
                     self.state.update_check = outcome;
                     self.update_rx = None;
+                    if found_update {
+                        self.state.open_check_updates_modal();
+                    }
                 }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    self.state.update_check = UpdateCheckState::Error(
-                        "Update check worker exited unexpectedly.".to_owned(),
-                    );
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.state.update_check = UpdateCheckState::Error(
+                            "Update check worker exited unexpectedly.".to_owned(),
+                        );
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        self.state.update_check = UpdateCheckState::WebManaged;
+                    }
                     self.update_rx = None;
                 }
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(rx) = &self.self_update_rx {
             match rx.try_recv() {
                 Ok(outcome) => {
                     self.self_update_status = Some(outcome);
                     self.self_update_rx = None;
                 }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.self_update_status =
                         Some(Err("Self-update worker exited unexpectedly.".to_owned()));
                     self.self_update_rx = None;
                 }
-            }
-        }
-    }
-
-    /// Polls any in-flight `wasm32` same-origin `/version.json` check without blocking UI rendering.
-    #[cfg(target_arch = "wasm32")]
-    pub(super) fn pump_web_update_check(&mut self) {
-        let Some(rx) = &self.web_update_rx else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(outcome) => {
-                self.state.update_check = outcome;
-                self.web_update_rx = None;
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.state.update_check = UpdateCheckState::WebManaged;
-                self.web_update_rx = None;
             }
         }
     }
@@ -206,6 +194,7 @@ impl PaintApp {
             UpdateCheckState::UpdateAvailable {
                 current,
                 latest,
+                tag_name,
                 release_name,
                 release_url,
                 notes_excerpt,
@@ -214,6 +203,7 @@ impl PaintApp {
                     ui,
                     &current,
                     &latest,
+                    &tag_name,
                     &release_name,
                     &release_url,
                     notes_excerpt.as_deref(),
@@ -242,11 +232,23 @@ impl PaintApp {
         acted
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "renders all fields of UpdateCheckState::UpdateAvailable"
+    )]
     fn ui_update_available_body(
         &mut self,
         ui: &mut egui::Ui,
         current: &str,
         latest: &str,
+        #[cfg_attr(
+            target_arch = "wasm32",
+            expect(
+                unused_variables,
+                reason = "tag_name is only used by desktop self-update"
+            )
+        )]
+        tag_name: &str,
         release_name: &str,
         release_url: &str,
         notes_excerpt: Option<&str>,
@@ -276,9 +278,9 @@ impl PaintApp {
         } else if let Some(status) = self.self_update_status.clone() {
             ui.add_space(6.0);
             match status {
-                Ok(tag) => {
+                Ok(installed) => {
                     ui.label(mono(
-                        format!("Verified update {tag} installed."),
+                        format!("Verified update {} installed.", installed.tag),
                         12.0,
                         palette.status_live,
                     ));
@@ -292,11 +294,15 @@ impl PaintApp {
         ui.horizontal(|ui| {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let installed = matches!(self.self_update_status, Some(Ok(_)));
-                if installed {
+                let installed_exe = self
+                    .self_update_status
+                    .as_ref()
+                    .and_then(|res| res.as_ref().ok())
+                    .map(|installed| installed.exe_path.clone());
+                if let Some(exe_path) = installed_exe {
                     if forge_secondary_button(ui, "Restart Now").clicked() {
                         acted = true;
-                        self.state.request_update_restart();
+                        self.state.request_update_restart(exe_path);
                     }
                 } else if self.self_update_rx.is_none()
                     && forge_secondary_button(ui, "Update Now").clicked()
@@ -305,7 +311,7 @@ impl PaintApp {
                     self.self_update_status = None;
                     self.self_update_rx = Some(updates::spawn_self_update(
                         ui.ctx().clone(),
-                        latest.to_owned(),
+                        tag_name.to_owned(),
                     ));
                 }
             }

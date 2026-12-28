@@ -19,14 +19,26 @@ export function reload_browser_page() {
     }
 }
 export async function fetch_same_origin_version_json() {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 5000) : null;
     try {
-        const resp = await fetch("/version.json", { cache: "no-store", credentials: "same-origin" });
+        const resp = await fetch("/version.json", {
+            cache: "no-store",
+            credentials: "same-origin",
+            mode: "same-origin",
+            redirect: "error",
+            signal: controller ? controller.signal : undefined,
+        });
         if (!resp.ok) {
             return "";
         }
         return await resp.text();
     } catch (_) {
         return "";
+    } finally {
+        if (timer !== null) {
+            clearTimeout(timer);
+        }
     }
 }
 "#)]
@@ -43,8 +55,8 @@ pub(crate) fn reload_page() {
 /// Fetches same-origin `/version.json` (`connect-src 'self'`) without third-party requests.
 pub(crate) fn spawn_web_version_check(
     ctx: eframe::egui::Context,
-    sender: std::sync::mpsc::Sender<crate::updates::UpdateCheckState>,
-) {
+) -> std::sync::mpsc::Receiver<crate::updates::UpdateCheckState> {
+    let (sender, receiver) = std::sync::mpsc::channel();
     wasm_bindgen_futures::spawn_local(async move {
         let raw = fetch_same_origin_version_json()
             .await
@@ -53,12 +65,13 @@ pub(crate) fn spawn_web_version_check(
         let outcome = if raw.trim().is_empty() {
             crate::updates::UpdateCheckState::WebManaged
         } else {
-            crate::updates::parse_web_version_json(crate::updates::running_version(), &raw)
+            crate::updates::parse_web_version_json(&raw)
                 .unwrap_or(crate::updates::UpdateCheckState::WebManaged)
         };
         let _ = sender.send(outcome);
         ctx.request_repaint();
     });
+    receiver
 }
 
 /// Mounts the Crust editor onto the HTML `<canvas>` identified by `canvas_id`.

@@ -373,32 +373,16 @@ impl PaintAppState {
         // while this draft only modified unrelated settings. An opt-out of this instance
         // that failed to persist still wins; a failed opt-in is never replayed, so a
         // newer stored revocation cannot be overwritten.
-        if !consent_changed && !self.telemetry_opt_out_unsaved {
-            let latest_consent = match &self.preferences_storage {
-                PreferencesStorage::MemoryOnly => None,
-                PreferencesStorage::PlatformDefault => {
-                    Some(crate::preferences::load_user_preferences().telemetry_opt_in)
-                }
-                #[cfg(all(not(target_arch = "wasm32"), test))]
-                PreferencesStorage::File(path) => {
-                    Some(crate::preferences::load_from_path(path).telemetry_opt_in)
-                }
-            };
-            if let Some(latest) = latest_consent {
-                validated.telemetry_opt_in = latest;
-            }
+        if !consent_changed
+            && !self.telemetry_opt_out_unsaved
+            && let Some(latest) = self.latest_persisted_telemetry_consent()
+        {
+            validated.telemetry_opt_in = latest;
         }
 
         validated.auto_update = self.preferences.auto_update;
         self.apply_preferences(validated.clone());
-        let save_result = match &self.preferences_storage {
-            PreferencesStorage::MemoryOnly => Ok(()),
-            PreferencesStorage::PlatformDefault => {
-                crate::preferences::save_user_preferences(&validated)
-            }
-            #[cfg(all(not(target_arch = "wasm32"), test))]
-            PreferencesStorage::File(path) => crate::preferences::save_to_path(path, &validated),
-        };
+        let save_result = self.persist_preferences(&validated);
         self.telemetry_opt_out_unsaved = save_result.is_err()
             && if consent_changed {
                 !validated.telemetry_opt_in
@@ -414,19 +398,40 @@ impl PaintAppState {
         }
     }
 
-    /// Toggles and persists the `Help -> Auto-Update` preference.
-    pub(crate) fn set_auto_update(&mut self, enabled: bool) {
-        self.preferences.auto_update = enabled;
-        let save_result = match &self.preferences_storage {
-            PreferencesStorage::MemoryOnly => Ok(()),
+    fn latest_persisted_telemetry_consent(&self) -> Option<bool> {
+        match &self.preferences_storage {
+            PreferencesStorage::MemoryOnly => None,
             PreferencesStorage::PlatformDefault => {
-                crate::preferences::save_user_preferences(&self.preferences)
+                Some(crate::preferences::load_user_preferences().telemetry_opt_in)
             }
             #[cfg(all(not(target_arch = "wasm32"), test))]
             PreferencesStorage::File(path) => {
-                crate::preferences::save_to_path(path, &self.preferences)
+                Some(crate::preferences::load_from_path(path).telemetry_opt_in)
             }
-        };
+        }
+    }
+
+    fn persist_preferences(
+        &self,
+        prefs: &crate::preferences::UserPreferences,
+    ) -> Result<(), String> {
+        match &self.preferences_storage {
+            PreferencesStorage::MemoryOnly => Ok(()),
+            PreferencesStorage::PlatformDefault => crate::preferences::save_user_preferences(prefs),
+            #[cfg(all(not(target_arch = "wasm32"), test))]
+            PreferencesStorage::File(path) => crate::preferences::save_to_path(path, prefs),
+        }
+    }
+
+    /// Toggles and persists the `Help -> Auto-Update` preference.
+    pub(crate) fn set_auto_update(&mut self, enabled: bool) {
+        if !self.telemetry_opt_out_unsaved
+            && let Some(latest) = self.latest_persisted_telemetry_consent()
+        {
+            self.preferences.telemetry_opt_in = latest;
+        }
+        self.preferences.auto_update = enabled;
+        let save_result = self.persist_preferences(&self.preferences);
         if let Err(err) = save_result {
             self.status_message = format!("Auto-Update applied (not persisted: {err})");
         }

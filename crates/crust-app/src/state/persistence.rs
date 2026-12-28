@@ -4,8 +4,57 @@ use std::path::PathBuf;
 
 use crust_core::Canvas;
 
-use super::{ActiveModal, PaintAppState, PendingAction};
+use super::{ActiveModal, PaintAppState};
 use crate::telemetry::{self, Event};
+
+/// Deferred document action waiting on unsaved-changes confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) enum PendingAction {
+    /// Open the New Canvas modal.
+    NewCanvas,
+    /// Open a PNG file via the path prompt (desktop) or browser file picker (`wasm32`).
+    OpenPath,
+    /// Open a drag-and-dropped PNG image buffer.
+    OpenDropped,
+    /// Close the application window.
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(test)),
+        expect(dead_code, reason = "window quit is desktop-only")
+    )]
+    Quit,
+    /// Relaunch the desktop application after installing a verified update.
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(test)),
+        expect(dead_code, reason = "binary restart is desktop-only")
+    )]
+    RestartForUpdate,
+    /// Reload the browser page (`wasm32`) to activate a newer deployed build.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(dead_code, reason = "page reload is wasm32-only")
+    )]
+    ReloadForUpdate,
+}
+
+/// Exit action requested by the UI or update flow.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) enum ExitAction {
+    /// Keep the application running.
+    #[default]
+    None,
+    /// Close the application window.
+    Quit,
+    /// Relaunch the desktop binary at the given path after an update.
+    Restart(PathBuf),
+}
 
 /// Asynchronous browser file I/O request queued by [`PaintAppState`] for `wasm32`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,7 +259,8 @@ impl PaintAppState {
         all(target_arch = "wasm32", not(test)),
         expect(dead_code, reason = "binary restart is desktop-only")
     )]
-    pub(crate) fn request_update_restart(&mut self) {
+    pub(crate) fn request_update_restart(&mut self, exe_path: PathBuf) {
+        self.pending_update_exe = Some(exe_path);
         self.request_guarded_action(PendingAction::RestartForUpdate);
     }
 
@@ -224,10 +274,20 @@ impl PaintAppState {
     }
 
     pub(super) fn request_guarded_action(&mut self, action: PendingAction) {
-        self.cancel_stroke();
+        self.cancel_drag_previews();
         self.pending_after_save = None;
         self.pending_dropped_file = None;
-        if self.canvas.is_dirty() {
+        if !matches!(action, PendingAction::RestartForUpdate) {
+            self.pending_update_exe = None;
+        }
+        let has_unplaced_text = matches!(
+            action,
+            PendingAction::RestartForUpdate | PendingAction::ReloadForUpdate
+        ) && self
+            .text_entry
+            .as_ref()
+            .is_some_and(|entry| !entry.text.trim().is_empty());
+        if self.canvas.is_dirty() || has_unplaced_text {
             self.modal = ActiveModal::ConfirmUnsaved { action };
         } else {
             self.execute_pending_action(action);
@@ -235,6 +295,7 @@ impl PaintAppState {
     }
 
     fn execute_pending_action(&mut self, action: PendingAction) {
+        self.cancel_stroke();
         match action {
             PendingAction::NewCanvas => self.open_new_modal(),
             PendingAction::OpenPath => {
@@ -248,10 +309,11 @@ impl PaintAppState {
                     let _ = self.open_png_bytes(&name, &bytes);
                 }
             }
-            PendingAction::Quit => self.should_quit = true,
+            PendingAction::Quit => self.exit_action = ExitAction::Quit,
             PendingAction::RestartForUpdate => {
-                self.should_relaunch = true;
-                self.should_quit = true;
+                if let Some(exe_path) = self.pending_update_exe.take() {
+                    self.exit_action = ExitAction::Restart(exe_path);
+                }
             }
             PendingAction::ReloadForUpdate => {
                 self.should_reload_web = true;
@@ -326,6 +388,7 @@ impl PaintAppState {
     /// Cancels the unsaved-changes confirmation modal without discarding edits.
     pub(crate) fn confirm_unsaved_cancel(&mut self) {
         if matches!(self.modal, ActiveModal::ConfirmUnsaved { .. }) {
+            self.pending_update_exe = None;
             self.close_modal();
         }
     }
