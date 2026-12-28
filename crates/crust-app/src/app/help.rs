@@ -164,7 +164,11 @@ impl PaintApp {
         let palette = theme::active_palette(ui.ctx());
         let mut acted = false;
         if self.is_update_check_in_flight() {
-            ui.label(mono("Checking for updates...", 13.0, palette.status_waiting));
+            ui.label(mono(
+                "Checking for updates...",
+                13.0,
+                palette.status_waiting,
+            ));
             ui.label(
                 egui::RichText::new("You can close this window at any time while checking.")
                     .color(palette.text_secondary),
