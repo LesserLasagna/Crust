@@ -114,7 +114,7 @@ jobs:
           else
             # Bootstrap only until the base branch carries scripts/patch-droid-retarget;
             # verify the exact trusted digest before executing it.
-            expected="1e8763b7d372955a14028f3131ca4af339cf115b72972b65c60917c753386f01"
+            expected="adeca8588ea47f415076eb16052bd7e2c7ab041b43795fb3b9aa895b0c4f9c8a"
             actual="$(sha256sum scripts/patch-droid-retarget | awk '{print $1}')"
             if [ "$actual" != "$expected" ]; then
               echo "::error::Refusing unverified PR-controlled patch-droid-retarget during bootstrap"

@@ -10,8 +10,8 @@ import tempfile
 import uuid
 
 from .contract import STAGES
-from .forge import (Forge, TRUSTED_REVIEW_BOT_LOGINS, completed_review_details,
-                    open_review_findings, review_finding_states)
+from .forge import (Forge, TRUSTED_REVIEW_BOT_LOGINS, TRUSTED_REVIEW_BOT_REST_LOGINS,
+                    completed_review_details, open_review_findings, review_finding_states)
 from .quality import RevisionNeeded, SECRETS, remove_owned_containers
 from .protection import (approval_requirements, classic_protection_selection,
                          main_classic_rules, required_checks, validated_connection)
@@ -31,7 +31,7 @@ PR_CHECKS_QUERY = (
 
 THREAD_COMMENTS_QUERY = (
     "query($ids:[ID!]!){nodes(ids:$ids){... on PullRequestReviewThread{"
-    "id isResolved "
+    "id isResolved resolvedBy{__typename login} "
     "comments(first:10){pageInfo{hasNextPage}nodes{author{__typename login}body}}}}}"
 )
 
@@ -191,6 +191,38 @@ def _is_trusted_review_bot(author):
     )
 
 
+def _is_verified_human_resolver(resolver):
+    if not isinstance(resolver, dict) or resolver.get("__typename") != "User":
+        return False
+    login = resolver.get("login")
+    if not isinstance(login, str) or not login:
+        return False
+    return (
+        login not in TRUSTED_REVIEW_BOT_LOGINS
+        and login not in TRUSTED_REVIEW_BOT_REST_LOGINS
+        and not login.endswith("[bot]")
+    )
+
+
+def _is_resolved_thread_blocking(node):
+    """Fail closed on any non-human-resolved thread carrying non-bot replies or truncated history."""
+    if _is_verified_human_resolver(node.get("resolvedBy")):
+        return False
+    comments = node.get("comments")
+    if not isinstance(comments, dict):
+        return True
+    try:
+        comment_nodes = validated_connection(comments, "review thread comments")
+    except ValueError:
+        return True
+    if not comment_nodes:
+        return True
+    return not all(
+        isinstance(item, dict) and _is_trusted_review_bot(item.get("author"))
+        for item in comment_nodes
+    )
+
+
 def classify_unresolved_threads(thread_nodes):
     """Partition unresolved PR threads into verified droid-review bot threads and blocking threads."""
     bot_threads = []
@@ -200,6 +232,8 @@ def classify_unresolved_threads(thread_nodes):
             blocking_threads.append(thread)
             continue
         if thread.get("isResolved") is True:
+            if _is_resolved_thread_blocking(thread):
+                blocking_threads.append(thread)
             continue
         thread_id = thread.get("id")
         comments = thread.get("comments")
@@ -350,7 +384,10 @@ class Delivery:
         self.verify_work_item_status(allowed=allowed, error=error)
         self.strict()
 
-    def ensure_no_blocking_pr_review_state(self, existing=None, *, pre_push_verified_bot_ids=None):
+    def ensure_no_blocking_pr_review_state(
+        self, existing=None, *, pre_push_verified_bot_ids=None,
+        allow_pending_draft_bot_threads=False,
+    ):
         """Fail closed before any worker launch when an existing open PR has blocking review state."""
         prs = self.prs(self.c.state["branch"]) if existing is None else existing
         if not prs or prs[0].get("state") != "OPEN":
@@ -364,8 +401,6 @@ class Delivery:
         if not bot_threads:
             return frozenset()
         thread_ids = frozenset(thread["finding_id"] for thread in bot_threads)
-        if pre_push_verified_bot_ids is not None and thread_ids <= pre_push_verified_bot_ids:
-            return thread_ids
         pr_view = self.view(pr["number"])
         head_oid = pr_view.get("headRefOid") or ""
         base_oid = pr_view.get("baseRefOid") or ""
@@ -384,6 +419,10 @@ class Delivery:
         except (Cancelled, BudgetExhausted):
             raise
         except ValueError:
+            if allow_pending_draft_bot_threads and pr_view.get("isDraft") is True:
+                return thread_ids
+            if pre_push_verified_bot_ids is not None and thread_ids <= pre_push_verified_bot_ids:
+                return thread_ids
             raise ValueError("review threads are unresolved or exceed bounded readback") from None
         finding_states = review_finding_states(review_state)
         if is_resolved or any(finding_states.get(fid) != "open" for fid in thread_ids):
@@ -425,23 +464,10 @@ class Delivery:
                 blocking.append(node)
                 continue
             if node.get("isResolved") is True:
-                # Independent defense-in-depth: a bot auto-resolving a thread that carries any
-                # non-bot reply (or truncated comments) must still block until a human resolves it.
-                if _is_trusted_review_bot(node.get("resolvedBy")):
-                    comments = node.get("comments")
-                    if not isinstance(comments, dict):
-                        blocking.append(node)
-                        continue
-                    try:
-                        comment_nodes = validated_connection(comments, "review thread comments")
-                    except ValueError:
-                        blocking.append(node)
-                        continue
-                    if not comment_nodes or not all(
-                        isinstance(item, dict) and _is_trusted_review_bot(item.get("author"))
-                        for item in comment_nodes
-                    ):
-                        blocking.append(node)
+                # Independent defense-in-depth: unless a verified human User resolved the thread,
+                # any non-bot reply or truncated comment history must still block delivery.
+                if _is_resolved_thread_blocking(node):
+                    blocking.append(node)
                 continue
             thread_id = node.get("id")
             if not isinstance(thread_id, str) or not thread_id:
@@ -981,7 +1007,12 @@ class Delivery:
             if existing:
                 # Reject blocking threads or CHANGES_REQUESTED on any existing PR (including drafts)
                 # before preparation or quality checks can commit or launch a revision worker.
-                self.ensure_no_blocking_pr_review_state(existing)
+                # For a draft PR whose pushed head has no completed review yet (Droid skips drafts),
+                # allow safe adoption toward ready-for-review while still rejecting completed-review
+                # dismissed/unknown bot threads and still blocking revision workers on unverified threads.
+                self.ensure_no_blocking_pr_review_state(
+                    existing, allow_pending_draft_bot_threads=True,
+                )
                 c.git("fetch", "origin", branch)
                 c.git("merge", "--ff-only", f"origin/{branch}")
                 c.state["head"] = c.git("rev-parse", "HEAD")

@@ -7,6 +7,7 @@ import sys
 
 DISPATCH_REL = Path("test/dispatch-safety.test.ts")
 REVIEW_FLOW_REL = Path("test/integration/review-flow.test.ts")
+PUBLISHING_MAINT_REL = Path("test/review/all-comments-publishing-maintenance.test.ts")
 
 TEST_BASE = '"c".repeat(40)'
 
@@ -55,6 +56,123 @@ REVIEW_FLOW_PULLS_V15_REPLACEMENT = (
     f"          get: async () => ({{ data: {{ base: {{ sha: {TEST_BASE} }}, head: {{ sha: HEAD }} }} }}),\n"
     "        },"
 )
+PUBLISHING_RESOLVE_ANCHOR = (
+    "      await expect(\n"
+    "        resolveDroidThread({ ...options, thread, head: HEAD }),\n"
+    '      ).rejects.toThrow("Resolution response lost");\n'
+    "      const fresh = (await listDroidThreads(options))[0]!;\n"
+    "      await resolveDroidThread({ ...options, thread: fresh, head: HEAD });\n"
+    "      expect(replies).toBe(0);\n"
+    "      expect(commentPages).toBe(2);\n"
+    "      expect(fresh.resolved).toBe(true);\n"
+    "    });\n"
+    "  }\n"
+    "});"
+)
+PUBLISHING_RESOLVE_REPLACEMENT = (
+    "      await resolveDroidThread({ ...options, thread, head: HEAD });\n"
+    "      expect(replies).toBe(0);\n"
+    "      expect(resolutions).toBe(0);\n"
+    "      expect(commentPages).toBe(1);\n"
+    "      expect(thread.resolved).toBe(false);\n"
+    "    });\n"
+    "  }\n"
+    '  it("0458/0480/0489 retries bot-only resolution without duplicating replies", async () => {\n'
+    "    let commentPages = 0;\n"
+    "    let resolutions = 0;\n"
+    "    let replies = 0;\n"
+    "    const droidAuthor = {\n"
+    '      __typename: "Bot",\n'
+    '      login: "factory-droid",\n'
+    "      databaseId: 138933559,\n"
+    "    };\n"
+    "    const octokit = {\n"
+    "      rest: {\n"
+    "        pulls: {\n"
+    "          createReplyForReviewComment: async () => {\n"
+    "            replies++;\n"
+    "            return { data: { id: 1000 } };\n"
+    "          },\n"
+    "        },\n"
+    "      },\n"
+    "      graphql: async (query: string, input: Record<string, unknown>) => {\n"
+    '        if (query.includes("DroidViewer"))\n'
+    '          return { viewer: { login: "factory-droid[bot]" } };\n'
+    '        if (query.includes("DroidReviewThreadComments")) {\n'
+    "          commentPages++;\n"
+    '          expect(input).toEqual({ id: "THREAD", cursor: "NEXT" });\n'
+    "          return {\n"
+    "            node: {\n"
+    "              comments: {\n"
+    "                nodes: [\n"
+    "                  {\n"
+    "                    databaseId: 101,\n"
+    "                    body: `✅ Fixed in ${HEAD.slice(0, 7)}.`,\n"
+    "                    author: droidAuthor,\n"
+    "                  },\n"
+    "                ],\n"
+    "                pageInfo: { hasNextPage: false, endCursor: null },\n"
+    "              },\n"
+    "            },\n"
+    "          };\n"
+    "        }\n"
+    '        if (query.includes("DroidResolveThread")) {\n'
+    "          if (++resolutions === 1)\n"
+    '            throw new Error("Resolution response lost");\n'
+    "          return { resolveReviewThread: { thread: { isResolved: true } } };\n"
+    "        }\n"
+    "        return {\n"
+    "          repository: {\n"
+    "            pullRequest: {\n"
+    "              reviewThreads: {\n"
+    "                nodes: [\n"
+    "                  {\n"
+    '                    id: "THREAD",\n'
+    "                    isResolved: false,\n"
+    '                    path: "src/a.ts",\n'
+    "                    line: 3,\n"
+    "                    comments: {\n"
+    "                      nodes: [\n"
+    "                        {\n"
+    "                          databaseId: 1,\n"
+    "                          body: encodeFindingMarker({\n"
+    '                            id: "known",\n'
+    '                            sev: "P1",\n'
+    "                          }),\n"
+    '                          url: "https://github.com/o/r/pull/7#discussion_r1",\n'
+    "                          author: droidAuthor,\n"
+    "                        },\n"
+    "                        ...Array.from({ length: 99 }, (_, n) => ({\n"
+    "                          databaseId: n + 2,\n"
+    '                          body: "Earlier bot reply",\n'
+    "                          author: droidAuthor,\n"
+    "                        })),\n"
+    "                      ],\n"
+    '                      pageInfo: { hasNextPage: true, endCursor: "NEXT" },\n'
+    "                    },\n"
+    "                  },\n"
+    "                ],\n"
+    "                pageInfo: { hasNextPage: false, endCursor: null },\n"
+    "              },\n"
+    "            },\n"
+    "          },\n"
+    "        };\n"
+    "      },\n"
+    "    } as unknown as Octokits;\n"
+    '    const options = { octokit, owner: "o", repo: "r", prNumber: 7 };\n'
+    "    const thread = (await listDroidThreads(options))[0]!;\n"
+    "    await expect(\n"
+    "      resolveDroidThread({ ...options, thread, head: HEAD }),\n"
+    '    ).rejects.toThrow("Resolution response lost");\n'
+    "    const fresh = (await listDroidThreads(options))[0]!;\n"
+    "    await resolveDroidThread({ ...options, thread: fresh, head: HEAD });\n"
+    "    expect(replies).toBe(0);\n"
+    "    expect(resolutions).toBe(2);\n"
+    "    expect(commentPages).toBe(4);\n"
+    "    expect(fresh.resolved).toBe(true);\n"
+    "  });\n"
+    "});"
+)
 
 
 def _replace_once(path, text, anchor, replacement, label):
@@ -68,7 +186,8 @@ def adapt_tests(checkout_dir):
     root = Path(checkout_dir)
     dispatch = root / DISPATCH_REL
     review_flow = root / REVIEW_FLOW_REL
-    for path in (dispatch, review_flow):
+    publishing_maint = root / PUBLISHING_MAINT_REL
+    for path in (dispatch, review_flow, publishing_maint):
         if not path.is_file():
             raise ValueError(f"missing upstream test file: {path}")
 
@@ -107,8 +226,18 @@ def adapt_tests(checkout_dir):
             REVIEW_FLOW_PULLS_V15_ANCHOR, REVIEW_FLOW_PULLS_V15_REPLACEMENT, 1
         )
 
+    publishing_maint_text = publishing_maint.read_text(encoding="utf-8")
+    publishing_maint_text = _replace_once(
+        publishing_maint,
+        publishing_maint_text,
+        PUBLISHING_RESOLVE_ANCHOR,
+        PUBLISHING_RESOLVE_REPLACEMENT,
+        "publishing maintenance human-reply auto-resolve",
+    )
+
     dispatch.write_text(dispatch_text, encoding="utf-8")
     review_flow.write_text(review_flow_text, encoding="utf-8")
+    publishing_maint.write_text(publishing_maint_text, encoding="utf-8")
 
 
 def main():

@@ -566,9 +566,9 @@ class Controller:
             self.advance("implement", "Controller verified complete OpenSpec admission")
             current = "implement"
         if current == "implement":
+            self.intake()
             from .delivery import Delivery
             Delivery(self, issue).ensure_no_blocking_pr_review_state()
-            self.intake()
             self.adopt(self.worker(issue, "implement"))
             self.commit(f"feat(factory): implement issue-{self.issue_number}")
             self.quality().gate()
@@ -585,11 +585,17 @@ class Controller:
                     self.quality().score(issue)
                     break
                 except RevisionNeeded as revision:
-                    delivery.ensure_no_blocking_pr_review_state()
+                    verified_bot_ids = delivery.ensure_no_blocking_pr_review_state()
+                    remote_before = self.git(
+                        "ls-remote", "--heads", "origin", f"refs/heads/{self.state['branch']}"
+                    ).split()
+                    pushed = len(remote_before) != 2 or remote_before[0] != self.state["head"]
                     self.consume_revision_attempt()
                     self.publish()
                     self.advance("implement", "Independent scorers require a bounded revision")
-                    delivery.ensure_no_blocking_pr_review_state()
+                    delivery.ensure_no_blocking_pr_review_state(
+                        pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
+                    )
                     feedback = self.revision_feedback(revision.findings)
                     self.adopt(self.worker(issue, "implement", feedback=feedback))
                     self.commit(f"fix(factory): revise issue-{self.issue_number}")

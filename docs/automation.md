@@ -110,20 +110,26 @@ commit passes handoff invariants, the full gate, independent scorers, and remote
 push while the controller remains strictly read-only on PR review threads: it
 never calls `resolveReviewThread` or posts thread replies, leaving independent
 verification and thread auto-resolution to the fresh exact-head `droid-review`
-run (whose patched `resolveDroidThread` never auto-resolves threads containing
-any non-Droid reply). Delivery also independently inspects lightweight author
-metadata on bot-resolved threads without fetching resolved comment bodies so a
-bot-resolved human reply still fails closed before worker launch or merge. If
+run (whose patched `resolveDroidThread` refreshes live thread participants
+before mutation and fails closed on any non-Droid reply or incomplete refresh).
+Delivery also independently inspects lightweight author metadata and resolver
+identity on resolved threads across both list and detail snapshots: unless a
+verified human `User` resolved the thread (`resolvedBy` is `null` or a bot
+login), any non-bot reply or truncated comment history still fails closed
+before worker launch or merge. Post-push re-checks consult any completed
+current-head review before falling back to pre-push verified finding IDs. If
 any review thread still remains unresolved after a clean current-head review,
 delivery fails closed for manual resolution so no concurrent human objection or
 PR drift can be silently resolved. Formal `CHANGES_REQUESTED`, any
-human-authored or human-participated thread (unresolved or bot-resolved) on any
-existing PR (draft or ready, checked before ordinary `implement`/`score`
-recovery, adoption, partial handoff recovery, and immediately before every
-implementation revision worker launch), any unresolved bot thread whose finding
-ID is not open in a trusted current-head review state, any finding on a
-metadata-only PR, or an exhausted revision or wait budget fails closed without
-launching a worker or mutating threads.
+human-authored or human-participated thread (unresolved or non-human-resolved)
+on any existing PR (draft or ready, checked after `intake` on resumed
+`implement` stage, during `score` recovery, adoption, partial handoff recovery,
+and immediately before every implementation revision worker launch), any
+unresolved bot thread whose finding ID is not open in a trusted current-head
+review state (while still allowing draft PR adoption without a worker launch to
+mark the PR ready so fresh exact-head review can run on a draft-pushed head),
+any finding on a metadata-only PR, or an exhausted revision or wait budget
+fails closed without launching a worker or mutating threads.
 
 `factory/runtime-policy.json` is the budget source: three revision attempts,
 three main-refresh attempts, ten minutes per worker/external wait, and a
