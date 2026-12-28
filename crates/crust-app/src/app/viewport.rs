@@ -208,15 +208,6 @@ impl PaintApp {
                         palette.hairline_stroke(),
                         egui::StrokeKind::Outside,
                     );
-                    if palette.use_corner_brackets {
-                        theme::paint_corner_brackets(
-                            ui.painter(),
-                            rect.expand(theme::HAIRLINE_WIDTH),
-                            8.0,
-                            theme::HAIRLINE_WIDTH,
-                            palette.spark,
-                        );
-                    }
 
                     self.paint_selection_outline(&painter, rect);
                     self.paint_history_flash(&painter, rect);
@@ -226,6 +217,23 @@ impl PaintApp {
                         self.handle_viewport_pointer(&response, rect);
                     }
                 });
+                if palette.use_corner_brackets
+                    && let Some(rect) = canvas_rect
+                {
+                    // Paint after ScrollArea so its post-pass clip does not trim the 1px L-reticles
+                    // on initial scroll, while bounding them to the viewport margin.
+                    let bracket_painter = ui.painter().with_clip_rect(
+                        ui.clip_rect()
+                            .intersect(viewport_rect.expand(theme::HAIRLINE_WIDTH)),
+                    );
+                    theme::paint_corner_brackets(
+                        &bracket_painter,
+                        rect.expand(theme::HAIRLINE_WIDTH),
+                        8.0,
+                        theme::HAIRLINE_WIDTH,
+                        palette.spark,
+                    );
+                }
                 self.commit_floating_on_surrounding_click(&bg_response, canvas_rect);
                 if self.texture.is_none()
                     && let Some(err) = &self.texture_error

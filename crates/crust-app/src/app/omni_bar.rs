@@ -140,6 +140,7 @@ impl PaintApp {
         let mut clicked = None;
 
         let palette = theme::active_palette(ctx);
+        let mut brackets_visible = false;
         let window = egui::Window::new("Command Palette")
             .title_bar(false)
             .frame(palette.modal_frame())
@@ -147,6 +148,7 @@ impl PaintApp {
             .resizable(false)
             .anchor(egui::Align2::CENTER_TOP, [0.0, 72.0])
             .show(ctx, |ui| {
+                brackets_visible = !ui.is_sizing_pass() && ui.is_visible();
                 ui.set_width(width);
                 let label = ui.label(mono("COMMAND PALETTE", 11.0, palette.spark).strong());
                 let field = ui
@@ -198,7 +200,7 @@ impl PaintApp {
                     });
             });
         if let Some(inner) = &window {
-            theme::paint_window_brackets(ctx, &inner.response, palette);
+            theme::paint_window_brackets(ctx, &inner.response, brackets_visible, palette);
         }
 
         if let Some(command) = clicked {

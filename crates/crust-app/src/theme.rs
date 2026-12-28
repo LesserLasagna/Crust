@@ -178,6 +178,16 @@ pub(crate) const fn palette_for(theme: UiTheme) -> ThemePalette {
     }
 }
 
+/// Returns the [`UiTheme`] explicitly applied to `ctx`, or `None` if not yet applied.
+#[must_use]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn applied_theme(ctx: &egui::Context) -> Option<UiTheme> {
+    ctx.data(|data| data.get_temp::<UiTheme>(egui::Id::unique(ACTIVE_THEME_KEY)))
+}
+
 /// Returns the [`UiTheme`] last applied to `ctx`, defaulting to [`UiTheme::DawnSignalis`].
 #[must_use]
 #[expect(
@@ -185,8 +195,7 @@ pub(crate) const fn palette_for(theme: UiTheme) -> ThemePalette {
     reason = "binary crate enforces rustc unreachable_pub"
 )]
 pub(crate) fn active_theme(ctx: &egui::Context) -> UiTheme {
-    ctx.data(|data| data.get_temp::<UiTheme>(egui::Id::unique(ACTIVE_THEME_KEY)))
-        .unwrap_or_default()
+    applied_theme(ctx).unwrap_or_default()
 }
 
 /// Returns the active [`ThemePalette`] stored in `ctx`.
@@ -269,7 +278,8 @@ pub(crate) fn paint_corner_brackets(
     );
 }
 
-/// Paints corner brackets on a modal/overlay window's layer when enabled by `palette`.
+/// Paints corner brackets on a modal/overlay window's layer when enabled by `palette`
+/// and the window is past its invisible sizing pass (`visible == true`).
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
@@ -277,9 +287,10 @@ pub(crate) fn paint_corner_brackets(
 pub(crate) fn paint_window_brackets(
     ctx: &egui::Context,
     response: &egui::Response,
+    visible: bool,
     palette: ThemePalette,
 ) {
-    if palette.use_corner_brackets {
+    if visible && palette.use_corner_brackets {
         paint_corner_brackets(
             &ctx.layer_painter(response.layer_id),
             response.rect,

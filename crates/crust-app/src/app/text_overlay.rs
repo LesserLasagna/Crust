@@ -99,12 +99,14 @@ impl PaintApp {
         };
 
         let palette = theme::active_palette(ctx);
+        let mut brackets_visible = false;
         let window = egui::Window::new("Place Text")
             .frame(palette.modal_frame())
             .collapsible(false)
             .resizable(false)
             .fixed_pos(pos)
             .show(ctx, |ui| {
+                brackets_visible = !ui.is_sizing_pass() && ui.is_visible();
                 if inert {
                     ui.disable();
                 }
@@ -146,7 +148,7 @@ impl PaintApp {
             });
 
         if let Some(inner) = window {
-            theme::paint_window_brackets(ctx, &inner.response, palette);
+            theme::paint_window_brackets(ctx, &inner.response, brackets_visible, palette);
             self.sync_text_overlay_rect(ctx, inner.response.rect);
         }
 

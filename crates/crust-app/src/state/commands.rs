@@ -372,16 +372,20 @@ pub(crate) const CANCEL_CHORD: Chord = Chord::bare(Key::Escape);
 const BRUSH_SIZE_CHORDS: [Chord; 2] = [DECREASE_BRUSH_CHORD, INCREASE_BRUSH_CHORD];
 const CONFIRM_CANCEL_CHORDS: [Chord; 2] = [CONFIRM_CHORD, CANCEL_CHORD];
 
-/// Returns the `View` menu label and primary shortcut hint derived from [`OMNI_BAR_CHORDS`].
+const OMNI_BAR_MENU_LABEL: &str = "Command Palette...";
+
+/// Returns `(menu_label, primary_hint, a11y_label)` for the Command Palette derived from
+/// [`OMNI_BAR_CHORDS`].
 #[must_use]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) fn omni_bar_menu_parts() -> (&'static str, String) {
+pub(crate) fn omni_bar_menu_parts() -> (&'static str, String, String) {
     (
-        "Command Palette...",
+        OMNI_BAR_MENU_LABEL,
         primary_hint(&OMNI_BAR_CHORDS).unwrap_or_default(),
+        omni_bar_menu_text(),
     )
 }
 
@@ -393,7 +397,7 @@ pub(crate) fn omni_bar_menu_parts() -> (&'static str, String) {
     reason = "binary crate enforces rustc unreachable_pub"
 )]
 pub(crate) fn omni_bar_menu_text() -> String {
-    format_menu_text("Command Palette...", &OMNI_BAR_CHORDS)
+    format_menu_text(OMNI_BAR_MENU_LABEL, &OMNI_BAR_CHORDS)
 }
 
 /// Shortcut listed in the Settings overview that is not an entry in [`COMMANDS`].

@@ -134,36 +134,77 @@ pub(super) const fn tool_bitmap(tool: Tool) -> [&'static str; 10] {
 
 /// Compact 7x7 icons for top-bar, status, timeline, palette, and transform actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "full #209 7x7 chrome/action kit reserved for upcoming toolbar and contextual-options consumers (#210)"
-    )
-)]
 pub(super) enum ActionGlyph {
     Undo,
     Redo,
     Swap,
     Save,
     Saved,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
+    )]
     ZoomIn,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
+    )]
     ZoomOut,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
+    )]
     ZoomFit,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
+    )]
     PixelGrid,
     ChevronDown,
     ChevronUp,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
+    )]
     OmniBar,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
+    )]
     ResetColors,
     Plus,
     Minus,
     Clean,
     Modified,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
+    )]
     RotateCw,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
+    )]
     RotateCcw,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
+    )]
     FlipH,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
+    )]
     FlipV,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
+    )]
     Crop,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reserved #209 7x7 chrome kit glyph for #210")
+    )]
     Invert,
 }
 
@@ -258,7 +299,8 @@ pub(super) fn paint_bitmap_with(
     if row_count == 0 || col_count == 0 {
         return;
     }
-    let ppp = painter.pixels_per_point().max(1.0);
+    let raw_ppp = painter.pixels_per_point();
+    let ppp = if raw_ppp > 0.0 { raw_ppp } else { 1.0 };
     let phys_cell = (cell_points.max(0.5) * ppp).round().max(1.0);
     let cell = phys_cell / ppp;
 
@@ -392,7 +434,7 @@ mod tests {
             assert!(active_pixels >= 5, "action {glyph:?} bitmap too sparse");
         }
 
-        let accent = egui::Color32::from_rgb(0xfe, 0xe4, 0x84);
+        let unique_accent = egui::Color32::from_rgb(0x12, 0xab, 0xcd);
         for scale in [1.0_f32, 1.25_f32] {
             let ctx = egui::Context::default();
             ctx.set_pixels_per_point(scale);
@@ -406,25 +448,74 @@ mod tests {
                     &tool_bitmap(Tool::Pencil),
                     egui::Color32::WHITE,
                 );
-                paint_bitmap_with(
-                    painter,
-                    rect,
-                    &action_bitmap(ActionGlyph::Modified),
-                    1.0,
-                    egui::Color32::WHITE,
-                    Some(accent),
-                );
                 for glyph in [ActionGlyph::Undo, ActionGlyph::Save, ActionGlyph::Saved] {
                     paint_bitmap(painter, rect, &action_bitmap(glyph), egui::Color32::WHITE);
                 }
                 paint_brand_mark(painter, rect);
             });
             output.textures_delta.clear();
-            let painted_accent = output
+
+            // Isolate accent rendering so only `paint_bitmap_with` can emit `unique_accent`.
+            let mut accent_out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(24.0, 24.0));
+                paint_bitmap_with(
+                    ui.painter(),
+                    rect,
+                    &action_bitmap(ActionGlyph::Modified),
+                    1.0,
+                    egui::Color32::WHITE,
+                    Some(unique_accent),
+                );
+            });
+            accent_out.textures_delta.clear();
+            let painted_accent = accent_out
                 .shapes
                 .iter()
-                .any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == accent));
+                .any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == unique_accent));
             assert!(painted_accent, "expected '*' accent pixel at scale {scale}");
+        }
+    }
+
+    #[test]
+    fn compact_bitmap_snaps_to_physical_pixels_below_1x_dpi() {
+        let ppp = 0.8_f32;
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(ppp);
+        let bounds = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(7.0, 7.0));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_bitmap_with(
+                ui.painter(),
+                bounds,
+                &action_bitmap(ActionGlyph::ChevronDown),
+                1.0,
+                egui::Color32::WHITE,
+                None,
+            );
+        });
+        output.textures_delta.clear();
+        let rects: Vec<egui::Rect> = output
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.fill == egui::Color32::WHITE => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        assert!(!rects.is_empty());
+        let expected_cell = 1.0 / ppp;
+        for rect in rects {
+            assert!(
+                (rect.width() - expected_cell).abs() < 1e-4
+                    && (rect.height() - expected_cell).abs() < 1e-4,
+                "expected 1 physical pixel ({expected_cell} pt), got {:?}",
+                rect.size()
+            );
+            let px = rect.min.x * ppp;
+            let py = rect.min.y * ppp;
+            assert!(
+                (px - px.round()).abs() < 1e-3 && (py - py.round()).abs() < 1e-3,
+                "expected integer physical origin, got ({px}, {py})"
+            );
         }
     }
 }

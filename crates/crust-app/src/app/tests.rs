@@ -556,9 +556,12 @@ fn headless_render_active_selection_and_shortcuts() {
 fn headless_forge_theme_is_applied() {
     let ds = crate::theme::ThemePalette::dawn_signalis();
     let ctx = egui::Context::default();
-    let mut app = PaintApp::new_with_ctx(&ctx);
+    let missing =
+        std::env::temp_dir().join(format!("crust-missing-prefs-{}.json", std::process::id()));
+    let mut app =
+        PaintApp::from_loaded_preferences(&ctx, crate::preferences::load_from_path(&missing));
     assert_eq!(
-        app.applied_theme,
+        crate::theme::applied_theme(&ctx),
         Some(crate::preferences::UiTheme::DawnSignalis)
     );
     run_frame(&ctx, &mut app, egui::RawInput::default());
@@ -576,10 +579,10 @@ fn headless_forge_theme_is_applied() {
 
     let ctx_lazy = egui::Context::default();
     let mut lazy_app = PaintApp::new();
-    assert_eq!(lazy_app.applied_theme, None);
+    assert_eq!(crate::theme::applied_theme(&ctx_lazy), None);
     run_frame(&ctx_lazy, &mut lazy_app, egui::RawInput::default());
     assert_eq!(
-        lazy_app.applied_theme,
+        crate::theme::applied_theme(&ctx_lazy),
         Some(crate::preferences::UiTheme::DawnSignalis)
     );
     assert_eq!(ctx_lazy.global_style().visuals.panel_fill, ds.ground);

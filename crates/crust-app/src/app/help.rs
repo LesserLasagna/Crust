@@ -5,7 +5,7 @@ use std::sync::mpsc::TryRecvError;
 
 use eframe::egui;
 
-use super::chrome::{menu_item_with_hint, mono};
+use super::chrome::{menu_item_with_hint, mono, quiet_menu_button};
 use super::{PaintApp, forge_secondary_button};
 use crate::theme;
 use crate::updates::{self, AppMetadata, UpdateCheckState};
@@ -13,7 +13,7 @@ use crate::updates::{self, AppMetadata, UpdateCheckState};
 impl PaintApp {
     /// Renders the top-level `Help` menu (`About Crust`, `Check for Updates...`, `Wiki`).
     pub(super) fn ui_help_menu(&mut self, ui: &mut egui::Ui) {
-        Self::menu_button(ui, "Help", |ui| {
+        quiet_menu_button(ui, "Help", |ui| {
             if menu_item_with_hint(ui, "About Crust", "", true, None, "About Crust").clicked() {
                 self.state.open_about_modal();
                 ui.close();

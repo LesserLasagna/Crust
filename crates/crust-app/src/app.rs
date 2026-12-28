@@ -13,7 +13,7 @@ use crate::preferences::UiTheme;
 use crate::state::{
     ActiveModal, CANCEL_CHORD, COMMANDS, CONFIRM_CHORD, CommandEntry, DECREASE_BRUSH_CHORD,
     INCREASE_BRUSH_CHORD, OmniCommand, PaintAppState, PendingAction, ShortcutCommand,
-    chord_command, global_chord_command, menu_parts, omni_bar_menu_parts, omni_bar_menu_text,
+    chord_command, global_chord_command, menu_parts, omni_bar_menu_parts,
 };
 use crate::theme;
 #[cfg(not(target_arch = "wasm32"))]
@@ -144,7 +144,6 @@ pub struct PaintApp {
     /// Snapshot thumbnails of the miniature history timeline.
     timeline_thumbs: timeline::TimelineThumbs,
     last_title: String,
-    applied_theme: Option<UiTheme>,
     last_modal_kind: OpenModalKind,
     /// Screen rectangle of the canvas image from the latest frame.
     canvas_rect: Option<egui::Rect>,
@@ -171,14 +170,14 @@ pub struct PaintApp {
 
 impl Default for PaintApp {
     fn default() -> Self {
-        Self::from_state(PaintAppState::default(), None)
+        Self::from_state(PaintAppState::default())
     }
 }
 
 impl PaintApp {
     /// Builds a [`PaintApp`] directly around `state` without allocating a throwaway default canvas.
     #[must_use]
-    fn from_state(state: PaintAppState, applied_theme: Option<UiTheme>) -> Self {
+    fn from_state(state: PaintAppState) -> Self {
         let last_title = state.window_title();
         Self {
             state,
@@ -187,7 +186,6 @@ impl PaintApp {
             checker_texture: None,
             timeline_thumbs: timeline::TimelineThumbs::default(),
             last_title,
-            applied_theme,
             last_modal_kind: OpenModalKind::None,
             canvas_rect: None,
             text_overlay_entry_id: None,
@@ -211,12 +209,12 @@ impl PaintApp {
         Self::default()
     }
 
-    /// Creates a new [`PaintApp`] and immediately applies the configured theme to `ctx`.
-    #[must_use]
-    pub fn new_with_ctx(ctx: &egui::Context) -> Self {
-        let prefs = crate::preferences::load_user_preferences();
-        let initial_theme = prefs.theme;
-        theme::apply_theme(ctx, initial_theme);
+    /// Builds a [`PaintApp`] from already-loaded preferences and applies its theme to `ctx`.
+    fn from_loaded_preferences(
+        ctx: &egui::Context,
+        prefs: crate::preferences::UserPreferences,
+    ) -> Self {
+        theme::apply_theme(ctx, prefs.theme);
         #[cfg(not(target_arch = "wasm32"))]
         let app = {
             let mut state = PaintAppState::with_preferences(prefs);
@@ -225,7 +223,7 @@ impl PaintApp {
                 test,
                 expect(unused_mut, reason = "api_server is populated only outside tests")
             )]
-            let mut app = Self::from_state(state, Some(initial_theme));
+            let mut app = Self::from_state(state);
             #[cfg(not(test))]
             {
                 let wake_ctx = ctx.clone();
@@ -243,8 +241,14 @@ impl PaintApp {
             app
         };
         #[cfg(target_arch = "wasm32")]
-        let app = Self::from_state(PaintAppState::with_preferences(prefs), Some(initial_theme));
+        let app = Self::from_state(PaintAppState::with_preferences(prefs));
         app
+    }
+
+    /// Creates a new [`PaintApp`] and immediately applies the configured theme to `ctx`.
+    #[must_use]
+    pub fn new_with_ctx(ctx: &egui::Context) -> Self {
+        Self::from_loaded_preferences(ctx, crate::preferences::load_user_preferences())
     }
 
     /// Starts (or replaces) the embedded loopback `OpenAPI` server on this desktop [`PaintApp`]
@@ -746,10 +750,6 @@ impl PaintApp {
         }
     }
 
-    fn menu_button(ui: &mut egui::Ui, label: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
-        chrome::quiet_menu_button(ui, label, add_contents);
-    }
-
     /// Adds the menu item of `command`, named from the command table with right-aligned
     /// shortcut hint, and runs the command through the path shared with its shortcut and Omni Bar.
     fn menu_command(&mut self, ui: &mut egui::Ui, command: OmniCommand, enabled: bool) {
@@ -765,7 +765,7 @@ impl PaintApp {
     }
 
     fn ui_file_menu(&mut self, ui: &mut egui::Ui) {
-        Self::menu_button(ui, "File", |ui| {
+        chrome::quiet_menu_button(ui, "File", |ui| {
             self.menu_shortcut(ui, ShortcutCommand::New, true);
             self.menu_shortcut(ui, ShortcutCommand::Open, true);
             self.menu_command(ui, OmniCommand::PlaceImage, true);
@@ -783,7 +783,7 @@ impl PaintApp {
     }
 
     fn ui_edit_menu(&mut self, ui: &mut egui::Ui) {
-        Self::menu_button(ui, "Edit", |ui| {
+        chrome::quiet_menu_button(ui, "Edit", |ui| {
             let can_undo = self.state.history.can_undo();
             self.menu_shortcut(ui, ShortcutCommand::Undo, can_undo);
             let can_redo = self.state.history.can_redo();
@@ -816,7 +816,7 @@ impl PaintApp {
     }
 
     fn ui_image_menu(&mut self, ui: &mut egui::Ui) {
-        Self::menu_button(ui, "Image", |ui| {
+        chrome::quiet_menu_button(ui, "Image", |ui| {
             let resize = |entry: &&CommandEntry| entry.command == OmniCommand::ResizeCanvas;
             let transforms =
                 |entry: &&CommandEntry| matches!(entry.command, OmniCommand::Transform(_));
@@ -847,7 +847,7 @@ impl PaintApp {
     }
 
     fn ui_view_menu(&mut self, ui: &mut egui::Ui) {
-        Self::menu_button(ui, "View", |ui| {
+        chrome::quiet_menu_button(ui, "View", |ui| {
             for command in [
                 ShortcutCommand::ZoomIn,
                 ShortcutCommand::ZoomOut,
@@ -886,8 +886,7 @@ impl PaintApp {
                 ui.close();
             }
             ui.separator();
-            let (omni_label, omni_hint) = omni_bar_menu_parts();
-            let omni_a11y = omni_bar_menu_text();
+            let (omni_label, omni_hint, omni_a11y) = omni_bar_menu_parts();
             if chrome::menu_item_with_hint(ui, omni_label, &omni_hint, true, None, &omni_a11y)
                 .clicked()
             {
@@ -909,49 +908,47 @@ impl PaintApp {
         self.render_status_bar(ui);
     }
 
+    fn load_checker_texture(
+        ctx: &egui::Context,
+        active: UiTheme,
+    ) -> (UiTheme, egui::TextureHandle) {
+        let p = theme::palette_for(active);
+        let a = p.ground;
+        let b = p.panel;
+        let img = egui::ColorImage::from_rgba_unmultiplied(
+            [2, 2],
+            &[
+                a.r(),
+                a.g(),
+                a.b(),
+                0xff,
+                b.r(),
+                b.g(),
+                b.b(),
+                0xff,
+                b.r(),
+                b.g(),
+                b.b(),
+                0xff,
+                a.r(),
+                a.g(),
+                a.b(),
+                0xff,
+            ],
+        );
+        let handle = ctx.load_texture("crust_checker", img, egui::TextureOptions::NEAREST_REPEAT);
+        (active, handle)
+    }
+
     fn checker_texture(&mut self, ctx: &egui::Context) -> &egui::TextureHandle {
         let active = theme::active_theme(ctx);
-        let stale = !matches!(&self.checker_texture, Some((t, _)) if *t == active);
-        if stale {
-            let p = theme::palette_for(active);
-            let a = p.ground;
-            let b = p.panel;
-            let img = egui::ColorImage::from_rgba_unmultiplied(
-                [2, 2],
-                &[
-                    a.r(),
-                    a.g(),
-                    a.b(),
-                    0xff,
-                    b.r(),
-                    b.g(),
-                    b.b(),
-                    0xff,
-                    b.r(),
-                    b.g(),
-                    b.b(),
-                    0xff,
-                    a.r(),
-                    a.g(),
-                    a.b(),
-                    0xff,
-                ],
-            );
-            let handle =
-                ctx.load_texture("crust_checker", img, egui::TextureOptions::NEAREST_REPEAT);
-            self.checker_texture = Some((active, handle));
+        if matches!(&self.checker_texture, Some((t, _)) if *t != active) {
+            self.checker_texture = None;
         }
-        let (_, handle) = self.checker_texture.get_or_insert_with(|| {
-            let p = theme::palette_for(active);
-            let a = p.ground;
-            let img =
-                egui::ColorImage::from_rgba_unmultiplied([1, 1], &[a.r(), a.g(), a.b(), 0xff]);
-            (
-                active,
-                ctx.load_texture("crust_checker", img, egui::TextureOptions::NEAREST_REPEAT),
-            )
-        });
-        handle
+        &self
+            .checker_texture
+            .get_or_insert_with(|| Self::load_checker_texture(ctx, active))
+            .1
     }
 
     /// Paints one axis-aligned outline edge clipped to `visible` before generating dashes.
@@ -1308,17 +1305,19 @@ impl PaintApp {
         };
 
         let palette = theme::active_palette(ctx);
+        let mut brackets_visible = false;
         let window = egui::Window::new(title)
             .frame(palette.modal_frame())
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                brackets_visible = !ui.is_sizing_pass() && ui.is_visible();
                 let body_acted = self.ui_modal_body(ui, just_opened);
                 outcome = self.ui_modal_buttons(ui, enter_pressed && !body_acted);
             });
         if let Some(inner) = &window {
-            theme::paint_window_brackets(ctx, &inner.response, palette);
+            theme::paint_window_brackets(ctx, &inner.response, brackets_visible, palette);
         }
 
         self.apply_modal_outcome(outcome);
@@ -1331,9 +1330,8 @@ impl PaintApp {
             ActiveModal::Settings(draft) => draft.theme,
             _ => self.state.preferences.theme,
         };
-        if self.applied_theme != Some(wanted_theme) {
+        if theme::applied_theme(&ctx) != Some(wanted_theme) {
             theme::apply_theme(&ctx, wanted_theme);
-            self.applied_theme = Some(wanted_theme);
         }
         self.state
             .set_max_texture_side(ctx.input(|i| u32::try_from(i.max_texture_side).ok()));

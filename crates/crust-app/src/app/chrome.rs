@@ -301,9 +301,13 @@ pub(super) fn menu_item_with_hint(
     } else {
         MENU_HINT_GAP + hint_galley.size().x
     };
-    let desired_w = (check_reserve + label_galley.size().x + hint_reserve + 16.0)
-        .max(MENU_ITEM_MIN_WIDTH)
-        .max(ui.available_width());
+    let content_w =
+        (check_reserve + label_galley.size().x + hint_reserve + 16.0).max(MENU_ITEM_MIN_WIDTH);
+    let desired_w = if ui.is_sizing_pass() {
+        content_w
+    } else {
+        content_w.max(ui.available_width())
+    };
     let height = ui.spacing().interact_size.y.max(22.0);
     let sense = if enabled {
         egui::Sense::click()
@@ -338,8 +342,15 @@ pub(super) fn menu_item_with_hint(
             hint_color,
         );
     }
+    let effective_checked = checked.map(|was_checked| {
+        if resp.clicked() {
+            !was_checked
+        } else {
+            was_checked
+        }
+    });
     resp.widget_info(|| {
-        checked.map_or_else(
+        effective_checked.map_or_else(
             || egui::WidgetInfo::labeled(egui::Role::Button, enabled, a11y_label),
             |is_checked| {
                 egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, is_checked, a11y_label)
@@ -984,10 +995,11 @@ impl PaintApp {
         let summary = self.state.status_bar_summary();
         if let Some((facts, _)) = summary.rsplit_once(" · ") {
             let dirty = self.state.canvas.is_dirty();
-            let (state_glyph, state_word, state_color) = if dirty {
-                (ActionGlyph::Modified, "modified", palette.status_waiting)
+            let state_word = crate::state::dirty_status_word(dirty);
+            let (state_glyph, state_color) = if dirty {
+                (ActionGlyph::Modified, palette.status_waiting)
             } else {
-                (ActionGlyph::Clean, "clean", palette.status_live)
+                (ActionGlyph::Clean, palette.status_live)
             };
             let font_id = egui::FontId::monospace(11.5);
             let word_galley =

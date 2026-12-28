@@ -373,3 +373,324 @@ fn menu_item_with_hint_renders_right_aligned_steel_shortcut_hint() {
     assert!(hint_pos.x > label_pos.x + 80.0, "hint should align right");
     assert_eq!(hint_color, ds.steel);
 }
+
+#[test]
+fn dropdown_menu_items_size_tightly_and_fit_at_640_and_360() {
+    for width in [640.0_f32, 360.0_f32] {
+        for (menu_label, item_label, hint_label) in [
+            ("File", "Save As...", "Ctrl+Shift+S"),
+            ("Edit", "Settings...", "Ctrl+,"),
+        ] {
+            let ctx = egui::Context::default();
+            let mut app = PaintApp::new_with_ctx(&ctx);
+            app.state
+                .set_preferences_storage(crate::state::PreferencesStorage::MemoryOnly);
+            let run_sz = |app: &mut PaintApp, events: Vec<egui::Event>| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 480.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.render_ui(ui),
+                );
+                let mut texts = Vec::new();
+                for c in &out.shapes {
+                    if let egui::Shape::Text(t) = &c.shape {
+                        texts.push((
+                            t.galley.text().to_owned(),
+                            egui::Rect::from_min_size(t.pos, t.galley.size()),
+                            c.clip_rect,
+                        ));
+                    }
+                }
+                out.textures_delta.clear();
+                texts
+            };
+            let texts = run_sz(&mut app, vec![]);
+            let trigger = texts
+                .iter()
+                .find(|(s, _, _)| s == menu_label)
+                .expect("menu trigger visible")
+                .1
+                .center();
+            let _ = run_sz(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(trigger),
+                    egui::Event::PointerButton {
+                        pos: trigger,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: trigger,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            let _ = run_sz(&mut app, vec![]);
+            let open_texts = run_sz(&mut app, vec![]);
+            let (_, item_rect, _) = open_texts
+                .iter()
+                .find(|(s, _, _)| s == item_label)
+                .expect("menu item rendered");
+            let (_, hint_rect, hint_clip) = open_texts
+                .iter()
+                .find(|(s, _, _)| s == hint_label)
+                .expect("shortcut hint rendered");
+            assert!(hint_rect.left() > item_rect.right());
+            assert!(hint_rect.right() <= hint_clip.right() + 0.5);
+            assert!(
+                hint_rect.right() - item_rect.left() < width - 20.0,
+                "dropdown should size tightly instead of stretching across {width}pt"
+            );
+        }
+    }
+}
+
+#[test]
+fn menu_checkbox_announces_toggled_true_on_click() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let test_item = |ui: &mut egui::Ui, was_checked: bool| {
+        crate::app::chrome::menu_item_with_hint(
+            ui,
+            "Pixel Grid",
+            "Ctrl+G",
+            true,
+            Some(was_checked),
+            "Pixel Grid (Ctrl+G)",
+        )
+    };
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0));
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            let _ = test_item(ui, false);
+        },
+    );
+    out.textures_delta.clear();
+    let center = egui::pos2(80.0, 12.0);
+    let mut click_out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        |ui| {
+            let resp = test_item(ui, false);
+            assert!(resp.clicked());
+        },
+    );
+    let checked_node = click_out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .and_then(|u| {
+            u.nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some("Pixel Grid (Ctrl+G)"))
+        })
+        .expect("checkbox AccessKit node present");
+    assert_eq!(
+        checked_node.1.toggled(),
+        Some(egui::accesskit::Toggled::True)
+    );
+    click_out.textures_delta.clear();
+}
+
+#[test]
+fn menu_checkbox_announces_toggled_false_on_enter() {
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0));
+    let mut key_out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            let resp = crate::app::chrome::menu_item_with_hint(
+                ui,
+                "History Timeline",
+                "",
+                true,
+                Some(true),
+                "History Timeline",
+            );
+            resp.request_focus();
+        },
+    );
+    key_out.textures_delta.clear();
+    let mut key_fire = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ui| {
+            let resp = crate::app::chrome::menu_item_with_hint(
+                ui,
+                "History Timeline",
+                "",
+                true,
+                Some(true),
+                "History Timeline",
+            );
+            assert!(resp.clicked());
+        },
+    );
+    let timeline_node = key_fire
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .and_then(|u| {
+            u.nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some("History Timeline"))
+        })
+        .expect("History Timeline AccessKit node present");
+    assert_eq!(
+        timeline_node.1.toggled(),
+        Some(egui::accesskit::Toggled::False)
+    );
+    key_fire.textures_delta.clear();
+}
+
+#[test]
+fn modal_brackets_wait_for_visible_pass_and_canvas_brackets_stay_unclipped() {
+    let ds = theme::ThemePalette::dawn_signalis();
+    let count_modal_brackets = |shapes: &[egui::Shape]| {
+        shapes
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    egui::Shape::Rect(r)
+                        if r.fill == ds.spark
+                            && ((r.rect.width() - 8.0).abs() < 0.1
+                                && (r.rect.height() - 1.0).abs() < 0.1
+                                || (r.rect.width() - 1.0).abs() < 0.1
+                                    && (r.rect.height() - 8.0).abs() < 0.1)
+                )
+            })
+            .count()
+    };
+
+    // Fresh context capped to one pass: the initial sizing pass emits 0 modal brackets;
+    // the settled frame emits all 8 modal bracket arms.
+    let ctx = egui::Context::default();
+    let prev_max_passes = ctx.options(|o| o.max_passes);
+    ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    let mut app = PaintApp::new_with_ctx(&ctx);
+    app.state
+        .set_preferences_storage(crate::state::PreferencesStorage::MemoryOnly);
+    app.state.open_settings_modal();
+    let first_shapes = run_events(&ctx, &mut app, vec![]);
+    let first_count = count_modal_brackets(&first_shapes);
+    ctx.options_mut(|o| o.max_passes = prev_max_passes);
+    let settled_shapes = run_events(&ctx, &mut app, vec![]);
+    let settled_count = count_modal_brackets(&settled_shapes);
+    // Viewport always emits 8 canvas bracket arms; modal adds 8 more once visible.
+    assert_eq!(first_count, 8, "sizing pass should not emit modal brackets");
+    assert_eq!(
+        settled_count, 16,
+        "settled modal should emit all 4 L-reticles"
+    );
+
+    // 40x30 canvas at 100% zoom keeps all 4 L-reticle arms strictly inside their clip rect.
+    let canvas_ctx = egui::Context::default();
+    let mut canvas_app = PaintApp::new_with_ctx(&canvas_ctx);
+    canvas_app.state.canvas =
+        crust_core::Canvas::new(40, 30, crust_core::Color::WHITE).expect("40x30 canvas");
+    canvas_app.state.set_zoom(1.0);
+    canvas_app.state.texture_dirty = true;
+    let mut out = canvas_ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            ..Default::default()
+        },
+        |ui| canvas_app.render_ui(ui),
+    );
+    out.textures_delta.clear();
+    let mut visible_arms = 0_usize;
+    for clipped in &out.shapes {
+        if let egui::Shape::Rect(r) = &clipped.shape
+            && r.fill == ds.spark
+            && ((r.rect.width() - 8.0).abs() < 0.1 && (r.rect.height() - 1.0).abs() < 0.1
+                || (r.rect.width() - 1.0).abs() < 0.1 && (r.rect.height() - 8.0).abs() < 0.1)
+        {
+            assert!(
+                clipped.clip_rect.contains_rect(r.rect),
+                "canvas bracket arm {:?} clipped by {:?}",
+                r.rect,
+                clipped.clip_rect
+            );
+            visible_arms += 1;
+        }
+    }
+    assert_eq!(visible_arms, 8);
+}
+
+#[test]
+fn startup_theme_loads_default_when_missing_and_honors_saved_nocturne_prefs() {
+    let base =
+        std::env::temp_dir().join(format!("crust-startup-theme-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let path = base.join("preferences.json");
+
+    let ctx_missing = egui::Context::default();
+    let missing_prefs = crate::preferences::load_from_path(&path);
+    let _app_missing = PaintApp::from_loaded_preferences(&ctx_missing, missing_prefs);
+    assert_eq!(
+        theme::applied_theme(&ctx_missing),
+        Some(crate::preferences::UiTheme::DawnSignalis)
+    );
+
+    let custom = crate::preferences::UserPreferences {
+        theme: crate::preferences::UiTheme::NocturneForge,
+        ..crate::preferences::UserPreferences::default()
+    };
+    crate::preferences::save_to_path(&path, &custom).expect("save temp preferences");
+    let ctx_saved = egui::Context::default();
+    let saved_prefs = crate::preferences::load_from_path(&path);
+    let _app_saved = PaintApp::from_loaded_preferences(&ctx_saved, saved_prefs);
+    assert_eq!(
+        theme::applied_theme(&ctx_saved),
+        Some(crate::preferences::UiTheme::NocturneForge)
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
