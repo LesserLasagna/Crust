@@ -189,6 +189,7 @@ impl SettingsDraft {
             show_shortcut_hints: self.show_shortcut_hints,
             theme: self.theme,
             telemetry_opt_in: self.telemetry_opt_in,
+            auto_update: false,
         }
         .sanitized())
     }
@@ -388,6 +389,7 @@ impl PaintAppState {
             }
         }
 
+        validated.auto_update = self.preferences.auto_update;
         self.apply_preferences(validated.clone());
         let save_result = match &self.preferences_storage {
             PreferencesStorage::MemoryOnly => Ok(()),
@@ -410,5 +412,49 @@ impl PaintAppState {
                 self.status_message = format!("Settings applied (not persisted: {err})");
             }
         }
+    }
+
+    /// Toggles and persists the `Help -> Auto-Update` preference.
+    pub(crate) fn set_auto_update(&mut self, enabled: bool) {
+        self.preferences.auto_update = enabled;
+        let save_result = match &self.preferences_storage {
+            PreferencesStorage::MemoryOnly => Ok(()),
+            PreferencesStorage::PlatformDefault => {
+                crate::preferences::save_user_preferences(&self.preferences)
+            }
+            #[cfg(all(not(target_arch = "wasm32"), test))]
+            PreferencesStorage::File(path) => {
+                crate::preferences::save_to_path(path, &self.preferences)
+            }
+        };
+        if let Err(err) = save_result {
+            self.status_message = format!("Auto-Update applied (not persisted: {err})");
+        }
+    }
+
+    /// Opens the `Help -> About Crust` modal dialog when no document modal is active.
+    pub(crate) fn open_about_modal(&mut self) {
+        if self.modal != ActiveModal::None
+            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
+        {
+            return;
+        }
+        self.drag = None;
+        self.modal = ActiveModal::About;
+    }
+
+    /// Opens the `Help -> Check for Updates...` modal dialog when no document modal is active.
+    pub(crate) fn open_check_updates_modal(&mut self) {
+        if self.modal != ActiveModal::None
+            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
+        {
+            return;
+        }
+        self.drag = None;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.update_check = crate::updates::UpdateCheckState::WebManaged;
+        }
+        self.modal = ActiveModal::CheckUpdates;
     }
 }

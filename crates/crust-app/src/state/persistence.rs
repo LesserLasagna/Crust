@@ -205,6 +205,24 @@ impl PaintAppState {
         self.request_guarded_action(PendingAction::Quit);
     }
 
+    /// Requests restarting the desktop app after an update, prompting if the canvas is dirty.
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(test)),
+        expect(dead_code, reason = "binary restart is desktop-only")
+    )]
+    pub(crate) fn request_update_restart(&mut self) {
+        self.request_guarded_action(PendingAction::RestartForUpdate);
+    }
+
+    /// Requests reloading the browser page after a web update, prompting if the canvas is dirty.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(dead_code, reason = "page reload is wasm32-only")
+    )]
+    pub(crate) fn request_update_reload(&mut self) {
+        self.request_guarded_action(PendingAction::ReloadForUpdate);
+    }
+
     pub(super) fn request_guarded_action(&mut self, action: PendingAction) {
         self.cancel_stroke();
         self.pending_after_save = None;
@@ -231,6 +249,13 @@ impl PaintAppState {
                 }
             }
             PendingAction::Quit => self.should_quit = true,
+            PendingAction::RestartForUpdate => {
+                self.should_relaunch = true;
+                self.should_quit = true;
+            }
+            PendingAction::ReloadForUpdate => {
+                self.should_reload_web = true;
+            }
         }
     }
 

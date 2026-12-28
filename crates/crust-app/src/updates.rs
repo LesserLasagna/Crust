@@ -1,6 +1,5 @@
 //! Application metadata, `SemVer` release parsing, desktop link dispatch, and on-demand update checking.
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
 use std::cmp::Ordering;
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
 use std::process::{Command, Stdio};
@@ -8,7 +7,6 @@ use std::process::{Command, Stdio};
 use std::{sync::mpsc, thread, time::Duration};
 
 use eframe::egui;
-#[cfg(any(not(target_arch = "wasm32"), test))]
 use serde_json::Value;
 
 /// Canonical GitHub repository URL sourced from `Cargo.toml`.
@@ -170,20 +168,12 @@ pub(crate) enum UpdateCheckState {
     #[default]
     Idle,
     /// Running version is up to date with (or newer than) the latest GitHub release.
-    #[cfg_attr(
-        all(target_arch = "wasm32", not(test)),
-        expect(dead_code, reason = "desktop update worker state; shared UI enum")
-    )]
     UpToDate {
         current: String,
         latest: String,
         release_url: String,
     },
     /// A newer GitHub release is available.
-    #[cfg_attr(
-        all(target_arch = "wasm32", not(test)),
-        expect(dead_code, reason = "desktop update worker state; shared UI enum")
-    )]
     UpdateAvailable {
         current: String,
         latest: String,
@@ -209,7 +199,6 @@ pub(crate) enum UpdateCheckState {
 }
 
 /// `SemVer` 2.0.0 version representation ignoring `+build` metadata during comparison.
-#[cfg(any(not(target_arch = "wasm32"), test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SemVer {
     major: u64,
@@ -218,14 +207,12 @@ struct SemVer {
     prerelease: Vec<PrereleaseId>,
 }
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PrereleaseId {
     Numeric(u64),
     AlphaNum(String),
 }
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
 impl Ord for PrereleaseId {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
@@ -238,14 +225,12 @@ impl Ord for PrereleaseId {
     }
 }
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
 impl PartialOrd for PrereleaseId {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
 impl Ord for SemVer {
     fn cmp(&self, other: &Self) -> Ordering {
         let core =
@@ -271,14 +256,12 @@ impl Ord for SemVer {
     }
 }
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
 impl PartialOrd for SemVer {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
 fn is_valid_semver_ident(ident: &str) -> bool {
     !ident.is_empty()
         && ident
@@ -286,7 +269,6 @@ fn is_valid_semver_ident(ident: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
 }
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
 impl SemVer {
     fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
@@ -387,7 +369,6 @@ impl SemVer {
     }
 }
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
 fn parse_numeric_component(part: &str, full: &str) -> Result<u64, String> {
     if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("invalid version component `{part}` in `{full}`"));
@@ -571,6 +552,519 @@ pub(crate) fn spawn_update_check(ctx: egui::Context) -> mpsc::Receiver<UpdateChe
         return err_rx;
     }
     receiver
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
+    0xc671_78f2,
+];
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+fn sha256_compress_block(hash: &mut [u32; 8], chunk: &[u8; 64]) {
+    let mut schedule = [0_u32; 64];
+    for (slot, word) in schedule.iter_mut().zip(chunk.as_chunks::<4>().0) {
+        *slot = u32::from_be_bytes(*word);
+    }
+    for idx in 16..64 {
+        let w15 = schedule.get(idx - 15).copied().unwrap_or(0);
+        let w2 = schedule.get(idx - 2).copied().unwrap_or(0);
+        let w16 = schedule.get(idx - 16).copied().unwrap_or(0);
+        let w7 = schedule.get(idx - 7).copied().unwrap_or(0);
+        let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+        let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+        if let Some(slot) = schedule.get_mut(idx) {
+            *slot = w16.wrapping_add(s0).wrapping_add(w7).wrapping_add(s1);
+        }
+    }
+    let [
+        mut sa,
+        mut sb,
+        mut sc,
+        mut sd,
+        mut se,
+        mut sf,
+        mut sg,
+        mut sh,
+    ] = *hash;
+    for (k_val, sched_val) in SHA256_K.iter().copied().zip(schedule) {
+        let s1 = se.rotate_right(6) ^ se.rotate_right(11) ^ se.rotate_right(25);
+        let ch = (se & sf) ^ ((!se) & sg);
+        let temp1 = sh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(k_val)
+            .wrapping_add(sched_val);
+        let s0 = sa.rotate_right(2) ^ sa.rotate_right(13) ^ sa.rotate_right(22);
+        let maj = (sa & sb) ^ (sa & sc) ^ (sb & sc);
+        let temp2 = s0.wrapping_add(maj);
+
+        sh = sg;
+        sg = sf;
+        sf = se;
+        se = sd.wrapping_add(temp1);
+        sd = sc;
+        sc = sb;
+        sb = sa;
+        sa = temp1.wrapping_add(temp2);
+    }
+    let add = [sa, sb, sc, sd, se, sf, sg, sh];
+    for (acc, delta) in hash.iter_mut().zip(add) {
+        *acc = acc.wrapping_add(delta);
+    }
+}
+
+/// Computes lowercase hex-encoded SHA-256 over `data` in pure Rust (FIPS 180-4).
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    let mut hash: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        sha256_compress_block(&mut hash, chunk);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in hash {
+        use std::fmt::Write;
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
+
+/// Verifies `archive_bytes` against the matching `asset_name` entry in `SHA256SUMS`.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn verify_archive_sha256(
+    archive_bytes: &[u8],
+    sha256sums: &str,
+    asset_name: &str,
+) -> Result<(), String> {
+    let expected = sha256sums
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let digest = parts.next()?;
+            let name = parts.next()?.trim_start_matches('*');
+            (name == asset_name
+                && digest.len() == 64
+                && digest.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| digest.to_ascii_lowercase())
+        })
+        .ok_or_else(|| format!("SHA256SUMS does not contain an entry for {asset_name}."))?;
+    let actual = sha256_hex(archive_bytes);
+    if actual != expected {
+        return Err(format!(
+            "SHA-256 verification failed for {asset_name} (expected {expected}, got {actual})."
+        ));
+    }
+    Ok(())
+}
+
+/// Checks whether `exe_path` resides in a writable user-owned directory rather than a
+/// package-manager or read-only system location.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn check_install_writable(exe_path: &std::path::Path) -> Result<(), String> {
+    const SYSTEM_PREFIXES: &[&str] = &[
+        "/usr/bin",
+        "/usr/local/bin",
+        "/bin",
+        "/sbin",
+        "/opt",
+        "/snap",
+        "/nix/store",
+    ];
+    for prefix in SYSTEM_PREFIXES {
+        if exe_path.starts_with(prefix) {
+            return Err(format!(
+                "Crust is installed in a system/package-managed location ({}). Please update via your package manager or download manually from GitHub Releases.",
+                exe_path.display()
+            ));
+        }
+    }
+    let Some(parent) = exe_path.parent() else {
+        return Err("Unable to determine executable directory for self-update.".to_owned());
+    };
+    let probe = parent.join(format!(".crust-update-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(err) => Err(format!(
+            "Install directory {} is not writable ({err}). Please update via your package manager or download manually from GitHub Releases.",
+            parent.display()
+        )),
+    }
+}
+
+/// Atomically replaces `target` with `staged`, rolling back to `<target>.bak` on rename failure.
+#[cfg(not(target_arch = "wasm32"))]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn atomic_replace_binary(
+    target: &std::path::Path,
+    staged: &std::path::Path,
+) -> Result<(), String> {
+    if !staged.is_file() {
+        return Err(format!("Staged binary missing at {}.", staged.display()));
+    }
+    let backup = target.with_extension("bak");
+    let _ = std::fs::remove_file(&backup);
+    let had_target = target.exists();
+    if had_target {
+        std::fs::rename(target, &backup)
+            .map_err(|err| format!("Failed to stage existing binary backup: {err}"))?;
+    }
+    if let Err(err) = std::fs::rename(staged, target) {
+        if had_target {
+            let _ = std::fs::rename(&backup, target);
+        }
+        return Err(format!("Failed to install updated binary: {err}"));
+    }
+    let _ = std::fs::remove_file(&backup);
+    Ok(())
+}
+
+/// Returns the canonical release archive filename for the current desktop target.
+#[cfg(not(target_arch = "wasm32"))]
+fn platform_asset_name() -> Result<&'static str, String> {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Ok("crust-linux-x86_64.tar.gz")
+    } else {
+        Err(format!(
+            "Automatic binary replacement is not packaged for {} / {}; please download from GitHub Releases.",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
+    }
+}
+
+/// Downloads `url` using `agent` enforcing HTTPS and `max_bytes`.
+#[cfg(not(target_arch = "wasm32"))]
+fn download_bounded_https(
+    agent: &ureq::Agent,
+    url: &str,
+    max_bytes: u64,
+    user_agent: &str,
+) -> Result<Vec<u8>, String> {
+    if !url.starts_with(RELEASES_PATH_PREFIX) {
+        return Err(format!(
+            "Refusing non-canonical release download URL: {url}"
+        ));
+    }
+    let response = agent
+        .get(url)
+        .header("User-Agent", user_agent)
+        .call()
+        .map_err(|err| format!("Download failed for {url}: {err}"))?;
+    let mut reader = response.into_body().into_reader();
+    let mut out = Vec::new();
+    let mut buf = [0_u8; 16 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut reader, &mut buf)
+            .map_err(|err| format!("Failed reading download stream: {err}"))?;
+        if n == 0 {
+            break;
+        }
+        if (out.len() as u64).saturating_add(n as u64) > max_bytes {
+            return Err(format!(
+                "Download exceeded maximum size limit ({max_bytes} bytes)."
+            ));
+        }
+        if let Some(slice) = buf.get(..n) {
+            out.extend_from_slice(slice);
+        }
+    }
+    Ok(out)
+}
+
+/// Downloads, SHA-256 verifies, extracts, and atomically installs release `tag` on desktop.
+#[cfg(not(target_arch = "wasm32"))]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn install_verified_release_blocking(tag: &str) -> Result<String, String> {
+    let clean_tag = tag.trim();
+    if clean_tag.is_empty()
+        || clean_tag.contains('/')
+        || clean_tag.contains("..")
+        || clean_tag
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Invalid release tag for self-update.".to_owned());
+    }
+    let tag_with_v = if clean_tag.starts_with('v') || clean_tag.starts_with('V') {
+        clean_tag.to_owned()
+    } else {
+        format!("v{clean_tag}")
+    };
+    let asset = platform_asset_name()?;
+    let exe_path = std::env::current_exe()
+        .map_err(|err| format!("Unable to locate running executable: {err}"))?;
+    check_install_writable(&exe_path)?;
+    let parent = exe_path
+        .parent()
+        .ok_or_else(|| "Unable to determine executable parent directory.".to_owned())?;
+
+    let sums_url = format!("{RELEASES_PATH_PREFIX}download/{tag_with_v}/SHA256SUMS");
+    let archive_url = format!("{RELEASES_PATH_PREFIX}download/{tag_with_v}/{asset}");
+    let user_agent = format!("crust/{}", running_version());
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .max_redirects(5)
+        .build()
+        .new_agent();
+
+    let sums_bytes =
+        download_bounded_https(&agent, &sums_url, MAX_RELEASE_BODY_BYTES, &user_agent)?;
+    let sums_text =
+        String::from_utf8(sums_bytes).map_err(|_| "SHA256SUMS is not valid UTF-8.".to_owned())?;
+    let archive_bytes =
+        download_bounded_https(&agent, &archive_url, 64 * 1024 * 1024, &user_agent)?;
+    verify_archive_sha256(&archive_bytes, &sums_text, asset)?;
+
+    let staging = parent.join(format!(".crust-update-stage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)
+        .map_err(|err| format!("Failed to create staging directory: {err}"))?;
+    let archive_path = staging.join(asset);
+    if let Err(err) = std::fs::write(&archive_path, &archive_bytes) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(format!("Failed to write staged archive: {err}"));
+    }
+
+    let list_out = std::process::Command::new("tar")
+        .arg("-tzf")
+        .arg(&archive_path)
+        .output();
+    let Ok(list) = list_out else {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err("Failed to inspect release archive with tar.".to_owned());
+    };
+    if !list.status.success() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err("Release archive failed tar integrity check.".to_owned());
+    }
+    let listing = String::from_utf8_lossy(&list.stdout);
+    for entry in listing.lines() {
+        if entry.starts_with('/') || entry.split('/').any(|seg| seg == "..") {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(format!("Unsafe archive entry rejected: {entry}"));
+        }
+    }
+
+    let extract_status = std::process::Command::new("tar")
+        .arg("-xzf")
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(&staging)
+        .arg("crust")
+        .status();
+    let extracted = staging.join("crust");
+    let ok = extract_status.is_ok_and(|s| s.success()) && extracted.is_file();
+    if !ok {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err("Failed to extract crust binary from release archive.".to_owned());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&extracted, std::fs::Permissions::from_mode(0o755));
+    }
+    let replace_res = atomic_replace_binary(&exe_path, &extracted);
+    let _ = std::fs::remove_dir_all(&staging);
+    replace_res?;
+    Ok(tag_with_v)
+}
+
+/// Spawns a background desktop worker to download, verify, and install `tag`.
+#[cfg(not(target_arch = "wasm32"))]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn spawn_self_update(
+    ctx: egui::Context,
+    tag: String,
+) -> mpsc::Receiver<Result<String, String>> {
+    let (sender, receiver) = mpsc::channel();
+    let spawn_result = thread::Builder::new()
+        .name("crust-self-update".to_owned())
+        .spawn(move || {
+            let outcome = install_verified_release_blocking(&tag);
+            let _ = sender.send(outcome);
+            ctx.request_repaint();
+        });
+    if let Err(err) = spawn_result {
+        let (err_tx, err_rx) = mpsc::channel();
+        let _ = err_tx.send(Err(format!("Failed to launch self-update worker: {err}")));
+        return err_rx;
+    }
+    receiver
+}
+
+/// Relaunches the current executable after a verified self-update.
+#[cfg(not(target_arch = "wasm32"))]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn relaunch_current_exe() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    #[cfg(not(test))]
+    {
+        Command::new(exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(test)]
+    {
+        let _ = exe;
+        true
+    }
+}
+
+/// Parses same-origin `/version.json` on `wasm32` (`connect-src 'self'`) against `current_version`.
+#[cfg(any(target_arch = "wasm32", test))]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn parse_web_version_json(
+    current_version: &str,
+    json_body: &str,
+) -> Result<UpdateCheckState, String> {
+    let current = SemVer::parse(current_version)?;
+    let parsed: Value = serde_json::from_str(json_body)
+        .map_err(|err| format!("Invalid /version.json metadata: {err}"))?;
+    let raw_version = parsed
+        .get("version")
+        .and_then(Value::as_str)
+        .or_else(|| parsed.get("tag").and_then(Value::as_str))
+        .ok_or_else(|| "/version.json missing version field".to_owned())?;
+    let latest = SemVer::parse(raw_version)?;
+    let current_str = current.canonical();
+    let latest_str = latest.canonical();
+    if latest > current {
+        Ok(UpdateCheckState::UpdateAvailable {
+            current: current_str,
+            latest: latest_str.clone(),
+            release_name: format!("Crust Web v{latest_str}"),
+            release_url: RELEASES_URL.to_owned(),
+            notes_excerpt: Some("A newer WebAssembly build is live on this origin.".to_owned()),
+        })
+    } else {
+        Ok(UpdateCheckState::UpToDate {
+            current: current_str,
+            latest: latest_str,
+            release_url: RELEASES_URL.to_owned(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -768,6 +1262,70 @@ mod tests {
         assert!(matches!(
             fetch_latest_release_with_agent(&agent, &err_url, "0.1.0"),
             UpdateCheckState::Error(_)
+        ));
+    }
+
+    #[test]
+    fn sha256_hex_matches_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn parse_sha256sums_and_verify_archive_rejects_mismatch() {
+        let payload = b"crust-binary-payload";
+        let digest = sha256_hex(payload);
+        let sums = format!("{digest}  crust-linux-x86_64.tar.gz\n");
+        assert!(verify_archive_sha256(payload, &sums, "crust-linux-x86_64.tar.gz").is_ok());
+        assert!(verify_archive_sha256(b"tampered", &sums, "crust-linux-x86_64.tar.gz").is_err());
+        assert!(verify_archive_sha256(payload, &sums, "missing.tar.gz").is_err());
+    }
+
+    #[test]
+    fn check_install_writable_flags_system_and_readonly_paths() {
+        let sys_err = check_install_writable(std::path::Path::new("/usr/bin/crust")).unwrap_err();
+        assert!(sys_err.contains("package manager") || sys_err.contains("Releases"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn atomic_replace_binary_replaces_and_rolls_back_on_error() {
+        let base = std::env::temp_dir().join(format!("crust-self-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let target = base.join("crust");
+        let staged = base.join("crust.new");
+        std::fs::write(&target, b"old-bin").unwrap();
+        std::fs::write(&staged, b"new-bin").unwrap();
+
+        atomic_replace_binary(&target, &staged).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-bin");
+        assert!(!base.join("crust.bak").exists());
+
+        // Missing staged binary should leave target intact with no leftover backup.
+        let err = atomic_replace_binary(&target, &base.join("missing")).unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-bin");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_same_origin_version_json_detects_newer_web_release() {
+        let newer = r#"{"version":"9.9.9","tag":"v9.9.9"}"#;
+        assert!(matches!(
+            parse_web_version_json("0.1.0", newer),
+            Ok(UpdateCheckState::UpdateAvailable { latest, .. }) if latest == "9.9.9"
+        ));
+        let same = r#"{"version":"0.1.0","tag":"v0.1.0"}"#;
+        assert!(matches!(
+            parse_web_version_json("0.1.0", same),
+            Ok(UpdateCheckState::UpToDate { .. })
         ));
     }
 }

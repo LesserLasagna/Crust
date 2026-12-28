@@ -694,6 +694,8 @@ fn trigger_pending_request(state: &mut PaintAppState, action: PendingAction) {
             state.request_open_dropped_png("dropped.png".to_owned(), png);
         }
         PendingAction::Quit => state.request_quit(),
+        PendingAction::RestartForUpdate => state.request_update_restart(),
+        PendingAction::ReloadForUpdate => state.request_update_reload(),
     }
 }
 
@@ -715,6 +717,15 @@ fn assert_pending_action_executed(state: &PaintAppState, action: PendingAction) 
         PendingAction::Quit => {
             assert_eq!(state.modal, ActiveModal::None);
             assert!(state.should_quit);
+        }
+        PendingAction::RestartForUpdate => {
+            assert_eq!(state.modal, ActiveModal::None);
+            assert!(state.should_quit);
+            assert!(state.should_relaunch);
+        }
+        PendingAction::ReloadForUpdate => {
+            assert_eq!(state.modal, ActiveModal::None);
+            assert!(state.should_reload_web);
         }
     }
 }

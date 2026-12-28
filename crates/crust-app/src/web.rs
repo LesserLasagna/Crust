@@ -12,6 +12,55 @@ pub(crate) fn set_document_title(title: &str) {
     }
 }
 
+#[wasm_bindgen(inline_js = r#"
+export function reload_browser_page() {
+    if (typeof window !== "undefined" && window.location) {
+        window.location.reload();
+    }
+}
+export async function fetch_same_origin_version_json() {
+    try {
+        const resp = await fetch("/version.json", { cache: "no-store", credentials: "same-origin" });
+        if (!resp.ok) {
+            return "";
+        }
+        return await resp.text();
+    } catch (_) {
+        return "";
+    }
+}
+"#)]
+extern "C" {
+    fn reload_browser_page();
+    async fn fetch_same_origin_version_json() -> wasm_bindgen::JsValue;
+}
+
+/// Reloads the current browser page on `wasm32`.
+pub(crate) fn reload_page() {
+    reload_browser_page();
+}
+
+/// Fetches same-origin `/version.json` (`connect-src 'self'`) without third-party requests.
+pub(crate) fn spawn_web_version_check(
+    ctx: eframe::egui::Context,
+    sender: std::sync::mpsc::Sender<crate::updates::UpdateCheckState>,
+) {
+    wasm_bindgen_futures::spawn_local(async move {
+        let raw = fetch_same_origin_version_json()
+            .await
+            .as_string()
+            .unwrap_or_default();
+        let outcome = if raw.trim().is_empty() {
+            crate::updates::UpdateCheckState::WebManaged
+        } else {
+            crate::updates::parse_web_version_json(crate::updates::running_version(), &raw)
+                .unwrap_or(crate::updates::UpdateCheckState::WebManaged)
+        };
+        let _ = sender.send(outcome);
+        ctx.request_repaint();
+    });
+}
+
 /// Mounts the Crust editor onto the HTML `<canvas>` identified by `canvas_id`.
 ///
 /// # Errors

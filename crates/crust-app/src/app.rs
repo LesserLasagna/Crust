@@ -154,6 +154,15 @@ pub struct PaintApp {
     /// Receiver for explicit desktop `Help -> Check for Updates...` worker results.
     #[cfg(not(target_arch = "wasm32"))]
     update_rx: Option<mpsc::Receiver<UpdateCheckState>>,
+    /// Receiver for desktop verified self-update installation results.
+    #[cfg(not(target_arch = "wasm32"))]
+    self_update_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    /// Latest desktop self-update installation outcome, if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    self_update_status: Option<Result<String, String>>,
+    /// Receiver for `wasm32` same-origin `/version.json` update checks.
+    #[cfg(target_arch = "wasm32")]
+    web_update_rx: Option<std::sync::mpsc::Receiver<crate::updates::UpdateCheckState>>,
     /// Embedded loopback `OpenAPI` server lifetime handle (`crust-api`).
     #[cfg(not(target_arch = "wasm32"))]
     api_server: Option<crate::api::ApiServerHandle>,
@@ -192,6 +201,12 @@ impl PaintApp {
             text_overlay_rect: None,
             #[cfg(not(target_arch = "wasm32"))]
             update_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            self_update_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            self_update_status: None,
+            #[cfg(target_arch = "wasm32")]
+            web_update_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
             api_server: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1094,6 +1109,12 @@ impl PaintApp {
                         "You have unsaved changes. Save before opening another file?"
                     }
                     PendingAction::Quit => "You have unsaved changes. Save before quitting?",
+                    PendingAction::RestartForUpdate => {
+                        "You have unsaved changes. Save before restarting to apply the update?"
+                    }
+                    PendingAction::ReloadForUpdate => {
+                        "You have unsaved changes. Save before reloading to apply the update?"
+                    }
                 };
                 ui.label(prompt);
             }
@@ -1341,6 +1362,7 @@ impl PaintApp {
         {
             self.pump_web_io(&ctx);
             self.pump_web_clipboard(&ctx);
+            self.pump_web_update_check();
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.pump_update_check();
@@ -1359,6 +1381,7 @@ impl PaintApp {
         {
             self.pump_web_io(&ctx);
             self.pump_web_clipboard(&ctx);
+            self.pump_web_update_check();
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.pump_update_check();
@@ -1370,10 +1393,19 @@ impl PaintApp {
             crate::web::set_document_title(&title);
             self.last_title = title;
         }
+        #[cfg(target_arch = "wasm32")]
+        if self.state.should_reload_web {
+            self.state.should_reload_web = false;
+            crate::web::reload_page();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.state.should_quit {
             if let Some(mut server) = self.api_server.take() {
                 server.shutdown();
+            }
+            if self.state.should_relaunch {
+                self.state.should_relaunch = false;
+                let _ = crate::updates::relaunch_current_exe();
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }

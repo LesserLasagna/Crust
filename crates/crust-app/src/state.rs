@@ -183,6 +183,18 @@ pub(crate) enum PendingAction {
         expect(dead_code, reason = "window quit is desktop-only")
     )]
     Quit,
+    /// Relaunch the desktop application after installing a verified update.
+    #[cfg_attr(
+        all(target_arch = "wasm32", not(test)),
+        expect(dead_code, reason = "binary restart is desktop-only")
+    )]
+    RestartForUpdate,
+    /// Reload the browser page (`wasm32`) to activate a newer deployed build.
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), not(test)),
+        expect(dead_code, reason = "page reload is wasm32-only")
+    )]
+    ReloadForUpdate,
 }
 
 #[expect(
@@ -515,6 +527,10 @@ pub(crate) struct PaintAppState {
     pub(crate) texture_dirty: bool,
     /// Set to `true` when the user triggers Quit.
     pub(crate) should_quit: bool,
+    /// Set to `true` when the desktop binary should relaunch after a verified update.
+    pub(crate) should_relaunch: bool,
+    /// Set to `true` when `wasm32` should reload the browser page for a web update.
+    pub(crate) should_reload_web: bool,
     /// Whether `Shift` is held, constraining `Line`, `Rect`, and `Ellipse` drags.
     pub(crate) constrain_shapes: bool,
     /// Open Text tool entry awaiting commit or cancel, if any.
@@ -596,6 +612,8 @@ impl PaintAppState {
             max_texture_side: None,
             texture_dirty: true,
             should_quit: false,
+            should_relaunch: false,
+            should_reload_web: false,
             constrain_shapes: false,
             text_entry: None,
             next_text_entry_id: 1,
@@ -1395,32 +1413,6 @@ impl PaintAppState {
             self.pending_dropped_file = None;
         }
         self.modal = ActiveModal::None;
-    }
-
-    /// Opens the `Help -> About Crust` modal dialog when no document modal is active.
-    pub(crate) fn open_about_modal(&mut self) {
-        if self.modal != ActiveModal::None
-            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
-        {
-            return;
-        }
-        self.drag = None;
-        self.modal = ActiveModal::About;
-    }
-
-    /// Opens the `Help -> Check for Updates...` modal dialog when no document modal is active.
-    pub(crate) fn open_check_updates_modal(&mut self) {
-        if self.modal != ActiveModal::None
-            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
-        {
-            return;
-        }
-        self.drag = None;
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.update_check = UpdateCheckState::WebManaged;
-        }
-        self.modal = ActiveModal::CheckUpdates;
     }
 
     /// Dispatches a keyboard shortcut command.
