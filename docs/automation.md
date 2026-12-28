@@ -100,13 +100,23 @@ pushes the revised head, and re-scores. During implementation delivery, if a
 trusted completed current-head Droid review reports actionable open findings
 and every unresolved review thread is strictly a bot-authored
 `droid-finding:v1` thread with no human replies, those findings enter the same
-bounded `attempts.revision` budget as untrusted review data; only after the
+bounded `attempts.revision` budget as untrusted review data (evaluated before
+final merge-approval enforcement, while approval still gates merge); the
 revised commit passes handoff invariants, the full gate, independent scorers,
-and remote push does the controller reply with the fix commit and resolve those
-bot threads, then await fresh exact-head CI and Droid review before merge. Any
-human-authored or human-participated thread, any finding on a metadata-only PR,
-or an exhausted revision budget fails closed without launching a worker or
-resolving threads.
+and remote push while leaving all review threads open so the fresh exact-head
+Droid review independently verifies every finding instead of treating resolved
+threads as dismissals. Only after a clean current-head Droid review passes with
+zero open findings and no security findings—and after an immediate live re-read
+confirms exact PR head/base identity and zero human participation across all
+unresolved threads—does the controller resolve prior-head bot-only
+`droid-finding:v1` threads whose finding IDs are explicitly marked `resolved`
+in the current-head review state (resolving each thread atomically before
+posting its verification reply so partial writes never leave a User reply
+blocking recovery), then recheck mergeability. Any human-authored or
+human-participated thread on any existing PR (draft or ready, even when local
+adoption commits a new head), any unverified or dismissed finding ID, any
+finding on a metadata-only PR, or an exhausted revision or wait budget fails
+closed without launching a worker or mutating threads.
 
 `factory/runtime-policy.json` is the budget source: three revision attempts,
 three main-refresh attempts, ten minutes per worker/external wait, and a

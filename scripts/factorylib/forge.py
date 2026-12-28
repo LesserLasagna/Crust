@@ -116,7 +116,12 @@ def _clean_review_text(value, limit):
     return cleaned[:limit]
 
 
-def open_review_findings(state, *, max_findings=12):
+TRUSTED_REVIEW_BOT_LOGINS = ("github-actions", "factory-droid")
+TRUSTED_REVIEW_BOT_REST_LOGINS = tuple(f"{login}[bot]" for login in TRUSTED_REVIEW_BOT_LOGINS)
+MAX_OPEN_REVIEW_FINDINGS = 12
+
+
+def open_review_findings(state):
     """Extract bounded untrusted finding summaries from validated droid-review state."""
     if not isinstance(state, dict) or not isinstance(state.get("findings"), list):
         return []
@@ -142,6 +147,8 @@ def open_review_findings(state, *, max_findings=12):
             continue
         seen.add(key)
         parts = [f"[{severity}]" if severity in ("P0", "P1", "P2") else "[finding]"]
+        if finding_id:
+            parts.append(f"({finding_id})")
         if location:
             parts.append(location)
         if title:
@@ -149,9 +156,24 @@ def open_review_findings(state, *, max_findings=12):
         prefix = " ".join(parts)
         text = f"{prefix}: {body}" if body else prefix
         summaries.append(text[:1200])
-        if len(summaries) >= max_findings:
+        if len(summaries) >= MAX_OPEN_REVIEW_FINDINGS:
             break
     return summaries
+
+
+def resolved_review_finding_ids(state):
+    """Return finding IDs explicitly marked resolved (never dismissed or open) in validated state."""
+    if not isinstance(state, dict) or not isinstance(state.get("findings"), list):
+        return set()
+    resolved = set()
+    for entry in state["findings"]:
+        if not isinstance(entry, dict) or entry.get("state") != "resolved":
+            continue
+        detail = entry.get("finding")
+        identifier = detail.get("id") if isinstance(detail, dict) else entry.get("id")
+        if isinstance(identifier, str) and identifier:
+            resolved.add(identifier)
+    return resolved
 
 
 def completed_review_details(forge, comments, head, pr_number, base_ref, base_sha, *,
@@ -160,7 +182,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
     any_security = r"security review:\s*(?:no findings\.|[1-9][0-9]*\s+(?:open\s+|security\s+)?findings?\b)"
     security_pattern = clean_security if require_resolved else any_security
     for comment in comments:
-        if comment.get("user", {}).get("login") not in ("github-actions[bot]", "factory-droid[bot]"):
+        if comment.get("user", {}).get("login") not in TRUSTED_REVIEW_BOT_REST_LOGINS:
             continue
         body = comment.get("body", "")
         marker = re.search(r"<!-- droid-review-completed:v1 head=([a-f0-9]{40}) run=([0-9]+) attempt=([0-9]+) -->", body)
