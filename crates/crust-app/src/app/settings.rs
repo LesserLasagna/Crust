@@ -3,7 +3,7 @@
 use crust_core::Color;
 use eframe::egui;
 
-use super::chrome::{add_focus_ring_text_edit, mono, with_focus_scroll_clearance};
+use super::chrome::{add_focus_ring_text_edit, focus_scroll_margin, mono};
 use super::{PaintApp, forge_primary_button, forge_secondary_button, to_color32};
 use crate::preferences::{
     ChromeDensity, MAX_HISTORY_LIMIT, MAX_PIXEL_GRID_ZOOM, MIN_HISTORY_LIMIT, MIN_PIXEL_GRID_ZOOM,
@@ -407,34 +407,33 @@ impl PaintApp {
             egui::ScrollArea::vertical()
                 .id_salt(("settings_section_scroll", draft.section as u8))
                 .max_height(max_scroll_height)
+                .content_margin(focus_scroll_margin(ui.ctx()))
                 .animated(false)
                 .show(ui, |ui| {
-                    with_focus_scroll_clearance(ui, |ui| {
-                        ui.set_max_width(max_width);
-                        match draft.section {
-                            SettingsSection::Canvas => {
-                                body_acted |= render_canvas_section(ui, draft, just_opened);
-                            }
-                            SettingsSection::History => {
-                                body_acted |= render_history_section(
-                                    ui,
-                                    draft,
-                                    undo_len,
-                                    redo_len,
-                                    max_snapshots,
-                                );
-                            }
-                            SettingsSection::Interface => {
-                                body_acted |= render_interface_section(ui, draft);
-                            }
-                            SettingsSection::Accessibility => {
-                                body_acted |= render_accessibility_section(ui, draft);
-                            }
-                            SettingsSection::Privacy => {
-                                body_acted |= render_privacy_section(ui, draft);
-                            }
+                    ui.set_max_width(max_width);
+                    match draft.section {
+                        SettingsSection::Canvas => {
+                            body_acted |= render_canvas_section(ui, draft, just_opened);
                         }
-                    });
+                        SettingsSection::History => {
+                            body_acted |= render_history_section(
+                                ui,
+                                draft,
+                                undo_len,
+                                redo_len,
+                                max_snapshots,
+                            );
+                        }
+                        SettingsSection::Interface => {
+                            body_acted |= render_interface_section(ui, draft);
+                        }
+                        SettingsSection::Accessibility => {
+                            body_acted |= render_accessibility_section(ui, draft);
+                        }
+                        SettingsSection::Privacy => {
+                            body_acted |= render_privacy_section(ui, draft);
+                        }
+                    }
                 });
 
             if let Some(msg) = &draft.error {

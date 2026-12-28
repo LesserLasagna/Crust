@@ -107,21 +107,14 @@ pub(super) fn focus_scroll_pad(ctx: &egui::Context) -> i8 {
     }
 }
 
-/// Wraps scrollable contents in a stable `egui::Frame` whose margin expands when
-/// `strong_focus_and_reduced_flash` is on so widget IDs remain invariant across live toggles.
-pub(super) fn with_focus_scroll_clearance<R>(
-    ui: &mut egui::Ui,
-    add_contents: impl FnOnce(&mut egui::Ui) -> R,
-) -> R {
-    let pad = focus_scroll_pad(ui.ctx());
-    egui::Frame::new()
-        .inner_margin(if pad > 0 {
-            egui::Margin::same(pad)
-        } else {
-            egui::Margin::ZERO
-        })
-        .show(ui, add_contents)
-        .inner
+/// Returns the scroll-area content margin needed to keep outer focus rings unclipped.
+pub(super) fn focus_scroll_margin(ctx: &egui::Context) -> egui::Margin {
+    let pad = focus_scroll_pad(ctx);
+    if pad > 0 {
+        egui::Margin::same(pad)
+    } else {
+        egui::Margin::ZERO
+    }
 }
 
 /// Paints a static `2.0`-pt outer focus ring on `resp` when it holds keyboard focus.
@@ -332,10 +325,9 @@ pub(super) fn quiet_menu_button(
                         .id_salt(("crust_menu_scroll", label))
                         .max_height(max_popup_h)
                         .auto_shrink([true, true])
+                        .content_margin(focus_scroll_margin(ui.ctx()))
                         .animated(false)
-                        .show(ui, |ui| {
-                            with_focus_scroll_clearance(ui, add_contents);
-                        });
+                        .show(ui, add_contents);
                 })
         })
         .inner;
@@ -1012,17 +1004,16 @@ impl PaintApp {
                     egui::ScrollArea::vertical()
                         .id_salt("contextual_sidebar_scroll")
                         .auto_shrink([false, false])
+                        .content_margin(focus_scroll_margin(ui.ctx()))
                         .animated(false)
                         .show(ui, |ui| {
-                            with_focus_scroll_clearance(ui, |ui| {
-                                self.render_tools_grid(ui);
-                                ui.add_space(section_gap);
-                                ui.separator();
-                                self.render_tool_options_section(ui);
-                                ui.add_space(section_gap);
-                                ui.separator();
-                                self.render_colors_section(ui);
-                            });
+                            self.render_tools_grid(ui);
+                            ui.add_space(section_gap);
+                            ui.separator();
+                            self.render_tool_options_section(ui);
+                            ui.add_space(section_gap);
+                            ui.separator();
+                            self.render_colors_section(ui);
                         });
                 });
             })
@@ -1042,13 +1033,12 @@ impl PaintApp {
                     egui::ScrollArea::horizontal()
                         .id_salt("tool_options_strip_scroll")
                         .auto_shrink([false, true])
+                        .content_margin(focus_scroll_margin(ui.ctx()))
                         .animated(false)
                         .show(ui, |ui| {
-                            with_focus_scroll_clearance(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    self.render_tool_options_strip_contents(ui);
-                                });
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                self.render_tool_options_strip_contents(ui);
                             });
                         });
                 });
@@ -1072,20 +1062,19 @@ impl PaintApp {
                     egui::ScrollArea::vertical()
                         .id_salt("slim_tool_rail_scroll")
                         .auto_shrink([false, false])
+                        .content_margin(focus_scroll_margin(ui.ctx()))
                         .animated(false)
                         .show(ui, |ui| {
-                            with_focus_scroll_clearance(ui, |ui| {
-                                ui.vertical_centered(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 4.0;
-                                    for tool in tool_order() {
-                                        let selected = self.state.tool == tool;
-                                        if paint_slim_tool_tile(ui, tool, selected, show_hints)
-                                            .clicked()
-                                        {
-                                            self.state.set_tool(tool);
-                                        }
+                            ui.vertical_centered(|ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                for tool in tool_order() {
+                                    let selected = self.state.tool == tool;
+                                    if paint_slim_tool_tile(ui, tool, selected, show_hints)
+                                        .clicked()
+                                    {
+                                        self.state.set_tool(tool);
                                     }
-                                });
+                                }
                             });
                         });
                 });
