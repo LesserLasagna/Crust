@@ -53,7 +53,10 @@ impl PaintAppState {
     /// Returns whether undo/redo change highlight flashes are enabled.
     const fn history_flash_enabled(&self) -> bool {
         self.preferences.history_transition_effects
-            && !self.preferences.effective_accessibility().reduced_flash
+            && !self
+                .preferences
+                .effective_accessibility()
+                .strong_focus_and_reduced_flash
     }
 
     /// Records the highlight for a history move that changed `bounds`.

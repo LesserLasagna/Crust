@@ -20,12 +20,19 @@ pub(crate) const LARGE_TARGET_MIN: f32 = 28.0;
 )]
 pub(crate) const READABLE_SANS_MIN_PT: f32 = 12.0;
 
-/// Static outer focus ring width (pt) when `strong_focus_rings` is enabled.
+/// Static outer focus ring width (pt) when `strong_focus_and_reduced_flash` is enabled.
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
 pub(crate) const FOCUS_RING_WIDTH: f32 = 2.0;
+
+/// Clearance (pt) reserved around scrollable controls so outer focus rings remain unclipped.
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) const FOCUS_SCROLL_CLEARANCE: f32 = FOCUS_RING_WIDTH + 1.0;
 
 /// Combined theme and accessibility runtime visual state applied to an `egui::Context`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -311,8 +318,8 @@ pub(crate) fn applied_theme(ctx: &egui::Context) -> Option<UiTheme> {
     applied_visual_state(ctx).map(|s| s.theme)
 }
 
-/// Returns the chrome [`egui::FontId`] enforcing proportional sans `>= 12.0` pt when
-/// `readable_sans` is enabled, or monospace `base_size` otherwise.
+/// Returns the chrome [`egui::FontId`] enforcing proportional sans `>= READABLE_SANS_MIN_PT`
+/// when `readable_sans` is enabled, or monospace `base_size` otherwise.
 #[must_use]
 #[expect(
     clippy::redundant_pub_crate,
@@ -326,7 +333,24 @@ pub(crate) fn chrome_font_id(ctx: &egui::Context, base_size: f32) -> egui::FontI
     }
 }
 
-/// Paints a static `2.0`-pt outer focus ring in `palette.spark` when `strong_focus_rings` is enabled.
+/// Returns a proportional [`egui::FontId`] enforcing `>= READABLE_SANS_MIN_PT` when
+/// `readable_sans` is enabled, while keeping proportional typography in default mode.
+#[must_use]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) fn proportional_font_id(ctx: &egui::Context, base_size: f32) -> egui::FontId {
+    let size = if active_a11y(ctx).readable_sans {
+        base_size.max(READABLE_SANS_MIN_PT)
+    } else {
+        base_size
+    };
+    egui::FontId::proportional(size)
+}
+
+/// Paints a static `2.0`-pt outer focus ring in `palette.spark` when
+/// `strong_focus_and_reduced_flash` is enabled.
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
@@ -337,7 +361,7 @@ pub(crate) fn paint_focus_ring(
     palette: ThemePalette,
     a11y: AccessibilityConfig,
 ) {
-    if a11y.strong_focus_rings {
+    if a11y.strong_focus_and_reduced_flash {
         painter.rect_stroke(
             rect,
             egui::CornerRadius::same(palette.radius_frame),
@@ -632,7 +656,7 @@ pub(crate) fn visuals_for_state(theme: UiTheme, a11y: AccessibilityConfig) -> eg
     visuals.menu_corner_radius = egui::CornerRadius::same(palette.radius_frame);
     visuals.window_shadow = egui::Shadow::NONE;
     visuals.popup_shadow = egui::Shadow::NONE;
-    visuals.text_cursor.blink = !a11y.reduced_flash;
+    visuals.text_cursor.blink = !a11y.strong_focus_and_reduced_flash;
 
     visuals.selection = egui::style::Selection {
         bg_fill: palette.accent_coral,
@@ -747,9 +771,10 @@ pub(crate) fn apply_visual_state(ctx: &egui::Context, state: AppliedVisualState)
         style.animation_time = 0.0;
         style.scroll_animation = egui::style::ScrollAnimation::none();
         if state.a11y.readable_sans {
-            style
-                .text_styles
-                .insert(egui::TextStyle::Small, egui::FontId::proportional(12.0));
+            style.text_styles.insert(
+                egui::TextStyle::Small,
+                egui::FontId::proportional(READABLE_SANS_MIN_PT),
+            );
             style
                 .text_styles
                 .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
@@ -1160,8 +1185,7 @@ mod tests {
         let a11y = AccessibilityConfig {
             readable_sans: true,
             large_targets: true,
-            strong_focus_rings: true,
-            reduced_flash: true,
+            strong_focus_and_reduced_flash: true,
         };
         for (theme, expected_dark) in [(UiTheme::A11yDark, true), (UiTheme::A11yLight, false)] {
             apply_visual_state(&ctx, AppliedVisualState { theme, a11y });
@@ -1231,7 +1255,7 @@ mod tests {
         assert!(out_off.shapes.is_empty());
 
         let on = AccessibilityConfig {
-            strong_focus_rings: true,
+            strong_focus_and_reduced_flash: true,
             ..AccessibilityConfig::default()
         };
         let mut out_on = ctx.run_ui(egui::RawInput::default(), |ui| {

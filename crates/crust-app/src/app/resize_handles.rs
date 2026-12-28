@@ -83,8 +83,94 @@ fn handle_id(ui: &egui::Ui, handle: ResizeHandle) -> egui::Id {
     ui.scope_id().with(("crust_resize_handle", tag))
 }
 
+/// Stroke styling for [`paint_clipped_outline_edge`].
+#[derive(Clone, Copy)]
+pub(super) struct ClippedOutlineStyle {
+    /// Background/backdrop stroke drawn beneath `fg`.
+    pub(super) bg: egui::Stroke,
+    /// Foreground dashed stroke.
+    pub(super) fg: egui::Stroke,
+    /// When `true`, `bg` is drawn dashed in phase with `fg`; otherwise solid.
+    pub(super) bg_dashed: bool,
+    /// Dash and gap length in logical pixels.
+    pub(super) dash_len: f32,
+}
+
+/// Paints an axis-aligned clipped dual-tone outline edge inside `visible`, preserving dash phase
+/// across clip boundaries so offscreen geometry is never allocated.
+pub(super) fn paint_clipped_outline_edge(
+    painter: &egui::Painter,
+    start: egui::Pos2,
+    end: egui::Pos2,
+    visible: egui::Rect,
+    style: ClippedOutlineStyle,
+) {
+    let horizontal = (start.y - end.y).abs() <= f32::EPSILON;
+    let (coord, perp_min, perp_max, clip_min, clip_max, raw_a, raw_b) = if horizontal {
+        (
+            start.y,
+            visible.min.y,
+            visible.max.y,
+            visible.min.x,
+            visible.max.x,
+            start.x,
+            end.x,
+        )
+    } else {
+        (
+            start.x,
+            visible.min.x,
+            visible.max.x,
+            visible.min.y,
+            visible.max.y,
+            start.y,
+            end.y,
+        )
+    };
+    if coord < perp_min || coord > perp_max {
+        return;
+    }
+    let span_min = raw_a.min(raw_b);
+    let span_max = raw_a.max(raw_b);
+    let a = span_min.max(clip_min);
+    let b = span_max.min(clip_max);
+    if a >= b {
+        return;
+    }
+    let period = style.dash_len * 2.0;
+    let dash_start = if a > span_min {
+        a - (a - span_min).rem_euclid(period)
+    } else {
+        a
+    };
+    let make = |t| {
+        if horizontal {
+            egui::pos2(t, coord)
+        } else {
+            egui::pos2(coord, t)
+        }
+    };
+    if style.bg_dashed {
+        painter.add(egui::Shape::dashed_line(
+            &[make(dash_start), make(b)],
+            style.bg,
+            style.dash_len,
+            style.dash_len,
+        ));
+    } else {
+        painter.line_segment([make(a), make(b)], style.bg);
+    }
+    painter.add(egui::Shape::dashed_line(
+        &[make(dash_start), make(b)],
+        style.fg,
+        style.dash_len,
+        style.dash_len,
+    ));
+}
+
 /// Paints the dashed `SPARK` preview outline for an active resize drag on an unclipped painter
-/// so expansions past the current canvas edge remain visible.
+/// so expansions past the current canvas edge remain visible, while clipping dash generation to
+/// `painter.clip_rect()`.
 pub(super) fn paint_preview_outline(
     painter: &egui::Painter,
     canvas_rect: egui::Rect,
@@ -99,25 +185,19 @@ pub(super) fn paint_preview_outline(
     let preview_size = egui::vec2(preview_width as f32 * zoom, preview_height as f32 * zoom);
     let target = egui::Rect::from_min_size(canvas_rect.min, preview_size);
     let palette = theme::active_palette(painter.ctx());
-    let backdrop = egui::Stroke::new(theme::HAIRLINE_WIDTH + 1.0, palette.text_inverse);
-    let stroke = egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.spark);
+    let style = ClippedOutlineStyle {
+        bg: egui::Stroke::new(theme::HAIRLINE_WIDTH + 1.0, palette.text_inverse),
+        fg: egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.spark),
+        bg_dashed: true,
+        dash_len: PREVIEW_DASH_LENGTH,
+    };
+    let visible = painter.clip_rect().expand(style.bg.width);
     let tl = target.left_top();
     let tr = target.right_top();
     let br = target.right_bottom();
     let bl = target.left_bottom();
-    for edge in [[tl, tr], [tr, br], [br, bl], [bl, tl]] {
-        painter.add(egui::Shape::dashed_line(
-            &edge,
-            backdrop,
-            PREVIEW_DASH_LENGTH,
-            PREVIEW_DASH_LENGTH,
-        ));
-        painter.add(egui::Shape::dashed_line(
-            &edge,
-            stroke,
-            PREVIEW_DASH_LENGTH,
-            PREVIEW_DASH_LENGTH,
-        ));
+    for (start, end) in [(tl, tr), (tr, br), (bl, br), (tl, bl)] {
+        paint_clipped_outline_edge(painter, start, end, visible, style);
     }
 }
 

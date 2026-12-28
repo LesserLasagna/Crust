@@ -584,7 +584,7 @@ fn a11y_themes_and_accessibility_json_roundtrip_and_defaults() {
         ..UserPreferences::default()
     };
     let eff = master_only.effective_accessibility();
-    assert!(eff.readable_sans && eff.large_targets && eff.strong_focus_rings && eff.reduced_flash);
+    assert!(eff.readable_sans && eff.large_targets && eff.strong_focus_and_reduced_flash);
 }
 
 #[test]

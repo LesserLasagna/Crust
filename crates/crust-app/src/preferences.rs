@@ -131,19 +131,14 @@ impl UiTheme {
 
 /// Effective runtime accessibility toggles derived from [`UserPreferences`] or a draft.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "readable sans, large targets, strong focus rings, and reduced flash are independent accessibility toggles"
-)]
 pub(crate) struct AccessibilityConfig {
     /// Enforce offline proportional sans (`>= 12.0` pt floor) across all chrome labels.
     pub(crate) readable_sans: bool,
     /// Enforce `>= 28×28` pt interactive pointer and touch targets.
     pub(crate) large_targets: bool,
-    /// Paint static `2.0`-pt outer focus rings (`palette.spark`) on focused controls.
-    pub(crate) strong_focus_rings: bool,
-    /// Disable cursor blinking and suppress transient `history_flash` overlays.
-    pub(crate) reduced_flash: bool,
+    /// Paint static `2.0`-pt outer focus rings (`palette.spark`), disable cursor blinking,
+    /// and suppress transient `history_flash` overlays.
+    pub(crate) strong_focus_and_reduced_flash: bool,
 }
 
 impl AccessibilityConfig {
@@ -159,12 +154,10 @@ impl AccessibilityConfig {
         large_targets: bool,
         focus_and_reduced_flash: bool,
     ) -> Self {
-        let focus_no_flash = master || focus_and_reduced_flash;
         Self {
             readable_sans: master || readable_sans,
             large_targets: master || large_targets,
-            strong_focus_rings: focus_no_flash,
-            reduced_flash: focus_no_flash,
+            strong_focus_and_reduced_flash: master || focus_and_reduced_flash,
         }
     }
 }

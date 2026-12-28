@@ -211,8 +211,8 @@ fn reduced_flash_suppresses_history_flash_including_live_settings_preview() {
         draft.strong_focus_and_reduced_flash = true;
     }
     let out = run_frame(&ctx, &mut app, egui::vec2(1024.0, 768.0), 1.0);
-    // Live preview applied reduced_flash -> history_flash rectangle must not be painted.
-    assert!(theme::active_a11y(&ctx).reduced_flash);
+    // Live preview applied strong_focus_and_reduced_flash -> history_flash must not be painted.
+    assert!(theme::active_a11y(&ctx).strong_focus_and_reduced_flash);
     let flash_stroke_present = out.shapes.iter().any(|c| {
         matches!(
             &c.shape,
@@ -690,4 +690,306 @@ fn every_palette_16_color_has_a_distinct_canonical_name() {
         );
     }
     assert_eq!(names.len(), PALETTE_16.len());
+}
+
+fn find_outer_focus_ring(
+    shapes: &[egui::epaint::ClippedShape],
+    spark: egui::Color32,
+    predicate: impl Fn(egui::Rect) -> bool,
+) -> Option<(egui::Rect, egui::Rect)> {
+    shapes.iter().find_map(|c| match &c.shape {
+        egui::Shape::Rect(r)
+            if r.stroke_kind == egui::StrokeKind::Outside
+                && (r.stroke.width - theme::FOCUS_RING_WIDTH).abs() < f32::EPSILON
+                && r.stroke.color == spark
+                && predicate(r.rect) =>
+        {
+            Some((r.rect, c.clip_rect))
+        }
+        _ => None,
+    })
+}
+
+fn count_primitives(shape: &egui::Shape) -> usize {
+    match shape {
+        egui::Shape::Vec(items) => items.iter().map(count_primitives).sum(),
+        _ => 1,
+    }
+}
+
+fn send_tab(
+    ctx: &egui::Context,
+    app: &mut PaintApp,
+    size: egui::Vec2,
+    shift: bool,
+) -> egui::FullOutput {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
+        events: vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                shift,
+                ..egui::Modifiers::NONE
+            },
+        }],
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(input, |ui| app.render_ui(ui));
+    out.textures_delta.clear();
+    out
+}
+
+#[test]
+fn standalone_focus_option_shows_save_status_word_for_saved_and_unsaved() {
+    let ctx = egui::Context::default();
+    let prefs = UserPreferences {
+        theme: UiTheme::DawnSignalis,
+        strong_focus_and_reduced_flash: true,
+        ..UserPreferences::default()
+    };
+    let mut app = isolated_app(&ctx, prefs);
+    let saved_out = run_frame(&ctx, &mut app, egui::vec2(1024.0, 768.0), 1.0);
+    let saved_visible = saved_out.shapes.iter().any(|c| match &c.shape {
+        egui::Shape::Text(t) => t.galley.text() == "Saved" && c.clip_rect.contains(t.pos),
+        _ => false,
+    });
+    assert!(
+        saved_visible,
+        "expected visible 'Saved' word when only strong_focus_and_reduced_flash is enabled"
+    );
+
+    app.state.set_tool(Tool::Pencil);
+    app.state
+        .begin_stroke(Point::new(4, 4), PointerButton::Primary);
+    app.state.end_stroke();
+    let unsaved_out = run_frame(&ctx, &mut app, egui::vec2(1024.0, 768.0), 1.0);
+    let unsaved_visible = unsaved_out.shapes.iter().any(|c| match &c.shape {
+        egui::Shape::Text(t) => t.galley.text() == "Unsaved" && c.clip_rect.contains(t.pos),
+        _ => false,
+    });
+    assert!(
+        unsaved_visible,
+        "expected visible 'Unsaved' word when only strong_focus_and_reduced_flash is enabled"
+    );
+}
+
+#[test]
+fn resize_preview_outline_clips_dash_geometry_at_max_dims_and_zoom() {
+    let ctx = egui::Context::default();
+    let clip = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let painter = ui.painter().with_clip_rect(clip);
+        super::resize_handles::paint_preview_outline(
+            &painter,
+            egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(64.0, 64.0)),
+            64.0,
+            16_384,
+            16_384,
+        );
+    });
+    out.textures_delta.clear();
+    let total_primitives: usize = out.shapes.iter().map(|c| count_primitives(&c.shape)).sum();
+    assert!(
+        total_primitives > 0 && total_primitives < 1_000,
+        "expected clipped resize preview dash count in 1..1000, got {total_primitives}"
+    );
+}
+
+#[test]
+fn focused_settings_text_edit_paints_spark_outer_ring_with_aaa_selection() {
+    for theme in [UiTheme::A11yDark, UiTheme::A11yLight] {
+        let ctx = egui::Context::default();
+        let mut app = isolated_app(&ctx, a11y_prefs(theme));
+        let palette = theme::palette_for(theme);
+        app.state.open_settings_modal();
+        let _ = run_frame(&ctx, &mut app, egui::vec2(1024.0, 768.0), 1.0);
+        let out = run_frame(&ctx, &mut app, egui::vec2(1024.0, 768.0), 1.0);
+        let (rect, clip) = find_outer_focus_ring(&out.shapes, palette.spark, |r| {
+            (r.width() - 90.0).abs() < 4.0 && r.height() >= 18.0
+        })
+        .unwrap_or_else(|| panic!("expected focused Settings TextEdit outer ring in {theme:?}"));
+        assert!(
+            clip.contains_rect(rect.expand(theme::FOCUS_RING_WIDTH)),
+            "focused Settings TextEdit outer ring {rect:?} clipped by {clip:?} in {theme:?}"
+        );
+        let selection = ctx.global_style().visuals.selection;
+        assert_eq!(selection.stroke.color, palette.text_inverse);
+        assert_eq!(selection.bg_fill, palette.accent_coral);
+    }
+}
+
+#[test]
+fn default_settings_help_paragraphs_remain_proportional() {
+    let ctx = egui::Context::default();
+    let mut app = isolated_app(&ctx, UserPreferences::default());
+    app.state.open_settings_modal();
+    app.state.set_settings_section(SettingsSection::History);
+    let history_out = run_frame(&ctx, &mut app, egui::vec2(1024.0, 768.0), 1.0);
+    let history_help = history_out
+        .shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text().contains("Lowering the limit") => {
+                Some(&t.galley.job.sections)
+            }
+            _ => None,
+        })
+        .expect("History help paragraph rendered");
+    assert!(
+        history_help
+            .iter()
+            .all(|s| s.format.font_id.family == egui::FontFamily::Proportional),
+        "expected History help text to stay proportional in default theme"
+    );
+
+    app.state.set_settings_section(SettingsSection::Privacy);
+    let privacy_out = run_frame(&ctx, &mut app, egui::vec2(1024.0, 768.0), 1.0);
+    let privacy_help = privacy_out
+        .shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t)
+                if t.galley.text().contains("Telemetry is off")
+                    || t.galley.text().contains("Web builds run 100%") =>
+            {
+                Some(&t.galley.job.sections)
+            }
+            _ => None,
+        })
+        .expect("Privacy help paragraph rendered");
+    assert!(
+        privacy_help
+            .iter()
+            .all(|s| s.format.font_id.family == egui::FontFamily::Proportional),
+        "expected Privacy help text to stay proportional in default theme"
+    );
+}
+
+fn find_last_swatch_rect(
+    shapes: &[egui::epaint::ClippedShape],
+    last_color: egui::Color32,
+    max_y: f32,
+) -> Option<egui::Rect> {
+    shapes.iter().find_map(|c| match &c.shape {
+        egui::Shape::Rect(r)
+            if r.fill == last_color
+                && (r.rect.width() - theme::LARGE_TARGET_MIN).abs() < 0.5
+                && (r.rect.height() - theme::LARGE_TARGET_MIN).abs() < 0.5
+                && r.rect.min.y < max_y =>
+        {
+            Some(r.rect)
+        }
+        _ => None,
+    })
+}
+
+fn assert_final_swatch_ring_unclipped(
+    layout: WorkspaceLayout,
+    size: egui::Vec2,
+    max_y: f32,
+    label: &str,
+) {
+    let last_color = super::to_color32(PALETTE_16[PALETTE_16.len() - 1]);
+    let palette = theme::palette_for(UiTheme::A11yDark);
+    let ctx = egui::Context::default();
+    let mut app = isolated_app(
+        &ctx,
+        UserPreferences {
+            workspace_layout: layout,
+            ..a11y_prefs(UiTheme::A11yDark)
+        },
+    );
+    let _ = run_frame(&ctx, &mut app, size, 1.0);
+    for _ in 0..80 {
+        let out = send_tab(&ctx, &mut app, size, false);
+        let Some(target) = find_last_swatch_rect(&out.shapes, last_color, max_y) else {
+            continue;
+        };
+        if find_outer_focus_ring(&out.shapes, palette.spark, |r| {
+            (r.min - target.min).length() < 1.0 && (r.size() - target.size()).length() < 1.0
+        })
+        .is_none()
+        {
+            continue;
+        }
+        let settled = run_frame(&ctx, &mut app, size, 1.0);
+        let s_target = find_last_swatch_rect(&settled.shapes, last_color, max_y)
+            .unwrap_or_else(|| panic!("last {label} swatch missing after settle"));
+        let (s_rect, s_clip) = find_outer_focus_ring(&settled.shapes, palette.spark, |r| {
+            (r.min - s_target.min).length() < 1.0 && (r.size() - s_target.size()).length() < 1.0
+        })
+        .unwrap_or_else(|| panic!("last {label} swatch ring missing after settle"));
+        assert!(
+            s_clip.contains_rect(s_rect.expand(theme::FOCUS_RING_WIDTH)),
+            "final {label} swatch ring {s_rect:?} clipped by {s_clip:?}"
+        );
+        return;
+    }
+    panic!("did not reach final palette swatch in {label} via Tab");
+}
+
+#[test]
+fn final_scrolled_palette_swatch_and_timeline_tile_keep_full_focus_ring() {
+    assert_final_swatch_ring_unclipped(
+        WorkspaceLayout::ContextualSidebar,
+        egui::vec2(640.0, 320.0),
+        f32::INFINITY,
+        "sidebar",
+    );
+    assert_final_swatch_ring_unclipped(
+        WorkspaceLayout::SlimRailTopStrip,
+        egui::vec2(320.0, 600.0),
+        140.0,
+        "top strip",
+    );
+
+    let palette = theme::palette_for(UiTheme::A11yDark);
+    let ctx = egui::Context::default();
+    let mut app = isolated_app(
+        &ctx,
+        UserPreferences {
+            show_history_timeline: true,
+            ..a11y_prefs(UiTheme::A11yDark)
+        },
+    );
+    app.state.set_tool(Tool::Pencil);
+    for x in 0..8 {
+        app.state
+            .begin_stroke(Point::new(x, x), PointerButton::Primary);
+        app.state.end_stroke();
+    }
+    let size = egui::vec2(320.0, 480.0);
+    // Let initial timeline reveal auto-scroll settle to the final (current) tile first.
+    let _ = run_frame(&ctx, &mut app, size, 1.0);
+    let _ = run_frame(&ctx, &mut app, size, 1.0);
+    let mut focused_tile = false;
+    for _ in 0..10 {
+        let out = send_tab(&ctx, &mut app, size, true);
+        if find_outer_focus_ring(&out.shapes, palette.spark, |r| {
+            r.min.y > size.y - 120.0 && r.height() >= 40.0
+        })
+        .is_some()
+        {
+            // Advance one frame so Shift+Tab's focus move renders, then one to settle scroll.
+            let _ = run_frame(&ctx, &mut app, size, 1.0);
+            let settled = run_frame(&ctx, &mut app, size, 1.0);
+            let (s_rect, s_clip) = find_outer_focus_ring(&settled.shapes, palette.spark, |sr| {
+                sr.min.y > size.y - 120.0 && sr.height() >= 40.0
+            })
+            .expect("focused timeline tile ring still rendered after settle");
+            assert!(
+                s_clip.contains_rect(s_rect.expand(theme::FOCUS_RING_WIDTH)),
+                "final timeline tile ring {s_rect:?} clipped by {s_clip:?}"
+            );
+            focused_tile = true;
+            break;
+        }
+    }
+    assert!(
+        focused_tile,
+        "did not focus final history timeline tile via Shift+Tab"
+    );
 }

@@ -307,7 +307,7 @@ fn render_pip_gauge(ui: &mut egui::Ui, current_size: u16, width: f32) -> Option<
     if resp.has_focus() {
         theme::paint_focus_ring(ui.painter(), rail, palette, a11y);
     }
-    reveal_on_focus_gain(ui, &resp, theme::FOCUS_RING_WIDTH + 1.0);
+    reveal_on_focus_gain(ui, &resp);
 
     let inner = rail.shrink(2.0);
     let gap = 2.0_f32;
@@ -1046,7 +1046,7 @@ impl PaintApp {
         if stack_resp.has_focus() {
             theme::paint_focus_ring(ui.painter(), stack_rect, palette, a11y);
         }
-        reveal_on_focus_gain(ui, &stack_resp, theme::FOCUS_RING_WIDTH + 1.0);
+        reveal_on_focus_gain(ui, &stack_resp);
         let fg_hex = format_hex_rgb(self.state.primary_color);
         let bg_hex = format_hex_rgb(self.state.secondary_color);
         stack_resp.widget_info(|| {
@@ -1120,7 +1120,7 @@ impl PaintApp {
         if resp.has_focus() {
             theme::paint_focus_ring(ui.painter(), rect, palette, a11y);
         }
-        reveal_on_focus_gain(ui, &resp, theme::FOCUS_RING_WIDTH + 1.0);
+        reveal_on_focus_gain(ui, &resp);
         let name = palette_color_name(color);
         let label = format!("{name} ({})", format_hex_rgb(color));
         resp.widget_info(|| {

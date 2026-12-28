@@ -973,66 +973,6 @@ impl PaintApp {
             .1
     }
 
-    /// Paints one axis-aligned outline edge clipped to `visible` before generating dashes.
-    fn paint_outline_edge(
-        painter: &egui::Painter,
-        start: egui::Pos2,
-        end: egui::Pos2,
-        visible: egui::Rect,
-        bg_stroke: egui::Stroke,
-        fg_stroke: egui::Stroke,
-    ) {
-        let horizontal = (start.y - end.y).abs() <= f32::EPSILON;
-        let (coord, perp_min, perp_max, clip_min, clip_max, span_min, span_max) = if horizontal {
-            (
-                start.y,
-                visible.min.y,
-                visible.max.y,
-                visible.min.x,
-                visible.max.x,
-                start.x,
-                end.x,
-            )
-        } else {
-            (
-                start.x,
-                visible.min.x,
-                visible.max.x,
-                visible.min.y,
-                visible.max.y,
-                start.y,
-                end.y,
-            )
-        };
-        if coord < perp_min || coord > perp_max {
-            return;
-        }
-        let a = span_min.max(clip_min);
-        let b = span_max.min(clip_max);
-        if a >= b {
-            return;
-        }
-        let dash_start = if a > span_min {
-            a - (a - span_min).rem_euclid(8.0)
-        } else {
-            a
-        };
-        let make = |t| {
-            if horizontal {
-                egui::pos2(t, coord)
-            } else {
-                egui::pos2(coord, t)
-            }
-        };
-        painter.line_segment([make(a), make(b)], bg_stroke);
-        painter.add(egui::Shape::dashed_line(
-            &[make(dash_start), make(b)],
-            fg_stroke,
-            4.0,
-            4.0,
-        ));
-    }
-
     /// Paints a dashed outline around the selection or the text placement box.
     fn paint_selection_outline(&self, painter: &egui::Painter, rect: egui::Rect) {
         let Some((sx, sy, sw, sh)) = self
@@ -1058,14 +998,18 @@ impl PaintApp {
             ((sy + i64::from(sh)) as f32).mul_add(self.state.zoom, rect.min.y),
         );
         let palette = theme::active_palette(painter.ctx());
-        let bg = egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.text);
-        let fg = egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.viewport);
+        let style = resize_handles::ClippedOutlineStyle {
+            bg: egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.text),
+            fg: egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.viewport),
+            bg_dashed: false,
+            dash_len: 4.0,
+        };
         let tl = egui::pos2(min_x, min_y);
         let tr = egui::pos2(max_x, min_y);
         let br = egui::pos2(max_x, max_y);
         let bl = egui::pos2(min_x, max_y);
         for (start, end) in [(tl, tr), (tr, br), (bl, br), (tl, bl)] {
-            Self::paint_outline_edge(painter, start, end, visible, bg, fg);
+            resize_handles::paint_clipped_outline_edge(painter, start, end, visible, style);
         }
     }
 

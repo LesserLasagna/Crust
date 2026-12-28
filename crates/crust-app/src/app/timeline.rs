@@ -6,7 +6,8 @@ use eframe::egui;
 
 use super::PaintApp;
 use super::chrome::{
-    compact_icon_action_button, compact_icon_action_size, mono, reveal_on_focus_gain,
+    compact_icon_action_button, compact_icon_action_size, focus_scroll_pad, mono,
+    reveal_on_focus_gain, with_focus_scroll_clearance,
 };
 use super::pixel_icons::ActionGlyph;
 use crate::state::ActiveModal;
@@ -111,7 +112,7 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
         theme::paint_focus_ring(ui.painter(), rect, palette, a11y);
     }
     if enabled {
-        reveal_on_focus_gain(ui, &resp, theme::FOCUS_RING_WIDTH + 1.0);
+        reveal_on_focus_gain(ui, &resp);
     }
     if let Some(texture) = tile.texture {
         let area = egui::Rect::from_center_size(
@@ -246,7 +247,8 @@ impl PaintApp {
                 let collapse_size =
                     compact_icon_action_size(ui.painter(), ActionGlyph::ChevronDown);
                 let collapse_reserve = collapse_size.x + ui.spacing().item_spacing.x;
-                let row_height = TILE_SIZE.y.max(collapse_size.y);
+                let row_height = f32::from(focus_scroll_pad(ui.ctx()))
+                    .mul_add(2.0, TILE_SIZE.y.max(collapse_size.y));
                 let scroll_width = (ui.available_width() - collapse_reserve).max(0.0);
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
@@ -256,42 +258,45 @@ impl PaintApp {
                             egui::ScrollArea::horizontal()
                                 .id_salt("history_timeline_scroll")
                                 .max_width(scroll_width)
+                                .animated(false)
                                 .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        ui.label(
-                                            mono(ui.ctx(), "TIMELINE", 10.5, palette.spark)
-                                                .strong(),
-                                        );
-                                        ui.label(mono(
-                                            ui.ctx(),
-                                            format!("{}/{total}", cursor + 1),
-                                            10.5,
-                                            palette.text_secondary,
-                                        ));
-                                        for index in window {
-                                            let tile = Tile {
-                                                number: index + 1,
-                                                title: self.state.history_state_title(index),
-                                                texture: if index == cursor {
-                                                    self.timeline_thumbs.current.as_ref()
-                                                } else {
-                                                    self.timeline_thumbs.texture(index)
-                                                },
-                                                checker_id,
-                                                current: index == cursor,
-                                                redoable: index > cursor,
-                                            };
-                                            let resp = paint_tile(ui, &tile, enabled);
-                                            if reveal && index == cursor {
-                                                resp.scroll_to_me(None);
+                                    with_focus_scroll_clearance(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            ui.label(
+                                                mono(ui.ctx(), "TIMELINE", 10.5, palette.spark)
+                                                    .strong(),
+                                            );
+                                            ui.label(mono(
+                                                ui.ctx(),
+                                                format!("{}/{total}", cursor + 1),
+                                                10.5,
+                                                palette.text_secondary,
+                                            ));
+                                            for index in window {
+                                                let tile = Tile {
+                                                    number: index + 1,
+                                                    title: self.state.history_state_title(index),
+                                                    texture: if index == cursor {
+                                                        self.timeline_thumbs.current.as_ref()
+                                                    } else {
+                                                        self.timeline_thumbs.texture(index)
+                                                    },
+                                                    checker_id,
+                                                    current: index == cursor,
+                                                    redoable: index > cursor,
+                                                };
+                                                let resp = paint_tile(ui, &tile, enabled);
+                                                if reveal && index == cursor {
+                                                    resp.scroll_to_me(None);
+                                                }
+                                                if resp.clicked() {
+                                                    // Keep Ctrl+Z / Ctrl+Y working right after a jump.
+                                                    resp.surrender_focus();
+                                                    jump = Some(index);
+                                                }
                                             }
-                                            if resp.clicked() {
-                                                // Keep Ctrl+Z / Ctrl+Y working right after a jump.
-                                                resp.surrender_focus();
-                                                jump = Some(index);
-                                            }
-                                        }
+                                        });
                                     });
                                 });
                         },
@@ -324,7 +329,7 @@ impl PaintApp {
 
     /// Outlines the canvas region changed by the latest history move while it fades.
     pub(super) fn paint_history_flash(&mut self, painter: &egui::Painter, rect: egui::Rect) {
-        if theme::active_a11y(painter.ctx()).reduced_flash {
+        if theme::active_a11y(painter.ctx()).strong_focus_and_reduced_flash {
             self.state.history_flash = None;
             return;
         }

@@ -3,7 +3,7 @@
 use eframe::egui;
 
 use super::PaintApp;
-use super::chrome::mono;
+use super::chrome::{add_focus_ring_text_edit, mono};
 use crate::state::{ActiveModal, CommandEntry, OmniCommand, ShortcutCommand, omni_matches};
 use crate::theme;
 
@@ -156,14 +156,14 @@ impl PaintApp {
                 ui.set_width(width);
                 let label =
                     ui.label(mono(ui.ctx(), "COMMAND PALETTE", 11.0, palette.spark).strong());
-                let field = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut query)
-                            .hint_text("Type a command...")
-                            .lock_focus(true)
-                            .desired_width(f32::INFINITY),
-                    )
-                    .labelled_by(label.id);
+                let field = add_focus_ring_text_edit(
+                    ui,
+                    egui::TextEdit::singleline(&mut query)
+                        .hint_text("Type a command...")
+                        .lock_focus(true)
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(label.id);
                 if !field.has_focus() {
                     field.request_focus();
                 }
