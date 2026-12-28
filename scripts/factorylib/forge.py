@@ -185,12 +185,20 @@ class ReviewEvidenceMissing(ValueError):
     """Raised only when no trusted non-skipped current-head review summary exists."""
 
 
+class ReviewEvidencePending(ValueError):
+    """Raised when a matching current-head review summary exists for an unfinished Actions run."""
+
+
+PENDING_RUN_STATUSES = frozenset({"queued", "in_progress", "pending", "waiting", "requested"})
+
+
 def completed_review_details(forge, comments, head, pr_number, base_ref, base_sha, *,
                              require_resolved=True, workflow_ref="main"):
     clean_security = r"security review:\s*no findings\."
     any_security = r"security review:\s*(?:no findings\.|[1-9][0-9]*\s+(?:open\s+|security\s+)?findings?\b)"
     security_pattern = clean_security if require_resolved else any_security
     saw_current_head_review = False
+    saw_pending_current_head_review = False
     for comment in comments:
         if comment.get("user", {}).get("login") not in TRUSTED_REVIEW_BOT_REST_LOGINS:
             continue
@@ -199,16 +207,29 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         state = re.search(r"<!-- droid-review-state:v1 (\{.*?\}) -->", body)
         if not marker or marker[1] != head or not state or "<!-- droid-review-summary:v1 -->" not in body:
             continue
-        # Inspect only visible top-level summary text outside HTML comments and collapsed
-        # <details> blocks so persisted finding JSON cannot trip the skip check and a
-        # skipped rerun cannot be credited for a historical summary under Previous review.
+        # Inspect only visible top-level summary text outside HTML comments, collapsed
+        # <details> blocks, and any trailing Previous review section so persisted finding
+        # JSON cannot trip the skip check and a skipped rerun cannot inherit historical verdicts.
         summary_body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
         summary_body = re.sub(r"<details\b[^>]*>.*?</details>", "", summary_body, flags=re.I | re.S)
         summary_body = re.split(r"<details\b", summary_body, maxsplit=1, flags=re.I)[0]
-        if re.search(r"^\s*#{1,6}\s+[^\n]*\breview\s+skipped\b", summary_body, re.I | re.M):
+        summary_body = re.split(r"(?im)^\s*#{1,6}\s+previous\s+review\b", summary_body, maxsplit=1)[0]
+        if re.search(
+            r"(?im)^(?:\s*#{1,6}\s+[^\n]*\breview\s+skipped\b|\s*(?:>\s*)?\*\*review\s+skipped:?\*\*)",
+            summary_body,
+        ):
+            continue
+        value = json.loads(state[1])
+        if (isinstance(value, dict)
+                and value.get("head") == head
+                and value.get("securityReviewedHead") == head
+                and isinstance(value.get("securityReviewedBase"), str)
+                and re.fullmatch(r"[a-f0-9]{40}", value["securityReviewedBase"])
+                and value["securityReviewedBase"] != base_sha):
+            # Review was produced against an earlier base SHA (for example before main moved);
+            # treat (head, base_sha) as not yet reviewed rather than a verification failure.
             continue
         saw_current_head_review = True
-        value = json.loads(state[1])
         if (not isinstance(value, dict) or value.get("head") != head
                 or value.get("securityReviewedHead") != head
                 or value.get("securityReviewedBase") != base_sha
@@ -217,21 +238,25 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         if not re.search(security_pattern, summary_body, re.I):
             continue
         run = forge.api(f"actions/runs/{marker[2]}")
-        if (run.get("status") == "completed" and run.get("conclusion") == "success"
-                and run.get("event") == "pull_request" and run.get("head_sha") == head
-                and run.get("path") == ".github/workflows/droid-review.yml"
-                and run.get("run_attempt") == int(marker[3])):
-            if (not isinstance(base_ref, str) or not base_ref
-                    or not isinstance(base_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", base_sha)
-                    or not any(pr.get("number") == pr_number
-                               and pr.get("base", {}).get("ref") == base_ref
-                               and pr.get("base", {}).get("sha") == base_sha
-                               for pr in run.get("pull_requests", []))):
-                continue
-            # A head that edits the review workflow could attest to its own review.
-            workflow = ".github/workflows/droid-review.yml"
-            if forge.file(workflow, ref=head) != forge.file(workflow, ref=workflow_ref):
-                continue
+        if (run.get("event") != "pull_request" or run.get("head_sha") != head
+                or run.get("path") != ".github/workflows/droid-review.yml"
+                or run.get("run_attempt") != int(marker[3])):
+            continue
+        if (not isinstance(base_ref, str) or not base_ref
+                or not isinstance(base_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", base_sha)
+                or not any(pr.get("number") == pr_number
+                           and pr.get("base", {}).get("ref") == base_ref
+                           and pr.get("base", {}).get("sha") == base_sha
+                           for pr in run.get("pull_requests", []))):
+            continue
+        # A head that edits the review workflow could attest to its own review.
+        workflow = ".github/workflows/droid-review.yml"
+        if forge.file(workflow, ref=head) != forge.file(workflow, ref=workflow_ref):
+            continue
+        if run.get("status") in PENDING_RUN_STATUSES and run.get("conclusion") is None:
+            saw_pending_current_head_review = True
+            continue
+        if run.get("status") == "completed" and run.get("conclusion") == "success":
             jobs = forge.api(f"actions/runs/{marker[2]}/jobs?per_page=100")["jobs"]
             if len(jobs) >= 100:
                 continue
@@ -246,6 +271,8 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 and bool(re.search(clean_security, summary_body, re.I))
             )
             return int(marker[2]), value, is_resolved
+    if saw_pending_current_head_review:
+        raise ReviewEvidencePending("current-head code/security review run is still in progress")
     if saw_current_head_review:
         raise ValueError("current-head code/security review failed verification")
     raise ReviewEvidenceMissing("no trusted current-head completed code/security review")

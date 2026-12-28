@@ -253,13 +253,17 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 patch_mod.extract_pinned_ref(bad_wf)
 
-            # Applying the patch transforms all four files atomically and fails closed on anchor drift.
+            # Applying the patch transforms all target files atomically and fails closed on anchor drift.
             markers = root / "src/core/review/markers/index.ts"
+            types_file = root / "src/core/review/validated/types.ts"
+            retention = root / "src/core/review/state-retention.ts"
             lc = root / "src/github/operations/review-lifecycle.ts"
             post_review = root / "src/entrypoints/github-post-review.ts"
             tag = root / "src/tag/index.ts"
             action = root / "action.yml"
             markers.parent.mkdir(parents=True)
+            types_file.parent.mkdir(parents=True)
+            retention.parent.mkdir(parents=True, exist_ok=True)
             lc.parent.mkdir(parents=True)
             post_review.parent.mkdir(parents=True)
             tag.parent.mkdir(parents=True)
@@ -268,11 +272,29 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "  head: string;\n"
                 "  securityReviewedHead?: string;\n"
                 "};\n"
-                "export function decodeReviewState(value: any) {\n"
+                "export function decodeReviewState(value: any, data: any = {}) {\n"
                 "  return {\n"
                 '    ...(typeof value.securityReviewedHead === "string" &&\n'
                 "    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value.securityReviewedHead)\n"
                 "      ? { securityReviewedHead: value.securityReviewedHead }\n"
+                "      : {}),\n"
+                '    ...(data.pendingThreadAction === "resolve" ||\n'
+                '    data.pendingThreadAction === "reopen"\n'
+                "      ? { pendingThreadAction: data.pendingThreadAction }\n"
+                "      : {}),\n"
+                "  };\n"
+                "}\n"
+            )
+            types_orig = (
+                "export type ValidatedFinding = {\n"
+                '  pendingThreadAction?: "resolve" | "reopen";\n'
+                "};\n"
+            )
+            retention_orig = (
+                "export function compact(finding: any) {\n"
+                "  return {\n"
+                "    ...(finding.pendingThreadAction\n"
+                "      ? { pendingThreadAction: finding.pendingThreadAction }\n"
                 "      : {}),\n"
                 "  };\n"
                 "}\n"
@@ -362,9 +384,12 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "              reply: sendReply,\n"
                 "            });\n"
                 "          }, lifecycleWarning(lifecycle));\n"
+                "        if (thread?.resolved) finding.pendingThreadAction = undefined;\n"
                 "}\n"
             )
             markers.write_text(markers_orig)
+            types_file.write_text(types_orig)
+            retention.write_text(retention_orig)
             lc.write_text(lc_orig)
             post_review.write_text(post_review_orig)
             tag.write_text(tag_orig)
@@ -373,6 +398,8 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn("securityReviewedBase?: string;", markers.read_text())
             self.assertIn("? { securityReviewedBase: value.securityReviewedBase }", markers.read_text())
+            self.assertIn("fixedReplyState?: \"needed\" | \"ambiguous\" | \"confirmed\";", types_file.read_text())
+            self.assertIn("fixedReplyState: finding.fixedReplyState", retention.read_text())
             self.assertIn("state.base && targetBase && state.base !== targetBase", lc.read_text())
             self.assertIn("delete state.securityReviewedHead;", lc.read_text())
             self.assertIn("delete state.securityReviewedBase;", lc.read_text())
@@ -380,7 +407,8 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             self.assertIn("run.state.securityReviewedBase = run.base;", lc.read_text())
             self.assertIn("options.thread.comments.some((comment) => !comment.byDroid)", lc.read_text())
             self.assertIn("loadDroidThreadById", lc.read_text())
-            self.assertIn("onReplyAttempt", post_review.read_text())
+            self.assertIn("onReplyConfirmed", post_review.read_text())
+            self.assertIn("onReplyAmbiguous", post_review.read_text())
             self.assertNotIn("full: options.full,", lc.read_text())
             self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
             self.assertIn("await octokit.rest.pulls.get(", tag.read_text())
@@ -401,6 +429,8 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
 
             # Drift in a later file leaves earlier files untouched.
             markers.write_text(markers_orig)
+            types_file.write_text(types_orig)
+            retention.write_text(retention_orig)
             lc.write_text(lc_orig)
             post_review.write_text(post_review_orig)
             tag.write_text(tag_orig)
@@ -408,6 +438,8 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             drift = subprocess.run([script, str(root)], capture_output=True, text=True, timeout=15)
             self.assertEqual(drift.returncode, 1)
             self.assertEqual(markers.read_text(), markers_orig)
+            self.assertEqual(types_file.read_text(), types_orig)
+            self.assertEqual(retention.read_text(), retention_orig)
             self.assertEqual(lc.read_text(), lc_orig)
             self.assertEqual(post_review.read_text(), post_review_orig)
             self.assertEqual(tag.read_text(), tag_orig)
@@ -443,6 +475,25 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value.securityReviewedHead)\n"
                 "      ? { securityReviewedHead: value.securityReviewedHead }\n"
                 "      : {}),\n"
+                '    ...(data.pendingThreadAction === "resolve" ||\n'
+                '    data.pendingThreadAction === "reopen"\n'
+                "      ? { pendingThreadAction: data.pendingThreadAction }\n"
+                "      : {}),\n"
+            )
+            types_file = root / ".reports/droid-action/src/core/review/validated/types.ts"
+            types_file.parent.mkdir(parents=True)
+            types_file.write_text(
+                "export type F = {\n"
+                '  pendingThreadAction?: "resolve" | "reopen";\n'
+                "};\n"
+            )
+            retention = root / ".reports/droid-action/src/core/review/state-retention.ts"
+            retention.write_text(
+                "export const c = (finding: any) => ({\n"
+                "    ...(finding.pendingThreadAction\n"
+                "      ? { pendingThreadAction: finding.pendingThreadAction }\n"
+                "      : {}),\n"
+                "});\n"
             )
             lifecycle = root / ".reports/droid-action/src/github/operations/review-lifecycle.ts"
             lifecycle.parent.mkdir(parents=True)
@@ -515,6 +566,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "              reply: sendReply,\n"
                 "            });\n"
                 "          }, lifecycleWarning(lifecycle));\n"
+                "        if (thread?.resolved) finding.pendingThreadAction = undefined;\n"
                 "}\n"
             )
             tag = root / ".reports/droid-action/src/tag/index.ts"
@@ -568,6 +620,25 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value.securityReviewedHead)\n"
                 "      ? { securityReviewedHead: value.securityReviewedHead }\n"
                 "      : {}),\n"
+                '    ...(data.pendingThreadAction === "resolve" ||\n'
+                '    data.pendingThreadAction === "reopen"\n'
+                "      ? { pendingThreadAction: data.pendingThreadAction }\n"
+                "      : {}),\n"
+            )
+            types_file = root / "src/core/review/validated/types.ts"
+            types_file.parent.mkdir(parents=True, exist_ok=True)
+            types_file.write_text(
+                "export type F = {\n"
+                '  pendingThreadAction?: "resolve" | "reopen";\n'
+                "};\n"
+            )
+            retention = root / "src/core/review/state-retention.ts"
+            retention.write_text(
+                "export const c = (finding: any) => ({\n"
+                "    ...(finding.pendingThreadAction\n"
+                "      ? { pendingThreadAction: finding.pendingThreadAction }\n"
+                "      : {}),\n"
+                "});\n"
             )
             lifecycle = root / "src/github/operations/review-lifecycle.ts"
             lifecycle.parent.mkdir(parents=True, exist_ok=True)
@@ -640,6 +711,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "              reply: sendReply,\n"
                 "            });\n"
                 "          }, lifecycleWarning(lifecycle));\n"
+                "        if (thread?.resolved) finding.pendingThreadAction = undefined;\n"
                 "}\n"
             )
             close_indent = security_indent[:-2]

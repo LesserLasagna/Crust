@@ -327,19 +327,26 @@ for (const {
   let failNextByIdReads = 0;
   let truncateCommentCursor = false;
   let onReplyCreate = null;
+  let replyError = null;
 
   const resolveOctokit = {
     rest: {
       pulls: {
         createReplyForReviewComment: async (req) => {
           replies += 1;
+          if (replyError) {
+            const err = replyError;
+            replyError = null;
+            if (onReplyCreate) onReplyCreate(req);
+            throw err;
+          }
           const created = { databaseId: 900 + replies, body: req.body, author: droidAuthor };
           for (const node of threadsById.values()) {
             if (node.comments.nodes[0]?.databaseId === req.comment_id) {
               node.comments.nodes.push(created);
             }
           }
-          if (onReplyCreate) onReplyCreate();
+          if (onReplyCreate) onReplyCreate(req);
           return { data: { id: created.databaseId } };
         },
       },
@@ -351,6 +358,10 @@ for (const {
         throw new Error("resolveDroidThread must not run PR-wide DroidReviewThreads scans");
       }
       if (query.includes("DroidReviewThreadById")) {
+        assert.ok(
+          !query.includes("{ id isResolved"),
+          "DroidReviewThreadById must not select unused id field",
+        );
         byIdReads += 1;
         if (failNextByIdReads > 0) {
           failNextByIdReads -= 1;
@@ -451,7 +462,7 @@ for (const {
 
   // 7e. Transient refresh failure throws (observable & retryable) and does NOT suppress the fixed reply on retry
   threadsById.set("T_retry_reply", {
-    id: "T_retry_reply", isResolved: false,
+    isResolved: false,
     comments: {
       nodes: [{ databaseId: 24, body: markerBody, author: droidAuthor }],
       pageInfo: { hasNextPage: false, endCursor: null },
@@ -461,28 +472,126 @@ for (const {
     nodeId: "T_retry_reply", commentId: 24, resolved: false,
     comments: [{ id: 24, body: markerBody, byDroid: true }],
   };
-  let replyAllowed = true;
+  let replyState = "needed";
   failNextByIdReads = 1;
   await assert.rejects(
     resolveThread({
       octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
-      thread: retryThread, head, reply: replyAllowed,
-      onReplyAttempt: () => { replyAllowed = false; },
+      thread: retryThread, head, reply: replyState === "needed", replyConfirmed: replyState === "confirmed",
+      onReplyConfirmed: () => { replyState = "confirmed"; },
+      onReplyAmbiguous: () => { if (replyState === "needed") replyState = "ambiguous"; },
     }),
     /Transient GraphQL refresh unavailable/,
     "transient refresh error must throw so optionalGitHubOperation can retry and warn",
   );
-  assert.equal(replyAllowed, true, "refresh failure before reply must keep reply enabled for retry");
+  assert.equal(replyState, "needed", "refresh failure before reply must keep replyState needed");
   assert.equal(retryThread.resolved, false, "failed refresh must not mark thread resolved");
   await resolveThread({
     octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
-    thread: retryThread, head, reply: replyAllowed,
-    onReplyAttempt: () => { replyAllowed = false; },
+    thread: retryThread, head, reply: replyState === "needed", replyConfirmed: replyState === "confirmed",
+    onReplyConfirmed: () => { replyState = "confirmed"; },
+    onReplyAmbiguous: () => { if (replyState === "needed") replyState = "ambiguous"; },
   });
-  assert.equal(replyAllowed, false, "reply attempt callback must run once reply is actually posted");
+  assert.equal(replyState, "confirmed", "successful reply must confirm replyState");
   assert.equal(retryThread.resolved, true, "retry after transient refresh failure must resolve bot-only thread");
   assert.equal(replies, 2, "retry must still post the fixed reply");
   assert.equal(resolves, 1, "retry must call resolveReviewThread once");
+
+  // 7e2. Definite 4xx reply rejection keeps replyState needed and never resolves without a reply
+  threadsById.set("T_reject_422", {
+    isResolved: false,
+    comments: {
+      nodes: [{ databaseId: 240, body: markerBody, author: droidAuthor }],
+      pageInfo: { hasNextPage: false, endCursor: null },
+    },
+  });
+  const reject422Thread = {
+    nodeId: "T_reject_422", commentId: 240, resolved: false,
+    comments: [{ id: 240, body: markerBody, byDroid: true }],
+  };
+  let reject422State = "needed";
+  replyError = Object.assign(new Error("Validation failed"), { status: 422 });
+  await assert.rejects(
+    resolveThread({
+      octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
+      thread: reject422Thread, head, reply: reject422State === "needed", replyConfirmed: false,
+      onReplyConfirmed: () => { reject422State = "confirmed"; },
+      onReplyAmbiguous: () => { if (reject422State === "needed") reject422State = "ambiguous"; },
+    }),
+    /Validation failed/,
+  );
+  assert.equal(reject422State, "needed", "4xx rejection must keep replyState needed");
+  assert.equal(reject422Thread.resolved, false, "4xx rejection must not resolve thread");
+  assert.equal(resolves, 1, "4xx rejection must not call resolveReviewThread");
+
+  // 7e3. Ambiguous 500 without landed reply neither duplicates POST nor resolves; confirmed landed reply resolves without duplicate POST
+  threadsById.set("T_ambig_unconfirmed", {
+    isResolved: false,
+    comments: {
+      nodes: [{ databaseId: 241, body: markerBody, author: droidAuthor }],
+      pageInfo: { hasNextPage: false, endCursor: null },
+    },
+  });
+  const ambigUnconfirmed = {
+    nodeId: "T_ambig_unconfirmed", commentId: 241, resolved: false,
+    comments: [{ id: 241, body: markerBody, byDroid: true }],
+  };
+  let ambigState = "needed";
+  const repliesBeforeAmbig = replies;
+  replyError = Object.assign(new Error("Upstream 500"), { status: 500 });
+  await assert.rejects(
+    resolveThread({
+      octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
+      thread: ambigUnconfirmed, head, reply: ambigState === "needed", replyConfirmed: false,
+      onReplyConfirmed: () => { ambigState = "confirmed"; },
+      onReplyAmbiguous: () => { if (ambigState === "needed") ambigState = "ambiguous"; },
+    }),
+    /Upstream 500/,
+  );
+  assert.equal(ambigState, "ambiguous", "500 error must record ambiguous replyState");
+  await resolveThread({
+    octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
+    thread: ambigUnconfirmed, head, reply: ambigState === "needed", replyConfirmed: false,
+    onReplyConfirmed: () => { ambigState = "confirmed"; },
+    onReplyAmbiguous: () => { if (ambigState === "needed") ambigState = "ambiguous"; },
+  });
+  assert.equal(replies - repliesBeforeAmbig, 1, "ambiguous retry must not duplicate POST");
+  assert.equal(ambigUnconfirmed.resolved, false, "unconfirmed ambiguous reply must not resolve without fixed reply");
+  assert.equal(resolves, 1, "unconfirmed ambiguous reply must not call resolveReviewThread");
+  threadsById.get("T_ambig_unconfirmed").comments.nodes.push({
+    databaseId: 242, body: `✅ Fixed in ${head.slice(0, 7)}.`, author: droidAuthor,
+  });
+  await resolveThread({
+    octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
+    thread: ambigUnconfirmed, head, reply: ambigState === "needed", replyConfirmed: false,
+    onReplyConfirmed: () => { ambigState = "confirmed"; },
+    onReplyAmbiguous: () => { if (ambigState === "needed") ambigState = "ambiguous"; },
+  });
+  assert.equal(ambigState, "confirmed", "live refresh observing fixed reply must confirm replyState");
+  assert.equal(replies - repliesBeforeAmbig, 1, "confirmed ambiguous retry must not duplicate POST");
+  assert.equal(ambigUnconfirmed.resolved, true, "confirmed reply must allow resolution");
+  assert.equal(resolves, 2, "confirmed reply must resolve once");
+
+  // 7e4. Already-confirmed reply from a prior run resolves on stale GraphQL read without duplicating POST
+  threadsById.set("T_confirmed_stale", {
+    isResolved: false,
+    comments: {
+      nodes: [{ databaseId: 243, body: markerBody, author: droidAuthor }],
+      pageInfo: { hasNextPage: false, endCursor: null },
+    },
+  });
+  const confirmedStale = {
+    nodeId: "T_confirmed_stale", commentId: 243, resolved: false,
+    comments: [{ id: 243, body: markerBody, byDroid: true }],
+  };
+  const repliesBeforeStale = replies;
+  await resolveThread({
+    octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
+    thread: confirmedStale, head, reply: false, replyConfirmed: true,
+  });
+  assert.equal(replies - repliesBeforeStale, 0, "confirmed prior reply must not duplicate POST on stale read");
+  assert.equal(confirmedStale.resolved, true, "confirmed prior reply must resolve natively");
+  assert.equal(resolves, 3, "confirmed prior reply must call resolveReviewThread once");
 
   // 7f. Incomplete pagination throws instead of silently succeeding
   threadsById.set("T_trunc", {
@@ -540,19 +649,19 @@ for (const {
   assert.equal(prWideScans, 0, "resolveDroidThread must never perform PR-wide DroidReviewThreads scans");
   assert.equal(byIdReads - byIdBeforeTargets, 4, "each replied target performs exactly pre-reply and post-reply node reads");
 
-  // 7h. Patched github-post-review.ts keeps fixed reply enabled on rerun when prior is resolved without the fixed reply
+  // 7h. Patched github-post-review.ts narrows fixedIn and persists fixedReplyState across runs
   const postReviewSource = readFileSync(`${root}/src/entrypoints/github-post-review.ts`, "utf8");
   assert.ok(
-    postReviewSource.includes('import { fixedReplyBody, lastFixedIn } from "../core/review/state-retention";'),
-    "github-post-review.ts must import fixedReplyBody",
+    postReviewSource.includes("const fixedIn = finding.fixedIn;") && postReviewSource.includes("if (!fixedIn) continue;"),
+    "github-post-review.ts must narrow finding.fixedIn for strict TypeScript checking",
   );
   assert.ok(
-    postReviewSource.includes("onReplyAttempt: () => {"),
-    "github-post-review.ts must clear reply only via onReplyAttempt once reply creation starts",
+    postReviewSource.includes("onReplyConfirmed: () => {") && postReviewSource.includes("onReplyAmbiguous: () => {"),
+    "github-post-review.ts must track confirmed and ambiguous fixed-reply states separately",
   );
   assert.ok(
-    postReviewSource.includes("!thread?.comments.some(") && postReviewSource.includes("comment.body === expectedReply"),
-    "github-post-review.ts must still post the fixed reply when prior state is resolved without the reply comment",
+    postReviewSource.includes("finding.fixedReplyState = replyState;"),
+    "github-post-review.ts must persist fixedReplyState across runs so confirmed replies are not duplicated",
   );
 
   // 7i. Explicit manual resolve without head remains allowed

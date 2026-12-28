@@ -8,6 +8,8 @@ import sys
 DISPATCH_REL = Path("test/dispatch-safety.test.ts")
 REVIEW_FLOW_REL = Path("test/integration/review-flow.test.ts")
 PUBLISHING_MAINT_REL = Path("test/review/all-comments-publishing-maintenance.test.ts")
+REVIEW_LIFECYCLE_REL = Path("test/github/review-lifecycle.test.ts")
+UX_ACCEPTANCE_REL = Path("test/core/review/ux-acceptance.test.ts")
 
 TEST_BASE = '"c".repeat(40)'
 
@@ -202,6 +204,206 @@ PUBLISHING_RESOLVE_REPLACEMENT = (
 )
 
 
+LIFECYCLE_BY_ID_ANCHOR = (
+    '        if (query.includes("DroidReviewThreads"))\n'
+    "          return {\n"
+    "            repository: {\n"
+    "              pullRequest: {\n"
+    "                reviewThreads: {\n"
+    "                  nodes: threads,\n"
+    "                  pageInfo: { hasNextPage: false, endCursor: null },\n"
+    "                },\n"
+    "              },\n"
+    "            },\n"
+    "          };"
+)
+LIFECYCLE_BY_ID_REPLACEMENT = (
+    '        if (query.includes("DroidReviewThreadById")) {\n'
+    "          const found = threads.find((item: any) => item.id === input.id);\n"
+    "          return {\n"
+    "            node: found\n"
+    "              ? { isResolved: found.isResolved, comments: found.comments }\n"
+    "              : null,\n"
+    "          };\n"
+    "        }\n"
+    + LIFECYCLE_BY_ID_ANCHOR
+)
+LIFECYCLE_AMBIGUOUS_ANCHOR = (
+    '  it("incremental safety: retries only native resolution after an ambiguous fixed-reply create", async () => {\n'
+    "    const f = fixture();\n"
+    "    f.setThreads(false);\n"
+    "    const failReply = Object.assign(async () => {\n"
+    '      throw Object.assign(new Error("Synthetic ambiguous reply"), {\n'
+    "        status: 500,\n"
+    "      });\n"
+    "    }, f.octokit.rest.pulls.createReplyForReviewComment);\n"
+    "    const reply = spyOn(\n"
+    "      f.octokit.rest.pulls,\n"
+    '      "createReplyForReviewComment",\n'
+    "    ).mockImplementation(failReply);\n"
+    "    await f.prepare();\n"
+    "    await f.post(\n"
+    "      [],\n"
+    "      [\n"
+    "        {\n"
+    '          id: "f-known",\n'
+    '          status: "fixed",\n'
+    '          evidence: "The timeout guard is restored.",\n'
+    "        },\n"
+    "      ],\n"
+    "    );\n"
+    "    expect(reply).toHaveBeenCalledTimes(1);\n"
+    "    expect(\n"
+    "      f.calls.filter(\n"
+    "        (call) =>\n"
+    '          call.method === "graphql" &&\n'
+    '          call.input.query.includes("DroidResolveThread"),\n'
+    "      ),\n"
+    "    ).toHaveLength(1);\n"
+    '    expect(decodeReviewState(f.body())?.findings[0]?.state).toBe("resolved");\n'
+    "    expect(\n"
+    "      decodeReviewState(f.body())?.findings[0]?.finding?.pendingThreadAction,\n"
+    "    ).toBeUndefined();\n"
+    "  });"
+)
+LIFECYCLE_AMBIGUOUS_REPLACEMENT = (
+    '  it("incremental safety: retries only native resolution after an ambiguous fixed-reply create", async () => {\n'
+    "    const f = fixture();\n"
+    "    f.setThreads(false);\n"
+    "    let replyLanded = false;\n"
+    "    const graphql = f.octokit.graphql;\n"
+    '    spyOn(f.octokit, "graphql").mockImplementation((async (\n'
+    "      query: string,\n"
+    "      input: any,\n"
+    "    ) => {\n"
+    "      const result = await graphql(query, input);\n"
+    '      if (replyLanded && query.includes("DroidReviewThreadById") && (result as any)?.node?.comments?.nodes) {\n'
+    "        const node = (result as any).node;\n"
+    "        return {\n"
+    "          node: {\n"
+    "            ...node,\n"
+    "            comments: {\n"
+    "              ...node.comments,\n"
+    "              nodes: [\n"
+    "                ...node.comments.nodes,\n"
+    "                {\n"
+    "                  databaseId: 901,\n"
+    "                  body: `✅ Fixed in ${HEAD.slice(0, 7)}.`,\n"
+    '                  author: { __typename: "Bot", login: "factory-droid", databaseId: 138933559 },\n'
+    "                },\n"
+    "              ],\n"
+    "            },\n"
+    "          },\n"
+    "        };\n"
+    "      }\n"
+    "      return result;\n"
+    "    }) as typeof f.octokit.graphql);\n"
+    "    const failReply = Object.assign(async () => {\n"
+    "      replyLanded = true;\n"
+    '      throw Object.assign(new Error("Synthetic ambiguous reply"), {\n'
+    "        status: 500,\n"
+    "      });\n"
+    "    }, f.octokit.rest.pulls.createReplyForReviewComment);\n"
+    "    const reply = spyOn(\n"
+    "      f.octokit.rest.pulls,\n"
+    '      "createReplyForReviewComment",\n'
+    "    ).mockImplementation(failReply);\n"
+    "    await f.prepare();\n"
+    "    await f.post(\n"
+    "      [],\n"
+    "      [\n"
+    "        {\n"
+    '          id: "f-known",\n'
+    '          status: "fixed",\n'
+    '          evidence: "The timeout guard is restored.",\n'
+    "        },\n"
+    "      ],\n"
+    "    );\n"
+    "    expect(reply).toHaveBeenCalledTimes(1);\n"
+    "    expect(\n"
+    "      f.calls.filter(\n"
+    "        (call) =>\n"
+    '          call.method === "graphql" &&\n'
+    '          call.input.query.includes("DroidResolveThread"),\n'
+    "      ),\n"
+    "    ).toHaveLength(1);\n"
+    '    expect(decodeReviewState(f.body())?.findings[0]?.state).toBe("resolved");\n'
+    "    expect(\n"
+    "      decodeReviewState(f.body())?.findings[0]?.finding?.pendingThreadAction,\n"
+    "    ).toBeUndefined();\n"
+    "  });\n"
+    '  it("incremental safety: never resolves without a confirmed fixed reply after 4xx or unconfirmed 5xx", async () => {\n'
+    "    for (const status of [422, 500]) {\n"
+    "      const f = fixture();\n"
+    "      f.setThreads(false);\n"
+    "      const failReply = Object.assign(async () => {\n"
+    '        throw Object.assign(new Error(`Synthetic reply failure ${status}`), {\n'
+    "          status,\n"
+    "        });\n"
+    "      }, f.octokit.rest.pulls.createReplyForReviewComment);\n"
+    "      const reply = spyOn(\n"
+    "        f.octokit.rest.pulls,\n"
+    '        "createReplyForReviewComment",\n'
+    "      ).mockImplementation(failReply);\n"
+    "      await f.prepare();\n"
+    "      await f.post(\n"
+    "        [],\n"
+    "        [\n"
+    "          {\n"
+    '            id: "f-known",\n'
+    '            status: "fixed",\n'
+    '            evidence: "The timeout guard is restored.",\n'
+    "          },\n"
+    "        ],\n"
+    "      );\n"
+    "      expect(reply).toHaveBeenCalledTimes(status === 500 ? 1 : 3);\n"
+    "      expect(\n"
+    "        f.calls.filter(\n"
+    "          (call) =>\n"
+    '            call.method === "graphql" &&\n'
+    '            call.input.query.includes("DroidResolveThread"),\n'
+    "        ),\n"
+    "      ).toHaveLength(0);\n"
+    "      expect(\n"
+    "        decodeReviewState(f.body())?.findings[0]?.finding?.pendingThreadAction,\n"
+    '      ).toBe("resolve");\n'
+    "      expect(\n"
+    "        decodeReviewState(f.body())?.findings[0]?.finding?.fixedReplyState,\n"
+    '      ).toBe(status === 500 ? "ambiguous" : "needed");\n'
+    "    }\n"
+    "  });"
+)
+UX_BY_ID_ANCHOR = (
+    '      if (String(call.body.query).includes("DroidReviewThreads"))\n'
+    "        return Response.json({\n"
+    "          data: {\n"
+    "            repository: {\n"
+    "              pullRequest: {\n"
+    "                reviewThreads: {\n"
+    "                  nodes: [thread(options.resolved)],\n"
+    "                  pageInfo: { hasNextPage: false, endCursor: null },\n"
+    "                },\n"
+    "              },\n"
+    "            },\n"
+    "          },\n"
+    "        });"
+)
+UX_BY_ID_REPLACEMENT = (
+    '      if (String(call.body.query).includes("DroidReviewThreadById")) {\n'
+    "        const target = thread(options.resolved);\n"
+    "        return Response.json({\n"
+    "          data: {\n"
+    "            node:\n"
+    "              call.body.variables?.id === target.id\n"
+    "                ? { isResolved: target.isResolved, comments: target.comments }\n"
+    "                : null,\n"
+    "          },\n"
+    "        });\n"
+    "      }\n"
+    + UX_BY_ID_ANCHOR
+)
+
+
 def _replace_once(path, text, anchor, replacement, label):
     count = text.count(anchor)
     if count != 1:
@@ -214,7 +416,9 @@ def adapt_tests(checkout_dir):
     dispatch = root / DISPATCH_REL
     review_flow = root / REVIEW_FLOW_REL
     publishing_maint = root / PUBLISHING_MAINT_REL
-    for path in (dispatch, review_flow, publishing_maint):
+    review_lifecycle = root / REVIEW_LIFECYCLE_REL
+    ux_acceptance = root / UX_ACCEPTANCE_REL
+    for path in (dispatch, review_flow, publishing_maint, review_lifecycle, ux_acceptance):
         if not path.is_file():
             raise ValueError(f"missing upstream test file: {path}")
 
@@ -262,9 +466,36 @@ def adapt_tests(checkout_dir):
         "publishing maintenance human-reply auto-resolve",
     )
 
+    review_lifecycle_text = review_lifecycle.read_text(encoding="utf-8")
+    review_lifecycle_text = _replace_once(
+        review_lifecycle,
+        review_lifecycle_text,
+        LIFECYCLE_BY_ID_ANCHOR,
+        LIFECYCLE_BY_ID_REPLACEMENT,
+        "review-lifecycle DroidReviewThreadById mock",
+    )
+    review_lifecycle_text = _replace_once(
+        review_lifecycle,
+        review_lifecycle_text,
+        LIFECYCLE_AMBIGUOUS_ANCHOR,
+        LIFECYCLE_AMBIGUOUS_REPLACEMENT,
+        "review-lifecycle ambiguous reply retry",
+    )
+
+    ux_acceptance_text = ux_acceptance.read_text(encoding="utf-8")
+    ux_acceptance_text = _replace_once(
+        ux_acceptance,
+        ux_acceptance_text,
+        UX_BY_ID_ANCHOR,
+        UX_BY_ID_REPLACEMENT,
+        "ux-acceptance DroidReviewThreadById mock",
+    )
+
     dispatch.write_text(dispatch_text, encoding="utf-8")
     review_flow.write_text(review_flow_text, encoding="utf-8")
     publishing_maint.write_text(publishing_maint_text, encoding="utf-8")
+    review_lifecycle.write_text(review_lifecycle_text, encoding="utf-8")
+    ux_acceptance.write_text(ux_acceptance_text, encoding="utf-8")
 
 
 def main():

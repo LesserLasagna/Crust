@@ -10,6 +10,8 @@ import sys
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 WORKFLOW_PATH = Path(__file__).resolve().parents[1] / ".github/workflows/droid-review.yml"
 MARKERS_REL = Path("src/core/review/markers/index.ts")
+TYPES_REL = Path("src/core/review/validated/types.ts")
+STATE_RETENTION_REL = Path("src/core/review/state-retention.ts")
 LIFECYCLE_REL = Path("src/github/operations/review-lifecycle.ts")
 POST_REVIEW_REL = Path("src/entrypoints/github-post-review.ts")
 TAG_REL = Path("src/tag/index.ts")
@@ -28,6 +30,38 @@ MARKERS_DECODE_REPLACEMENT = (
     + '    ...(typeof value.securityReviewedBase === "string" &&\n'
     + "    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value.securityReviewedBase)\n"
     + "      ? { securityReviewedBase: value.securityReviewedBase }\n"
+    + "      : {}),"
+)
+MARKERS_PENDING_ANCHOR = (
+    '    ...(data.pendingThreadAction === "resolve" ||\n'
+    '    data.pendingThreadAction === "reopen"\n'
+    "      ? { pendingThreadAction: data.pendingThreadAction }\n"
+    "      : {}),"
+)
+MARKERS_PENDING_REPLACEMENT = (
+    MARKERS_PENDING_ANCHOR
+    + "\n"
+    + '    ...(data.fixedReplyState === "needed" ||\n'
+    + '    data.fixedReplyState === "ambiguous" ||\n'
+    + '    data.fixedReplyState === "confirmed"\n'
+    + "      ? { fixedReplyState: data.fixedReplyState }\n"
+    + "      : {}),"
+)
+TYPES_PENDING_ANCHOR = '  pendingThreadAction?: "resolve" | "reopen";'
+TYPES_PENDING_REPLACEMENT = (
+    TYPES_PENDING_ANCHOR
+    + '\n  fixedReplyState?: "needed" | "ambiguous" | "confirmed";'
+)
+STATE_RETENTION_PENDING_ANCHOR = (
+    "    ...(finding.pendingThreadAction\n"
+    "      ? { pendingThreadAction: finding.pendingThreadAction }\n"
+    "      : {}),"
+)
+STATE_RETENTION_PENDING_REPLACEMENT = (
+    STATE_RETENTION_PENDING_ANCHOR
+    + "\n"
+    + "    ...(finding.fixedReplyState\n"
+    + "      ? { fixedReplyState: finding.fixedReplyState }\n"
     + "      : {}),"
 )
 LIFECYCLE_ANCHOR = "  const plan = planIncrementalReview({"
@@ -151,7 +185,6 @@ LIFECYCLE_RESOLVE_REPLACEMENT = (
     "  });\n"
     "  const first = await options.octokit.graphql<{\n"
     "    node: {\n"
-    "      id?: string;\n"
     "      isResolved?: boolean;\n"
     "      comments?: {\n"
     "        nodes: Array<{ databaseId: number; body: string; author: Author }>;\n"
@@ -160,7 +193,7 @@ LIFECYCLE_RESOLVE_REPLACEMENT = (
     "    } | null;\n"
     "  }>(\n"
     "    `query DroidReviewThreadById($id:ID!) {\n"
-    "      node(id:$id) { ... on PullRequestReviewThread { id isResolved comments(first:100) {\n"
+    "      node(id:$id) { ... on PullRequestReviewThread { isResolved comments(first:100) {\n"
     "        nodes { databaseId body author { __typename login ... on User { databaseId } ... on Bot { databaseId } } }\n"
     "        pageInfo { hasNextPage endCursor }\n"
     "      } } }\n"
@@ -208,13 +241,13 @@ LIFECYCLE_RESOLVE_REPLACEMENT = (
     "  thread: DroidReviewThread;\n"
     "  head?: string;\n"
     "  reply?: boolean;\n"
-    "  onReplyAttempt?: () => void;\n"
+    "  replyConfirmed?: boolean;\n"
+    "  onReplyConfirmed?: () => void;\n"
+    "  onReplyAmbiguous?: () => void;\n"
     "}): Promise<void> {\n"
     "  if (options.thread.resolved) return;\n"
-    "  const reply =\n"
-    "    options.reply !== false && options.head\n"
-    "      ? fixedReplyBody(options.head)\n"
-    "      : undefined;\n"
+    "  const expectedReply = options.head ? fixedReplyBody(options.head) : undefined;\n"
+    "  let replyConfirmed = !expectedReply || options.replyConfirmed === true;\n"
     "  let replied = false;\n"
     "  if (options.head) {\n"
     "    if (\n"
@@ -234,27 +267,46 @@ LIFECYCLE_RESOLVE_REPLACEMENT = (
     "    )\n"
     "      return;\n"
     "    options.thread.comments = liveBefore.comments;\n"
+    "    if (\n"
+    "      expectedReply &&\n"
+    "      liveBefore.comments.some(\n"
+    "        (comment) => comment.byDroid && comment.body === expectedReply,\n"
+    "      )\n"
+    "    ) {\n"
+    "      replyConfirmed = true;\n"
+    "      options.onReplyConfirmed?.();\n"
+    "    }\n"
     "  }\n"
-    "  if (\n"
-    "    reply &&\n"
-    "    !options.thread.comments.some((comment) => comment.body === reply)\n"
-    "  ) {\n"
-    "    options.onReplyAttempt?.();\n"
-    "    const response =\n"
-    "      await options.octokit.rest.pulls.createReplyForReviewComment({\n"
-    "        owner: options.owner,\n"
-    "        repo: options.repo,\n"
-    "        pull_number: options.prNumber,\n"
-    "        comment_id: options.thread.commentId,\n"
-    "        body: reply,\n"
+    "  if (expectedReply && options.reply !== false && !replyConfirmed) {\n"
+    "    try {\n"
+    "      const response =\n"
+    "        await options.octokit.rest.pulls.createReplyForReviewComment({\n"
+    "          owner: options.owner,\n"
+    "          repo: options.repo,\n"
+    "          pull_number: options.prNumber,\n"
+    "          comment_id: options.thread.commentId,\n"
+    "          body: expectedReply,\n"
+    "        });\n"
+    "      options.thread.comments.push({\n"
+    "        id: response.data.id,\n"
+    "        body: expectedReply,\n"
+    "        byDroid: true,\n"
     "      });\n"
-    "    options.thread.comments.push({\n"
-    "      id: response.data.id,\n"
-    "      body: reply,\n"
-    "      byDroid: true,\n"
-    "    });\n"
-    "    replied = true;\n"
+    "      replyConfirmed = true;\n"
+    "      options.onReplyConfirmed?.();\n"
+    "      replied = true;\n"
+    "    } catch (error) {\n"
+    "      const status =\n"
+    '        error && typeof error === "object" && "status" in error\n'
+    "          ? (error as { status?: unknown }).status\n"
+    "          : undefined;\n"
+    "      const definiteRejection =\n"
+    '        typeof status === "number" && status >= 400 && status < 500;\n'
+    "      if (!definiteRejection) options.onReplyAmbiguous?.();\n"
+    "      throw error;\n"
+    "    }\n"
     "  }\n"
+    "  if (expectedReply && !replyConfirmed) return;\n"
     "  if (options.head && replied) {\n"
     "    const liveAfter = await loadDroidThreadById({\n"
     "      octokit: options.octokit,\n"
@@ -269,12 +321,6 @@ LIFECYCLE_RESOLVE_REPLACEMENT = (
     "      return;\n"
     "    options.thread.comments = liveAfter.comments;\n"
     "  }"
-)
-POST_REVIEW_IMPORT_ANCHOR = (
-    'import { lastFixedIn } from "../core/review/state-retention";'
-)
-POST_REVIEW_IMPORT_REPLACEMENT = (
-    'import { fixedReplyBody, lastFixedIn } from "../core/review/state-retention";'
 )
 POST_REVIEW_RESOLVE_ANCHOR = (
     "        let reply =\n"
@@ -293,32 +339,42 @@ POST_REVIEW_RESOLVE_ANCHOR = (
     "              head: finding.fixedIn,\n"
     "              reply: sendReply,\n"
     "            });\n"
-    "          }, lifecycleWarning(lifecycle));"
+    "          }, lifecycleWarning(lifecycle));\n"
+    "        if (thread?.resolved) finding.pendingThreadAction = undefined;"
 )
 POST_REVIEW_RESOLVE_REPLACEMENT = (
-    "        const expectedReply = fixedReplyBody(finding.fixedIn);\n"
-    "        let reply =\n"
-    "          previous.find((prior) => prior.id === finding.id)?.state !==\n"
-    '            "resolved" ||\n'
-    "          !thread?.comments.some(\n"
-    "            (comment) => comment.byDroid && comment.body === expectedReply,\n"
-    "          );\n"
+    "        const fixedIn = finding.fixedIn;\n"
+    "        if (!fixedIn) continue;\n"
+    "        const prior = previous.find((item) => item.id === finding.id);\n"
+    '        let replyState: "needed" | "ambiguous" | "confirmed" =\n'
+    '          prior?.state !== "resolved"\n'
+    '            ? "needed"\n'
+    '            : (prior.finding?.fixedReplyState ?? "confirmed");\n'
     "        if (thread && !thread.resolved)\n"
     "          await optionalGitHubOperation(() => {\n"
-    "            const sendReply = reply;\n"
     "            return resolveDroidThread({\n"
     "              octokit,\n"
     "              owner: lifecycle.owner,\n"
     "              repo: lifecycle.repo,\n"
     "              prNumber: lifecycle.prNumber,\n"
     "              thread,\n"
-    "              head: finding.fixedIn,\n"
-    "              reply: sendReply,\n"
-    "              onReplyAttempt: () => {\n"
-    "                reply = false;\n"
+    "              head: fixedIn,\n"
+    '              reply: replyState === "needed",\n'
+    '              replyConfirmed: replyState === "confirmed",\n'
+    "              onReplyConfirmed: () => {\n"
+    '                replyState = "confirmed";\n'
+    "              },\n"
+    "              onReplyAmbiguous: () => {\n"
+    '                if (replyState === "needed") replyState = "ambiguous";\n'
     "              },\n"
     "            });\n"
-    "          }, lifecycleWarning(lifecycle));"
+    "          }, lifecycleWarning(lifecycle));\n"
+    "        if (thread?.resolved) {\n"
+    "          finding.pendingThreadAction = undefined;\n"
+    "          finding.fixedReplyState = undefined;\n"
+    "        } else if (thread) {\n"
+    "          finding.fixedReplyState = replyState;\n"
+    "        }"
 )
 TAG_ANCHOR = "): Promise<boolean> {\n  const { owner, repo } = context.repository;"
 TAG_REPLACEMENT = TAG_ANCHOR.replace(
@@ -540,14 +596,16 @@ def extract_pinned_ref(workflow_path=WORKFLOW_PATH):
 
 
 def apply_patch(checkout_dir):
-    """Patch markers, review-lifecycle, github-post-review, tag/index, and action.yml in-place; fail closed on drift."""
+    """Patch markers, types, state-retention, review-lifecycle, github-post-review, tag/index, and action.yml in-place; fail closed on drift."""
     root = Path(checkout_dir)
     markers = root / MARKERS_REL
+    types_file = root / TYPES_REL
+    state_retention = root / STATE_RETENTION_REL
     lifecycle = root / LIFECYCLE_REL
     post_review = root / POST_REVIEW_REL
     tag = root / TAG_REL
     action = root / ACTION_REL
-    for path in (markers, lifecycle, post_review, tag, action):
+    for path in (markers, types_file, state_retention, lifecycle, post_review, tag, action):
         if not path.is_file():
             raise ValueError(f"missing upstream file: {path}")
 
@@ -564,9 +622,35 @@ def apply_patch(checkout_dir):
         raise ValueError(
             f"expected 1 securityReviewedHead decode anchor in {markers}, found {markers_decode_count}"
         )
+    markers_pending_count = markers_text.count(MARKERS_PENDING_ANCHOR)
+    if markers_pending_count != 1:
+        raise ValueError(
+            f"expected 1 pendingThreadAction decode anchor in {markers}, found {markers_pending_count}"
+        )
     patched_markers = markers_text.replace(MARKERS_TYPE_ANCHOR, MARKERS_TYPE_REPLACEMENT, 1)
     patched_markers = patched_markers.replace(
         MARKERS_DECODE_ANCHOR, MARKERS_DECODE_REPLACEMENT, 1
+    )
+    patched_markers = patched_markers.replace(
+        MARKERS_PENDING_ANCHOR, MARKERS_PENDING_REPLACEMENT, 1
+    )
+
+    types_text = types_file.read_text(encoding="utf-8")
+    types_pending_count = types_text.count(TYPES_PENDING_ANCHOR)
+    if types_pending_count != 1:
+        raise ValueError(
+            f"expected 1 pendingThreadAction type anchor in {types_file}, found {types_pending_count}"
+        )
+    patched_types = types_text.replace(TYPES_PENDING_ANCHOR, TYPES_PENDING_REPLACEMENT, 1)
+
+    retention_text = state_retention.read_text(encoding="utf-8")
+    retention_pending_count = retention_text.count(STATE_RETENTION_PENDING_ANCHOR)
+    if retention_pending_count != 1:
+        raise ValueError(
+            f"expected 1 pendingThreadAction retention anchor in {state_retention}, found {retention_pending_count}"
+        )
+    patched_retention = retention_text.replace(
+        STATE_RETENTION_PENDING_ANCHOR, STATE_RETENTION_PENDING_REPLACEMENT, 1
     )
 
     lifecycle_text = lifecycle.read_text(encoding="utf-8")
@@ -608,20 +692,12 @@ def apply_patch(checkout_dir):
     )
 
     post_review_text = post_review.read_text(encoding="utf-8")
-    post_import_count = post_review_text.count(POST_REVIEW_IMPORT_ANCHOR)
-    if post_import_count != 1:
-        raise ValueError(
-            f"expected 1 fixedReplyBody import anchor in {post_review}, found {post_import_count}"
-        )
     post_resolve_count = post_review_text.count(POST_REVIEW_RESOLVE_ANCHOR)
     if post_resolve_count != 1:
         raise ValueError(
             f"expected 1 auto-resolve anchor in {post_review}, found {post_resolve_count}"
         )
     patched_post_review = post_review_text.replace(
-        POST_REVIEW_IMPORT_ANCHOR, POST_REVIEW_IMPORT_REPLACEMENT, 1
-    )
-    patched_post_review = patched_post_review.replace(
         POST_REVIEW_RESOLVE_ANCHOR, POST_REVIEW_RESOLVE_REPLACEMENT, 1
     )
 
@@ -675,6 +751,8 @@ def apply_patch(checkout_dir):
 
     # Validate all files completely before writing any so anchor drift leaves no partial patch.
     markers.write_text(patched_markers, encoding="utf-8")
+    types_file.write_text(patched_types, encoding="utf-8")
+    state_retention.write_text(patched_retention, encoding="utf-8")
     lifecycle.write_text(patched_lifecycle, encoding="utf-8")
     post_review.write_text(patched_post_review, encoding="utf-8")
     tag.write_text(patched_tag, encoding="utf-8")

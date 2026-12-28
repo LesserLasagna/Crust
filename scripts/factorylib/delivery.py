@@ -10,9 +10,10 @@ import tempfile
 import uuid
 
 from .contract import STAGES
-from .forge import (Forge, ReviewEvidenceMissing, TRUSTED_REVIEW_BOT_LOGINS,
-                    TRUSTED_REVIEW_BOT_REST_LOGINS, completed_review_details,
-                    open_review_findings, review_finding_states)
+from .forge import (Forge, ReviewEvidenceMissing, ReviewEvidencePending,
+                    TRUSTED_REVIEW_BOT_LOGINS, TRUSTED_REVIEW_BOT_REST_LOGINS,
+                    completed_review_details, open_review_findings,
+                    review_finding_states)
 from .quality import RevisionNeeded, SECRETS, remove_owned_containers
 from .protection import (approval_requirements, classic_protection_selection,
                          main_classic_rules, required_checks, validated_connection)
@@ -414,7 +415,7 @@ class Delivery:
                 )
             except (Cancelled, BudgetExhausted):
                 raise
-            except ReviewEvidenceMissing:
+            except (ReviewEvidenceMissing, ReviewEvidencePending):
                 remaining = min(deadline - time.monotonic(), self.c.budget.remaining(5))
                 if remaining <= 0:
                     raise ValueError(
@@ -423,7 +424,30 @@ class Delivery:
                     ) from None
                 time.sleep(min(0.2, remaining))
                 continue
-            thread_ids = frozenset(thread["finding_id"] for thread in bot_threads)
+            if time.monotonic() > deadline:
+                raise ValueError(
+                    "external wait budget exhausted: trusted current-head code/security review "
+                    "completed after wait deadline; resume this PR"
+                )
+            # Refresh live review state after evidence verification so a human reply, requested
+            # changes, retarget, or head move arriving during Actions lookups still vetoes launch.
+            _, pr_after, threads_after, blocking_after = self.read_pr_threads(pr_number)
+            if blocking_after:
+                raise ValueError("review threads are unresolved or exceed bounded readback")
+            if pr_after.get("reviewDecision") == "CHANGES_REQUESTED":
+                raise ValueError("PR has requested changes; resolve before merging")
+            view_after = self.view(pr_number)
+            if (view_after.get("state") != "OPEN" or view_after.get("baseRefName") != "main"
+                    or view_after.get("isDraft") is not False
+                    or view_after.get("headRefOid") != expected_head
+                    or view_after.get("baseRefOid") != base_oid):
+                raise ValueError("PR target, head, or draft state changed while awaiting review")
+            if time.monotonic() > deadline:
+                raise ValueError(
+                    "external wait budget exhausted: trusted current-head code/security review "
+                    "completed after wait deadline; resume this PR"
+                )
+            thread_ids = frozenset(thread["finding_id"] for thread in threads_after)
             if not thread_ids:
                 return frozenset()
             finding_states = review_finding_states(review_state)
@@ -432,10 +456,12 @@ class Delivery:
             return thread_ids
 
     def ensure_no_blocking_pr_review_state(
-        self, existing=None, *, pre_push_verified=None,
+        self, existing=None, *, expected_head=None, pre_push_verified_bot_ids=None,
         allow_pending_draft_bot_threads=False, promote_pending_draft=False,
     ):
         """Fail closed before any worker launch when an existing open PR has blocking review state."""
+        if pre_push_verified_bot_ids is not None and expected_head is None:
+            raise ValueError("pre-push finding fallback requires an exact expected checkpoint head")
         prs = self.prs(self.c.state["branch"]) if existing is None else existing
         if not prs or prs[0].get("state") != "OPEN":
             return frozenset()
@@ -445,8 +471,6 @@ class Delivery:
             raise ValueError("review threads are unresolved or exceed bounded readback")
         if pr_data.get("reviewDecision") == "CHANGES_REQUESTED":
             raise ValueError("PR has requested changes; resolve before merging")
-        if not bot_threads and pre_push_verified is None:
-            return frozenset()
         pr_view = self.view(pr["number"])
         head_oid = pr_view.get("headRefOid") or ""
         base_oid = pr_view.get("baseRefOid") or ""
@@ -454,10 +478,8 @@ class Delivery:
                 or not re.fullmatch(r"[a-f0-9]{40}", head_oid)
                 or not re.fullmatch(r"[a-f0-9]{40}", base_oid)):
             raise ValueError("review threads are unresolved or exceed bounded readback")
-        if pre_push_verified is not None and head_oid != pre_push_verified[0]:
+        if expected_head is not None and head_oid != expected_head:
             raise ValueError("PR head changed after checkpoint push; resume after syncing branch")
-        if not bot_threads:
-            return frozenset()
         thread_ids = frozenset(thread["finding_id"] for thread in bot_threads)
         comments = self.c.forge.api(f"issues/{pr_view['number']}/comments?per_page=100")
         if len(comments) >= 100:
@@ -469,16 +491,24 @@ class Delivery:
             )
         except (Cancelled, BudgetExhausted):
             raise
+        except ReviewEvidencePending:
+            if not thread_ids:
+                return frozenset()
+            raise ValueError("review threads are unresolved or exceed bounded readback") from None
         except ReviewEvidenceMissing:
+            if not thread_ids:
+                return frozenset()
             if allow_pending_draft_bot_threads and pr_view.get("isDraft") is True:
                 return thread_ids
             if promote_pending_draft and pr_view.get("isDraft") is True:
                 return self._await_promoted_draft_review(pr_view["number"], head_oid)
-            if (pre_push_verified is not None
-                    and head_oid == pre_push_verified[0]
-                    and thread_ids <= pre_push_verified[1]):
+            if (pre_push_verified_bot_ids is not None
+                    and head_oid == expected_head
+                    and thread_ids <= pre_push_verified_bot_ids):
                 return thread_ids
             raise ValueError("review threads are unresolved or exceed bounded readback") from None
+        if not thread_ids:
+            return frozenset()
         finding_states = review_finding_states(review_state)
         if is_resolved or any(finding_states.get(fid) != "open" for fid in thread_ids):
             raise ValueError("review threads are unresolved or exceed bounded readback")
@@ -505,7 +535,8 @@ class Delivery:
         # Re-check live PR review state immediately before worker spawn so a maintainer veto
         # or external branch push arriving during push or checkpoint publication cannot be bypassed.
         self.ensure_no_blocking_pr_review_state(
-            pre_push_verified=(c.state["head"], verified_bot_ids) if pushed else None,
+            expected_head=c.state["head"],
+            pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
         )
         feedback = c.revision_feedback(revision.findings, handoff=True, source=source)
         c.adopt(c.worker(self.issue, "implement", feedback=feedback))
