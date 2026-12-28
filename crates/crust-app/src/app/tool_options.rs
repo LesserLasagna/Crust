@@ -7,8 +7,8 @@ use crust_core::{
 use eframe::egui;
 
 use super::chrome::{
-    allocate_styled_tile, compact_icon_action_button, mono, section_header_row,
-    tile_mode_from_enabled, tile_mode_from_selected,
+    allocate_styled_tile, compact_icon_action_button, mono, reveal_on_focus_gain,
+    section_header_row, tile_mode_from_enabled, tile_mode_from_selected,
 };
 use super::pixel_icons::{
     ActionGlyph, action_bitmap, bitmap_logical_size, brush_dot_bitmap, paint_bitmap_with,
@@ -24,8 +24,31 @@ use crate::theme::{self, ThemePalette};
 pub(super) const PIP_STOPS: [u16; 8] = [1, 2, 4, 8, 12, 16, 32, 64];
 /// Font-size presets for `Tool::Text` (all multiples of `GLYPH_HEIGHT = 8`).
 pub(super) const TEXT_SIZE_PRESETS: [u32; 6] = [8, 16, 24, 32, 48, 64];
-/// Square logical edge (pt) for each `PALETTE_16` swatch cell.
+/// Square logical edge (pt) for each `PALETTE_16` swatch cell in default mode.
 const PALETTE_SWATCH_SIZE: f32 = 18.0;
+/// Returns the canonical accessible color name keyed by exact RGB value
+/// (keeping `crust_core::PALETTE_16` authoritative for display order).
+pub(super) const fn palette_color_name(color: Color) -> &'static str {
+    match (color.r, color.g, color.b) {
+        (0, 0, 0) => "Black",
+        (128, 128, 128) => "Dark Gray",
+        (128, 0, 0) => "Maroon",
+        (128, 128, 0) => "Olive",
+        (0, 128, 0) => "Dark Green",
+        (0, 128, 128) => "Teal",
+        (0, 0, 128) => "Navy",
+        (128, 0, 128) => "Purple",
+        (255, 255, 255) => "White",
+        (192, 192, 192) => "Light Gray",
+        (255, 0, 0) => "Red",
+        (255, 255, 0) => "Yellow",
+        (0, 255, 0) => "Green",
+        (0, 255, 255) => "Cyan",
+        (0, 0, 255) => "Blue",
+        (255, 0, 255) => "Magenta",
+        _ => "Color",
+    }
+}
 /// Size in logical points of each repeating checker cell in the stamp preview.
 const STAMP_CHECKER_CELL_PT: f32 = 4.0;
 
@@ -259,7 +282,12 @@ fn lock_pip_gauge_arrows(ui: &egui::Ui, id: egui::Id) {
 /// pointer, keyboard (`Arrow*`/`Home`/`End`), and AccessKit slider support.
 fn render_pip_gauge(ui: &mut egui::Ui, current_size: u16, width: f32) -> Option<u16> {
     let palette = theme::active_palette(ui.ctx());
-    let height = 14.0_f32;
+    let a11y = theme::active_a11y(ui.ctx());
+    let height = if a11y.large_targets {
+        theme::LARGE_TARGET_MIN
+    } else {
+        14.0_f32
+    };
     let (rail, resp) =
         ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click_and_drag());
     let rail_stroke = if resp.has_focus() {
@@ -276,6 +304,10 @@ fn render_pip_gauge(ui: &mut egui::Ui, current_size: u16, width: f32) -> Option<
         rail_stroke,
         egui::StrokeKind::Inside,
     );
+    if resp.has_focus() {
+        theme::paint_focus_ring(ui.painter(), rail, palette, a11y);
+    }
+    reveal_on_focus_gain(ui, &resp);
 
     let inner = rail.shrink(2.0);
     let gap = 2.0_f32;
@@ -369,11 +401,14 @@ fn styled_drag_value_scope<R>(
 /// Renders a compact `DragValue` styled with `palette.border_violet` outline.
 fn brush_drag_value(ui: &mut egui::Ui, current: u16) -> Option<u16> {
     let palette = theme::active_palette(ui.ctx());
+    let large = theme::active_a11y(ui.ctx()).large_targets;
     let mut size = current;
+    let h = if large { theme::LARGE_TARGET_MIN } else { 20.0 };
+    let w = if large { 56.0 } else { 46.0 };
     let changed = styled_drag_value_scope(ui, palette, |ui| {
         let resp = ui
             .add_sized(
-                [46.0, 20.0],
+                [w, h],
                 egui::DragValue::new(&mut size)
                     .range(MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE)
                     .suffix(" px"),
@@ -387,6 +422,11 @@ fn brush_drag_value(ui: &mut egui::Ui, current: u16) -> Option<u16> {
 
 /// Renders the six `10×10` symmetric pixel-dot brush size preset cards (`[1, 2, 4, 8, 16, 32]`).
 fn render_brush_dot_cards(ui: &mut egui::Ui, current_size: u16, horizontal: bool) -> Option<u16> {
+    let min_side = if theme::active_a11y(ui.ctx()).large_targets {
+        theme::LARGE_TARGET_MIN
+    } else {
+        22.0
+    };
     let mut picked = None;
     let draw_cards = |ui: &mut egui::Ui, picked: &mut Option<u16>| {
         ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
@@ -394,7 +434,8 @@ fn render_brush_dot_cards(ui: &mut egui::Ui, current_size: u16, horizontal: bool
             let selected = current_size == preset;
             let bitmap = brush_dot_bitmap(preset);
             let icon = bitmap_logical_size(ui.painter(), &bitmap, 1.0);
-            let card_size = egui::vec2((icon.x + 12.0).max(22.0), (icon.y + 12.0).max(22.0));
+            let card_size =
+                egui::vec2((icon.x + 12.0).max(min_side), (icon.y + 12.0).max(min_side));
             let (rect, resp, fg) =
                 allocate_styled_tile(ui, card_size, tile_mode_from_selected(selected));
             paint_bitmap_with(ui.painter(), rect, &bitmap, 1.0, fg, None);
@@ -418,6 +459,9 @@ fn render_brush_dot_cards(ui: &mut egui::Ui, current_size: u16, horizontal: bool
 /// Renders the 2-tile pixel-art segmented toggle (`Outline` / `Filled`) for `Rect` & `Ellipse`.
 fn render_shape_fill_toggle(ui: &mut egui::Ui, filled: bool, compact: bool) -> Option<bool> {
     let palette = theme::active_palette(ui.ctx());
+    let large = theme::active_a11y(ui.ctx()).large_targets;
+    let font_id = theme::chrome_font_id(ui.ctx(), 10.5);
+    let min_h = if large { theme::LARGE_TARGET_MIN } else { 22.0 };
     let mut next = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -430,23 +474,24 @@ fn render_shape_fill_toggle(ui: &mut egui::Ui, filled: bool, compact: bool) -> O
             let icon = bitmap_logical_size(ui.painter(), &bitmap, 1.0);
             let text_w = ui
                 .painter()
-                .layout_no_wrap(
-                    label.to_owned(),
-                    egui::FontId::monospace(10.5),
-                    palette.text,
-                )
+                .layout_no_wrap(label.to_owned(), font_id.clone(), palette.text)
                 .size()
                 .x;
             let min_w = if compact { 58.0 } else { 74.0 };
             let tile_w = (icon.x + text_w + 14.0).max(min_w);
-            let tile_h = (icon.y + 8.0).max(22.0);
+            let tile_h = (icon.y + 8.0).max(min_h);
             let (rect, resp, fg) = allocate_styled_tile(
                 ui,
                 egui::vec2(tile_w, tile_h),
                 tile_mode_from_selected(selected),
             );
             if selected && palette.use_corner_brackets {
-                theme::paint_corner_brackets(ui.painter(), rect.shrink(1.0), 4.0, palette.viewport);
+                theme::paint_corner_brackets(
+                    ui.painter(),
+                    rect.shrink(1.0),
+                    4.0,
+                    palette.text_inverse,
+                );
             }
             let total_w = icon.x + 5.0 + text_w;
             let start_x = rect.center().x - total_w * 0.5;
@@ -459,7 +504,7 @@ fn render_shape_fill_toggle(ui: &mut egui::Ui, filled: bool, compact: bool) -> O
                 egui::pos2(start_x + icon.x + 5.0, rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 label,
-                egui::FontId::monospace(10.5),
+                font_id.clone(),
                 fg,
             );
             resp.widget_info(|| {
@@ -481,20 +526,17 @@ fn select_action_tile(
     enabled: bool,
     min_w: f32,
 ) -> egui::Response {
+    let font_id = theme::chrome_font_id(ui.ctx(), 9.5);
     let bitmap = action_bitmap(glyph);
     let icon = bitmap_logical_size(ui.painter(), &bitmap, 1.0);
     let text_w = ui
         .painter()
-        .layout_no_wrap(
-            label.to_owned(),
-            egui::FontId::monospace(9.5),
-            egui::Color32::WHITE,
-        )
+        .layout_no_wrap(label.to_owned(), font_id.clone(), egui::Color32::WHITE)
         .size()
         .x;
     let size = egui::vec2(
         (icon.x.max(text_w) + 8.0).max(min_w),
-        (icon.y + 18.0).max(28.0),
+        (icon.y + 18.0).max(theme::LARGE_TARGET_MIN),
     );
     let (rect, resp, fg) = allocate_styled_tile(ui, size, tile_mode_from_enabled(enabled));
     let icon_rect = egui::Rect::from_center_size(
@@ -506,7 +548,7 @@ fn select_action_tile(
         egui::pos2(rect.center().x, rect.max.y - 6.0),
         egui::Align2::CENTER_CENTER,
         label,
-        egui::FontId::monospace(9.5),
+        font_id,
         fg,
     );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
@@ -539,7 +581,16 @@ const fn select_action_descriptors(
 
 fn render_framed_hex_chip(ui: &mut egui::Ui, palette: ThemePalette, color: Color) {
     let hex = format_hex_rgb(color);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(64.0, 20.0), egui::Sense::hover());
+    let a11y = theme::active_a11y(ui.ctx());
+    let w = if a11y.readable_sans { 76.0 } else { 64.0 };
+    let h = if a11y.large_targets {
+        theme::LARGE_TARGET_MIN
+    } else if a11y.readable_sans {
+        22.0
+    } else {
+        20.0
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
     ui.painter().rect(
         rect,
         palette.radius_frame,
@@ -551,7 +602,7 @@ fn render_framed_hex_chip(ui: &mut egui::Ui, palette: ThemePalette, color: Color
         rect.center(),
         egui::Align2::CENTER_CENTER,
         &hex,
-        egui::FontId::monospace(10.5),
+        theme::chrome_font_id(ui.ctx(), 10.5),
         palette.text,
     );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &hex));
@@ -593,21 +644,81 @@ fn render_color_telemetry(
         draw_swatch(ui);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(mono(format!("{fg_hex} · {fg_rgb}"), 10.0, palette.text));
-            ui.label(mono(bg_info, 9.5, palette.text_secondary));
+            ui.label(mono(
+                ui.ctx(),
+                format!("{fg_hex} · {fg_rgb}"),
+                10.0,
+                palette.text,
+            ));
+            ui.label(mono(ui.ctx(), bg_info, 9.5, palette.text_secondary));
         });
     } else {
         ui.horizontal(|ui| {
             draw_swatch(ui);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(mono(fg_hex, 10.5, palette.text));
-                ui.label(mono(fg_rgb, 9.5, palette.text_secondary));
+                ui.label(mono(ui.ctx(), fg_hex, 10.5, palette.text));
+                ui.label(mono(ui.ctx(), fg_rgb, 9.5, palette.text_secondary));
             });
         });
         ui.add_space(2.0);
-        ui.label(mono(bg_info, 9.5, palette.text_secondary));
+        ui.label(mono(ui.ctx(), bg_info, 9.5, palette.text_secondary));
     }
+}
+
+fn render_text_size_drag(
+    ui: &mut egui::Ui,
+    palette: ThemePalette,
+    current_size: u32,
+    large_targets: bool,
+) -> Option<u32> {
+    let min_scale = (MIN_FONT_SIZE / GLYPH_HEIGHT).max(1);
+    let max_scale = (MAX_FONT_SIZE / GLYPH_HEIGHT).max(min_scale);
+    let mut scale = (current_size / GLYPH_HEIGHT).clamp(min_scale, max_scale);
+    let drag_h = if large_targets {
+        theme::LARGE_TARGET_MIN
+    } else {
+        20.0
+    };
+    let label = ui.label(mono(ui.ctx(), "Text size:", 10.5, palette.text_secondary));
+    let changed = styled_drag_value_scope(ui, palette, |ui| {
+        // Edit directly in glyph-height units (`1..=16`) so egui's internal drag
+        // accumulator never fights external snapping.
+        ui.add_sized(
+            [if large_targets { 60.0 } else { 50.0 }, drag_h],
+            egui::DragValue::new(&mut scale)
+                .range(min_scale..=max_scale)
+                .speed(0.25)
+                .update_while_editing(false)
+                .custom_formatter(|val, _| {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "scale is clamped within 1..=16"
+                    )]
+                    let step = val
+                        .round()
+                        .clamp(f64::from(min_scale), f64::from(max_scale))
+                        as u32;
+                    format!("{} px", step.saturating_mul(GLYPH_HEIGHT))
+                })
+                .custom_parser(|text| {
+                    let stripped = text.trim().trim_end_matches("px").trim();
+                    let px: f64 = stripped.parse().ok()?;
+                    if !px.is_finite() {
+                        return None;
+                    }
+                    let step = (px / f64::from(GLYPH_HEIGHT))
+                        .round()
+                        .clamp(f64::from(min_scale), f64::from(max_scale));
+                    Some(step)
+                }),
+        )
+        .labelled_by(label.id)
+        .on_hover_text("Text font size (multiples of 8 px, 8..=128 px)")
+        .changed()
+    });
+    changed.then(|| scale.saturating_mul(GLYPH_HEIGHT))
 }
 
 fn render_text_size_controls(
@@ -616,6 +727,24 @@ fn render_text_size_controls(
     current_size: u32,
     horizontal: bool,
 ) -> Option<u32> {
+    let a11y = theme::active_a11y(ui.ctx());
+    let font_id = theme::chrome_font_id(ui.ctx(), 10.0);
+    let preset_h = if a11y.large_targets {
+        theme::LARGE_TARGET_MIN
+    } else {
+        22.0
+    };
+    let preset_w = if horizontal {
+        if a11y.large_targets {
+            theme::LARGE_TARGET_MIN
+        } else {
+            26.0
+        }
+    } else if a11y.readable_sans {
+        48.0
+    } else {
+        42.0
+    };
     let mut picked = None;
     let draw_presets = |ui: &mut egui::Ui, picked: &mut Option<u32>| {
         for preset in TEXT_SIZE_PRESETS {
@@ -624,17 +753,22 @@ fn render_text_size_controls(
             let short = format!("{preset}");
             let (rect, resp, fg) = allocate_styled_tile(
                 ui,
-                egui::vec2(if horizontal { 26.0 } else { 42.0 }, 22.0),
+                egui::vec2(preset_w, preset_h),
                 tile_mode_from_selected(selected),
             );
             if selected && palette.use_corner_brackets {
-                theme::paint_corner_brackets(ui.painter(), rect.shrink(1.0), 4.0, palette.viewport);
+                theme::paint_corner_brackets(
+                    ui.painter(),
+                    rect.shrink(1.0),
+                    4.0,
+                    palette.text_inverse,
+                );
             }
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 if horizontal { &short } else { &label },
-                egui::FontId::monospace(10.0),
+                font_id.clone(),
                 fg,
             );
             resp.widget_info(|| {
@@ -648,55 +782,10 @@ fn render_text_size_controls(
             }
         }
     };
-    let draw_drag = |ui: &mut egui::Ui, picked: &mut Option<u32>| {
-        let min_scale = (MIN_FONT_SIZE / GLYPH_HEIGHT).max(1);
-        let max_scale = (MAX_FONT_SIZE / GLYPH_HEIGHT).max(min_scale);
-        let mut scale = (current_size / GLYPH_HEIGHT).clamp(min_scale, max_scale);
-        let label = ui.label(mono("Text size:", 10.5, palette.text_secondary));
-        let changed = styled_drag_value_scope(ui, palette, |ui| {
-            // Edit directly in glyph-height units (`1..=16`) so egui's internal drag
-            // accumulator never fights external snapping.
-            ui.add_sized(
-                [50.0, 20.0],
-                egui::DragValue::new(&mut scale)
-                    .range(min_scale..=max_scale)
-                    .speed(0.25)
-                    .update_while_editing(false)
-                    .custom_formatter(|val, _| {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            clippy::cast_sign_loss,
-                            reason = "scale is clamped within 1..=16"
-                        )]
-                        let step = val
-                            .round()
-                            .clamp(f64::from(min_scale), f64::from(max_scale))
-                            as u32;
-                        format!("{} px", step.saturating_mul(GLYPH_HEIGHT))
-                    })
-                    .custom_parser(|text| {
-                        let stripped = text.trim().trim_end_matches("px").trim();
-                        let px: f64 = stripped.parse().ok()?;
-                        if !px.is_finite() {
-                            return None;
-                        }
-                        let step = (px / f64::from(GLYPH_HEIGHT))
-                            .round()
-                            .clamp(f64::from(min_scale), f64::from(max_scale));
-                        Some(step)
-                    }),
-            )
-            .labelled_by(label.id)
-            .on_hover_text("Text font size (multiples of 8 px, 8..=128 px)")
-            .changed()
-        });
-        if changed {
-            *picked = Some(scale.saturating_mul(GLYPH_HEIGHT));
-        }
-    };
-
     if horizontal {
-        draw_drag(ui, &mut picked);
+        if let Some(next) = render_text_size_drag(ui, palette, current_size, a11y.large_targets) {
+            picked = Some(next);
+        }
         draw_presets(ui, &mut picked);
     } else {
         ui.horizontal_wrapped(|ui| {
@@ -705,7 +794,10 @@ fn render_text_size_controls(
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            draw_drag(ui, &mut picked);
+            if let Some(next) = render_text_size_drag(ui, palette, current_size, a11y.large_targets)
+            {
+                picked = Some(next);
+            }
         });
     }
     picked
@@ -921,10 +1013,11 @@ impl PaintApp {
         render_framed_hex_chip(ui, palette, self.state.primary_color);
 
         ui.add_space(4.0);
-        self.render_palette_16_grid(ui, palette);
+        self.render_palette_16_grid(ui, palette, false);
     }
 
     fn render_fg_bg_stack(&mut self, ui: &mut egui::Ui, palette: ThemePalette) {
+        let a11y = theme::active_a11y(ui.ctx());
         let (stack_rect, stack_resp) =
             ui.allocate_exact_size(egui::vec2(34.0, 32.0), egui::Sense::click());
         let bg_rect = egui::Rect::from_min_size(
@@ -950,6 +1043,19 @@ impl PaintApp {
             egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.accent_coral),
             egui::StrokeKind::Inside,
         );
+        if stack_resp.has_focus() {
+            theme::paint_focus_ring(ui.painter(), stack_rect, palette, a11y);
+        }
+        reveal_on_focus_gain(ui, &stack_resp);
+        let fg_hex = format_hex_rgb(self.state.primary_color);
+        let bg_hex = format_hex_rgb(self.state.secondary_color);
+        stack_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                format!("FG/BG colors (FG {fg_hex}, BG {bg_hex}) — click to swap"),
+            )
+        });
         if stack_resp
             .on_hover_text("Click to swap FG / BG colors")
             .clicked()
@@ -958,27 +1064,46 @@ impl PaintApp {
         }
     }
 
-    fn render_palette_16_grid(&mut self, ui: &mut egui::Ui, palette: ThemePalette) {
+    fn render_palette_16_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: ThemePalette,
+        horizontal_strip: bool,
+    ) {
+        let large = theme::active_a11y(ui.ctx()).large_targets;
+        let swatch_size = if large {
+            theme::LARGE_TARGET_MIN
+        } else {
+            PALETTE_SWATCH_SIZE
+        };
+        let columns = if large && !horizontal_strip { 4 } else { 8 };
+        let gap = if large { 4.0 } else { 2.0 };
         egui::Grid::new("palette_16")
-            .num_columns(8)
-            .min_col_width(PALETTE_SWATCH_SIZE)
-            .spacing([2.0, 2.0])
+            .num_columns(columns)
+            .min_col_width(swatch_size)
+            .spacing([gap, gap])
             .show(ui, |ui| {
                 for (idx, color) in PALETTE_16.iter().copied().enumerate() {
-                    self.render_swatch_cell(ui, palette, color);
-                    if idx % 8 == 7 {
+                    self.render_swatch_cell(ui, palette, color, swatch_size);
+                    if idx % columns == columns - 1 {
                         ui.end_row();
                     }
                 }
             });
     }
 
-    fn render_swatch_cell(&mut self, ui: &mut egui::Ui, palette: ThemePalette, color: Color) {
-        let (rect, resp) = ui.allocate_exact_size(
-            egui::vec2(PALETTE_SWATCH_SIZE, PALETTE_SWATCH_SIZE),
-            egui::Sense::click(),
-        );
-        let border = if color == self.state.primary_color {
+    fn render_swatch_cell(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: ThemePalette,
+        color: Color,
+        swatch_size: f32,
+    ) {
+        let a11y = theme::active_a11y(ui.ctx());
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(swatch_size, swatch_size), egui::Sense::click());
+        let is_primary = color == self.state.primary_color;
+        let border = if is_primary {
             egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.accent_coral)
         } else if color == self.state.secondary_color {
             egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.accent_lavender)
@@ -992,10 +1117,20 @@ impl PaintApp {
             .rect_filled(rect, swatch_radius, to_color32(color));
         ui.painter()
             .rect_stroke(rect, swatch_radius, border, egui::StrokeKind::Inside);
-        if resp.clicked_by(egui::PointerButton::Primary) {
-            self.state.set_primary_color(color);
-        } else if resp.clicked_by(egui::PointerButton::Secondary) {
+        if resp.has_focus() {
+            theme::paint_focus_ring(ui.painter(), rect, palette, a11y);
+        }
+        reveal_on_focus_gain(ui, &resp);
+        let name = palette_color_name(color);
+        let label = format!("{name} ({})", format_hex_rgb(color));
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, true, is_primary, label.clone())
+        });
+        let resp = resp.on_hover_text(label);
+        if resp.clicked_by(egui::PointerButton::Secondary) {
             self.state.set_secondary_color(color);
+        } else if resp.clicked() {
+            self.state.set_primary_color(color);
         }
     }
 
@@ -1044,7 +1179,7 @@ impl PaintApp {
     pub(super) fn render_tool_options_strip_contents(&mut self, ui: &mut egui::Ui) {
         let palette = theme::active_palette(ui.ctx());
         let tool = self.state.tool;
-        ui.label(mono(tool_options_header(tool), 10.5, palette.spark).strong());
+        ui.label(mono(ui.ctx(), tool_options_header(tool), 10.5, palette.spark).strong());
         ui.separator();
 
         match tool {
@@ -1074,6 +1209,6 @@ impl PaintApp {
         ui.separator();
         self.render_color_controls_row(ui, palette);
         render_framed_hex_chip(ui, palette, self.state.primary_color);
-        self.render_palette_16_grid(ui, palette);
+        self.render_palette_16_grid(ui, palette, true);
     }
 }

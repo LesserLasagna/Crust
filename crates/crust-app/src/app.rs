@@ -87,14 +87,15 @@ enum ModalOutcome {
 
 fn forge_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let palette = theme::active_palette(ui.ctx());
-    let btn = egui::Button::new(egui::RichText::new(label).color(palette.viewport))
+    let btn = egui::Button::new(egui::RichText::new(label).color(palette.text_inverse))
         .fill(palette.accent_coral)
         .stroke(egui::Stroke::new(
             theme::HAIRLINE_WIDTH,
             palette.accent_coral,
         ))
         .corner_radius(palette.radius_frame);
-    ui.add(btn)
+    let resp = ui.add(btn);
+    chrome::decorate_focus_ring(ui, resp)
 }
 
 fn forge_secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -102,7 +103,8 @@ fn forge_secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(label).color(palette.text))
         .stroke(palette.hairline_stroke())
         .corner_radius(palette.radius_frame);
-    ui.add(btn)
+    let resp = ui.add(btn);
+    chrome::decorate_focus_ring(ui, resp)
 }
 
 /// Validates canvas dimensions against the active renderer's `max_texture_side`
@@ -224,7 +226,13 @@ impl PaintApp {
         ctx: &egui::Context,
         prefs: crate::preferences::UserPreferences,
     ) -> Self {
-        theme::apply_theme(ctx, prefs.theme);
+        theme::apply_visual_state(
+            ctx,
+            theme::AppliedVisualState {
+                theme: prefs.theme,
+                a11y: prefs.effective_accessibility(),
+            },
+        );
         #[cfg(not(target_arch = "wasm32"))]
         let mut app = {
             let mut state = PaintAppState::with_preferences(prefs);
@@ -957,66 +965,6 @@ impl PaintApp {
             .1
     }
 
-    /// Paints one axis-aligned outline edge clipped to `visible` before generating dashes.
-    fn paint_outline_edge(
-        painter: &egui::Painter,
-        start: egui::Pos2,
-        end: egui::Pos2,
-        visible: egui::Rect,
-        bg_stroke: egui::Stroke,
-        fg_stroke: egui::Stroke,
-    ) {
-        let horizontal = (start.y - end.y).abs() <= f32::EPSILON;
-        let (coord, perp_min, perp_max, clip_min, clip_max, span_min, span_max) = if horizontal {
-            (
-                start.y,
-                visible.min.y,
-                visible.max.y,
-                visible.min.x,
-                visible.max.x,
-                start.x,
-                end.x,
-            )
-        } else {
-            (
-                start.x,
-                visible.min.x,
-                visible.max.x,
-                visible.min.y,
-                visible.max.y,
-                start.y,
-                end.y,
-            )
-        };
-        if coord < perp_min || coord > perp_max {
-            return;
-        }
-        let a = span_min.max(clip_min);
-        let b = span_max.min(clip_max);
-        if a >= b {
-            return;
-        }
-        let dash_start = if a > span_min {
-            a - (a - span_min).rem_euclid(8.0)
-        } else {
-            a
-        };
-        let make = |t| {
-            if horizontal {
-                egui::pos2(t, coord)
-            } else {
-                egui::pos2(coord, t)
-            }
-        };
-        painter.line_segment([make(a), make(b)], bg_stroke);
-        painter.add(egui::Shape::dashed_line(
-            &[make(dash_start), make(b)],
-            fg_stroke,
-            4.0,
-            4.0,
-        ));
-    }
-
     /// Paints a dashed outline around the selection or the text placement box.
     fn paint_selection_outline(&self, painter: &egui::Painter, rect: egui::Rect) {
         let Some((sx, sy, sw, sh)) = self
@@ -1042,15 +990,13 @@ impl PaintApp {
             ((sy + i64::from(sh)) as f32).mul_add(self.state.zoom, rect.min.y),
         );
         let palette = theme::active_palette(painter.ctx());
-        let bg = egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.text);
-        let fg = egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.viewport);
-        let tl = egui::pos2(min_x, min_y);
-        let tr = egui::pos2(max_x, min_y);
-        let br = egui::pos2(max_x, max_y);
-        let bl = egui::pos2(min_x, max_y);
-        for (start, end) in [(tl, tr), (tr, br), (bl, br), (tl, bl)] {
-            Self::paint_outline_edge(painter, start, end, visible, bg, fg);
-        }
+        let style = resize_handles::ClippedOutlineStyle {
+            bg: egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.text),
+            fg: egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.viewport),
+            bg_dashed: false,
+        };
+        let outline = egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y));
+        resize_handles::paint_clipped_outline_rect(painter, outline, visible, style);
     }
 
     fn ui_resize_canvas_modal_body(&mut self, ui: &mut egui::Ui, just_opened: bool) {
@@ -1338,12 +1284,18 @@ impl PaintApp {
     /// Renders the full UI tree for one frame (called by `eframe::App::ui` and headless tests).
     pub fn render_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let wanted_theme = match &self.state.modal {
-            ActiveModal::Settings(draft) => draft.theme,
-            _ => self.state.preferences.theme,
+        let wanted = match &self.state.modal {
+            ActiveModal::Settings(draft) => theme::AppliedVisualState {
+                theme: draft.theme,
+                a11y: draft.effective_accessibility(),
+            },
+            _ => theme::AppliedVisualState {
+                theme: self.state.preferences.theme,
+                a11y: self.state.preferences.effective_accessibility(),
+            },
         };
-        if theme::applied_theme(&ctx) != Some(wanted_theme) {
-            theme::apply_theme(&ctx, wanted_theme);
+        if theme::applied_visual_state(&ctx) != Some(wanted) {
+            theme::apply_visual_state(&ctx, wanted);
             *ui.style_mut() = (*ctx.global_style()).clone();
             ctx.request_repaint();
         }
@@ -1464,5 +1416,8 @@ impl eframe::App for PaintApp {
     }
 }
 
+#[cfg(test)]
+#[path = "app/tests/accessibility.rs"]
+mod accessibility_tests;
 #[cfg(test)]
 mod tests;

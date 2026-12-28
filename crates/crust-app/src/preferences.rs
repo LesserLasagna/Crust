@@ -55,7 +55,7 @@ impl ChromeDensity {
     }
 }
 
-/// Visual UI theme selectable in `Settings -> Interface`.
+/// Visual UI theme selectable in `Settings -> Interface` and `Settings -> Accessibility`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiTheme {
     /// Tactile pixel-terminal `Dawn × Signalis` `v1.1` theme (WCAG AA, `0px` radii, corner brackets).
@@ -63,18 +63,36 @@ pub enum UiTheme {
     DawnSignalis,
     /// Legacy `Nocturne Forge` theme (`4px`/`8px` radii, violet hairlines).
     NocturneForge,
+    /// High-contrast WCAG 2.1 AAA dark accessibility theme (`0px` radii, no corner brackets).
+    A11yDark,
+    /// High-contrast WCAG 2.1 AAA light accessibility theme (`0px` radii, no corner brackets).
+    A11yLight,
 }
 
 impl UiTheme {
     /// All supported UI themes in display order.
-    pub const ALL: [Self; 2] = [Self::DawnSignalis, Self::NocturneForge];
+    pub const ALL: [Self; 4] = [
+        Self::DawnSignalis,
+        Self::NocturneForge,
+        Self::A11yDark,
+        Self::A11yLight,
+    ];
 
-    /// Returns the canonical serialized name (`"dawn_signalis"` or `"nocturne_forge"`).
+    /// Returns whether this theme is one of the WCAG AAA accessibility themes.
+    #[must_use]
+    pub const fn is_a11y(self) -> bool {
+        matches!(self, Self::A11yDark | Self::A11yLight)
+    }
+
+    /// Returns the canonical serialized name (`"dawn_signalis"`, `"nocturne_forge"`,
+    /// `"a11y_dark"`, or `"a11y_light"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::DawnSignalis => "dawn_signalis",
             Self::NocturneForge => "nocturne_forge",
+            Self::A11yDark => "a11y_dark",
+            Self::A11yLight => "a11y_light",
         }
     }
 
@@ -84,19 +102,62 @@ impl UiTheme {
         match self {
             Self::DawnSignalis => "Dawn × Signalis",
             Self::NocturneForge => "Nocturne Forge",
+            Self::A11yDark => "A11y Dark (AAA)",
+            Self::A11yLight => "A11y Light (AAA)",
         }
     }
 
     /// Parses a persisted UI theme value, falling back to [`Self::DawnSignalis`].
     #[must_use]
     pub const fn from_str_lossy(raw: &str) -> Self {
-        if raw.eq_ignore_ascii_case("nocturne_forge")
+        if raw.eq_ignore_ascii_case(Self::NocturneForge.as_str())
             || raw.eq_ignore_ascii_case("nocturne-forge")
             || raw.eq_ignore_ascii_case("nocturne")
         {
             Self::NocturneForge
+        } else if raw.eq_ignore_ascii_case(Self::A11yDark.as_str())
+            || raw.eq_ignore_ascii_case("a11y-dark")
+        {
+            Self::A11yDark
+        } else if raw.eq_ignore_ascii_case(Self::A11yLight.as_str())
+            || raw.eq_ignore_ascii_case("a11y-light")
+        {
+            Self::A11yLight
         } else {
             Self::DawnSignalis
+        }
+    }
+}
+
+/// Effective runtime accessibility toggles derived from [`UserPreferences`] or a draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct AccessibilityConfig {
+    /// Enforce offline proportional sans (`>= 12.0` pt floor) across all chrome labels.
+    pub(crate) readable_sans: bool,
+    /// Enforce `>= 28×28` pt interactive pointer and touch targets.
+    pub(crate) large_targets: bool,
+    /// Paint static `2.0`-pt outer focus rings (`palette.spark`), disable cursor blinking,
+    /// and suppress transient `history_flash` overlays.
+    pub(crate) strong_focus_and_reduced_flash: bool,
+}
+
+impl AccessibilityConfig {
+    /// Resolves effective runtime flags where `master` ORs with each granular override.
+    #[must_use]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "master toggle and three independent accessibility override checkboxes"
+    )]
+    pub(crate) const fn from_flags(
+        master: bool,
+        readable_sans: bool,
+        large_targets: bool,
+        focus_and_reduced_flash: bool,
+    ) -> Self {
+        Self {
+            readable_sans: master || readable_sans,
+            large_targets: master || large_targets,
+            strong_focus_and_reduced_flash: master || focus_and_reduced_flash,
         }
     }
 }
@@ -177,10 +238,18 @@ pub struct UserPreferences {
     pub chrome_density: ChromeDensity,
     /// Whether keyboard shortcut badges appear on tool tiles.
     pub show_shortcut_hints: bool,
-    /// Active UI color and geometry theme (`DawnSignalis` or `NocturneForge`).
+    /// Active UI color and geometry theme (`DawnSignalis`, `NocturneForge`, `A11yDark`, or `A11yLight`).
     pub theme: UiTheme,
     /// Workspace panel layout (`ContextualSidebar` or `SlimRailTopStrip`).
     pub workspace_layout: WorkspaceLayout,
+    /// Master toggle enabling WCAG AAA high-contrast defaults and all accessibility overrides.
+    pub accessible_ui_mode: bool,
+    /// Enforce offline readable proportional sans font with a `>= 12.0` pt floor.
+    pub readable_sans_font: bool,
+    /// Enforce `>= 28×28` pt interactive pointer and touch targets.
+    pub large_targets: bool,
+    /// Enforce static `2.0`-pt outer focus rings, no cursor blink, and suppressed flash overlays.
+    pub strong_focus_and_reduced_flash: bool,
     /// Opt-in remote telemetry preference (default `false`; `CRUST_TELEMETRY` env overrides).
     pub telemetry_opt_in: bool,
     /// Opt-in automatic update checking/prompting preference (default `false`).
@@ -203,6 +272,10 @@ impl Default for UserPreferences {
             show_shortcut_hints: true,
             theme: UiTheme::default(),
             workspace_layout: WorkspaceLayout::default(),
+            accessible_ui_mode: false,
+            readable_sans_font: false,
+            large_targets: false,
+            strong_focus_and_reduced_flash: false,
             telemetry_opt_in: false,
             auto_update: false,
         }
@@ -210,6 +283,16 @@ impl Default for UserPreferences {
 }
 
 impl UserPreferences {
+    /// Resolves effective runtime accessibility flags (`accessible_ui_mode` ORs with each granular flag).
+    #[must_use]
+    pub(crate) const fn effective_accessibility(&self) -> AccessibilityConfig {
+        AccessibilityConfig::from_flags(
+            self.accessible_ui_mode,
+            self.readable_sans_font,
+            self.large_targets,
+            self.strong_focus_and_reduced_flash,
+        )
+    }
     /// Clamps every field to valid, finite runtime bounds.
     #[must_use]
     pub fn sanitized(mut self) -> Self {
@@ -228,6 +311,9 @@ impl UserPreferences {
         self.history_limit = self
             .history_limit
             .clamp(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT);
+        if self.accessible_ui_mode && !self.theme.is_a11y() {
+            self.accessible_ui_mode = false;
+        }
         self
     }
 
@@ -255,6 +341,12 @@ impl UserPreferences {
                 "show_shortcut_hints": clean.show_shortcut_hints,
                 "theme": clean.theme.as_str(),
                 "workspace_layout": clean.workspace_layout.as_str(),
+            },
+            "accessibility": {
+                "accessible_ui_mode": clean.accessible_ui_mode,
+                "readable_sans_font": clean.readable_sans_font,
+                "large_targets": clean.large_targets,
+                "strong_focus_and_reduced_flash": clean.strong_focus_and_reduced_flash,
             },
             "privacy": {
                 "telemetry_opt_in": clean.telemetry_opt_in,
@@ -355,6 +447,7 @@ impl UserPreferences {
                 prefs.workspace_layout = WorkspaceLayout::from_str_lossy(layout);
             }
         }
+        apply_accessibility_json(&root, &mut prefs);
         if let Some(opt_in) = root
             .get("privacy")
             .and_then(|p| p.get("telemetry_opt_in"))
@@ -370,6 +463,27 @@ impl UserPreferences {
             prefs.auto_update = auto_update;
         }
         prefs.sanitized()
+    }
+}
+
+fn apply_accessibility_json(root: &serde_json::Value, prefs: &mut UserPreferences) {
+    if let Some(a11y) = root
+        .get("accessibility")
+        .and_then(serde_json::Value::as_object)
+    {
+        let flag = |key: &str| a11y.get(key).and_then(serde_json::Value::as_bool);
+        if let Some(v) = flag("accessible_ui_mode") {
+            prefs.accessible_ui_mode = v;
+        }
+        if let Some(v) = flag("readable_sans_font") {
+            prefs.readable_sans_font = v;
+        }
+        if let Some(v) = flag("large_targets") {
+            prefs.large_targets = v;
+        }
+        if let Some(v) = flag("strong_focus_and_reduced_flash") {
+            prefs.strong_focus_and_reduced_flash = v;
+        }
     }
 }
 
@@ -757,8 +871,12 @@ mod tests {
             history_transition_effects: false,
             chrome_density: ChromeDensity::Compact,
             show_shortcut_hints: false,
-            theme: UiTheme::NocturneForge,
+            theme: UiTheme::A11yDark,
             workspace_layout: WorkspaceLayout::SlimRailTopStrip,
+            accessible_ui_mode: true,
+            readable_sans_font: true,
+            large_targets: true,
+            strong_focus_and_reduced_flash: true,
             telemetry_opt_in: true,
             auto_update: true,
         };

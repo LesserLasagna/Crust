@@ -133,6 +133,7 @@ impl PaintApp {
         let meta = AppMetadata::current();
         let mut acted = false;
         ui.label(mono(
+            ui.ctx(),
             format!("Crust v{}", meta.version),
             15.0,
             palette.spark,
@@ -144,12 +145,12 @@ impl PaintApp {
         );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(mono("Target:", 12.0, palette.text_secondary));
-            ui.label(mono(&meta.target, 12.0, palette.text));
+            ui.label(mono(ui.ctx(), "Target:", 12.0, palette.text_secondary));
+            ui.label(mono(ui.ctx(), &meta.target, 12.0, palette.text));
         });
         ui.horizontal(|ui| {
-            ui.label(mono("License:", 12.0, palette.text_secondary));
-            ui.label(mono(meta.license, 12.0, palette.text));
+            ui.label(mono(ui.ctx(), "License:", 12.0, palette.text_secondary));
+            ui.label(mono(ui.ctx(), meta.license, 12.0, palette.text));
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -178,6 +179,7 @@ impl PaintApp {
         let mut acted = false;
         if self.is_update_check_in_flight() {
             ui.label(mono(
+                ui.ctx(),
                 "Checking for updates...",
                 13.0,
                 palette.status_waiting,
@@ -206,6 +208,7 @@ impl PaintApp {
                 release_url,
             } => {
                 ui.label(mono(
+                    ui.ctx(),
                     format!("Crust v{current} is up to date (latest: v{latest})."),
                     13.0,
                     palette.status_live,
@@ -281,6 +284,7 @@ impl PaintApp {
         let palette = theme::active_palette(ui.ctx());
         let mut acted = false;
         ui.label(mono(
+            ui.ctx(),
             format!("Update available: v{latest} (installed: v{current})"),
             13.0,
             palette.spark,
@@ -290,12 +294,13 @@ impl PaintApp {
         );
         if let Some(notes) = notes_excerpt {
             ui.add_space(6.0);
-            ui.label(mono(notes, 11.5, palette.text));
+            ui.label(mono(ui.ctx(), notes, 11.5, palette.text));
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.self_update_rx.is_some() {
             ui.add_space(6.0);
             ui.label(mono(
+                ui.ctx(),
                 "Downloading & verifying SHA-256...",
                 12.0,
                 palette.status_waiting,
@@ -305,6 +310,7 @@ impl PaintApp {
             match status {
                 Ok(installed) => {
                     ui.label(mono(
+                        ui.ctx(),
                         format!("Verified update {} installed.", installed.tag),
                         12.0,
                         palette.status_live,
@@ -362,6 +368,7 @@ impl PaintApp {
         let meta = AppMetadata::current();
         let mut acted = false;
         ui.label(mono(
+            ui.ctx(),
             format!(
                 "Crust Web v{} updates automatically on reload.",
                 meta.version

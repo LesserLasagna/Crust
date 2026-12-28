@@ -535,3 +535,135 @@ fn reset_colors_restores_black_and_white_and_syncs_open_text_entry() {
     state.reset_colors();
     assert!(!state.texture_dirty);
 }
+
+#[test]
+fn a11y_themes_and_accessibility_json_roundtrip_and_defaults() {
+    use crate::preferences::{AccessibilityConfig, UiTheme};
+
+    // Omitted v1 JSON fields default all accessibility toggles to false.
+    let omitted = r#"{"version": 1, "interface": {"theme": "dawn_signalis"}}"#;
+    let parsed = UserPreferences::from_json_str(omitted);
+    assert_eq!(parsed.theme, UiTheme::DawnSignalis);
+    assert!(!parsed.accessible_ui_mode);
+    assert!(!parsed.readable_sans_font);
+    assert!(!parsed.large_targets);
+    assert!(!parsed.strong_focus_and_reduced_flash);
+    assert_eq!(
+        parsed.effective_accessibility(),
+        AccessibilityConfig::default()
+    );
+
+    // Round-trip A11yDark and A11yLight + accessibility flags.
+    for (theme, expected_str) in [
+        (UiTheme::A11yDark, "a11y_dark"),
+        (UiTheme::A11yLight, "a11y_light"),
+    ] {
+        let prefs = UserPreferences {
+            theme,
+            accessible_ui_mode: true,
+            readable_sans_font: true,
+            large_targets: true,
+            strong_focus_and_reduced_flash: true,
+            ..UserPreferences::default()
+        };
+        assert!(theme.is_a11y());
+        let json = prefs.to_json_string();
+        assert!(json.contains(&format!("\"theme\": \"{expected_str}\"")));
+        assert!(json.contains("\"accessibility\""));
+        let reloaded = UserPreferences::from_json_str(&json);
+        assert_eq!(reloaded.theme, theme);
+        assert!(reloaded.accessible_ui_mode);
+        assert!(reloaded.readable_sans_font);
+        assert!(reloaded.large_targets);
+        assert!(reloaded.strong_focus_and_reduced_flash);
+    }
+
+    // Master toggle ORs with granular flags.
+    let master_only = UserPreferences {
+        accessible_ui_mode: true,
+        ..UserPreferences::default()
+    };
+    let eff = master_only.effective_accessibility();
+    assert!(eff.readable_sans && eff.large_targets && eff.strong_focus_and_reduced_flash);
+}
+
+#[test]
+fn accessibility_master_toggle_couples_flags_and_reset_clears_them() {
+    use crate::preferences::UiTheme;
+    use crate::state::SettingsSection;
+
+    let mut state = PaintAppState::new();
+    state.open_settings_modal();
+    state.set_settings_section(SettingsSection::Accessibility);
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        assert_eq!(draft.theme, UiTheme::DawnSignalis);
+        draft.set_accessible_ui_mode(true);
+        assert_eq!(draft.theme, UiTheme::A11yDark);
+        assert!(draft.readable_sans_font);
+        assert!(draft.large_targets);
+        assert!(draft.strong_focus_and_reduced_flash);
+
+        // Switching polarity stays AAA when toggling master off reverts to DawnSignalis.
+        draft.theme = UiTheme::A11yLight;
+        draft.set_accessible_ui_mode(false);
+        assert_eq!(draft.theme, UiTheme::DawnSignalis);
+        assert!(!draft.readable_sans_font);
+        assert!(!draft.large_targets);
+        assert!(!draft.strong_focus_and_reduced_flash);
+
+        draft.set_accessible_ui_mode(true);
+    }
+    state.confirm_settings();
+    assert_eq!(state.preferences.theme, UiTheme::A11yDark);
+    assert!(state.preferences.accessible_ui_mode);
+
+    // Reset Defaults restores DawnSignalis and clears all accessibility toggles.
+    state.open_settings_modal();
+    state.reset_settings_draft_to_defaults();
+    if let ActiveModal::Settings(draft) = &state.modal {
+        assert_eq!(draft.theme, UiTheme::DawnSignalis);
+        assert!(!draft.accessible_ui_mode);
+        assert!(!draft.readable_sans_font);
+        assert!(!draft.large_targets);
+        assert!(!draft.strong_focus_and_reduced_flash);
+    }
+    state.confirm_settings();
+    assert_eq!(state.preferences.theme, UiTheme::DawnSignalis);
+    assert!(!state.preferences.accessible_ui_mode);
+}
+
+#[test]
+fn selecting_standard_theme_clears_accessible_ui_mode_and_persists() {
+    use crate::preferences::UiTheme;
+    use crate::state::SettingsSection;
+
+    let mut state = PaintAppState::new();
+    state.open_settings_modal();
+    state.set_settings_section(SettingsSection::Accessibility);
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        draft.set_accessible_ui_mode(true);
+        assert_eq!(draft.theme, UiTheme::A11yDark);
+    }
+    state.set_settings_section(SettingsSection::Interface);
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        draft.set_theme(UiTheme::DawnSignalis);
+        assert!(!draft.accessible_ui_mode);
+        assert_eq!(draft.theme, UiTheme::DawnSignalis);
+    }
+    state.confirm_settings();
+    let json = state.preferences.to_json_string();
+    let reloaded = UserPreferences::from_json_str(&json);
+    assert_eq!(reloaded.theme, UiTheme::DawnSignalis);
+    assert!(!reloaded.accessible_ui_mode);
+
+    // Corrupt/contradictory JSON pairing accessible_ui_mode=true with a non-AAA theme
+    // sanitizes cleanly to accessible_ui_mode=false.
+    let inconsistent = r#"{
+        "version": 1,
+        "interface": { "theme": "nocturne_forge" },
+        "accessibility": { "accessible_ui_mode": true }
+    }"#;
+    let sanitized = UserPreferences::from_json_str(inconsistent);
+    assert_eq!(sanitized.theme, UiTheme::NocturneForge);
+    assert!(!sanitized.accessible_ui_mode);
+}

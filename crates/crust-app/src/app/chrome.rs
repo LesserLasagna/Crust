@@ -23,9 +23,14 @@ const TOOL_ICON_AREA: egui::Vec2 = egui::vec2(24.0, 22.0);
 const MENU_ITEM_MIN_WIDTH: f32 = 196.0;
 const MENU_HINT_GAP: f32 = 18.0;
 
-pub(super) fn mono(text: impl Into<String>, size: f32, color: egui::Color32) -> egui::RichText {
+pub(super) fn mono(
+    ctx: &egui::Context,
+    text: impl Into<String>,
+    size: f32,
+    color: egui::Color32,
+) -> egui::RichText {
     egui::RichText::new(text)
-        .font(egui::FontId::monospace(size))
+        .font(theme::chrome_font_id(ctx, size))
         .color(color)
 }
 
@@ -67,7 +72,7 @@ fn tile_colors(
     let fg = if !enabled {
         palette.border_subtle
     } else if selected {
-        palette.viewport
+        palette.text_inverse
     } else {
         active_fg.unwrap_or(palette.text)
     };
@@ -75,15 +80,72 @@ fn tile_colors(
 }
 
 pub(super) fn section_header_row(ui: &mut egui::Ui, title: &str, right_badge: &str) -> egui::Id {
-    let palette = theme::active_palette(ui.ctx());
+    let ctx = ui.ctx().clone();
+    let palette = theme::active_palette(&ctx);
     ui.horizontal(|ui| {
-        let id = ui.label(mono(title, 11.0, palette.spark).strong()).id;
+        let id = ui.label(mono(&ctx, title, 11.0, palette.spark).strong()).id;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(mono(right_badge, 10.5, palette.text_secondary));
+            ui.label(mono(&ctx, right_badge, 10.5, palette.text_secondary));
         });
         id
     })
     .inner
+}
+
+/// Returns the scroll-content margin (pt) needed to keep outer focus rings unclipped.
+pub(super) fn focus_scroll_pad(ctx: &egui::Context) -> i8 {
+    if theme::active_a11y(ctx).strong_focus_and_reduced_flash {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "FOCUS_SCROLL_CLEARANCE is a small positive integer (3.0)"
+        )]
+        {
+            theme::FOCUS_SCROLL_CLEARANCE as i8
+        }
+    } else {
+        0
+    }
+}
+
+/// Returns the scroll-area content margin needed to keep outer focus rings unclipped.
+pub(super) fn focus_scroll_margin(ctx: &egui::Context) -> egui::Margin {
+    let pad = focus_scroll_pad(ctx);
+    if pad > 0 {
+        egui::Margin::same(pad)
+    } else {
+        egui::Margin::ZERO
+    }
+}
+
+/// Paints a static `2.0`-pt outer focus ring on `resp` when it holds keyboard focus.
+pub(super) fn decorate_focus_ring(ui: &egui::Ui, resp: egui::Response) -> egui::Response {
+    if resp.has_focus() {
+        let palette = theme::active_palette(ui.ctx());
+        let a11y = theme::active_a11y(ui.ctx());
+        theme::paint_focus_ring(ui.painter(), resp.rect, palette, a11y);
+    }
+    resp
+}
+
+/// Adds `edit` and paints a static `2.0`-pt outer focus ring when it holds keyboard focus.
+pub(super) fn add_focus_ring_text_edit(
+    ui: &mut egui::Ui,
+    edit: egui::TextEdit<'_>,
+) -> egui::Response {
+    let resp = ui.add(edit);
+    decorate_focus_ring(ui, resp)
+}
+
+/// Scrolls `resp` (expanded by `FOCUS_SCROLL_CLEARANCE` so outer focus rings remain unclipped)
+/// into view on focus gain without overriding manual scrolling while focus stays put.
+pub(super) fn reveal_on_focus_gain(ui: &egui::Ui, resp: &egui::Response) {
+    let focus_key = resp.id.with("crust_was_focused");
+    let was_focused = ui.data(|d| d.get_temp::<bool>(focus_key)).unwrap_or(false);
+    let has_focus = resp.has_focus();
+    if has_focus && !was_focused {
+        ui.scroll_to_rect(resp.rect.expand(theme::FOCUS_SCROLL_CLEARANCE), None);
+    }
+    ui.data_mut(|d| d.insert_temp(focus_key, has_focus));
 }
 
 fn allocate_styled_tile_with(
@@ -94,6 +156,7 @@ fn allocate_styled_tile_with(
     active_fg: Option<egui::Color32>,
 ) -> (egui::Rect, egui::Response, egui::Color32) {
     let palette = theme::active_palette(ui.ctx());
+    let a11y = theme::active_a11y(ui.ctx());
     let sense = if mode == TileMode::Disabled {
         egui::Sense::hover()
     } else {
@@ -108,6 +171,12 @@ fn allocate_styled_tile_with(
         stroke,
         egui::StrokeKind::Inside,
     );
+    if mode != TileMode::Disabled && resp.has_focus() {
+        theme::paint_focus_ring(ui.painter(), rect, palette, a11y);
+    }
+    if mode != TileMode::Disabled {
+        reveal_on_focus_gain(ui, &resp);
+    }
     (rect, resp, fg)
 }
 
@@ -146,11 +215,14 @@ struct CompactIconSpec<'a> {
     active_fg: Option<egui::Color32>,
 }
 
-/// Returns the logical button size needed so a `24×22` icon action button encloses its
-/// bitmap at sub-1x DPI as well as `>= 1x`.
+/// Returns the logical button size needed so a `24×22` icon action button (or `28×28` under
+/// `large_targets`) encloses its bitmap at sub-1x DPI as well as `>= 1x`.
 pub(super) fn compact_icon_action_size(painter: &egui::Painter, glyph: ActionGlyph) -> egui::Vec2 {
     let icon = bitmap_logical_size(painter, &action_bitmap(glyph), BASE_CELL_POINTS);
-    egui::vec2((icon.x + 6.0).max(24.0), (icon.y + 4.0).max(22.0))
+    let large = theme::active_a11y(painter.ctx()).large_targets;
+    let min_w = if large { theme::LARGE_TARGET_MIN } else { 24.0 };
+    let min_h = if large { theme::LARGE_TARGET_MIN } else { 22.0 };
+    egui::vec2((icon.x + 6.0).max(min_w), (icon.y + 4.0).max(min_h))
 }
 
 fn compact_icon_button(ui: &mut egui::Ui, spec: CompactIconSpec<'_>) -> egui::Response {
@@ -201,6 +273,7 @@ pub(super) fn quiet_menu_button(
 ) {
     let active_theme = theme::active_theme(ui.ctx());
     let palette = theme::palette_for(active_theme);
+    let a11y = theme::active_a11y(ui.ctx());
     let popup_key = ui.scope_id().with(("crust_menu_popup_id", label));
     let bottom_key = ui.scope_id().with(("crust_menu_bottom_y", label));
     let is_open = ui
@@ -231,6 +304,10 @@ pub(super) fn quiet_menu_button(
             visuals.widgets.open.fg_stroke = egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.text);
             let mut button = egui::Button::new(egui::RichText::new(label).color(palette.text))
                 .corner_radius(palette.radius_frame);
+            if a11y.large_targets {
+                button =
+                    button.min_size(egui::vec2(theme::LARGE_TARGET_MIN, theme::LARGE_TARGET_MIN));
+            }
             if is_open {
                 button = button.fill(palette.surface_hover).stroke(egui::Stroke::new(
                     theme::HAIRLINE_WIDTH,
@@ -248,10 +325,15 @@ pub(super) fn quiet_menu_button(
                         .id_salt(("crust_menu_scroll", label))
                         .max_height(max_popup_h)
                         .auto_shrink([true, true])
+                        .content_margin(focus_scroll_margin(ui.ctx()))
+                        .animated(false)
                         .show(ui, add_contents);
                 })
         })
         .inner;
+    if resp.has_focus() {
+        theme::paint_focus_ring(ui.painter(), resp.rect, palette, a11y);
+    }
     let popup_id = egui::Popup::default_response_id(&resp);
     ui.data_mut(|d| {
         d.insert_temp(popup_key, popup_id);
@@ -315,13 +397,7 @@ fn announce_menu_item(
     checked: Option<bool>,
     a11y: &str,
 ) {
-    let focus_key = resp.id.with("crust_menu_was_focused");
-    let was_focused = ui.data(|d| d.get_temp::<bool>(focus_key)).unwrap_or(false);
-    let has_focus = resp.has_focus();
-    if has_focus && !was_focused {
-        resp.scroll_to_me(None);
-    }
-    ui.data_mut(|d| d.insert_temp(focus_key, has_focus));
+    reveal_on_focus_gain(ui, resp);
     let effective_checked = checked.map(|was_checked| {
         if resp.clicked() {
             !was_checked
@@ -354,15 +430,18 @@ pub(super) fn menu_item_with_hint(
         format!("{label} ({hint})")
     };
     let palette = theme::active_palette(ui.ctx());
+    let a11y = theme::active_a11y(ui.ctx());
     let (text_color, hint_color) = menu_item_colors(palette, enabled);
     let label_galley = ui.painter().layout_no_wrap(
         label.to_owned(),
         egui::FontId::proportional(13.0),
         text_color,
     );
-    let hint_galley =
-        ui.painter()
-            .layout_no_wrap(hint.to_owned(), egui::FontId::monospace(10.5), hint_color);
+    let hint_galley = ui.painter().layout_no_wrap(
+        hint.to_owned(),
+        theme::chrome_font_id(ui.ctx(), 10.5),
+        hint_color,
+    );
     let check_icon = bitmap_logical_size(ui.painter(), &action_bitmap(ActionGlyph::Saved), 1.0);
     let check_box_side = (check_icon.x.max(check_icon.y) + 2.0).max(12.0);
     let check_reserve = if checked.is_some() {
@@ -387,7 +466,12 @@ pub(super) fn menu_item_with_hint(
     } else {
         0.0
     };
-    let height = ui.spacing().interact_size.y.max(22.0).max(min_check_h);
+    let min_h = if a11y.large_targets {
+        theme::LARGE_TARGET_MIN
+    } else {
+        22.0
+    };
+    let height = ui.spacing().interact_size.y.max(min_h).max(min_check_h);
     let sense = if enabled {
         egui::Sense::click()
     } else {
@@ -402,6 +486,9 @@ pub(super) fn menu_item_with_hint(
             egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.accent_lavender),
             egui::StrokeKind::Inside,
         );
+    }
+    if enabled && resp.has_focus() {
+        theme::paint_focus_ring(ui.painter(), rect, palette, a11y);
     }
     let mut text_x = rect.min.x + 8.0;
     if let Some(is_checked) = checked {
@@ -451,7 +538,7 @@ pub(super) fn compact_labeled_chip_button(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         text,
-        egui::FontId::monospace(11.0),
+        theme::chrome_font_id(ui.ctx(), 11.0),
         fg,
     );
     resp.widget_info(|| {
@@ -472,9 +559,14 @@ fn compact_text_chip_button(
     label: &str,
     tooltip: &str,
 ) -> egui::Response {
+    let h = if theme::active_a11y(ui.ctx()).large_targets {
+        theme::LARGE_TARGET_MIN
+    } else {
+        22.0
+    };
     compact_labeled_chip_button(
         ui,
-        egui::vec2(width, 22.0),
+        egui::vec2(width.max(h), h),
         enabled,
         None,
         label,
@@ -507,13 +599,13 @@ fn render_tool_tile_common(
             ui.painter(),
             rect.shrink(1.0),
             spec.bracket_arm,
-            palette.viewport,
+            palette.text_inverse,
         );
     }
     paint_bitmap(ui.painter(), icon_rect_for(rect), &bitmap, fg_color);
     if spec.draw_hotkey && spec.show_shortcut_hints {
         let key_color = if spec.selected {
-            palette.viewport
+            palette.text_inverse
         } else {
             palette.text_secondary
         };
@@ -521,7 +613,7 @@ fn render_tool_tile_common(
             egui::pos2(rect.max.x - 4.0, rect.max.y - 3.0),
             egui::Align2::RIGHT_BOTTOM,
             tool_hotkey(spec.tool),
-            egui::FontId::monospace(9.5),
+            theme::chrome_font_id(ui.ctx(), 9.5),
             key_color,
         );
     }
@@ -618,10 +710,16 @@ fn render_quick_actions_ui(
     zoom_label: &str,
     controls_enabled: bool,
 ) -> QuickAction {
+    let side = if theme::active_a11y(ui.ctx()).large_targets {
+        theme::LARGE_TARGET_MIN
+    } else {
+        22.0
+    };
+    let zoom_btn_size = egui::vec2(side, side);
     let plus = compact_icon_button(
         ui,
         CompactIconSpec {
-            size: egui::vec2(22.0, 22.0),
+            size: zoom_btn_size,
             glyph: ActionGlyph::Plus,
             enabled: controls_enabled,
             a11y_label: "+",
@@ -633,7 +731,11 @@ fn render_quick_actions_ui(
     .clicked();
     let reset = compact_text_chip_button(
         ui,
-        46.0,
+        if theme::active_a11y(ui.ctx()).large_targets {
+            52.0
+        } else {
+            46.0
+        },
         controls_enabled,
         zoom_label,
         "Reset Zoom 100% (Ctrl+0)",
@@ -642,7 +744,7 @@ fn render_quick_actions_ui(
     let minus = compact_icon_button(
         ui,
         CompactIconSpec {
-            size: egui::vec2(22.0, 22.0),
+            size: zoom_btn_size,
             glyph: ActionGlyph::Minus,
             enabled: controls_enabled,
             a11y_label: "-",
@@ -692,6 +794,11 @@ fn render_history_actions_ui(
         .find_map(|(clicked, cmd)| clicked.then_some(cmd))
 }
 
+fn show_save_status_word(ctx: &egui::Context) -> bool {
+    let a11y = theme::active_a11y(ctx);
+    a11y.readable_sans || a11y.strong_focus_and_reduced_flash || theme::active_theme(ctx).is_a11y()
+}
+
 fn compact_save_status_button(
     ui: &mut egui::Ui,
     dirty: bool,
@@ -699,9 +806,12 @@ fn compact_save_status_button(
     controls_enabled: bool,
 ) -> bool {
     let palette = theme::active_palette(ui.ctx());
-    let (glyph, a11y_label, tooltip, rest_border, active_fg) = if dirty {
+    let a11y = theme::active_a11y(ui.ctx());
+    let show_word = show_save_status_word(ui.ctx());
+    let (glyph, word, a11y_label, tooltip, rest_border, active_fg) = if dirty {
         (
             ActionGlyph::Save,
+            "Unsaved",
             "Save (unsaved)",
             "Unsaved changes — click to save (Ctrl+S)",
             Some(palette.status_waiting),
@@ -711,6 +821,7 @@ fn compact_save_status_button(
         (
             ActionGlyph::Saved,
             "Saved",
+            "Saved",
             "Saved — click to save (Ctrl+S)",
             None,
             palette.status_live,
@@ -719,15 +830,64 @@ fn compact_save_status_button(
         (
             ActionGlyph::Saved,
             "Saved",
+            "Saved",
             "No changes yet — click to save (Ctrl+S)",
             None,
             palette.status_live,
         )
     };
+    if show_word {
+        let icon = bitmap_logical_size(ui.painter(), &action_bitmap(glyph), BASE_CELL_POINTS);
+        let font = theme::chrome_font_id(ui.ctx(), 11.0);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(word.to_owned(), font, active_fg);
+        let gap = 4.0;
+        let min_h = if a11y.large_targets {
+            theme::LARGE_TARGET_MIN
+        } else {
+            22.0
+        };
+        let size = egui::vec2(
+            icon.x + gap + galley.size().x + 10.0,
+            icon.y.max(galley.size().y).max(min_h - 4.0) + 4.0,
+        );
+        let (rect, resp, fg) = allocate_styled_tile_with(
+            ui,
+            size,
+            tile_mode_from_enabled(controls_enabled),
+            rest_border,
+            Some(active_fg),
+        );
+        let start_x = rect.min.x + 5.0;
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(icon.x.mul_add(0.5, start_x), rect.center().y),
+            icon,
+        );
+        paint_bitmap(ui.painter(), icon_rect, &action_bitmap(glyph), fg);
+        ui.painter().galley(
+            egui::pos2(
+                start_x + icon.x + gap,
+                galley.size().y.mul_add(-0.5, rect.center().y),
+            ),
+            galley,
+            fg,
+        );
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, controls_enabled, a11y_label)
+        });
+        let resp = resp.on_hover_text(tooltip);
+        return controls_enabled && resp.clicked();
+    }
+    let save_size = if a11y.large_targets {
+        egui::vec2(theme::LARGE_TARGET_MIN, theme::LARGE_TARGET_MIN)
+    } else {
+        egui::vec2(22.0, 20.0)
+    };
     let resp = compact_icon_button(
         ui,
         CompactIconSpec {
-            size: egui::vec2(22.0, 20.0),
+            size: save_size,
             glyph,
             enabled: controls_enabled,
             a11y_label,
@@ -757,7 +917,7 @@ impl PaintApp {
                         let (logo_rect, _) =
                             ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                         paint_brand_mark(ui.painter(), logo_rect);
-                        ui.label(mono("CRUST", 12.0, palette.spark).strong());
+                        ui.label(mono(ui.ctx(), "CRUST", 12.0, palette.spark).strong());
                         ui.separator();
 
                         ui.add_enabled_ui(!modal_open, |ui| {
@@ -796,7 +956,9 @@ impl PaintApp {
         let name = self.state.document_name();
         let w = self.state.canvas.width();
         let h = self.state.canvas.height();
-        let max_title_w = (ui.available_width() - 155.0).max(72.0);
+        let show_word = show_save_status_word(ui.ctx());
+        let reserve = if show_word { 215.0 } else { 155.0 };
+        let max_title_w = (ui.available_width() - reserve).max(48.0);
         egui::Frame::new()
             .fill(palette.panel)
             .stroke(palette.subtle_stroke())
@@ -809,6 +971,7 @@ impl PaintApp {
                         ui.set_max_width(max_title_w);
                         ui.add(
                             egui::Label::new(mono(
+                                ui.ctx(),
                                 format!("{name} · {w}×{h}"),
                                 11.0,
                                 palette.text_secondary,
@@ -841,6 +1004,8 @@ impl PaintApp {
                     egui::ScrollArea::vertical()
                         .id_salt("contextual_sidebar_scroll")
                         .auto_shrink([false, false])
+                        .content_margin(focus_scroll_margin(ui.ctx()))
+                        .animated(false)
                         .show(ui, |ui| {
                             self.render_tools_grid(ui);
                             ui.add_space(section_gap);
@@ -868,6 +1033,8 @@ impl PaintApp {
                     egui::ScrollArea::horizontal()
                         .id_salt("tool_options_strip_scroll")
                         .auto_shrink([false, true])
+                        .content_margin(focus_scroll_margin(ui.ctx()))
+                        .animated(false)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -895,6 +1062,8 @@ impl PaintApp {
                     egui::ScrollArea::vertical()
                         .id_salt("slim_tool_rail_scroll")
                         .auto_shrink([false, false])
+                        .content_margin(focus_scroll_margin(ui.ctx()))
+                        .animated(false)
                         .show(ui, |ui| {
                             ui.vertical_centered(|ui| {
                                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -970,25 +1139,31 @@ impl PaintApp {
                         tile_mode_from_selected(show_timeline)
                     };
                     let fg_probe = match mode {
-                        TileMode::Selected => palette.viewport,
+                        TileMode::Selected => palette.text_inverse,
                         TileMode::Disabled => palette.text_secondary.gamma_multiply(0.45),
                         TileMode::Normal => palette.text,
                     };
+                    let timeline_font = theme::chrome_font_id(ui.ctx(), 11.0);
                     let probe_galley = ui.painter().layout_no_wrap(
                         "Timeline".to_owned(),
-                        egui::FontId::monospace(11.0),
+                        timeline_font.clone(),
                         fg_probe,
                     );
                     let total_w = probe_galley.size().x + gap + icon_size.x;
-                    let chip_size =
-                        egui::vec2((total_w + 14.0).max(82.0), (icon_size.y + 6.0).max(22.0));
+                    let min_chip_h = if theme::active_a11y(ui.ctx()).large_targets {
+                        theme::LARGE_TARGET_MIN
+                    } else {
+                        22.0
+                    };
+                    let chip_size = egui::vec2(
+                        (total_w + 14.0).max(82.0),
+                        (icon_size.y + 6.0).max(min_chip_h),
+                    );
                     let (chip_rect, timeline_resp, chip_fg) =
                         allocate_styled_tile(ui, chip_size, mode);
-                    let galley = ui.painter().layout_no_wrap(
-                        "Timeline".to_owned(),
-                        egui::FontId::monospace(11.0),
-                        chip_fg,
-                    );
+                    let galley =
+                        ui.painter()
+                            .layout_no_wrap("Timeline".to_owned(), timeline_font, chip_fg);
                     let start_x = chip_rect.center().x - total_w * 0.5;
                     ui.painter().galley(
                         egui::pos2(start_x, galley.size().y.mul_add(-0.5, chip_rect.center().y)),
@@ -1049,7 +1224,7 @@ impl PaintApp {
             } else {
                 (ActionGlyph::Clean, palette.status_live)
             };
-            let font_id = egui::FontId::monospace(11.5);
+            let font_id = theme::chrome_font_id(ui.ctx(), 11.5);
             let word_galley =
                 ui.painter()
                     .layout_no_wrap(state_word.to_owned(), font_id.clone(), state_color);
@@ -1078,7 +1253,7 @@ impl PaintApp {
                 ui.scope(|ui| {
                     ui.set_max_width(facts_budget);
                     ui.add(
-                        egui::Label::new(mono(format!("{facts} · "), 11.5, palette.text))
+                        egui::Label::new(mono(ui.ctx(), format!("{facts} · "), 11.5, palette.text))
                             .truncate(),
                     );
                 });
@@ -1113,12 +1288,13 @@ impl PaintApp {
                     .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, state_word));
             });
         } else {
-            ui.add(egui::Label::new(mono(summary, 11.5, palette.text)).truncate());
+            ui.add(egui::Label::new(mono(ui.ctx(), summary, 11.5, palette.text)).truncate());
         }
         if !self.state.status_message.is_empty() && ui.available_width() > 28.0 {
             ui.separator();
             ui.add(
                 egui::Label::new(mono(
+                    ui.ctx(),
                     &self.state.status_message,
                     11.5,
                     palette.text_secondary,

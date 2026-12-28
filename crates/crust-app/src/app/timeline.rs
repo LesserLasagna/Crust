@@ -5,7 +5,10 @@ use std::ops::Range;
 use eframe::egui;
 
 use super::PaintApp;
-use super::chrome::{compact_icon_action_button, compact_icon_action_size, mono};
+use super::chrome::{
+    compact_icon_action_button, compact_icon_action_size, focus_scroll_margin, focus_scroll_pad,
+    mono, reveal_on_focus_gain,
+};
 use super::pixel_icons::ActionGlyph;
 use crate::state::ActiveModal;
 use crate::theme;
@@ -72,6 +75,7 @@ struct Tile<'a> {
 
 fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Response {
     let palette = theme::active_palette(ui.ctx());
+    let a11y = theme::active_a11y(ui.ctx());
     let sense = if enabled {
         egui::Sense::click()
     } else {
@@ -104,6 +108,12 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
         egui::Stroke::new(theme::HAIRLINE_WIDTH, border),
         egui::StrokeKind::Inside,
     );
+    if enabled && resp.has_focus() {
+        theme::paint_focus_ring(ui.painter(), rect, palette, a11y);
+    }
+    if enabled {
+        reveal_on_focus_gain(ui, &resp);
+    }
     if let Some(texture) = tile.texture {
         let area = egui::Rect::from_center_size(
             egui::pos2(rect.center().x, rect.min.y + 4.0 + THUMB_AREA.y / 2.0),
@@ -120,17 +130,23 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
             tint,
         );
     }
+    let a11y_theme = theme::active_theme(ui.ctx()).is_a11y();
+    let label_color = if tile.redoable && !a11y_theme {
+        text.gamma_multiply(0.6)
+    } else {
+        text
+    };
     let galley = painter.layout(
         tile.title.to_owned(),
-        egui::FontId::monospace(9.5),
-        text.gamma_multiply(if tile.redoable { 0.6 } else { 1.0 }),
+        theme::chrome_font_id(ui.ctx(), 9.5),
+        label_color,
         f32::INFINITY,
     );
     let text_pos = egui::pos2(
         (rect.center().x - galley.size().x / 2.0).max(rect.min.x + 3.0),
         rect.max.y - 3.0 - galley.size().y,
     );
-    painter.galley(text_pos, galley, text);
+    painter.galley(text_pos, galley, label_color);
 
     resp.widget_info(|| {
         let name = format!("History {}: {}", tile.number, tile.title);
@@ -231,7 +247,8 @@ impl PaintApp {
                 let collapse_size =
                     compact_icon_action_size(ui.painter(), ActionGlyph::ChevronDown);
                 let collapse_reserve = collapse_size.x + ui.spacing().item_spacing.x;
-                let row_height = TILE_SIZE.y.max(collapse_size.y);
+                let row_height = f32::from(focus_scroll_pad(ui.ctx()))
+                    .mul_add(2.0, TILE_SIZE.y.max(collapse_size.y));
                 let scroll_width = (ui.available_width() - collapse_reserve).max(0.0);
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
@@ -241,11 +258,17 @@ impl PaintApp {
                             egui::ScrollArea::horizontal()
                                 .id_salt("history_timeline_scroll")
                                 .max_width(scroll_width)
+                                .content_margin(focus_scroll_margin(ui.ctx()))
+                                .animated(false)
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
-                                        ui.label(mono("TIMELINE", 10.5, palette.spark).strong());
+                                        ui.label(
+                                            mono(ui.ctx(), "TIMELINE", 10.5, palette.spark)
+                                                .strong(),
+                                        );
                                         ui.label(mono(
+                                            ui.ctx(),
                                             format!("{}/{total}", cursor + 1),
                                             10.5,
                                             palette.text_secondary,
@@ -305,6 +328,10 @@ impl PaintApp {
 
     /// Outlines the canvas region changed by the latest history move while it fades.
     pub(super) fn paint_history_flash(&mut self, painter: &egui::Painter, rect: egui::Rect) {
+        if theme::active_a11y(painter.ctx()).strong_focus_and_reduced_flash {
+            self.state.history_flash = None;
+            return;
+        }
         let now = painter.ctx().input(|i| i.time);
         let Some(((x, y, width, height), opacity)) = self.state.history_flash_at(now) else {
             return;
