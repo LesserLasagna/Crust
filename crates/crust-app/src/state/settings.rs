@@ -8,8 +8,8 @@ use crust_core::{Canvas, MAX_CANVAS_RGBA_BYTES};
 use super::resize::parse_bounded_dimensions;
 use super::{ActiveModal, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, PaintAppState};
 use crate::preferences::{
-    ChromeDensity, MAX_HISTORY_LIMIT, MAX_PIXEL_GRID_ZOOM, MIN_HISTORY_LIMIT, MIN_PIXEL_GRID_ZOOM,
-    UiTheme, UserPreferences, WorkspaceLayout, format_hex_rgb, parse_hex_rgb,
+    AccessibilityConfig, ChromeDensity, MAX_HISTORY_LIMIT, MAX_PIXEL_GRID_ZOOM, MIN_HISTORY_LIMIT,
+    MIN_PIXEL_GRID_ZOOM, UiTheme, UserPreferences, WorkspaceLayout, format_hex_rgb, parse_hex_rgb,
 };
 
 /// Active section tab inside the `Settings...` modal dialog.
@@ -26,13 +26,21 @@ pub(crate) enum SettingsSection {
     History,
     /// Chrome density, shortcut-hint visibility, and keyboard shortcuts overview.
     Interface,
+    /// WCAG AAA themes, readable sans font, large targets, focus rings, and reduced flash.
+    Accessibility,
     /// Opt-in remote telemetry preference and privacy policy summary.
     Privacy,
 }
 
 impl SettingsSection {
     /// All section tabs in display order.
-    pub(crate) const ALL: [Self; 4] = [Self::Canvas, Self::History, Self::Interface, Self::Privacy];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Canvas,
+        Self::History,
+        Self::Interface,
+        Self::Accessibility,
+        Self::Privacy,
+    ];
 
     /// Display label for this tab.
     #[must_use]
@@ -41,6 +49,7 @@ impl SettingsSection {
             Self::Canvas => "Canvas & Defaults",
             Self::History => "History",
             Self::Interface => "Interface",
+            Self::Accessibility => "Accessibility",
             Self::Privacy => "Privacy & Telemetry",
         }
     }
@@ -81,10 +90,18 @@ pub(crate) struct SettingsDraft {
     pub(crate) chrome_density: ChromeDensity,
     /// Whether shortcut badges appear on tool tiles.
     pub(crate) show_shortcut_hints: bool,
-    /// Editable active UI theme (`DawnSignalis` or `NocturneForge`).
+    /// Editable active UI theme (`DawnSignalis`, `NocturneForge`, `A11yDark`, or `A11yLight`).
     pub(crate) theme: UiTheme,
     /// Editable workspace panel layout (`ContextualSidebar` or `SlimRailTopStrip`).
     pub(crate) workspace_layout: WorkspaceLayout,
+    /// Editable master WCAG AAA accessibility toggle.
+    pub(crate) accessible_ui_mode: bool,
+    /// Editable offline readable proportional sans font toggle (`>= 12.0` pt floor).
+    pub(crate) readable_sans_font: bool,
+    /// Editable `>= 28×28` pt interactive target toggle.
+    pub(crate) large_targets: bool,
+    /// Editable static `2.0`-pt outer focus ring & reduced flash toggle.
+    pub(crate) strong_focus_and_reduced_flash: bool,
     /// Opt-in remote telemetry preference.
     pub(crate) telemetry_opt_in: bool,
     /// Snapshot of `telemetry_opt_in` when this draft opened, used to avoid
@@ -114,9 +131,40 @@ impl SettingsDraft {
             show_shortcut_hints: prefs.show_shortcut_hints,
             theme: prefs.theme,
             workspace_layout: prefs.workspace_layout,
+            accessible_ui_mode: prefs.accessible_ui_mode,
+            readable_sans_font: prefs.readable_sans_font,
+            large_targets: prefs.large_targets,
+            strong_focus_and_reduced_flash: prefs.strong_focus_and_reduced_flash,
             telemetry_opt_in: prefs.telemetry_opt_in,
             initial_telemetry_opt_in: prefs.telemetry_opt_in,
             error: None,
+        }
+    }
+
+    /// Resolves effective runtime accessibility flags for live preview.
+    #[must_use]
+    pub(crate) const fn effective_accessibility(&self) -> AccessibilityConfig {
+        AccessibilityConfig::from_flags(
+            self.accessible_ui_mode,
+            self.readable_sans_font,
+            self.large_targets,
+            self.strong_focus_and_reduced_flash,
+        )
+    }
+
+    /// Toggles the master WCAG AAA accessibility switch, coupling the three granular
+    /// flags and switching between standard and AAA theme polarity.
+    pub(crate) const fn set_accessible_ui_mode(&mut self, enabled: bool) {
+        self.accessible_ui_mode = enabled;
+        self.readable_sans_font = enabled;
+        self.large_targets = enabled;
+        self.strong_focus_and_reduced_flash = enabled;
+        if enabled {
+            if !self.theme.is_a11y() {
+                self.theme = UiTheme::A11yDark;
+            }
+        } else if self.theme.is_a11y() {
+            self.theme = UiTheme::DawnSignalis;
         }
     }
 
@@ -192,6 +240,10 @@ impl SettingsDraft {
             show_shortcut_hints: self.show_shortcut_hints,
             theme: self.theme,
             workspace_layout: self.workspace_layout,
+            accessible_ui_mode: self.accessible_ui_mode,
+            readable_sans_font: self.readable_sans_font,
+            large_targets: self.large_targets,
+            strong_focus_and_reduced_flash: self.strong_focus_and_reduced_flash,
             telemetry_opt_in: self.telemetry_opt_in,
             auto_update: false,
         }

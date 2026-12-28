@@ -98,7 +98,8 @@ pub(super) fn paint_preview_outline(
     )]
     let preview_size = egui::vec2(preview_width as f32 * zoom, preview_height as f32 * zoom);
     let target = egui::Rect::from_min_size(canvas_rect.min, preview_size);
-    let stroke = egui::Stroke::new(theme::HAIRLINE_WIDTH, theme::SPARK);
+    let palette = theme::active_palette(painter.ctx());
+    let stroke = egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.spark);
     let tl = target.left_top();
     let tr = target.right_top();
     let br = target.right_bottom();

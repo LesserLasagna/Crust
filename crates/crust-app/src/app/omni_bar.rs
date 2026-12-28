@@ -21,6 +21,7 @@ fn command_row(
     width: f32,
 ) -> egui::Response {
     let palette = theme::active_palette(ui.ctx());
+    let a11y = theme::active_a11y(ui.ctx());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         let (fill, stroke, text) = if selected {
@@ -37,7 +38,7 @@ fn command_row(
         // The hint column grows for wide hints while staying bounded inside the row.
         let galley = ui.painter().layout_no_wrap(
             hint_text.clone(),
-            egui::FontId::monospace(10.5),
+            theme::chrome_font_id(ui.ctx(), 10.5),
             palette.steel,
         );
         let min_title_width = 64.0_f32.min(row_width * 0.5);
@@ -73,6 +74,9 @@ fn command_row(
             galley,
             palette.steel,
         );
+        if response.has_focus() || hint.has_focus() {
+            theme::paint_focus_ring(ui.painter(), response.rect.union(rect), palette, a11y);
+        }
         response | hint
     })
     .inner
@@ -150,7 +154,8 @@ impl PaintApp {
             .show(ctx, |ui| {
                 brackets_visible = !ui.is_sizing_pass() && ui.is_visible();
                 ui.set_width(width);
-                let label = ui.label(mono("COMMAND PALETTE", 11.0, palette.spark).strong());
+                let label =
+                    ui.label(mono(ui.ctx(), "COMMAND PALETTE", 11.0, palette.spark).strong());
                 let field = ui
                     .add(
                         egui::TextEdit::singleline(&mut query)
@@ -176,7 +181,12 @@ impl PaintApp {
                 let matches = omni_matches(&query);
                 ui.add_space(6.0);
                 if matches.is_empty() {
-                    ui.label(mono("No matching commands", 11.0, palette.text_secondary));
+                    ui.label(mono(
+                        ui.ctx(),
+                        "No matching commands",
+                        11.0,
+                        palette.text_secondary,
+                    ));
                 }
                 egui::ScrollArea::vertical()
                     .max_height(list_height)

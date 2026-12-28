@@ -87,7 +87,7 @@ enum ModalOutcome {
 
 fn forge_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let palette = theme::active_palette(ui.ctx());
-    let btn = egui::Button::new(egui::RichText::new(label).color(palette.viewport))
+    let btn = egui::Button::new(egui::RichText::new(label).color(palette.text_inverse))
         .fill(palette.accent_coral)
         .stroke(egui::Stroke::new(
             theme::HAIRLINE_WIDTH,
@@ -224,7 +224,13 @@ impl PaintApp {
         ctx: &egui::Context,
         prefs: crate::preferences::UserPreferences,
     ) -> Self {
-        theme::apply_theme(ctx, prefs.theme);
+        theme::apply_visual_state(
+            ctx,
+            theme::AppliedVisualState {
+                theme: prefs.theme,
+                a11y: prefs.effective_accessibility(),
+            },
+        );
         #[cfg(not(target_arch = "wasm32"))]
         let mut app = {
             let mut state = PaintAppState::with_preferences(prefs);
@@ -1338,12 +1344,18 @@ impl PaintApp {
     /// Renders the full UI tree for one frame (called by `eframe::App::ui` and headless tests).
     pub fn render_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let wanted_theme = match &self.state.modal {
-            ActiveModal::Settings(draft) => draft.theme,
-            _ => self.state.preferences.theme,
+        let wanted = match &self.state.modal {
+            ActiveModal::Settings(draft) => theme::AppliedVisualState {
+                theme: draft.theme,
+                a11y: draft.effective_accessibility(),
+            },
+            _ => theme::AppliedVisualState {
+                theme: self.state.preferences.theme,
+                a11y: self.state.preferences.effective_accessibility(),
+            },
         };
-        if theme::applied_theme(&ctx) != Some(wanted_theme) {
-            theme::apply_theme(&ctx, wanted_theme);
+        if theme::applied_visual_state(&ctx) != Some(wanted) {
+            theme::apply_visual_state(&ctx, wanted);
             *ui.style_mut() = (*ctx.global_style()).clone();
             ctx.request_repaint();
         }
@@ -1464,5 +1476,8 @@ impl eframe::App for PaintApp {
     }
 }
 
+#[cfg(test)]
+#[path = "app/tests/accessibility.rs"]
+mod accessibility_tests;
 #[cfg(test)]
 mod tests;

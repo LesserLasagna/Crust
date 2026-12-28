@@ -72,6 +72,7 @@ struct Tile<'a> {
 
 fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Response {
     let palette = theme::active_palette(ui.ctx());
+    let a11y = theme::active_a11y(ui.ctx());
     let sense = if enabled {
         egui::Sense::click()
     } else {
@@ -104,6 +105,9 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
         egui::Stroke::new(theme::HAIRLINE_WIDTH, border),
         egui::StrokeKind::Inside,
     );
+    if enabled && resp.has_focus() {
+        theme::paint_focus_ring(ui.painter(), rect, palette, a11y);
+    }
     if let Some(texture) = tile.texture {
         let area = egui::Rect::from_center_size(
             egui::pos2(rect.center().x, rect.min.y + 4.0 + THUMB_AREA.y / 2.0),
@@ -122,7 +126,7 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
     }
     let galley = painter.layout(
         tile.title.to_owned(),
-        egui::FontId::monospace(9.5),
+        theme::chrome_font_id(ui.ctx(), 9.5),
         text.gamma_multiply(if tile.redoable { 0.6 } else { 1.0 }),
         f32::INFINITY,
     );
@@ -244,8 +248,12 @@ impl PaintApp {
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
-                                        ui.label(mono("TIMELINE", 10.5, palette.spark).strong());
+                                        ui.label(
+                                            mono(ui.ctx(), "TIMELINE", 10.5, palette.spark)
+                                                .strong(),
+                                        );
                                         ui.label(mono(
+                                            ui.ctx(),
                                             format!("{}/{total}", cursor + 1),
                                             10.5,
                                             palette.text_secondary,
@@ -305,6 +313,9 @@ impl PaintApp {
 
     /// Outlines the canvas region changed by the latest history move while it fades.
     pub(super) fn paint_history_flash(&mut self, painter: &egui::Painter, rect: egui::Rect) {
+        if theme::active_a11y(painter.ctx()).reduced_flash {
+            return;
+        }
         let now = painter.ctx().input(|i| i.time);
         let Some(((x, y, width, height), opacity)) = self.state.history_flash_at(now) else {
             return;

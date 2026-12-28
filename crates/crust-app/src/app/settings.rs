@@ -31,7 +31,7 @@ fn section_tab_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::R
 fn render_canvas_section(ui: &mut egui::Ui, draft: &mut SettingsDraft, just_opened: bool) -> bool {
     let palette = theme::active_palette(ui.ctx());
     let mut acted = false;
-    ui.label(mono("CANVAS & DEFAULTS", 11.0, palette.spark).strong());
+    ui.label(mono(ui.ctx(), "CANVAS & DEFAULTS", 11.0, palette.spark).strong());
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let label = ui.label("Default width (px):");
@@ -72,7 +72,7 @@ fn render_canvas_section(ui: &mut egui::Ui, draft: &mut SettingsDraft, just_open
                 swatch.center(),
                 egui::Align2::CENTER_CENTER,
                 "?",
-                egui::FontId::monospace(11.0),
+                theme::chrome_font_id(ui.ctx(), 11.0),
                 palette.status_error,
             );
         }
@@ -98,6 +98,7 @@ fn render_canvas_section(ui: &mut egui::Ui, draft: &mut SettingsDraft, just_open
         ui.add(egui::TextEdit::singleline(&mut draft.pixel_grid_min_zoom_text).desired_width(80.0))
             .labelled_by(label.id);
         ui.label(mono(
+            ui.ctx(),
             format!("({MIN_PIXEL_GRID_ZOOM:.1}..={MAX_PIXEL_GRID_ZOOM:.1})"),
             10.5,
             palette.text_secondary,
@@ -114,13 +115,14 @@ fn render_history_section(
     max_snapshots: usize,
 ) -> bool {
     let palette = theme::active_palette(ui.ctx());
-    ui.label(mono("HISTORY", 11.0, palette.spark).strong());
+    ui.label(mono(ui.ctx(), "HISTORY", 11.0, palette.spark).strong());
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         let label = ui.label("Max undo/redo snapshots:");
         ui.add(egui::TextEdit::singleline(&mut draft.history_limit_text).desired_width(80.0))
             .labelled_by(label.id);
         ui.label(mono(
+            ui.ctx(),
             format!("({MIN_HISTORY_LIMIT}..={MAX_HISTORY_LIMIT})"),
             10.5,
             palette.text_secondary,
@@ -138,6 +140,7 @@ fn render_history_section(
     ui.add_space(4.0);
     let total = undo_len.saturating_add(redo_len);
     ui.label(mono(
+        ui.ctx(),
         format!(
             "Current session: Undo {undo_len} · Redo {redo_len} · Total {total}/{max_snapshots}"
         ),
@@ -150,7 +153,7 @@ fn render_history_section(
              also bounded automatically.",
         )
         .color(palette.text_secondary)
-        .size(11.0),
+        .font(theme::chrome_font_id(ui.ctx(), 11.0)),
     );
     acted
 }
@@ -158,7 +161,7 @@ fn render_history_section(
 fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool {
     let palette = theme::active_palette(ui.ctx());
     let mut acted = false;
-    ui.label(mono("INTERFACE", 11.0, palette.spark).strong());
+    ui.label(mono(ui.ctx(), "INTERFACE", 11.0, palette.spark).strong());
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         ui.label("Theme:");
@@ -168,7 +171,7 @@ fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> boo
         }
     });
     ui.add_space(2.0);
-    ui.label(mono("WORKSPACE LAYOUT", 10.5, palette.spark).strong());
+    ui.label(mono(ui.ctx(), "WORKSPACE LAYOUT", 10.5, palette.spark).strong());
     ui.horizontal_wrapped(|ui| {
         for layout in WorkspaceLayout::ALL {
             let rb = ui.radio_value(&mut draft.workspace_layout, layout, layout.label());
@@ -191,7 +194,7 @@ fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> boo
     );
     acted |= hints_cb.clicked() || hints_cb.changed();
     ui.add_space(6.0);
-    ui.label(mono("KEYBOARD SHORTCUTS", 11.0, palette.spark).strong());
+    ui.label(mono(ui.ctx(), "KEYBOARD SHORTCUTS", 11.0, palette.spark).strong());
     ui.add_space(2.0);
     egui::Grid::new("settings_shortcuts_grid")
         .num_columns(2)
@@ -216,11 +219,61 @@ fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> boo
                         .map(|entry| (entry.hint(), format!("{} tool", entry.label))),
                 );
             for (keys, desc) in rows {
-                ui.label(mono(keys, 10.5, palette.steel));
-                ui.label(mono(desc, 10.5, palette.text_secondary));
+                ui.label(mono(ui.ctx(), keys, 10.5, palette.steel));
+                ui.label(mono(ui.ctx(), desc, 10.5, palette.text_secondary));
                 ui.end_row();
             }
         });
+    acted
+}
+
+fn render_accessibility_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool {
+    let ctx = ui.ctx().clone();
+    let palette = theme::active_palette(&ctx);
+    let mut acted = false;
+    ui.label(mono(&ctx, "ACCESSIBILITY", 11.0, palette.spark).strong());
+    ui.add_space(4.0);
+    let mut master = draft.accessible_ui_mode;
+    let master_cb = ui.checkbox(&mut master, "Accessible UI mode (WCAG AAA high contrast)");
+    if master_cb.changed() {
+        draft.set_accessible_ui_mode(master);
+        acted = true;
+    }
+    acted |= master_cb.clicked();
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("AAA theme polarity:");
+        for theme in [UiTheme::A11yDark, UiTheme::A11yLight] {
+            let rb = ui.radio_value(&mut draft.theme, theme, theme.label());
+            acted |= rb.clicked() || rb.changed();
+        }
+    });
+    ui.add_space(4.0);
+    ui.label(mono(&ctx, "GRANULAR OVERRIDES", 10.5, palette.spark).strong());
+    let sans_cb = ui.checkbox(
+        &mut draft.readable_sans_font,
+        "Readable sans font (minimum 12px)",
+    );
+    let targets_cb = ui.checkbox(
+        &mut draft.large_targets,
+        "Large pointer & touch targets (minimum 28×28px)",
+    );
+    let focus_cb = ui.checkbox(
+        &mut draft.strong_focus_and_reduced_flash,
+        "Static 2px focus rings & reduced flash overlays",
+    );
+    acted |= [sans_cb, targets_cb, focus_cb]
+        .iter()
+        .any(|cb| cb.clicked() || cb.changed());
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(
+            "Bundled offline proportional sans is used when readable sans is enabled. \
+             Changes preview live and revert on Cancel or Escape.",
+        )
+        .font(theme::chrome_font_id(&ctx, 11.0))
+        .color(palette.text_secondary),
+    );
     acted
 }
 
@@ -233,7 +286,7 @@ fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> boo
 )]
 fn render_privacy_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool {
     let palette = theme::active_palette(ui.ctx());
-    ui.label(mono("PRIVACY & TELEMETRY", 11.0, palette.spark).strong());
+    ui.label(mono(ui.ctx(), "PRIVACY & TELEMETRY", 11.0, palette.spark).strong());
     ui.add_space(4.0);
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -250,7 +303,7 @@ fn render_privacy_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool 
             } else {
                 "Environment override active: CRUST_TELEMETRY overrides telemetry OFF"
             };
-            ui.label(mono(status, 11.0, palette.status_waiting));
+            ui.label(mono(ui.ctx(), status, 11.0, palette.status_waiting));
         }
         ui.add_space(4.0);
         ui.label(
@@ -260,7 +313,7 @@ fn render_privacy_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool 
                  (see PRIVACY.md).",
             )
             .color(palette.text_secondary)
-            .size(11.0),
+            .font(theme::chrome_font_id(ui.ctx(), 11.0)),
         );
         acted
     }
@@ -279,7 +332,7 @@ fn render_privacy_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool 
                  beacons (strict connect-src 'self'). Preferences stay in browser localStorage.",
             )
             .color(palette.text_secondary)
-            .size(11.0),
+            .font(theme::chrome_font_id(ui.ctx(), 11.0)),
         );
         false
     }
@@ -333,6 +386,9 @@ impl PaintApp {
                         }
                         SettingsSection::Interface => {
                             body_acted |= render_interface_section(ui, draft);
+                        }
+                        SettingsSection::Accessibility => {
+                            body_acted |= render_accessibility_section(ui, draft);
                         }
                         SettingsSection::Privacy => {
                             body_acted |= render_privacy_section(ui, draft);
