@@ -640,6 +640,7 @@ class Controller:
                     self.save()
                 return
             except RevisionNeeded as revision:
+                delivery.ensure_no_blocking_pr_review_state()
                 change_dir = self.checkout / "openspec/changes" / self.state["slug"]
                 had_change = change_dir.exists()
                 if had_change:

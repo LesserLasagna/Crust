@@ -96,27 +96,27 @@ consumes one attempt from the shared persisted `attempts.revision` budget
 head before worker launch, runs a bounded `implement` revision with the scorer
 findings, re-verifies handoff artifacts (archived spec, nonterminal work-item
 status, active-change tasks/intake when unarchived), re-runs the full gate,
-pushes the revised head, and re-scores. During implementation delivery, if a
-trusted completed current-head Droid review reports actionable open findings
-and every unresolved review thread is strictly a bot-authored
-`droid-finding:v1` thread with no human replies, those findings enter the same
-bounded `attempts.revision` budget as untrusted review data (evaluated before
-final merge-approval enforcement, while approval still gates merge); the
-revised commit passes handoff invariants, the full gate, independent scorers,
-and remote push while leaving all review threads open so the fresh exact-head
-Droid review independently verifies every finding instead of treating resolved
-threads as dismissals. Only after a clean current-head Droid review passes with
-zero open findings and no security findings—and after an immediate live re-read
-confirms exact PR head/base identity and zero human participation across all
-unresolved threads—does the controller resolve prior-head bot-only
-`droid-finding:v1` threads whose finding IDs are explicitly marked `resolved`
-in the current-head review state (resolving each thread atomically before
-posting its verification reply so partial writes never leave a User reply
-blocking recovery), then recheck mergeability. Any human-authored or
-human-participated thread on any existing PR (draft or ready, even when local
-adoption commits a new head), any unverified or dismissed finding ID, any
-finding on a metadata-only PR, or an exhausted revision or wait budget fails
-closed without launching a worker or mutating threads.
+pushes the revised head, and re-scores. During implementation delivery, if an
+open PR has no formal `CHANGES_REQUESTED`, a trusted completed current-head
+Droid review reports actionable open findings, and every unresolved review
+thread is strictly a bot-authored `droid-finding:v1` thread with no human
+replies whose finding ID exists and is not dismissed in the current-head review
+state, those findings enter the same bounded `attempts.revision` budget as
+untrusted review data (evaluated before final merge-approval enforcement, while
+approval still gates merge). The revised commit passes handoff invariants, the
+full gate, independent scorers, and remote push while the controller remains
+strictly read-only on PR review threads: it never calls `resolveReviewThread`
+or posts thread replies, leaving independent verification and thread
+auto-resolution to the fresh exact-head `droid-review` run (with
+`review_auto_resolve: true`). If any review thread still remains unresolved
+after a clean current-head review, delivery fails closed for manual resolution
+so no concurrent human objection or PR drift can be silently resolved. Formal
+`CHANGES_REQUESTED`, any human-authored or human-participated thread on any
+existing PR (draft or ready, checked before adoption, partial handoff recovery,
+and every implementation revision worker launch), any unknown or dismissed
+finding ID, any finding on a metadata-only PR, or an exhausted revision or wait
+budget fails closed without consuming budget, launching a worker, or mutating
+threads.
 
 `factory/runtime-policy.json` is the budget source: three revision attempts,
 three main-refresh attempts, ten minutes per worker/external wait, and a

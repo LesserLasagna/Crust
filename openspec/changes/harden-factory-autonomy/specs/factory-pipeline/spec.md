@@ -98,7 +98,7 @@ A worker's successful process exit SHALL not complete a stage by itself. The con
 - THEN controller-owned operations remain constrained to the authorized issue and protected delivery policy
 
 ### Requirement: Bounded Execution and Recoverable Failure
-The controller SHALL persist identity, checkpoints, attempts, and blockers under finite limits. Scorer rejections and trusted `droid-review` open findings with bot-only `droid-finding:v1` threads SHALL share the revision budget, keeping threads open until clean review verifies each finding resolved; human threads, metadata PRs, and exhausted budgets SHALL fail closed without mutating threads. Failure, timeout, or cancellation SHALL stop owned workers and preserve recoverable state.
+The controller SHALL persist identity, checkpoints, attempts, and blockers under finite limits. Scorer rejections and trusted `droid-review` open findings with verified bot-only `droid-finding:v1` threads SHALL share the revision budget without mutating review threads; human threads, `CHANGES_REQUESTED`, dismissed/unknown finding threads, metadata PRs, and exhausted budgets SHALL fail closed. Failure, timeout, or cancellation SHALL stop owned workers and preserve recoverable state.
 
 #### Scenario: Resume after a failed hosted run
 - GIVEN a previous run stopped after a verified checkpoint
@@ -111,19 +111,19 @@ The controller SHALL persist identity, checkpoints, attempts, and blockers under
 - THEN the controller persists the incremented revision count before launch, passes scorer findings to the implementation worker, verifies handoff archive and work-item invariants, commits, re-runs the full gate, pushes the verified head, and re-scores without launching workers for metadata-only PRs
 
 #### Scenario: Implementation delivery routes trusted Droid review findings through bounded revision
-- GIVEN an open implementation PR whose trusted completed current-head `droid-review` reports actionable open findings and whose unresolved review threads are exclusively bot-authored `droid-finding:v1` threads with no human replies, even when final merge approval is still pending
+- GIVEN an open implementation PR without formal `CHANGES_REQUESTED` whose trusted completed current-head `droid-review` reports actionable open findings and whose unresolved review threads are exclusively bot-authored `droid-finding:v1` threads with no human replies whose finding IDs all exist and are not dismissed in the current-head review state, even when final merge approval is still pending
 - WHEN remaining revision budget allows another attempt within the active wait deadline
-- THEN the controller persists the incremented revision count before worker launch, frames bounded finding summaries as untrusted data for the isolated `implement` worker, verifies handoff archive and work-item invariants, commits, passes the full gate and independent scorers, pushes the revised head while leaving review threads open for independent verification, and awaits fresh exact-head CI and `droid-review` evidence before merging
+- THEN the controller persists the incremented revision count before worker launch, frames bounded finding summaries as untrusted data for the isolated `implement` worker, verifies handoff archive and work-item invariants, commits, passes the full gate and independent scorers, pushes the revised head without mutating any review thread, and awaits fresh exact-head CI and `droid-review` auto-resolve evidence before merging
 
-#### Scenario: Verified prior-head bot review threads are resolved only after clean current-head review
-- GIVEN an open implementation PR whose trusted completed current-head `droid-review` passes cleanly with zero open findings and no security findings, while prior-head bot-only `droid-finding:v1` threads remain unresolved and every unresolved thread's finding ID is explicitly marked `resolved` in the current-head review state
-- WHEN delivery remains within the external wait deadline and immediately re-reads live PR state and all unresolved threads to confirm exact head/base identity and zero human participation
-- THEN the controller resolves each verified prior-head bot thread atomically before posting its verification reply and rechecks mergeability, failing closed without mutating any thread if any human reply, dismissed or unverified finding ID, or PR state drift appears
+#### Scenario: Unresolved review threads after clean review fail closed for manual resolution
+- GIVEN an open implementation PR whose trusted completed current-head `droid-review` passes cleanly with zero open findings and no security findings, while any review thread still remains unresolved on GitHub
+- WHEN delivery evaluates merge readiness
+- THEN the controller never calls `resolveReviewThread` or posts review-thread replies and fails closed requiring manual resolution so no concurrent human objection or PR drift can be silently resolved
 
-#### Scenario: Human-authored or human-participated review threads fail closed
-- GIVEN an existing delivery PR (draft or ready, regardless of local head changes during adoption) with any unresolved thread authored by or replied to by a non-bot account, or lacking a verified `droid-finding:v1` bot marker
-- WHEN delivery evaluates the PR or prepares revisions
-- THEN the controller fails closed without launching an implementation worker and without replying to or resolving any thread
+#### Scenario: Human-authored review threads and formal change requests fail closed before worker launch
+- GIVEN an existing delivery PR (draft or ready, regardless of local head changes during adoption, partial handoff recovery, or repeated scorer retries) with formal `CHANGES_REQUESTED`, any unresolved thread authored by or replied to by a non-bot account, or any thread lacking a verified `droid-finding:v1` bot marker or carrying a dismissed or unknown finding ID
+- WHEN delivery evaluates the PR or prepares any implementation revision
+- THEN the controller fails closed before consuming revision budget or launching an implementation worker and never mutates any review thread
 
 #### Scenario: Metadata PRs never enter Droid review revision
 - GIVEN an open metadata-only PR with an unresolved review thread or open `droid-review` finding

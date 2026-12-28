@@ -161,19 +161,24 @@ def open_review_findings(state):
     return summaries
 
 
-def resolved_review_finding_ids(state):
-    """Return finding IDs explicitly marked resolved (never dismissed or open) in validated state."""
+def review_finding_states(state):
+    """Map each validated finding ID in droid-review state to its recorded status."""
     if not isinstance(state, dict) or not isinstance(state.get("findings"), list):
-        return set()
-    resolved = set()
+        return {}
+    states = {}
     for entry in state["findings"]:
-        if not isinstance(entry, dict) or entry.get("state") != "resolved":
+        if not isinstance(entry, dict):
+            continue
+        status = entry.get("state")
+        if status not in ("open", "resolved", "dismissed"):
             continue
         detail = entry.get("finding")
         identifier = detail.get("id") if isinstance(detail, dict) else entry.get("id")
         if isinstance(identifier, str) and identifier:
-            resolved.add(identifier)
-    return resolved
+            if states.get(identifier) == "dismissed":
+                continue
+            states[identifier] = status
+    return states
 
 
 def completed_review_details(forge, comments, head, pr_number, base_ref, base_sha, *,
