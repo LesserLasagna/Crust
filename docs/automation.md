@@ -89,34 +89,41 @@ Remote readback is authoritative, and saved reports cannot fabricate passing
 evidence. Hosted recovery preserves published checkpoints, not unpublished
 edits. Local failed checkouts remain available for diagnosis.
 
-During handoff resume, main refresh, and partial score-to-handoff recovery, if
-independent scorers return `revise` on the implementation head, the controller
-consumes one attempt from the shared persisted `attempts.revision` budget
-(capped by `factory/runtime-policy.json`), preserves any already gate-verified
-head before worker launch, runs a bounded `implement` revision with the scorer
-findings, re-verifies handoff artifacts (archived spec, nonterminal work-item
-status, active-change tasks/intake when unarchived), re-runs the full gate,
-pushes the revised head, and re-scores. During implementation delivery, if an
-open PR has no formal `CHANGES_REQUESTED`, a trusted completed current-head
-Droid review reports actionable open findings, and every unresolved review
-thread is strictly a bot-authored `droid-finding:v1` thread with no human
-replies whose finding ID exists and is not dismissed in the current-head review
-state, those findings enter the same bounded `attempts.revision` budget as
-untrusted review data (evaluated before final merge-approval enforcement, while
-approval still gates merge). The revised commit passes handoff invariants, the
-full gate, independent scorers, and remote push while the controller remains
-strictly read-only on PR review threads: it never calls `resolveReviewThread`
-or posts thread replies, leaving independent verification and thread
-auto-resolution to the fresh exact-head `droid-review` run (with
-`review_auto_resolve: true`). If any review thread still remains unresolved
-after a clean current-head review, delivery fails closed for manual resolution
-so no concurrent human objection or PR drift can be silently resolved. Formal
-`CHANGES_REQUESTED`, any human-authored or human-participated thread on any
-existing PR (draft or ready, checked before adoption, partial handoff recovery,
-and every implementation revision worker launch), any unknown or dismissed
-finding ID, any finding on a metadata-only PR, or an exhausted revision or wait
-budget fails closed without consuming budget, launching a worker, or mutating
-threads.
+During ordinary `implement`/`score` recovery, handoff resume, main refresh, and
+partial score-to-handoff recovery, if independent scorers return `revise` on the
+implementation head, the controller checks live PR review state, consumes one
+attempt from the shared persisted `attempts.revision` budget (capped by
+`factory/runtime-policy.json`), preserves any already gate-verified head before
+worker launch, re-checks live PR review state immediately before spawning the
+worker, runs a bounded `implement` revision with the scorer findings,
+re-verifies handoff artifacts (archived spec, nonterminal work-item status,
+active-change tasks/intake when unarchived), re-runs the full gate, pushes the
+revised head, and re-scores. During implementation delivery, if an open PR has
+no formal `CHANGES_REQUESTED`, no bot-resolved thread with human participation,
+a trusted completed current-head Droid review reports actionable open findings,
+and every unresolved review thread is strictly a bot-authored
+`droid-finding:v1` thread with no human replies whose finding ID is open in the
+current-head review state, those findings enter the same bounded
+`attempts.revision` budget as untrusted review data (evaluated before final
+merge-approval enforcement, while approval still gates merge). The revised
+commit passes handoff invariants, the full gate, independent scorers, and remote
+push while the controller remains strictly read-only on PR review threads: it
+never calls `resolveReviewThread` or posts thread replies, leaving independent
+verification and thread auto-resolution to the fresh exact-head `droid-review`
+run (whose patched `resolveDroidThread` never auto-resolves threads containing
+any non-Droid reply). Delivery also independently inspects lightweight author
+metadata on bot-resolved threads without fetching resolved comment bodies so a
+bot-resolved human reply still fails closed before worker launch or merge. If
+any review thread still remains unresolved after a clean current-head review,
+delivery fails closed for manual resolution so no concurrent human objection or
+PR drift can be silently resolved. Formal `CHANGES_REQUESTED`, any
+human-authored or human-participated thread (unresolved or bot-resolved) on any
+existing PR (draft or ready, checked before ordinary `implement`/`score`
+recovery, adoption, partial handoff recovery, and immediately before every
+implementation revision worker launch), any unresolved bot thread whose finding
+ID is not open in a trusted current-head review state, any finding on a
+metadata-only PR, or an exhausted revision or wait budget fails closed without
+launching a worker or mutating threads.
 
 `factory/runtime-policy.json` is the budget source: three revision attempts,
 three main-refresh attempts, ten minutes per worker/external wait, and a

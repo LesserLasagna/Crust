@@ -80,6 +80,28 @@ LIFECYCLE_FINISH_GUARD_REPLACEMENT = (
     "  }\n"
     + LIFECYCLE_FINISH_GUARD_ANCHOR
 )
+LIFECYCLE_RESOLVE_ANCHOR = (
+    "export async function resolveDroidThread(options: {\n"
+    "  octokit: Octokits;\n"
+    "  owner: string;\n"
+    "  repo: string;\n"
+    "  prNumber: number;\n"
+    "  thread: DroidReviewThread;\n"
+    "  head?: string;\n"
+    "  reply?: boolean;\n"
+    "}): Promise<void> {\n"
+    "  if (options.thread.resolved) return;"
+)
+LIFECYCLE_RESOLVE_REPLACEMENT = (
+    LIFECYCLE_RESOLVE_ANCHOR
+    + "\n"
+    + "  if (\n"
+    + "    options.head &&\n"
+    + "    (!options.thread.comments.length ||\n"
+    + "      options.thread.comments.some((comment) => !comment.byDroid))\n"
+    + "  )\n"
+    + "    return;"
+)
 TAG_ANCHOR = "): Promise<boolean> {\n  const { owner, repo } = context.repository;"
 TAG_REPLACEMENT = TAG_ANCHOR.replace(
     "\n",
@@ -349,6 +371,11 @@ def apply_patch(checkout_dir):
         raise ValueError(
             f"expected 1 securityReviewedHead write anchor in {lifecycle}, found {finish_count}"
         )
+    resolve_count = lifecycle_text.count(LIFECYCLE_RESOLVE_ANCHOR)
+    if resolve_count != 1:
+        raise ValueError(
+            f"expected 1 resolveDroidThread anchor in {lifecycle}, found {resolve_count}"
+        )
     patched_lifecycle = lifecycle_text.replace(LIFECYCLE_ANCHOR, LIFECYCLE_REPLACEMENT, 1)
     patched_lifecycle = patched_lifecycle.replace("full: options.full,", "full,")
     patched_lifecycle = patched_lifecycle.replace(
@@ -356,6 +383,9 @@ def apply_patch(checkout_dir):
     )
     patched_lifecycle = patched_lifecycle.replace(
         LIFECYCLE_FINISH_ANCHOR, LIFECYCLE_FINISH_REPLACEMENT, 1
+    )
+    patched_lifecycle = patched_lifecycle.replace(
+        LIFECYCLE_RESOLVE_ANCHOR, LIFECYCLE_RESOLVE_REPLACEMENT, 1
     )
 
     tag_text = tag.read_text(encoding="utf-8")

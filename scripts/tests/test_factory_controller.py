@@ -101,6 +101,8 @@ elif args[0] == 'api' and '/issues/comments/' in args[1]:
     value = next(c for c in state['comments'] if str(c['id']) == args[1].rsplit('/', 1)[1])
 elif args[0] == 'api' and '/comments' in args[1]:
     value = state['comments']
+elif args[:2] == ['pr','list']:
+    value = state.get('prs', [])
 elif args[:2] == ['project','item-list']:
     value = {'totalCount':len(state['items']), 'items':state['items']}
 elif args[:2] == ['project','item-add']:

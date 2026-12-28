@@ -290,6 +290,17 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "  )\n"
                 "    run.state.securityReviewedHead = run.head;\n"
                 "}\n"
+                "export async function resolveDroidThread(options: {\n"
+                "  octokit: Octokits;\n"
+                "  owner: string;\n"
+                "  repo: string;\n"
+                "  prNumber: number;\n"
+                "  thread: DroidReviewThread;\n"
+                "  head?: string;\n"
+                "  reply?: boolean;\n"
+                "}): Promise<void> {\n"
+                "  if (options.thread.resolved) return;\n"
+                "}\n"
             )
             tag_orig = (
                 "export async function hasExistingSecurityReview(octokit, context): Promise<boolean> {\n"
@@ -320,6 +331,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             self.assertIn("delete state.securityReviewedBase;", lc.read_text())
             self.assertIn("state.securityReviewedBase !== targetBase", lc.read_text())
             self.assertIn("run.state.securityReviewedBase = run.base;", lc.read_text())
+            self.assertIn("options.thread.comments.some((comment) => !comment.byDroid)", lc.read_text())
             self.assertNotIn("full: options.full,", lc.read_text())
             self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
             self.assertIn("await octokit.rest.pulls.get(", tag.read_text())
@@ -396,6 +408,17 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "  )\n"
                 "    run.state.securityReviewedHead = run.head;\n"
                 "}\n"
+                "export async function resolveDroidThread(options: {\n"
+                "  octokit: Octokits;\n"
+                "  owner: string;\n"
+                "  repo: string;\n"
+                "  prNumber: number;\n"
+                "  thread: DroidReviewThread;\n"
+                "  head?: string;\n"
+                "  reply?: boolean;\n"
+                "}): Promise<void> {\n"
+                "  if (options.thread.resolved) return;\n"
+                "}\n"
             )
             tag = root / ".reports/droid-action/src/tag/index.ts"
             tag.parent.mkdir(parents=True)
@@ -426,6 +449,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(marker.exists(), "PR-controlled pathlib.py executed during workflow patch")
             self.assertIn('options.context.eventAction === "edited"', lifecycle.read_text())
+            self.assertIn("options.thread.comments.some((comment) => !comment.byDroid)", lifecycle.read_text())
             self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
             self.assertIn("SECURITY_REVIEW_ENABLED: ${{ steps.prepare.outputs.run_security_review }}", action.read_text())
 
@@ -462,6 +486,17 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "    run.securityOnly\n"
                 "  )\n"
                 "    run.state.securityReviewedHead = run.head;\n"
+                "}\n"
+                "export async function resolveDroidThread(options: {\n"
+                "  octokit: Octokits;\n"
+                "  owner: string;\n"
+                "  repo: string;\n"
+                "  prNumber: number;\n"
+                "  thread: DroidReviewThread;\n"
+                "  head?: string;\n"
+                "  reply?: boolean;\n"
+                "}): Promise<void> {\n"
+                "  if (options.thread.resolved) return;\n"
                 "}\n"
             )
             close_indent = security_indent[:-2]

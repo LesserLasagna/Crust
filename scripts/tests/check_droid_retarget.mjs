@@ -297,4 +297,75 @@ for (const {
   assert.equal(run.state.securityReviewedHead, expectedHead, `${label}: securityReviewedHead mismatch`);
   assert.equal(run.state.securityReviewedBase, expectedBase, `${label}: securityReviewedBase mismatch`);
 }
-console.log("pinned action: base-bound securityReviewedBase, strict pulls.get, unpatched-writer guard, and trusted SECURITY_REVIEW_ENABLED regressions passed");
+
+// 7. resolveDroidThread never auto-resolves threads containing a non-Droid comment or empty comment history
+{
+  let replies = 0;
+  let resolves = 0;
+  const resolveOctokit = {
+    rest: {
+      pulls: {
+        createReplyForReviewComment: async () => {
+          replies += 1;
+          return { data: { id: 900 + replies } };
+        },
+      },
+    },
+    graphql: async () => {
+      resolves += 1;
+      return { resolveReviewThread: { thread: { id: "T", isResolved: true } } };
+    },
+  };
+  const resolveThread = load("github/operations/review-lifecycle.ts", "resolveDroidThread", {
+    fixedReplyBody: (sha) => `Fixed in ${sha}.`,
+  });
+  const humanThread = {
+    nodeId: "T_human", commentId: 10, resolved: false,
+    comments: [
+      { id: 10, body: "Bot finding", byDroid: true },
+      { id: 11, body: "Maintainer objection", byDroid: false },
+    ],
+  };
+  await resolveThread({
+    octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
+    thread: humanThread, head, reply: true,
+  });
+  assert.equal(humanThread.resolved, false, "auto-resolve must not resolve a human-participated thread");
+  assert.equal(replies, 0, "auto-resolve must not reply on a human-participated thread");
+  assert.equal(resolves, 0, "auto-resolve must not call resolveReviewThread on a human-participated thread");
+
+  const emptyThread = { nodeId: "T_empty", commentId: 12, resolved: false, comments: [] };
+  await resolveThread({
+    octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
+    thread: emptyThread, head, reply: true,
+  });
+  assert.equal(emptyThread.resolved, false, "auto-resolve must fail closed on empty thread comments");
+  assert.equal(resolves, 0, "auto-resolve must not resolve empty thread comments");
+
+  const botThread = {
+    nodeId: "T_bot", commentId: 20, resolved: false,
+    comments: [{ id: 20, body: "Bot finding", byDroid: true }],
+  };
+  await resolveThread({
+    octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
+    thread: botThread, head, reply: true,
+  });
+  assert.equal(botThread.resolved, true, "auto-resolve must still resolve bot-only threads");
+  assert.equal(replies, 1, "auto-resolve should post fixed reply on bot-only thread");
+  assert.equal(resolves, 1, "auto-resolve should call resolveReviewThread on bot-only thread");
+
+  const explicitThread = {
+    nodeId: "T_explicit", commentId: 30, resolved: false,
+    comments: [
+      { id: 30, body: "Bot finding", byDroid: true },
+      { id: 31, body: "Human note", byDroid: false },
+    ],
+  };
+  await resolveThread({
+    octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
+    thread: explicitThread,
+  });
+  assert.equal(explicitThread.resolved, true, "explicit manual resolve without head remains allowed");
+  assert.equal(resolves, 2, "explicit manual resolve should call resolveReviewThread");
+}
+console.log("pinned action: base-bound securityReviewedBase, strict pulls.get, unpatched-writer guard, trusted SECURITY_REVIEW_ENABLED, and human-reply auto-resolve protection regressions passed");

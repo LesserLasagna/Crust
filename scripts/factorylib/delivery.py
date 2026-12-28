@@ -22,7 +22,9 @@ from .worker import exact_work_item, ROOT, tree_work_item_identity
 PR_CHECKS_QUERY = (
     "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){"
     "pullRequest(number:$number){reviewDecision mergeStateStatus "
-    "reviewThreads(first:100){pageInfo{hasNextPage}nodes{id isResolved}}"
+    "reviewThreads(first:100){pageInfo{hasNextPage}nodes{"
+    "id isResolved resolvedBy{__typename login} "
+    "comments(first:10){pageInfo{hasNextPage}nodes{author{__typename login}}}}}"
     "latestOpinionatedReviews(first:100){pageInfo{hasNextPage}nodes{state commit{oid}}}}"
     + classic_protection_selection()
     + "}}")
@@ -181,6 +183,14 @@ class ReviewRevisionNeeded(ValueError):
         self.findings = items
 
 
+def _is_trusted_review_bot(author):
+    return (
+        isinstance(author, dict)
+        and author.get("__typename") == "Bot"
+        and author.get("login") in TRUSTED_REVIEW_BOT_LOGINS
+    )
+
+
 def classify_unresolved_threads(thread_nodes):
     """Partition unresolved PR threads into verified droid-review bot threads and blocking threads."""
     bot_threads = []
@@ -206,10 +216,7 @@ def classify_unresolved_threads(thread_nodes):
             blocking_threads.append(thread)
             continue
         if not all(
-            isinstance(item, dict)
-            and isinstance(item.get("author"), dict)
-            and item["author"].get("__typename") == "Bot"
-            and item["author"].get("login") in TRUSTED_REVIEW_BOT_LOGINS
+            isinstance(item, dict) and _is_trusted_review_bot(item.get("author"))
             for item in comment_nodes
         ):
             blocking_threads.append(thread)
@@ -343,39 +350,74 @@ class Delivery:
         self.verify_work_item_status(allowed=allowed, error=error)
         self.strict()
 
-    def ensure_no_blocking_pr_review_state(self, existing=None):
+    def ensure_no_blocking_pr_review_state(self, existing=None, *, pre_push_verified_bot_ids=None):
         """Fail closed before any worker launch when an existing open PR has blocking review state."""
         prs = self.prs(self.c.state["branch"]) if existing is None else existing
         if not prs or prs[0].get("state") != "OPEN":
-            return
-        _, pr_data, _, blocking_threads = self.read_pr_threads(prs[0]["number"])
+            return frozenset()
+        pr = prs[0]
+        _, pr_data, bot_threads, blocking_threads = self.read_pr_threads(pr["number"])
         if blocking_threads:
             raise ValueError("review threads are unresolved or exceed bounded readback")
         if pr_data.get("reviewDecision") == "CHANGES_REQUESTED":
             raise ValueError("PR has requested changes; resolve before merging")
+        if not bot_threads:
+            return frozenset()
+        thread_ids = frozenset(thread["finding_id"] for thread in bot_threads)
+        if pre_push_verified_bot_ids is not None and thread_ids <= pre_push_verified_bot_ids:
+            return thread_ids
+        pr_view = self.view(pr["number"])
+        head_oid = pr_view.get("headRefOid") or ""
+        base_oid = pr_view.get("baseRefOid") or ""
+        if (pr_view.get("state") != "OPEN" or pr_view.get("baseRefName") != "main"
+                or not re.fullmatch(r"[a-f0-9]{40}", head_oid)
+                or not re.fullmatch(r"[a-f0-9]{40}", base_oid)):
+            raise ValueError("review threads are unresolved or exceed bounded readback")
+        comments = self.c.forge.api(f"issues/{pr_view['number']}/comments?per_page=100")
+        if len(comments) >= 100:
+            raise ValueError("review comment readback exceeds its bound")
+        try:
+            _, review_state, is_resolved = completed_review_details(
+                self.c.forge, comments, head_oid, pr_view["number"], "main", base_oid,
+                require_resolved=False,
+            )
+        except (Cancelled, BudgetExhausted):
+            raise
+        except ValueError:
+            raise ValueError("review threads are unresolved or exceed bounded readback") from None
+        finding_states = review_finding_states(review_state)
+        if is_resolved or any(finding_states.get(fid) != "open" for fid in thread_ids):
+            raise ValueError("review threads are unresolved or exceed bounded readback")
+        return thread_ids
 
     def revise_implementation(self, revision, *, source="scorers"):
         reason = REVISION_REASONS.get(source)
         if reason is None:
             raise ValueError(f"unsupported revision source: {source!r}")
-        self.ensure_no_blocking_pr_review_state()
+        verified_bot_ids = self.ensure_no_blocking_pr_review_state()
         c = self.c
         branch = c.state["branch"]
         c.consume_revision_attempt(reason=reason)
         # Preserve an already gate-verified head (such as a main refresh) before launching the worker
         # so an interrupted revision resumes from it instead of re-consuming a main-refresh attempt.
         remote = c.git("ls-remote", "--heads", "origin", f"refs/heads/{branch}").split()
-        if len(remote) != 2 or remote[0] != c.state["head"]:
+        pushed = len(remote) != 2 or remote[0] != c.state["head"]
+        if pushed:
             self.push(branch, kind="implementation")
         else:
             c.publish()
+        # Re-check live PR review state immediately before worker spawn so a maintainer veto
+        # arriving during push or checkpoint publication cannot be bypassed.
+        self.ensure_no_blocking_pr_review_state(
+            pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
+        )
         feedback = c.revision_feedback(revision.findings, handoff=True, source=source)
         c.adopt(c.worker(self.issue, "implement", feedback=feedback))
         self.verify_handoff_invariants(require_handoff_status=True)
         c.commit(f"fix(factory): revise issue-{c.issue_number}")
 
     def fetch_unresolved_threads(self, thread_nodes):
-        """Fetch bounded comment histories only for unresolved threads so resolved history stays small."""
+        """Fetch comment bodies only for unresolved threads while still auditing bot-resolved participants."""
         unresolved_ids = []
         blocking = []
         for node in thread_nodes:
@@ -383,6 +425,23 @@ class Delivery:
                 blocking.append(node)
                 continue
             if node.get("isResolved") is True:
+                # Independent defense-in-depth: a bot auto-resolving a thread that carries any
+                # non-bot reply (or truncated comments) must still block until a human resolves it.
+                if _is_trusted_review_bot(node.get("resolvedBy")):
+                    comments = node.get("comments")
+                    if not isinstance(comments, dict):
+                        blocking.append(node)
+                        continue
+                    try:
+                        comment_nodes = validated_connection(comments, "review thread comments")
+                    except ValueError:
+                        blocking.append(node)
+                        continue
+                    if not comment_nodes or not all(
+                        isinstance(item, dict) and _is_trusted_review_bot(item.get("author"))
+                        for item in comment_nodes
+                    ):
+                        blocking.append(node)
                 continue
             thread_id = node.get("id")
             if not isinstance(thread_id, str) or not thread_id:
@@ -450,7 +509,7 @@ class Delivery:
             if kind != "implementation":
                 raise ValueError("trusted current-head code/security review has unresolved findings")
             finding_states = review_finding_states(review_state)
-            if any(finding_states.get(thread["finding_id"]) in (None, "dismissed") for thread in bot_threads):
+            if any(finding_states.get(thread["finding_id"]) != "open" for thread in bot_threads):
                 raise ValueError("review threads are unresolved or exceed bounded readback")
             findings = open_review_findings(review_state)
             if not findings:

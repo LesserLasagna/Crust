@@ -566,6 +566,8 @@ class Controller:
             self.advance("implement", "Controller verified complete OpenSpec admission")
             current = "implement"
         if current == "implement":
+            from .delivery import Delivery
+            Delivery(self, issue).ensure_no_blocking_pr_review_state()
             self.intake()
             self.adopt(self.worker(issue, "implement"))
             self.commit(f"feat(factory): implement issue-{self.issue_number}")
@@ -576,14 +578,18 @@ class Controller:
         if current == "score":
             if not gate_verified:
                 self.quality().gate()
+            from .delivery import Delivery
+            delivery = Delivery(self, issue)
             while True:
                 try:
                     self.quality().score(issue)
                     break
                 except RevisionNeeded as revision:
+                    delivery.ensure_no_blocking_pr_review_state()
                     self.consume_revision_attempt()
                     self.publish()
                     self.advance("implement", "Independent scorers require a bounded revision")
+                    delivery.ensure_no_blocking_pr_review_state()
                     feedback = self.revision_feedback(revision.findings)
                     self.adopt(self.worker(issue, "implement", feedback=feedback))
                     self.commit(f"fix(factory): revise issue-{self.issue_number}")
@@ -640,15 +646,22 @@ class Controller:
                     self.save()
                 return
             except RevisionNeeded as revision:
-                delivery.ensure_no_blocking_pr_review_state()
+                verified_bot_ids = delivery.ensure_no_blocking_pr_review_state()
                 change_dir = self.checkout / "openspec/changes" / self.state["slug"]
                 had_change = change_dir.exists()
                 if had_change:
                     delivery.verify_work_item_status(allowed=STAGES, error=nonterminal_error)
                     self.run_intake()
                 self.consume_revision_attempt(reason="Independent scorers require a bounded revision")
+                remote_before = self.git(
+                    "ls-remote", "--heads", "origin", f"refs/heads/{self.state['branch']}"
+                ).split()
+                pushed = len(remote_before) != 2 or remote_before[0] != self.state["head"]
                 self.push_checkpoint()
                 self.publish(checkpoint_stage="score")
+                delivery.ensure_no_blocking_pr_review_state(
+                    pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
+                )
                 feedback = self.revision_feedback(revision.findings, handoff=not had_change)
                 self.adopt(self.worker(issue, "implement", feedback=feedback))
                 if had_change:

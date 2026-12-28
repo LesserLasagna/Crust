@@ -276,6 +276,7 @@ elif args[:2] == ['api','graphql']:
                 pr_threads.append({
                     'id': f'PRRT_hist_{pr_key}_{idx}',
                     'isResolved': True,
+                    'resolvedBy': {'__typename':'User','login':'maintainer'},
                     'path': 'README.md',
                     'line': 1,
                     'comments': {'pageInfo':{'hasNextPage':False},'nodes':[
@@ -307,6 +308,7 @@ elif args[:2] == ['api','graphql']:
                 fid = th.get('finding_id', '')
                 if fix_count >= 2 or (fix_count == 1 and fid not in ('f-item-1', 'f-item-13')):
                     th['isResolved'] = True
+                    th['resolvedBy'] = {'__typename':'Bot','login':'github-actions'}
         needs_bot_thread = (
             ((root/'bot-review-until-fixed').exists() and not is_meta and fix_count == 0)
             or ((root/'bot-review-always-open').exists() and not is_meta)
@@ -343,6 +345,7 @@ elif args[:2] == ['api','graphql']:
             for th in pr_threads:
                 if th.get('finding_id') == 'f-doc-fix':
                     th['isResolved'] = True
+                    th['resolvedBy'] = {'__typename':'Bot','login':'github-actions'}
         if (((root/'bot-review-stale-after-clean').exists()
              or (root/'bot-review-stale-dismissed').exists()
              or (root/'bot-review-stale-unverified').exists())
@@ -361,8 +364,21 @@ elif args[:2] == ['api','graphql']:
             })
         if (root/'unresolved-thread').exists():
             threads_out = [{'isResolved':False}]
-        elif 'comments(first:' in query:
+        elif 'comments(first:' in query and 'body' in query:
             threads_out = pr_threads
+        elif 'comments(first:' in query:
+            threads_out = [
+                {
+                    'id': t.get('id'),
+                    'isResolved': t.get('isResolved', False),
+                    'resolvedBy': t.get('resolvedBy'),
+                    'comments': {
+                        'pageInfo': (t.get('comments') or {}).get('pageInfo', {'hasNextPage': False}),
+                        'nodes': [{'author': c.get('author')} for c in (t.get('comments') or {}).get('nodes', [])],
+                    },
+                }
+                for t in pr_threads
+            ]
         else:
             threads_out = [{'id':t.get('id'), 'isResolved':t.get('isResolved', False)} for t in pr_threads]
         has_unresolved = any(t.get('isResolved') is not True for t in threads_out)
@@ -400,7 +416,27 @@ elif args[0] == 'api' and '/contents/' in args[1]:
 else:
     sys.exit(1)
 """
-        source = self.forge.read_text().replace("else:\n    sys.exit(1)\n", clauses)
+        source = self.forge.read_text().replace(
+            "elif args[:2] == ['pr','list']:\n    value = state.get('prs', [])\n", ""
+        ).replace("else:\n    sys.exit(1)\n", clauses)
+        source = source.replace(
+            "    state['comments'][0]['body'] = body\n",
+            """    state['comments'][0]['body'] = body
+    if '\"revision\": 1' in body and state.get('prs'):
+        if (root/'veto-changes-on-checkpoint').exists():
+            (root/'changes-requested').touch()
+        if (root/'veto-human-thread-on-checkpoint').exists():
+            pr_key = str(state['prs'][0]['number'])
+            th_list = state.setdefault('pr_threads', {}).setdefault(pr_key, [])
+            if not any(t.get('id') == f'PRRT_checkpoint_veto_{pr_key}' for t in th_list):
+                th_list.append({
+                    'id': f'PRRT_checkpoint_veto_{pr_key}',
+                    'isResolved': False,
+                    'comments': {'pageInfo':{'hasNextPage':False},'nodes':[
+                        {'author':{'__typename':'User','login':'maintainer'},'body':'Stop before launch.'}]},
+                })
+""",
+        )
         source = source.replace("value = {}\n", """value = {}
 for pr in state['prs']:
     if pr['state'] == 'OPEN':
@@ -2272,12 +2308,16 @@ os.execv(real,[real,*args])
             "body": "<!-- crust-factory-checkpoint:v1 issue=1001 stage=score slug=issue-1001 wi=WI-1001 -->",
         }]
         state_path.write_text(json.dumps(state))
-        (self.directory / "mode").write_text("revise-until-marker")
+        # Use revision-loop (not revise-until-marker, which approves README already modified by Case 1)
+        # so score_partial_handoff deterministically raises RevisionNeeded and hits its pre-launch guard.
+        (self.directory / "mode").write_text("revision-loop")
         partial = self.controller(timeout=60)
         self.assertNotEqual(partial.returncode, 0)
         self.assertIn("review threads are unresolved", partial.stderr)
         calls_after = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
         self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls_after), 1)
+        state_after = json.loads(state_path.read_text())
+        self.assertIn("stage=score", state_after["comments"][0]["body"])
 
     def rejects_revision_when_unrelated_bot_thread_is_dismissed_or_unknown(self):
         for flag in ("bot-review-mixed-dismissed", "bot-review-mixed-unknown"):
@@ -2402,6 +2442,177 @@ os.execv(real,[real,*args])
                 finally:
                     delivery_mod.completed_review_details = orig_details
 
+    def rejects_dismissed_or_unknown_bot_thread_on_draft_pr_and_partial_handoff_before_launch(self):
+        for kind in ("dismissed", "unknown"):
+            with self.subTest(kind=kind):
+                (self.directory / "deny-atomic-push").touch()
+                first = self.controller(timeout=60)
+                self.assertNotEqual(first.returncode, 0)
+                (self.directory / "deny-atomic-push").unlink()
+                state_path = self.directory / "forge-state.json"
+                state = json.loads(state_path.read_text())
+                pr = state["prs"][0]
+                pr["isDraft"] = True
+                pr_key = str(pr["number"])
+                fid = "dismissed-1" if kind == "dismissed" else "f-unknown-draft"
+                finding_json = json.dumps({
+                    "id": fid, "sev": "P2", "cat": "correctness",
+                    "head": pr["headRefOid"], "title": "Draft bot thread",
+                })
+                state.setdefault("pr_threads", {})[pr_key] = [{
+                    "id": f"PRRT_bot_draft_{kind}",
+                    "isResolved": False,
+                    "comments": {"pageInfo": {"hasNextPage": False}, "nodes": [{
+                        "author": {"__typename": "Bot", "login": "github-actions"},
+                        "body": (
+                            f"Finding.\n<!-- droid-finding:v1 {finding_json} -->\n"
+                            "<!-- factory-pr-inline-comment: run-type=droid-review -->"
+                        ),
+                    }]},
+                }]
+                state_path.write_text(json.dumps(state))
+                (self.directory / "mode").write_text("revision-loop")
+                draft_res = self.controller(timeout=60)
+                self.assertNotEqual(draft_res.returncode, 0)
+                self.assertIn("review threads are unresolved", draft_res.stderr)
+                calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+                self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 0)
+                report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+                self.assertEqual(report["checkpoint"]["attempts"]["revision"], 0)
+                # Also verify partial handoff recovery fails closed on the same dismissed/unknown bot thread.
+                state = json.loads(state_path.read_text())
+                state["comments"] = [{
+                    "id": 1, "user": {"login": "maintainer"}, "author_association": "OWNER",
+                    "body": "<!-- crust-factory-checkpoint:v1 issue=1001 stage=score slug=issue-1001 wi=WI-1001 -->",
+                }]
+                state_path.write_text(json.dumps(state))
+                partial_res = self.controller(timeout=60)
+                self.assertNotEqual(partial_res.returncode, 0)
+                self.assertIn("review threads are unresolved", partial_res.stderr)
+                calls_after = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+                self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls_after), 0)
+                self.tearDown()
+                self.setUp()
+
+    def rejects_bot_auto_resolved_thread_with_human_reply_while_allowing_human_resolution(self):
+        for bot_login in ("factory-droid", "github-actions"):
+            with self.subTest(bot_login=bot_login):
+                (self.directory / "deny-atomic-push").touch()
+                first = self.controller(timeout=60)
+                self.assertNotEqual(first.returncode, 0)
+                (self.directory / "deny-atomic-push").unlink()
+                state_path = self.directory / "forge-state.json"
+                state = json.loads(state_path.read_text())
+                pr_key = str(state["prs"][0]["number"])
+                state.setdefault("pr_threads", {})[pr_key] = [{
+                    "id": f"PRRT_auto_resolved_human_{bot_login}",
+                    "isResolved": True,
+                    "resolvedBy": {"__typename": "Bot", "login": bot_login},
+                    "comments": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                        {"author": {"__typename": "Bot", "login": bot_login}, "body": "Bot finding."},
+                        {"author": {"__typename": "User", "login": "maintainer"}, "body": "Wait, keep this open."},
+                    ]},
+                }]
+                state_path.write_text(json.dumps(state))
+                blocked = self.controller(timeout=60)
+                self.assertNotEqual(blocked.returncode, 0)
+                self.assertIn("review threads are unresolved", blocked.stderr)
+                state = json.loads(state_path.read_text())
+                self.assertFalse(state["closed"])
+                # Truncated comment history on a bot-resolved thread also fails closed.
+                state["pr_threads"][pr_key][0]["comments"] = {
+                    "pageInfo": {"hasNextPage": True},
+                    "nodes": [{"author": {"__typename": "Bot", "login": bot_login}, "body": "Bot finding."}],
+                }
+                state_path.write_text(json.dumps(state))
+                truncated = self.controller(timeout=60)
+                self.assertNotEqual(truncated.returncode, 0)
+                self.assertIn("review threads are unresolved", truncated.stderr)
+                # Once a human explicitly resolves that same thread, delivery succeeds.
+                state["pr_threads"][pr_key][0]["resolvedBy"] = {"__typename": "User", "login": "maintainer"}
+                state_path.write_text(json.dumps(state))
+                delivered = self.controller(timeout=60)
+                self.assertEqual(delivered.returncode, 0, delivered.stderr)
+                state = json.loads(state_path.read_text())
+                self.assertTrue(state["closed"])
+                self.tearDown()
+                self.setUp()
+
+    def rejects_maintainer_veto_arriving_during_checkpoint_publication_before_worker_launch(self):
+        for veto_flag, expected_err in (
+            ("veto-changes-on-checkpoint", "PR has requested changes"),
+            ("veto-human-thread-on-checkpoint", "review threads are unresolved"),
+        ):
+            for path_kind in ("revise-implementation", "partial-handoff"):
+                with self.subTest(veto=veto_flag, path_kind=path_kind):
+                    (self.directory / "deny-atomic-push").touch()
+                    first = self.controller(timeout=60)
+                    self.assertNotEqual(first.returncode, 0)
+                    (self.directory / "deny-atomic-push").unlink()
+                    state_path = self.directory / "forge-state.json"
+                    if path_kind == "partial-handoff":
+                        state = json.loads(state_path.read_text())
+                        state["comments"] = [{
+                            "id": 1, "user": {"login": "maintainer"}, "author_association": "OWNER",
+                            "body": "<!-- crust-factory-checkpoint:v1 issue=1001 stage=score slug=issue-1001 wi=WI-1001 -->",
+                        }]
+                        state_path.write_text(json.dumps(state))
+                    (self.directory / "mode").write_text("revision-loop")
+                    (self.directory / veto_flag).touch()
+                    resumed = self.controller(timeout=60)
+                    self.assertNotEqual(resumed.returncode, 0)
+                    self.assertIn(expected_err, resumed.stderr)
+                    calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+                    self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 0)
+                    self.tearDown()
+                    self.setUp()
+
+    def rejects_ordinary_score_stage_revision_when_existing_pr_has_review_objection(self):
+        for objection, expected_err in (
+            ("human-thread", "review threads are unresolved"),
+            ("changes-requested", "PR has requested changes"),
+        ):
+            with self.subTest(objection=objection):
+                (self.directory / "deny-atomic-push").touch()
+                first = self.controller(timeout=60)
+                self.assertNotEqual(first.returncode, 0)
+                (self.directory / "deny-atomic-push").unlink()
+                state_path = self.directory / "forge-state.json"
+                state = json.loads(state_path.read_text())
+                pr = state["prs"][0]
+                pr["isDraft"] = True
+                if objection == "human-thread":
+                    state.setdefault("pr_threads", {})[str(pr["number"])] = [{
+                        "id": "PRRT_score_stage_human",
+                        "isResolved": False,
+                        "comments": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                            {"author": {"__typename": "User", "login": "maintainer"}, "body": "Hold on."}
+                        ]},
+                    }]
+                else:
+                    (self.directory / "changes-requested").touch()
+                # Set issue back to ordinary stage:score with matching checkpoint so Controller.run() enters score loop.
+                state["labels"] = [label for label in state["labels"] if not label["name"].startswith("stage:")]
+                state["labels"].append({"name": "stage:score"})
+                comment_body = state["comments"][0]["body"]
+                state["comments"][0]["body"] = comment_body.replace(
+                    "stage=handoff", "stage=score"
+                ).replace('"stage": "handoff"', '"stage": "score"')
+                state_path.write_text(json.dumps(state))
+                (self.directory / "mode").write_text("revision-loop")
+                resumed = self.controller(timeout=60)
+                self.assertNotEqual(resumed.returncode, 0)
+                self.assertIn(expected_err, resumed.stderr)
+                calls = list(map(json.loads, (self.directory / "calls.jsonl").read_text().splitlines()))
+                self.assertEqual(sum(call["context"]["stage"] == "implement" for call in calls), 0)
+                state_after = json.loads(state_path.read_text())
+                self.assertIn({"name": "stage:score"}, state_after["labels"])
+                self.assertNotIn({"name": "stage:implement"}, state_after["labels"])
+                report = json.loads((self.tree / ".reports/factory/controller-1001.json").read_text())
+                self.assertEqual(report["checkpoint"]["attempts"]["revision"], 0)
+                self.tearDown()
+                self.setUp()
+
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryDeliveryTests(name) for name in
@@ -2483,4 +2694,8 @@ def load_tests(loader, tests, pattern):
                               "rejects_resume_when_existing_open_pr_has_requested_changes_without_inline_threads",
                               "ignores_large_resolved_review_history_without_hitting_output_limit",
                               "enforces_external_wait_deadline_before_review_revision",
-                              "propagates_cancellation_and_budget_exhaustion_during_resume_review_readback"))
+                              "propagates_cancellation_and_budget_exhaustion_during_resume_review_readback",
+                              "rejects_dismissed_or_unknown_bot_thread_on_draft_pr_and_partial_handoff_before_launch",
+                              "rejects_bot_auto_resolved_thread_with_human_reply_while_allowing_human_resolution",
+                              "rejects_maintainer_veto_arriving_during_checkpoint_publication_before_worker_launch",
+                              "rejects_ordinary_score_stage_revision_when_existing_pr_has_review_objection"))
