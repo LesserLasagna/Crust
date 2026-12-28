@@ -5,7 +5,9 @@ use std::ops::Range;
 use eframe::egui;
 
 use super::PaintApp;
-use super::chrome::{compact_icon_action_button, compact_icon_action_size, mono};
+use super::chrome::{
+    compact_icon_action_button, compact_icon_action_size, mono, reveal_on_focus_gain,
+};
 use super::pixel_icons::ActionGlyph;
 use crate::state::ActiveModal;
 use crate::theme;
@@ -108,6 +110,9 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
     if enabled && resp.has_focus() {
         theme::paint_focus_ring(ui.painter(), rect, palette, a11y);
     }
+    if enabled {
+        reveal_on_focus_gain(ui, &resp, theme::FOCUS_RING_WIDTH + 1.0);
+    }
     if let Some(texture) = tile.texture {
         let area = egui::Rect::from_center_size(
             egui::pos2(rect.center().x, rect.min.y + 4.0 + THUMB_AREA.y / 2.0),
@@ -124,17 +129,23 @@ fn paint_tile(ui: &mut egui::Ui, tile: &Tile<'_>, enabled: bool) -> egui::Respon
             tint,
         );
     }
+    let a11y_theme = theme::active_theme(ui.ctx()).is_a11y();
+    let label_color = if tile.redoable && !a11y_theme {
+        text.gamma_multiply(0.6)
+    } else {
+        text
+    };
     let galley = painter.layout(
         tile.title.to_owned(),
         theme::chrome_font_id(ui.ctx(), 9.5),
-        text.gamma_multiply(if tile.redoable { 0.6 } else { 1.0 }),
+        label_color,
         f32::INFINITY,
     );
     let text_pos = egui::pos2(
         (rect.center().x - galley.size().x / 2.0).max(rect.min.x + 3.0),
         rect.max.y - 3.0 - galley.size().y,
     );
-    painter.galley(text_pos, galley, text);
+    painter.galley(text_pos, galley, label_color);
 
     resp.widget_info(|| {
         let name = format!("History {}: {}", tile.number, tile.title);
@@ -314,6 +325,7 @@ impl PaintApp {
     /// Outlines the canvas region changed by the latest history move while it fades.
     pub(super) fn paint_history_flash(&mut self, painter: &egui::Painter, rect: egui::Rect) {
         if theme::active_a11y(painter.ctx()).reduced_flash {
+            self.state.history_flash = None;
             return;
         }
         let now = painter.ctx().input(|i| i.time);

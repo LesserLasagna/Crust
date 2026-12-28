@@ -13,8 +13,8 @@ Crust's default `Dawn × Signalis` and legacy `Nocturne Forge` themes target WCA
 - Enforce offline readable sans typography (`FontFamily::Proportional` using `epaint`'s bundled `Ubuntu-Light` with a strict `>= 12.0` pt floor across all `TextStyle`s and chrome labels via `theme::chrome_font_id`) when `readable_sans` is enabled (vendored `IBM Plex Sans` TTF assets remain deferred to the dedicated SIL OFL font-asset PR noted in `#209/design.md`).
 - Scale interactive controls to `>= 28×28` pt when `large_targets` is enabled (zoom `+`/`-`/`100%`, save button, undo/redo, timeline chip, brush `-`/`+`/pip gauge/dot cards/Outline-Filled/Text presets, menu items/triggers, and `PALETTE_16` swatches arranged in a `4×4` grid inside the `176.0` pt sidebar and `28×28` in `SlimRailTopStrip`).
 - Paint static `2.0`-pt outer focus rings (`palette.spark`, `StrokeKind::Outside`) via `theme::paint_focus_ring`, disable `text_cursor.blink`, and suppress `history_flash` (including live preview from Settings) under `strong_focus_rings` / `reduced_flash`.
-- Add canonical 16-color names on `PALETTE_16` swatches (`WidgetInfo::selected` + tooltip), `WidgetInfo::labeled` on the FG/BG color stack, and Icon + Shape + Word status redundancy.
-- Fix `resize_handles.rs` preview outline to use `palette.spark` instead of hardcoded `theme::SPARK`.
+- Add canonical 16-color names on `PALETTE_16` swatches (`WidgetInfo::selected` + tooltip, keyed by `Color` rather than positional index), `WidgetInfo::labeled` on the FG/BG color stack, and Icon + Shape + Word status redundancy (including a visible top-bar save-state word in AAA / readable-sans mode). Scope note: this PR provides widget-level `egui`/`AccessKit` metadata verified via `egui_kittest`; enabling the native desktop OS screen-reader adapter (`eframe/accesskit` dependency PR) and browser screen-reader bridge (`eframe` web runner drops `accesskit_update`) remain tracked as follow-up limitations.
+- Fix `resize_handles.rs` preview outline to use a dual-tone contrasting stroke (`palette.text_inverse` + `palette.spark`) instead of hardcoded `theme::SPARK`.
 
 ## Cross-Spec Impact
 
@@ -24,6 +24,6 @@ Crust's default `Dawn × Signalis` and legacy `Nocturne Forge` themes target WCA
 
 ## Surface Parity
 
-- Desktop GUI: implements `A11yDark` / `A11yLight` themes, `Settings -> Accessibility`, live preview, `Cancel`/`Escape` revert, readable sans font floor, `>= 28×28` pt targets, static `2.0`-pt focus rings, reduced flash, and AccessKit labels in `crust-app`, persisted in `$XDG_CONFIG_HOME/crust/preferences.json`.
-- WebAssembly: shares the exact same `PaintApp`, `theme`, `chrome`, `tool_options`, `timeline`, `omni_bar`, `settings`, and `UserPreferences` (`localStorage` `crust.preferences.v1`) code on `wasm32-unknown-unknown` with zero extra network requests or font fetches.
+- Desktop GUI: implements `A11yDark` / `A11yLight` themes, `Settings -> Accessibility`, live preview, `Cancel`/`Escape` revert, readable sans font floor, `>= 28×28` pt targets, static `2.0`-pt focus rings, reduced flash, and widget-level `egui`/`AccessKit` labels (verified via `egui_kittest`; native OS screen-reader adapter awaits an `eframe/accesskit` dependency PR) in `crust-app`, persisted in `$XDG_CONFIG_HOME/crust/preferences.json`.
+- WebAssembly: shares the exact same `PaintApp`, `theme`, `chrome`, `tool_options`, `timeline`, `omni_bar`, `settings`, and `UserPreferences` (`localStorage` `crust.preferences.v1`) code on `wasm32-unknown-unknown` with zero extra network requests or font fetches (browser screen-reader bridge awaits upstream `eframe` web runner support for `accesskit_update`).
 - CLI/OpenAPI/MCP: `gui-only:` accessibility themes, typography scaling, focus indicators, reduced flash overlays, AccessKit widget names, and pointer target sizing only affect `crust-app` rendering and ergonomics; CLI, OpenAPI, and MCP contracts are unaffected.

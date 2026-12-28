@@ -99,12 +99,19 @@ pub(super) fn paint_preview_outline(
     let preview_size = egui::vec2(preview_width as f32 * zoom, preview_height as f32 * zoom);
     let target = egui::Rect::from_min_size(canvas_rect.min, preview_size);
     let palette = theme::active_palette(painter.ctx());
+    let backdrop = egui::Stroke::new(theme::HAIRLINE_WIDTH + 1.0, palette.text_inverse);
     let stroke = egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.spark);
     let tl = target.left_top();
     let tr = target.right_top();
     let br = target.right_bottom();
     let bl = target.left_bottom();
     for edge in [[tl, tr], [tr, br], [br, bl], [bl, tl]] {
+        painter.add(egui::Shape::dashed_line(
+            &edge,
+            backdrop,
+            PREVIEW_DASH_LENGTH,
+            PREVIEW_DASH_LENGTH,
+        ));
         painter.add(egui::Shape::dashed_line(
             &edge,
             stroke,

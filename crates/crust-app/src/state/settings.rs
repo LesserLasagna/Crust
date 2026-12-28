@@ -168,6 +168,14 @@ impl SettingsDraft {
         }
     }
 
+    /// Updates `draft.theme` and clears `accessible_ui_mode` when switching to a non-AAA theme.
+    pub(crate) const fn set_theme(&mut self, theme: UiTheme) {
+        self.theme = theme;
+        if !theme.is_a11y() {
+            self.accessible_ui_mode = false;
+        }
+    }
+
     /// Validates all draft fields (including optional active renderer texture limits)
     /// and returns a sanitized [`UserPreferences`].
     pub(crate) fn validate(

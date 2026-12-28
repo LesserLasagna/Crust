@@ -17,7 +17,7 @@
 - THEN enabling updates the live context immediately to `A11y Dark (AAA)` with `FontFamily::Proportional` `>= 12.0` pt labels and `>= 28×28` pt controls (`4×4` `PALETTE_16` inside `176.0` pt sidebar and `28×28` in `SlimRailTopStrip`), `Cancel`/`Escape` reverts theme and flags cleanly, and `Save` persists them
 
 ### Requirement: Static 2px Outer Focus Rings, Reduced Flash, and Color-Blind Safe AccessKit Labels
-When `strong_focus_rings` or `reduced_flash` is active, `crust-app` SHALL draw static `2.0`-pt outer focus rings (`palette.spark`, `StrokeKind::Outside`) on focused custom controls (including the current timeline tile, palette swatch, FG/BG stack, pip gauge, and menu triggers/items), set `text_cursor.blink = false`, suppress `history_flash` (including live preview), pair Icon + Shape + Word on status indicators, and expose named AccessKit labels on `PALETTE_16` and FG/BG stack.
+When `strong_focus_rings` or `reduced_flash` is active, `crust-app` SHALL draw static `2.0`-pt outer focus rings (`palette.spark`, `StrokeKind::Outside`) on focused custom controls (including the current timeline tile, palette swatch, FG/BG stack, pip gauge, menu triggers/items, and modal buttons), set `text_cursor.blink = false`, suppress and clear `history_flash`, pair Icon + Shape + Word on status indicators, and expose widget-level AccessKit names verified via `egui_kittest`.
 
 #### Scenario: Focus rings, reduced flash, and named AccessKit color labels behave deterministically
 - GIVEN `AccessibilityConfig` with `strong_focus_rings` and `reduced_flash` enabled in `PaintApp`
@@ -45,7 +45,7 @@ When `strong_focus_rings` or `reduced_flash` is active, `crust-app` SHALL draw s
 - THEN the live UI updates immediately during preview, `Escape` or `Cancel` restores the previously saved theme and layout without persisting changes, and `Save` applies and persists both selections
 
 ### Requirement: Persistent User Preferences with Graceful Fallback
-`crust-app` SHALL serialize `UserPreferences` (canvas defaults, brush size, pixel-grid, history, chrome, `interface.theme` defaulting to `DawnSignalis`, `interface.workspace_layout` defaulting to `ContextualSidebar`, `accessibility` flags defaulting to `false`, and `telemetry_opt_in` defaulting to `false`) to desktop JSON or `wasm32` `localStorage` (`crust.preferences.v1`), falling back gracefully on missing or corrupt data while honoring `CRUST_TELEMETRY` overrides.
+`crust-app` SHALL serialize `UserPreferences` (canvas, brush, pixel-grid, history, chrome, `interface.theme`, `interface.workspace_layout`, `accessibility` flags defaulting to `false`, and `telemetry_opt_in` defaulting to `false`) to desktop JSON or `wasm32` `localStorage` (`crust.preferences.v1`), falling back gracefully to bounded defaults on missing, unreadable, or corrupt data while honoring `CRUST_TELEMETRY` overrides.
 
 #### Scenario: Preferences round-trip through JSON storage and survive corrupt files
 - GIVEN a temporary preferences JSON path (desktop) or JSON payload (`wasm32`)

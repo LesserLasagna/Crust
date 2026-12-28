@@ -92,6 +92,18 @@ pub(super) fn section_header_row(ui: &mut egui::Ui, title: &str, right_badge: &s
     .inner
 }
 
+/// Scrolls `resp` (expanded by `margin` so outer focus rings remain unclipped) into view
+/// on focus gain without overriding manual scrolling while focus stays put.
+pub(super) fn reveal_on_focus_gain(ui: &egui::Ui, resp: &egui::Response, margin: f32) {
+    let focus_key = resp.id.with("crust_was_focused");
+    let was_focused = ui.data(|d| d.get_temp::<bool>(focus_key)).unwrap_or(false);
+    let has_focus = resp.has_focus();
+    if has_focus && !was_focused {
+        ui.scroll_to_rect(resp.rect.expand(margin), None);
+    }
+    ui.data_mut(|d| d.insert_temp(focus_key, has_focus));
+}
+
 fn allocate_styled_tile_with(
     ui: &mut egui::Ui,
     size: egui::Vec2,
@@ -117,6 +129,9 @@ fn allocate_styled_tile_with(
     );
     if mode != TileMode::Disabled && resp.has_focus() {
         theme::paint_focus_ring(ui.painter(), rect, palette, a11y);
+    }
+    if mode != TileMode::Disabled {
+        reveal_on_focus_gain(ui, &resp, theme::FOCUS_RING_WIDTH + 1.0);
     }
     (rect, resp, fg)
 }
@@ -266,7 +281,16 @@ pub(super) fn quiet_menu_button(
                         .id_salt(("crust_menu_scroll", label))
                         .max_height(max_popup_h)
                         .auto_shrink([true, true])
-                        .show(ui, add_contents);
+                        .show(ui, |ui| {
+                            let pad = i8::from(a11y.strong_focus_rings) * 3;
+                            if pad > 0 {
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin::same(pad))
+                                    .show(ui, add_contents);
+                            } else {
+                                add_contents(ui);
+                            }
+                        });
                 })
         })
         .inner;
@@ -336,13 +360,7 @@ fn announce_menu_item(
     checked: Option<bool>,
     a11y: &str,
 ) {
-    let focus_key = resp.id.with("crust_menu_was_focused");
-    let was_focused = ui.data(|d| d.get_temp::<bool>(focus_key)).unwrap_or(false);
-    let has_focus = resp.has_focus();
-    if has_focus && !was_focused {
-        resp.scroll_to_me(None);
-    }
-    ui.data_mut(|d| d.insert_temp(focus_key, has_focus));
+    reveal_on_focus_gain(ui, resp, theme::FOCUS_RING_WIDTH + 1.0);
     let effective_checked = checked.map(|was_checked| {
         if resp.clicked() {
             !was_checked
@@ -746,9 +764,12 @@ fn compact_save_status_button(
     controls_enabled: bool,
 ) -> bool {
     let palette = theme::active_palette(ui.ctx());
-    let (glyph, a11y_label, tooltip, rest_border, active_fg) = if dirty {
+    let a11y = theme::active_a11y(ui.ctx());
+    let show_word = a11y.readable_sans || theme::active_theme(ui.ctx()).is_a11y();
+    let (glyph, word, a11y_label, tooltip, rest_border, active_fg) = if dirty {
         (
             ActionGlyph::Save,
+            "Unsaved",
             "Save (unsaved)",
             "Unsaved changes — click to save (Ctrl+S)",
             Some(palette.status_waiting),
@@ -758,6 +779,7 @@ fn compact_save_status_button(
         (
             ActionGlyph::Saved,
             "Saved",
+            "Saved",
             "Saved — click to save (Ctrl+S)",
             None,
             palette.status_live,
@@ -766,12 +788,56 @@ fn compact_save_status_button(
         (
             ActionGlyph::Saved,
             "Saved",
+            "Saved",
             "No changes yet — click to save (Ctrl+S)",
             None,
             palette.status_live,
         )
     };
-    let save_size = if theme::active_a11y(ui.ctx()).large_targets {
+    if show_word {
+        let icon = bitmap_logical_size(ui.painter(), &action_bitmap(glyph), BASE_CELL_POINTS);
+        let font = theme::chrome_font_id(ui.ctx(), 11.0);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(word.to_owned(), font, active_fg);
+        let gap = 4.0;
+        let min_h = if a11y.large_targets {
+            theme::LARGE_TARGET_MIN
+        } else {
+            22.0
+        };
+        let size = egui::vec2(
+            icon.x + gap + galley.size().x + 10.0,
+            icon.y.max(galley.size().y).max(min_h - 4.0) + 4.0,
+        );
+        let (rect, resp, fg) = allocate_styled_tile_with(
+            ui,
+            size,
+            tile_mode_from_enabled(controls_enabled),
+            rest_border,
+            Some(active_fg),
+        );
+        let start_x = rect.min.x + 5.0;
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(icon.x.mul_add(0.5, start_x), rect.center().y),
+            icon,
+        );
+        paint_bitmap(ui.painter(), icon_rect, &action_bitmap(glyph), fg);
+        ui.painter().galley(
+            egui::pos2(
+                start_x + icon.x + gap,
+                galley.size().y.mul_add(-0.5, rect.center().y),
+            ),
+            galley,
+            fg,
+        );
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, controls_enabled, a11y_label)
+        });
+        let resp = resp.on_hover_text(tooltip);
+        return controls_enabled && resp.clicked();
+    }
+    let save_size = if a11y.large_targets {
         egui::vec2(theme::LARGE_TARGET_MIN, theme::LARGE_TARGET_MIN)
     } else {
         egui::vec2(22.0, 20.0)
@@ -848,7 +914,10 @@ impl PaintApp {
         let name = self.state.document_name();
         let w = self.state.canvas.width();
         let h = self.state.canvas.height();
-        let max_title_w = (ui.available_width() - 155.0).max(72.0);
+        let show_word =
+            theme::active_a11y(ui.ctx()).readable_sans || theme::active_theme(ui.ctx()).is_a11y();
+        let reserve = if show_word { 215.0 } else { 155.0 };
+        let max_title_w = (ui.available_width() - reserve).max(48.0);
         egui::Frame::new()
             .fill(palette.panel)
             .stroke(palette.subtle_stroke())

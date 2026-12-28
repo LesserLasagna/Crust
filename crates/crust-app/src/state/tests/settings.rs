@@ -631,3 +631,39 @@ fn accessibility_master_toggle_couples_flags_and_reset_clears_them() {
     assert_eq!(state.preferences.theme, UiTheme::DawnSignalis);
     assert!(!state.preferences.accessible_ui_mode);
 }
+
+#[test]
+fn selecting_standard_theme_clears_accessible_ui_mode_and_persists() {
+    use crate::preferences::UiTheme;
+    use crate::state::SettingsSection;
+
+    let mut state = PaintAppState::new();
+    state.open_settings_modal();
+    state.set_settings_section(SettingsSection::Accessibility);
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        draft.set_accessible_ui_mode(true);
+        assert_eq!(draft.theme, UiTheme::A11yDark);
+    }
+    state.set_settings_section(SettingsSection::Interface);
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        draft.set_theme(UiTheme::DawnSignalis);
+        assert!(!draft.accessible_ui_mode);
+        assert_eq!(draft.theme, UiTheme::DawnSignalis);
+    }
+    state.confirm_settings();
+    let json = state.preferences.to_json_string();
+    let reloaded = UserPreferences::from_json_str(&json);
+    assert_eq!(reloaded.theme, UiTheme::DawnSignalis);
+    assert!(!reloaded.accessible_ui_mode);
+
+    // Corrupt/contradictory JSON pairing accessible_ui_mode=true with a non-AAA theme
+    // sanitizes cleanly to accessible_ui_mode=false.
+    let inconsistent = r#"{
+        "version": 1,
+        "interface": { "theme": "nocturne_forge" },
+        "accessibility": { "accessible_ui_mode": true }
+    }"#;
+    let sanitized = UserPreferences::from_json_str(inconsistent);
+    assert_eq!(sanitized.theme, UiTheme::NocturneForge);
+    assert!(!sanitized.accessible_ui_mode);
+}

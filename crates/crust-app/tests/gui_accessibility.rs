@@ -35,27 +35,19 @@ fn settings_accessibility_mode_previews_live_switches_polarity_and_cancels() {
             .toggled(),
         Some(Toggled::True)
     );
-    assert_eq!(
-        harness
-            .get_by_label("Readable sans font (minimum 12px)")
-            .accesskit_node()
-            .toggled(),
-        Some(Toggled::True)
-    );
-    assert_eq!(
-        harness
-            .get_by_label("Large pointer & touch targets (minimum 28×28px)")
-            .accesskit_node()
-            .toggled(),
-        Some(Toggled::True)
-    );
-    assert_eq!(
-        harness
-            .get_by_label("Static 2px focus rings & reduced flash overlays")
-            .accesskit_node()
-            .toggled(),
-        Some(Toggled::True)
-    );
+    for label in [
+        "Readable sans font (minimum 12px)",
+        "Large pointer & touch targets (minimum 28×28px)",
+        "Static 2px focus rings & reduced flash overlays",
+    ] {
+        let node = harness.get_by_label(label).accesskit_node();
+        assert_eq!(node.toggled(), Some(Toggled::True));
+        assert!(
+            node.is_disabled(),
+            "granular override '{label}' should be disabled while master mode is active"
+        );
+    }
+    harness.get_by_label("Enabled by Accessible UI mode above.");
     let black_rect = harness.get_by_label("Black (#000000)").rect();
     assert!(
         black_rect.width() >= 27.5 && black_rect.height() >= 27.5,
@@ -87,13 +79,28 @@ fn settings_accessibility_mode_previews_live_switches_polarity_and_cancels() {
 fn palette_accesskit_names_status_redundancy_and_save_persistence() {
     let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
 
-    // Canonical named palette swatches and FG/BG stack label exist.
+    // Canonical Color-keyed palette swatch names and FG/BG stack label exist.
     harness.get_by_role_and_label(Role::Button, "Black (#000000)");
+    harness.get_by_role_and_label(Role::Button, "Teal (#008080)");
     harness.get_by_role_and_label(Role::Button, "Red (#FF0000)");
+    harness.get_by_role_and_label(Role::Button, "Magenta (#FF00FF)");
     harness.get_by_role_and_label(Role::Button, "White (#FFFFFF)");
     harness.get_by_label("FG/BG colors (FG #000000, BG #FFFFFF) — click to swap");
     // Status badge pairs Icon + Shape + Word ("clean").
     harness.get_by_role_and_label(Role::Label, "clean");
+
+    // Keyboard activation (Enter and Space) selects palette swatches as foreground color.
+    harness.get_by_label("Red (#FF0000)").focus();
+    harness.run();
+    harness.key_press(eframe::egui::Key::Enter);
+    harness.run();
+    harness.get_by_role_and_label(Role::Label, "#FF0000");
+
+    harness.get_by_label("Blue (#0000FF)").focus();
+    harness.run();
+    harness.key_press(eframe::egui::Key::Space);
+    harness.run();
+    harness.get_by_role_and_label(Role::Label, "#0000FF");
 
     // Save enables AAA mode cleanly and survives closing Settings.
     harness.get_by_label("Edit").click();

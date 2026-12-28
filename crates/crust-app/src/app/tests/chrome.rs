@@ -327,7 +327,13 @@ fn settings_theme_selector_previews_live_reverts_and_saves() {
 fn menu_item_with_hint_renders_right_aligned_steel_shortcut_hint() {
     let ds = theme::ThemePalette::dawn_signalis();
     let ctx = egui::Context::default();
-    theme::apply_theme(&ctx, crate::preferences::UiTheme::DawnSignalis);
+    theme::apply_visual_state(
+        &ctx,
+        theme::AppliedVisualState {
+            theme: crate::preferences::UiTheme::DawnSignalis,
+            a11y: crate::preferences::AccessibilityConfig::default(),
+        },
+    );
     let mut out = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(

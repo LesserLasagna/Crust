@@ -318,6 +318,9 @@ impl UserPreferences {
         self.history_limit = self
             .history_limit
             .clamp(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT);
+        if self.accessible_ui_mode && !self.theme.is_a11y() {
+            self.accessible_ui_mode = false;
+        }
         self
     }
 
@@ -875,7 +878,7 @@ mod tests {
             history_transition_effects: false,
             chrome_density: ChromeDensity::Compact,
             show_shortcut_hints: false,
-            theme: UiTheme::NocturneForge,
+            theme: UiTheme::A11yDark,
             workspace_layout: WorkspaceLayout::SlimRailTopStrip,
             accessible_ui_mode: true,
             readable_sans_font: true,

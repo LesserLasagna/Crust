@@ -166,8 +166,13 @@ fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> boo
     ui.horizontal_wrapped(|ui| {
         ui.label("Theme:");
         for theme in UiTheme::ALL {
-            let rb = ui.radio_value(&mut draft.theme, theme, theme.label());
-            acted |= rb.clicked() || rb.changed();
+            let mut selected = draft.theme;
+            let rb = ui.radio_value(&mut selected, theme, theme.label());
+            if rb.changed() {
+                draft.set_theme(selected);
+                acted = true;
+            }
+            acted |= rb.clicked();
         }
     });
     ui.add_space(2.0);
@@ -250,21 +255,37 @@ fn render_accessibility_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) ->
     });
     ui.add_space(4.0);
     ui.label(mono(&ctx, "GRANULAR OVERRIDES", 10.5, palette.spark).strong());
-    let sans_cb = ui.checkbox(
-        &mut draft.readable_sans_font,
-        "Readable sans font (minimum 12px)",
-    );
-    let targets_cb = ui.checkbox(
-        &mut draft.large_targets,
-        "Large pointer & touch targets (minimum 28×28px)",
-    );
-    let focus_cb = ui.checkbox(
-        &mut draft.strong_focus_and_reduced_flash,
-        "Static 2px focus rings & reduced flash overlays",
-    );
-    acted |= [sans_cb, targets_cb, focus_cb]
-        .iter()
-        .any(|cb| cb.clicked() || cb.changed());
+    if draft.accessible_ui_mode {
+        for label in [
+            "Readable sans font (minimum 12px)",
+            "Large pointer & touch targets (minimum 28×28px)",
+            "Static 2px focus rings & reduced flash overlays",
+        ] {
+            let mut checked = true;
+            ui.add_enabled(false, egui::Checkbox::new(&mut checked, label));
+        }
+        ui.label(
+            egui::RichText::new("Enabled by Accessible UI mode above.")
+                .font(theme::chrome_font_id(&ctx, 10.5))
+                .color(palette.text_secondary),
+        );
+    } else {
+        let sans_cb = ui.checkbox(
+            &mut draft.readable_sans_font,
+            "Readable sans font (minimum 12px)",
+        );
+        let targets_cb = ui.checkbox(
+            &mut draft.large_targets,
+            "Large pointer & touch targets (minimum 28×28px)",
+        );
+        let focus_cb = ui.checkbox(
+            &mut draft.strong_focus_and_reduced_flash,
+            "Static 2px focus rings & reduced flash overlays",
+        );
+        acted |= [sans_cb, targets_cb, focus_cb]
+            .iter()
+            .any(|cb| cb.clicked() || cb.changed());
+    }
     ui.add_space(4.0);
     ui.label(
         egui::RichText::new(

@@ -79,10 +79,54 @@ fn a11y_dark_and_light_render_without_brackets_and_with_inverse_text() {
         assert!(!ctx.global_style().visuals.text_cursor.blink);
         assert_eq!(ctx.global_style().visuals.panel_fill, palette.ground);
         assert_eq!(ctx.global_style().visuals.window_fill, palette.panel);
-        // Active tool tile uses `text_inverse` over `accent_coral`.
-        assert!(out.shapes.iter().any(|c| {
-            matches!(&c.shape, egui::Shape::Rect(r) if r.fill == palette.accent_coral)
-        }));
+        // Active tool tile uses `text_inverse` over `accent_coral` (both icon pixels and hotkey).
+        let active_tile_rect = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == palette.accent_coral
+                        && r.rect.width() > 30.0
+                        && r.rect.height() > 30.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("active tool tile filled with accent_coral");
+        let shape_has_inverse = |s: &egui::Shape| match s {
+            egui::Shape::Rect(r) => {
+                r.fill == palette.text_inverse && active_tile_rect.contains_rect(r.rect)
+            }
+            egui::Shape::Vec(children) => children.iter().any(|child| {
+                matches!(
+                    child,
+                    egui::Shape::Rect(r)
+                        if r.fill == palette.text_inverse && active_tile_rect.contains_rect(r.rect)
+                )
+            }),
+            _ => false,
+        };
+        assert!(
+            out.shapes.iter().any(|c| shape_has_inverse(&c.shape)),
+            "expected selected tool tile icon in {theme:?} to use text_inverse {:?}, not viewport {:?}",
+            palette.text_inverse,
+            palette.viewport
+        );
+        let has_inverse_hotkey = out.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::Text(t) if active_tile_rect.contains(t.pos) => t
+                .galley
+                .job
+                .sections
+                .iter()
+                .all(|s| s.format.color == palette.text_inverse),
+            _ => false,
+        });
+        assert!(
+            has_inverse_hotkey,
+            "expected selected tool tile hotkey in {theme:?} to use text_inverse {:?}",
+            palette.text_inverse
+        );
     }
 }
 
@@ -181,6 +225,25 @@ fn reduced_flash_suppresses_history_flash_including_live_settings_preview() {
         !flash_stroke_present,
         "history flash should be suppressed during live reduced-flash preview"
     );
+    assert!(
+        app.state.history_flash.is_none(),
+        "pending history_flash must be cleared so Cancel cannot replay it"
+    );
+    app.state.close_modal();
+    let after_cancel = run_frame(&ctx, &mut app, egui::vec2(1024.0, 768.0), 1.0);
+    assert!(app.state.history_flash.is_none());
+    let replayed = after_cancel.shapes.iter().any(|c| {
+        matches!(
+            &c.shape,
+            egui::Shape::Rect(r)
+                if r.stroke_kind == egui::StrokeKind::Inside
+                    && (r.stroke.width - 2.0).abs() < f32::EPSILON
+        )
+    });
+    assert!(
+        !replayed,
+        "canceled reduced-flash preview must not replay cleared history flash"
+    );
 }
 
 #[test]
@@ -267,5 +330,347 @@ fn tab_focus_on_current_timeline_tile_paints_static_2pt_outer_spark_ring() {
     assert!(
         saw_tile_focus_ring,
         "expected static 2pt outer spark focus ring around current timeline tile {current_tile_rect:?}"
+    );
+}
+
+fn srgb_luminance(color: egui::Color32) -> f64 {
+    let ch = |b: u8| {
+        let s = f64::from(b) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.0722_f64.mul_add(
+        ch(color.b()),
+        0.2126_f64.mul_add(ch(color.r()), 0.7152 * ch(color.g())),
+    )
+}
+
+fn wcag_contrast(fg: egui::Color32, bg: egui::Color32) -> f64 {
+    let lf = srgb_luminance(fg);
+    let lb = srgb_luminance(bg);
+    (lf.max(lb) + 0.05) / (lf.min(lb) + 0.05)
+}
+
+#[test]
+fn redoable_timeline_label_preserves_aaa_contrast_in_a11y_themes() {
+    for theme in [UiTheme::A11yDark, UiTheme::A11yLight] {
+        let ctx = egui::Context::default();
+        let mut app = isolated_app(&ctx, a11y_prefs(theme));
+        app.state.set_tool(Tool::Pencil);
+        app.state
+            .begin_stroke(Point::new(4, 4), PointerButton::Primary);
+        app.state.end_stroke();
+        assert!(app.state.undo());
+
+        let palette = theme::palette_for(theme);
+        let out = run_frame(&ctx, &mut app, egui::vec2(1024.0, 768.0), 1.0);
+        let pencil_label_color = out
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Pencil" => {
+                    t.galley.job.sections.first().map(|s| s.format.color)
+                }
+                _ => None,
+            })
+            .expect("redoable Pencil timeline label rendered");
+        // Composite label color over tile background (`palette.viewport`).
+        let alpha = f32::from(pencil_label_color.a()) / 255.0;
+        let mix = |fg: u8, bg: u8| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "composited sRGB channel stays strictly inside 0..=255"
+            )]
+            {
+                (f32::from(fg).mul_add(alpha, f32::from(bg) * (1.0 - alpha))).round() as u8
+            }
+        };
+        let composited = egui::Color32::from_rgb(
+            mix(pencil_label_color.r(), palette.viewport.r()),
+            mix(pencil_label_color.g(), palette.viewport.g()),
+            mix(pencil_label_color.b(), palette.viewport.b()),
+        );
+        let ratio = wcag_contrast(composited, palette.viewport);
+        assert!(
+            ratio >= 7.0,
+            "redoable timeline label in {theme:?} fell below AAA: {ratio:.2}:1 ({pencil_label_color:?} over {:?})",
+            palette.viewport
+        );
+    }
+}
+
+#[test]
+fn resize_preview_outline_draws_dual_tone_contrast_strokes() {
+    let ctx = egui::Context::default();
+    theme::apply_visual_state(
+        &ctx,
+        theme::AppliedVisualState {
+            theme: UiTheme::A11yLight,
+            a11y: a11y_prefs(UiTheme::A11yLight).effective_accessibility(),
+        },
+    );
+    let palette = theme::palette_for(UiTheme::A11yLight);
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        super::resize_handles::paint_preview_outline(
+            ui.painter(),
+            egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(100.0, 80.0)),
+            1.0,
+            60,
+            40,
+        );
+    });
+    out.textures_delta.clear();
+    let has_color = |target: egui::Color32| {
+        out.shapes.iter().any(|c| match &c.shape {
+            egui::Shape::LineSegment { stroke, .. } => stroke.color == target,
+            egui::Shape::Vec(v) => v.iter().any(
+                |s| matches!(s, egui::Shape::LineSegment { stroke, .. } if stroke.color == target),
+            ),
+            _ => false,
+        })
+    };
+    assert!(
+        has_color(palette.text_inverse),
+        "expected inverse backdrop stroke for inward resize preview"
+    );
+    assert!(
+        has_color(palette.spark),
+        "expected spark dashed stroke for inward resize preview"
+    );
+}
+
+#[test]
+fn top_bar_save_button_shows_visible_status_word_in_a11y_mode() {
+    let ctx = egui::Context::default();
+    let mut app = isolated_app(&ctx, a11y_prefs(UiTheme::A11yLight));
+    let clean = run_frame(&ctx, &mut app, egui::vec2(1024.0, 768.0), 1.0);
+    assert!(
+        clean
+            .shapes
+            .iter()
+            .any(|c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text() == "Saved")),
+        "expected visible 'Saved' word beside top-bar save icon in A11y mode"
+    );
+
+    app.state.set_tool(Tool::Pencil);
+    app.state
+        .begin_stroke(Point::new(1, 1), PointerButton::Primary);
+    app.state.end_stroke();
+    let dirty = run_frame(&ctx, &mut app, egui::vec2(1024.0, 768.0), 1.0);
+    assert!(
+        dirty
+            .shapes
+            .iter()
+            .any(|c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text() == "Unsaved")),
+        "expected visible 'Unsaved' word beside top-bar save icon when dirty in A11y mode"
+    );
+}
+
+#[test]
+fn modal_buttons_paint_2pt_outer_focus_ring_when_focused() {
+    let ctx = egui::Context::default();
+    let prefs = a11y_prefs(UiTheme::A11yDark);
+    theme::apply_visual_state(
+        &ctx,
+        theme::AppliedVisualState {
+            theme: prefs.theme,
+            a11y: prefs.effective_accessibility(),
+        },
+    );
+    let palette = theme::palette_for(UiTheme::A11yDark);
+    // Focus primary button, then secondary button, and verify each emits a 2pt outside spark ring.
+    let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let r = super::forge_primary_button(ui, "Save");
+        r.request_focus();
+        let _ = super::forge_secondary_button(ui, "Cancel");
+    });
+    out1.textures_delta.clear();
+    let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = super::forge_primary_button(ui, "Save");
+        let _ = super::forge_secondary_button(ui, "Cancel");
+    });
+    out2.textures_delta.clear();
+    let has_ring = |out: &egui::FullOutput| {
+        out.shapes.iter().any(|c| {
+            matches!(
+                &c.shape,
+                egui::Shape::Rect(r)
+                    if r.stroke_kind == egui::StrokeKind::Outside
+                        && (r.stroke.width - theme::FOCUS_RING_WIDTH).abs() < f32::EPSILON
+                        && r.stroke.color == palette.spark
+            )
+        })
+    };
+    assert!(
+        has_ring(&out2),
+        "expected 2pt outside spark focus ring on focused forge_primary_button"
+    );
+    let mut out3 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = super::forge_primary_button(ui, "Save");
+        let r = super::forge_secondary_button(ui, "Cancel");
+        r.request_focus();
+    });
+    out3.textures_delta.clear();
+    let mut out4 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = super::forge_primary_button(ui, "Save");
+        let _ = super::forge_secondary_button(ui, "Cancel");
+    });
+    out4.textures_delta.clear();
+    assert!(
+        has_ring(&out4),
+        "expected 2pt outside spark focus ring on focused forge_secondary_button"
+    );
+}
+
+#[test]
+fn dropdown_menu_scroll_reserves_margin_for_outer_focus_ring() {
+    let ctx = egui::Context::default();
+    let mut app = isolated_app(&ctx, a11y_prefs(UiTheme::A11yDark));
+    let palette = theme::palette_for(UiTheme::A11yDark);
+    let init = run_frame(&ctx, &mut app, egui::vec2(800.0, 260.0), 1.0);
+    let file_pos = init
+        .shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == "File" => {
+                Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center())
+            }
+            _ => None,
+        })
+        .expect("File menu trigger");
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let raw = |events| egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::pos2(0.0, 0.0),
+            egui::vec2(800.0, 260.0),
+        )),
+        events,
+        ..Default::default()
+    };
+    let mut down_out = ctx.run_ui(
+        raw(vec![
+            egui::Event::PointerMoved(file_pos),
+            click(file_pos, true),
+        ]),
+        |ui| app.render_ui(ui),
+    );
+    down_out.textures_delta.clear();
+    let mut up_out = ctx.run_ui(raw(vec![click(file_pos, false)]), |ui| app.render_ui(ui));
+    up_out.textures_delta.clear();
+
+    // Tab into the first menu item and verify its 2pt outer focus ring fits inside its clip rect.
+    let mut ring_info = None;
+    for _ in 0..10 {
+        let mut out = ctx.run_ui(
+            raw(vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ui| app.render_ui(ui),
+        );
+        out.textures_delta.clear();
+        if let Some((rect, clip)) = out.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Rect(r)
+                if r.stroke_kind == egui::StrokeKind::Outside
+                    && (r.stroke.width - theme::FOCUS_RING_WIDTH).abs() < f32::EPSILON
+                    && r.stroke.color == palette.spark
+                    && r.rect.width() > 120.0 =>
+            {
+                Some((r.rect, c.clip_rect))
+            }
+            _ => None,
+        }) {
+            ring_info = Some((rect, clip));
+            break;
+        }
+    }
+    let (rect, clip) = ring_info.expect("focused dropdown menu item with 2pt outer ring");
+    assert!(
+        clip.contains_rect(rect.expand(theme::FOCUS_RING_WIDTH)),
+        "outer focus ring {rect:?} clipped by menu ScrollArea {clip:?}"
+    );
+}
+
+#[test]
+fn slim_rail_top_strip_reveals_newly_focused_offscreen_control() {
+    let ctx = egui::Context::default();
+    let mut app = isolated_app(
+        &ctx,
+        UserPreferences {
+            workspace_layout: WorkspaceLayout::SlimRailTopStrip,
+            ..a11y_prefs(UiTheme::A11yDark)
+        },
+    );
+    let palette = theme::palette_for(UiTheme::A11yDark);
+    let size = egui::vec2(320.0, 600.0);
+    let _ = run_frame(&ctx, &mut app, size, 1.0);
+
+    let mut revealed = false;
+    for _ in 0..50 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), size)),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.render_ui(ui));
+        out.textures_delta.clear();
+        if let Some((rect, clip)) = out.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Rect(r)
+                if r.stroke_kind == egui::StrokeKind::Outside
+                    && (r.stroke.width - theme::FOCUS_RING_WIDTH).abs() < f32::EPSILON
+                    && r.stroke.color == palette.spark
+                    && (r.rect.width() - theme::LARGE_TARGET_MIN).abs() < 0.5
+                    && (r.rect.height() - theme::LARGE_TARGET_MIN).abs() < 0.5
+                    && r.rect.min.y < 140.0
+                    && r.rect.min.y > 28.0 =>
+            {
+                Some((r.rect, c.clip_rect))
+            }
+            _ => None,
+        }) {
+            // Allow one settle frame after scroll_to_rect and confirm it is visible inside clip.
+            let settled = run_frame(&ctx, &mut app, size, 1.0);
+            if let Some((s_rect, s_clip)) = settled.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Rect(r)
+                    if r.stroke_kind == egui::StrokeKind::Outside
+                        && (r.stroke.width - theme::FOCUS_RING_WIDTH).abs() < f32::EPSILON
+                        && r.stroke.color == palette.spark
+                        && (r.rect.width() - theme::LARGE_TARGET_MIN).abs() < 0.5
+                        && (r.rect.height() - theme::LARGE_TARGET_MIN).abs() < 0.5
+                        && r.rect.min.y < 140.0
+                        && r.rect.min.y > 28.0 =>
+                {
+                    Some((r.rect, c.clip_rect))
+                }
+                _ => None,
+            }) {
+                let _ = (rect, clip);
+                if s_clip.contains_rect(s_rect.expand(theme::FOCUS_RING_WIDTH)) {
+                    revealed = true;
+                }
+            }
+        }
+    }
+    assert!(
+        revealed,
+        "expected overflowing SlimRailTopStrip to reveal focused swatch with 2pt outer focus ring"
     );
 }

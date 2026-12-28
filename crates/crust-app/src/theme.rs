@@ -716,7 +716,7 @@ pub(crate) fn menu_style_for(theme: UiTheme, style: &mut egui::Style) {
     style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(palette.radius_frame);
 }
 
-/// Returns the font definitions applied by [`apply_theme`] (default `egui` fonts without `"Hack"` fallback).
+/// Returns the font definitions applied by [`apply_visual_state`] (default `egui` fonts without `"Hack"` fallback).
 #[must_use]
 #[expect(
     clippy::redundant_pub_crate,
@@ -773,39 +773,27 @@ pub(crate) fn apply_visual_state(ctx: &egui::Context, state: AppliedVisualState)
     });
 }
 
-/// Applies `theme` with default accessibility overrides to `ctx`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "default-accessibility convenience wrapper used by theme and chrome tests"
-    )
-)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) fn apply_theme(ctx: &egui::Context, theme: UiTheme) {
-    apply_visual_state(
-        ctx,
-        AppliedVisualState {
-            theme,
-            a11y: AccessibilityConfig::default(),
-        },
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use eframe::egui;
 
     use super::{
-        ACCENT_CORAL, ACCENT_LAVENDER, BORDER_SUBTLE, BORDER_VIOLET, GROUND, HAIRLINE_WIDTH, PANEL,
-        RADIUS_FRAME, RADIUS_MODAL, SPARK, STATUS_ERROR, STATUS_LIVE, STATUS_WAITING, STEEL,
-        SURFACE_HOVER, TEXT, TEXT_SECONDARY, ThemePalette, VIEWPORT, apply_theme, menu_style_for,
-        theme_font_definitions, visuals_for_state,
+        ACCENT_CORAL, ACCENT_LAVENDER, AppliedVisualState, BORDER_SUBTLE, BORDER_VIOLET, GROUND,
+        HAIRLINE_WIDTH, PANEL, RADIUS_FRAME, RADIUS_MODAL, SPARK, STATUS_ERROR, STATUS_LIVE,
+        STATUS_WAITING, STEEL, SURFACE_HOVER, TEXT, TEXT_SECONDARY, ThemePalette, VIEWPORT,
+        apply_visual_state, menu_style_for, theme_font_definitions, visuals_for_state,
     };
     use crate::preferences::{AccessibilityConfig, UiTheme};
+
+    fn apply_theme(ctx: &egui::Context, theme: UiTheme) {
+        apply_visual_state(
+            ctx,
+            AppliedVisualState {
+                theme,
+                a11y: AccessibilityConfig::default(),
+            },
+        );
+    }
 
     fn visuals_for(theme: UiTheme) -> egui::Visuals {
         visuals_for_state(theme, AccessibilityConfig::default())
@@ -1008,7 +996,7 @@ mod tests {
 
     #[test]
     fn dawn_signalis_palette_matches_v1_1_wcag_aa_tokens() {
-        use super::{ThemePalette, active_palette, active_theme, apply_theme};
+        use super::{ThemePalette, active_palette, active_theme};
         use crate::preferences::UiTheme;
 
         let ds = ThemePalette::dawn_signalis();

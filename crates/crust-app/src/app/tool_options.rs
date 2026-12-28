@@ -7,8 +7,8 @@ use crust_core::{
 use eframe::egui;
 
 use super::chrome::{
-    allocate_styled_tile, compact_icon_action_button, mono, section_header_row,
-    tile_mode_from_enabled, tile_mode_from_selected,
+    allocate_styled_tile, compact_icon_action_button, mono, reveal_on_focus_gain,
+    section_header_row, tile_mode_from_enabled, tile_mode_from_selected,
 };
 use super::pixel_icons::{
     ActionGlyph, action_bitmap, bitmap_logical_size, brush_dot_bitmap, paint_bitmap_with,
@@ -26,25 +26,29 @@ pub(super) const PIP_STOPS: [u16; 8] = [1, 2, 4, 8, 12, 16, 32, 64];
 pub(super) const TEXT_SIZE_PRESETS: [u32; 6] = [8, 16, 24, 32, 48, 64];
 /// Square logical edge (pt) for each `PALETTE_16` swatch cell in default mode.
 const PALETTE_SWATCH_SIZE: f32 = 18.0;
-/// Canonical accessible color names matching `crust_core::PALETTE_16` order.
-const PALETTE_16_NAMES: [&str; 16] = [
-    "Black",
-    "Dark Gray",
-    "Maroon",
-    "Olive",
-    "Dark Green",
-    "Teal",
-    "Navy",
-    "Purple",
-    "White",
-    "Light Gray",
-    "Red",
-    "Yellow",
-    "Green",
-    "Cyan",
-    "Blue",
-    "Magenta",
-];
+/// Returns the canonical accessible color name keyed by exact RGB value
+/// (keeping `crust_core::PALETTE_16` authoritative for display order).
+const fn palette_color_name(color: Color) -> &'static str {
+    match (color.r, color.g, color.b) {
+        (0, 0, 0) => "Black",
+        (64, 64, 64) => "Dark Gray",
+        (128, 0, 0) => "Maroon",
+        (128, 128, 0) => "Olive",
+        (0, 128, 0) => "Dark Green",
+        (0, 128, 128) => "Teal",
+        (0, 0, 128) => "Navy",
+        (128, 0, 128) => "Purple",
+        (255, 255, 255) => "White",
+        (192, 192, 192) => "Light Gray",
+        (255, 0, 0) => "Red",
+        (255, 255, 0) => "Yellow",
+        (0, 255, 0) => "Green",
+        (0, 255, 255) => "Cyan",
+        (0, 0, 255) => "Blue",
+        (255, 0, 255) => "Magenta",
+        _ => "Color",
+    }
+}
 /// Size in logical points of each repeating checker cell in the stamp preview.
 const STAMP_CHECKER_CELL_PT: f32 = 4.0;
 
@@ -303,6 +307,7 @@ fn render_pip_gauge(ui: &mut egui::Ui, current_size: u16, width: f32) -> Option<
     if resp.has_focus() {
         theme::paint_focus_ring(ui.painter(), rail, palette, a11y);
     }
+    reveal_on_focus_gain(ui, &resp, theme::FOCUS_RING_WIDTH + 1.0);
 
     let inner = rail.shrink(2.0);
     let gap = 2.0_f32;
@@ -1041,6 +1046,7 @@ impl PaintApp {
         if stack_resp.has_focus() {
             theme::paint_focus_ring(ui.painter(), stack_rect, palette, a11y);
         }
+        reveal_on_focus_gain(ui, &stack_resp, theme::FOCUS_RING_WIDTH + 1.0);
         let fg_hex = format_hex_rgb(self.state.primary_color);
         let bg_hex = format_hex_rgb(self.state.secondary_color);
         stack_resp.widget_info(|| {
@@ -1078,7 +1084,7 @@ impl PaintApp {
             .spacing([gap, gap])
             .show(ui, |ui| {
                 for (idx, color) in PALETTE_16.iter().copied().enumerate() {
-                    self.render_swatch_cell(ui, palette, idx, color, swatch_size);
+                    self.render_swatch_cell(ui, palette, color, swatch_size);
                     if idx % columns == columns - 1 {
                         ui.end_row();
                     }
@@ -1090,7 +1096,6 @@ impl PaintApp {
         &mut self,
         ui: &mut egui::Ui,
         palette: ThemePalette,
-        idx: usize,
         color: Color,
         swatch_size: f32,
     ) {
@@ -1115,16 +1120,17 @@ impl PaintApp {
         if resp.has_focus() {
             theme::paint_focus_ring(ui.painter(), rect, palette, a11y);
         }
-        let name = PALETTE_16_NAMES.get(idx).copied().unwrap_or("Color");
+        reveal_on_focus_gain(ui, &resp, theme::FOCUS_RING_WIDTH + 1.0);
+        let name = palette_color_name(color);
         let label = format!("{name} ({})", format_hex_rgb(color));
         resp.widget_info(|| {
             egui::WidgetInfo::selected(egui::Role::Button, true, is_primary, label.clone())
         });
         let resp = resp.on_hover_text(label);
-        if resp.clicked_by(egui::PointerButton::Primary) {
-            self.state.set_primary_color(color);
-        } else if resp.clicked_by(egui::PointerButton::Secondary) {
+        if resp.clicked_by(egui::PointerButton::Secondary) {
             self.state.set_secondary_color(color);
+        } else if resp.clicked() {
+            self.state.set_primary_color(color);
         }
     }
 

@@ -85,6 +85,14 @@ enum ModalOutcome {
     Cancel,
 }
 
+fn focus_btn(ui: &egui::Ui, resp: egui::Response, palette: theme::ThemePalette) -> egui::Response {
+    if resp.has_focus() {
+        let a11y = theme::active_a11y(ui.ctx());
+        theme::paint_focus_ring(ui.painter(), resp.rect, palette, a11y);
+    }
+    resp
+}
+
 fn forge_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let palette = theme::active_palette(ui.ctx());
     let btn = egui::Button::new(egui::RichText::new(label).color(palette.text_inverse))
@@ -94,7 +102,8 @@ fn forge_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
             palette.accent_coral,
         ))
         .corner_radius(palette.radius_frame);
-    ui.add(btn)
+    let resp = ui.add(btn);
+    focus_btn(ui, resp, palette)
 }
 
 fn forge_secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -102,7 +111,8 @@ fn forge_secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(label).color(palette.text))
         .stroke(palette.hairline_stroke())
         .corner_radius(palette.radius_frame);
-    ui.add(btn)
+    let resp = ui.add(btn);
+    focus_btn(ui, resp, palette)
 }
 
 /// Validates canvas dimensions against the active renderer's `max_texture_side`
