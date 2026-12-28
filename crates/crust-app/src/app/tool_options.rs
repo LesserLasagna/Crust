@@ -28,10 +28,10 @@ pub(super) const TEXT_SIZE_PRESETS: [u32; 6] = [8, 16, 24, 32, 48, 64];
 const PALETTE_SWATCH_SIZE: f32 = 18.0;
 /// Returns the canonical accessible color name keyed by exact RGB value
 /// (keeping `crust_core::PALETTE_16` authoritative for display order).
-const fn palette_color_name(color: Color) -> &'static str {
+pub(super) const fn palette_color_name(color: Color) -> &'static str {
     match (color.r, color.g, color.b) {
         (0, 0, 0) => "Black",
-        (64, 64, 64) => "Dark Gray",
+        (128, 128, 128) => "Dark Gray",
         (128, 0, 0) => "Maroon",
         (128, 128, 0) => "Olive",
         (0, 128, 0) => "Dark Green",

@@ -81,6 +81,7 @@ fn palette_accesskit_names_status_redundancy_and_save_persistence() {
 
     // Canonical Color-keyed palette swatch names and FG/BG stack label exist.
     harness.get_by_role_and_label(Role::Button, "Black (#000000)");
+    harness.get_by_role_and_label(Role::Button, "Dark Gray (#808080)");
     harness.get_by_role_and_label(Role::Button, "Teal (#008080)");
     harness.get_by_role_and_label(Role::Button, "Red (#FF0000)");
     harness.get_by_role_and_label(Role::Button, "Magenta (#FF00FF)");

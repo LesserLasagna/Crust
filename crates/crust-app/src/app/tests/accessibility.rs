@@ -674,3 +674,20 @@ fn slim_rail_top_strip_reveals_newly_focused_offscreen_control() {
         "expected overflowing SlimRailTopStrip to reveal focused swatch with 2pt outer focus ring"
     );
 }
+
+#[test]
+fn every_palette_16_color_has_a_distinct_canonical_name() {
+    let mut names = std::collections::HashSet::new();
+    for color in PALETTE_16 {
+        let name = super::tool_options::palette_color_name(color);
+        assert_ne!(
+            name, "Color",
+            "PALETTE_16 color {color:?} fell through to generic fallback name"
+        );
+        assert!(
+            names.insert(name),
+            "duplicate canonical palette name '{name}' for {color:?}"
+        );
+    }
+    assert_eq!(names.len(), PALETTE_16.len());
+}
