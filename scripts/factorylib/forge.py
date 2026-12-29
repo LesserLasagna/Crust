@@ -241,9 +241,10 @@ def _standalone_markers(top_level_body, inner_pattern):
 
 
 def _matches_trusted_review_run(forge, run, head, pr_number, base_ref, base_sha, *,
-                                workflow_ref="main"):
+                                workflow_ref="main", workflow_match_cache=None):
     workflow = ".github/workflows/droid-review.yml"
-    if (run.get("event") != "pull_request" or run.get("head_sha") != head
+    if (not isinstance(run, dict)
+            or run.get("event") != "pull_request" or run.get("head_sha") != head
             or run.get("path") != workflow):
         return False
     if (not isinstance(base_ref, str) or not base_ref
@@ -254,6 +255,13 @@ def _matches_trusted_review_run(forge, run, head, pr_number, base_ref, base_sha,
                        for pr in run.get("pull_requests", []))):
         return False
     # A head that edits the review workflow could attest to its own review.
+    if workflow_match_cache is not None:
+        key = (head, workflow_ref)
+        if key not in workflow_match_cache:
+            workflow_match_cache[key] = (
+                forge.file(workflow, ref=head) == forge.file(workflow, ref=workflow_ref)
+            )
+        return workflow_match_cache[key]
     return forge.file(workflow, ref=head) == forge.file(workflow, ref=workflow_ref)
 
 
@@ -269,6 +277,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
     best_pending = None
     best_failed = None
     best_completed = None
+    workflow_match_cache = {}
     for comment in comments:
         if comment.get("user", {}).get("login") not in TRUSTED_REVIEW_BOT_REST_LOGINS:
             continue
@@ -288,7 +297,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             active_run = forge.api(f"actions/runs/{active_run_id}")
             if not _matches_trusted_review_run(
                     forge, active_run, head, pr_number, base_ref, base_sha,
-                    workflow_ref=workflow_ref):
+                    workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache):
                 continue
             live_attempt = active_run.get("run_attempt")
             if active_attempt is not None:
@@ -349,21 +358,26 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             and re.fullmatch(r"[a-f0-9]{40}", reviewed_base) is not None
             and reviewed_base != base_sha
         )
-        if stale_base_match and not allow_stale_base:
-            # Review was produced against an earlier base SHA (for example before main moved);
-            # treat (head, base_sha) as not yet reviewed rather than a verification failure.
-            continue
-        if stale_base_match and allow_stale_base and not is_trusted_ancestor(reviewed_base, base_sha):
-            saw_current_head_review = True
-            continue
-        target_base_sha = reviewed_base if (stale_base_match and allow_stale_base) else base_sha
-        effective_workflow_ref = reviewed_base if (stale_base_match and allow_stale_base) else workflow_ref
         run_id = int(marker[2])
         attempt_num = int(marker[3])
         run = forge.api(f"actions/runs/{run_id}")
-        if not _matches_trusted_review_run(
-                forge, run, head, pr_number, base_ref, target_base_sha,
-                workflow_ref=effective_workflow_ref):
+        # Authenticate the run's actual PR base before classifying a different-base receipt as stale,
+        # so a current-base run carrying a conflicting receipt fails verification instead of being skipped.
+        if _matches_trusted_review_run(
+                forge, run, head, pr_number, base_ref, base_sha,
+                workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache):
+            target_base_sha = base_sha
+            effective_workflow_ref = workflow_ref
+        elif (stale_base_match and allow_stale_base
+                and _matches_trusted_review_run(
+                    forge, run, head, pr_number, base_ref, reviewed_base,
+                    workflow_ref=reviewed_base, workflow_match_cache=workflow_match_cache)):
+            if not is_trusted_ancestor(reviewed_base, base_sha):
+                saw_current_head_review = True
+                continue
+            target_base_sha = reviewed_base
+            effective_workflow_ref = reviewed_base
+        else:
             continue
         live_attempt = run.get("run_attempt")
         if not isinstance(live_attempt, int) or live_attempt < attempt_num:
@@ -400,8 +414,37 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 if best_failed is None or session_key > best_failed:
                     best_failed = session_key
                 continue
-            jobs = forge.api(f"actions/runs/{run_id}/jobs?per_page=100")["jobs"]
-            if len(jobs) >= 100:
+            jobs_payload = forge.api(
+                f"actions/runs/{run_id}/attempts/{attempt_num}/jobs?per_page=100"
+            )
+            jobs = jobs_payload.get("jobs") if isinstance(jobs_payload, dict) else None
+            # Re-read the run after fetching attempt-scoped jobs so a rerun starting mid-verification
+            # is treated as retryable pending instead of a terminal failure or mixed-attempt acceptance.
+            run_after = forge.api(f"actions/runs/{run_id}")
+            if not _matches_trusted_review_run(
+                    forge, run_after, head, pr_number, base_ref, target_base_sha,
+                    workflow_ref=effective_workflow_ref, workflow_match_cache=workflow_match_cache):
+                if best_failed is None or session_key > best_failed:
+                    best_failed = session_key
+                continue
+            live_attempt_after = run_after.get("run_attempt")
+            if not isinstance(live_attempt_after, int) or live_attempt_after < attempt_num:
+                if best_failed is None or session_key > best_failed:
+                    best_failed = session_key
+                continue
+            if live_attempt_after > attempt_num:
+                live_key = (run_id, live_attempt_after)
+                status_after = run_after.get("status")
+                conclusion_after = run_after.get("conclusion")
+                if ((status_after in PENDING_RUN_STATUSES and conclusion_after is None)
+                        or (status_after == "completed" and conclusion_after == "success")):
+                    if best_pending is None or live_key > best_pending:
+                        best_pending = live_key
+                else:
+                    if best_failed is None or live_key > best_failed:
+                        best_failed = live_key
+                continue
+            if not isinstance(jobs, list) or len(jobs) >= 100:
                 if best_failed is None or session_key > best_failed:
                     best_failed = session_key
                 continue
@@ -422,6 +465,38 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         else:
             if best_failed is None or session_key > best_failed:
                 best_failed = session_key
+    # Discover newer matching workflow runs that may be queued or running before the action
+    # publishes its active summary marker, failing closed if discovery exceeds its page bound.
+    runs_payload = forge.api(
+        f"actions/workflows/droid-review.yml/runs?head_sha={head}&event=pull_request&per_page=100"
+    )
+    workflow_runs = runs_payload.get("workflow_runs") if isinstance(runs_payload, dict) else None
+    total_runs = runs_payload.get("total_count") if isinstance(runs_payload, dict) else None
+    if (not isinstance(workflow_runs, list)
+            or len(workflow_runs) >= 100
+            or (isinstance(total_runs, int) and total_runs > len(workflow_runs))):
+        raise ValueError("review workflow run discovery exceeds its bound")
+    for listed_run in workflow_runs:
+        if not isinstance(listed_run, dict) or not isinstance(listed_run.get("id"), int):
+            continue
+        if not _matches_trusted_review_run(
+                forge, listed_run, head, pr_number, base_ref, base_sha,
+                workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache):
+            continue
+        listed_id = listed_run["id"]
+        listed_attempt = listed_run.get("run_attempt")
+        listed_session_attempt = listed_attempt if isinstance(listed_attempt, int) else 0
+        listed_key = (listed_id, listed_session_attempt)
+        listed_status = listed_run.get("status")
+        listed_conclusion = listed_run.get("conclusion")
+        if listed_status in PENDING_RUN_STATUSES and listed_conclusion is None:
+            if best_pending is None or listed_key > best_pending:
+                best_pending = listed_key
+        elif (listed_status == "completed"
+                and listed_conclusion not in ("success", "skipped", "neutral")):
+            saw_current_head_review = True
+            if best_failed is None or listed_key > best_failed:
+                best_failed = listed_key
     if (best_pending is not None
             and (best_completed is None or best_pending > best_completed[:2])
             and (best_failed is None or best_pending >= best_failed)):

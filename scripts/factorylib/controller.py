@@ -585,6 +585,7 @@ class Controller:
             from .delivery import Delivery
             delivery = Delivery(self, issue)
             while True:
+                evaluated_head = self.state["head"]
                 try:
                     self.quality().score(issue)
                     break
@@ -599,6 +600,8 @@ class Controller:
                         promote_pending_draft=True,
                         refresh_kind="active_change",
                     )
+                    if self.state["head"] != evaluated_head:
+                        continue
                     remote_before = self.git(
                         "ls-remote", "--heads", "origin", f"refs/heads/{self.state['branch']}"
                     ).split()
@@ -660,6 +663,7 @@ class Controller:
         nonterminal_error = "handoff revision must keep work-item status nonterminal"
         revised = False
         while True:
+            evaluated_head = self.state["head"]
             try:
                 self.quality().score(issue)
                 if revised:
@@ -677,6 +681,8 @@ class Controller:
                     promote_pending_draft=True,
                     refresh_kind="partial_handoff",
                 )
+                if self.state["head"] != evaluated_head:
+                    continue
                 change_dir = self.checkout / "openspec/changes" / self.state["slug"]
                 had_change = change_dir.exists()
                 if had_change:

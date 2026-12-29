@@ -314,9 +314,20 @@ for (const {
     viewerLogin: viewerLoginFn,
     trustedAuthor: trustedAuthorFn,
   });
+  const decodeFindingMarkerFn = (body) => {
+    const m = /^<!--\s*droid-finding:v1\s+(\{[\s\S]*?\})\s*-->$/m.exec(body);
+    if (!m) return null;
+    try {
+      const v = JSON.parse(m[1]);
+      return v && typeof v.id === "string" && ["P0", "P1", "P2"].includes(String(v.sev)) ? v : null;
+    } catch {
+      return null;
+    }
+  };
   const resolveThread = load("github/operations/review-lifecycle.ts", "resolveDroidThread", {
     fixedReplyBody: fixedReply,
     loadDroidThreadById: loadByIdFn,
+    decodeFindingMarker: decodeFindingMarkerFn,
   });
 
   let replies = 0;
@@ -387,7 +398,7 @@ for (const {
 
   // 7a. Snapshot already contains a human reply -> neither refresh, reply, nor resolve
   const humanThread = {
-    nodeId: "T_human", commentId: 10, resolved: false,
+    nodeId: "T_human", commentId: 10, findingId: "f-live", resolved: false,
     comments: [
       { id: 10, body: markerBody, byDroid: true },
       { id: 11, body: "Maintainer objection", byDroid: false },
@@ -403,7 +414,7 @@ for (const {
   assert.equal(resolves, 0, "auto-resolve must not call resolveReviewThread on a human-participated thread");
 
   // 7b. Empty snapshot fails closed
-  const emptyThread = { nodeId: "T_empty", commentId: 12, resolved: false, comments: [] };
+  const emptyThread = { nodeId: "T_empty", commentId: 12, findingId: "f-live", resolved: false, comments: [] };
   await resolveThread({
     octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
     thread: emptyThread, head, reply: true,
@@ -423,7 +434,7 @@ for (const {
     },
   });
   const raceBeforeThread = {
-    nodeId: "T_race_before", commentId: 20, resolved: false,
+    nodeId: "T_race_before", commentId: 20, findingId: "f-live", resolved: false,
     comments: [{ id: 20, body: markerBody, byDroid: true }],
   };
   await resolveThread({
@@ -443,7 +454,7 @@ for (const {
     },
   });
   const raceMidThread = {
-    nodeId: "T_race_mid_reply", commentId: 22, resolved: false,
+    nodeId: "T_race_mid_reply", commentId: 22, findingId: "f-live", resolved: false,
     comments: [{ id: 22, body: markerBody, byDroid: true }],
   };
   onReplyCreate = () => {
@@ -469,7 +480,7 @@ for (const {
     },
   });
   const retryThread = {
-    nodeId: "T_retry_reply", commentId: 24, resolved: false,
+    nodeId: "T_retry_reply", commentId: 24, findingId: "f-live", resolved: false,
     comments: [{ id: 24, body: markerBody, byDroid: true }],
   };
   let replyState = "needed";
@@ -506,7 +517,7 @@ for (const {
     },
   });
   const reject422Thread = {
-    nodeId: "T_reject_422", commentId: 240, resolved: false,
+    nodeId: "T_reject_422", commentId: 240, findingId: "f-live", resolved: false,
     comments: [{ id: 240, body: markerBody, byDroid: true }],
   };
   let reject422State = "needed";
@@ -533,7 +544,7 @@ for (const {
     },
   });
   const ambigUnconfirmed = {
-    nodeId: "T_ambig_unconfirmed", commentId: 241, resolved: false,
+    nodeId: "T_ambig_unconfirmed", commentId: 241, findingId: "f-live", resolved: false,
     comments: [{ id: 241, body: markerBody, byDroid: true }],
   };
   let ambigState = "needed";
@@ -581,7 +592,7 @@ for (const {
     },
   });
   const confirmedStale = {
-    nodeId: "T_confirmed_stale", commentId: 243, resolved: false,
+    nodeId: "T_confirmed_stale", commentId: 243, findingId: "f-live", resolved: false,
     comments: [{ id: 243, body: markerBody, byDroid: true }],
   };
   const repliesBeforeStale = replies;
@@ -602,7 +613,7 @@ for (const {
     },
   });
   const truncThread = {
-    nodeId: "T_trunc", commentId: 26, resolved: false,
+    nodeId: "T_trunc", commentId: 26, findingId: "f-live", resolved: false,
     comments: [{ id: 26, body: markerBody, byDroid: true }],
   };
   truncateCommentCursor = true;
@@ -639,8 +650,8 @@ for (const {
       pageInfo: { hasNextPage: false, endCursor: null },
     },
   });
-  const target1 = { nodeId: "T_target_1", commentId: 28, resolved: false, comments: [{ id: 28, body: markerBody, byDroid: true }] };
-  const target2 = { nodeId: "T_target_2", commentId: 29, resolved: false, comments: [{ id: 29, body: markerBody, byDroid: true }] };
+  const target1 = { nodeId: "T_target_1", commentId: 28, findingId: "f-live", resolved: false, comments: [{ id: 28, body: markerBody, byDroid: true }] };
+  const target2 = { nodeId: "T_target_2", commentId: 29, findingId: "f-live", resolved: false, comments: [{ id: 29, body: markerBody, byDroid: true }] };
   const byIdBeforeTargets = byIdReads;
   await resolveThread({ octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7, thread: target1, head, reply: true });
   await resolveThread({ octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7, thread: target2, head, reply: true });
@@ -648,6 +659,50 @@ for (const {
   assert.equal(target2.resolved, true, "second fixed target must resolve despite unrelated thread failure");
   assert.equal(prWideScans, 0, "resolveDroidThread must never perform PR-wide DroidReviewThreads scans");
   assert.equal(byIdReads - byIdBeforeTargets, 4, "each replied target performs exactly pre-reply and post-reply node reads");
+
+  // 7g2. Live root marker removal, substitution, or comment-ID mismatch blocks reply and resolution
+  const otherMarkerBody = `<!-- droid-finding:v1 {"id":"f-other","sev":"P1"} -->`;
+  for (const [label, liveNodes, postReplyMutate] of [
+    ["pre-reply root marker removed", [{ databaseId: 30, body: "Edited comment without marker", author: droidAuthor }], null],
+    ["pre-reply root marker substituted", [{ databaseId: 30, body: otherMarkerBody, author: droidAuthor }], null],
+    ["pre-reply root comment ID mismatch", [{ databaseId: 300, body: markerBody, author: droidAuthor }], null],
+    [
+      "post-reply root marker removed",
+      [{ databaseId: 30, body: markerBody, author: droidAuthor }],
+      (node) => { node.comments.nodes[0].body = "Marker stripped after reply"; },
+    ],
+    [
+      "post-reply root marker substituted",
+      [{ databaseId: 30, body: markerBody, author: droidAuthor }],
+      (node) => { node.comments.nodes[0].body = otherMarkerBody; },
+    ],
+  ]) {
+    const id = `T_root_${label.replace(/[^a-z0-9]+/g, "_")}`;
+    threadsById.set(id, {
+      id, isResolved: false,
+      comments: {
+        nodes: liveNodes.map((n) => ({ ...n })),
+        pageInfo: { hasNextPage: false, endCursor: null },
+      },
+    });
+    const t = {
+      nodeId: id, commentId: 30, findingId: "f-live", resolved: false,
+      comments: [{ id: 30, body: markerBody, byDroid: true }],
+    };
+    const repliesBefore = replies;
+    const resolvesBefore = resolves;
+    onReplyCreate = postReplyMutate ? () => postReplyMutate(threadsById.get(id)) : null;
+    await resolveThread({
+      octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
+      thread: t, head, reply: true,
+    });
+    onReplyCreate = null;
+    assert.equal(t.resolved, false, `${label}: must not resolve thread`);
+    assert.equal(resolves, resolvesBefore, `${label}: must not call resolveReviewThread`);
+    if (!postReplyMutate) {
+      assert.equal(replies, repliesBefore, `${label}: must not post fixed reply`);
+    }
+  }
 
   // 7h. Patched github-post-review.ts narrows fixedIn and persists fixedReplyState across runs
   const postReviewSource = readFileSync(`${root}/src/entrypoints/github-post-review.ts`, "utf8");
@@ -680,6 +735,30 @@ for (const {
         finding: { id: "f-pending", state: "resolved", fixedIn: head, pendingThreadAction: "resolve", fixedReplyState: "needed" },
       }],
       false,
+    ],
+    [
+      "resolved thread-backed finding with fixedIn and needed reply state",
+      [{
+        id: "f-reply", sev: "P2", state: "resolved", threadId: "T_1", commentId: 10,
+        finding: { id: "f-reply", state: "resolved", fixedIn: head, fixedReplyState: "needed" },
+      }],
+      false,
+    ],
+    [
+      "reopened thread-backed finding with abandoned needed reply state",
+      [{
+        id: "f-reopened", sev: "P2", state: "open", threadId: "T_1", commentId: 10,
+        finding: { id: "f-reopened", state: "open", fixedReplyState: "needed" },
+      }],
+      true,
+    ],
+    [
+      "reopened thread-backed finding with abandoned ambiguous reply state",
+      [{
+        id: "f-reopened-ambig", sev: "P2", state: "open", threadId: "T_1", commentId: 10,
+        finding: { id: "f-reopened-ambig", state: "open", fixedReplyState: "ambiguous" },
+      }],
+      true,
     ],
     [
       "resolved thread-backed finding with confirmed receipt and no pending action",

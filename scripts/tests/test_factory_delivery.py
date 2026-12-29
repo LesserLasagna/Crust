@@ -1,6 +1,7 @@
 """Protected two-PR delivery through the public controller entry point."""
 
 import base64
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -429,6 +430,8 @@ elif args[:2] == ['api','graphql']:
                 'reviewThreads':{'pageInfo':{'hasNextPage':False},'nodes':threads_out},
                 'latestOpinionatedReviews':{'pageInfo':{'hasNextPage':False},'nodes':reviews}},
             'ref':{'name':'main','branchProtectionRule':classic_rule}}}}
+elif args[0] == 'api' and '/actions/workflows/droid-review.yml/runs?' in args[1]:
+    value = {'total_count':0,'workflow_runs':state.get('workflow_runs', [])}
 elif args[0] == 'api' and '/jobs?' in args[1]:
     value = {'jobs':[{'status':'completed','conclusion':'success','steps':[
         {'name':name,'status':'completed','conclusion':
@@ -3195,6 +3198,8 @@ os.execv(real,[real,*args])
 
         class FakeForge:
             def api(self, endpoint):
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
                 raise AssertionError(f"skipped comment must not trigger Actions API lookup: {endpoint}")
 
             def file(self, path, ref="main"):
@@ -3257,15 +3262,21 @@ os.execv(real,[real,*args])
                         "run_attempt": 1,
                         "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
                     }
-                if endpoint == "actions/runs/777/jobs?per_page=100":
+                if endpoint == "actions/runs/777/attempts/1/jobs?per_page=100":
                     return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
                         {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
                         {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
                     ]}]}
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
                 raise AssertionError(f"unexpected endpoint: {endpoint}")
 
             def file(self, path, ref="main"):
                 return "same-workflow"
+
+            @contextlib.contextmanager
+            def bounded(self, _deadline):
+                yield
 
         # Part 1: completed_review_details distinguishes in-progress run as ReviewEvidencePending.
         with self.assertRaises(ReviewEvidencePending):
@@ -3345,15 +3356,21 @@ os.execv(real,[real,*args])
                                 "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
                                 "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
                             }
-                        if endpoint == "actions/runs/778/jobs?per_page=100":
+                        if endpoint == "actions/runs/778/attempts/1/jobs?per_page=100":
                             return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
                                 {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
                                 {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
                             ]}]}
+                        if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                            return {"total_count": 0, "workflow_runs": []}
                         raise AssertionError(f"unexpected endpoint: {endpoint}")
 
                     def file(self, path, ref="main"):
                         return "same-workflow"
+
+                    @contextlib.contextmanager
+                    def bounded(self, _deadline):
+                        yield
 
                 class StubBudget:
                     def remaining(self, _cap):
@@ -3412,6 +3429,8 @@ os.execv(real,[real,*args])
                         "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
                         "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
                     }
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
                 raise AssertionError(f"unexpected endpoint: {endpoint}")
 
             def file(self, path, ref="main"):
@@ -3460,15 +3479,21 @@ os.execv(real,[real,*args])
                         "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
                         "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
                     }
-                if endpoint == "actions/runs/780/jobs?per_page=100":
+                if endpoint == "actions/runs/780/attempts/1/jobs?per_page=100":
                     return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
                         {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
                         {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
                     ]}]}
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
                 raise AssertionError(f"unexpected endpoint: {endpoint}")
 
             def file(self, path, ref="main"):
                 return "same-workflow"
+
+            @contextlib.contextmanager
+            def bounded(self, _deadline):
+                yield
 
         class StubBudget:
             def remaining(self, _cap):
@@ -3537,11 +3562,13 @@ os.execv(real,[real,*args])
                                 "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
                                 "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
                             }
-                        if endpoint == "actions/runs/810/jobs?per_page=100":
+                        if endpoint == "actions/runs/810/attempts/1/jobs?per_page=100":
                             return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
                                 {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
                                 {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
                             ]}]}
+                        if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                            return {"total_count": 0, "workflow_runs": []}
                         raise AssertionError(f"unexpected endpoint: {endpoint}")
 
                     def file(self, path, ref="main"):
@@ -3606,6 +3633,8 @@ os.execv(real,[real,*args])
                         "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
                         "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
                     }
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
                 raise AssertionError(f"unexpected endpoint: {endpoint}")
 
             def file(self, path, ref="main"):
@@ -3680,11 +3709,13 @@ os.execv(real,[real,*args])
                         "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
                         "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
                     }
-                if endpoint == "actions/runs/830/jobs?per_page=100":
+                if endpoint == "actions/runs/830/attempts/1/jobs?per_page=100":
                     return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
                         {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
                         {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
                     ]}]}
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
                 raise AssertionError(f"unexpected endpoint: {endpoint}")
 
             def file(self, path, ref="main"):
@@ -3737,14 +3768,9 @@ os.execv(real,[real,*args])
         }
 
         class FakeForge:
-            def __init__(self, *, ancestor_status="ahead"):
-                self.ancestor_status = ancestor_status
-
             def api(self, endpoint):
                 if endpoint.startswith("issues/") and endpoint.endswith("/comments?per_page=100"):
                     return [stale_comment]
-                if endpoint == f"compare/{old_base}...{new_base}":
-                    return {"status": self.ancestor_status}
                 if endpoint == "actions/runs/840":
                     return {
                         "status": "completed", "conclusion": "success",
@@ -3752,11 +3778,13 @@ os.execv(real,[real,*args])
                         "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
                         "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": old_base}}],
                     }
-                if endpoint == "actions/runs/840/jobs?per_page=100":
+                if endpoint == "actions/runs/840/attempts/1/jobs?per_page=100":
                     return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
                         {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
                         {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
                     ]}]}
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
                 raise AssertionError(f"unexpected endpoint: {endpoint}")
 
             def file(self, path, ref="main"):
@@ -3767,9 +3795,26 @@ os.execv(real,[real,*args])
                     return "historical-base-workflow"
                 raise AssertionError(f"unexpected workflow ref: {ref}")
 
+        ancestor_ok = {"value": True}
+
         class StubController:
             forge = FakeForge()
+            git_binary = "git"
+            checkout = self.tree
             state = {"branch": "feat/issue-42-demo", "work_item": "WI-042", "slug": "demo"}
+
+            def clean_env(self):
+                return {}
+
+            def git(self, *args):
+                if args == ("fetch", "origin", "main"):
+                    return ""
+                raise AssertionError(f"unexpected git args: {args}")
+
+            def execute(self, cmd, **_kw):
+                if cmd[:3] == ["git", "merge-base", "--is-ancestor"]:
+                    return (0 if ancestor_ok["value"] else 1, "")
+                raise AssertionError(f"unexpected execute cmd: {cmd}")
 
         delivery = Delivery(StubController(), {"number": 42})
         delivery.prs = lambda _branch: [{"number": 42, "state": "OPEN"}]
@@ -3787,10 +3832,10 @@ os.execv(real,[real,*args])
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
             delivery.ensure_no_blocking_pr_review_state()
         # Non-ancestor reviewed base fails closed even when workflow matches.
-        StubController.forge = FakeForge(ancestor_status="diverged")
-        with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
+        ancestor_ok["value"] = False
+        with self.assertRaisesRegex(ValueError, "failed verification"):
             delivery.ensure_no_blocking_pr_review_state(allow_stale_base_bot_threads=True)
-        StubController.forge = FakeForge(ancestor_status="ahead")
+        ancestor_ok["value"] = True
         # Unknown/dismissed bot thread still fails closed even on stale-base adoption.
         delivery.read_pr_threads = lambda _num: (head, {"reviewDecision": "REVIEW_REQUIRED"}, [{"finding_id": "f-unknown"}], [])
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
@@ -3921,7 +3966,7 @@ os.execv(real,[real,*args])
                         "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
                         "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
                     }
-                if endpoint == "actions/runs/820/jobs?per_page=100":
+                if endpoint == "actions/runs/820/attempts/1/jobs?per_page=100":
                     return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
                         {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
                         {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
@@ -3933,6 +3978,8 @@ os.execv(real,[real,*args])
                         "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
                         "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
                     }
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
                 raise AssertionError(f"unexpected endpoint: {endpoint}")
 
             def file(self, path, ref="main"):
@@ -4073,6 +4120,8 @@ os.execv(real,[real,*args])
                         if endpoint.startswith("issues/") and endpoint.endswith("/comments?per_page=100"):
                             state_flag["after_comments"] = True
                             return []
+                        if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                            return {"total_count": 0, "workflow_runs": []}
                         raise AssertionError(f"unexpected endpoint: {endpoint}")
 
                 class StubController:
@@ -4141,7 +4190,13 @@ os.execv(real,[real,*args])
             def api(self, endpoint):
                 if endpoint.startswith("issues/") and endpoint.endswith("/comments?per_page=100"):
                     return []
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
                 raise AssertionError(endpoint)
+
+            @contextlib.contextmanager
+            def bounded(self, _deadline):
+                yield
 
         class StubController:
             forge = StubForge()
@@ -4218,7 +4273,7 @@ os.execv(real,[real,*args])
         )
         delivery.prepare_implementation = lambda adopting=False: events.append(f"prepare:{adopting}")
 
-        def fake_apply_refresh(branch, stale_base=None, kind=None):
+        def fake_apply_refresh(stale_base=None, kind=None):
             events.append(f"apply_refresh:{stale_base}")
             ctrl.state["head"] = refreshed_head
             return new_base
@@ -4320,7 +4375,7 @@ os.execv(real,[real,*args])
                         "path": ".github/workflows/droid-review.yml", "run_attempt": self.run820_attempt,
                         "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
                     }
-                if endpoint in ("actions/runs/820/jobs?per_page=100", "actions/runs/830/jobs?per_page=100"):
+                if endpoint in ("actions/runs/820/attempts/1/jobs?per_page=100", "actions/runs/830/attempts/1/jobs?per_page=100"):
                     return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
                         {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
                         {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
@@ -4339,6 +4394,8 @@ os.execv(real,[real,*args])
                         "path": ".github/workflows/droid-review.yml", "run_attempt": 2,
                         "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
                     }
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
                 raise AssertionError(f"unexpected endpoint: {endpoint}")
 
             def file(self, path, ref="main"):
@@ -4383,6 +4440,8 @@ os.execv(real,[real,*args])
             def api(self, endpoint):
                 if endpoint == "issues/42/comments?per_page=100":
                     return []
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
                 raise AssertionError(endpoint)
 
         class StubController:
@@ -4470,11 +4529,13 @@ os.execv(real,[real,*args])
                         "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
                         "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
                     }
-                if endpoint in ("actions/runs/910/jobs?per_page=100", "actions/runs/911/jobs?per_page=100"):
+                if endpoint in ("actions/runs/910/attempts/1/jobs?per_page=100", "actions/runs/911/attempts/1/jobs?per_page=100"):
                     return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
                         {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
                         {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
                     ]}]}
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
                 raise AssertionError(f"unexpected endpoint: {endpoint}")
 
             def file(self, path, ref="main"):
@@ -4531,18 +4592,20 @@ os.execv(real,[real,*args])
                         if endpoint == "issues/42/comments?per_page=100":
                             return [open_comment]
                         if endpoint == "actions/runs/920":
-                            run_lookups["count"] += 1
                             return {
                                 "status": "completed", "conclusion": "success",
                                 "event": "pull_request", "head_sha": head,
                                 "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
                                 "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
                             }
-                        if endpoint == "actions/runs/920/jobs?per_page=100":
+                        if endpoint == "actions/runs/920/attempts/1/jobs?per_page=100":
+                            run_lookups["count"] += 1
                             return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
                                 {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
                                 {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
                             ]}]}
+                        if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                            return {"total_count": 0, "workflow_runs": []}
                         raise AssertionError(f"unexpected endpoint: {endpoint}")
 
                     def file(self, path, ref="main"):
@@ -4647,7 +4710,7 @@ os.execv(real,[real,*args])
                                 "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
                                 "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
                             }
-                        if endpoint == "actions/runs/930/jobs?per_page=100":
+                        if endpoint == "actions/runs/930/attempts/1/jobs?per_page=100":
                             return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
                                 {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
                                 {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
@@ -4659,6 +4722,8 @@ os.execv(real,[real,*args])
                                 "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
                                 "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
                             }
+                        if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                            return {"total_count": 0, "workflow_runs": []}
                         raise AssertionError(f"unexpected endpoint: {endpoint}")
 
                     def file(self, path, ref="main"):
@@ -4754,11 +4819,13 @@ os.execv(real,[real,*args])
                         "path": ".github/workflows/other.yml", "run_attempt": 1,
                         "pull_requests": [{"number": 999, "base": {"ref": "main", "sha": base}}],
                     }
-                if endpoint == "actions/runs/940/jobs?per_page=100":
+                if endpoint == "actions/runs/940/attempts/1/jobs?per_page=100":
                     return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
                         {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
                         {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
                     ]}]}
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
                 raise AssertionError(f"unexpected endpoint: {endpoint}")
 
             def file(self, path, ref="main"):
@@ -4808,6 +4875,8 @@ os.execv(real,[real,*args])
                     def api(self, endpoint):
                         if endpoint == "issues/42/comments?per_page=100":
                             return []
+                        if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                            return {"total_count": 0, "workflow_runs": []}
                         raise AssertionError(endpoint)
 
                 class StubController:
@@ -4853,7 +4922,7 @@ os.execv(real,[real,*args])
                     "baseRefName": "main", "headRefOid": head, "baseRefOid": old_base,
                 }
 
-                def fake_apply_refresh(branch, stale_base=None, kind=None, *, checkpoint_stage=None):
+                def fake_apply_refresh(stale_base=None, kind=None, *, checkpoint_stage=None):
                     events.append(f"apply:{kind}:{stale_base}:{checkpoint_stage}")
                     ctrl.state["head"] = refreshed_head
                     return new_base
@@ -4926,15 +4995,21 @@ os.execv(real,[real,*args])
                         "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
                         "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": cur_base}}],
                     }
-                if endpoint == f"actions/runs/{cur_run}/jobs?per_page=100":
+                if endpoint == f"actions/runs/{cur_run}/attempts/1/jobs?per_page=100":
                     return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
                         {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
                         {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
                     ]}]}
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
                 raise AssertionError(endpoint)
 
             def file(self, path, ref="main"):
                 return "same-workflow"
+
+            @contextlib.contextmanager
+            def bounded(self, _deadline):
+                yield
 
         class StubBudget:
             def remaining(self, _cap):
@@ -4957,7 +5032,7 @@ os.execv(real,[real,*args])
         delivery = Delivery(ctrl, {"number": 42})
         refresh_bases = []
 
-        def fake_apply(branch, stale_base=None, kind=None):
+        def fake_apply(stale_base=None, kind=None):
             attempt["num"] += 1
             refresh_bases.append(stale_base)
             if attempt["num"] == 1:
@@ -5064,11 +5139,13 @@ os.execv(real,[real,*args])
                                 "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
                                 "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
                             }
-                        if endpoint == "actions/runs/980/jobs?per_page=100":
+                        if endpoint == "actions/runs/980/attempts/1/jobs?per_page=100":
                             return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
                                 {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
                                 {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
                             ]}]}
+                        if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                            return {"total_count": 0, "workflow_runs": []}
                         raise AssertionError(endpoint)
 
                     def file(self, path, ref="main"):
@@ -5108,6 +5185,449 @@ os.execv(real,[real,*args])
         with self.assertRaisesRegex(ValueError, "pinned expected base SHA"):
             minimal._await_review_evidence(42, head, promote=False, expected_base="not-a-sha")
 
+    def verifies_unpublished_runs_mismatched_base_receipts_and_mid_check_reruns(self):
+        from factorylib.forge import ReviewEvidenceMissing, ReviewEvidencePending, completed_review_details
+        head = "a" * 40
+        base = "b" * 40
+        other_base = "c" * 40
+        clean_state = json.dumps({
+            "head": head, "securityReviewedHead": head, "securityReviewedBase": base,
+            "findings": [],
+        })
+        mismatched_base_state = json.dumps({
+            "head": head, "securityReviewedHead": head, "securityReviewedBase": other_base,
+            "findings": [],
+        })
+        clean_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=990 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {clean_state} -->\n"
+                "Security review: no findings.\n"
+            ),
+        }
+        mismatched_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=991 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {mismatched_base_state} -->\n"
+                "Security review: no findings.\n"
+            ),
+        }
+
+        # 1. Unpublished queued/in_progress replacement workflow run overrides older clean summary.
+        class DiscoveryForge:
+            def __init__(self, listed_runs, total_count=None):
+                self.listed_runs = listed_runs
+                self.total_count = len(listed_runs) if total_count is None else total_count
+
+            def api(self, endpoint):
+                if endpoint == "actions/runs/990":
+                    return {
+                        "status": "completed", "conclusion": "success",
+                        "event": "pull_request", "head_sha": head,
+                        "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                        "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                    }
+                if endpoint == "actions/runs/990/attempts/1/jobs?per_page=100":
+                    return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
+                        {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
+                        {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
+                    ]}]}
+                if endpoint == f"actions/workflows/droid-review.yml/runs?head_sha={head}&event=pull_request&per_page=100":
+                    return {"total_count": self.total_count, "workflow_runs": self.listed_runs}
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            def file(self, path, ref="main"):
+                return "same-workflow"
+
+        unpublished_pending = {
+            "id": 995, "status": "queued", "conclusion": None,
+            "event": "pull_request", "head_sha": head,
+            "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+            "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+        }
+        with self.assertRaises(ReviewEvidencePending):
+            completed_review_details(
+                DiscoveryForge([unpublished_pending]), [clean_comment], head, 42, "main", base,
+                require_resolved=False,
+            )
+
+        unpublished_failed = dict(unpublished_pending, status="completed", conclusion="failure")
+        with self.assertRaisesRegex(ValueError, "failed verification") as fail_ctx:
+            completed_review_details(
+                DiscoveryForge([unpublished_failed]), [clean_comment], head, 42, "main", base,
+                require_resolved=False,
+            )
+        self.assertNotIsInstance(fail_ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        with self.assertRaisesRegex(ValueError, "exceeds its bound"):
+            completed_review_details(
+                DiscoveryForge([unpublished_pending], total_count=5), [clean_comment], head, 42, "main", base,
+                require_resolved=False,
+            )
+
+        # 2. Current-base run carrying a conflicting securityReviewedBase receipt fails verification.
+        class MismatchedReceiptForge:
+            def api(self, endpoint):
+                if endpoint == "actions/runs/991":
+                    return {
+                        "status": "completed", "conclusion": "success",
+                        "event": "pull_request", "head_sha": head,
+                        "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                        "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                    }
+                if endpoint == f"actions/workflows/droid-review.yml/runs?head_sha={head}&event=pull_request&per_page=100":
+                    return {"total_count": 0, "workflow_runs": []}
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            def file(self, path, ref="main"):
+                return "same-workflow"
+
+        for allow_stale in (False, True):
+            with self.subTest(allow_stale=allow_stale):
+                with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+                    completed_review_details(
+                        MismatchedReceiptForge(), [mismatched_comment], head, 42, "main", base,
+                        require_resolved=False, allow_stale_base=allow_stale,
+                        is_trusted_ancestor=(lambda _a, _b: True) if allow_stale else None,
+                    )
+                self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        # 3. Rerun starting between attempt-scoped jobs read and run re-read is classified cleanly.
+        for rerun_status, rerun_conclusion, expect_pending in (
+            ("in_progress", None, True),
+            ("completed", "failure", False),
+        ):
+            with self.subTest(rerun_status=rerun_status, rerun_conclusion=rerun_conclusion):
+                reads = {"run": 0}
+
+                class RerunRaceForge:
+                    def api(self, endpoint):
+                        if endpoint == "actions/runs/990":
+                            reads["run"] += 1
+                            if reads["run"] == 1:
+                                return {
+                                    "status": "completed", "conclusion": "success",
+                                    "event": "pull_request", "head_sha": head,
+                                    "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                                    "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                                }
+                            return {
+                                "status": rerun_status, "conclusion": rerun_conclusion,
+                                "event": "pull_request", "head_sha": head,
+                                "path": ".github/workflows/droid-review.yml", "run_attempt": 2,
+                                "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                            }
+                        if endpoint == "actions/runs/990/attempts/1/jobs?per_page=100":
+                            return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
+                                {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
+                                {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
+                            ]}]}
+                        if endpoint == f"actions/workflows/droid-review.yml/runs?head_sha={head}&event=pull_request&per_page=100":
+                            return {"total_count": 0, "workflow_runs": []}
+                        raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+                    def file(self, path, ref="main"):
+                        return "same-workflow"
+
+                if expect_pending:
+                    with self.assertRaises(ReviewEvidencePending):
+                        completed_review_details(
+                            RerunRaceForge(), [clean_comment], head, 42, "main", base,
+                            require_resolved=False,
+                        )
+                else:
+                    with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+                        completed_review_details(
+                            RerunRaceForge(), [clean_comment], head, 42, "main", base,
+                            require_resolved=False,
+                        )
+                    self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+    def enforces_final_prepush_fallback_veto_and_propagates_stale_base_errors(self):
+        from factorylib.delivery import Delivery
+        head = "a" * 40
+        other_head = "d" * 40
+        base = "b" * 40
+        old_base = "c" * 40
+
+        # 1. Late veto arriving during the second completed_review_details lookup in the
+        # pre-push fallback branch is caught by the final live PR refresh.
+        for veto, expected_err in (
+            ("human-thread", "review threads are unresolved"),
+            ("changes-requested", "PR has requested changes"),
+            ("new-bot-thread", "review threads are unresolved"),
+            ("head-drift", "PR target, head, or draft state changed"),
+        ):
+            with self.subTest(veto=veto):
+                comment_reads = {"count": 0}
+
+                class FallbackVetoForge:
+                    def api(self, endpoint):
+                        if endpoint == "issues/42/comments?per_page=100":
+                            comment_reads["count"] += 1
+                            return []
+                        if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                            return {"total_count": 0, "workflow_runs": []}
+                        raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+                class StubController:
+                    forge = FallbackVetoForge()
+                    state = {"branch": "feat/issue-42-demo", "work_item": "WI-042", "slug": "demo"}
+
+                delivery = Delivery(StubController(), {"number": 42})
+                delivery.prs = lambda _b: [{"number": 42, "state": "OPEN"}]
+
+                def read_threads(_num):
+                    if comment_reads["count"] >= 2:
+                        if veto == "human-thread":
+                            return (head, {"reviewDecision": "REVIEW_REQUIRED"}, [{"finding_id": "f-1"}], [{"id": "PRRT_late"}])
+                        if veto == "changes-requested":
+                            return (head, {"reviewDecision": "CHANGES_REQUESTED"}, [{"finding_id": "f-1"}], [])
+                        if veto == "new-bot-thread":
+                            return (head, {"reviewDecision": "REVIEW_REQUIRED"}, [{"finding_id": "f-1"}, {"finding_id": "f-new"}], [])
+                    return (head, {"reviewDecision": "REVIEW_REQUIRED"}, [{"finding_id": "f-1"}], [])
+
+                def view_pr(num):
+                    return {
+                        "number": num, "state": "OPEN", "isDraft": False, "baseRefName": "main",
+                        "headRefOid": other_head if (comment_reads["count"] >= 2 and veto == "head-drift") else head,
+                        "baseRefOid": base,
+                    }
+
+                delivery.read_pr_threads = read_threads
+                delivery.view = view_pr
+                with self.assertRaisesRegex(ValueError, expected_err):
+                    delivery.ensure_no_blocking_pr_review_state(
+                        expected_head=head,
+                        pre_push_verified_bot_ids=frozenset({"f-1"}),
+                    )
+                self.assertEqual(comment_reads["count"], 2)
+
+        # 2. Terminal verification / Actions errors during stale-base fallback are never masked.
+        stale_broken_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=996 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {json.dumps({'head': head, 'securityReviewedHead': head, 'securityReviewedBase': old_base, 'findings': [{'id': 'f-bad', 'sev': 'P99', 'state': 'open'}]})} -->\n"
+                "Security review: 1 finding.\n"
+            ),
+        }
+        for mode, expected_msg in (
+            ("terminal-verification", "failed verification"),
+            ("actions-error", "Actions API 500 error"),
+        ):
+            with self.subTest(mode=mode):
+                run_calls = {"count": 0}
+
+                class StaleErrorForge:
+                    def api(self, endpoint):
+                        if endpoint == "issues/42/comments?per_page=100":
+                            return [stale_broken_comment]
+                        if endpoint == "actions/runs/996":
+                            run_calls["count"] += 1
+                            if mode == "actions-error" and run_calls["count"] >= 2:
+                                raise ValueError("Actions API 500 error")
+                            return {
+                                "status": "completed", "conclusion": "success",
+                                "event": "pull_request", "head_sha": head,
+                                "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                                "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": old_base}}],
+                            }
+                        if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                            return {"total_count": 0, "workflow_runs": []}
+                        raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+                    def file(self, path, ref="main"):
+                        return "same-workflow"
+
+                class StaleController:
+                    forge = StaleErrorForge()
+                    git_binary = "git"
+                    checkout = self.tree
+                    state = {"branch": "feat/issue-42-demo", "work_item": "WI-042", "slug": "demo"}
+
+                    def clean_env(self):
+                        return {}
+
+                    def git(self, *args):
+                        return ""
+
+                    def execute(self, cmd, **_kw):
+                        return (0, "")
+
+                delivery = Delivery(StaleController(), {"number": 42})
+                delivery.prs = lambda _b: [{"number": 42, "state": "OPEN"}]
+                delivery.read_pr_threads = lambda _n: (
+                    head, {"reviewDecision": "REVIEW_REQUIRED"}, [{"finding_id": "f-bad"}], [],
+                )
+                delivery.view = lambda num: {
+                    "number": num, "state": "OPEN", "isDraft": False, "baseRefName": "main",
+                    "headRefOid": head, "baseRefOid": base,
+                }
+                with self.assertRaisesRegex(ValueError, expected_msg):
+                    delivery.ensure_no_blocking_pr_review_state(allow_stale_base_bot_threads=True)
+
+    def preserves_draft_promotion_and_rescores_after_main_refresh_without_revision(self):
+        from factorylib.delivery import Delivery, RevisionNeeded, StaleBaseDuringReviewWait
+        old_base = "b" * 40
+        new_base = "c" * 40
+        head_1 = "a" * 40
+        head_2 = "d" * 40
+
+        # 1. When main moves BEFORE pr ready, StaleBaseDuringReviewWait carries promoted=False,
+        # pr ready is not called prematurely, and refresh_stale_base_pr re-verifies draft state
+        # before promoting the refreshed PR.
+        events = []
+        pr_state = {"isDraft": True, "head": head_1, "base": old_base}
+
+        class StubQuality:
+            def __init__(self):
+                self.score_heads = []
+
+            def gate(self):
+                events.append(f"gate:{ctrl.state['head']}")
+
+            def score(self, _issue):
+                self.score_heads.append(ctrl.state["head"])
+                events.append(f"score:{ctrl.state['head']}")
+                if ctrl.state["head"] == head_1:
+                    raise RevisionNeeded(["stale-head finding"])
+
+            def handoff(self):
+                events.append("handoff")
+
+        class StubForge:
+            def api(self, endpoint):
+                if endpoint == "issues/42/comments?per_page=100":
+                    return []
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
+                raise AssertionError(endpoint)
+
+            @contextlib.contextmanager
+            def bounded(self, _deadline):
+                yield
+
+        quality = StubQuality()
+        worker_calls = []
+
+        class StubController:
+            forge = StubForge()
+            git_binary = "git"
+            checkout = self.tree
+            policy = {"external_wait_seconds": 5, "main_refresh_attempts": 2, "revision_attempts": 2}
+            state = {
+                "stage": "handoff",
+                "branch": "feat/issue-42-demo",
+                "work_item": "WI-042",
+                "slug": "demo",
+                "head": head_1,
+                "attempts": {"revision": 0, "main_refresh": 0},
+                "evidence": [],
+            }
+
+            def clean_env(self):
+                return {}
+
+            def git(self, *args):
+                if args and args[0] == "ls-remote":
+                    return f"{new_base}\trefs/heads/main"
+                return ""
+
+            def execute(self, cmd, **_kw):
+                return (0, "")
+
+            def quality(self):
+                return quality
+
+            def save(self):
+                pass
+
+            def publish(self):
+                events.append("publish")
+
+            def consume_revision_attempt(self, *, reason=None):
+                self.state["attempts"]["revision"] += 1
+                events.append(f"consume:{reason}")
+
+            def worker(self, *args, **kwargs):
+                worker_calls.append((args, kwargs))
+                raise AssertionError("stale-head scorer revision must not launch worker after main refresh")
+
+        ctrl = StubController()
+        delivery = Delivery(ctrl, {"number": 42})
+        delivery.prs = lambda _b: [{"number": 42, "state": "OPEN", "isDraft": pr_state["isDraft"]}]
+        delivery.read_pr_threads = lambda _n: (
+            pr_state["head"], {"reviewDecision": "REVIEW_REQUIRED"}, [{"finding_id": "f-1"}], [],
+        )
+        delivery.view = lambda num: {
+            "number": num, "state": "OPEN", "isDraft": pr_state["isDraft"], "baseRefName": "main",
+            "headRefOid": pr_state["head"], "baseRefOid": pr_state["base"],
+        }
+
+        def fake_apply_refresh(stale_base=None, kind=None, *, checkpoint_stage=None):
+            events.append(f"refresh:{stale_base}")
+            ctrl.state["head"] = head_2
+            pr_state["head"] = head_2
+            pr_state["base"] = new_base
+            return new_base
+
+        delivery._apply_main_refresh = fake_apply_refresh
+        delivery.push = lambda branch, kind=None, *, checkpoint_stage=None: events.append(
+            f"push:{ctrl.state['head']}"
+        )
+        real_await = delivery._await_review_evidence
+
+        def spy_await(pr_num, expected_head, *, promote, expected_base):
+            events.append(f"await:promote={promote}:head={expected_head}:base={expected_base}")
+            if expected_base == old_base:
+                # Exercise real pre-promotion remote_main() check -> StaleBaseDuringReviewWait(promoted=False).
+                return real_await(pr_num, expected_head, promote=promote, expected_base=expected_base)
+            if promote:
+                pr_state["isDraft"] = False
+            return frozenset({"f-1"})
+
+        delivery._await_review_evidence = spy_await
+        delivery.forge = lambda *args: events.append(f"forge:{args}")
+
+        changed = delivery.quality(branch="feat/issue-42-demo", kind="implementation")
+        self.assertTrue(changed)
+        self.assertEqual(worker_calls, [])
+        self.assertEqual(ctrl.state["attempts"]["revision"], 0)
+        self.assertFalse(pr_state["isDraft"])
+        self.assertEqual(quality.score_heads, [head_1, head_2])
+        self.assertEqual(events, [
+            f"gate:{head_1}",
+            f"score:{head_1}",
+            f"await:promote=True:head={head_1}:base={old_base}",
+            f"refresh:{old_base}",
+            f"gate:{head_2}",
+            f"push:{head_2}",
+            f"await:promote=True:head={head_2}:base={new_base}",
+            f"gate:{head_2}",
+            f"score:{head_2}",
+            "publish",
+            "handoff",
+        ])
+
+        # 2. If a human veto arrives before promotion in refresh_stale_base_pr(promote=True),
+        # fail closed without promoting the draft.
+        pr_state.update({"isDraft": True, "head": head_1, "base": old_base})
+        ctrl.state["head"] = head_1
+        promote_calls = []
+        delivery._await_review_evidence = lambda *_a, **_kw: promote_calls.append("promoted")
+        delivery.read_pr_threads = lambda _n: (
+            pr_state["head"], {"reviewDecision": "CHANGES_REQUESTED"}, [{"finding_id": "f-1"}], [],
+        )
+        with self.assertRaisesRegex(ValueError, "PR has requested changes"):
+            delivery.refresh_stale_base_pr("feat/issue-42-demo", 42, old_base, promote=True)
+        self.assertEqual(promote_calls, [])
+        self.assertTrue(pr_state["isDraft"])
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(FactoryDeliveryTests(name) for name in
@@ -5225,4 +5745,7 @@ def load_tests(loader, tests, pattern):
                               "authenticates_incomplete_completions_and_preserves_session_precedence",
                               "recovers_promoted_draft_after_main_movement_in_scorer_and_partial_handoff",
                               "preserves_stale_base_retry_signal_when_main_advances_during_final_review_read",
-                              "propagates_terminal_review_verification_and_actions_errors_through_revision_and_wait"))
+                              "propagates_terminal_review_verification_and_actions_errors_through_revision_and_wait",
+                              "verifies_unpublished_runs_mismatched_base_receipts_and_mid_check_reruns",
+                              "enforces_final_prepush_fallback_veto_and_propagates_stale_base_errors",
+                              "preserves_draft_promotion_and_rescores_after_main_refresh_without_revision"))
