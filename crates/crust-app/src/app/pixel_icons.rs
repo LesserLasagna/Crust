@@ -1,6 +1,6 @@
 //! Pure-Rust pixel-art bitmap icons rendered on `egui::Painter` pixel grids.
 
-use crust_core::Tool;
+use crust_core::{BrushTip, Tool};
 use eframe::egui;
 
 use crate::theme;
@@ -215,6 +215,103 @@ pub(super) const fn brush_dot_bitmap(preset: u16) -> [&'static str; 10] {
         16 => BRUSH_DOT_16,
         32 => BRUSH_DOT_32,
         _ => BRUSH_DOT_1,
+    }
+}
+
+const BRUSH_TIP_ROUND: [&str; 10] = [
+    "...####...",
+    "..######..",
+    ".########.",
+    "##########",
+    "##########",
+    "##########",
+    "##########",
+    ".########.",
+    "..######..",
+    "...####...",
+];
+const BRUSH_TIP_SQUARE: [&str; 10] = [
+    "..........",
+    ".########.",
+    ".########.",
+    ".########.",
+    ".########.",
+    ".########.",
+    ".########.",
+    ".########.",
+    ".########.",
+    "..........",
+];
+const BRUSH_TIP_PIXEL_1PX: [&str; 10] = [
+    "....##....",
+    "....##....",
+    "..........",
+    "..........",
+    "##..##..##",
+    "##..##..##",
+    "..........",
+    "..........",
+    "....##....",
+    "....##....",
+];
+const BRUSH_TIP_DIAMOND: [&str; 10] = [
+    "....##....",
+    "...####...",
+    "..######..",
+    ".########.",
+    "##########",
+    "##########",
+    ".########.",
+    "..######..",
+    "...####...",
+    "....##....",
+];
+const BRUSH_TIP_DITHER: [&str; 10] = [
+    "...#.#....",
+    "..#.#.#...",
+    ".#.#.#.#..",
+    "#.#.#.#.#.",
+    ".#.#.#.#.#",
+    "#.#.#.#.#.",
+    ".#.#.#.#.#",
+    ".#.#.#.#..",
+    "..#.#.#...",
+    "...#.#....",
+];
+
+/// Returns a 10x10 pixel bitmap (`'#'` = pixel on, `'.'` = off) for each [`BrushTip`].
+#[must_use]
+pub(super) const fn brush_tip_bitmap(tip: BrushTip) -> [&'static str; 10] {
+    match tip {
+        BrushTip::Round => BRUSH_TIP_ROUND,
+        BrushTip::Square => BRUSH_TIP_SQUARE,
+        BrushTip::Pixel1px => BRUSH_TIP_PIXEL_1PX,
+        BrushTip::Diamond => BRUSH_TIP_DIAMOND,
+        BrushTip::Dither => BRUSH_TIP_DITHER,
+    }
+}
+
+/// Returns the short 3-character display code for `tip` (`"RND"`, `"SQR"`, `"1PX"`, `"DMD"`, `"DTH"`).
+#[must_use]
+pub(super) const fn brush_tip_code(tip: BrushTip) -> &'static str {
+    match tip {
+        BrushTip::Round => "RND",
+        BrushTip::Square => "SQR",
+        BrushTip::Pixel1px => "1PX",
+        BrushTip::Diamond => "DMD",
+        BrushTip::Dither => "DTH",
+    }
+}
+
+/// Returns the human-readable name for `tip` (`"Round"`, `"Square"`, `"Pixel 1px"`, `"Diamond"`, `"Dither"`).
+#[must_use]
+pub(super) const fn brush_tip_label(tip: BrushTip) -> &'static str {
+    match tip {
+        BrushTip::Round => "Round",
+        BrushTip::Square => "Square",
+        BrushTip::Pixel1px => "Pixel 1px",
+        BrushTip::Diamond => "Diamond",
+        BrushTip::Dither => "Dither",
     }
 }
 
@@ -480,12 +577,12 @@ pub(super) fn paint_brand_mark(painter: &egui::Painter, bounds: egui::Rect) {
 mod tests {
     use std::collections::HashSet;
 
-    use crust_core::Tool;
+    use crust_core::{BrushTip, Tool};
     use eframe::egui;
 
     use super::{
-        ActionGlyph, action_bitmap, brush_dot_bitmap, paint_bitmap, paint_bitmap_with,
-        paint_brand_mark, tool_bitmap,
+        ActionGlyph, action_bitmap, brush_dot_bitmap, brush_tip_bitmap, brush_tip_code,
+        brush_tip_label, paint_bitmap, paint_bitmap_with, paint_brand_mark, tool_bitmap,
     };
     use crate::state::{BRUSH_PRESETS, tool_hotkey, tool_order};
 
@@ -519,6 +616,26 @@ mod tests {
         ActionGlyph::ShapeOutline,
         ActionGlyph::ShapeFilled,
     ];
+
+    #[test]
+    fn brush_tip_bitmaps_codes_and_labels_are_distinct_and_uniform() {
+        let mut seen_maps = HashSet::new();
+        let mut seen_codes = HashSet::new();
+        let mut seen_labels = HashSet::new();
+        for tip in BrushTip::ALL {
+            let map = brush_tip_bitmap(tip);
+            assert!(seen_maps.insert(map), "duplicate bitmap for {tip:?}");
+            assert!(seen_codes.insert(brush_tip_code(tip)));
+            assert!(seen_labels.insert(brush_tip_label(tip)));
+            let mut active = 0_usize;
+            for row in map {
+                assert_eq!(row.len(), 10);
+                assert!(row.bytes().all(|b| matches!(b, b'#' | b'.')));
+                active += row.bytes().filter(|&b| b == b'#').count();
+            }
+            assert!(active >= 10, "tip {tip:?} bitmap too sparse");
+        }
+    }
 
     #[test]
     fn brush_dot_bitmaps_are_distinct_symmetric_and_monotonic() {

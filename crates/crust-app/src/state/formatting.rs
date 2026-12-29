@@ -2,9 +2,19 @@
 
 use std::borrow::Cow;
 
-use crust_core::Tool;
+use crust_core::{BrushTip, Tool};
 
 use super::{PaintAppState, tool_label};
+
+const fn tip_code(tip: BrushTip) -> &'static str {
+    match tip {
+        BrushTip::Round => "RND",
+        BrushTip::Square => "SQR",
+        BrushTip::Pixel1px => "1PX",
+        BrushTip::Diamond => "DMD",
+        BrushTip::Dither => "DTH",
+    }
+}
 
 /// Returns the canonical status badge word for document cleanliness (`"modified"` or `"clean"`).
 #[must_use]
@@ -46,10 +56,23 @@ impl PaintAppState {
         let word = dirty_status_word(dirty);
         let state_glyph = if dirty { "◆" } else { "✔" };
         let state_label = format!("{state_glyph} {word}");
-        let size_px = if self.tool == Tool::Text {
-            self.font_size
+        let tool_summary = if self.tool == Tool::Text {
+            format!("{} ({} px)", tool_label(self.tool), self.font_size)
+        } else if matches!(self.tool, Tool::Pencil | Tool::Eraser)
+            && self.style.tip != BrushTip::Round
+        {
+            format!(
+                "{} ({} px · {})",
+                tool_label(self.tool),
+                self.style.effective_stamp_size(),
+                tip_code(self.style.tip),
+            )
         } else {
-            u32::from(self.style.effective_size())
+            format!(
+                "{} ({} px)",
+                tool_label(self.tool),
+                u32::from(self.style.effective_size()),
+            )
         };
         let dims = self.resize_drag.map_or_else(
             || format!("{}x{}", self.canvas.width(), self.canvas.height()),
@@ -64,8 +87,7 @@ impl PaintAppState {
             },
         );
         format!(
-            "{coords} · {dims} · {} ({size_px} px) · {} · {path_label} · {state_label}",
-            tool_label(self.tool),
+            "{coords} · {dims} · {tool_summary} · {} · {path_label} · {state_label}",
             self.zoom_percent_label(),
         )
     }

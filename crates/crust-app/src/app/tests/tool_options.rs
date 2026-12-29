@@ -1,4 +1,4 @@
-use crust_core::{Canvas, Color, Point, SelectionRect, Tool};
+use crust_core::{BrushTip, Canvas, Color, Point, SelectionRect, StrokeStyle, Tool};
 use eframe::egui;
 
 use super::super::chrome::{SIDEBAR_WIDTH, SLIM_RAIL_WIDTH};
@@ -227,30 +227,41 @@ fn select_grid_enables_cut_and_crop_with_selection_and_dispatches_actions() {
 
 #[test]
 fn brush_stamp_preview_matches_canvas_mask_and_reuses_checker_texture() {
-    // 1. Exact pixel-for-pixel mask parity with Canvas::draw_brush_stamp.
+    // 1. Exact pixel-for-pixel mask parity with Canvas::draw_brush_stamp_styled across all 5 tips.
     let side = 75_u32;
     let center = Point::new(37, 37);
-    for size in [1_u16, 2, 4, 8, 16, 32, 64] {
-        let mut canvas = Canvas::new(side, side, Color::WHITE).expect("test canvas");
-        canvas.draw_brush_stamp(center, Color::BLACK, size);
-        let mut expected = std::collections::BTreeSet::new();
-        for y in 0..i32::try_from(side).expect("side fits in i32") {
-            for x in 0..i32::try_from(side).expect("side fits in i32") {
-                if canvas.get_pixel(x, y) == Some(Color::BLACK) {
-                    expected.insert((
-                        i64::from(x) - i64::from(center.x),
-                        i64::from(y) - i64::from(center.y),
-                    ));
+    for tip in BrushTip::ALL {
+        for size in [1_u16, 2, 3, 4, 5, 8, 9, 16, 32, 64] {
+            let style = StrokeStyle::new(size, false).with_tip(tip);
+            let mut canvas = Canvas::new(side, side, Color::WHITE).expect("test canvas");
+            canvas.draw_brush_stamp_styled(center, Color::BLACK, style);
+            let mut expected = std::collections::BTreeSet::new();
+            for y in 0..i32::try_from(side).expect("side fits in i32") {
+                for x in 0..i32::try_from(side).expect("side fits in i32") {
+                    if canvas.get_pixel(x, y) == Some(Color::BLACK) {
+                        expected.insert((
+                            i64::from(x) - i64::from(center.x),
+                            i64::from(y) - i64::from(center.y),
+                        ));
+                    }
                 }
             }
-        }
-        let mut actual = std::collections::BTreeSet::new();
-        for (dy, dx_start, dx_end) in brush_stamp_runs(size) {
-            for dx in dx_start..=dx_end {
-                actual.insert((dx, dy));
+            let mut actual = std::collections::BTreeSet::new();
+            for (dy, dx_start, dx_end) in brush_stamp_runs(size, tip) {
+                for dx in dx_start..=dx_end {
+                    let wx = i64::from(center.x) + dx;
+                    let wy = i64::from(center.y) + dy;
+                    // `brush_stamp_runs` uses origin (0, 0), and `center = (37, 37)` has even
+                    // parity `((37 ^ 37) & 1) == 0`, so world-aligned `Dither` matches identically.
+                    assert_eq!((wx ^ wy) & 1, (dx ^ dy) & 1);
+                    actual.insert((dx, dy));
+                }
             }
+            assert_eq!(
+                actual, expected,
+                "stamp mask mismatch for tip {tip:?} size {size}"
+            );
         }
-        assert_eq!(actual, expected, "stamp mask mismatch for size {size}");
     }
 
     // 2. Preview uses shared checker texture, preserves 1px/2px active color, and omits 8px corners.
@@ -757,4 +768,119 @@ fn saved_slim_rail_layout_loads_on_startup() {
         WorkspaceLayout::SlimRailTopStrip
     );
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn pixel_1px_preserves_size_and_status_bar_formats_non_round_tips() {
+    let ctx = egui::Context::default();
+    let mut app = new_isolated_app(&ctx, WorkspaceLayout::ContextualSidebar);
+    app.state.tool = Tool::Pencil;
+    app.state.set_brush_size(9);
+    assert!(app.state.status_bar_summary().contains("Pencil (9 px)"));
+
+    app.state.set_brush_tip(BrushTip::Pixel1px);
+    assert_eq!(app.state.style.size, 9);
+    assert_eq!(app.state.style.effective_stamp_size(), 1);
+    assert!(
+        app.state
+            .status_bar_summary()
+            .contains("Pencil (1 px · 1PX)")
+    );
+
+    app.state.set_brush_tip(BrushTip::Square);
+    assert_eq!(app.state.style.size, 9);
+    assert!(
+        app.state
+            .status_bar_summary()
+            .contains("Pencil (9 px · SQR)")
+    );
+
+    app.state.set_brush_tip(BrushTip::Round);
+    assert!(app.state.status_bar_summary().contains("Pencil (9 px)"));
+
+    // Shape tools omit freehand tip code even when a non-round tip is stored.
+    app.state.set_brush_tip(BrushTip::Dither);
+    app.state.tool = Tool::Rect;
+    assert!(app.state.status_bar_summary().contains("Rect (9 px)"));
+}
+
+#[test]
+fn slim_rail_brush_tip_cards_switch_tip_paint_stroke_and_show_focus_ring() {
+    use crate::state::PointerButton;
+
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+    let mut app = new_isolated_app(&ctx, WorkspaceLayout::SlimRailTopStrip);
+    app.state.tool = Tool::Pencil;
+    app.state.set_brush_size(5);
+    app.state.preferences.large_targets = true;
+    app.state.preferences.readable_sans_font = true;
+    app.state.preferences.strong_focus_and_reduced_flash = true;
+
+    let (_, tree) = run_frame(&ctx, &mut app, screen, 1.0, vec![]);
+    let tree = tree.expect("accesskit tree");
+    let (_, dmd_rect, _) = find_a11y_node(&tree, "Diamond brush tip").expect("diamond card");
+    assert!(
+        dmd_rect.width() >= 28.0 && dmd_rect.height() >= 28.0,
+        "diamond card below 28x28 pt: {dmd_rect:?}"
+    );
+    let _ = run_frame(&ctx, &mut app, screen, 1.0, click_at(dmd_rect.center()));
+    assert_eq!(app.state.brush_tip(), BrushTip::Diamond);
+
+    // Tab forward until keyboard focus lands on the Diamond card and verify 2pt outer focus ring.
+    let palette = theme::active_palette(&ctx);
+    let mut saw_focus_ring = false;
+    for _ in 0..80 {
+        let (focus_shapes, _) = run_frame(&ctx, &mut app, screen, 1.0, key_tap(egui::Key::Tab));
+        if focus_shapes.iter().any(|c| {
+            matches!(
+                &c.shape,
+                egui::Shape::Rect(r)
+                    if r.stroke_kind == egui::StrokeKind::Outside
+                        && r.stroke.color == palette.spark
+                        && (r.stroke.width - theme::FOCUS_RING_WIDTH).abs() < f32::EPSILON
+                        && (r.rect.min - dmd_rect.min).length() < 0.5
+                        && (r.rect.max - dmd_rect.max).length() < 0.5
+            )
+        }) {
+            saw_focus_ring = true;
+            break;
+        }
+    }
+    assert!(
+        saw_focus_ring,
+        "expected 2pt focus ring on focused tip card"
+    );
+
+    // Painting with Diamond renders exact Diamond stamp pixels.
+    let canvas = Canvas::new(24, 24, Color::WHITE).expect("test canvas");
+    let mut expected = canvas.clone();
+    expected.draw_brush_stamp_styled(
+        Point::new(12, 12),
+        Color::BLACK,
+        StrokeStyle::new(5, false).with_tip(BrushTip::Diamond),
+    );
+    app.state.canvas = canvas;
+    app.state
+        .begin_stroke(Point::new(12, 12), PointerButton::Primary);
+    app.state.end_stroke();
+    assert_eq!(app.state.canvas.as_rgba(), expected.as_rgba());
+
+    // Shape tool outline stays circular even with Square active.
+    app.state.set_brush_tip(BrushTip::Square);
+    app.state.tool = Tool::Rect;
+    let mut shape_expected = Canvas::new(24, 24, Color::WHITE).expect("shape canvas");
+    shape_expected.draw_rect(
+        Point::new(4, 4),
+        Point::new(19, 19),
+        Color::BLACK,
+        StrokeStyle::new(5, false),
+    );
+    app.state.canvas = Canvas::new(24, 24, Color::WHITE).expect("shape canvas");
+    app.state
+        .begin_stroke(Point::new(4, 4), PointerButton::Primary);
+    app.state.continue_stroke(Point::new(19, 19));
+    app.state.end_stroke();
+    assert_eq!(app.state.canvas.as_rgba(), shape_expected.as_rgba());
 }
