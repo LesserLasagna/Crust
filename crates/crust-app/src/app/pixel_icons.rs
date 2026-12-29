@@ -1,7 +1,7 @@
 //! Pure-Rust pixel-art bitmap icons rendered on `egui::Painter` pixel grids.
 
 use crust_core::{BrushTip, Tool};
-use eframe::egui;
+use eframe::egui::{self, emath::GuiRounding as _};
 
 use crate::theme;
 
@@ -517,11 +517,6 @@ pub(super) fn effective_pixels_per_point(painter: &egui::Painter) -> f32 {
     if raw_ppp > 0.0 { raw_ppp } else { 1.0 }
 }
 
-/// Snaps a logical coordinate to the nearest physical device pixel boundary for `ppp`.
-pub(super) fn snap_to_pixel(val: f32, ppp: f32) -> f32 {
-    (val * ppp).round() / ppp
-}
-
 /// Returns `(ppp, cell)` where `cell` is `cell_points` rounded to at least 1 physical pixel.
 fn physical_cell_metrics(painter: &egui::Painter, cell_points: f32) -> (f32, f32) {
     let ppp = effective_pixels_per_point(painter);
@@ -570,9 +565,13 @@ pub(super) fn paint_bitmap_with(
         reason = "icon grid dimensions are <= 16 pixels"
     )]
     let (grid_w, grid_h) = (col_count as f32 * cell, row_count as f32 * cell);
-    let origin_x = snap_to_pixel(grid_w.mul_add(-0.5, bounds.center().x), ppp)
+    let origin_x = grid_w
+        .mul_add(-0.5, bounds.center().x)
+        .round_to_pixels(ppp)
         .clamp(bounds.min.x, (bounds.max.x - grid_w).max(bounds.min.x));
-    let origin_y = snap_to_pixel(grid_h.mul_add(-0.5, bounds.center().y), ppp)
+    let origin_y = grid_h
+        .mul_add(-0.5, bounds.center().y)
+        .round_to_pixels(ppp)
         .clamp(bounds.min.y, (bounds.max.y - grid_h).max(bounds.min.y));
     let accent_color = accent.unwrap_or(primary);
 

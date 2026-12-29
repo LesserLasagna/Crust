@@ -1368,6 +1368,44 @@ fn stamp_preview_overflow_tick_renders_at_quarter_dpi() {
 }
 
 #[test]
+fn stamp_preview_32px_square_fits_inside_scissor_at_1_05_dpi() {
+    let fg = Color::rgb(0x12, 0x34, 0x56);
+    let fg_c32 = egui::Color32::from_rgb(0x12, 0x34, 0x56);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut app = new_isolated_app(&ctx, WorkspaceLayout::ContextualSidebar);
+    let checker_id = app.checker_texture(&ctx).id();
+    app.state.tool = Tool::Pencil;
+    app.state.set_primary_color(fg);
+    app.state.set_brush_size(32);
+    app.state.set_brush_tip(BrushTip::Square);
+    let _ = run_frame(&ctx, &mut app, screen, 1.05, vec![]);
+    let (shapes, tree) = run_frame(&ctx, &mut app, screen, 1.05, vec![]);
+    let tree = tree.expect("accesskit tree");
+    let _ = find_a11y_node(&tree, "Stamp preview 32 px · Square").expect("no-overflow 32px");
+    let fg_mesh = shapes
+        .iter()
+        .find(|c| {
+            matches!(
+                &c.shape,
+                egui::Shape::Mesh(m)
+                    if m.texture_id != checker_id
+                        && !m.vertices.is_empty()
+                        && m.vertices.iter().all(|v| v.color == fg_c32)
+            )
+        })
+        .expect("32px Square mesh at 1.05x");
+    let bbox = fg_mesh.shape.visual_bounding_rect();
+    assert!((bbox.width() - 32.0).abs() < 1e-3 && (bbox.height() - 32.0).abs() < 1e-3);
+    assert!(
+        fg_mesh.clip_rect.expand(1e-3).contains_rect(bbox),
+        "stamp {bbox:?} clipped by {:?} at 1.05 ppp",
+        fg_mesh.clip_rect
+    );
+}
+
+#[test]
 fn empty_dither_stroke_leaves_texture_clean_until_paintable_segment() {
     use crate::state::PointerButton;
 

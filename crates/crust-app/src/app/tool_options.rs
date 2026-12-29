@@ -5,7 +5,7 @@ use crust_core::{
     BrushTip, Color, GLYPH_HEIGHT, ImageTransform, MAX_FONT_SIZE, MIN_FONT_SIZE, PALETTE_16, Point,
     StrokeStyle, Tool,
 };
-use eframe::egui;
+use eframe::egui::{self, emath::GuiRounding as _};
 
 use super::chrome::{
     allocate_styled_tile, compact_icon_action_button, mono, reveal_on_focus_gain,
@@ -13,7 +13,7 @@ use super::chrome::{
 };
 use super::pixel_icons::{
     ActionGlyph, action_bitmap, bitmap_logical_size, brush_dot_bitmap, brush_tip_bitmap,
-    brush_tip_label, effective_pixels_per_point, paint_bitmap_with, snap_to_pixel,
+    brush_tip_label, effective_pixels_per_point, paint_bitmap_with,
 };
 use super::{PaintApp, from_color32, to_color32};
 use crate::preferences::format_hex_rgb;
@@ -123,8 +123,16 @@ fn paint_stamp_preview(
     let cell = if ppp < 1.0 { 1.0 / ppp } else { 1.0 };
     let d = f32::from(eff);
     let grid_side = d * cell;
-    let origin_x = snap_to_pixel(grid_side.mul_add(-0.5, inner.center().x), ppp);
-    let origin_y = snap_to_pixel(grid_side.mul_add(-0.5, inner.center().y), ppp);
+    let snap_origin = |center: f32, lo: f32, hi: f32| {
+        let snapped = grid_side.mul_add(-0.5, center).round_to_pixels(ppp);
+        if grid_side <= hi - lo {
+            snapped.clamp(lo, hi - grid_side)
+        } else {
+            snapped
+        }
+    };
+    let origin_x = snap_origin(inner.center().x, inner.min.x, inner.max.x);
+    let origin_y = snap_origin(inner.center().y, inner.min.y, inner.max.y);
     let offset_bias = f32::from((eff - 1) / 2);
     let fill = to_color32(stamp_color);
 
@@ -163,8 +171,14 @@ fn paint_stamp_preview(
     if overflows {
         let tick = egui::Rect::from_min_size(
             egui::pos2(
-                snap_to_pixel(inner.max.x - 4.0, ppp),
-                snap_to_pixel(inner.min.y, ppp),
+                (inner.max.x - 4.0)
+                    .round_to_pixels(ppp)
+                    .clamp(inner.min.x, (inner.max.x - 4.0).max(inner.min.x)),
+                inner
+                    .min
+                    .y
+                    .round_to_pixels(ppp)
+                    .clamp(inner.min.y, (inner.max.y - 4.0).max(inner.min.y)),
             ),
             egui::vec2(4.0, 4.0),
         );
