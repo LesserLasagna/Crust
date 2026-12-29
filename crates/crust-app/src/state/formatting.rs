@@ -6,7 +6,13 @@ use crust_core::{BrushTip, Tool};
 
 use super::{PaintAppState, tool_label};
 
-const fn tip_code(tip: BrushTip) -> &'static str {
+/// Returns the short 3-character display code for `tip` (`"RND"`, `"SQR"`, `"1PX"`, `"DMD"`, `"DTH"`).
+#[must_use]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) const fn brush_tip_code(tip: BrushTip) -> &'static str {
     match tip {
         BrushTip::Round => "RND",
         BrushTip::Square => "SQR",
@@ -65,7 +71,7 @@ impl PaintAppState {
                 "{} ({} px · {})",
                 tool_label(self.tool),
                 self.style.effective_stamp_size(),
-                tip_code(self.style.tip),
+                brush_tip_code(self.style.tip),
             )
         } else {
             format!(

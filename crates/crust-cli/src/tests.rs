@@ -954,9 +954,19 @@ fn draw_stroke_tip_headless_live_and_validation() {
     assert_eq!(code, 2);
     assert!(err.contains("--tip"));
 
-    // Live mode forwards "tip" in POST /v1/draw/stroke body
+    // Live mode omits "tip" for default Round and forwards non-Round "tip" in POST /v1/draw/stroke.
     let ok_body = serde_json::to_vec(&json!({"ok": true, "message": "ok", "state": {}})).unwrap();
-    let (url, log, handle) = spawn_mock_api(1, "200 OK", "application/json", ok_body);
+    let (url, log, handle) = spawn_mock_api(2, "200 OK", "application/json", ok_body);
+    assert_eq!(
+        run_live_json(
+            &url,
+            "tok-212",
+            &[
+                "draw", "stroke", "--tool", "pencil", "--size", "5", "--point", "3,4",
+            ],
+        ),
+        0
+    );
     assert_eq!(
         run_live_json(
             &url,
@@ -970,10 +980,16 @@ fn draw_stroke_tip_headless_live_and_validation() {
     );
     handle.join().unwrap();
     let calls = log.lock().unwrap();
-    let body: Value = serde_json::from_str(&calls[0].body).unwrap();
+    let default_body: Value = serde_json::from_str(&calls[0].body).unwrap();
+    let diamond_body: Value = serde_json::from_str(&calls[1].body).unwrap();
     drop(calls);
-    assert_eq!(body["tip"], "diamond");
-    assert_eq!(body["size"], 5);
+    assert!(
+        default_body.get("tip").is_none(),
+        "default round live stroke should omit 'tip': {default_body}"
+    );
+    assert_eq!(default_body["size"], 5);
+    assert_eq!(diamond_body["tip"], "diamond");
+    assert_eq!(diamond_body["size"], 5);
 }
 
 #[cfg(unix)]

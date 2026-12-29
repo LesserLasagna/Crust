@@ -29,9 +29,9 @@
 - THEN `Pixel1px` paints only `center` while keeping `style.size == 5`, `Square` fills the `5x5` box, `Round` uses `ux*ux + uy*uy <= d*d`, `Diamond` uses `|ux| + |uy| <= d`, and `Dither` filters `Round` to pixels with `((x ^ y) & 1) == 0`
 
 #### Scenario: World-aligned dither remains checkerboard-stable across stroke steps
-- GIVEN a canvas and a `StrokeStyle` with `tip: BrushTip::Dither` and `size >= 3`
-- WHEN `draw_line` renders across overlapping consecutive points
-- THEN every painted pixel satisfies `((x ^ y) & 1) == 0` and odd-parity pixels remain unpainted
+- GIVEN a canvas and a `StrokeStyle` with `tip: BrushTip::Dither` at any size (`size >= 1`)
+- WHEN `draw_line` or `draw_brush_stamp_styled` renders across single or overlapping consecutive points
+- THEN every painted pixel satisfies `((x ^ y) & 1) == 0`, odd-parity pixels remain unpainted (including size-1 lines such as `(0, 0) -> (3, 0)` painting only `(0, 0)` and `(2, 0)`), and an isolated odd-parity size-1 `Dither` stamp paints 0 pixels with `stroke_reaches_canvas == false`
 
 #### Scenario: Stroke reach matches dirty state exactly for all five tips
 - GIVEN a canvas and odd/even brush diameters near canvas edges and corners for every `BrushTip`

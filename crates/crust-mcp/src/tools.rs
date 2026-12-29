@@ -1,5 +1,6 @@
 //! Typed MCP tool schemas and deterministic `crust-cli --json` argv builders.
 
+use crust_core::BrushTip;
 use serde_json::{Map, Value, json};
 
 struct ToolSpec {
@@ -167,13 +168,24 @@ fn canvas_tools() -> Vec<ToolSpec> {
     ]
 }
 
+fn coord_props() -> (Value, Value) {
+    (
+        prop_int("X coordinate in pixels", None, None),
+        prop_int("Y coordinate in pixels", None, None),
+    )
+}
+
+fn color_prop() -> Value {
+    prop_str("Hex color (#RRGGBB or #RRGGBBAA)")
+}
+
 fn draw_tools() -> Vec<ToolSpec> {
-    let color = prop_str("Hex color (#RRGGBB or #RRGGBBAA)");
-    let px = prop_int("X coordinate in pixels", None, None);
-    let py = prop_int("Y coordinate in pixels", None, None);
+    let color = color_prop();
+    let (px, py) = coord_props();
+    let tip_values: Vec<&'static str> = BrushTip::ALL.into_iter().map(BrushTip::as_str).collect();
     let tip = prop_enum(
         "Brush tip shape (pixel_1px ignores size and stamps 1x1)",
-        &["round", "square", "pixel_1px", "diamond", "dither"],
+        &tip_values,
     );
     vec![
         ToolSpec {
@@ -226,11 +238,11 @@ fn draw_tools() -> Vec<ToolSpec> {
             properties: with_file(object_props(&[
                 ("x", px.clone()),
                 ("y", py.clone()),
-                ("color", color.clone()),
+                ("color", color),
             ])),
             required: &["x", "y"],
         },
-        draw_text_tool(px.clone(), py.clone(), color),
+        draw_text_tool(),
         ToolSpec {
             name: "draw_eyedropper",
             description: "Sample pixel color at (x, y) into primary or secondary slot.",
@@ -244,7 +256,9 @@ fn draw_tools() -> Vec<ToolSpec> {
     ]
 }
 
-fn draw_text_tool(px: Value, py: Value, color: Value) -> ToolSpec {
+fn draw_text_tool() -> ToolSpec {
+    let (px, py) = coord_props();
+    let color = color_prop();
     ToolSpec {
         name: "draw_text",
         description: "Stamp bitmap text onto the canvas at (x, y).",

@@ -296,12 +296,14 @@ fn brush_stamp_preview_matches_canvas_mask_and_reuses_checker_texture() {
         let stamp_rects: Vec<egui::Rect> = shapes
             .iter()
             .filter_map(|c| match &c.shape {
-                egui::Shape::Rect(r)
-                    if r.fill == active_c32 && preview_rect.contains_rect(r.rect) =>
-                {
-                    Some(r.rect)
-                }
+                egui::Shape::Mesh(m) if m.texture_id != checker_id => Some(m),
                 _ => None,
+            })
+            .flat_map(|m| m.vertices.as_chunks::<4>().0.iter())
+            .filter_map(|q| {
+                let rect = egui::Rect::from_points(&[q[0].pos, q[1].pos, q[2].pos, q[3].pos]);
+                (q.iter().all(|v| v.color == active_c32) && preview_rect.contains_rect(rect))
+                    .then_some(rect)
             })
             .collect();
         assert!(
@@ -986,6 +988,136 @@ fn brush_tip_and_dot_icons_emit_visible_non_degenerate_meshes() {
         }
         for preset in [1_u16, 2, 4, 8, 16, 32] {
             check_card(&preset.to_string(), preset == 32, false);
+        }
+    }
+}
+
+#[test]
+fn stamp_preview_pixel_1px_and_dither_emit_visible_meshes_and_skip_odd_undo() {
+    use crate::state::PointerButton;
+
+    let active_fg = Color::rgb(0x12, 0x34, 0x56);
+    let active_c32 = egui::Color32::from_rgb(0x12, 0x34, 0x56);
+    for layout in [
+        WorkspaceLayout::ContextualSidebar,
+        WorkspaceLayout::SlimRailTopStrip,
+    ] {
+        for (tip, size, label) in [
+            (BrushTip::Pixel1px, 9_u16, "Stamp preview 1 px · Pixel 1px"),
+            (BrushTip::Dither, 1_u16, "Stamp preview 1 px · Dither"),
+            (BrushTip::Dither, 5_u16, "Stamp preview 5 px · Dither"),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+            let mut app = new_isolated_app(&ctx, layout);
+            let checker_id = app.checker_texture(&ctx).id();
+            app.state.tool = Tool::Pencil;
+            app.state.set_primary_color(active_fg);
+            app.state.set_brush_size(size);
+            app.state.set_brush_tip(tip);
+            let _ = run_frame(&ctx, &mut app, screen, 1.0, vec![]);
+            let (shapes, tree) = run_frame(&ctx, &mut app, screen, 1.0, vec![]);
+            let tree = tree.expect("accesskit tree");
+            let (_, preview_rect, _) = find_a11y_node(&tree, label).expect("preview node");
+            let fg_mesh = shapes
+                .iter()
+                .find(|c| {
+                    matches!(
+                        &c.shape,
+                        egui::Shape::Mesh(m)
+                            if m.texture_id != checker_id
+                                && !m.vertices.is_empty()
+                                && m.vertices.iter().all(|v| {
+                                    v.color == active_c32
+                                        && preview_rect.expand(0.5).contains(v.pos)
+                                })
+                    )
+                })
+                .unwrap_or_else(|| {
+                    panic!("missing stamp preview mesh for {tip:?} size={size} in {layout:?}")
+                });
+            let prims = ctx.tessellate(vec![fg_mesh.clone()], 1.0);
+            let mut bbox = egui::Rect::NOTHING;
+            let mut tris = 0_usize;
+            for p in &prims {
+                if let egui::epaint::Primitive::Mesh(m) = &p.primitive {
+                    tris += m.indices.len() / 3;
+                    for v in &m.vertices {
+                        assert_eq!(v.color.a(), 255);
+                        bbox.extend_with(v.pos);
+                    }
+                }
+            }
+            assert!(tris >= 2, "expected triangles for {tip:?} size={size}");
+            assert!(
+                bbox.width() >= 1.0 && bbox.height() >= 1.0,
+                "degenerate preview bbox {bbox:?} for {tip:?} size={size} in {layout:?}"
+            );
+            assert!(
+                fg_mesh.clip_rect.contains_rect(bbox),
+                "preview bbox {bbox:?} clipped by {:?} for {tip:?} size={size}",
+                fg_mesh.clip_rect
+            );
+        }
+    }
+
+    // Odd-parity size-1 Dither stamp records zero undo history and leaves canvas clean.
+    let ctx = egui::Context::default();
+    let mut app = new_isolated_app(&ctx, WorkspaceLayout::ContextualSidebar);
+    app.state.canvas = Canvas::new(16, 16, Color::WHITE).expect("test canvas");
+    app.state.tool = Tool::Pencil;
+    app.state.set_brush_size(1);
+    app.state.set_brush_tip(BrushTip::Dither);
+    let undo_before = app.state.history.undo_len();
+    app.state
+        .begin_stroke(Point::new(1, 0), PointerButton::Primary);
+    app.state.end_stroke();
+    assert!(!app.state.canvas.is_dirty());
+    assert_eq!(app.state.history.undo_len(), undo_before);
+}
+
+#[test]
+fn brush_tip_cards_contain_round_and_diamond_cells_at_quarter_dpi() {
+    for layout in [
+        WorkspaceLayout::ContextualSidebar,
+        WorkspaceLayout::SlimRailTopStrip,
+    ] {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+        let mut app = new_isolated_app(&ctx, layout);
+        app.state.tool = Tool::Pencil;
+        app.state.set_brush_tip(BrushTip::Round);
+        let _ = run_frame(&ctx, &mut app, screen, 0.25, vec![]);
+        let (shapes, tree) = run_frame(&ctx, &mut app, screen, 0.25, vec![]);
+        let tree = tree.expect("accesskit tree");
+        let palette = theme::active_palette(&ctx);
+
+        for (label, icon_color) in [
+            ("Round brush tip", palette.text_inverse),
+            ("Diamond brush tip", palette.text),
+        ] {
+            let (_, card_rect, _) = find_a11y_node(&tree, label).expect("tip card node");
+            let mesh_found = shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Mesh(m)
+                    if !m.vertices.is_empty()
+                        && m.vertices.iter().all(|v| v.color == icon_color)
+                        && card_rect.contains(m.calc_bounds().center()) =>
+                {
+                    Some(m)
+                }
+                _ => None,
+            });
+            let mesh = mesh_found
+                .unwrap_or_else(|| panic!("missing mesh for '{label}' at 0.25 ppp in {layout:?}"));
+            for q in mesh.vertices.as_chunks::<4>().0 {
+                let cell = egui::Rect::from_points(&[q[0].pos, q[1].pos, q[2].pos, q[3].pos]);
+                assert!(
+                    card_rect.expand(0.1).contains_rect(cell),
+                    "'{label}' cell {cell:?} escapes card {card_rect:?} at 0.25 ppp in {layout:?}"
+                );
+            }
         }
     }
 }

@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Brush Tip Flag for Stroke Drawing
-`crust-cli draw stroke` SHALL accept optional `--tip <round|square|pixel_1px|diamond|dither>` (default `round`) in both live HTTP session mode (`POST /v1/draw/stroke`) and `--file` headless mode (`draw_brush_stamp_styled`), include `brush_tip` in headless state JSON, and exit with code `2` on unknown `--tip` values.
+`crust-cli draw stroke` SHALL accept optional `--tip <round|square|pixel_1px|diamond|dither>` (default `round`) in both live HTTP session mode (`POST /v1/draw/stroke`, omitting `"tip"` when `round` for compatibility with older desktop sessions and sending `"tip"` for non-`round` tips) and `--file` headless mode (`draw_brush_stamp_styled`), include `brush_tip` in headless state JSON, and exit with code `2` on unknown `--tip` values.
 
 #### Scenario: CLI draw stroke renders brush tips headlessly and forwards tip in live mode
 - GIVEN a target PNG via `--file` or a live `crust` session

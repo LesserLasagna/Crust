@@ -33,7 +33,7 @@ pub enum BrushTip {
 
 ### Exact Stamp Geometry
 
-Let `d = i64::from(style.effective_stamp_size())`. For `d == 1` (including all `Pixel1px` stamps), emit only `center`. Otherwise:
+Let `d = i64::from(style.effective_stamp_size())`. For `d == 1` (including all `Pixel1px` stamps), emit `center` subject to `Dither` world-parity filtering (`(((wx ^ wy) & 1) == 0)` for `BrushTip::Dither`; odd-parity size-1 `Dither` stamps emit 0 pixels). Otherwise:
 
 - `min_off = -((d - 1) / 2)`
 - `max_off = d / 2`
@@ -50,19 +50,17 @@ Per-tip membership predicates using `i64` arithmetic (overflow-safe for extreme 
 
 World-aligned `Dither` parity (`((x ^ y) & 1) == 0` using the absolute world pixel coordinates `(center.x + dx, center.y + dy)`) guarantees the checkerboard stays anchored across consecutive overlapping Bresenham steps instead of filling solid or strobing.
 
-`for_each_brush_stamp_pixel(center: Point, style: StrokeStyle, visit: impl FnMut(Point))` yields raw (unclipped) pixel coordinates using wrapping `i32` offset math for `center` (or clipped `i64` bounds inside `Canvas::draw_brush_stamp_styled` to remain O(stamp area) on the canvas even near `i32::MIN`/`i32::MAX`).
+`for_each_brush_stamp_pixel(center: Point, style: StrokeStyle, visit: impl FnMut(Point))` and `Canvas::draw_brush_stamp_styled` share the same internal `for_each_stamp_in_bounds` traversal, yielding raw (unclipped) wrapping `i32` coordinates for previews and clipped `i64` bounds inside `Canvas::draw_brush_stamp_styled` so extreme `i32::MIN`/`i32::MAX` coordinates stay O(stamp area on canvas).
 
 ### O(1) Exact `stroke_reaches_canvas` Parity
 
 `stamp_touches_canvas(width, height, center, style)` runs in `O(1)` and matches `draw_brush_stamp_styled` pixel-for-pixel for all 5 tips:
 
 1. Compute clipped offset box `[col_start..=col_end] x [row_start..=row_end]`. If empty, return `false`.
-2. If `d == 1`: return `true` (box already proved `center` is in bounds).
-3. `Square`: return `true` (any in-bounds offset cell is painted).
-4. Let `(dx, dy) = (0.clamp(col_start, col_end), 0.clamp(row_start, row_end))` be the box point closest to the stamp center, minimizing both `|ux|` and `|uy|` simultaneously. For even `d` (`parity == 1`), `dx = 0` (`ux = -1`) and `dx = 1` (`ux = +1`) both achieve `|ux| = 1`; clamping `0` yields `col_start` when `col_start >= 1`, `col_end` when `col_end <= 0`, and `0` when both `0` and `1` are in range.
-5. `Round`: `ux*ux + uy*uy <= d*d`.
-6. `Diamond`: `ux.abs() + uy.abs() <= d`.
-7. `Dither`: check whether `(dx, dy)` lies inside the `Round` disc; if not, return `false`. If its world coordinate `(wx, wy) = (cx + dx, cy + dy)` has even parity (`((wx ^ wy) & 1) == 0`), return `true`. Otherwise, check its at-most-4 axis neighbors `(dx±1, dy)` and `(dx, dy±1)` that remain inside the clipped box — any neighbor flips parity to even, so if any such neighbor lies inside the `Round` disc, return `true`, else `false`. (Proof: any non-empty subset of a box on the `Round` disc containing `(dx, dy)` that is not solely `{(dx, dy)}` must contain at least one axis neighbor of `(dx, dy)` in the box, because the disc is convex and the box is axis-aligned.)
+2. Let `(dx, dy) = (0.clamp(col_start, col_end), 0.clamp(row_start, row_end))` be the box point closest to the stamp center, minimizing both `|ux|` and `|uy|` simultaneously. For even `d` (`parity == 1`), `dx = 0` (`ux = -1`) and `dx = 1` (`ux = +1`) both achieve `|ux| = 1`; clamping `0` yields `col_start` when `col_start >= 1`, `col_end` when `col_end <= 0`, and `0` when both `0` and `1` are in range.
+3. Evaluate `stamp_contains_offset(style.tip, d, parity, cx + dx, cy + dy, dx, dy)`. If `true`, return `true`. (Handles `Square`, `Pixel1px`, `Round`, `Diamond`, even-parity `Dither`, and `d == 1` identically to rasterization.)
+4. If `style.tip != BrushTip::Dither || d == 1`, return `false`.
+5. For `Dither` with `d >= 2`, verify `(dx, dy)` lies inside `Round` via `stamp_contains_offset(BrushTip::Round, ...)`. If not, return `false`. Otherwise `(dx, dy)` had odd world parity, so check its at-most-4 axis neighbors `(dx±1, dy)` and `(dx, dy±1)` inside the clipped box using `stamp_contains_offset(BrushTip::Dither, ...)`; any in-box neighbor flips parity to even, so return `true` if any matches, else `false`. (Proof: any non-empty subset of a box on the `Round` disc containing `(dx, dy)` that is not solely `{(dx, dy)}` must contain at least one axis neighbor of `(dx, dy)` in the box, because the disc is convex and the box is axis-aligned.)
 
 ### Shape Tools
 
@@ -80,10 +78,10 @@ World-aligned `Dither` parity (`((x ^ y) & 1) == 0` using the absolute world pix
   - `state_to_json` emits `"brush_tip": state.brush_tip().as_str()`.
 - `crust-cli`:
   - `StrokeSpec.tip: BrushTip`, `--tip <round|square|pixel_1px|diamond|dither>` parsed via `BrushTip::from_wire` (exit `2` on unknown value).
-  - Live mode sends `"tip": spec.tip.as_str()` in `POST /v1/draw/stroke`.
-  - Headless mode uses `StrokeStyle::new(spec.size, false).with_tip(spec.tip)` and emits `"brush_tip": "round"` in `canvas_state_json`.
+  - Live mode omits `"tip"` when `spec.tip == BrushTip::Round` (preserving compatibility with older desktop sessions) and sends `"tip": spec.tip.as_str()` for non-`Round` tips in `POST /v1/draw/stroke`.
+  - Headless mode uses `StrokeStyle::new(spec.size, false).with_tip(spec.tip)` and emits `"brush_tip": BrushTip::default().as_str()` in `canvas_state_json`.
 - `crust-mcp`:
-  - `draw_stroke` schema adds optional `"tip"` enum (`["round", "square", "pixel_1px", "diamond", "dither"]`).
+  - `draw_stroke` schema derives its optional `"tip"` enum directly from `BrushTip::ALL` / `BrushTip::as_str`.
   - `build_draw_argv` forwards `--tip <val>` when present.
 
 ### GUI (`02 // BRUSH` in Milestone 2)

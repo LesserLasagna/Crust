@@ -183,7 +183,7 @@ pub(crate) use commands::{
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) use formatting::dirty_status_word;
+pub(crate) use formatting::{brush_tip_code, dirty_status_word};
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"

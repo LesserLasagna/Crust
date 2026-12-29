@@ -200,14 +200,7 @@ impl BrushTip {
     /// Parses a lowercase wire name into a [`BrushTip`].
     #[must_use]
     pub fn from_wire(raw: &str) -> Option<Self> {
-        match raw {
-            "round" => Some(Self::Round),
-            "square" => Some(Self::Square),
-            "pixel_1px" => Some(Self::Pixel1px),
-            "diamond" => Some(Self::Diamond),
-            "dither" => Some(Self::Dither),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|tip| tip.as_str() == raw)
     }
 }
 
@@ -291,7 +284,7 @@ const fn stamp_contains_offset(
     dy: i64,
 ) -> bool {
     if d == 1 {
-        return dx == 0 && dy == 0;
+        return dx == 0 && dy == 0 && (!matches!(tip, BrushTip::Dither) || (((wx ^ wy) & 1) == 0));
     }
     match tip {
         BrushTip::Pixel1px => dx == 0 && dy == 0,
@@ -314,29 +307,49 @@ const fn stamp_contains_offset(
     }
 }
 
-/// Visits every raw (unclipped) pixel coordinate painted by `style` centered at `center`.
-/// Shared by [`Canvas::draw_brush_stamp_styled`] and UI 1:1 stamp previews.
-pub fn for_each_brush_stamp_pixel(center: Point, style: StrokeStyle, mut visit: impl FnMut(Point)) {
+/// Visits every `(dx, dy)` offset painted by `style` centered at `center` within the
+/// inclusive offset box `[col_start..=col_end] x [row_start..=row_end]`.
+fn for_each_stamp_in_bounds(
+    center: Point,
+    style: StrokeStyle,
+    col_start: i64,
+    col_end: i64,
+    row_start: i64,
+    row_end: i64,
+    mut visit: impl FnMut(i64, i64, i64, i64),
+) {
     let d = i64::from(style.effective_stamp_size());
-    if d == 1 {
-        visit(center);
-        return;
-    }
-    let (min_off, max_off) = brush_stamp_bounds(style);
     let parity = (d - 1) % 2;
     let cx = i64::from(center.x);
     let cy = i64::from(center.y);
-    for dy in min_off..=max_off {
+    for dy in row_start..=row_end {
         let wy = cy + dy;
-        let py = center.y.wrapping_add(i32::try_from(dy).unwrap_or(0));
-        for dx in min_off..=max_off {
+        for dx in col_start..=col_end {
             let wx = cx + dx;
             if stamp_contains_offset(style.tip, d, parity, wx, wy, dx, dy) {
-                let px = center.x.wrapping_add(i32::try_from(dx).unwrap_or(0));
-                visit(Point::new(px, py));
+                visit(dx, dy, wx, wy);
             }
         }
     }
+}
+
+/// Visits every raw (unclipped) pixel coordinate painted by `style` centered at `center`.
+/// Shares the exact stamp traversal used by [`Canvas::draw_brush_stamp_styled`].
+pub fn for_each_brush_stamp_pixel(center: Point, style: StrokeStyle, mut visit: impl FnMut(Point)) {
+    let (min_off, max_off) = brush_stamp_bounds(style);
+    for_each_stamp_in_bounds(
+        center,
+        style,
+        min_off,
+        max_off,
+        min_off,
+        max_off,
+        |dx, dy, _, _| {
+            let px = center.x.wrapping_add(i32::try_from(dx).unwrap_or(0));
+            let py = center.y.wrapping_add(i32::try_from(dy).unwrap_or(0));
+            visit(Point::new(px, py));
+        },
+    );
 }
 
 /// Updates Liang-Barsky entry/exit fraction against one clip edge `p * t <= q`.
@@ -454,10 +467,6 @@ fn stamp_touches_canvas(width: u32, height: u32, center: Point, style: StrokeSty
     let cy = i64::from(center.y);
     let w = i64::from(width);
     let h = i64::from(height);
-    if d == 1 {
-        return 0 <= cx && cx < w && 0 <= cy && cy < h;
-    }
-
     let (min_off, max_off) = brush_stamp_bounds(style);
     let parity = (d - 1) % 2;
 
@@ -471,35 +480,29 @@ fn stamp_touches_canvas(width: u32, height: u32, center: Point, style: StrokeSty
 
     let dx = 0_i64.clamp(col_start, col_end);
     let dy = 0_i64.clamp(row_start, row_end);
-    let ux = 2 * dx - parity;
-    let uy = 2 * dy - parity;
-    match style.tip {
-        BrushTip::Pixel1px | BrushTip::Square => true,
-        BrushTip::Round => ux * ux + uy * uy <= d * d,
-        BrushTip::Diamond => ux.abs() + uy.abs() <= d,
-        BrushTip::Dither => {
-            let r2 = d * d;
-            if ux * ux + uy * uy > r2 {
-                return false;
-            }
-            if (((cx + dx) ^ (cy + dy)) & 1) == 0 {
-                return true;
-            }
-            // Any axis neighbor inside the clipped box flips checkerboard parity to even.
-            // Because `dx, dy` minimize `ux^2, uy^2` on the box, no other point can lie
-            // inside the round disc unless at least one in-box axis neighbor does.
-            for (nx, ny) in [(dx - 1, dy), (dx + 1, dy), (dx, dy - 1), (dx, dy + 1)] {
-                if col_start <= nx && nx <= col_end && row_start <= ny && ny <= row_end {
-                    let nux = 2 * nx - parity;
-                    let nuy = 2 * ny - parity;
-                    if nux * nux + nuy * nuy <= r2 {
-                        return true;
-                    }
-                }
-            }
-            false
+    if stamp_contains_offset(style.tip, d, parity, cx + dx, cy + dy, dx, dy) {
+        return true;
+    }
+    if !matches!(style.tip, BrushTip::Dither) || d == 1 {
+        return false;
+    }
+    // Any axis neighbor inside the clipped box flips checkerboard parity to even.
+    // Because `dx, dy` minimize `ux^2, uy^2` on the box, no other point can lie
+    // inside the round disc unless at least one in-box axis neighbor does.
+    if !stamp_contains_offset(BrushTip::Round, d, parity, cx + dx, cy + dy, dx, dy) {
+        return false;
+    }
+    for (nx, ny) in [(dx - 1, dy), (dx + 1, dy), (dx, dy - 1), (dx, dy + 1)] {
+        if col_start <= nx
+            && nx <= col_end
+            && row_start <= ny
+            && ny <= row_end
+            && stamp_contains_offset(BrushTip::Dither, d, parity, cx + nx, cy + ny, nx, ny)
+        {
+            return true;
         }
     }
+    false
 }
 
 /// Walks the clipped integer Bresenham points between `from` and `to` for a brush
@@ -584,40 +587,33 @@ impl Canvas {
     /// Rasterizes a brush stamp using `style`'s [`BrushTip`] and effective stamp diameter
     /// centered at `center`, clipping cleanly to canvas bounds.
     pub fn draw_brush_stamp_styled(&mut self, center: Point, color: Color, style: StrokeStyle) {
-        let d = i64::from(style.effective_stamp_size());
-        if d == 1 {
-            let _ = self.set_pixel(center.x, center.y, color);
-            return;
-        }
-
         let (min_off, max_off) = brush_stamp_bounds(style);
-        let parity = (d - 1) % 2;
-
         let cx = i64::from(center.x);
         let cy = i64::from(center.y);
         let w = i64::from(self.width());
         let h = i64::from(self.height());
 
-        if cx + max_off < 0 || cx + min_off >= w || cy + max_off < 0 || cy + min_off >= h {
-            return;
-        }
-
         let col_start = min_off.max(-cx);
         let col_end = max_off.min(w - 1 - cx);
         let row_start = min_off.max(-cy);
         let row_end = max_off.min(h - 1 - cy);
+        if col_start > col_end || row_start > row_end {
+            return;
+        }
 
-        for dy in row_start..=row_end {
-            let wy = cy + dy;
-            for dx in col_start..=col_end {
-                let wx = cx + dx;
-                if stamp_contains_offset(style.tip, d, parity, wx, wy, dx, dy)
-                    && let (Ok(px), Ok(py)) = (i32::try_from(wx), i32::try_from(wy))
-                {
+        for_each_stamp_in_bounds(
+            center,
+            style,
+            col_start,
+            col_end,
+            row_start,
+            row_end,
+            |_, _, wx, wy| {
+                if let (Ok(px), Ok(py)) = (i32::try_from(wx), i32::try_from(wy)) {
                     let _ = self.set_pixel(px, py, color);
                 }
-            }
-        }
+            },
+        );
     }
 
     /// Rasterizes a continuous stroke of brush stamps from `from` to `to`

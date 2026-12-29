@@ -13,12 +13,13 @@ use super::chrome::{
 };
 use super::pixel_icons::{
     ActionGlyph, action_bitmap, bitmap_logical_size, brush_dot_bitmap, brush_tip_bitmap,
-    brush_tip_code, brush_tip_label, paint_bitmap_with,
+    brush_tip_label, paint_bitmap_with,
 };
 use super::{PaintApp, from_color32, to_color32};
 use crate::preferences::format_hex_rgb;
 use crate::state::{
-    BRUSH_PRESETS, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, OmniCommand, ShortcutCommand, tool_label,
+    BRUSH_PRESETS, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, OmniCommand, ShortcutCommand, brush_tip_code,
+    tool_label,
 };
 use crate::theme::{self, ThemePalette};
 
@@ -124,6 +125,9 @@ fn paint_stamp_preview(
     let offset_bias = f32::from((eff - 1) / 2);
     let fill = to_color32(stamp_color);
 
+    // Emit pixel-exact quads via a single unfeathered `Mesh`: `epaint`'s feathered
+    // `RectShape` collapses `1×1` physical-pixel spans (`1PX`, `Dither`) to zero area.
+    let mut mesh = egui::Mesh::default();
     #[expect(
         clippy::cast_precision_loss,
         reason = "brush stamp offsets are strictly within -32..=32"
@@ -133,7 +137,10 @@ fn paint_stamp_preview(
         let x1 = origin_x + offset_bias + dx_end as f32 + 1.0;
         let y0 = origin_y + offset_bias + dy as f32;
         let span = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y0 + 1.0));
-        inner_painter.rect_filled(span, 0.0, fill);
+        mesh.add_colored_rect(span, fill);
+    }
+    if !mesh.vertices.is_empty() {
+        inner_painter.add(egui::Shape::mesh(mesh));
     }
 
     if is_eraser {
@@ -443,7 +450,7 @@ fn render_brush_tip_cards(
                 .layout_no_wrap(code.to_owned(), font_id.clone(), palette.text)
                 .size()
                 .x;
-            let card_w = (text_w + 6.0).max(min_side);
+            let card_w = (text_w.max(icon.x) + 6.0).max(min_side);
             let card_h = (icon.y + font_id.size + 6.0).max(min_side);
             let (rect, resp, fg) = allocate_styled_tile(
                 ui,

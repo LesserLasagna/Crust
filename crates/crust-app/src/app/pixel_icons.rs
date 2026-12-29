@@ -266,18 +266,70 @@ const BRUSH_TIP_DIAMOND: [&str; 10] = [
     "...####...",
     "....##....",
 ];
-const BRUSH_TIP_DITHER: [&str; 10] = [
-    "...#.#....",
-    "..#.#.#...",
-    ".#.#.#.#..",
-    "#.#.#.#.#.",
-    ".#.#.#.#.#",
-    "#.#.#.#.#.",
-    ".#.#.#.#.#",
-    "..#.#.#.#.",
-    "...#.#.#..",
-    "....#.#...",
-];
+const fn mask_dither_byte(byte: u8, x: usize, y: usize) -> u8 {
+    if byte == b'#' && ((x ^ y) & 1) == 1 {
+        b'#'
+    } else {
+        b'.'
+    }
+}
+
+const fn dither_row_bytes(row: &str, y: usize) -> [u8; 10] {
+    match row.as_bytes() {
+        &[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9] => [
+            mask_dither_byte(b0, 0, y),
+            mask_dither_byte(b1, 1, y),
+            mask_dither_byte(b2, 2, y),
+            mask_dither_byte(b3, 3, y),
+            mask_dither_byte(b4, 4, y),
+            mask_dither_byte(b5, 5, y),
+            mask_dither_byte(b6, 6, y),
+            mask_dither_byte(b7, 7, y),
+            mask_dither_byte(b8, 8, y),
+            mask_dither_byte(b9, 9, y),
+        ],
+        _ => [b'.'; 10],
+    }
+}
+
+const fn dither_bytes_to_str(bytes: &'static [u8; 10]) -> &'static str {
+    match std::str::from_utf8(bytes) {
+        Ok(row) => row,
+        Err(_) => "",
+    }
+}
+
+const BRUSH_TIP_DITHER_BYTES: [[u8; 10]; 10] = {
+    let [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9] = BRUSH_TIP_ROUND;
+    [
+        dither_row_bytes(r0, 0),
+        dither_row_bytes(r1, 1),
+        dither_row_bytes(r2, 2),
+        dither_row_bytes(r3, 3),
+        dither_row_bytes(r4, 4),
+        dither_row_bytes(r5, 5),
+        dither_row_bytes(r6, 6),
+        dither_row_bytes(r7, 7),
+        dither_row_bytes(r8, 8),
+        dither_row_bytes(r9, 9),
+    ]
+};
+
+const BRUSH_TIP_DITHER: [&str; 10] = {
+    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9] = &BRUSH_TIP_DITHER_BYTES;
+    [
+        dither_bytes_to_str(b0),
+        dither_bytes_to_str(b1),
+        dither_bytes_to_str(b2),
+        dither_bytes_to_str(b3),
+        dither_bytes_to_str(b4),
+        dither_bytes_to_str(b5),
+        dither_bytes_to_str(b6),
+        dither_bytes_to_str(b7),
+        dither_bytes_to_str(b8),
+        dither_bytes_to_str(b9),
+    ]
+};
 
 /// Returns a 10x10 pixel bitmap (`'#'` = pixel on, `'.'` = off) for each [`BrushTip`].
 #[must_use]
@@ -288,18 +340,6 @@ pub(super) const fn brush_tip_bitmap(tip: BrushTip) -> [&'static str; 10] {
         BrushTip::Pixel1px => BRUSH_TIP_PIXEL_1PX,
         BrushTip::Diamond => BRUSH_TIP_DIAMOND,
         BrushTip::Dither => BRUSH_TIP_DITHER,
-    }
-}
-
-/// Returns the short 3-character display code for `tip` (`"RND"`, `"SQR"`, `"1PX"`, `"DMD"`, `"DTH"`).
-#[must_use]
-pub(super) const fn brush_tip_code(tip: BrushTip) -> &'static str {
-    match tip {
-        BrushTip::Round => "RND",
-        BrushTip::Square => "SQR",
-        BrushTip::Pixel1px => "1PX",
-        BrushTip::Diamond => "DMD",
-        BrushTip::Dither => "DTH",
     }
 }
 
@@ -587,10 +627,10 @@ mod tests {
     use eframe::egui;
 
     use super::{
-        ActionGlyph, action_bitmap, brush_dot_bitmap, brush_tip_bitmap, brush_tip_code,
-        brush_tip_label, paint_bitmap, paint_bitmap_with, paint_brand_mark, tool_bitmap,
+        ActionGlyph, action_bitmap, brush_dot_bitmap, brush_tip_bitmap, brush_tip_label,
+        paint_bitmap, paint_bitmap_with, paint_brand_mark, tool_bitmap,
     };
-    use crate::state::{BRUSH_PRESETS, tool_hotkey, tool_order};
+    use crate::state::{BRUSH_PRESETS, brush_tip_code, tool_hotkey, tool_order};
 
     const ALL_ACTION_GLYPHS: [ActionGlyph; 28] = [
         ActionGlyph::Undo,

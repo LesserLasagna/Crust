@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use crust_core::{Canvas, Color, ImageTransform, Point, StrokeStyle};
+use crust_core::{BrushTip, Canvas, Color, ImageTransform, Point, StrokeStyle};
 use serde_json::{Value, json};
 
 use crate::cli::{
@@ -22,7 +22,7 @@ fn canvas_state_json(canvas: &Canvas, file: &Path) -> Value {
         "primary_color": "#000000",
         "secondary_color": "#FFFFFF",
         "active_tool": "pencil",
-        "brush_tip": "round",
+        "brush_tip": BrushTip::default().as_str(),
         "undo_depth": 0,
         "redo_depth": 0,
         "can_undo": false,

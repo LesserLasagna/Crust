@@ -804,6 +804,25 @@ fn dither_checkerboard_stays_world_aligned_across_strokes() {
         }
     }
     assert!(painted > 20);
+
+    // Size-1 Dither line obeys world-aligned checkerboard parity too.
+    let mut d1_line = Canvas::new(8, 4, Color::WHITE).unwrap();
+    let d1_style = StrokeStyle::new(1, false).with_tip(BrushTip::Dither);
+    d1_line.draw_line(Point::new(0, 0), Point::new(3, 0), Color::BLACK, d1_style);
+    assert_eq!(d1_line.get_pixel(0, 0), Some(Color::BLACK));
+    assert_eq!(d1_line.get_pixel(1, 0), Some(Color::WHITE));
+    assert_eq!(d1_line.get_pixel(2, 0), Some(Color::BLACK));
+    assert_eq!(d1_line.get_pixel(3, 0), Some(Color::WHITE));
+    assert_eq!(count_color(&d1_line, Color::BLACK), 2);
+    assert!(d1_line.stroke_reaches_canvas(Point::new(0, 0), Point::new(3, 0), d1_style));
+
+    // Isolated odd-parity size-1 Dither stamp paints zero pixels and reports unreachable.
+    let mut d1_odd = Canvas::new(8, 8, Color::WHITE).unwrap();
+    let odd_pt = Point::new(1, 0);
+    assert!(!d1_odd.stroke_reaches_canvas(odd_pt, odd_pt, d1_style));
+    d1_odd.draw_brush_stamp_styled(odd_pt, Color::BLACK, d1_style);
+    assert!(!d1_odd.is_dirty());
+    assert_eq!(count_color(&d1_odd, Color::BLACK), 0);
 }
 
 #[test]
