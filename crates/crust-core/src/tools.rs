@@ -159,13 +159,67 @@ pub enum Tool {
     Text,
 }
 
-/// Stroke thickness and fill parameters for rasterization tools.
+/// Brush stamp shape for freehand rasterization (`Pencil` and `Eraser`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BrushTip {
+    /// Circular brush stamp (`ux*ux + uy*uy <= d*d`).
+    #[default]
+    Round,
+    /// Solid axis-aligned square brush stamp.
+    Square,
+    /// Hard 1×1 pixel stamp ignoring [`StrokeStyle::size`].
+    Pixel1px,
+    /// Diamond (Manhattan-norm) brush stamp (`|ux| + |uy| <= d`).
+    Diamond,
+    /// Circular brush stamp masked to a world-aligned checkerboard (`((x ^ y) & 1) == 0`).
+    Dither,
+}
+
+impl BrushTip {
+    /// All supported brush tip shapes in canonical UI order.
+    pub const ALL: [Self; 5] = [
+        Self::Round,
+        Self::Square,
+        Self::Pixel1px,
+        Self::Diamond,
+        Self::Dither,
+    ];
+
+    /// Returns the lowercase wire name (`"round"`, `"square"`, `"pixel_1px"`, `"diamond"`, `"dither"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Round => "round",
+            Self::Square => "square",
+            Self::Pixel1px => "pixel_1px",
+            Self::Diamond => "diamond",
+            Self::Dither => "dither",
+        }
+    }
+
+    /// Parses a lowercase wire name into a [`BrushTip`].
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw {
+            "round" => Some(Self::Round),
+            "square" => Some(Self::Square),
+            "pixel_1px" => Some(Self::Pixel1px),
+            "diamond" => Some(Self::Diamond),
+            "dither" => Some(Self::Dither),
+            _ => None,
+        }
+    }
+}
+
+/// Stroke thickness, fill, and brush tip parameters for rasterization tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StrokeStyle {
     /// Brush or outline diameter in pixels (values `< 1` are treated as `1`).
     pub size: u16,
     /// Whether `Rect` and `Ellipse` fill their interiors (`true`) or draw outlines (`false`).
     pub filled: bool,
+    /// Brush stamp shape used by freehand stamps and [`Canvas::draw_line`].
+    pub tip: BrushTip,
 }
 
 impl Default for StrokeStyle {
@@ -173,24 +227,115 @@ impl Default for StrokeStyle {
         Self {
             size: 1,
             filled: false,
+            tip: BrushTip::Round,
         }
     }
 }
 
 impl StrokeStyle {
-    /// Creates a [`StrokeStyle`] with `size` clamped to at least `1`.
+    /// Creates a [`StrokeStyle`] with `size` clamped to at least `1` and [`BrushTip::Round`].
     #[must_use]
     pub const fn new(size: u16, filled: bool) -> Self {
         Self {
             size: if size == 0 { 1 } else { size },
             filled,
+            tip: BrushTip::Round,
         }
+    }
+
+    /// Returns a copy of `self` with `tip` set.
+    #[must_use]
+    pub const fn with_tip(mut self, tip: BrushTip) -> Self {
+        self.tip = tip;
+        self
     }
 
     /// Returns `self.size` clamped to at least `1`.
     #[must_use]
     pub const fn effective_size(self) -> u16 {
         if self.size == 0 { 1 } else { self.size }
+    }
+
+    /// Returns the effective brush stamp diameter: `1` for [`BrushTip::Pixel1px`],
+    /// otherwise [`Self::effective_size`]. Preserves the stored [`Self::size`].
+    #[must_use]
+    pub const fn effective_stamp_size(self) -> u16 {
+        if matches!(self.tip, BrushTip::Pixel1px) {
+            1
+        } else {
+            self.effective_size()
+        }
+    }
+}
+
+/// Returns inclusive `(min_off, max_off)` pixel offsets around a stamp center for `style`.
+#[must_use]
+pub const fn brush_stamp_bounds(style: StrokeStyle) -> (i64, i64) {
+    let d = style.effective_stamp_size() as i64;
+    if d == 1 {
+        (0, 0)
+    } else {
+        (-((d - 1) / 2), d / 2)
+    }
+}
+
+/// Checks whether stamp offset `(dx, dy)` at world coordinate `(wx, wy)` belongs to `tip`.
+#[inline]
+const fn stamp_contains_offset(
+    tip: BrushTip,
+    d: i64,
+    parity: i64,
+    wx: i64,
+    wy: i64,
+    dx: i64,
+    dy: i64,
+) -> bool {
+    if d == 1 {
+        return dx == 0 && dy == 0;
+    }
+    match tip {
+        BrushTip::Pixel1px => dx == 0 && dy == 0,
+        BrushTip::Square => true,
+        BrushTip::Round => {
+            let ux = 2 * dx - parity;
+            let uy = 2 * dy - parity;
+            ux * ux + uy * uy <= d * d
+        }
+        BrushTip::Diamond => {
+            let ux = 2 * dx - parity;
+            let uy = 2 * dy - parity;
+            ux.abs() + uy.abs() <= d
+        }
+        BrushTip::Dither => {
+            let ux = 2 * dx - parity;
+            let uy = 2 * dy - parity;
+            ux * ux + uy * uy <= d * d && (((wx ^ wy) & 1) == 0)
+        }
+    }
+}
+
+/// Visits every raw (unclipped) pixel coordinate painted by `style` centered at `center`.
+/// Shared by [`Canvas::draw_brush_stamp_styled`] and UI 1:1 stamp previews.
+pub fn for_each_brush_stamp_pixel(center: Point, style: StrokeStyle, mut visit: impl FnMut(Point)) {
+    let d = i64::from(style.effective_stamp_size());
+    if d == 1 {
+        visit(center);
+        return;
+    }
+    let (min_off, max_off) = brush_stamp_bounds(style);
+    let parity = (d - 1) % 2;
+    let cx = i64::from(center.x);
+    let cy = i64::from(center.y);
+    for dy in min_off..=max_off {
+        let wy = cy + dy;
+        let py = center.y.wrapping_add(i32::try_from(dy).unwrap_or(0));
+        for dx in min_off..=max_off {
+            let wx = cx + dx;
+            if stamp_contains_offset(style.tip, d, parity, wx, wy, dx, dy) {
+                let px = center.x.wrapping_add(i32::try_from(dx).unwrap_or(0));
+                visit(Point::new(px, py));
+            }
+        }
     }
 }
 
@@ -300,11 +445,11 @@ fn point_in_ellipse(x: i64, y: i64, min_x: i64, max_x: i64, min_y: i64, max_y: i
     term_x <= limit - term_y
 }
 
-/// Returns whether a circular brush stamp of diameter `size.max(1)` centered at
-/// `center` paints at least one pixel on a `width x height` canvas.
-/// Matches [`Canvas::draw_brush_stamp`] pixel-for-pixel in `O(1)`.
-fn stamp_touches_canvas(width: u32, height: u32, center: Point, size: u16) -> bool {
-    let d = i64::from(size.max(1));
+/// Returns whether a brush stamp with `style` centered at `center` paints at least
+/// one pixel on a `width x height` canvas.
+/// Matches [`Canvas::draw_brush_stamp_styled`] pixel-for-pixel in `O(1)`.
+fn stamp_touches_canvas(width: u32, height: u32, center: Point, style: StrokeStyle) -> bool {
+    let d = i64::from(style.effective_stamp_size());
     let cx = i64::from(center.x);
     let cy = i64::from(center.y);
     let w = i64::from(width);
@@ -313,8 +458,7 @@ fn stamp_touches_canvas(width: u32, height: u32, center: Point, size: u16) -> bo
         return 0 <= cx && cx < w && 0 <= cy && cy < h;
     }
 
-    let min_off = -((d - 1) / 2);
-    let max_off = d / 2;
+    let (min_off, max_off) = brush_stamp_bounds(style);
     let parity = (d - 1) % 2;
 
     let col_start = min_off.max(-cx);
@@ -329,7 +473,33 @@ fn stamp_touches_canvas(width: u32, height: u32, center: Point, size: u16) -> bo
     let dy = 0_i64.clamp(row_start, row_end);
     let ux = 2 * dx - parity;
     let uy = 2 * dy - parity;
-    ux * ux + uy * uy <= d * d
+    match style.tip {
+        BrushTip::Pixel1px | BrushTip::Square => true,
+        BrushTip::Round => ux * ux + uy * uy <= d * d,
+        BrushTip::Diamond => ux.abs() + uy.abs() <= d,
+        BrushTip::Dither => {
+            let r2 = d * d;
+            if ux * ux + uy * uy > r2 {
+                return false;
+            }
+            if (((cx + dx) ^ (cy + dy)) & 1) == 0 {
+                return true;
+            }
+            // Any axis neighbor inside the clipped box flips checkerboard parity to even.
+            // Because `dx, dy` minimize `ux^2, uy^2` on the box, no other point can lie
+            // inside the round disc unless at least one in-box axis neighbor does.
+            for (nx, ny) in [(dx - 1, dy), (dx + 1, dy), (dx, dy - 1), (dx, dy + 1)] {
+                if col_start <= nx && nx <= col_end && row_start <= ny && ny <= row_end {
+                    let nux = 2 * nx - parity;
+                    let nuy = 2 * ny - parity;
+                    if nux * nux + nuy * nuy <= r2 {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+    }
 }
 
 /// Walks the clipped integer Bresenham points between `from` and `to` for a brush
@@ -387,17 +557,17 @@ fn for_each_line_point(
 }
 
 impl Canvas {
-    /// Returns whether a circular brush stroke from `from` to `to` with `style`
+    /// Returns whether a brush stroke from `from` to `to` with `style`
     /// paints at least one pixel on this canvas.
     #[must_use]
     pub fn stroke_reaches_canvas(&self, from: Point, to: Point, style: StrokeStyle) -> bool {
-        let size = style.effective_size();
+        let size = style.effective_stamp_size();
         if from == to {
-            return stamp_touches_canvas(self.width(), self.height(), from, size);
+            return stamp_touches_canvas(self.width(), self.height(), from, style);
         }
 
         for_each_line_point(self.width(), self.height(), from, to, size, |point| {
-            if stamp_touches_canvas(self.width(), self.height(), point, size) {
+            if stamp_touches_canvas(self.width(), self.height(), point, style) {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
@@ -408,14 +578,19 @@ impl Canvas {
 
     /// Rasterizes a circular brush stamp of diameter `size.max(1)` centered at `center`.
     pub fn draw_brush_stamp(&mut self, center: Point, color: Color, size: u16) {
-        let d = i64::from(size.max(1));
+        self.draw_brush_stamp_styled(center, color, StrokeStyle::new(size, false));
+    }
+
+    /// Rasterizes a brush stamp using `style`'s [`BrushTip`] and effective stamp diameter
+    /// centered at `center`, clipping cleanly to canvas bounds.
+    pub fn draw_brush_stamp_styled(&mut self, center: Point, color: Color, style: StrokeStyle) {
+        let d = i64::from(style.effective_stamp_size());
         if d == 1 {
             let _ = self.set_pixel(center.x, center.y, color);
             return;
         }
 
-        let min_off = -((d - 1) / 2);
-        let max_off = d / 2;
+        let (min_off, max_off) = brush_stamp_bounds(style);
         let parity = (d - 1) % 2;
 
         let cx = i64::from(center.x);
@@ -431,15 +606,13 @@ impl Canvas {
         let col_end = max_off.min(w - 1 - cx);
         let row_start = min_off.max(-cy);
         let row_end = max_off.min(h - 1 - cy);
-        let r2 = d * d;
 
         for dy in row_start..=row_end {
-            let uy = 2 * dy - parity;
-            let uy2 = uy * uy;
+            let wy = cy + dy;
             for dx in col_start..=col_end {
-                let ux = 2 * dx - parity;
-                if ux * ux + uy2 <= r2
-                    && let (Ok(px), Ok(py)) = (i32::try_from(cx + dx), i32::try_from(cy + dy))
+                let wx = cx + dx;
+                if stamp_contains_offset(style.tip, d, parity, wx, wy, dx, dy)
+                    && let (Ok(px), Ok(py)) = (i32::try_from(wx), i32::try_from(wy))
                 {
                     let _ = self.set_pixel(px, py, color);
                 }
@@ -447,19 +620,19 @@ impl Canvas {
         }
     }
 
-    /// Rasterizes a continuous stroke of circular brush stamps from `from` to `to`
+    /// Rasterizes a continuous stroke of brush stamps from `from` to `to`
     /// using Bresenham's line algorithm so fast pointer moves never leave gaps.
     pub fn draw_line(&mut self, from: Point, to: Point, color: Color, style: StrokeStyle) {
-        let size = style.effective_size();
+        let size = style.effective_stamp_size();
         let _ = for_each_line_point(self.width(), self.height(), from, to, size, |point| {
-            self.draw_brush_stamp(point, color, size);
+            self.draw_brush_stamp_styled(point, color, style);
             ControlFlow::Continue(())
         });
     }
 
     /// Draws an axis-aligned rectangle between `start` and `end` (any drag direction).
     /// When `style.filled` is `true`, fills the interior; otherwise strokes the 4 edges
-    /// using `style`.
+    /// using circular brush stamps of diameter `style.effective_size()`.
     pub fn draw_rect(&mut self, start: Point, end: Point, color: Color, style: StrokeStyle) {
         let min_x = start.x.min(end.x);
         let max_x = start.x.max(end.x);
@@ -484,8 +657,9 @@ impl Canvas {
             return;
         }
 
+        let outline = StrokeStyle::new(style.effective_size(), false);
         if min_x == max_x && min_y == max_y {
-            self.draw_brush_stamp(start, color, style.effective_size());
+            self.draw_brush_stamp(start, color, outline.size);
             return;
         }
 
@@ -494,10 +668,10 @@ impl Canvas {
         let bottom_left = Point::new(min_x, max_y);
         let bottom_right = Point::new(max_x, max_y);
 
-        self.draw_line(top_left, top_right, color, style);
-        self.draw_line(bottom_left, bottom_right, color, style);
-        self.draw_line(top_left, bottom_left, color, style);
-        self.draw_line(top_right, bottom_right, color, style);
+        self.draw_line(top_left, top_right, color, outline);
+        self.draw_line(bottom_left, bottom_right, color, outline);
+        self.draw_line(top_left, bottom_left, color, outline);
+        self.draw_line(top_right, bottom_right, color, outline);
     }
 
     /// Stamps an ellipse perimeter point if it falls within the padded canvas bounds.
@@ -655,7 +829,7 @@ impl Canvas {
 
     /// Draws an ellipse inscribed in the bounding box `[start, end]` (any drag direction).
     /// When `style.filled` is `true`, fills the interior; otherwise strokes the perimeter
-    /// using `style`.
+    /// using circular brush stamps of diameter `style.effective_size()`.
     pub fn draw_ellipse(&mut self, start: Point, end: Point, color: Color, style: StrokeStyle) {
         let x_lo = start.x.min(end.x);
         let x_hi = start.x.max(end.x);
@@ -689,7 +863,7 @@ impl Canvas {
             let line_style = if style.filled {
                 StrokeStyle::new(1, false)
             } else {
-                style
+                StrokeStyle::new(size, false)
             };
             self.draw_line(
                 Point::new(x_lo, y_lo),

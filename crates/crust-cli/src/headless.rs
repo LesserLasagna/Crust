@@ -22,6 +22,7 @@ fn canvas_state_json(canvas: &Canvas, file: &Path) -> Value {
         "primary_color": "#000000",
         "secondary_color": "#FFFFFF",
         "active_tool": "pencil",
+        "brush_tip": "round",
         "undo_depth": 0,
         "redo_depth": 0,
         "can_undo": false,
@@ -319,9 +320,9 @@ fn execute_headless_draw(cmd: &Command, file: &Path) -> Result<CliOutput, Runtim
                 StrokeTool::Pencil => Color::BLACK,
                 StrokeTool::Eraser => Color::WHITE,
             });
-            let style = StrokeStyle::new(spec.size, false);
+            let style = StrokeStyle::new(spec.size, false).with_tip(spec.tip);
             if let Some(&first) = spec.points.first() {
-                canvas.draw_brush_stamp(first, draw_color, style.effective_size());
+                canvas.draw_brush_stamp_styled(first, draw_color, style);
                 let mut prev = first;
                 for &next in spec.points.iter().skip(1) {
                     canvas.draw_line(prev, next, draw_color, style);

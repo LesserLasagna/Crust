@@ -507,7 +507,7 @@ fn draw_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Val
                 .iter()
                 .map(|p| json!({"x": p.x, "y": p.y}))
                 .collect();
-            let mut obj = json!({"tool": spec.tool.as_str(), "size": spec.size, "points": pts});
+            let mut obj = json!({"tool": spec.tool.as_str(), "size": spec.size, "tip": spec.tip.as_str(), "points": pts});
             if let (Some(c), Some(m)) = (spec.color, obj.as_object_mut()) {
                 m.insert("color".to_owned(), Value::String(format_color_hex(c)));
             }

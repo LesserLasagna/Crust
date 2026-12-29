@@ -95,6 +95,7 @@ pub(super) enum ApiCommand {
         tool: StrokeKind,
         color: Option<Color>,
         size: u16,
+        tip: crust_core::BrushTip,
         points: Vec<Point>,
     },
     DrawShape {
@@ -366,7 +367,7 @@ pub(super) fn parse_canvas_clear(body: &[u8]) -> Result<ApiCommand, ApiError> {
 
 pub(super) fn parse_draw_stroke(body: &[u8]) -> Result<ApiCommand, ApiError> {
     let map = parse_required_object(body)?;
-    reject_unknown_fields(&map, &["tool", "color", "size", "points"])?;
+    reject_unknown_fields(&map, &["tool", "color", "size", "tip", "points"])?;
     let tool = match required_field(&map, "tool")?.as_str() {
         Some("pencil") => StrokeKind::Pencil,
         Some("eraser") => StrokeKind::Eraser,
@@ -376,6 +377,17 @@ pub(super) fn parse_draw_stroke(body: &[u8]) -> Result<ApiCommand, ApiError> {
     let size = match map.get("size") {
         None => 1,
         Some(val) => parse_u16_range(val, "size", 1, 64)?,
+    };
+    let tip = match map.get("tip") {
+        None => crust_core::BrushTip::Round,
+        Some(val) => val
+            .as_str()
+            .and_then(crust_core::BrushTip::from_wire)
+            .ok_or_else(|| {
+                invalid_param(
+                    "'tip' must be 'round', 'square', 'pixel_1px', 'diamond', or 'dither'",
+                )
+            })?,
     };
     let raw_points = required_field(&map, "points")?
         .as_array()
@@ -393,6 +405,7 @@ pub(super) fn parse_draw_stroke(body: &[u8]) -> Result<ApiCommand, ApiError> {
         tool,
         color,
         size,
+        tip,
         points,
     })
 }

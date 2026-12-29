@@ -964,6 +964,64 @@ fn draw_text_with_align_and_outline_and_validation() {
     );
 }
 
+#[test]
+fn draw_stroke_brush_tips_state_reflection_and_openapi_parity() {
+    use crust_core::{BrushTip, Color, Point, StrokeStyle};
+
+    let mut state = PaintAppState::with_canvas(Canvas::new(16, 16, Color::WHITE).unwrap());
+
+    // Default state reports brush_tip = "round"
+    let initial = execute_command(&mut state, parse_route("GET", "/v1/state", b"").unwrap());
+    assert_eq!(initial.status, 200);
+    let initial_json: Value = serde_json::from_slice(&initial.body).unwrap();
+    assert_eq!(initial_json["brush_tip"], "round");
+
+    // Invalid tip rejected with 422 without mutating canvas, history, or brush_tip
+    let bad = parse_route(
+        "POST",
+        "/v1/draw/stroke",
+        br##"{"tool":"pencil","color":"#FF0000","size":5,"tip":"star","points":[{"x":8,"y":8}]}"##,
+    )
+    .unwrap_err();
+    assert_eq!(bad.into_response().status, 422);
+    assert_eq!(state.history.undo_len(), 0);
+    assert_eq!(state.brush_tip(), BrushTip::Round);
+
+    // Every valid BrushTip matches crust-core rasterization and updates GET /v1/state
+    for tip in BrushTip::ALL {
+        let mut s = PaintAppState::with_canvas(Canvas::new(16, 16, Color::WHITE).unwrap());
+        let body = serde_json::to_vec(&json!({
+            "tool": "pencil",
+            "color": "#000000",
+            "size": 5,
+            "tip": tip.as_str(),
+            "points": [{"x": 8, "y": 8}]
+        }))
+        .unwrap();
+        let cmd = parse_route("POST", "/v1/draw/stroke", &body).unwrap();
+        let resp = execute_command(&mut s, cmd);
+        assert_eq!(resp.status, 200);
+        let resp_json: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(resp_json["state"]["brush_tip"], tip.as_str());
+
+        let mut expected = Canvas::new(16, 16, Color::WHITE).unwrap();
+        expected.draw_brush_stamp_styled(
+            Point::new(8, 8),
+            Color::BLACK,
+            StrokeStyle::new(5, false).with_tip(tip),
+        );
+        assert_eq!(s.canvas.as_rgba(), expected.as_rgba(), "tip={tip:?}");
+        assert_eq!(s.brush_tip(), tip);
+    }
+
+    // OpenAPI schema defines BrushTip, DrawStrokeRequest.tip, and StateResponse.brush_tip
+    let spec = super::handlers::OPENAPI_YAML;
+    assert!(spec.contains("BrushTip:"));
+    assert!(spec.contains("enum: [round, square, pixel_1px, diamond, dither]"));
+    assert!(spec.contains("- brush_tip"));
+    assert!(spec.contains("$ref: \"#/components/schemas/BrushTip\""));
+}
+
 #[cfg(unix)]
 mod session_dir_privacy {
     use std::fs;

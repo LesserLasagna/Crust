@@ -615,6 +615,16 @@ impl PaintAppState {
         telemetry::record(Event::Tool, true, std::time::Duration::ZERO);
     }
 
+    /// Returns the active freehand brush tip shape.
+    pub(crate) const fn brush_tip(&self) -> crust_core::BrushTip {
+        self.style.tip
+    }
+
+    /// Sets the active freehand brush tip shape without altering stored `size`.
+    pub(crate) const fn set_brush_tip(&mut self, tip: crust_core::BrushTip) {
+        self.style.tip = tip;
+    }
+
     /// Sets brush/stroke diameter clamped to `[MIN_BRUSH_SIZE, MAX_BRUSH_SIZE]`.
     pub(crate) fn set_brush_size(&mut self, size: u16) {
         self.style.size = size.clamp(MIN_BRUSH_SIZE, MAX_BRUSH_SIZE);
@@ -711,7 +721,7 @@ impl PaintAppState {
                     self.history.push_labeled(&self.canvas, label);
                 }
                 self.canvas
-                    .draw_brush_stamp(point, color, self.style.effective_size());
+                    .draw_brush_stamp_styled(point, color, self.style);
                 self.drag = Some(DragState::Stroke {
                     last_point: point,
                     color,
@@ -990,10 +1000,11 @@ impl PaintAppState {
             }) => {
                 let end = self.shape_end(tool, start, current);
                 self.history.push_labeled(&self.canvas, tool_label(tool));
+                let shape_style = StrokeStyle::new(self.style.size, self.style.filled);
                 match tool {
-                    Tool::Line => self.canvas.draw_line(start, end, color, self.style),
-                    Tool::Rect => self.canvas.draw_rect(start, end, color, self.style),
-                    Tool::Ellipse => self.canvas.draw_ellipse(start, end, color, self.style),
+                    Tool::Line => self.canvas.draw_line(start, end, color, shape_style),
+                    Tool::Rect => self.canvas.draw_rect(start, end, color, shape_style),
+                    Tool::Ellipse => self.canvas.draw_ellipse(start, end, color, shape_style),
                     Tool::Pencil
                     | Tool::Eraser
                     | Tool::Fill
@@ -1249,7 +1260,7 @@ impl PaintAppState {
                 start,
                 end,
                 color,
-                self.style,
+                StrokeStyle::new(self.style.size, self.style.filled),
             );
             &self.preview_buf
         } else if let Some(floating) = self.selection.as_ref().and_then(|s| s.floating.as_ref()) {
