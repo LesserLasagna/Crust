@@ -94,16 +94,23 @@ fn a11y_dark_and_light_render_without_brackets_and_with_inverse_text() {
                 _ => None,
             })
             .expect("active tool tile filled with accent_coral");
+        let mesh_has_inverse = |m: &egui::Mesh| {
+            !m.vertices.is_empty()
+                && m.vertices
+                    .iter()
+                    .all(|v| v.color == palette.text_inverse && active_tile_rect.contains(v.pos))
+        };
         let shape_has_inverse = |s: &egui::Shape| match s {
+            egui::Shape::Mesh(m) => mesh_has_inverse(m),
             egui::Shape::Rect(r) => {
                 r.fill == palette.text_inverse && active_tile_rect.contains_rect(r.rect)
             }
-            egui::Shape::Vec(children) => children.iter().any(|child| {
-                matches!(
-                    child,
-                    egui::Shape::Rect(r)
-                        if r.fill == palette.text_inverse && active_tile_rect.contains_rect(r.rect)
-                )
+            egui::Shape::Vec(children) => children.iter().any(|child| match child {
+                egui::Shape::Mesh(m) => mesh_has_inverse(m),
+                egui::Shape::Rect(r) => {
+                    r.fill == palette.text_inverse && active_tile_rect.contains_rect(r.rect)
+                }
+                _ => false,
             }),
             _ => false,
         };

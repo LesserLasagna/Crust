@@ -274,9 +274,9 @@ const BRUSH_TIP_DITHER: [&str; 10] = [
     ".#.#.#.#.#",
     "#.#.#.#.#.",
     ".#.#.#.#.#",
-    ".#.#.#.#..",
-    "..#.#.#...",
-    "...#.#....",
+    "..#.#.#.#.",
+    "...#.#.#..",
+    "....#.#...",
 ];
 
 /// Returns a 10x10 pixel bitmap (`'#'` = pixel on, `'.'` = off) for each [`BrushTip`].
@@ -526,6 +526,9 @@ pub(super) fn paint_bitmap_with(
         .clamp(bounds.min.y, (bounds.max.y - grid_h).max(bounds.min.y));
     let accent_color = accent.unwrap_or(primary);
 
+    // Emit pixel-exact quads via a single unfeathered `Mesh`: `epaint`'s feathered
+    // `RectShape` collapses `1×1` physical-pixel rects to a zero-area point.
+    let mut mesh = egui::Mesh::default();
     for (r, row) in rows.iter().enumerate() {
         for (c, byte) in row.bytes().enumerate() {
             let color = match byte {
@@ -544,8 +547,11 @@ pub(super) fn paint_bitmap_with(
                 ((r + 1) as f32).mul_add(cell, origin_y),
             );
             let cell_rect = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
-            painter.rect_filled(cell_rect, 0.0, color);
+            mesh.add_colored_rect(cell_rect, color);
         }
+    }
+    if !mesh.vertices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
     }
 }
 
@@ -634,6 +640,19 @@ mod tests {
                 active += row.bytes().filter(|&b| b == b'#').count();
             }
             assert!(active >= 10, "tip {tip:?} bitmap too sparse");
+        }
+        // Dither icon matches Round masked to checkerboard parity `((x ^ y) & 1) == 1`.
+        let round = brush_tip_bitmap(BrushTip::Round);
+        let dither = brush_tip_bitmap(BrushTip::Dither);
+        for (y, (r_row, d_row)) in round.iter().zip(dither.iter()).enumerate() {
+            for (x, (rb, db)) in r_row.bytes().zip(d_row.bytes()).enumerate() {
+                let expected = if rb == b'#' && ((x ^ y) & 1) == 1 {
+                    b'#'
+                } else {
+                    b'.'
+                };
+                assert_eq!(db, expected, "dither icon parity mismatch at ({x}, {y})");
+            }
         }
     }
 
@@ -737,10 +756,10 @@ mod tests {
                 );
             });
             accent_out.textures_delta.clear();
-            let painted_accent = accent_out
-                .shapes
-                .iter()
-                .any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == unique_accent));
+            let painted_accent = accent_out.shapes.iter().any(|c| match &c.shape {
+                egui::Shape::Mesh(m) => m.vertices.iter().any(|v| v.color == unique_accent),
+                _ => false,
+            });
             assert!(painted_accent, "expected '*' accent pixel at scale {scale}");
         }
     }
@@ -766,9 +785,18 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|c| match &c.shape {
-                egui::Shape::Rect(r) if r.fill == egui::Color32::WHITE => Some(r.rect),
+                egui::Shape::Mesh(m) => Some(
+                    m.vertices
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|q| q.iter().all(|v| v.color == egui::Color32::WHITE))
+                        .map(|q| egui::Rect::from_points(&[q[0].pos, q[1].pos, q[2].pos, q[3].pos]))
+                        .collect::<Vec<_>>(),
+                ),
                 _ => None,
             })
+            .flatten()
             .collect();
         assert!(!rects.is_empty());
         let expected_cell = 1.0 / ppp;

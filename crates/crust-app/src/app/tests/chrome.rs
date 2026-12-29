@@ -772,6 +772,28 @@ fn theme_transition_refreshes_root_ui_style_on_first_frame() {
     revert.textures_delta.clear();
 }
 
+fn mesh_cell_rects(
+    shapes: &[egui::epaint::ClippedShape],
+    color: egui::Color32,
+    max_cell: f32,
+) -> Vec<egui::Rect> {
+    shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            egui::Shape::Mesh(m) => Some(m),
+            _ => None,
+        })
+        .flat_map(|m| m.vertices.as_chunks::<4>().0.iter())
+        .filter_map(|q| {
+            if !q.iter().all(|v| v.color == color) {
+                return None;
+            }
+            let rect = egui::Rect::from_points(&[q[0].pos, q[1].pos, q[2].pos, q[3].pos]);
+            (rect.width() <= max_cell && rect.height() <= max_cell).then_some(rect)
+        })
+        .collect()
+}
+
 #[test]
 fn status_badge_icon_and_label_do_not_overlap_at_half_dpi() {
     let ds = theme::ThemePalette::dawn_signalis();
@@ -813,20 +835,10 @@ fn status_badge_icon_and_label_do_not_overlap_at_half_dpi() {
             _ => None,
         })
         .expect("modified status badge label rendered");
-    let icon_cells: Vec<egui::Rect> = out
-        .shapes
-        .iter()
-        .filter_map(|c| match &c.shape {
-            egui::Shape::Rect(r)
-                if r.fill == ds.status_waiting
-                    && r.rect.center().y >= label_pos.y - 10.0
-                    && r.rect.center().y <= label_pos.y + 24.0
-                    && r.rect.width() <= 2.5
-                    && r.rect.height() <= 2.5 =>
-            {
-                Some(r.rect)
-            }
-            _ => None,
+    let icon_cells: Vec<egui::Rect> = mesh_cell_rects(&out.shapes, ds.status_waiting, 2.5)
+        .into_iter()
+        .filter(|rect| {
+            rect.center().y >= label_pos.y - 10.0 && rect.center().y <= label_pos.y + 24.0
         })
         .collect();
     assert!(!icon_cells.is_empty(), "status badge icon pixels rendered");
@@ -1054,20 +1066,12 @@ fn assert_status_bar_glyphs_fit_at_dpi(
             _ => None,
         })
         .expect("Timeline toggle chip rect rendered");
-    let chevron_cells: Vec<egui::Rect> = shapes
-        .iter()
-        .filter_map(|c| match &c.shape {
-            egui::Shape::Rect(r)
-                if r.fill == tl_color
-                    && r.rect.width() <= max_cell
-                    && r.rect.height() <= max_cell
-                    && r.rect.center().x > tl_rect.right()
-                    && r.rect.center().y >= chip_rect.top() - 30.0
-                    && r.rect.center().y <= chip_rect.bottom() + 30.0 =>
-            {
-                Some(r.rect)
-            }
-            _ => None,
+    let chevron_cells: Vec<egui::Rect> = mesh_cell_rects(shapes, tl_color, max_cell)
+        .into_iter()
+        .filter(|rect| {
+            rect.center().x > tl_rect.right()
+                && rect.center().y >= chip_rect.top() - 30.0
+                && rect.center().y <= chip_rect.bottom() + 30.0
         })
         .collect();
     assert!(!chevron_cells.is_empty(), "chevron cells at ppp={ppp}");
@@ -1092,17 +1096,12 @@ fn assert_status_bar_glyphs_fit_at_dpi(
             _ => None,
         })
         .expect("modified label rendered");
-    for c in shapes {
-        if let egui::Shape::Rect(r) = &c.shape
-            && r.fill == ds.status_waiting
-            && r.rect.width() <= max_cell
-            && r.rect.height() <= max_cell
-            && r.rect.center().y >= chip_rect.top() - 20.0
-            && r.rect.center().y <= chip_rect.bottom() + 20.0
+    for rect in mesh_cell_rects(shapes, ds.status_waiting, max_cell) {
+        if rect.center().y >= chip_rect.top() - 20.0 && rect.center().y <= chip_rect.bottom() + 20.0
         {
             assert!(
-                r.rect.max.x <= mod_pos.x,
-                "status icon {r:?} overlaps label at x={} (ppp={ppp})",
+                rect.max.x <= mod_pos.x,
+                "status icon {rect:?} overlaps label at x={} (ppp={ppp})",
                 mod_pos.x
             );
         }
@@ -1136,20 +1135,12 @@ fn assert_collapse_and_checkbox_fit_at_dpi(
         })
         .next_back()
         .expect("timeline collapse button rect rendered");
-    let collapse_cells: Vec<egui::Rect> = shapes
-        .iter()
-        .filter_map(|c| match &c.shape {
-            egui::Shape::Rect(r)
-                if r.fill == ds.text
-                    && r.rect.width() <= btn_max_cell
-                    && r.rect.height() <= btn_max_cell
-                    && r.rect.center().x >= collapse_btn.left() - 20.0
-                    && r.rect.center().y >= collapse_btn.top() - 20.0
-                    && r.rect.center().y <= collapse_btn.bottom() + 20.0 =>
-            {
-                Some(r.rect)
-            }
-            _ => None,
+    let collapse_cells: Vec<egui::Rect> = mesh_cell_rects(shapes, ds.text, btn_max_cell)
+        .into_iter()
+        .filter(|rect| {
+            rect.center().x >= collapse_btn.left() - 20.0
+                && rect.center().y >= collapse_btn.top() - 20.0
+                && rect.center().y <= collapse_btn.bottom() + 20.0
         })
         .collect();
     assert!(!collapse_cells.is_empty(), "collapse cells at ppp={ppp}");
@@ -1182,19 +1173,11 @@ fn assert_collapse_and_checkbox_fit_at_dpi(
             _ => None,
         })
         .expect("Pixel Grid checkbox rect rendered");
-    let check_cells: Vec<egui::Rect> = menu_shapes
-        .iter()
-        .filter_map(|c| match &c.shape {
-            egui::Shape::Rect(r)
-                if r.fill == ds.accent_coral
-                    && r.rect.width() <= max_cell
-                    && r.rect.height() <= max_cell
-                    && r.rect.center().x <= grid_rect.left()
-                    && (r.rect.center().y - grid_rect.center().y).abs() < 20.0 =>
-            {
-                Some(r.rect)
-            }
-            _ => None,
+    let check_cells: Vec<egui::Rect> = mesh_cell_rects(menu_shapes, ds.accent_coral, max_cell)
+        .into_iter()
+        .filter(|rect| {
+            rect.center().x <= grid_rect.left()
+                && (rect.center().y - grid_rect.center().y).abs() < 20.0
         })
         .collect();
     assert!(!check_cells.is_empty(), "check cells at ppp={ppp}");

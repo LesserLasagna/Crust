@@ -724,22 +724,26 @@ fn brush_dot_cards_contain_all_bitmap_cells_across_dpi_scales() {
         let dot_cells: Vec<egui::Rect> = shapes
             .iter()
             .filter_map(|c| match &c.shape {
-                egui::Shape::Rect(r)
-                    if r.fill == ds.viewport
-                        && r.rect.width() <= 4.2
-                        && r.rect.height() <= 4.2
-                        && r.rect.center().x >= card_rect.left() - 6.0
-                        && r.rect.center().x <= card_rect.right() + 6.0
-                        && r.rect.center().y >= card_rect.top() - 6.0
-                        && r.rect.center().y <= card_rect.bottom() + 6.0 =>
-                {
-                    Some(r.rect)
-                }
+                egui::Shape::Mesh(m) => Some(
+                    m.vertices
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|q| q.iter().all(|v| v.color == ds.viewport))
+                        .map(|q| egui::Rect::from_points(&[q[0].pos, q[1].pos, q[2].pos, q[3].pos]))
+                        .filter(|r| card_rect.expand(6.0).contains_rect(*r))
+                        .collect::<Vec<_>>(),
+                ),
                 _ => None,
             })
+            .flatten()
             .collect();
         assert!(!dot_cells.is_empty(), "expected dot cells at {ppp} ppp");
         for cell in dot_cells {
+            assert!(
+                cell.width() > 0.0 && cell.height() > 0.0,
+                "degenerate zero-area dot cell {cell:?} at {ppp} ppp"
+            );
             assert!(
                 card_rect.expand(0.5).contains_rect(cell),
                 "dot cell {cell:?} escaped card {card_rect:?} at {ppp} ppp"
@@ -883,4 +887,105 @@ fn slim_rail_brush_tip_cards_switch_tip_paint_stroke_and_show_focus_ring() {
     app.state.continue_stroke(Point::new(19, 19));
     app.state.end_stroke();
     assert_eq!(app.state.canvas.as_rgba(), shape_expected.as_rgba());
+}
+
+#[test]
+fn brush_tip_and_dot_icons_emit_visible_non_degenerate_meshes() {
+    for layout in [
+        WorkspaceLayout::ContextualSidebar,
+        WorkspaceLayout::SlimRailTopStrip,
+    ] {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+        let mut app = new_isolated_app(&ctx, layout);
+        app.state.tool = Tool::Pencil;
+        app.state.set_brush_tip(BrushTip::Dither);
+        app.state.set_brush_size(32);
+        let _ = run_frame(&ctx, &mut app, screen, 1.0, vec![]);
+        let (shapes, tree) = run_frame(&ctx, &mut app, screen, 1.0, vec![]);
+        let tree = tree.expect("accesskit tree");
+        let palette = theme::active_palette(&ctx);
+
+        let check_card = |label: &str, selected: bool, expect_above_label: bool| {
+            let (_, card_rect, _) = find_a11y_node(&tree, label).expect("card node");
+            let tile_fill = if selected {
+                palette.accent_coral
+            } else {
+                palette.ground
+            };
+            let icon_color = if selected {
+                palette.text_inverse
+            } else {
+                palette.text
+            };
+            let bg_idx = shapes
+                .iter()
+                .position(|c| {
+                    matches!(
+                        &c.shape,
+                        egui::Shape::Rect(r)
+                            if r.fill == tile_fill
+                                && (r.rect.min - card_rect.min).length() < 0.5
+                                && (r.rect.max - card_rect.max).length() < 0.5
+                    )
+                })
+                .expect("tile background rect");
+
+            let icon_entry = shapes.iter().enumerate().skip(bg_idx + 1).find(|(_, c)| {
+                matches!(
+                    &c.shape,
+                    egui::Shape::Mesh(m)
+                        if !m.vertices.is_empty()
+                            && m.vertices.iter().all(|v| {
+                                v.color == icon_color && card_rect.expand(0.5).contains(v.pos)
+                            })
+                )
+            });
+            let (icon_idx, icon_clipped) = icon_entry
+                .unwrap_or_else(|| panic!("missing visible icon mesh for '{label}' in {layout:?}"));
+            assert!(icon_idx > bg_idx);
+            let prims = ctx.tessellate(vec![icon_clipped.clone()], 1.0);
+            let mut bbox = egui::Rect::NOTHING;
+            let mut tris = 0_usize;
+            for p in &prims {
+                if let egui::epaint::Primitive::Mesh(m) = &p.primitive {
+                    tris += m.indices.len() / 3;
+                    for v in &m.vertices {
+                        assert_eq!(v.color.a(), 255);
+                        bbox.extend_with(v.pos);
+                    }
+                }
+            }
+            assert!(tris >= 2, "expected non-empty triangles for '{label}'");
+            assert!(
+                bbox.width() >= 2.0 && bbox.height() >= 2.0,
+                "degenerate icon bbox {bbox:?} for '{label}' in {layout:?}"
+            );
+            assert!(
+                icon_clipped.clip_rect.contains_rect(bbox),
+                "icon bbox {bbox:?} clipped by {:?} for '{label}'",
+                icon_clipped.clip_rect
+            );
+            if expect_above_label {
+                assert!(
+                    bbox.max.y <= card_rect.center().y + 2.0,
+                    "tip icon {bbox:?} should sit in upper half of {card_rect:?} for '{label}'"
+                );
+            }
+        };
+
+        for (label, selected) in [
+            ("Round brush tip", false),
+            ("Square brush tip", false),
+            ("Pixel 1px brush tip", false),
+            ("Diamond brush tip", false),
+            ("Dither brush tip", true),
+        ] {
+            check_card(label, selected, true);
+        }
+        for preset in [1_u16, 2, 4, 8, 16, 32] {
+            check_card(&preset.to_string(), preset == 32, false);
+        }
+    }
 }

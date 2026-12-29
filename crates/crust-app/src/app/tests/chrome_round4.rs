@@ -297,18 +297,20 @@ fn compact_sidebar_tool_glyphs_stay_inside_tiles_at_quarter_dpi() {
     let select_cells: Vec<egui::Rect> = shapes
         .iter()
         .filter_map(|c| match &c.shape {
-            egui::Shape::Rect(r)
-                if r.fill == ds.viewport
-                    && r.rect.width() <= 4.2
-                    && r.rect.height() <= 4.2
-                    && r.rect.center().x >= select_tile.left() - 10.0
-                    && r.rect.center().x <= select_tile.right() + 10.0
-                    && r.rect.center().y >= select_tile.top() - 16.0
-                    && r.rect.center().y <= select_tile.bottom() + 20.0 =>
-            {
-                Some(r.rect)
-            }
+            egui::Shape::Mesh(m) => Some(m),
             _ => None,
+        })
+        .flat_map(|m| m.vertices.as_chunks::<4>().0.iter())
+        .filter_map(|q| {
+            let rect = egui::Rect::from_points(&[q[0].pos, q[1].pos, q[2].pos, q[3].pos]);
+            (q.iter().all(|v| v.color == ds.viewport)
+                && rect.width() <= 4.2
+                && rect.height() <= 4.2
+                && rect.center().x >= select_tile.left() - 10.0
+                && rect.center().x <= select_tile.right() + 10.0
+                && rect.center().y >= select_tile.top() - 16.0
+                && rect.center().y <= select_tile.bottom() + 20.0)
+                .then_some(rect)
         })
         .collect();
     assert!(!select_cells.is_empty(), "Select bitmap cells rendered");
