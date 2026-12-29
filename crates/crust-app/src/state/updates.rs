@@ -109,18 +109,14 @@ impl PaintAppState {
             self.persist_skipped_update_version(Some(version));
         } else {
             self.dismissed_update_version = Some(notification.latest);
+            "Update dismissed for this session (version label could not be saved)"
+                .clone_into(&mut self.status_message);
         }
     }
 
     /// Clears any persisted skipped update version while preserving newer
     /// persisted telemetry revocation and `auto_update` changes.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "retained for clearing skipped versions from state"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn clear_skipped_update_version(&mut self) {
         self.persist_skipped_update_version(None);
     }

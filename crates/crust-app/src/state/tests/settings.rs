@@ -796,6 +796,30 @@ fn update_popup_dismiss_is_session_only_and_skip_uses_semver_suppression() {
     assert!(!state.is_update_version_suppressed("0.2.1"));
 }
 
+#[test]
+fn skip_update_popup_version_surfaces_status_when_version_cannot_be_saved() {
+    use crate::updates::{RELEASES_URL, UpdateCheckState};
+
+    let mut state = PaintAppState::new();
+    state.update_check = UpdateCheckState::UpdateAvailable {
+        current: "0.1.0".to_owned(),
+        latest: "0.2.0\n1".to_owned(),
+        tag_name: "v0.2.0".to_owned(),
+        release_name: "Crust 0.2.0".to_owned(),
+        release_url: RELEASES_URL.to_owned(),
+        notes_excerpt: None,
+    };
+    assert!(state.show_update_popup_from_check());
+    state.skip_update_popup_version();
+    assert!(state.update_popup.is_none());
+    assert_eq!(state.preferences.skipped_update_version, None);
+    assert!(state.is_update_version_suppressed("0.2.0\n1"));
+    assert_eq!(
+        state.status_message,
+        "Update dismissed for this session (version label could not be saved)"
+    );
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn skip_and_clear_update_version_preserve_revoked_telemetry_and_auto_update() {

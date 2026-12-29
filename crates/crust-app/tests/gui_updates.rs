@@ -151,16 +151,20 @@ fn reload_to_update_routes_dirty_canvas_through_confirm_unsaved() {
     harness.run();
     harness.get_by_label("Save (unsaved)");
 
-    // Web-mode Reload to Update opens ConfirmUnsaved (Save / Discard / Cancel).
+    // Web-mode Reload to Update hides popup behind ConfirmUnsaved without discarding it.
     harness.get_by_label("Reload to Update").click();
     harness.run();
-    assert!(!harness.state().has_update_popup());
+    assert!(harness.query_by_label("UPDATE AVAILABLE").is_none());
+    assert!(harness.state().has_update_popup());
     harness.get_by_label("Unsaved Changes");
     harness.get_by_label("Save");
     harness.get_by_label("Discard");
     harness.get_by_label("Cancel").click();
     harness.run();
     harness.get_by_label("Save (unsaved)");
+    assert!(harness.state().has_update_popup());
+    harness.get_by_label("UPDATE AVAILABLE");
+    harness.get_by_label("Reload to Update");
 }
 
 #[test]
@@ -219,12 +223,41 @@ fn settings_privacy_toggle_updates_auto_update_with_save_and_cancel() {
 }
 
 #[test]
-fn update_popup_honors_aaa_large_targets_and_focus_rings() {
+fn update_popup_renders_across_all_four_themes_and_aaa_targets() {
     let mut app = PaintApp::new();
     assert!(app.notify_update_available("0.1.0", "0.2.0", "Release 0.2.0", RELEASES_URL));
     let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), app);
 
-    // Enable WCAG AAA mode and save.
+    // Default theme: Dawn × Signalis.
+    harness.get_by_label("UPDATE AVAILABLE");
+    for label in ["View Release", "Skip this version", "Dismiss"] {
+        assert_eq!(
+            harness.get_by_label(label).accesskit_node().role(),
+            Role::Button
+        );
+    }
+
+    // Switch to Nocturne Forge and verify all popup controls render cleanly.
+    harness.get_by_label("Edit").click();
+    harness.run();
+    harness.get_by_label("Settings... (Ctrl+,)").click();
+    harness.run();
+    harness.get_by_label("Interface").click();
+    harness.run();
+    harness.get_by_label("Nocturne Forge").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Button, "Save").click();
+    harness.run();
+    harness.run_steps(2);
+    harness.get_by_label("UPDATE AVAILABLE");
+    for label in ["View Release", "Skip this version", "Dismiss"] {
+        assert_eq!(
+            harness.get_by_label(label).accesskit_node().role(),
+            Role::Button
+        );
+    }
+
+    // Enable WCAG AAA mode (A11y Dark) and save.
     harness.get_by_label("Edit").click();
     harness.run();
     harness.get_by_label("Settings... (Ctrl+,)").click();

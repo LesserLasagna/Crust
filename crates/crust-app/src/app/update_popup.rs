@@ -229,7 +229,6 @@ impl PaintApp {
         match action {
             PopupAction::None => {}
             PopupAction::Reload => {
-                self.state.update_popup = None;
                 self.state.request_update_reload();
             }
             PopupAction::OpenRelease(url) => {
