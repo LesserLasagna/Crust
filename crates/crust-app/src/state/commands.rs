@@ -162,12 +162,6 @@ fn primary_hint(chords: &[Chord]) -> Option<String> {
         .map(Chord::label)
 }
 
-/// Formats a menu label with the primary visible chord suffix when present.
-#[must_use]
-fn format_menu_text(menu: &str, chords: &[Chord]) -> String {
-    primary_hint(chords).map_or_else(|| menu.to_owned(), |hint| format!("{menu} ({hint})"))
-}
-
 /// Formats all visible chords in `chords` separated by ` / `.
 #[must_use]
 fn format_chords_hint(chords: &[Chord]) -> String {
@@ -246,12 +240,6 @@ impl CommandEntry {
     #[must_use]
     pub(crate) fn hint(&self) -> String {
         format_chords_hint(self.chords)
-    }
-
-    /// Menu item text: the menu name followed by the primary shortcut hint, if any.
-    #[must_use]
-    pub(crate) fn menu_text(&self) -> String {
-        format_menu_text(self.menu, self.chords)
     }
 
     /// The tool this entry selects, if it is a tool command.
@@ -372,15 +360,20 @@ pub(crate) const CANCEL_CHORD: Chord = Chord::bare(Key::Escape);
 const BRUSH_SIZE_CHORDS: [Chord; 2] = [DECREASE_BRUSH_CHORD, INCREASE_BRUSH_CHORD];
 const CONFIRM_CANCEL_CHORDS: [Chord; 2] = [CONFIRM_CHORD, CANCEL_CHORD];
 
-/// Returns the `View` menu label for the Command Palette derived from
+const OMNI_BAR_MENU_LABEL: &str = "Command Palette...";
+
+/// Returns `(menu_label, primary_hint)` for the Command Palette derived from
 /// [`OMNI_BAR_CHORDS`].
 #[must_use]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) fn omni_bar_menu_text() -> String {
-    format_menu_text("Command Palette...", &OMNI_BAR_CHORDS)
+pub(crate) fn omni_bar_menu_parts() -> (&'static str, String) {
+    (
+        OMNI_BAR_MENU_LABEL,
+        primary_hint(&OMNI_BAR_CHORDS).unwrap_or_default(),
+    )
 }
 
 /// Shortcut listed in the Settings overview that is not an entry in [`COMMANDS`].
@@ -431,14 +424,17 @@ fn command_entry(command: OmniCommand) -> Option<&'static CommandEntry> {
     COMMANDS.iter().find(|entry| entry.command == command)
 }
 
-/// Returns the menu item text of `command` (empty when it is not in the table).
+/// Returns `(menu_label, primary_hint)` for `command`.
 #[must_use]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) fn menu_text(command: OmniCommand) -> String {
-    command_entry(command).map_or_else(String::new, CommandEntry::menu_text)
+pub(crate) fn menu_parts(command: OmniCommand) -> (&'static str, String) {
+    command_entry(command).map_or_else(
+        || ("", String::new()),
+        |entry| (entry.menu, primary_hint(entry.chords).unwrap_or_default()),
+    )
 }
 
 /// Tools in the order the tool panel and the Omni Bar display them.

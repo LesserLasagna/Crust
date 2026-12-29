@@ -164,26 +164,11 @@ pub(crate) struct ActiveSelection {
     pub(crate) floating: Option<FloatingSelection>,
 }
 
-/// Deferred document action waiting on unsaved-changes confirmation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) enum PendingAction {
-    /// Open the New Canvas modal.
-    NewCanvas,
-    /// Open a PNG file via the path prompt (desktop) or browser file picker (`wasm32`).
-    OpenPath,
-    /// Open a drag-and-dropped PNG image buffer.
-    OpenDropped,
-    /// Close the application window.
-    #[cfg_attr(
-        all(target_arch = "wasm32", not(test)),
-        expect(dead_code, reason = "window quit is desktop-only")
-    )]
-    Quit,
-}
+pub(crate) use persistence::{ExitAction, PendingAction};
 
 #[expect(
     clippy::redundant_pub_crate,
@@ -191,9 +176,14 @@ pub(crate) enum PendingAction {
 )]
 pub(crate) use commands::{
     CANCEL_CHORD, COMMANDS, CONFIRM_CHORD, CommandEntry, DECREASE_BRUSH_CHORD, EXTRA_SHORTCUTS,
-    INCREASE_BRUSH_CHORD, OmniCommand, chord_command, global_chord_command, menu_text,
-    omni_bar_menu_text, tool_hotkey, tool_order,
+    INCREASE_BRUSH_CHORD, OmniCommand, chord_command, global_chord_command, menu_parts,
+    omni_bar_menu_parts, tool_hotkey, tool_order,
 };
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) use formatting::dirty_status_word;
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
@@ -508,8 +498,12 @@ pub(crate) struct PaintAppState {
     max_texture_side: Option<u32>,
     /// Whether the GPU canvas texture needs re-upload.
     pub(crate) texture_dirty: bool,
-    /// Set to `true` when the user triggers Quit.
-    pub(crate) should_quit: bool,
+    /// Pending window exit or update relaunch action.
+    pub(crate) exit_action: ExitAction,
+    /// Executable path to relaunch when [`PendingAction::RestartForUpdate`] executes.
+    pub(crate) pending_update_exe: Option<std::path::PathBuf>,
+    /// Set to `true` when `wasm32` should reload the browser page for a web update.
+    pub(crate) should_reload_web: bool,
     /// Whether `Shift` is held, constraining `Line`, `Rect`, and `Ellipse` drags.
     pub(crate) constrain_shapes: bool,
     /// Open Text tool entry awaiting commit or cancel, if any.
@@ -590,7 +584,9 @@ impl PaintAppState {
             system_clipboard: Box::new(NoopClipboard),
             max_texture_side: None,
             texture_dirty: true,
-            should_quit: false,
+            exit_action: ExitAction::None,
+            pending_update_exe: None,
+            should_reload_web: false,
             constrain_shapes: false,
             text_entry: None,
             next_text_entry_id: 1,
@@ -637,39 +633,6 @@ impl PaintAppState {
     /// Toggles filled vs. outline rendering for `Rect` and `Ellipse`.
     pub(crate) const fn set_filled(&mut self, filled: bool) {
         self.style.filled = filled;
-    }
-
-    /// Sets the primary (foreground) color, refreshing any open text preview if it changed.
-    pub(crate) const fn set_primary_color(&mut self, color: Color) {
-        self.primary_color = color;
-        if let Some(entry) = &mut self.text_entry {
-            let entry_changed = entry.color.r != color.r
-                || entry.color.g != color.g
-                || entry.color.b != color.b
-                || entry.color.a != color.a;
-            if entry_changed {
-                entry.color = color;
-                self.texture_dirty = true;
-            }
-        }
-    }
-
-    /// Sets the secondary (background / eraser) color.
-    pub(crate) const fn set_secondary_color(&mut self, color: Color) {
-        self.secondary_color = color;
-    }
-
-    /// Swaps primary and secondary colors, refreshing any open text preview if primary changed.
-    pub(crate) const fn swap_colors(&mut self) {
-        let changed = self.primary_color.r != self.secondary_color.r
-            || self.primary_color.g != self.secondary_color.g
-            || self.primary_color.b != self.secondary_color.b
-            || self.primary_color.a != self.secondary_color.a;
-        std::mem::swap(&mut self.primary_color, &mut self.secondary_color);
-        if changed && let Some(entry) = &mut self.text_entry {
-            entry.color = self.primary_color;
-            self.texture_dirty = true;
-        }
     }
 
     /// Sets the viewport zoom, resetting non-finite values to `DEFAULT_ZOOM`
@@ -1392,32 +1355,6 @@ impl PaintAppState {
         self.modal = ActiveModal::None;
     }
 
-    /// Opens the `Help -> About Crust` modal dialog when no document modal is active.
-    pub(crate) fn open_about_modal(&mut self) {
-        if self.modal != ActiveModal::None
-            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
-        {
-            return;
-        }
-        self.drag = None;
-        self.modal = ActiveModal::About;
-    }
-
-    /// Opens the `Help -> Check for Updates...` modal dialog when no document modal is active.
-    pub(crate) fn open_check_updates_modal(&mut self) {
-        if self.modal != ActiveModal::None
-            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
-        {
-            return;
-        }
-        self.drag = None;
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.update_check = UpdateCheckState::WebManaged;
-        }
-        self.modal = ActiveModal::CheckUpdates;
-    }
-
     /// Dispatches a keyboard shortcut command.
     /// When a modal is open, only [`ShortcutCommand::CancelOrCloseModal`] is handled.
     pub(crate) fn handle_shortcut(&mut self, cmd: ShortcutCommand) {
@@ -1472,6 +1409,7 @@ impl PaintAppState {
 }
 
 mod clipboard;
+mod colors;
 mod commands;
 mod constrain;
 mod formatting;

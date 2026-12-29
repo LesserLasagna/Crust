@@ -8,8 +8,8 @@ use crust_core::{Canvas, MAX_CANVAS_RGBA_BYTES};
 use super::resize::parse_bounded_dimensions;
 use super::{ActiveModal, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, PaintAppState};
 use crate::preferences::{
-    ChromeDensity, MAX_HISTORY_LIMIT, MAX_PIXEL_GRID_ZOOM, MIN_HISTORY_LIMIT, MIN_PIXEL_GRID_ZOOM,
-    UserPreferences, format_hex_rgb, parse_hex_rgb,
+    AccessibilityConfig, ChromeDensity, MAX_HISTORY_LIMIT, MAX_PIXEL_GRID_ZOOM, MIN_HISTORY_LIMIT,
+    MIN_PIXEL_GRID_ZOOM, UiTheme, UserPreferences, WorkspaceLayout, format_hex_rgb, parse_hex_rgb,
 };
 
 /// Active section tab inside the `Settings...` modal dialog.
@@ -26,13 +26,21 @@ pub(crate) enum SettingsSection {
     History,
     /// Chrome density, shortcut-hint visibility, and keyboard shortcuts overview.
     Interface,
+    /// WCAG AAA themes, readable sans font, large targets, focus rings, and reduced flash.
+    Accessibility,
     /// Opt-in remote telemetry preference and privacy policy summary.
     Privacy,
 }
 
 impl SettingsSection {
     /// All section tabs in display order.
-    pub(crate) const ALL: [Self; 4] = [Self::Canvas, Self::History, Self::Interface, Self::Privacy];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Canvas,
+        Self::History,
+        Self::Interface,
+        Self::Accessibility,
+        Self::Privacy,
+    ];
 
     /// Display label for this tab.
     #[must_use]
@@ -41,6 +49,7 @@ impl SettingsSection {
             Self::Canvas => "Canvas & Defaults",
             Self::History => "History",
             Self::Interface => "Interface",
+            Self::Accessibility => "Accessibility",
             Self::Privacy => "Privacy & Telemetry",
         }
     }
@@ -81,6 +90,18 @@ pub(crate) struct SettingsDraft {
     pub(crate) chrome_density: ChromeDensity,
     /// Whether shortcut badges appear on tool tiles.
     pub(crate) show_shortcut_hints: bool,
+    /// Editable active UI theme (`DawnSignalis`, `NocturneForge`, `A11yDark`, or `A11yLight`).
+    pub(crate) theme: UiTheme,
+    /// Editable workspace panel layout (`ContextualSidebar` or `SlimRailTopStrip`).
+    pub(crate) workspace_layout: WorkspaceLayout,
+    /// Editable master WCAG AAA accessibility toggle.
+    pub(crate) accessible_ui_mode: bool,
+    /// Editable offline readable proportional sans font toggle (`>= 12.0` pt floor).
+    pub(crate) readable_sans_font: bool,
+    /// Editable `>= 28×28` pt interactive target toggle.
+    pub(crate) large_targets: bool,
+    /// Editable static `2.0`-pt outer focus ring & reduced flash toggle.
+    pub(crate) strong_focus_and_reduced_flash: bool,
     /// Opt-in remote telemetry preference.
     pub(crate) telemetry_opt_in: bool,
     /// Snapshot of `telemetry_opt_in` when this draft opened, used to avoid
@@ -108,9 +129,50 @@ impl SettingsDraft {
             history_transition_effects: prefs.history_transition_effects,
             chrome_density: prefs.chrome_density,
             show_shortcut_hints: prefs.show_shortcut_hints,
+            theme: prefs.theme,
+            workspace_layout: prefs.workspace_layout,
+            accessible_ui_mode: prefs.accessible_ui_mode,
+            readable_sans_font: prefs.readable_sans_font,
+            large_targets: prefs.large_targets,
+            strong_focus_and_reduced_flash: prefs.strong_focus_and_reduced_flash,
             telemetry_opt_in: prefs.telemetry_opt_in,
             initial_telemetry_opt_in: prefs.telemetry_opt_in,
             error: None,
+        }
+    }
+
+    /// Resolves effective runtime accessibility flags for live preview.
+    #[must_use]
+    pub(crate) const fn effective_accessibility(&self) -> AccessibilityConfig {
+        AccessibilityConfig::from_flags(
+            self.accessible_ui_mode,
+            self.readable_sans_font,
+            self.large_targets,
+            self.strong_focus_and_reduced_flash,
+        )
+    }
+
+    /// Toggles the master WCAG AAA accessibility switch, coupling the three granular
+    /// flags and switching between standard and AAA theme polarity.
+    pub(crate) const fn set_accessible_ui_mode(&mut self, enabled: bool) {
+        self.accessible_ui_mode = enabled;
+        self.readable_sans_font = enabled;
+        self.large_targets = enabled;
+        self.strong_focus_and_reduced_flash = enabled;
+        if enabled {
+            if !self.theme.is_a11y() {
+                self.theme = UiTheme::A11yDark;
+            }
+        } else if self.theme.is_a11y() {
+            self.theme = UiTheme::DawnSignalis;
+        }
+    }
+
+    /// Updates `draft.theme` and clears `accessible_ui_mode` when switching to a non-AAA theme.
+    pub(crate) const fn set_theme(&mut self, theme: UiTheme) {
+        self.theme = theme;
+        if !theme.is_a11y() {
+            self.accessible_ui_mode = false;
         }
     }
 
@@ -184,7 +246,14 @@ impl SettingsDraft {
             history_transition_effects: self.history_transition_effects,
             chrome_density: self.chrome_density,
             show_shortcut_hints: self.show_shortcut_hints,
+            theme: self.theme,
+            workspace_layout: self.workspace_layout,
+            accessible_ui_mode: self.accessible_ui_mode,
+            readable_sans_font: self.readable_sans_font,
+            large_targets: self.large_targets,
+            strong_focus_and_reduced_flash: self.strong_focus_and_reduced_flash,
             telemetry_opt_in: self.telemetry_opt_in,
+            auto_update: false,
         }
         .sanitized())
     }
@@ -368,31 +437,19 @@ impl PaintAppState {
         // while this draft only modified unrelated settings. An opt-out of this instance
         // that failed to persist still wins; a failed opt-in is never replayed, so a
         // newer stored revocation cannot be overwritten.
-        if !consent_changed && !self.telemetry_opt_out_unsaved {
-            let latest_consent = match &self.preferences_storage {
-                PreferencesStorage::MemoryOnly => None,
-                PreferencesStorage::PlatformDefault => {
-                    Some(crate::preferences::load_user_preferences().telemetry_opt_in)
-                }
-                #[cfg(all(not(target_arch = "wasm32"), test))]
-                PreferencesStorage::File(path) => {
-                    Some(crate::preferences::load_from_path(path).telemetry_opt_in)
-                }
-            };
-            if let Some(latest) = latest_consent {
-                validated.telemetry_opt_in = latest;
-            }
+        let persisted = self.latest_persisted_preferences();
+        if !consent_changed
+            && !self.telemetry_opt_out_unsaved
+            && let Some(latest) = &persisted
+        {
+            validated.telemetry_opt_in = latest.telemetry_opt_in;
         }
 
+        validated.auto_update = persisted
+            .as_ref()
+            .map_or(self.preferences.auto_update, |latest| latest.auto_update);
         self.apply_preferences(validated.clone());
-        let save_result = match &self.preferences_storage {
-            PreferencesStorage::MemoryOnly => Ok(()),
-            PreferencesStorage::PlatformDefault => {
-                crate::preferences::save_user_preferences(&validated)
-            }
-            #[cfg(all(not(target_arch = "wasm32"), test))]
-            PreferencesStorage::File(path) => crate::preferences::save_to_path(path, &validated),
-        };
+        let save_result = self.persist_preferences(&validated);
         self.telemetry_opt_out_unsaved = save_result.is_err()
             && if consent_changed {
                 !validated.telemetry_opt_in
@@ -406,5 +463,68 @@ impl PaintAppState {
                 self.status_message = format!("Settings applied (not persisted: {err})");
             }
         }
+    }
+
+    fn latest_persisted_preferences(&self) -> Option<crate::preferences::UserPreferences> {
+        match &self.preferences_storage {
+            PreferencesStorage::MemoryOnly => None,
+            PreferencesStorage::PlatformDefault => {
+                Some(crate::preferences::load_user_preferences())
+            }
+            #[cfg(all(not(target_arch = "wasm32"), test))]
+            PreferencesStorage::File(path) => Some(crate::preferences::load_from_path(path)),
+        }
+    }
+
+    fn persist_preferences(
+        &self,
+        prefs: &crate::preferences::UserPreferences,
+    ) -> Result<(), String> {
+        match &self.preferences_storage {
+            PreferencesStorage::MemoryOnly => Ok(()),
+            PreferencesStorage::PlatformDefault => crate::preferences::save_user_preferences(prefs),
+            #[cfg(all(not(target_arch = "wasm32"), test))]
+            PreferencesStorage::File(path) => crate::preferences::save_to_path(path, prefs),
+        }
+    }
+
+    /// Toggles and persists the `Help -> Auto-Update` preference.
+    pub(crate) fn set_auto_update(&mut self, enabled: bool) {
+        if !self.telemetry_opt_out_unsaved
+            && let Some(latest) = self.latest_persisted_preferences()
+        {
+            self.preferences.telemetry_opt_in = latest.telemetry_opt_in;
+        }
+        self.preferences.auto_update = enabled;
+        let save_result = self.persist_preferences(&self.preferences);
+        if let Err(err) = save_result {
+            self.status_message = format!("Auto-Update applied (not persisted: {err})");
+        }
+    }
+
+    /// Opens the `Help -> About Crust` modal dialog when no document modal is active.
+    pub(crate) fn open_about_modal(&mut self) {
+        if self.modal != ActiveModal::None
+            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
+        {
+            return;
+        }
+        self.drag = None;
+        self.modal = ActiveModal::About;
+    }
+
+    /// Opens the `Help -> Check for Updates...` modal dialog when no document modal is active.
+    pub(crate) fn open_check_updates_modal(&mut self) {
+        if self.modal != ActiveModal::None
+            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
+        {
+            return;
+        }
+        self.drag = None;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.update_check = crate::updates::UpdateCheckState::WebManaged;
+        }
+        self.modal = ActiveModal::CheckUpdates;
     }
 }

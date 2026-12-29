@@ -398,3 +398,272 @@ fn stored_default_dimensions_above_the_texture_limit_do_not_block_unrelated_save
         ActiveModal::Settings(draft) if draft.error.as_deref().is_some_and(|e| e.contains("64 MiB"))
     ));
 }
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn set_auto_update_preserves_newer_telemetry_revocation() {
+    let base = unique_temp_path("auto_update_revocation");
+    std::fs::create_dir_all(&base).unwrap();
+    let stored = base.join("preferences.json");
+
+    let consenting = UserPreferences {
+        telemetry_opt_in: true,
+        ..UserPreferences::default()
+    };
+    crate::preferences::save_to_path(&stored, &consenting).unwrap();
+
+    let mut first = PaintAppState::with_preferences(load_from_path(&stored));
+    first.set_preferences_storage(PreferencesStorage::File(stored.clone()));
+    let mut second = PaintAppState::with_preferences(load_from_path(&stored));
+    second.set_preferences_storage(PreferencesStorage::File(stored.clone()));
+
+    // Instance 2 revokes telemetry opt-in and persists it.
+    second.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut second.modal {
+        draft.telemetry_opt_in = false;
+    }
+    second.confirm_settings();
+    assert!(!load_from_path(&stored).telemetry_opt_in);
+
+    // Instance 1 toggles Auto-Update without clobbering Instance 2's revocation.
+    first.set_auto_update(true);
+    let after = load_from_path(&stored);
+    assert!(after.auto_update);
+    assert!(!after.telemetry_opt_in);
+    assert!(!first.preferences.telemetry_opt_in);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn confirm_settings_preserves_newer_auto_update_opt_out() {
+    let base = unique_temp_path("confirm_settings_auto_update_opt_out");
+    std::fs::create_dir_all(&base).unwrap();
+    let stored = base.join("preferences.json");
+
+    let initial = UserPreferences {
+        auto_update: true,
+        ..UserPreferences::default()
+    };
+    crate::preferences::save_to_path(&stored, &initial).unwrap();
+
+    let mut first = PaintAppState::with_preferences(load_from_path(&stored));
+    first.set_preferences_storage(PreferencesStorage::File(stored.clone()));
+    let mut second = PaintAppState::with_preferences(load_from_path(&stored));
+    second.set_preferences_storage(PreferencesStorage::File(stored.clone()));
+
+    // Instance 1 disables Auto-Update.
+    first.set_auto_update(false);
+    assert!(!load_from_path(&stored).auto_update);
+
+    // Instance 2 saves an unrelated Settings change; Auto-Update must stay false.
+    second.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut second.modal {
+        draft.brush_size_text = "6".to_owned();
+    }
+    second.confirm_settings();
+    let after = load_from_path(&stored);
+    assert_eq!(after.default_brush_size, 6);
+    assert!(!after.auto_update);
+    assert!(!second.preferences.auto_update);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn workspace_layout_roundtrips_defaults_when_omitted_and_resets() {
+    use crate::preferences::WorkspaceLayout;
+
+    // Omitted v1 JSON field defaults cleanly to ContextualSidebar.
+    let omitted = r#"{"version": 1, "interface": {"chrome_density": "compact"}}"#;
+    let parsed_omitted = UserPreferences::from_json_str(omitted);
+    assert_eq!(
+        parsed_omitted.workspace_layout,
+        WorkspaceLayout::ContextualSidebar
+    );
+    assert_eq!(parsed_omitted.chrome_density, ChromeDensity::Compact);
+
+    // Round-trip SlimRailTopStrip via JSON.
+    let custom = UserPreferences {
+        workspace_layout: WorkspaceLayout::SlimRailTopStrip,
+        ..UserPreferences::default()
+    };
+    let json = custom.to_json_string();
+    assert!(json.contains("\"workspace_layout\": \"slim_rail_top_strip\""));
+    let reloaded = UserPreferences::from_json_str(&json);
+    assert_eq!(reloaded.workspace_layout, WorkspaceLayout::SlimRailTopStrip);
+
+    // Reset Defaults in Settings draft restores ContextualSidebar.
+    let mut state = PaintAppState::new();
+    state.apply_preferences(custom);
+    state.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &state.modal {
+        assert_eq!(draft.workspace_layout, WorkspaceLayout::SlimRailTopStrip);
+    }
+    state.reset_settings_draft_to_defaults();
+    if let ActiveModal::Settings(draft) = &state.modal {
+        assert_eq!(draft.workspace_layout, WorkspaceLayout::ContextualSidebar);
+    }
+    state.confirm_settings();
+    assert_eq!(
+        state.preferences.workspace_layout,
+        WorkspaceLayout::ContextualSidebar
+    );
+}
+
+#[test]
+fn reset_colors_restores_black_and_white_and_syncs_open_text_entry() {
+    let mut state = PaintAppState::new();
+    state.set_primary_color(Color::RED);
+    state.set_secondary_color(Color::BLUE);
+    state.set_tool(Tool::Text);
+    state.begin_text_entry(Point::new(10, 10), PointerButton::Primary);
+    state.texture_dirty = false;
+
+    state.reset_colors();
+    assert_eq!(state.primary_color, Color::BLACK);
+    assert_eq!(state.secondary_color, Color::WHITE);
+    assert!(state.texture_dirty);
+    assert_eq!(
+        state.text_entry.as_ref().map(|e| e.color),
+        Some(Color::BLACK)
+    );
+
+    // Calling reset_colors again when already B/W leaves texture_dirty unchanged.
+    state.texture_dirty = false;
+    state.reset_colors();
+    assert!(!state.texture_dirty);
+}
+
+#[test]
+fn a11y_themes_and_accessibility_json_roundtrip_and_defaults() {
+    use crate::preferences::{AccessibilityConfig, UiTheme};
+
+    // Omitted v1 JSON fields default all accessibility toggles to false.
+    let omitted = r#"{"version": 1, "interface": {"theme": "dawn_signalis"}}"#;
+    let parsed = UserPreferences::from_json_str(omitted);
+    assert_eq!(parsed.theme, UiTheme::DawnSignalis);
+    assert!(!parsed.accessible_ui_mode);
+    assert!(!parsed.readable_sans_font);
+    assert!(!parsed.large_targets);
+    assert!(!parsed.strong_focus_and_reduced_flash);
+    assert_eq!(
+        parsed.effective_accessibility(),
+        AccessibilityConfig::default()
+    );
+
+    // Round-trip A11yDark and A11yLight + accessibility flags.
+    for (theme, expected_str) in [
+        (UiTheme::A11yDark, "a11y_dark"),
+        (UiTheme::A11yLight, "a11y_light"),
+    ] {
+        let prefs = UserPreferences {
+            theme,
+            accessible_ui_mode: true,
+            readable_sans_font: true,
+            large_targets: true,
+            strong_focus_and_reduced_flash: true,
+            ..UserPreferences::default()
+        };
+        assert!(theme.is_a11y());
+        let json = prefs.to_json_string();
+        assert!(json.contains(&format!("\"theme\": \"{expected_str}\"")));
+        assert!(json.contains("\"accessibility\""));
+        let reloaded = UserPreferences::from_json_str(&json);
+        assert_eq!(reloaded.theme, theme);
+        assert!(reloaded.accessible_ui_mode);
+        assert!(reloaded.readable_sans_font);
+        assert!(reloaded.large_targets);
+        assert!(reloaded.strong_focus_and_reduced_flash);
+    }
+
+    // Master toggle ORs with granular flags.
+    let master_only = UserPreferences {
+        accessible_ui_mode: true,
+        ..UserPreferences::default()
+    };
+    let eff = master_only.effective_accessibility();
+    assert!(eff.readable_sans && eff.large_targets && eff.strong_focus_and_reduced_flash);
+}
+
+#[test]
+fn accessibility_master_toggle_couples_flags_and_reset_clears_them() {
+    use crate::preferences::UiTheme;
+    use crate::state::SettingsSection;
+
+    let mut state = PaintAppState::new();
+    state.open_settings_modal();
+    state.set_settings_section(SettingsSection::Accessibility);
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        assert_eq!(draft.theme, UiTheme::DawnSignalis);
+        draft.set_accessible_ui_mode(true);
+        assert_eq!(draft.theme, UiTheme::A11yDark);
+        assert!(draft.readable_sans_font);
+        assert!(draft.large_targets);
+        assert!(draft.strong_focus_and_reduced_flash);
+
+        // Switching polarity stays AAA when toggling master off reverts to DawnSignalis.
+        draft.theme = UiTheme::A11yLight;
+        draft.set_accessible_ui_mode(false);
+        assert_eq!(draft.theme, UiTheme::DawnSignalis);
+        assert!(!draft.readable_sans_font);
+        assert!(!draft.large_targets);
+        assert!(!draft.strong_focus_and_reduced_flash);
+
+        draft.set_accessible_ui_mode(true);
+    }
+    state.confirm_settings();
+    assert_eq!(state.preferences.theme, UiTheme::A11yDark);
+    assert!(state.preferences.accessible_ui_mode);
+
+    // Reset Defaults restores DawnSignalis and clears all accessibility toggles.
+    state.open_settings_modal();
+    state.reset_settings_draft_to_defaults();
+    if let ActiveModal::Settings(draft) = &state.modal {
+        assert_eq!(draft.theme, UiTheme::DawnSignalis);
+        assert!(!draft.accessible_ui_mode);
+        assert!(!draft.readable_sans_font);
+        assert!(!draft.large_targets);
+        assert!(!draft.strong_focus_and_reduced_flash);
+    }
+    state.confirm_settings();
+    assert_eq!(state.preferences.theme, UiTheme::DawnSignalis);
+    assert!(!state.preferences.accessible_ui_mode);
+}
+
+#[test]
+fn selecting_standard_theme_clears_accessible_ui_mode_and_persists() {
+    use crate::preferences::UiTheme;
+    use crate::state::SettingsSection;
+
+    let mut state = PaintAppState::new();
+    state.open_settings_modal();
+    state.set_settings_section(SettingsSection::Accessibility);
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        draft.set_accessible_ui_mode(true);
+        assert_eq!(draft.theme, UiTheme::A11yDark);
+    }
+    state.set_settings_section(SettingsSection::Interface);
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        draft.set_theme(UiTheme::DawnSignalis);
+        assert!(!draft.accessible_ui_mode);
+        assert_eq!(draft.theme, UiTheme::DawnSignalis);
+    }
+    state.confirm_settings();
+    let json = state.preferences.to_json_string();
+    let reloaded = UserPreferences::from_json_str(&json);
+    assert_eq!(reloaded.theme, UiTheme::DawnSignalis);
+    assert!(!reloaded.accessible_ui_mode);
+
+    // Corrupt/contradictory JSON pairing accessible_ui_mode=true with a non-AAA theme
+    // sanitizes cleanly to accessible_ui_mode=false.
+    let inconsistent = r#"{
+        "version": 1,
+        "interface": { "theme": "nocturne_forge" },
+        "accessibility": { "accessible_ui_mode": true }
+    }"#;
+    let sanitized = UserPreferences::from_json_str(inconsistent);
+    assert_eq!(sanitized.theme, UiTheme::NocturneForge);
+    assert!(!sanitized.accessible_ui_mode);
+}

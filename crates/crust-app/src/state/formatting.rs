@@ -6,6 +6,16 @@ use crust_core::Tool;
 
 use super::{PaintAppState, tool_label};
 
+/// Returns the canonical status badge word for document cleanliness (`"modified"` or `"clean"`).
+#[must_use]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) const fn dirty_status_word(dirty: bool) -> &'static str {
+    if dirty { "modified" } else { "clean" }
+}
+
 impl PaintAppState {
     /// Formats the document basename for titles and status chips (`"Untitled"` when unsaved).
     #[must_use]
@@ -32,11 +42,10 @@ impl PaintAppState {
             .active_path
             .as_ref()
             .map_or_else(|| "Untitled".to_owned(), |p| p.display().to_string());
-        let state_label = if self.canvas.is_dirty() {
-            "◆ modified"
-        } else {
-            "✔ clean"
-        };
+        let dirty = self.canvas.is_dirty();
+        let word = dirty_status_word(dirty);
+        let state_glyph = if dirty { "◆" } else { "✔" };
+        let state_label = format!("{state_glyph} {word}");
         let size_px = if self.tool == Tool::Text {
             self.font_size
         } else {

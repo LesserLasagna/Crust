@@ -1,6 +1,5 @@
 //! Thin `eframe::App` declarative view rendering [`PaintAppState`].
 
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
 
 use crust_core::{Color, ImageTransform, ResizeMode};
@@ -9,13 +8,13 @@ use eframe::egui;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::clipboard::ArboardClipboard;
 use crate::clipboard::ImageClipboard;
+use crate::preferences::{UiTheme, WorkspaceLayout};
 use crate::state::{
     ActiveModal, CANCEL_CHORD, COMMANDS, CONFIRM_CHORD, CommandEntry, DECREASE_BRUSH_CHORD,
     INCREASE_BRUSH_CHORD, OmniCommand, PaintAppState, PendingAction, ShortcutCommand,
-    chord_command, global_chord_command, menu_text, omni_bar_menu_text,
+    chord_command, global_chord_command, menu_parts, omni_bar_menu_parts,
 };
 use crate::theme;
-#[cfg(not(target_arch = "wasm32"))]
 use crate::updates::UpdateCheckState;
 #[cfg(target_arch = "wasm32")]
 use crate::web_clipboard::{WebClipboardBridge, WebClipboardEvent};
@@ -32,6 +31,7 @@ mod selection_handles;
 mod settings;
 mod text_overlay;
 mod timeline;
+mod tool_options;
 mod viewport;
 
 /// Converts a [`Color`] to [`egui::Color32`].
@@ -86,21 +86,25 @@ enum ModalOutcome {
 }
 
 fn forge_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let btn = egui::Button::new(egui::RichText::new(label).color(theme::VIEWPORT))
-        .fill(theme::ACCENT_CORAL)
+    let palette = theme::active_palette(ui.ctx());
+    let btn = egui::Button::new(egui::RichText::new(label).color(palette.text_inverse))
+        .fill(palette.accent_coral)
         .stroke(egui::Stroke::new(
             theme::HAIRLINE_WIDTH,
-            theme::ACCENT_CORAL,
+            palette.accent_coral,
         ))
-        .corner_radius(theme::RADIUS_FRAME);
-    ui.add(btn)
+        .corner_radius(palette.radius_frame);
+    let resp = ui.add(btn);
+    chrome::decorate_focus_ring(ui, resp)
 }
 
 fn forge_secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let btn = egui::Button::new(egui::RichText::new(label).color(theme::TEXT))
-        .stroke(theme::hairline_stroke())
-        .corner_radius(theme::RADIUS_FRAME);
-    ui.add(btn)
+    let palette = theme::active_palette(ui.ctx());
+    let btn = egui::Button::new(egui::RichText::new(label).color(palette.text))
+        .stroke(palette.hairline_stroke())
+        .corner_radius(palette.radius_frame);
+    let resp = ui.add(btn);
+    chrome::decorate_focus_ring(ui, resp)
 }
 
 /// Validates canvas dimensions against the active renderer's `max_texture_side`
@@ -137,11 +141,10 @@ pub struct PaintApp {
     texture: Option<egui::TextureHandle>,
     /// Error recorded when the active canvas exceeds GPU texture upload bounds.
     texture_error: Option<String>,
-    checker_texture: Option<egui::TextureHandle>,
+    checker_texture: Option<(UiTheme, egui::TextureHandle)>,
     /// Snapshot thumbnails of the miniature history timeline.
     timeline_thumbs: timeline::TimelineThumbs,
     last_title: String,
-    theme_applied: bool,
     last_modal_kind: OpenModalKind,
     /// Screen rectangle of the canvas image from the latest frame.
     canvas_rect: Option<egui::Rect>,
@@ -149,9 +152,16 @@ pub struct PaintApp {
     text_overlay_entry_id: Option<u64>,
     /// Measured screen rectangle of the `Place Text` overlay window from the latest frame.
     text_overlay_rect: Option<egui::Rect>,
-    /// Receiver for explicit desktop `Help -> Check for Updates...` worker results.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Receiver for desktop or `wasm32` update-check worker results.
     update_rx: Option<mpsc::Receiver<UpdateCheckState>>,
+    /// Whether a startup background update check should open the modal on completion.
+    pending_update_notify: bool,
+    /// Receiver for desktop verified self-update installation results.
+    #[cfg(not(target_arch = "wasm32"))]
+    self_update_rx: Option<mpsc::Receiver<Result<crate::updates::InstalledUpdate, String>>>,
+    /// Latest desktop self-update installation outcome, if any.
+    #[cfg(not(target_arch = "wasm32"))]
+    self_update_status: Option<Result<crate::updates::InstalledUpdate, String>>,
     /// Embedded loopback `OpenAPI` server lifetime handle (`crust-api`).
     #[cfg(not(target_arch = "wasm32"))]
     api_server: Option<crate::api::ApiServerHandle>,
@@ -168,14 +178,14 @@ pub struct PaintApp {
 
 impl Default for PaintApp {
     fn default() -> Self {
-        Self::from_state(PaintAppState::default(), false)
+        Self::from_state(PaintAppState::default())
     }
 }
 
 impl PaintApp {
     /// Builds a [`PaintApp`] directly around `state` without allocating a throwaway default canvas.
     #[must_use]
-    fn from_state(state: PaintAppState, theme_applied: bool) -> Self {
+    fn from_state(state: PaintAppState) -> Self {
         let last_title = state.window_title();
         Self {
             state,
@@ -184,13 +194,16 @@ impl PaintApp {
             checker_texture: None,
             timeline_thumbs: timeline::TimelineThumbs::default(),
             last_title,
-            theme_applied,
             last_modal_kind: OpenModalKind::None,
             canvas_rect: None,
             text_overlay_entry_id: None,
             text_overlay_rect: None,
-            #[cfg(not(target_arch = "wasm32"))]
             update_rx: None,
+            pending_update_notify: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            self_update_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            self_update_status: None,
             #[cfg(not(target_arch = "wasm32"))]
             api_server: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -208,20 +221,27 @@ impl PaintApp {
         Self::default()
     }
 
-    /// Creates a new [`PaintApp`] and immediately applies the `forge` theme to `ctx`.
-    #[must_use]
-    pub fn new_with_ctx(ctx: &egui::Context) -> Self {
-        theme::apply_forge_theme(ctx);
-        let prefs = crate::preferences::load_user_preferences();
+    /// Builds a [`PaintApp`] from already-loaded preferences and applies its theme to `ctx`.
+    fn from_loaded_preferences(
+        ctx: &egui::Context,
+        prefs: crate::preferences::UserPreferences,
+    ) -> Self {
+        theme::apply_visual_state(
+            ctx,
+            theme::AppliedVisualState {
+                theme: prefs.theme,
+                a11y: prefs.effective_accessibility(),
+            },
+        );
         #[cfg(not(target_arch = "wasm32"))]
-        let app = {
+        let mut app = {
             let mut state = PaintAppState::with_preferences(prefs);
             state.set_clipboard_backend(Box::new(ArboardClipboard::default()));
             #[cfg_attr(
                 test,
                 expect(unused_mut, reason = "api_server is populated only outside tests")
             )]
-            let mut app = Self::from_state(state, true);
+            let mut app = Self::from_state(state);
             #[cfg(not(test))]
             {
                 let wake_ctx = ctx.clone();
@@ -239,8 +259,17 @@ impl PaintApp {
             app
         };
         #[cfg(target_arch = "wasm32")]
-        let app = Self::from_state(PaintAppState::with_preferences(prefs), true);
+        let mut app = Self::from_state(PaintAppState::with_preferences(prefs));
+        if app.state.preferences.auto_update {
+            app.spawn_background_update_check(ctx);
+        }
         app
+    }
+
+    /// Creates a new [`PaintApp`] and immediately applies the configured theme to `ctx`.
+    #[must_use]
+    pub fn new_with_ctx(ctx: &egui::Context) -> Self {
+        Self::from_loaded_preferences(ctx, crate::preferences::load_user_preferences())
     }
 
     /// Starts (or replaces) the embedded loopback `OpenAPI` server on this desktop [`PaintApp`]
@@ -742,32 +771,11 @@ impl PaintApp {
         }
     }
 
-    fn menu_button(ui: &mut egui::Ui, label: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
-        let popup_key = ui.scope_id().with(("crust_menu_popup_id", label));
-        let is_open = ui
-            .data(|d| d.get_temp::<egui::Id>(popup_key))
-            .is_some_and(|popup_id| egui::Popup::is_id_open(ui.ctx(), popup_id));
-        let mut button = egui::Button::new(label);
-        if is_open {
-            button = button.fill(theme::SURFACE_HOVER).stroke(egui::Stroke::new(
-                theme::HAIRLINE_WIDTH,
-                theme::ACCENT_LAVENDER,
-            ));
-        }
-        let (resp, _) = egui::containers::menu::MenuButton::from_button(button)
-            .config(egui::containers::menu::MenuConfig::new().style(theme::crust_menu_style))
-            .ui(ui, add_contents);
-        let popup_id = egui::Popup::default_response_id(&resp);
-        ui.data_mut(|d| d.insert_temp(popup_key, popup_id));
-    }
-
-    /// Adds the menu item of `command`, named from the command table, and runs
-    /// the command through the path shared with its shortcut and the Omni Bar.
+    /// Adds the menu item of `command`, named from the command table with right-aligned
+    /// shortcut hint, and runs the command through the path shared with its shortcut and Omni Bar.
     fn menu_command(&mut self, ui: &mut egui::Ui, command: OmniCommand, enabled: bool) {
-        if ui
-            .add_enabled(enabled, egui::Button::new(menu_text(command)))
-            .clicked()
-        {
+        let (label, hint) = menu_parts(command);
+        if chrome::menu_item_with_hint(ui, label, &hint, enabled, None).clicked() {
             self.run_omni_command(command);
             ui.close();
         }
@@ -778,7 +786,7 @@ impl PaintApp {
     }
 
     fn ui_file_menu(&mut self, ui: &mut egui::Ui) {
-        Self::menu_button(ui, "File", |ui| {
+        chrome::quiet_menu_button(ui, "File", |ui| {
             self.menu_shortcut(ui, ShortcutCommand::New, true);
             self.menu_shortcut(ui, ShortcutCommand::Open, true);
             self.menu_command(ui, OmniCommand::PlaceImage, true);
@@ -787,7 +795,7 @@ impl PaintApp {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 ui.separator();
-                if ui.button("Quit").clicked() {
+                if chrome::menu_item_with_hint(ui, "Quit", "", true, None).clicked() {
                     self.state.request_quit();
                     ui.close();
                 }
@@ -796,7 +804,7 @@ impl PaintApp {
     }
 
     fn ui_edit_menu(&mut self, ui: &mut egui::Ui) {
-        Self::menu_button(ui, "Edit", |ui| {
+        chrome::quiet_menu_button(ui, "Edit", |ui| {
             let can_undo = self.state.history.can_undo();
             self.menu_shortcut(ui, ShortcutCommand::Undo, can_undo);
             let can_redo = self.state.history.can_redo();
@@ -807,8 +815,7 @@ impl PaintApp {
             self.menu_shortcut(ui, ShortcutCommand::Copy, true);
             self.menu_shortcut(ui, ShortcutCommand::Paste, true);
             self.menu_shortcut(ui, ShortcutCommand::DeleteSelection, has_selection);
-            if ui
-                .add_enabled(has_selection, egui::Button::new("Crop to Selection"))
+            if chrome::menu_item_with_hint(ui, "Crop to Selection", "", has_selection, None)
                 .clicked()
             {
                 self.state.crop_to_selection();
@@ -823,7 +830,7 @@ impl PaintApp {
     }
 
     fn ui_image_menu(&mut self, ui: &mut egui::Ui) {
-        Self::menu_button(ui, "Image", |ui| {
+        chrome::quiet_menu_button(ui, "Image", |ui| {
             let resize = |entry: &&CommandEntry| entry.command == OmniCommand::ResizeCanvas;
             let transforms =
                 |entry: &&CommandEntry| matches!(entry.command, OmniCommand::Transform(_));
@@ -832,7 +839,7 @@ impl PaintApp {
                 .filter(transforms)
                 .chain(COMMANDS.iter().filter(resize))
             {
-                if ui.button(entry.label).clicked() {
+                if chrome::menu_item_with_hint(ui, entry.label, "", true, None).clicked() {
                     self.run_omni_command(entry.command);
                     ui.close();
                 }
@@ -852,7 +859,7 @@ impl PaintApp {
     }
 
     fn ui_view_menu(&mut self, ui: &mut egui::Ui) {
-        Self::menu_button(ui, "View", |ui| {
+        chrome::quiet_menu_button(ui, "View", |ui| {
             for command in [
                 ShortcutCommand::ZoomIn,
                 ShortcutCommand::ZoomOut,
@@ -861,20 +868,36 @@ impl PaintApp {
                 self.menu_shortcut(ui, command, true);
             }
             ui.separator();
-            let mut show_grid = self.state.show_pixel_grid;
-            let grid = OmniCommand::Shortcut(ShortcutCommand::TogglePixelGrid);
-            if ui.checkbox(&mut show_grid, menu_text(grid)).changed() {
+            let (grid_label, grid_hint) =
+                menu_parts(OmniCommand::Shortcut(ShortcutCommand::TogglePixelGrid));
+            if chrome::menu_item_with_hint(
+                ui,
+                grid_label,
+                &grid_hint,
+                true,
+                Some(self.state.show_pixel_grid),
+            )
+            .clicked()
+            {
                 self.state.toggle_pixel_grid();
                 ui.close();
             }
-            let mut show_timeline = self.state.show_history_timeline;
-            let timeline = menu_text(OmniCommand::ToggleHistoryTimeline);
-            if ui.checkbox(&mut show_timeline, timeline).changed() {
+            let (tl_label, tl_hint) = menu_parts(OmniCommand::ToggleHistoryTimeline);
+            if chrome::menu_item_with_hint(
+                ui,
+                tl_label,
+                &tl_hint,
+                true,
+                Some(self.state.show_history_timeline),
+            )
+            .clicked()
+            {
                 self.state.toggle_history_timeline();
                 ui.close();
             }
             ui.separator();
-            if ui.button(omni_bar_menu_text()).clicked() {
+            let (omni_label, omni_hint) = omni_bar_menu_parts();
+            if chrome::menu_item_with_hint(ui, omni_label, &omni_hint, true, None).clicked() {
                 self.state.open_omni_bar();
                 ui.close();
             }
@@ -885,85 +908,61 @@ impl PaintApp {
         self.render_top_bar(ui);
     }
 
-    fn ui_tool_panel(&mut self, ui: &mut egui::Ui) {
-        self.render_left_sidebar(ui);
+    fn ui_tool_panel(&mut self, ui: &mut egui::Ui, active_layout: WorkspaceLayout) {
+        match active_layout {
+            WorkspaceLayout::ContextualSidebar => self.render_left_sidebar(ui),
+            WorkspaceLayout::SlimRailTopStrip => {
+                self.render_top_options_strip(ui);
+                self.render_slim_tool_rail(ui);
+            }
+        }
     }
 
     fn ui_status_bar(&mut self, ui: &mut egui::Ui) {
         self.render_status_bar(ui);
     }
 
-    fn checker_texture(&mut self, ctx: &egui::Context) -> &egui::TextureHandle {
-        self.checker_texture.get_or_insert_with(|| {
-            let img = egui::ColorImage::from_rgba_unmultiplied(
-                [2, 2],
-                &[
-                    0x20, 0x25, 0x38, 0xff, 0x29, 0x2f, 0x44, 0xff, 0x29, 0x2f, 0x44, 0xff, 0x20,
-                    0x25, 0x38, 0xff,
-                ],
-            );
-            ctx.load_texture("crust_checker", img, egui::TextureOptions::NEAREST_REPEAT)
-        })
+    fn load_checker_texture(
+        ctx: &egui::Context,
+        active: UiTheme,
+    ) -> (UiTheme, egui::TextureHandle) {
+        let p = theme::palette_for(active);
+        let a = p.ground;
+        let b = p.panel;
+        let img = egui::ColorImage::from_rgba_unmultiplied(
+            [2, 2],
+            &[
+                a.r(),
+                a.g(),
+                a.b(),
+                0xff,
+                b.r(),
+                b.g(),
+                b.b(),
+                0xff,
+                b.r(),
+                b.g(),
+                b.b(),
+                0xff,
+                a.r(),
+                a.g(),
+                a.b(),
+                0xff,
+            ],
+        );
+        let handle = ctx.load_texture("crust_checker", img, egui::TextureOptions::NEAREST_REPEAT);
+        (active, handle)
     }
 
-    /// Paints one axis-aligned outline edge clipped to `visible` before generating dashes.
-    fn paint_outline_edge(
-        painter: &egui::Painter,
-        start: egui::Pos2,
-        end: egui::Pos2,
-        visible: egui::Rect,
-        bg_stroke: egui::Stroke,
-        fg_stroke: egui::Stroke,
-    ) {
-        let horizontal = (start.y - end.y).abs() <= f32::EPSILON;
-        let (coord, perp_min, perp_max, clip_min, clip_max, span_min, span_max) = if horizontal {
-            (
-                start.y,
-                visible.min.y,
-                visible.max.y,
-                visible.min.x,
-                visible.max.x,
-                start.x,
-                end.x,
-            )
-        } else {
-            (
-                start.x,
-                visible.min.x,
-                visible.max.x,
-                visible.min.y,
-                visible.max.y,
-                start.y,
-                end.y,
-            )
-        };
-        if coord < perp_min || coord > perp_max {
-            return;
+    pub(super) fn checker_texture(&mut self, ctx: &egui::Context) -> &egui::TextureHandle {
+        let active = theme::active_theme(ctx);
+        if matches!(&self.checker_texture, Some((t, _)) if *t != active) {
+            self.checker_texture = None;
         }
-        let a = span_min.max(clip_min);
-        let b = span_max.min(clip_max);
-        if a >= b {
-            return;
-        }
-        let dash_start = if a > span_min {
-            a - (a - span_min).rem_euclid(8.0)
-        } else {
-            a
-        };
-        let make = |t| {
-            if horizontal {
-                egui::pos2(t, coord)
-            } else {
-                egui::pos2(coord, t)
-            }
-        };
-        painter.line_segment([make(a), make(b)], bg_stroke);
-        painter.add(egui::Shape::dashed_line(
-            &[make(dash_start), make(b)],
-            fg_stroke,
-            4.0,
-            4.0,
-        ));
+        &self
+            .checker_texture
+            .get_or_insert_with(|| Self::load_checker_texture(ctx, active))
+            .1
     }
 
     /// Paints a dashed outline around the selection or the text placement box.
@@ -990,15 +989,14 @@ impl PaintApp {
             ((sx + i64::from(sw)) as f32).mul_add(self.state.zoom, rect.min.x),
             ((sy + i64::from(sh)) as f32).mul_add(self.state.zoom, rect.min.y),
         );
-        let bg = egui::Stroke::new(theme::HAIRLINE_WIDTH, theme::TEXT);
-        let fg = egui::Stroke::new(theme::HAIRLINE_WIDTH, theme::VIEWPORT);
-        let tl = egui::pos2(min_x, min_y);
-        let tr = egui::pos2(max_x, min_y);
-        let br = egui::pos2(max_x, max_y);
-        let bl = egui::pos2(min_x, max_y);
-        for (start, end) in [(tl, tr), (tr, br), (bl, br), (tl, bl)] {
-            Self::paint_outline_edge(painter, start, end, visible, bg, fg);
-        }
+        let palette = theme::active_palette(painter.ctx());
+        let style = resize_handles::ClippedOutlineStyle {
+            bg: egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.text),
+            fg: egui::Stroke::new(theme::HAIRLINE_WIDTH, palette.viewport),
+            bg_dashed: false,
+        };
+        let outline = egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y));
+        resize_handles::paint_clipped_outline_rect(painter, outline, visible, style);
     }
 
     fn ui_resize_canvas_modal_body(&mut self, ui: &mut egui::Ui, just_opened: bool) {
@@ -1036,7 +1034,8 @@ impl PaintApp {
                 ui.radio_value(mode, ResizeMode::Stretch, "Stretch (nearest-neighbor)");
             });
             if let Some(msg) = error {
-                ui.colored_label(theme::STATUS_ERROR, msg.as_str());
+                let palette = theme::active_palette(ui.ctx());
+                ui.colored_label(palette.status_error, msg.as_str());
             }
         }
         if let Some(locked) = toggle_lock {
@@ -1060,6 +1059,12 @@ impl PaintApp {
                         "You have unsaved changes. Save before opening another file?"
                     }
                     PendingAction::Quit => "You have unsaved changes. Save before quitting?",
+                    PendingAction::RestartForUpdate => {
+                        "You have unsaved changes. Save before restarting to apply the update?"
+                    }
+                    PendingAction::ReloadForUpdate => {
+                        "You have unsaved changes. Save before reloading to apply the update?"
+                    }
                 };
                 ui.label(prompt);
             }
@@ -1080,7 +1085,8 @@ impl PaintApp {
                     ui.text_edit_singleline(height_text).labelled_by(label.id);
                 });
                 if let Some(msg) = error {
-                    ui.colored_label(theme::STATUS_ERROR, msg.as_str());
+                    let palette = theme::active_palette(ui.ctx());
+                    ui.colored_label(palette.status_error, msg.as_str());
                 }
             }
             ActiveModal::ResizeCanvas { .. } => {
@@ -1099,7 +1105,8 @@ impl PaintApp {
                     field.request_focus();
                 }
                 if let Some(msg) = error {
-                    ui.colored_label(theme::STATUS_ERROR, msg.as_str());
+                    let palette = theme::active_palette(ui.ctx());
+                    ui.colored_label(palette.status_error, msg.as_str());
                 }
             }
             ActiveModal::About => {
@@ -1255,15 +1262,21 @@ impl PaintApp {
             ActiveModal::Settings(_) => "Settings",
         };
 
-        egui::Window::new(title)
-            .frame(theme::modal_frame())
+        let palette = theme::active_palette(ctx);
+        let mut brackets_visible = false;
+        let window = egui::Window::new(title)
+            .frame(palette.modal_frame())
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                brackets_visible = !ui.is_sizing_pass() && ui.is_visible();
                 let body_acted = self.ui_modal_body(ui, just_opened);
                 outcome = self.ui_modal_buttons(ui, enter_pressed && !body_acted);
             });
+        if let Some(inner) = &window {
+            theme::paint_window_brackets(ctx, &inner.response, brackets_visible, palette);
+        }
 
         self.apply_modal_outcome(outcome);
     }
@@ -1271,9 +1284,20 @@ impl PaintApp {
     /// Renders the full UI tree for one frame (called by `eframe::App::ui` and headless tests).
     pub fn render_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        if !self.theme_applied {
-            theme::apply_forge_theme(&ctx);
-            self.theme_applied = true;
+        let wanted = match &self.state.modal {
+            ActiveModal::Settings(draft) => theme::AppliedVisualState {
+                theme: draft.theme,
+                a11y: draft.effective_accessibility(),
+            },
+            _ => theme::AppliedVisualState {
+                theme: self.state.preferences.theme,
+                a11y: self.state.preferences.effective_accessibility(),
+            },
+        };
+        if theme::applied_visual_state(&ctx) != Some(wanted) {
+            theme::apply_visual_state(&ctx, wanted);
+            *ui.style_mut() = (*ctx.global_style()).clone();
+            ctx.request_repaint();
         }
         self.state
             .set_max_texture_side(ctx.input(|i| u32::try_from(i.max_texture_side).ok()));
@@ -1282,12 +1306,14 @@ impl PaintApp {
             bridge.drain(&mut self.state);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if ctx.input(|i| i.viewport().close_requested()) && !self.state.should_quit {
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.state.exit_action == crate::state::ExitAction::None
+        {
             if self.state.canvas.is_dirty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.state.request_quit();
             } else {
-                self.state.should_quit = true;
+                self.state.exit_action = crate::state::ExitAction::Quit;
             }
         }
         #[cfg(target_arch = "wasm32")]
@@ -1295,25 +1321,34 @@ impl PaintApp {
             self.pump_web_io(&ctx);
             self.pump_web_clipboard(&ctx);
         }
-        #[cfg(not(target_arch = "wasm32"))]
         self.pump_update_check();
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
         self.close_popups_behind_new_modal(&ctx);
         self.ui_menu_bar(ui);
-        self.ui_tool_panel(ui);
+        let active_layout = match &self.state.modal {
+            ActiveModal::Settings(draft) => draft.workspace_layout,
+            _ => self.state.preferences.workspace_layout,
+        };
+        self.ui_tool_panel(ui, active_layout);
         self.ui_status_bar(ui);
         let canvas_refreshed = self.sync_texture(&ctx);
         self.ui_history_timeline(ui, canvas_refreshed);
         self.ui_viewport(ui);
         self.ui_text_overlay(&ctx);
         self.ui_modals(&ctx);
+        let next_layout = match &self.state.modal {
+            ActiveModal::Settings(draft) => draft.workspace_layout,
+            _ => self.state.preferences.workspace_layout,
+        };
+        if next_layout != active_layout {
+            ctx.request_repaint();
+        }
         #[cfg(target_arch = "wasm32")]
         {
             self.pump_web_io(&ctx);
             self.pump_web_clipboard(&ctx);
         }
-        #[cfg(not(target_arch = "wasm32"))]
         self.pump_update_check();
 
         let title = self.state.window_title();
@@ -1323,12 +1358,54 @@ impl PaintApp {
             crate::web::set_document_title(&title);
             self.last_title = title;
         }
+        #[cfg(target_arch = "wasm32")]
+        if self.state.should_reload_web {
+            self.state.should_reload_web = false;
+            self.web_io.sync_dirty_guard(false);
+            crate::web::reload_page();
+        }
         #[cfg(not(target_arch = "wasm32"))]
-        if self.state.should_quit {
-            if let Some(mut server) = self.api_server.take() {
-                server.shutdown();
+        self.handle_exit_action(&ctx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn handle_exit_action(&mut self, ctx: &egui::Context) {
+        match self.state.exit_action.clone() {
+            crate::state::ExitAction::None => {}
+            crate::state::ExitAction::Quit => {
+                if let Some(mut server) = self.api_server.take() {
+                    server.shutdown();
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            crate::state::ExitAction::Restart(exe_path) => {
+                let had_api_server = self.api_server.is_some();
+                if let Some(mut server) = self.api_server.take() {
+                    server.shutdown();
+                }
+                match crate::updates::relaunch_executable(&exe_path) {
+                    Ok(()) => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(err) => {
+                        #[cfg(not(test))]
+                        if had_api_server {
+                            let wake_ctx = ctx.clone();
+                            let waker = std::sync::Arc::new(move || wake_ctx.request_repaint());
+                            if let Ok((server, bridge)) =
+                                crate::api::ApiServerHandle::start_default(Some(waker))
+                            {
+                                self.api_server = Some(server);
+                                self.api_bridge = Some(bridge);
+                            }
+                        }
+                        #[cfg(test)]
+                        let _ = had_api_server;
+                        self.state.exit_action = crate::state::ExitAction::None;
+                        self.state.status_message = format!("Restart failed: {err}");
+                    }
+                }
+            }
         }
     }
 }
@@ -1339,5 +1416,8 @@ impl eframe::App for PaintApp {
     }
 }
 
+#[cfg(test)]
+#[path = "app/tests/accessibility.rs"]
+mod accessibility_tests;
 #[cfg(test)]
 mod tests;

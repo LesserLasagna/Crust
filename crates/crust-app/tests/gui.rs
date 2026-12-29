@@ -28,7 +28,7 @@ fn mark_dirty_via_menu(harness: &mut Harness<'_, PaintApp>) {
     harness.run();
     harness.get_by_label("Clear Canvas").click();
     harness.run();
-    harness.get_by_label("◆ modified");
+    harness.get_by_label("modified");
 }
 
 #[test]
@@ -102,7 +102,7 @@ fn unsaved_changes_modal_cancel_and_discard_flow() {
     harness.run();
     assert!(harness.query_by_label("Unsaved Changes").is_none());
     assert!(harness.query_by_label("New Canvas").is_none());
-    harness.get_by_label("◆ modified");
+    harness.get_by_label("modified");
 
     // Ctrl+O opens ConfirmUnsaved; Discard proceeds to Open PNG
     harness.key_press_modifiers(Modifiers::COMMAND, Key::O);
@@ -168,7 +168,7 @@ fn image_menu_rotates_canvas_and_inverts_colors() {
     harness.get_by_label("Rotate 90° CW").click();
     harness.run();
     harness.get_by_label("(-, -) · 600x800 · Pencil (1 px) · 100% · Untitled · ");
-    harness.get_by_label("◆ modified");
+    harness.get_by_label("modified");
     harness.get_by_label("Rotated 90° CW (600x800)");
 
     harness.get_by_label("Image").click();
@@ -231,12 +231,12 @@ fn text_tool_places_typed_text_with_the_place_button() {
         harness.get_by_label("Text:").value().as_deref(),
         Some("Hello")
     );
-    harness.get_by_label("✔ clean");
+    harness.get_by_label("clean");
 
     harness.get_by_label("Place").click();
     harness.run();
     assert!(harness.query_by_label("Place Text").is_none());
-    harness.get_by_label("◆ modified");
+    harness.get_by_label("modified");
     harness.get_by_label("Placed text");
 }
 
@@ -259,7 +259,7 @@ fn text_tool_cancel_and_escape_leave_the_canvas_clean() {
     harness.key_press(Key::Escape);
     harness.run();
     assert!(harness.query_by_label("Place Text").is_none());
-    harness.get_by_label("✔ clean");
+    harness.get_by_label("clean");
 }
 
 #[test]
@@ -272,7 +272,7 @@ fn pixel_chrome_quick_controls_and_palette_swap() {
         doc_chip_rect.max.x <= 800.0 && doc_chip_rect.min.x >= 0.0,
         "document chip clipped outside viewport: {doc_chip_rect:?}"
     );
-    let status_rect = harness.get_by_label("✔ clean").rect();
+    let status_rect = harness.get_by_label("clean").rect();
     let undo_rect = harness.get_by_label("Quick Undo").rect();
     let redo_rect = harness.get_by_label("Quick Redo").rect();
     let plus_rect = harness.get_by_label("+").rect();
@@ -293,9 +293,9 @@ fn pixel_chrome_quick_controls_and_palette_swap() {
         (plus_rect.center().y - doc_chip_rect.center().y).abs() <= 8.0,
         "zoom controls should remain in the top bar: top={doc_chip_rect:?}, plus={plus_rect:?}"
     );
-    harness.get_by_label("Fill").click();
-    harness.run();
     harness.get_by_label("8").click();
+    harness.run();
+    harness.get_by_label("Fill").click();
     harness.run();
     harness.get_by_label("(-, -) · 800x600 · Fill (8 px) · 100% · Untitled · ");
 
@@ -319,13 +319,13 @@ fn pixel_chrome_quick_controls_and_palette_swap() {
     harness.get_by_label("#000000");
 
     click_canvas(&mut harness);
-    harness.get_by_label("◆ modified");
+    harness.get_by_label("modified");
     harness.get_by_label("Quick Undo").click();
     harness.run();
-    harness.get_by_label("✔ clean");
+    harness.get_by_label("clean");
     harness.get_by_label("Quick Redo").click();
     harness.run();
-    harness.get_by_label("◆ modified");
+    harness.get_by_label("modified");
 
     // Quick controls must not mutate canvas behind an open confirmation modal.
     harness.key_press_modifiers(Modifiers::COMMAND, Key::N);
@@ -335,7 +335,7 @@ fn pixel_chrome_quick_controls_and_palette_swap() {
     harness.run();
     harness.get_by_label("Cancel").click();
     harness.run();
-    harness.get_by_label("◆ modified");
+    harness.get_by_label("modified");
 }
 
 #[test]
@@ -380,7 +380,7 @@ fn top_bar_save_status_icon_reflects_dirty_state_and_saves_on_click() {
     assert!(save_path.exists(), "expected saved PNG at {save_path:?}");
     assert!(harness.query_by_label("Save (unsaved)").is_none());
     harness.get_by_label("Saved");
-    harness.get_by_label("✔ clean");
+    harness.get_by_label("clean");
 
     // Mutating with an active path allows one-click direct save without opening Save As.
     harness.get_by_label("Swap").click();
@@ -390,7 +390,7 @@ fn top_bar_save_status_icon_reflects_dirty_state_and_saves_on_click() {
     harness.run();
     assert!(harness.query_by_label("Save PNG As").is_none());
     harness.get_by_label("Saved");
-    harness.get_by_label("✔ clean");
+    harness.get_by_label("clean");
     let _ = std::fs::remove_file(&save_path);
 
     // Save button stays inert behind an open modal (including when active_path is set).
@@ -458,7 +458,7 @@ fn bottom_bar_long_path_truncates_before_undo_redo_at_min_width() {
     harness.run();
     click_canvas(&mut harness);
 
-    let modified_rect = harness.get_by_label("◆ modified").rect();
+    let modified_rect = harness.get_by_label("modified").rect();
     let undo_rect = harness.get_by_label("Quick Undo").rect();
     let redo_rect = harness.get_by_label("Quick Redo").rect();
     let timeline_rect = harness.get_by_label("Toggle History Timeline").rect();
@@ -475,10 +475,10 @@ fn bottom_bar_long_path_truncates_before_undo_redo_at_min_width() {
 
     harness.get_by_label("Quick Undo").click();
     harness.run();
-    harness.get_by_label("✔ clean");
+    harness.get_by_label("clean");
     harness.get_by_label("Quick Redo").click();
     harness.run();
-    harness.get_by_label("◆ modified");
+    harness.get_by_label("modified");
 
     let _ = std::fs::remove_file(&long_path);
 }
@@ -546,13 +546,13 @@ fn edit_menu_copies_whole_canvas_and_pastes_external_clipboard_image() {
     paste_harness.get_by_label_contains("820x610 · Select (1 px)");
     paste_harness.key_press(Key::Enter);
     paste_harness.run();
-    paste_harness.get_by_label("◆ modified");
+    paste_harness.get_by_label("modified");
 
     // Ctrl+Z undoes the committed oversized paste and restores 800x600 clean canvas.
     paste_harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
     paste_harness.run();
     paste_harness.get_by_label_contains("800x600 · Select (1 px)");
-    paste_harness.get_by_label("✔ clean");
+    paste_harness.get_by_label("clean");
 }
 
 #[test]
@@ -740,7 +740,7 @@ fn new_and_resize_modals_reject_over_budget_dimensions_and_preserve_state() {
     harness.run();
     assert!(harness.query_by_label("New Canvas").is_none());
     harness.get_by_label_contains("800x600 · Pencil (1 px) · 100%");
-    harness.get_by_label("◆ modified");
+    harness.get_by_label("modified");
 
     // 2. ResizeCanvas modal rejects 4097x4096 and leaves canvas and history intact.
     harness.get_by_label("Image").click();
@@ -764,7 +764,7 @@ fn new_and_resize_modals_reject_over_budget_dimensions_and_preserve_state() {
     harness.run();
     assert!(harness.query_by_label("Resize Canvas").is_none());
     harness.get_by_label_contains("800x600 · Pencil (1 px) · 100%");
-    harness.get_by_label("◆ modified");
+    harness.get_by_label("modified");
 
     // Undo still reverts the prior edit cleanly.
     harness.key_press_modifiers(Modifiers::COMMAND, Key::Z);
@@ -1102,7 +1102,7 @@ fn omni_bar_dismisses_with_escape_or_outside_click_and_runs_clicked_rows() {
     harness.get_by_label("Edit: Clear Canvas").click();
     harness.run();
     assert!(harness.query_by_label("COMMAND PALETTE").is_none());
-    harness.get_by_label("◆ modified");
+    harness.get_by_label("modified");
 }
 
 #[test]
