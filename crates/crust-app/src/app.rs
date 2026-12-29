@@ -32,6 +32,7 @@ mod settings;
 mod text_overlay;
 mod timeline;
 mod tool_options;
+mod update_popup;
 mod viewport;
 
 /// Converts a [`Color`] to [`egui::Color32`].
@@ -154,8 +155,10 @@ pub struct PaintApp {
     text_overlay_rect: Option<egui::Rect>,
     /// Receiver for desktop or `wasm32` update-check worker results.
     update_rx: Option<mpsc::Receiver<UpdateCheckState>>,
-    /// Whether a startup background update check should open the modal on completion.
+    /// Whether a startup background update check should notify on completion.
     pending_update_notify: bool,
+    /// Non-blocking update popup surface mode and `wasm32` focus-return cooldown.
+    update_popup_state: update_popup::UpdatePopupState,
     /// Receiver for desktop verified self-update installation results.
     #[cfg(not(target_arch = "wasm32"))]
     self_update_rx: Option<mpsc::Receiver<Result<crate::updates::InstalledUpdate, String>>>,
@@ -200,6 +203,7 @@ impl PaintApp {
             text_overlay_rect: None,
             update_rx: None,
             pending_update_notify: false,
+            update_popup_state: update_popup::UpdatePopupState::default(),
             #[cfg(not(target_arch = "wasm32"))]
             self_update_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -260,9 +264,7 @@ impl PaintApp {
         };
         #[cfg(target_arch = "wasm32")]
         let mut app = Self::from_state(PaintAppState::with_preferences(prefs));
-        if app.state.preferences.auto_update {
-            app.spawn_background_update_check(ctx);
-        }
+        app.start_startup_update_check(ctx);
         app
     }
 
@@ -1321,6 +1323,8 @@ impl PaintApp {
             self.pump_web_io(&ctx);
             self.pump_web_clipboard(&ctx);
         }
+        #[cfg(target_arch = "wasm32")]
+        self.maybe_spawn_web_focus_update_check(&ctx);
         self.pump_update_check();
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
@@ -1334,8 +1338,10 @@ impl PaintApp {
         self.ui_status_bar(ui);
         let canvas_refreshed = self.sync_texture(&ctx);
         self.ui_history_timeline(ui, canvas_refreshed);
+        let popup_bounds = ui.available_rect_before_wrap();
         self.ui_viewport(ui);
         self.ui_text_overlay(&ctx);
+        self.ui_update_popup(&ctx, popup_bounds);
         self.ui_modals(&ctx);
         let next_layout = match &self.state.modal {
             ActiveModal::Settings(draft) => draft.workspace_layout,

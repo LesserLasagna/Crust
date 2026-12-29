@@ -108,6 +108,11 @@ pub(crate) struct SettingsDraft {
     /// overwriting a newer consent revocation from another desktop instance on
     /// unrelated edits.
     initial_telemetry_opt_in: bool,
+    /// Opt-in automatic update notification preference shared with `Help -> Auto-Update`.
+    pub(crate) auto_update: bool,
+    /// Snapshot of `auto_update` when this draft opened, used to preserve
+    /// concurrent changes from another instance on unrelated edits.
+    initial_auto_update: bool,
     /// Inline validation error message shown inside the dialog, if any.
     pub(crate) error: Option<String>,
 }
@@ -137,6 +142,8 @@ impl SettingsDraft {
             strong_focus_and_reduced_flash: prefs.strong_focus_and_reduced_flash,
             telemetry_opt_in: prefs.telemetry_opt_in,
             initial_telemetry_opt_in: prefs.telemetry_opt_in,
+            auto_update: prefs.auto_update,
+            initial_auto_update: prefs.auto_update,
             error: None,
         }
     }
@@ -253,7 +260,8 @@ impl SettingsDraft {
             large_targets: self.large_targets,
             strong_focus_and_reduced_flash: self.strong_focus_and_reduced_flash,
             telemetry_opt_in: self.telemetry_opt_in,
-            auto_update: false,
+            auto_update: self.auto_update,
+            skipped_update_version: None,
         }
         .sanitized())
     }
@@ -400,8 +408,10 @@ impl PaintAppState {
         if let ActiveModal::Settings(draft) = &mut self.modal {
             let section = draft.section;
             let initial_consent = draft.initial_telemetry_opt_in;
+            let initial_auto_update = draft.initial_auto_update;
             *draft = SettingsDraft::from_preferences(&UserPreferences::default(), section);
             draft.initial_telemetry_opt_in = initial_consent;
+            draft.initial_auto_update = initial_auto_update;
         }
     }
 
@@ -412,7 +422,7 @@ impl PaintAppState {
             self.preferences.default_canvas_width.to_string(),
             self.preferences.default_canvas_height.to_string(),
         );
-        let (mut validated, consent_changed) = match &mut self.modal {
+        let (mut validated, consent_changed, auto_update_changed) = match &mut self.modal {
             ActiveModal::Settings(draft) => {
                 // Stored default dimensions the renderer cannot show must not block saving
                 // unrelated settings; the texture limit applies once they are edited.
@@ -422,7 +432,8 @@ impl PaintAppState {
                 match draft.validate(max_side) {
                     Ok(prefs) => {
                         let changed = draft.telemetry_opt_in != draft.initial_telemetry_opt_in;
-                        (prefs, changed)
+                        let update_changed = draft.auto_update != draft.initial_auto_update;
+                        (prefs, changed, update_changed)
                     }
                     Err(msg) => {
                         draft.error = Some(msg);
@@ -445,9 +456,13 @@ impl PaintAppState {
             validated.telemetry_opt_in = latest.telemetry_opt_in;
         }
 
-        validated.auto_update = persisted
-            .as_ref()
-            .map_or(self.preferences.auto_update, |latest| latest.auto_update);
+        if !auto_update_changed && let Some(latest) = &persisted {
+            validated.auto_update = latest.auto_update;
+        }
+        validated.skipped_update_version = persisted.as_ref().map_or_else(
+            || self.preferences.skipped_update_version.clone(),
+            |latest| latest.skipped_update_version.clone(),
+        );
         self.apply_preferences(validated.clone());
         let save_result = self.persist_preferences(&validated);
         self.telemetry_opt_out_unsaved = save_result.is_err()
@@ -465,7 +480,9 @@ impl PaintAppState {
         }
     }
 
-    fn latest_persisted_preferences(&self) -> Option<crate::preferences::UserPreferences> {
+    pub(super) fn latest_persisted_preferences(
+        &self,
+    ) -> Option<crate::preferences::UserPreferences> {
         match &self.preferences_storage {
             PreferencesStorage::MemoryOnly => None,
             PreferencesStorage::PlatformDefault => {
@@ -476,7 +493,25 @@ impl PaintAppState {
         }
     }
 
-    fn persist_preferences(
+    pub(super) fn sync_update_prefs_from_persisted(
+        &mut self,
+        sync_auto_update: bool,
+        sync_skipped: bool,
+    ) {
+        if let Some(latest) = self.latest_persisted_preferences() {
+            if !self.telemetry_opt_out_unsaved {
+                self.preferences.telemetry_opt_in = latest.telemetry_opt_in;
+            }
+            if sync_auto_update {
+                self.preferences.auto_update = latest.auto_update;
+            }
+            if sync_skipped {
+                self.preferences.skipped_update_version = latest.skipped_update_version;
+            }
+        }
+    }
+
+    pub(super) fn persist_preferences(
         &self,
         prefs: &crate::preferences::UserPreferences,
     ) -> Result<(), String> {
@@ -490,11 +525,7 @@ impl PaintAppState {
 
     /// Toggles and persists the `Help -> Auto-Update` preference.
     pub(crate) fn set_auto_update(&mut self, enabled: bool) {
-        if !self.telemetry_opt_out_unsaved
-            && let Some(latest) = self.latest_persisted_preferences()
-        {
-            self.preferences.telemetry_opt_in = latest.telemetry_opt_in;
-        }
+        self.sync_update_prefs_from_persisted(false, true);
         self.preferences.auto_update = enabled;
         let save_result = self.persist_preferences(&self.preferences);
         if let Err(err) = save_result {

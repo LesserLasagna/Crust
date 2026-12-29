@@ -23,6 +23,24 @@ pub const MAX_PIXEL_GRID_ZOOM: f32 = 16.0;
 pub const DEFAULT_PIXEL_GRID_ZOOM: f32 = 4.0;
 /// Maximum preferences payload size read from storage (`64 KiB`).
 const MAX_PREFERENCES_BYTES: u64 = 64 * 1024;
+/// Maximum allowed character length for a persisted skipped update version.
+pub const MAX_SKIPPED_UPDATE_VERSION_CHARS: usize = 64;
+
+/// Sanitizes an optional skipped release version string.
+///
+/// Trims leading/trailing whitespace and returns `None` when empty, containing
+/// control characters, or longer than [`MAX_SKIPPED_UPDATE_VERSION_CHARS`] characters.
+#[must_use]
+pub fn sanitize_skipped_update_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().count() > MAX_SKIPPED_UPDATE_VERSION_CHARS
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
 
 /// Density mode for workspace chrome controls and tool tiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -254,6 +272,8 @@ pub struct UserPreferences {
     pub telemetry_opt_in: bool,
     /// Opt-in automatic update checking/prompting preference (default `false`).
     pub auto_update: bool,
+    /// Optional release version persistently suppressed by `Skip this version`.
+    pub skipped_update_version: Option<String>,
 }
 
 impl Default for UserPreferences {
@@ -278,6 +298,7 @@ impl Default for UserPreferences {
             strong_focus_and_reduced_flash: false,
             telemetry_opt_in: false,
             auto_update: false,
+            skipped_update_version: None,
         }
     }
 }
@@ -314,6 +335,10 @@ impl UserPreferences {
         if self.accessible_ui_mode && !self.theme.is_a11y() {
             self.accessible_ui_mode = false;
         }
+        self.skipped_update_version = self
+            .skipped_update_version
+            .as_deref()
+            .and_then(sanitize_skipped_update_version);
         self
     }
 
@@ -321,6 +346,17 @@ impl UserPreferences {
     #[must_use]
     pub fn to_json_string(&self) -> String {
         let clean = self.clone().sanitized();
+        let mut updates = serde_json::json!({
+            "auto_update": clean.auto_update,
+        });
+        if let Some(skipped) = &clean.skipped_update_version
+            && let Some(map) = updates.as_object_mut()
+        {
+            map.insert(
+                "skipped_update_version".to_owned(),
+                serde_json::Value::String(skipped.clone()),
+            );
+        }
         let value = serde_json::json!({
             "version": PREFERENCES_SCHEMA_VERSION,
             "canvas": {
@@ -351,9 +387,7 @@ impl UserPreferences {
             "privacy": {
                 "telemetry_opt_in": clean.telemetry_opt_in,
             },
-            "updates": {
-                "auto_update": clean.auto_update,
-            },
+            "updates": updates,
         });
         serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned())
     }
@@ -455,14 +489,25 @@ impl UserPreferences {
         {
             prefs.telemetry_opt_in = opt_in;
         }
-        if let Some(auto_update) = root
-            .get("updates")
-            .and_then(|u| u.get("auto_update"))
+        apply_updates_json(&root, &mut prefs);
+        prefs.sanitized()
+    }
+}
+
+fn apply_updates_json(root: &serde_json::Value, prefs: &mut UserPreferences) {
+    if let Some(updates) = root.get("updates") {
+        if let Some(auto_update) = updates
+            .get("auto_update")
             .and_then(serde_json::Value::as_bool)
         {
             prefs.auto_update = auto_update;
         }
-        prefs.sanitized()
+        if let Some(skipped) = updates
+            .get("skipped_update_version")
+            .and_then(serde_json::Value::as_str)
+        {
+            prefs.skipped_update_version = sanitize_skipped_update_version(skipped);
+        }
     }
 }
 
@@ -879,6 +924,7 @@ mod tests {
             strong_focus_and_reduced_flash: true,
             telemetry_opt_in: true,
             auto_update: true,
+            skipped_update_version: Some("0.2.0".to_owned()),
         };
         let encoded = custom.to_json_string();
         let decoded = UserPreferences::from_json_str(&encoded);
@@ -1249,5 +1295,67 @@ mod tests {
 
         let malformed = r#"{"version": 1, "updates": {"auto_update": "yes"}}"#;
         assert!(!UserPreferences::from_json_str(malformed).auto_update);
+    }
+
+    #[test]
+    fn skipped_update_version_omits_when_none_and_sanitizes() {
+        let defaults = UserPreferences::default();
+        assert_eq!(defaults.skipped_update_version, None);
+        let default_json = defaults.to_json_string();
+        assert!(!default_json.contains("skipped_update_version"));
+
+        // Legacy v1 JSON without "updates" or "skipped_update_version" parses cleanly.
+        let legacy = r#"{"version": 1, "canvas": {"default_width": 640}}"#;
+        assert_eq!(
+            UserPreferences::from_json_str(legacy).skipped_update_version,
+            None
+        );
+
+        // Trimmed valid version round-trips under "updates".
+        let trimmed = UserPreferences {
+            skipped_update_version: Some("  v0.2.0  ".to_owned()),
+            ..UserPreferences::default()
+        };
+        let encoded = trimmed.to_json_string();
+        assert!(encoded.contains("\"skipped_update_version\": \"v0.2.0\""));
+        assert_eq!(
+            UserPreferences::from_json_str(&encoded).skipped_update_version,
+            Some("v0.2.0".to_owned())
+        );
+
+        // Empty, whitespace-only, control characters, and over-length strings normalize to None.
+        let too_long = "1".repeat(super::MAX_SKIPPED_UPDATE_VERSION_CHARS + 1);
+        for bad in ["", "   \t ", "0.2.0\n1", "0.2.0\x07", too_long.as_str()] {
+            let sanitized = UserPreferences {
+                skipped_update_version: Some(bad.to_owned()),
+                ..UserPreferences::default()
+            }
+            .sanitized();
+            assert_eq!(sanitized.skipped_update_version, None, "bad value: {bad:?}");
+        }
+
+        // Exact max length is preserved.
+        let exact_max = "a".repeat(super::MAX_SKIPPED_UPDATE_VERSION_CHARS);
+        let exact_prefs = UserPreferences {
+            skipped_update_version: Some(exact_max.clone()),
+            ..UserPreferences::default()
+        }
+        .sanitized();
+        assert_eq!(exact_prefs.skipped_update_version, Some(exact_max));
+
+        // Non-string JSON values fall back gracefully to None.
+        for bad_json in [
+            r#"{"version": 1, "updates": {"skipped_update_version": null}}"#,
+            r#"{"version": 1, "updates": {"skipped_update_version": 20}}"#,
+            r#"{"version": 1, "updates": {"skipped_update_version": true}}"#,
+            r#"{"version": 1, "updates": {"skipped_update_version": ["0.2.0"]}}"#,
+            r#"{"version": 1, "updates": {"skipped_update_version": "0.2.0\u0000"}}"#,
+        ] {
+            assert_eq!(
+                UserPreferences::from_json_str(bad_json).skipped_update_version,
+                None,
+                "bad json: {bad_json}"
+            );
+        }
     }
 }

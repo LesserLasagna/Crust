@@ -667,3 +667,227 @@ fn selecting_standard_theme_clears_accessible_ui_mode_and_persists() {
     assert_eq!(sanitized.theme, UiTheme::NocturneForge);
     assert!(!sanitized.accessible_ui_mode);
 }
+
+#[test]
+fn settings_draft_auto_update_save_cancel_and_preserves_skipped_version() {
+    let mut state = PaintAppState::new();
+    state.apply_preferences(UserPreferences {
+        auto_update: false,
+        skipped_update_version: Some("0.2.0".to_owned()),
+        ..UserPreferences::default()
+    });
+
+    // Cancel discards auto_update draft change and keeps skipped_update_version.
+    state.open_settings_modal();
+    state.set_settings_section(SettingsSection::Privacy);
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        assert!(!draft.auto_update);
+        draft.auto_update = true;
+    }
+    state.handle_shortcut(ShortcutCommand::CancelOrCloseModal);
+    assert!(!state.preferences.auto_update);
+    assert_eq!(
+        state.preferences.skipped_update_version.as_deref(),
+        Some("0.2.0")
+    );
+
+    // Save applies auto_update and preserves skipped_update_version.
+    state.open_settings_modal();
+    state.set_settings_section(SettingsSection::Privacy);
+    if let ActiveModal::Settings(draft) = &mut state.modal {
+        draft.auto_update = true;
+    }
+    state.confirm_settings();
+    assert!(state.preferences.auto_update);
+    assert_eq!(
+        state.preferences.skipped_update_version.as_deref(),
+        Some("0.2.0")
+    );
+}
+
+#[test]
+fn versions_match_for_suppression_handles_semver_and_fallback() {
+    use super::super::updates::versions_match_for_suppression;
+
+    assert!(versions_match_for_suppression("0.2.0", "0.2.0"));
+    assert!(versions_match_for_suppression("v0.2.0", "0.2.0"));
+    assert!(versions_match_for_suppression("0.2.0", "v0.2.0"));
+    assert!(versions_match_for_suppression("0.1.9", "0.2.0"));
+    assert!(versions_match_for_suppression("0.2.0-rc.1", "0.2.0"));
+    assert!(!versions_match_for_suppression("0.2.1", "0.2.0"));
+    assert!(!versions_match_for_suppression("0.2.0", "0.2.0-rc.1"));
+    assert!(versions_match_for_suppression("custom-a", "custom-a"));
+    assert!(!versions_match_for_suppression("custom-b", "custom-a"));
+    assert!(!versions_match_for_suppression("", ""));
+}
+
+#[test]
+fn update_popup_dismiss_is_session_only_and_skip_uses_semver_suppression() {
+    use crate::updates::{RELEASES_URL, UpdateCheckState};
+
+    let set_available = |state: &mut PaintAppState, latest: &str| {
+        state.update_check = UpdateCheckState::UpdateAvailable {
+            current: "0.1.0".to_owned(),
+            latest: latest.to_owned(),
+            tag_name: format!("v{latest}"),
+            release_name: format!("Crust {latest}"),
+            release_url: RELEASES_URL.to_owned(),
+            notes_excerpt: Some("Notes".to_owned()),
+        };
+    };
+
+    let mut state = PaintAppState::new();
+    // Popup never mutates modal, text_entry, selection, canvas, or history.
+    state.set_tool(Tool::Text);
+    state.begin_text_entry(Point::new(4, 4), PointerButton::Primary);
+    state.set_text_entry_text("draft");
+    let before_canvas = state.canvas.clone();
+    let before_undo = state.history.undo_len();
+
+    set_available(&mut state, "0.2.0");
+    assert!(state.show_update_popup_from_check());
+    assert_eq!(
+        state.update_popup.as_ref().map(|p| p.latest.as_str()),
+        Some("0.2.0")
+    );
+    assert_eq!(state.modal, ActiveModal::None);
+    assert_eq!(
+        state.text_entry.as_ref().map(|e| e.text.as_str()),
+        Some("draft")
+    );
+    assert_eq!(state.selection, None);
+    assert_eq!(state.canvas, before_canvas);
+    assert_eq!(state.history.undo_len(), before_undo);
+
+    // Dismissing hides for this session only (preferences unchanged).
+    state.dismiss_update_popup();
+    assert!(state.update_popup.is_none());
+    assert_eq!(state.preferences.skipped_update_version, None);
+    assert!(!state.show_update_popup_from_check());
+    set_available(&mut state, "v0.2.0");
+    assert!(!state.show_update_popup_from_check());
+
+    // Newer SemVer notifies again even after dismissing 0.2.0.
+    set_available(&mut state, "0.2.1");
+    assert!(state.show_update_popup_from_check());
+    assert_eq!(
+        state.update_popup.as_ref().map(|p| p.latest.as_str()),
+        Some("0.2.1")
+    );
+
+    // Skipping persists skipped_update_version and clears popup.
+    state.skip_update_popup_version();
+    assert!(state.update_popup.is_none());
+    assert_eq!(
+        state.preferences.skipped_update_version.as_deref(),
+        Some("0.2.1")
+    );
+    assert!(!state.show_update_popup_from_check());
+    set_available(&mut state, "0.2.0");
+    assert!(!state.show_update_popup_from_check());
+    set_available(&mut state, "0.2.2");
+    assert!(state.show_update_popup_from_check());
+
+    // Clearing skipped version allows 0.2.1 to notify again.
+    state.clear_skipped_update_version();
+    assert_eq!(state.preferences.skipped_update_version, None);
+    state.update_popup = None;
+    set_available(&mut state, "0.2.1");
+    assert!(!state.is_update_version_suppressed("0.2.1"));
+}
+
+#[test]
+fn skip_update_popup_version_surfaces_status_when_version_cannot_be_saved() {
+    use crate::updates::{RELEASES_URL, UpdateCheckState};
+
+    let mut state = PaintAppState::new();
+    state.update_check = UpdateCheckState::UpdateAvailable {
+        current: "0.1.0".to_owned(),
+        latest: "0.2.0\n1".to_owned(),
+        tag_name: "v0.2.0".to_owned(),
+        release_name: "Crust 0.2.0".to_owned(),
+        release_url: RELEASES_URL.to_owned(),
+        notes_excerpt: None,
+    };
+    assert!(state.show_update_popup_from_check());
+    state.skip_update_popup_version();
+    assert!(state.update_popup.is_none());
+    assert_eq!(state.preferences.skipped_update_version, None);
+    assert!(state.is_update_version_suppressed("0.2.0\n1"));
+    assert_eq!(
+        state.status_message,
+        "Update dismissed for this session (version label could not be saved)"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn skip_and_clear_update_version_preserve_revoked_telemetry_and_auto_update() {
+    use crate::updates::{RELEASES_URL, UpdateCheckState};
+
+    let base = unique_temp_path("skip_version_revocation");
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let stored = base.join("preferences.json");
+
+    let initial = UserPreferences {
+        telemetry_opt_in: true,
+        auto_update: true,
+        ..UserPreferences::default()
+    };
+    crate::preferences::save_to_path(&stored, &initial).unwrap();
+
+    let mut inst_a = PaintAppState::with_preferences(load_from_path(&stored));
+    inst_a.set_preferences_storage(PreferencesStorage::File(stored.clone()));
+    let mut inst_b = PaintAppState::with_preferences(load_from_path(&stored));
+    inst_b.set_preferences_storage(PreferencesStorage::File(stored.clone()));
+
+    // Instance B revokes telemetry and disables auto_update.
+    inst_b.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut inst_b.modal {
+        draft.telemetry_opt_in = false;
+        draft.auto_update = false;
+    }
+    inst_b.confirm_settings();
+
+    // Instance A skips v0.2.0; must NOT revert Instance B's revocations.
+    inst_a.update_check = UpdateCheckState::UpdateAvailable {
+        current: "0.1.0".to_owned(),
+        latest: "0.2.0".to_owned(),
+        tag_name: "v0.2.0".to_owned(),
+        release_name: "v0.2.0".to_owned(),
+        release_url: RELEASES_URL.to_owned(),
+        notes_excerpt: None,
+    };
+    assert!(inst_a.show_update_popup_from_check());
+    inst_a.skip_update_popup_version();
+
+    let after_skip = load_from_path(&stored);
+    assert_eq!(after_skip.skipped_update_version.as_deref(), Some("0.2.0"));
+    assert!(!after_skip.telemetry_opt_in);
+    assert!(!after_skip.auto_update);
+
+    // Instance B saves an unrelated brush edit; skipped_update_version stays preserved.
+    inst_b.open_settings_modal();
+    if let ActiveModal::Settings(draft) = &mut inst_b.modal {
+        draft.brush_size_text = "9".to_owned();
+    }
+    inst_b.confirm_settings();
+    let after_unrelated = load_from_path(&stored);
+    assert_eq!(after_unrelated.default_brush_size, 9);
+    assert_eq!(
+        after_unrelated.skipped_update_version.as_deref(),
+        Some("0.2.0")
+    );
+    assert!(!after_unrelated.telemetry_opt_in);
+    assert!(!after_unrelated.auto_update);
+
+    // Instance A clears skipped version; revocations stay intact.
+    inst_a.clear_skipped_update_version();
+    let after_clear = load_from_path(&stored);
+    assert_eq!(after_clear.skipped_update_version, None);
+    assert!(!after_clear.telemetry_opt_in);
+    assert!(!after_clear.auto_update);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

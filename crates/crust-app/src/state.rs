@@ -462,6 +462,10 @@ pub(crate) struct PaintAppState {
     pub(crate) modal: ActiveModal,
     /// Latest status of any explicit `Help -> Check for Updates...` request.
     pub(crate) update_check: UpdateCheckState,
+    /// Non-blocking update notification popup payload, if currently displayed.
+    pub(crate) update_popup: Option<updates::UpdateNotification>,
+    /// Release version dismissed for the current session only (not persisted).
+    dismissed_update_version: Option<String>,
     /// Deferred action waiting for an untitled `Save As` completion.
     pub(crate) pending_after_save: Option<PendingAction>,
     /// Deferred drag-and-dropped PNG `(name, bytes)` awaiting confirmation.
@@ -566,6 +570,8 @@ impl PaintAppState {
             cursor_pos: None,
             modal: ActiveModal::None,
             update_check: UpdateCheckState::Idle,
+            update_popup: None,
+            dismissed_update_version: None,
             pending_after_save: None,
             pending_dropped_file: None,
             pending_web_intent: None,
@@ -1435,6 +1441,7 @@ mod tests;
 mod text;
 mod timeline;
 mod transforms;
+mod updates;
 mod web_clipboard;
 
 #[expect(

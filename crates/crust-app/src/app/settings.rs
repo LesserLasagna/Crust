@@ -315,15 +315,9 @@ fn render_accessibility_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) ->
     acted
 }
 
-#[cfg_attr(
-    target_arch = "wasm32",
-    expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "desktop target mutates draft.telemetry_opt_in; wasm32 disables outbound telemetry"
-    )
-)]
 fn render_privacy_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool {
     let palette = theme::active_palette(ui.ctx());
+    let mut acted = false;
     ui.label(mono(ui.ctx(), "PRIVACY & TELEMETRY", 11.0, palette.spark).strong());
     ui.add_space(4.0);
     #[cfg(not(target_arch = "wasm32"))]
@@ -332,7 +326,7 @@ fn render_privacy_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool 
             &mut draft.telemetry_opt_in,
             "Opt in to content-free remote telemetry (takes effect on restart)",
         );
-        let acted = cb.clicked() || cb.changed();
+        acted |= cb.clicked() || cb.changed();
         let env_override =
             crate::telemetry::Config::env_consent_override_os(|key| std::env::var_os(key));
         if let Some(enabled) = env_override {
@@ -353,11 +347,9 @@ fn render_privacy_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool 
             .color(palette.text_secondary)
             .font(theme::proportional_font_id(ui.ctx(), 11.0)),
         );
-        acted
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = draft;
         let mut disabled = false;
         ui.add_enabled(
             false,
@@ -372,8 +364,25 @@ fn render_privacy_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool 
             .color(palette.text_secondary)
             .font(theme::proportional_font_id(ui.ctx(), 11.0)),
         );
-        false
     }
+    ui.add_space(8.0);
+    ui.label(mono(ui.ctx(), "UPDATES", 11.0, palette.spark).strong());
+    ui.add_space(4.0);
+    let update_cb = ui.checkbox(
+        &mut draft.auto_update,
+        "Notify when a new version is available",
+    );
+    acted |= update_cb.clicked() || update_cb.changed();
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(
+            "Desktop checks GitHub Releases only when opted in (off by default). \
+             WebAssembly checks same-origin /version.json only (zero third-party requests).",
+        )
+        .color(palette.text_secondary)
+        .font(theme::proportional_font_id(ui.ctx(), 11.0)),
+    );
+    acted
 }
 
 impl PaintApp {

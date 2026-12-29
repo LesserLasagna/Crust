@@ -203,7 +203,11 @@ pub(crate) enum UpdateCheckState {
 
 /// `SemVer` 2.0.0 version representation ignoring `+build` metadata during comparison.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SemVer {
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) struct SemVer {
     major: u64,
     minor: u64,
     patch: u64,
@@ -273,7 +277,7 @@ fn is_valid_semver_ident(ident: &str) -> bool {
 }
 
 impl SemVer {
-    fn parse(raw: &str) -> Result<Self, String> {
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         let without_v = trimmed
             .strip_prefix('v')

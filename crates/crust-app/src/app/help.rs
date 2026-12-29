@@ -36,6 +36,20 @@ impl PaintApp {
         self.update_rx.is_some()
     }
 
+    /// Runs the platform startup update check: desktop checks GitHub Releases
+    /// only when `auto_update` is opted in; `wasm32` checks same-origin `/version.json`.
+    pub(super) fn start_startup_update_check(&mut self, ctx: &egui::Context) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.state.preferences.auto_update {
+            self.spawn_background_update_check(ctx);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.spawn_background_update_check(ctx);
+            self.record_web_focus_update_check(ctx);
+        }
+    }
+
     /// Spawns a non-blocking update check without opening the modal (used at startup when `Auto-Update` is enabled).
     pub(super) fn spawn_background_update_check(&mut self, ctx: &egui::Context) {
         if self.update_rx.is_some() {
@@ -54,6 +68,7 @@ impl PaintApp {
 
     /// Starts an explicit on-demand update check (GitHub Releases on desktop, same-origin `/version.json` on `wasm32`).
     pub(super) fn trigger_update_check(&mut self, ctx: &egui::Context) {
+        self.state.update_popup = None;
         self.state.open_check_updates_modal();
         self.spawn_background_update_check(ctx);
         self.pending_update_notify = false;
@@ -66,18 +81,18 @@ impl PaintApp {
                 Ok(outcome) => {
                     let found_update = matches!(outcome, UpdateCheckState::UpdateAvailable { .. });
                     self.update_rx = None;
+                    self.state.update_check = outcome;
                     if found_update && self.pending_update_notify {
                         let drag_active = self.state.drag.is_some()
                             || self.state.resize_drag.is_some()
                             || self.state.selection_resize_drag.is_some();
                         if !drag_active {
                             self.pending_update_notify = false;
-                            self.state.open_check_updates_modal();
+                            let _ = self.state.show_update_popup_from_check();
                         }
                     } else {
                         self.pending_update_notify = false;
                     }
-                    self.state.update_check = outcome;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -106,7 +121,7 @@ impl PaintApp {
                     self.state.update_check,
                     UpdateCheckState::UpdateAvailable { .. }
                 ) {
-                    self.state.open_check_updates_modal();
+                    let _ = self.state.show_update_popup_from_check();
                 }
             }
         }
