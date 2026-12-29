@@ -511,9 +511,20 @@ pub(super) const fn action_bitmap(glyph: ActionGlyph) -> [&'static str; 7] {
     }
 }
 
-pub(super) fn physical_cell_metrics(painter: &egui::Painter, cell_points: f32) -> (f32, f32) {
+/// Returns a positive pixels-per-point scale factor, defaulting to `1.0` if non-positive.
+pub(super) fn effective_pixels_per_point(painter: &egui::Painter) -> f32 {
     let raw_ppp = painter.pixels_per_point();
-    let ppp = if raw_ppp > 0.0 { raw_ppp } else { 1.0 };
+    if raw_ppp > 0.0 { raw_ppp } else { 1.0 }
+}
+
+/// Snaps a logical coordinate to the nearest physical device pixel boundary for `ppp`.
+pub(super) fn snap_to_pixel(val: f32, ppp: f32) -> f32 {
+    (val * ppp).round() / ppp
+}
+
+/// Returns `(ppp, cell)` where `cell` is `cell_points` rounded to at least 1 physical pixel.
+fn physical_cell_metrics(painter: &egui::Painter, cell_points: f32) -> (f32, f32) {
+    let ppp = effective_pixels_per_point(painter);
     let phys_cell = (cell_points.max(0.5) * ppp).round().max(1.0);
     (ppp, phys_cell / ppp)
 }
@@ -559,10 +570,9 @@ pub(super) fn paint_bitmap_with(
         reason = "icon grid dimensions are <= 16 pixels"
     )]
     let (grid_w, grid_h) = (col_count as f32 * cell, row_count as f32 * cell);
-    let snap = |val: f32| (val * ppp).round() / ppp;
-    let origin_x = snap(grid_w.mul_add(-0.5, bounds.center().x))
+    let origin_x = snap_to_pixel(grid_w.mul_add(-0.5, bounds.center().x), ppp)
         .clamp(bounds.min.x, (bounds.max.x - grid_w).max(bounds.min.x));
-    let origin_y = snap(grid_h.mul_add(-0.5, bounds.center().y))
+    let origin_y = snap_to_pixel(grid_h.mul_add(-0.5, bounds.center().y), ppp)
         .clamp(bounds.min.y, (bounds.max.y - grid_h).max(bounds.min.y));
     let accent_color = accent.unwrap_or(primary);
 

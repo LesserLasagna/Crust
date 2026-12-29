@@ -335,14 +335,16 @@ fn stamp_preview_overflow_tick_and_pip_gauge_update_brush_size() {
     app.state.set_brush_size(64);
     let (shapes, tree) = run_frame(&ctx, &mut app, screen, 1.0, vec![]);
     let has_spark_overflow_tick = shapes.iter().any(|c| {
-        matches!(
-            &c.shape,
-            egui::Shape::Rect(r)
-                if r.fill == ds.spark
-                    && r.rect.max.x <= SIDEBAR_WIDTH
-                    && (r.rect.width() - 4.0).abs() < 0.2
-                    && (r.rect.height() - 4.0).abs() < 0.2
-        )
+        let egui::Shape::Mesh(m) = &c.shape else {
+            return false;
+        };
+        m.vertices.as_chunks::<4>().0.iter().any(|q| {
+            let rect = egui::Rect::from_points(&[q[0].pos, q[1].pos, q[2].pos, q[3].pos]);
+            q.iter().all(|v| v.color == ds.spark)
+                && rect.max.x <= SIDEBAR_WIDTH
+                && (rect.width() - 4.0).abs() < 0.2
+                && (rect.height() - 4.0).abs() < 0.2
+        })
     });
     assert!(
         has_spark_overflow_tick,
@@ -1238,16 +1240,130 @@ fn stamp_preview_half_dpi_shows_overflow_tick() {
         let (_, preview_rect, _) =
             find_a11y_node(&tree, "Stamp preview 32 px · Dither (overflow)").expect("overflow");
         let has_tick = shapes.iter().any(|c| {
-            matches!(
-                &c.shape,
-                egui::Shape::Rect(r)
-                    if r.fill == palette.spark
-                        && (r.rect.width() - 4.0).abs() < 0.2
-                        && (r.rect.height() - 4.0).abs() < 0.2
-                        && preview_rect.contains_rect(r.rect)
-            )
+            let egui::Shape::Mesh(m) = &c.shape else {
+                return false;
+            };
+            m.vertices.as_chunks::<4>().0.iter().any(|q| {
+                let rect = egui::Rect::from_points(&[q[0].pos, q[1].pos, q[2].pos, q[3].pos]);
+                q.iter().all(|v| v.color == palette.spark)
+                    && (rect.width() - 4.0).abs() < 0.2
+                    && (rect.height() - 4.0).abs() < 0.2
+                    && preview_rect.contains_rect(rect)
+            })
         });
         assert!(has_tick, "expected overflow tick at 0.5x in {layout:?}");
+    }
+}
+
+#[test]
+fn stamp_preview_preserves_1to1_at_1_5_dpi() {
+    let active_fg = Color::rgb(0x12, 0x34, 0x56);
+    let active_c32 = egui::Color32::from_rgb(0x12, 0x34, 0x56);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+
+    // At 1.5 ppp, a 20 px Square stays 20x20 logical pt with no false overflow tick.
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut app = new_isolated_app(&ctx, WorkspaceLayout::ContextualSidebar);
+    let checker_id = app.checker_texture(&ctx).id();
+    app.state.tool = Tool::Pencil;
+    app.state.set_primary_color(active_fg);
+    app.state.set_brush_size(20);
+    app.state.set_brush_tip(BrushTip::Square);
+    let _ = run_frame(&ctx, &mut app, screen, 1.5, vec![]);
+    let (shapes, tree) = run_frame(&ctx, &mut app, screen, 1.5, vec![]);
+    let tree = tree.expect("accesskit tree");
+    let palette = theme::active_palette(&ctx);
+    let (_, preview_rect, _) =
+        find_a11y_node(&tree, "Stamp preview 20 px · Square").expect("no-overflow 20px preview");
+    let fg_mesh = shapes
+        .iter()
+        .find(|c| {
+            matches!(
+                &c.shape,
+                egui::Shape::Mesh(m)
+                    if m.texture_id != checker_id
+                        && !m.vertices.is_empty()
+                        && m.vertices.iter().all(|v| {
+                            v.color == active_c32 && preview_rect.expand(0.5).contains(v.pos)
+                        })
+            )
+        })
+        .expect("20px Square preview mesh at 1.5x");
+    let prims = ctx.tessellate(vec![fg_mesh.clone()], 1.5);
+    let mut bbox = egui::Rect::NOTHING;
+    let mut tris = 0_usize;
+    for p in &prims {
+        if let egui::epaint::Primitive::Mesh(m) = &p.primitive {
+            tris += m.indices.len() / 3;
+            for v in &m.vertices {
+                bbox.extend_with(v.pos);
+            }
+        }
+    }
+    assert!(tris >= 2);
+    assert!((bbox.width() - 20.0).abs() < 0.2 && (bbox.height() - 20.0).abs() < 0.2);
+    let has_false_tick = shapes.iter().any(|c| {
+        matches!(
+            &c.shape,
+            egui::Shape::Mesh(m)
+                if m.texture_id != checker_id
+                    && !m.vertices.is_empty()
+                    && m.vertices.iter().all(|v| {
+                        v.color == palette.spark && preview_rect.contains(v.pos)
+                    })
+        )
+    });
+    assert!(!has_false_tick, "unexpected overflow tick at 1.5x");
+}
+
+#[test]
+fn stamp_preview_overflow_tick_renders_at_quarter_dpi() {
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+    // At 0.25 ppp, a 16 px Square overflows and its 4x4 pt (1x1 px) tick must tessellate non-empty.
+    for layout in [
+        WorkspaceLayout::ContextualSidebar,
+        WorkspaceLayout::SlimRailTopStrip,
+    ] {
+        let qctx = egui::Context::default();
+        qctx.enable_accesskit();
+        let mut qapp = new_isolated_app(&qctx, layout);
+        let qchecker = qapp.checker_texture(&qctx).id();
+        qapp.state.tool = Tool::Pencil;
+        qapp.state.set_brush_size(16);
+        qapp.state.set_brush_tip(BrushTip::Square);
+        let _ = run_frame(&qctx, &mut qapp, screen, 0.25, vec![]);
+        let (qshapes, qtree) = run_frame(&qctx, &mut qapp, screen, 0.25, vec![]);
+        let qtree = qtree.expect("accesskit tree");
+        let qpal = theme::active_palette(&qctx);
+        let (_, qrect, _) = find_a11y_node(&qtree, "Stamp preview 16 px · Square (overflow)")
+            .expect("0.25x overflow preview");
+        let tick = qshapes
+            .iter()
+            .find(|c| {
+                matches!(
+                    &c.shape,
+                    egui::Shape::Mesh(m)
+                        if m.texture_id != qchecker
+                            && !m.vertices.is_empty()
+                            && m.vertices.iter().all(|v| {
+                                v.color == qpal.spark && qrect.expand(0.5).contains(v.pos)
+                            })
+                )
+            })
+            .unwrap_or_else(|| panic!("missing spark tick mesh at 0.25x in {layout:?}"));
+        let qprims = qctx.tessellate(vec![tick.clone()], 0.25);
+        let mut qtris = 0_usize;
+        let mut qbbox = egui::Rect::NOTHING;
+        for p in &qprims {
+            if let egui::epaint::Primitive::Mesh(m) = &p.primitive {
+                qtris += m.indices.len() / 3;
+                for v in &m.vertices {
+                    qbbox.extend_with(v.pos);
+                }
+            }
+        }
+        assert!(qtris >= 2 && qbbox.width() >= 3.5 && qbbox.height() >= 3.5);
     }
 }
 

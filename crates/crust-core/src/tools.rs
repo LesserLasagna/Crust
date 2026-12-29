@@ -306,10 +306,30 @@ const fn stamp_contains_offset(
     }
 }
 
-/// Inclusive offset box for a brush stamp clipped to a `width x height` canvas.
-struct ClippedStampBox {
+/// Derived diameter, parity, and relative offset bounds for a brush stamp.
+#[derive(Clone, Copy)]
+struct StampMetrics {
     d: i64,
     parity: i64,
+    min_off: i64,
+    max_off: i64,
+}
+
+const fn stamp_metrics(style: StrokeStyle) -> StampMetrics {
+    let d = style.effective_stamp_size() as i64;
+    let (min_off, max_off) = brush_stamp_bounds(style);
+    StampMetrics {
+        d,
+        parity: (d - 1) % 2,
+        min_off,
+        max_off,
+    }
+}
+
+/// Inclusive offset box for a brush stamp clipped to a canvas or unclipped stamp bounds.
+#[derive(Clone, Copy)]
+struct ClippedStampBox {
+    metrics: StampMetrics,
     col_start: i64,
     col_end: i64,
     row_start: i64,
@@ -323,19 +343,17 @@ fn clipped_stamp_box(
     center: Point,
     style: StrokeStyle,
 ) -> Option<ClippedStampBox> {
-    let d = i64::from(style.effective_stamp_size());
-    let (min_off, max_off) = brush_stamp_bounds(style);
+    let metrics = stamp_metrics(style);
     let cx = i64::from(center.x);
     let cy = i64::from(center.y);
     let w = i64::from(width);
     let h = i64::from(height);
-    let col_start = min_off.max(-cx);
-    let col_end = max_off.min(w - 1 - cx);
-    let row_start = min_off.max(-cy);
-    let row_end = max_off.min(h - 1 - cy);
+    let col_start = metrics.min_off.max(-cx);
+    let col_end = metrics.max_off.min(w - 1 - cx);
+    let row_start = metrics.min_off.max(-cy);
+    let row_end = metrics.max_off.min(h - 1 - cy);
     (col_start <= col_end && row_start <= row_end).then_some(ClippedStampBox {
-        d,
-        parity: (d - 1) % 2,
+        metrics,
         col_start,
         col_end,
         row_start,
@@ -343,26 +361,20 @@ fn clipped_stamp_box(
     })
 }
 
-/// Visits every world coordinate `(wx, wy)` painted by `style` centered at `center` within
-/// the inclusive offset box `[col_start..=col_end] x [row_start..=row_end]`.
+/// Visits every world coordinate `(wx, wy)` painted by `tip` centered at `center` within `bounds`.
 fn for_each_stamp_in_bounds(
     center: Point,
-    style: StrokeStyle,
-    col_start: i64,
-    col_end: i64,
-    row_start: i64,
-    row_end: i64,
+    tip: BrushTip,
+    bounds: ClippedStampBox,
     mut visit: impl FnMut(i64, i64),
 ) {
-    let d = i64::from(style.effective_stamp_size());
-    let parity = (d - 1) % 2;
     let cx = i64::from(center.x);
     let cy = i64::from(center.y);
-    for dy in row_start..=row_end {
+    for dy in bounds.row_start..=bounds.row_end {
         let wy = cy + dy;
-        for dx in col_start..=col_end {
+        for dx in bounds.col_start..=bounds.col_end {
             let wx = cx + dx;
-            if stamp_contains_offset(style.tip, d, parity, wx, wy, dx, dy) {
+            if stamp_contains_offset(tip, bounds.metrics.d, bounds.metrics.parity, wx, wy, dx, dy) {
                 visit(wx, wy);
             }
         }
@@ -372,22 +384,37 @@ fn for_each_stamp_in_bounds(
 /// Visits every raw (unclipped) pixel coordinate painted by `style` centered at `center`.
 /// Shares the exact stamp traversal used by [`Canvas::draw_brush_stamp_styled`].
 pub fn for_each_brush_stamp_pixel(center: Point, style: StrokeStyle, mut visit: impl FnMut(Point)) {
-    let (min_off, max_off) = brush_stamp_bounds(style);
+    let metrics = stamp_metrics(style);
+    let bounds = ClippedStampBox {
+        metrics,
+        col_start: metrics.min_off,
+        col_end: metrics.max_off,
+        row_start: metrics.min_off,
+        row_end: metrics.max_off,
+    };
     let cx = i64::from(center.x);
     let cy = i64::from(center.y);
-    for_each_stamp_in_bounds(
-        center,
-        style,
-        min_off,
-        max_off,
-        min_off,
-        max_off,
-        |wx, wy| {
-            let px = center.x.wrapping_add(i32::try_from(wx - cx).unwrap_or(0));
-            let py = center.y.wrapping_add(i32::try_from(wy - cy).unwrap_or(0));
-            visit(Point::new(px, py));
-        },
-    );
+    for_each_stamp_in_bounds(center, style.tip, bounds, |wx, wy| {
+        let px = center.x.wrapping_add(i32::try_from(wx - cx).unwrap_or(0));
+        let py = center.y.wrapping_add(i32::try_from(wy - cy).unwrap_or(0));
+        visit(Point::new(px, py));
+    });
+}
+
+/// Maps inclusive coordinate interval `[lo..=hi]` into non-negative offsets from `start` along `dir`.
+const fn directional_offset_bounds(start: i128, dir: i128, lo: i128, hi: i128) -> (i128, i128) {
+    if dir > 0 {
+        (lo - start, hi - start)
+    } else {
+        (start - hi, start - lo)
+    }
+}
+
+/// Intersects `[k_start..=k_end]` with `[lo..=hi]` and returns whether the result is non-empty.
+fn intersect_step_range(k_start: &mut i128, k_end: &mut i128, lo: i128, hi: i128) -> bool {
+    *k_start = (*k_start).max(lo);
+    *k_end = (*k_end).min(hi);
+    *k_start <= *k_end
 }
 
 /// Clamps `[k_start..=k_end]` to steps where `start + dir * k` lies in `[lo..=hi]`.
@@ -399,14 +426,8 @@ fn clamp_major_steps(
     lo: i128,
     hi: i128,
 ) -> bool {
-    let (step_lo, step_hi) = if dir > 0 {
-        (lo - start, hi - start)
-    } else {
-        (start - hi, start - lo)
-    };
-    *k_start = (*k_start).max(step_lo);
-    *k_end = (*k_end).min(step_hi);
-    *k_start <= *k_end
+    let (step_lo, step_hi) = directional_offset_bounds(start, dir, lo, hi);
+    intersect_step_range(k_start, k_end, step_lo, step_hi)
 }
 
 /// Clamps `[k_start..=k_end]` to steps where minor offset `m(k) = floor((2*k*a_min + a_maj) / (2*a_maj))`
@@ -425,13 +446,9 @@ fn clamp_minor_steps(
     lo: i128,
     hi: i128,
 ) -> bool {
-    let (m0, m1) = if dir > 0 {
-        (lo - start, hi - start)
-    } else {
-        (start - hi, start - lo)
-    };
-    let m0 = m0.max(0);
-    let m1 = m1.min(a_min);
+    let (raw_lo, raw_hi) = directional_offset_bounds(start, dir, lo, hi);
+    let m0 = raw_lo.max(0);
+    let m1 = raw_hi.min(a_min);
     if m0 > m1 {
         return false;
     }
@@ -443,9 +460,7 @@ fn clamp_minor_steps(
     let hi_num = 2 * (m1 + 1) * a_maj - a_maj - 1;
     let k_lo = (lo_num + den - 1).div_euclid(den);
     let k_hi = hi_num.div_euclid(den);
-    *k_start = (*k_start).max(k_lo);
-    *k_end = (*k_end).min(k_hi);
-    *k_start <= *k_end
+    intersect_step_range(k_start, k_end, k_lo, k_hi)
 }
 
 /// Checks whether `(x, y)` lies inside or on the ellipse inscribed in `[min_x, max_x] x [min_y, max_y]`.
@@ -476,10 +491,18 @@ fn stamp_touches_canvas(width: u32, height: u32, center: Point, style: StrokeSty
     let cy = i64::from(center.y);
     let dx = 0_i64.clamp(b.col_start, b.col_end);
     let dy = 0_i64.clamp(b.row_start, b.row_end);
-    if stamp_contains_offset(style.tip, b.d, b.parity, cx + dx, cy + dy, dx, dy) {
+    if stamp_contains_offset(
+        style.tip,
+        b.metrics.d,
+        b.metrics.parity,
+        cx + dx,
+        cy + dy,
+        dx,
+        dy,
+    ) {
         return true;
     }
-    if !matches!(style.tip, BrushTip::Dither) || b.d == 1 {
+    if !matches!(style.tip, BrushTip::Dither) || b.metrics.d == 1 {
         return false;
     }
     // Because `(dx, dy)` minimizes `ux^2` and `uy^2` over the clipped box, if it fails
@@ -490,7 +513,15 @@ fn stamp_touches_canvas(width: u32, height: u32, center: Point, style: StrokeSty
             && nx <= b.col_end
             && b.row_start <= ny
             && ny <= b.row_end
-            && stamp_contains_offset(style.tip, b.d, b.parity, cx + nx, cy + ny, nx, ny)
+            && stamp_contains_offset(
+                style.tip,
+                b.metrics.d,
+                b.metrics.parity,
+                cx + nx,
+                cy + ny,
+                nx,
+                ny,
+            )
         {
             return true;
         }
@@ -608,19 +639,11 @@ impl Canvas {
         let Some(b) = clipped_stamp_box(self.width(), self.height(), center, style) else {
             return;
         };
-        for_each_stamp_in_bounds(
-            center,
-            style,
-            b.col_start,
-            b.col_end,
-            b.row_start,
-            b.row_end,
-            |wx, wy| {
-                if let (Ok(px), Ok(py)) = (i32::try_from(wx), i32::try_from(wy)) {
-                    let _ = self.set_pixel(px, py, color);
-                }
-            },
-        );
+        for_each_stamp_in_bounds(center, style.tip, b, |wx, wy| {
+            if let (Ok(px), Ok(py)) = (i32::try_from(wx), i32::try_from(wy)) {
+                let _ = self.set_pixel(px, py, color);
+            }
+        });
     }
 
     /// Rasterizes a continuous stroke of brush stamps from `from` to `to`

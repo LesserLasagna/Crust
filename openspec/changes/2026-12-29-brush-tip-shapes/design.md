@@ -64,6 +64,8 @@ World-aligned `Dither` parity (`((x ^ y) & 1) == 0` using the absolute world pix
 
 `Canvas::stroke_reaches_canvas` walks the bounded clipped-segment Bresenham steps from `for_each_line_point` (which preserves the unclipped segment's exact phase via `O(1)` `i128` major-axis step clipping, avoiding endpoint-distortion bugs such as size-1 odd-parity `Dither` diagonals) and checks `stamp_touches_canvas` at each visited step.
 
+All five brush tips intentionally share this single phase-preserving line walker. A segment such as `(-13, 0) -> (10, -2)` on a `16x16` canvas genuinely misses `y >= 0` on the true unclipped Bresenham line (the old `y = 0` pixel was solely a Liang-Barsky restart artifact), and splitting `Round` vs `Dither` onto divergent line walkers would cause tips to disagree on identical endpoints.
+
 ### Shape Tools
 
 `draw_rect` and `draw_ellipse` outlines remain circular (`StrokeStyle::new(self.style.size, self.style.filled)` in `PaintAppState::end_stroke` / preview, and `StrokeStyle::new(thickness, ...)` in API/CLI). `Canvas::draw_line` uses `style.effective_stamp_size()` and `draw_brush_stamp_styled` so freehand `Pencil`/`Eraser` strokes render the selected tip cleanly; `api/handlers.rs` and `headless.rs` also use `draw_brush_stamp_styled` for stroke points.

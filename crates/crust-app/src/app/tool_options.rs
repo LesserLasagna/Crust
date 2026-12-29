@@ -13,7 +13,7 @@ use super::chrome::{
 };
 use super::pixel_icons::{
     ActionGlyph, action_bitmap, bitmap_logical_size, brush_dot_bitmap, brush_tip_bitmap,
-    brush_tip_label, paint_bitmap_with, physical_cell_metrics,
+    brush_tip_label, effective_pixels_per_point, paint_bitmap_with, snap_to_pixel,
 };
 use super::{PaintApp, from_color32, to_color32};
 use crate::preferences::format_hex_rgb;
@@ -119,12 +119,12 @@ fn paint_stamp_preview(
     let eff = StrokeStyle::new(size_px, false)
         .with_tip(tip)
         .effective_stamp_size();
-    let (ppp, cell) = physical_cell_metrics(&inner_painter, 1.0);
-    let snap = |val: f32| (val * ppp).round() / ppp;
+    let ppp = effective_pixels_per_point(&inner_painter);
+    let cell = if ppp < 1.0 { 1.0 / ppp } else { 1.0 };
     let d = f32::from(eff);
     let grid_side = d * cell;
-    let origin_x = snap(grid_side.mul_add(-0.5, inner.center().x));
-    let origin_y = snap(grid_side.mul_add(-0.5, inner.center().y));
+    let origin_x = snap_to_pixel(grid_side.mul_add(-0.5, inner.center().x), ppp);
+    let origin_y = snap_to_pixel(grid_side.mul_add(-0.5, inner.center().y), ppp);
     let offset_bias = f32::from((eff - 1) / 2);
     let fill = to_color32(stamp_color);
 
@@ -162,10 +162,15 @@ fn paint_stamp_preview(
     let overflows = grid_side > inner.width() || grid_side > inner.height();
     if overflows {
         let tick = egui::Rect::from_min_size(
-            egui::pos2(inner.max.x - 4.0, inner.min.y),
+            egui::pos2(
+                snap_to_pixel(inner.max.x - 4.0, ppp),
+                snap_to_pixel(inner.min.y, ppp),
+            ),
             egui::vec2(4.0, 4.0),
         );
-        inner_painter.rect_filled(tick, 0.0, palette.spark);
+        let mut tick_mesh = egui::Mesh::default();
+        tick_mesh.add_colored_rect(tick, palette.spark);
+        inner_painter.add(egui::Shape::mesh(tick_mesh));
     }
 
     let label = if tip == BrushTip::Round {
