@@ -719,15 +719,15 @@ impl PaintAppState {
                 let reaches = stroke_reaches_canvas(&self.canvas, self.style, point, point);
                 if reaches {
                     self.history.push_labeled(&self.canvas, label);
+                    self.canvas
+                        .draw_brush_stamp_styled(point, color, self.style);
+                    self.texture_dirty = true;
                 }
-                self.canvas
-                    .draw_brush_stamp_styled(point, color, self.style);
                 self.drag = Some(DragState::Stroke {
                     last_point: point,
                     color,
                     pending_label: (!reaches).then_some(label),
                 });
-                self.texture_dirty = true;
             }
             Tool::Fill => {
                 if self
@@ -946,13 +946,13 @@ impl PaintAppState {
             }) => {
                 if *last_point != point {
                     let from = std::mem::replace(last_point, point);
-                    if stroke_reaches_canvas(&self.canvas, self.style, from, point)
-                        && let Some(label) = pending_label.take()
-                    {
-                        self.history.push_labeled(&self.canvas, label);
+                    if stroke_reaches_canvas(&self.canvas, self.style, from, point) {
+                        if let Some(label) = pending_label.take() {
+                            self.history.push_labeled(&self.canvas, label);
+                        }
+                        self.canvas.draw_line(from, point, *color, self.style);
+                        self.texture_dirty = true;
                     }
-                    self.canvas.draw_line(from, point, *color, self.style);
-                    self.texture_dirty = true;
                 }
             }
             Some(DragState::Shape { current, .. } | DragState::SelectMarquee { current, .. })

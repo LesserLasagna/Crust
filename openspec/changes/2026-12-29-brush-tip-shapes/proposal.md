@@ -10,7 +10,7 @@ Crust's freehand `Pencil` and `Eraser` tools currently rasterize only circular s
   - Add `BrushTip` enum (`Round` default, `Square`, `Pixel1px`, `Diamond`, `Dither`) with `ALL`, `as_str`, and `from_wire` (`"round"`, `"square"`, `"pixel_1px"`, `"diamond"`, `"dither"`). Re-export from `crust_core`.
   - Add `pub tip: BrushTip` to `StrokeStyle` (default `BrushTip::Round`), `with_tip`, and `effective_stamp_size` (`1` for `Pixel1px`, preserving stored `size`).
   - Add single-authority `for_each_brush_stamp_pixel` (and `brush_stamp_bounds`) helper in `crust-core` used by both `Canvas::draw_brush_stamp_styled` and the GUI 1:1 stamp preview.
-  - Keep `Canvas::draw_brush_stamp` delegating to `Round`, update `Canvas::draw_line` to use `effective_stamp_size()` and `draw_brush_stamp_styled`, keep `draw_rect`/`draw_ellipse` outlines circular, and update `stamp_touches_canvas` / `stroke_reaches_canvas` to stay O(1) and exact pixel-for-pixel for all 5 tips.
+  - Keep `Canvas::draw_brush_stamp` delegating to `Round`, update `Canvas::draw_line` to use `effective_stamp_size()` and `draw_brush_stamp_styled`, keep `draw_rect`/`draw_ellipse` outlines circular, keep per-stamp `stamp_touches_canvas` O(1) and exact pixel-for-pixel for all 5 tips, and preserve exact Bresenham phase in `stroke_reaches_canvas` via bounded clipped-segment traversal (including size-1 odd-parity `Dither` diagonals).
 - **`openapi/crust-api.yaml` & `crust-app` API/state**:
   - Add `BrushTip` schema component (`round`, `square`, `pixel_1px`, `diamond`, `dither`, default `round`).
   - Add optional `tip` to `DrawStrokeRequest` (`POST /v1/draw/stroke`) and required `brush_tip` to `StateResponse` (`GET /v1/state`).

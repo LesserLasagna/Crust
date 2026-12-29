@@ -13,7 +13,7 @@ use super::chrome::{
 };
 use super::pixel_icons::{
     ActionGlyph, action_bitmap, bitmap_logical_size, brush_dot_bitmap, brush_tip_bitmap,
-    brush_tip_label, paint_bitmap_with,
+    brush_tip_label, paint_bitmap_with, physical_cell_metrics,
 };
 use super::{PaintApp, from_color32, to_color32};
 use crate::preferences::format_hex_rgb;
@@ -119,9 +119,12 @@ fn paint_stamp_preview(
     let eff = StrokeStyle::new(size_px, false)
         .with_tip(tip)
         .effective_stamp_size();
+    let (ppp, cell) = physical_cell_metrics(&inner_painter, 1.0);
+    let snap = |val: f32| (val * ppp).round() / ppp;
     let d = f32::from(eff);
-    let origin_x = d.mul_add(-0.5, inner.center().x).round();
-    let origin_y = d.mul_add(-0.5, inner.center().y).round();
+    let grid_side = d * cell;
+    let origin_x = snap(grid_side.mul_add(-0.5, inner.center().x));
+    let origin_y = snap(grid_side.mul_add(-0.5, inner.center().y));
     let offset_bias = f32::from((eff - 1) / 2);
     let fill = to_color32(stamp_color);
 
@@ -133,10 +136,10 @@ fn paint_stamp_preview(
         reason = "brush stamp offsets are strictly within -32..=32"
     )]
     for (dy, dx_start, dx_end) in brush_stamp_runs(size_px, tip) {
-        let x0 = origin_x + offset_bias + dx_start as f32;
-        let x1 = origin_x + offset_bias + dx_end as f32 + 1.0;
-        let y0 = origin_y + offset_bias + dy as f32;
-        let span = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y0 + 1.0));
+        let x0 = (offset_bias + dx_start as f32).mul_add(cell, origin_x);
+        let x1 = (offset_bias + dx_end as f32 + 1.0).mul_add(cell, origin_x);
+        let y0 = (offset_bias + dy as f32).mul_add(cell, origin_y);
+        let span = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y0 + cell));
         mesh.add_colored_rect(span, fill);
     }
     if !mesh.vertices.is_empty() {
@@ -144,7 +147,10 @@ fn paint_stamp_preview(
     }
 
     if is_eraser {
-        let bbox = egui::Rect::from_min_size(egui::pos2(origin_x, origin_y), egui::vec2(d, d));
+        let bbox = egui::Rect::from_min_size(
+            egui::pos2(origin_x, origin_y),
+            egui::vec2(grid_side, grid_side),
+        );
         inner_painter.rect_stroke(
             bbox,
             0.0,
@@ -153,7 +159,7 @@ fn paint_stamp_preview(
         );
     }
 
-    let overflows = d > inner.width() || d > inner.height();
+    let overflows = grid_side > inner.width() || grid_side > inner.height();
     if overflows {
         let tick = egui::Rect::from_min_size(
             egui::pos2(inner.max.x - 4.0, inner.min.y),

@@ -52,15 +52,17 @@ World-aligned `Dither` parity (`((x ^ y) & 1) == 0` using the absolute world pix
 
 `for_each_brush_stamp_pixel(center: Point, style: StrokeStyle, visit: impl FnMut(Point))` and `Canvas::draw_brush_stamp_styled` share the same internal `for_each_stamp_in_bounds` traversal, yielding raw (unclipped) wrapping `i32` coordinates for previews and clipped `i64` bounds inside `Canvas::draw_brush_stamp_styled` so extreme `i32::MIN`/`i32::MAX` coordinates stay O(stamp area on canvas).
 
-### O(1) Exact `stroke_reaches_canvas` Parity
+### Exact Stamp Reachability (`stamp_touches_canvas`) and Clipped-Segment `stroke_reaches_canvas`
 
-`stamp_touches_canvas(width, height, center, style)` runs in `O(1)` and matches `draw_brush_stamp_styled` pixel-for-pixel for all 5 tips:
+`stamp_touches_canvas(width, height, center, style)` runs in `O(1)` per stamp and matches `draw_brush_stamp_styled` pixel-for-pixel for all 5 tips, sharing `clipped_stamp_box` and `stamp_contains_offset` with rasterization:
 
-1. Compute clipped offset box `[col_start..=col_end] x [row_start..=row_end]`. If empty, return `false`.
+1. Compute `clipped_stamp_box(width, height, center, style)`. If `None`, return `false`.
 2. Let `(dx, dy) = (0.clamp(col_start, col_end), 0.clamp(row_start, row_end))` be the box point closest to the stamp center, minimizing both `|ux|` and `|uy|` simultaneously. For even `d` (`parity == 1`), `dx = 0` (`ux = -1`) and `dx = 1` (`ux = +1`) both achieve `|ux| = 1`; clamping `0` yields `col_start` when `col_start >= 1`, `col_end` when `col_end <= 0`, and `0` when both `0` and `1` are in range.
 3. Evaluate `stamp_contains_offset(style.tip, d, parity, cx + dx, cy + dy, dx, dy)`. If `true`, return `true`. (Handles `Square`, `Pixel1px`, `Round`, `Diamond`, even-parity `Dither`, and `d == 1` identically to rasterization.)
 4. If `style.tip != BrushTip::Dither || d == 1`, return `false`.
-5. For `Dither` with `d >= 2`, verify `(dx, dy)` lies inside `Round` via `stamp_contains_offset(BrushTip::Round, ...)`. If not, return `false`. Otherwise `(dx, dy)` had odd world parity, so check its at-most-4 axis neighbors `(dx±1, dy)` and `(dx, dy±1)` inside the clipped box using `stamp_contains_offset(BrushTip::Dither, ...)`; any in-box neighbor flips parity to even, so return `true` if any matches, else `false`. (Proof: any non-empty subset of a box on the `Round` disc containing `(dx, dy)` that is not solely `{(dx, dy)}` must contain at least one axis neighbor of `(dx, dy)` in the box, because the disc is convex and the box is axis-aligned.)
+5. For `Dither` with `d >= 2`, check the at-most-4 axis neighbors `(dx±1, dy)` and `(dx, dy±1)` inside the clipped box via `stamp_contains_offset(style.tip, ...)`. Because `(dx, dy)` minimizes `ux^2` and `uy^2`, if it was outside the disc every in-box neighbor also fails; if it was inside with odd parity, any in-box axis neighbor inside the disc has even parity and returns `true`.
+
+`Canvas::stroke_reaches_canvas` walks the bounded clipped-segment Bresenham steps from `for_each_line_point` (which preserves the unclipped segment's exact phase via `O(1)` `i128` major-axis step clipping, avoiding endpoint-distortion bugs such as size-1 odd-parity `Dither` diagonals) and checks `stamp_touches_canvas` at each visited step.
 
 ### Shape Tools
 

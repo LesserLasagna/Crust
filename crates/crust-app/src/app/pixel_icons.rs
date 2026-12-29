@@ -511,7 +511,7 @@ pub(super) const fn action_bitmap(glyph: ActionGlyph) -> [&'static str; 7] {
     }
 }
 
-fn physical_cell_metrics(painter: &egui::Painter, cell_points: f32) -> (f32, f32) {
+pub(super) fn physical_cell_metrics(painter: &egui::Painter, cell_points: f32) -> (f32, f32) {
     let raw_ppp = painter.pixels_per_point();
     let ppp = if raw_ppp > 0.0 { raw_ppp } else { 1.0 };
     let phys_cell = (cell_points.max(0.5) * ppp).round().max(1.0);

@@ -1121,3 +1121,167 @@ fn brush_tip_cards_contain_round_and_diamond_cells_at_quarter_dpi() {
         }
     }
 }
+
+#[test]
+fn stamp_preview_half_dpi_aligns_cells_eraser_outline_and_overflow() {
+    let active_fg = Color::rgb(0x12, 0x34, 0x56);
+    let active_c32 = egui::Color32::from_rgb(0x12, 0x34, 0x56);
+    let ppp = 0.5_f32;
+    let expected_cell = 1.0 / ppp; // 2.0 logical pt == 1 physical pixel at 0.5x
+
+    for layout in [
+        WorkspaceLayout::ContextualSidebar,
+        WorkspaceLayout::SlimRailTopStrip,
+    ] {
+        for (tool, size, label) in [
+            (Tool::Pencil, 1_u16, "Stamp preview 1 px · Dither"),
+            (Tool::Pencil, 5_u16, "Stamp preview 5 px · Dither"),
+            (Tool::Eraser, 5_u16, "Stamp preview 5 px · Dither"),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+            let mut app = new_isolated_app(&ctx, layout);
+            let checker_id = app.checker_texture(&ctx).id();
+            app.state.tool = tool;
+            app.state.set_primary_color(active_fg);
+            app.state.set_secondary_color(active_fg);
+            app.state.set_brush_size(size);
+            app.state.set_brush_tip(BrushTip::Dither);
+            let _ = run_frame(&ctx, &mut app, screen, ppp, vec![]);
+            let (shapes, tree) = run_frame(&ctx, &mut app, screen, ppp, vec![]);
+            let tree = tree.expect("accesskit tree");
+            let palette = theme::active_palette(&ctx);
+            let (_, preview_rect, _) = find_a11y_node(&tree, label).expect("preview node");
+            let fg_mesh = shapes
+                .iter()
+                .find(|c| {
+                    matches!(
+                        &c.shape,
+                        egui::Shape::Mesh(m)
+                            if m.texture_id != checker_id
+                                && !m.vertices.is_empty()
+                                && m.vertices.iter().all(|v| {
+                                    v.color == active_c32
+                                        && preview_rect.expand(0.5).contains(v.pos)
+                                })
+                    )
+                })
+                .expect("0.5x stamp preview mesh");
+            let egui::Shape::Mesh(mesh) = &fg_mesh.shape else {
+                unreachable!();
+            };
+            for q in mesh.vertices.as_chunks::<4>().0 {
+                let cell = egui::Rect::from_points(&[q[0].pos, q[1].pos, q[2].pos, q[3].pos]);
+                assert!(cell.width() >= expected_cell - 1e-3);
+                assert!((cell.height() - expected_cell).abs() < 1e-3);
+                let px = cell.min.x * ppp;
+                let py = cell.min.y * ppp;
+                assert!(
+                    (px - px.round()).abs() < 1e-3 && (py - py.round()).abs() < 1e-3,
+                    "unaligned 0.5x preview cell {cell:?} in {layout:?}"
+                );
+            }
+            let prims = ctx.tessellate(vec![fg_mesh.clone()], ppp);
+            let mut bbox = egui::Rect::NOTHING;
+            let mut tris = 0_usize;
+            for p in &prims {
+                if let egui::epaint::Primitive::Mesh(m) = &p.primitive {
+                    tris += m.indices.len() / 3;
+                    for v in &m.vertices {
+                        bbox.extend_with(v.pos);
+                    }
+                }
+            }
+            assert!(tris >= 2);
+            assert!(fg_mesh.clip_rect.contains_rect(bbox));
+            if tool == Tool::Eraser {
+                let expected_side = f32::from(size) * expected_cell;
+                let has_outline = shapes.iter().any(|c| {
+                    matches!(
+                        &c.shape,
+                        egui::Shape::Rect(r)
+                            if r.stroke.color == palette.border_violet
+                                && (r.rect.width() - expected_side).abs() < 0.2
+                                && (r.rect.height() - expected_side).abs() < 0.2
+                                && preview_rect.contains_rect(r.rect)
+                    )
+                });
+                assert!(
+                    has_outline,
+                    "expected eraser outline {expected_side}x{expected_side} at 0.5x in {layout:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn stamp_preview_half_dpi_shows_overflow_tick() {
+    let ppp = 0.5_f32;
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024.0, 768.0));
+    for layout in [
+        WorkspaceLayout::ContextualSidebar,
+        WorkspaceLayout::SlimRailTopStrip,
+    ] {
+        // Size 32 at 0.5x has grid_side = 64 pt > inner preview, so spark overflow tick shows.
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = new_isolated_app(&ctx, layout);
+        app.state.tool = Tool::Pencil;
+        app.state.set_brush_size(32);
+        app.state.set_brush_tip(BrushTip::Dither);
+        let _ = run_frame(&ctx, &mut app, screen, ppp, vec![]);
+        let (shapes, tree) = run_frame(&ctx, &mut app, screen, ppp, vec![]);
+        let tree = tree.expect("accesskit tree");
+        let palette = theme::active_palette(&ctx);
+        let (_, preview_rect, _) =
+            find_a11y_node(&tree, "Stamp preview 32 px · Dither (overflow)").expect("overflow");
+        let has_tick = shapes.iter().any(|c| {
+            matches!(
+                &c.shape,
+                egui::Shape::Rect(r)
+                    if r.fill == palette.spark
+                        && (r.rect.width() - 4.0).abs() < 0.2
+                        && (r.rect.height() - 4.0).abs() < 0.2
+                        && preview_rect.contains_rect(r.rect)
+            )
+        });
+        assert!(has_tick, "expected overflow tick at 0.5x in {layout:?}");
+    }
+}
+
+#[test]
+fn empty_dither_stroke_leaves_texture_clean_until_paintable_segment() {
+    use crate::state::PointerButton;
+
+    let ctx = egui::Context::default();
+    let mut app = new_isolated_app(&ctx, WorkspaceLayout::ContextualSidebar);
+    app.state.canvas = Canvas::new(16, 16, Color::WHITE).expect("test canvas");
+    app.state.tool = Tool::Pencil;
+    app.state.set_brush_size(1);
+    app.state.set_brush_tip(BrushTip::Dither);
+    app.state.texture_dirty = false;
+    let undo_before = app.state.history.undo_len();
+
+    // All odd-parity points: click (1, 0), drag through (2, 1) and (3, 2).
+    app.state
+        .begin_stroke(Point::new(1, 0), PointerButton::Primary);
+    assert!(!app.state.texture_dirty);
+    assert!(!app.state.canvas.is_dirty());
+    assert_eq!(app.state.history.undo_len(), undo_before);
+
+    app.state.continue_stroke(Point::new(2, 1));
+    app.state.continue_stroke(Point::new(3, 2));
+    assert!(!app.state.texture_dirty);
+    assert!(!app.state.canvas.is_dirty());
+    assert_eq!(app.state.history.undo_len(), undo_before);
+
+    // Continue to even-parity (4, 2): delayed undo entry + texture_dirty now fire.
+    app.state.continue_stroke(Point::new(4, 2));
+    app.state.end_stroke();
+    assert!(app.state.texture_dirty);
+    assert!(app.state.canvas.is_dirty());
+    assert_eq!(app.state.canvas.get_pixel(4, 2), Some(Color::BLACK));
+    assert_eq!(app.state.history.undo_len(), undo_before + 1);
+}

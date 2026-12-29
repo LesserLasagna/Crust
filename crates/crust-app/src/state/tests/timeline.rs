@@ -558,16 +558,23 @@ fn large_round_brush_clipping_only_corner_bbox_leaves_history_untouched() {
     assert!(state.undo());
     assert_eq!(state.canvas, blank);
 
-    // Near-edge segment that `draw_line` paints must record one undoable snapshot.
+    // Near-edge segment truly grazing (0, 0) must record one undoable snapshot.
     let mut edge = small_state(16, 16);
     let edge_blank = edge.canvas.clone();
     edge.set_tool(Tool::Pencil);
     edge.set_brush_size(1);
-    edge.begin_stroke(Point::new(-13, 0), PointerButton::Primary);
-    edge.continue_stroke(Point::new(10, -2));
+    edge.begin_stroke(Point::new(-11, 0), PointerButton::Primary);
+    edge.continue_stroke(Point::new(12, -1));
     edge.end_stroke();
     assert_ne!(edge.canvas, edge_blank);
     assert_eq!(edge.history.undo_len(), 1);
     assert!(edge.undo());
     assert_eq!(edge.canvas, edge_blank);
+
+    // `(-13, 0) -> (10, -2)` misses the canvas under true unclipped Bresenham phase.
+    edge.begin_stroke(Point::new(-13, 0), PointerButton::Primary);
+    edge.continue_stroke(Point::new(10, -2));
+    edge.end_stroke();
+    assert_eq!(edge.canvas, edge_blank);
+    assert_eq!(edge.history.undo_len(), 0);
 }

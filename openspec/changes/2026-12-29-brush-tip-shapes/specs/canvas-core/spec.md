@@ -21,7 +21,7 @@
 ## ADDED Requirements
 
 ### Requirement: Brush Tip Shapes and Stamp Geometry
-`crust-core` SHALL export `BrushTip` (`Round`, `Square`, `Pixel1px`, `Diamond`, `Dither`, default `Round`) with wire helpers, extend `StrokeStyle` with `tip`, `with_tip`, and `effective_stamp_size`, and provide `for_each_brush_stamp_pixel` shared by `draw_brush_stamp_styled` and previews, anchoring `Dither` to world coordinates `(((x ^ y) & 1) == 0)` and keeping `stroke_reaches_canvas` exact in `O(1)`.
+`crust-core` SHALL export `BrushTip` (`Round`, `Square`, `Pixel1px`, `Diamond`, `Dither`, default `Round`) with wire helpers, extend `StrokeStyle` with `tip`, `with_tip`, and `effective_stamp_size`, and share `for_each_brush_stamp_pixel` with `draw_brush_stamp_styled`. `Dither` SHALL enforce `(((x ^ y) & 1) == 0)`. Per-stamp `stamp_touches_canvas` SHALL be exact in `O(1)`, and `stroke_reaches_canvas` SHALL use phase-preserving clipped-segment traversal.
 
 #### Scenario: Each brush tip rasterizes its exact geometry and preserves size
 - GIVEN a canvas and `StrokeStyle` with `size = 5` and each `BrushTip` (`Round`, `Square`, `Pixel1px`, `Diamond`, `Dither`)
