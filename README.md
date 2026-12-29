@@ -8,7 +8,8 @@ Crust aims for instant startup, crisp pixel editing, and a distraction-free
 interface modeled after classic Paint:
 
 - `crates/crust-core` — pure-Rust headless pixel canvas, raster drawing tools
-  (pencil/brush, eraser, flood fill, line, rectangle, ellipse, eyedropper,
+  (pencil/brush with `Round`, `Square`, `Pixel 1px`, `Diamond`, and world-aligned
+  `Dither` tip shapes, eraser, flood fill, line, rectangle, ellipse, eyedropper,
   and built-in 5x8 bitmap text), bounded undo/redo history, and PNG load/save.
 - `crates/crust-app` — lightweight desktop and WebAssembly (`wasm32`) GUI built on `eframe`/`egui` with
   zoom/pan, live shape preview (hold Shift for squares, circles, and

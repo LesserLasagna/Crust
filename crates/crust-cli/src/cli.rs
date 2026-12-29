@@ -31,6 +31,7 @@ Commands:
   canvas <new|open|place|save|resize|clear|png> ...
     (new/resize: 1..=16384 per side, width * height * 4 <= 64 MiB)
   draw <stroke|shape|fill|text|eyedropper> ...
+    (stroke: [--tip round|square|pixel_1px|diamond|dither])
   select <set|move|commit|cancel|cut|copy|paste|resize|delete|crop> ...
   transform <op> [--target auto|selection|canvas]
   history <undo|redo> [--steps N]
@@ -221,6 +222,7 @@ pub(crate) struct StrokeSpec {
     pub(crate) tool: StrokeTool,
     pub(crate) color: Option<Color>,
     pub(crate) size: u16,
+    pub(crate) tip: crust_core::BrushTip,
     pub(crate) points: Vec<Point>,
 }
 
@@ -802,6 +804,7 @@ fn parse_points_spec(raw: &str) -> Result<Vec<Point>, CliUsageError> {
 
 fn parse_draw_stroke(args: &[String]) -> Result<Command, CliUsageError> {
     let (mut tool, mut color, mut size) = (StrokeTool::Pencil, None, 1_u16);
+    let mut tip = crust_core::BrushTip::Round;
     let mut points = Vec::new();
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
@@ -828,6 +831,14 @@ fn parse_draw_stroke(args: &[String]) -> Result<Command, CliUsageError> {
                 let val = parse_u32_flag(take_value(args, &mut idx, "--size")?, "--size", 1, 64)?;
                 size = u16::try_from(val).map_err(|_| usage_err("--size out of bounds"))?;
             }
+            "--tip" => {
+                let raw = take_value(args, &mut idx, "--tip")?;
+                tip = crust_core::BrushTip::from_wire(raw).ok_or_else(|| {
+                    usage_err(format!(
+                        "--tip must be round, square, pixel_1px, diamond, or dither, got '{raw}'"
+                    ))
+                })?;
+            }
             "--point" => points.push(parse_point_str(
                 take_value(args, &mut idx, "--point")?,
                 "--point",
@@ -851,6 +862,7 @@ fn parse_draw_stroke(args: &[String]) -> Result<Command, CliUsageError> {
         tool,
         color,
         size,
+        tip,
         points,
     }))
 }

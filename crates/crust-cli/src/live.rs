@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crust_core::{ImageTransform, MAX_PNG_FILE_BYTES};
+use crust_core::{BrushTip, ImageTransform, MAX_PNG_FILE_BYTES};
 use serde_json::{Value, json};
 
 use crate::cli::{Command, GlobalOpts, format_color_hex};
@@ -508,8 +508,16 @@ fn draw_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Val
                 .map(|p| json!({"x": p.x, "y": p.y}))
                 .collect();
             let mut obj = json!({"tool": spec.tool.as_str(), "size": spec.size, "points": pts});
-            if let (Some(c), Some(m)) = (spec.color, obj.as_object_mut()) {
-                m.insert("color".to_owned(), Value::String(format_color_hex(c)));
+            if let Some(m) = obj.as_object_mut() {
+                if spec.tip != BrushTip::Round {
+                    m.insert(
+                        "tip".to_owned(),
+                        Value::String(spec.tip.as_str().to_owned()),
+                    );
+                }
+                if let Some(c) = spec.color {
+                    m.insert("color".to_owned(), Value::String(format_color_hex(c)));
+                }
             }
             Some(("POST", "/v1/draw/stroke", Some(obj)))
         }

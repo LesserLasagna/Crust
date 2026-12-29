@@ -2,21 +2,24 @@
 //! pixel-dot brush presets, `Outline`/`Filled` toggles, and `03 // COLORS` controls.
 
 use crust_core::{
-    Color, GLYPH_HEIGHT, ImageTransform, MAX_FONT_SIZE, MIN_FONT_SIZE, PALETTE_16, Tool,
+    BrushTip, Color, GLYPH_HEIGHT, ImageTransform, MAX_FONT_SIZE, MIN_FONT_SIZE, PALETTE_16, Point,
+    StrokeStyle, Tool,
 };
-use eframe::egui;
+use eframe::egui::{self, emath::GuiRounding as _};
 
 use super::chrome::{
     allocate_styled_tile, compact_icon_action_button, mono, reveal_on_focus_gain,
     section_header_row, tile_mode_from_enabled, tile_mode_from_selected,
 };
 use super::pixel_icons::{
-    ActionGlyph, action_bitmap, bitmap_logical_size, brush_dot_bitmap, paint_bitmap_with,
+    ActionGlyph, action_bitmap, bitmap_logical_size, brush_dot_bitmap, brush_tip_bitmap,
+    brush_tip_label, effective_pixels_per_point, paint_bitmap_with,
 };
 use super::{PaintApp, from_color32, to_color32};
 use crate::preferences::format_hex_rgb;
 use crate::state::{
-    BRUSH_PRESETS, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, OmniCommand, ShortcutCommand, tool_label,
+    BRUSH_PRESETS, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, OmniCommand, ShortcutCommand, brush_tip_code,
+    tool_label,
 };
 use crate::theme::{self, ThemePalette};
 
@@ -63,49 +66,35 @@ fn format_rgb(color: Color) -> String {
     format!("RGB({}, {}, {})", color.r, color.g, color.b)
 }
 
-/// Returns inclusive horizontal pixel spans `(dy, dx_start, dx_end)` matching
-/// `Canvas::draw_brush_stamp` for a circular brush of diameter `size_px`.
+/// Returns inclusive horizontal pixel spans `(dy, dx_start, dx_end)` derived directly
+/// from [`crust_core::for_each_brush_stamp_pixel`] at origin `(0, 0)`.
 #[must_use]
-pub(super) fn brush_stamp_runs(size_px: u16) -> Vec<(i64, i64, i64)> {
-    let d = i64::from(size_px.max(1));
-    if d == 1 {
-        return vec![(0, 0, 0)];
-    }
-    let min_off = -((d - 1) / 2);
-    let max_off = d / 2;
-    let parity = (d - 1) % 2;
-    let r2 = d * d;
-    let mut runs = Vec::new();
-    for dy in min_off..=max_off {
-        let uy = 2 * dy - parity;
-        let uy2 = uy * uy;
-        let mut run_start = None;
-        let mut run_end = min_off;
-        for dx in min_off..=max_off {
-            let ux = 2 * dx - parity;
-            if ux * ux + uy2 <= r2 {
-                if run_start.is_none() {
-                    run_start = Some(dx);
-                }
-                run_end = dx;
-            } else if let Some(start) = run_start.take() {
-                runs.push((dy, start, run_end));
-            }
+pub(super) fn brush_stamp_runs(size_px: u16, tip: BrushTip) -> Vec<(i64, i64, i64)> {
+    let style = StrokeStyle::new(size_px, false).with_tip(tip);
+    let mut runs: Vec<(i64, i64, i64)> = Vec::new();
+    crust_core::for_each_brush_stamp_pixel(Point::new(0, 0), style, |pt| {
+        let dx = i64::from(pt.x);
+        let dy = i64::from(pt.y);
+        if let Some(last) = runs.last_mut()
+            && last.0 == dy
+            && last.2 + 1 == dx
+        {
+            last.2 = dx;
+        } else {
+            runs.push((dy, dx, dx));
         }
-        if let Some(start) = run_start {
-            runs.push((dy, start, run_end));
-        }
-    }
+    });
     runs
 }
 
 /// Paints a live 1:1 stamp preview over the shared repeating checker texture,
-/// matching `Canvas::draw_brush_stamp` with an optional `spark` overflow tick.
+/// matching `Canvas::draw_brush_stamp_styled` with an optional `spark` overflow tick.
 fn paint_stamp_preview(
     ui: &mut egui::Ui,
     checker_id: egui::TextureId,
     side: f32,
     size_px: u16,
+    tip: BrushTip,
     stamp_color: Color,
     is_eraser: bool,
 ) -> egui::Response {
@@ -127,26 +116,49 @@ fn paint_stamp_preview(
     );
     inner_painter.image(checker_id, inner, uv, egui::Color32::WHITE);
 
-    let d = f32::from(size_px.max(1));
-    let origin_x = d.mul_add(-0.5, inner.center().x).round();
-    let origin_y = d.mul_add(-0.5, inner.center().y).round();
-    let offset_bias = f32::from((size_px.max(1) - 1) / 2);
+    let eff = StrokeStyle::new(size_px, false)
+        .with_tip(tip)
+        .effective_stamp_size();
+    let ppp = effective_pixels_per_point(&inner_painter);
+    let cell = if ppp < 1.0 { 1.0 / ppp } else { 1.0 };
+    let d = f32::from(eff);
+    let grid_side = d * cell;
+    let snap_origin = |center: f32, lo: f32, hi: f32| {
+        let snapped = grid_side.mul_add(-0.5, center).round_to_pixels(ppp);
+        if grid_side <= hi - lo {
+            snapped.clamp(lo, hi - grid_side)
+        } else {
+            snapped
+        }
+    };
+    let origin_x = snap_origin(inner.center().x, inner.min.x, inner.max.x);
+    let origin_y = snap_origin(inner.center().y, inner.min.y, inner.max.y);
+    let offset_bias = f32::from((eff - 1) / 2);
     let fill = to_color32(stamp_color);
 
+    // Emit pixel-exact quads via a single unfeathered `Mesh`: `epaint`'s feathered
+    // `RectShape` collapses `1×1` physical-pixel spans (`1PX`, `Dither`) to zero area.
+    let mut mesh = egui::Mesh::default();
     #[expect(
         clippy::cast_precision_loss,
         reason = "brush stamp offsets are strictly within -32..=32"
     )]
-    for (dy, dx_start, dx_end) in brush_stamp_runs(size_px) {
-        let x0 = origin_x + offset_bias + dx_start as f32;
-        let x1 = origin_x + offset_bias + dx_end as f32 + 1.0;
-        let y0 = origin_y + offset_bias + dy as f32;
-        let span = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y0 + 1.0));
-        inner_painter.rect_filled(span, 0.0, fill);
+    for (dy, dx_start, dx_end) in brush_stamp_runs(size_px, tip) {
+        let x0 = (offset_bias + dx_start as f32).mul_add(cell, origin_x);
+        let x1 = (offset_bias + dx_end as f32 + 1.0).mul_add(cell, origin_x);
+        let y0 = (offset_bias + dy as f32).mul_add(cell, origin_y);
+        let span = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y0 + cell));
+        mesh.add_colored_rect(span, fill);
+    }
+    if !mesh.vertices.is_empty() {
+        inner_painter.add(egui::Shape::mesh(mesh));
     }
 
     if is_eraser {
-        let bbox = egui::Rect::from_min_size(egui::pos2(origin_x, origin_y), egui::vec2(d, d));
+        let bbox = egui::Rect::from_min_size(
+            egui::pos2(origin_x, origin_y),
+            egui::vec2(grid_side, grid_side),
+        );
         inner_painter.rect_stroke(
             bbox,
             0.0,
@@ -155,19 +167,39 @@ fn paint_stamp_preview(
         );
     }
 
-    let overflows = d > inner.width() || d > inner.height();
+    let overflows = grid_side > inner.width() || grid_side > inner.height();
     if overflows {
         let tick = egui::Rect::from_min_size(
-            egui::pos2(inner.max.x - 4.0, inner.min.y),
+            egui::pos2(
+                (inner.max.x - 4.0)
+                    .round_to_pixels(ppp)
+                    .clamp(inner.min.x, (inner.max.x - 4.0).max(inner.min.x)),
+                inner
+                    .min
+                    .y
+                    .round_to_pixels(ppp)
+                    .clamp(inner.min.y, (inner.max.y - 4.0).max(inner.min.y)),
+            ),
             egui::vec2(4.0, 4.0),
         );
-        inner_painter.rect_filled(tick, 0.0, palette.spark);
+        let mut tick_mesh = egui::Mesh::default();
+        tick_mesh.add_colored_rect(tick, palette.spark);
+        inner_painter.add(egui::Shape::mesh(tick_mesh));
     }
 
-    let label = if overflows {
-        format!("Stamp preview {size_px} px (overflow)")
+    let label = if tip == BrushTip::Round {
+        if overflows {
+            format!("Stamp preview {eff} px (overflow)")
+        } else {
+            format!("Stamp preview {eff} px")
+        }
+    } else if overflows {
+        format!(
+            "Stamp preview {eff} px · {} (overflow)",
+            brush_tip_label(tip)
+        )
     } else {
-        format!("Stamp preview {size_px} px")
+        format!("Stamp preview {eff} px · {}", brush_tip_label(tip))
     };
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, label.clone()));
     resp.on_hover_text(label)
@@ -418,6 +450,72 @@ fn brush_drag_value(ui: &mut egui::Ui, current: u16) -> Option<u16> {
         resp.changed()
     });
     changed.then_some(size)
+}
+
+/// Renders the five brush tip selector cards (`RND`, `SQR`, `1PX`, `DMD`, `DTH`).
+fn render_brush_tip_cards(
+    ui: &mut egui::Ui,
+    active_tip: BrushTip,
+    horizontal: bool,
+) -> Option<BrushTip> {
+    let palette = theme::active_palette(ui.ctx());
+    let font_id = theme::chrome_font_id(ui.ctx(), 9.0);
+    let min_side = theme::LARGE_TARGET_MIN;
+    let mut picked = None;
+    let draw_cards = |ui: &mut egui::Ui, picked: &mut Option<BrushTip>| {
+        ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
+        for tip in BrushTip::ALL {
+            let selected = active_tip == tip;
+            let bitmap = brush_tip_bitmap(tip);
+            let icon = bitmap_logical_size(ui.painter(), &bitmap, 1.0);
+            let code = brush_tip_code(tip);
+            let label = format!("{} brush tip", brush_tip_label(tip));
+            let text_w = ui
+                .painter()
+                .layout_no_wrap(code.to_owned(), font_id.clone(), palette.text)
+                .size()
+                .x;
+            let card_w = (text_w.max(icon.x) + 6.0).max(min_side);
+            let card_h = (icon.y + font_id.size + 6.0).max(min_side);
+            let (rect, resp, fg) = allocate_styled_tile(
+                ui,
+                egui::vec2(card_w, card_h),
+                tile_mode_from_selected(selected),
+            );
+            if selected && palette.use_corner_brackets {
+                theme::paint_corner_brackets(
+                    ui.painter(),
+                    rect.shrink(1.0),
+                    3.0,
+                    palette.text_inverse,
+                );
+            }
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.center().x, icon.y.mul_add(0.5, rect.min.y + 3.0)),
+                icon,
+            );
+            paint_bitmap_with(ui.painter(), icon_rect, &bitmap, 1.0, fg, None);
+            ui.painter().text(
+                egui::pos2(rect.center().x, rect.max.y - font_id.size.mul_add(0.5, 2.0)),
+                egui::Align2::CENTER_CENTER,
+                code,
+                font_id.clone(),
+                fg,
+            );
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::Button, true, selected, &label)
+            });
+            if resp.on_hover_text(&label).clicked() {
+                *picked = Some(tip);
+            }
+        }
+    };
+    if horizontal {
+        ui.horizontal(|ui| draw_cards(ui, &mut picked));
+    } else {
+        ui.horizontal_wrapped(|ui| draw_cards(ui, &mut picked));
+    }
+    picked
 }
 
 /// Renders the six `10×10` symmetric pixel-dot brush size preset cards (`[1, 2, 4, 8, 16, 32]`).
@@ -884,19 +982,44 @@ impl PaintApp {
         }
     }
 
-    fn render_stroke_controls_sidebar(&mut self, ui: &mut egui::Ui, include_fill_toggle: bool) {
-        let checker_id = self.checker_texture(ui.ctx()).id();
-        let is_eraser = self.state.tool == Tool::Eraser;
+    fn stroke_preview_params(&self, tool: Tool) -> (bool, BrushTip, bool, Color, u16) {
+        let is_eraser = tool == Tool::Eraser;
+        let show_tips = matches!(tool, Tool::Pencil | Tool::Eraser);
+        let preview_tip = if show_tips {
+            self.state.brush_tip()
+        } else {
+            BrushTip::Round
+        };
         let stamp_color = if is_eraser {
             self.state.secondary_color
         } else {
             self.state.primary_color
         };
-        let size = self.state.style.size;
+        (
+            show_tips,
+            preview_tip,
+            is_eraser,
+            stamp_color,
+            self.state.style.size,
+        )
+    }
+
+    fn render_stroke_controls_sidebar(&mut self, ui: &mut egui::Ui, include_fill_toggle: bool) {
+        let checker_id = self.checker_texture(ui.ctx()).id();
+        let (show_tips, preview_tip, is_eraser, stamp_color, size) =
+            self.stroke_preview_params(self.state.tool);
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            paint_stamp_preview(ui, checker_id, 36.0, size, stamp_color, is_eraser);
+            paint_stamp_preview(
+                ui,
+                checker_id,
+                36.0,
+                size,
+                preview_tip,
+                stamp_color,
+                is_eraser,
+            );
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 if let Some(next) = brush_drag_value(ui, size) {
@@ -909,6 +1032,13 @@ impl PaintApp {
                 });
             });
         });
+
+        if show_tips {
+            ui.add_space(4.0);
+            if let Some(tip) = render_brush_tip_cards(ui, self.state.brush_tip(), false) {
+                self.state.set_brush_tip(tip);
+            }
+        }
 
         ui.add_space(4.0);
         if let Some(stop) = render_pip_gauge(ui, self.state.style.size, 152.0) {
@@ -954,6 +1084,13 @@ impl PaintApp {
         let palette = theme::active_palette(ui.ctx());
         let tool = self.state.tool;
         let badge = match tool {
+            Tool::Pencil | Tool::Eraser if self.state.brush_tip() != BrushTip::Round => {
+                format!(
+                    "{} px · {}",
+                    self.state.style.effective_stamp_size(),
+                    brush_tip_code(self.state.brush_tip())
+                )
+            }
             Tool::Pencil | Tool::Eraser | Tool::Line | Tool::Rect | Tool::Ellipse => {
                 format!("{} px", self.state.style.size)
             }
@@ -1136,14 +1273,20 @@ impl PaintApp {
 
     fn render_strip_stroke_controls(&mut self, ui: &mut egui::Ui, tool: Tool) {
         let checker_id = self.checker_texture(ui.ctx()).id();
-        let is_eraser = tool == Tool::Eraser;
-        let stamp_color = if is_eraser {
-            self.state.secondary_color
-        } else {
-            self.state.primary_color
-        };
-        let size = self.state.style.size;
-        paint_stamp_preview(ui, checker_id, 28.0, size, stamp_color, is_eraser);
+        let (show_tips, preview_tip, is_eraser, stamp_color, size) =
+            self.stroke_preview_params(tool);
+        paint_stamp_preview(
+            ui,
+            checker_id,
+            28.0,
+            size,
+            preview_tip,
+            stamp_color,
+            is_eraser,
+        );
+        if show_tips && let Some(tip) = render_brush_tip_cards(ui, self.state.brush_tip(), true) {
+            self.state.set_brush_tip(tip);
+        }
         self.render_decrease_brush_button(ui, size);
         if let Some(stop) = render_pip_gauge(ui, size, 96.0) {
             self.state.set_brush_size(stop);

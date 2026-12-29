@@ -1,7 +1,7 @@
 //! Pure-Rust pixel-art bitmap icons rendered on `egui::Painter` pixel grids.
 
-use crust_core::Tool;
-use eframe::egui;
+use crust_core::{BrushTip, Tool};
+use eframe::egui::{self, emath::GuiRounding as _};
 
 use crate::theme;
 
@@ -218,6 +218,143 @@ pub(super) const fn brush_dot_bitmap(preset: u16) -> [&'static str; 10] {
     }
 }
 
+const BRUSH_TIP_ROUND: [&str; 10] = [
+    "...####...",
+    "..######..",
+    ".########.",
+    "##########",
+    "##########",
+    "##########",
+    "##########",
+    ".########.",
+    "..######..",
+    "...####...",
+];
+const BRUSH_TIP_SQUARE: [&str; 10] = [
+    "..........",
+    ".########.",
+    ".########.",
+    ".########.",
+    ".########.",
+    ".########.",
+    ".########.",
+    ".########.",
+    ".########.",
+    "..........",
+];
+const BRUSH_TIP_PIXEL_1PX: [&str; 10] = [
+    "....##....",
+    "....##....",
+    "..........",
+    "..........",
+    "##..##..##",
+    "##..##..##",
+    "..........",
+    "..........",
+    "....##....",
+    "....##....",
+];
+const BRUSH_TIP_DIAMOND: [&str; 10] = [
+    "....##....",
+    "...####...",
+    "..######..",
+    ".########.",
+    "##########",
+    "##########",
+    ".########.",
+    "..######..",
+    "...####...",
+    "....##....",
+];
+const fn mask_dither_byte(byte: u8, x: usize, y: usize) -> u8 {
+    if byte == b'#' && ((x ^ y) & 1) == 1 {
+        b'#'
+    } else {
+        b'.'
+    }
+}
+
+const fn dither_row_bytes(row: &str, y: usize) -> [u8; 10] {
+    match row.as_bytes() {
+        &[b0, b1, b2, b3, b4, b5, b6, b7, b8, b9] => [
+            mask_dither_byte(b0, 0, y),
+            mask_dither_byte(b1, 1, y),
+            mask_dither_byte(b2, 2, y),
+            mask_dither_byte(b3, 3, y),
+            mask_dither_byte(b4, 4, y),
+            mask_dither_byte(b5, 5, y),
+            mask_dither_byte(b6, 6, y),
+            mask_dither_byte(b7, 7, y),
+            mask_dither_byte(b8, 8, y),
+            mask_dither_byte(b9, 9, y),
+        ],
+        _ => [b'.'; 10],
+    }
+}
+
+const fn dither_bytes_to_str(bytes: &'static [u8; 10]) -> &'static str {
+    match std::str::from_utf8(bytes) {
+        Ok(row) => row,
+        Err(_) => "",
+    }
+}
+
+const BRUSH_TIP_DITHER_BYTES: [[u8; 10]; 10] = {
+    let [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9] = BRUSH_TIP_ROUND;
+    [
+        dither_row_bytes(r0, 0),
+        dither_row_bytes(r1, 1),
+        dither_row_bytes(r2, 2),
+        dither_row_bytes(r3, 3),
+        dither_row_bytes(r4, 4),
+        dither_row_bytes(r5, 5),
+        dither_row_bytes(r6, 6),
+        dither_row_bytes(r7, 7),
+        dither_row_bytes(r8, 8),
+        dither_row_bytes(r9, 9),
+    ]
+};
+
+const BRUSH_TIP_DITHER: [&str; 10] = {
+    let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9] = &BRUSH_TIP_DITHER_BYTES;
+    [
+        dither_bytes_to_str(b0),
+        dither_bytes_to_str(b1),
+        dither_bytes_to_str(b2),
+        dither_bytes_to_str(b3),
+        dither_bytes_to_str(b4),
+        dither_bytes_to_str(b5),
+        dither_bytes_to_str(b6),
+        dither_bytes_to_str(b7),
+        dither_bytes_to_str(b8),
+        dither_bytes_to_str(b9),
+    ]
+};
+
+/// Returns a 10x10 pixel bitmap (`'#'` = pixel on, `'.'` = off) for each [`BrushTip`].
+#[must_use]
+pub(super) const fn brush_tip_bitmap(tip: BrushTip) -> [&'static str; 10] {
+    match tip {
+        BrushTip::Round => BRUSH_TIP_ROUND,
+        BrushTip::Square => BRUSH_TIP_SQUARE,
+        BrushTip::Pixel1px => BRUSH_TIP_PIXEL_1PX,
+        BrushTip::Diamond => BRUSH_TIP_DIAMOND,
+        BrushTip::Dither => BRUSH_TIP_DITHER,
+    }
+}
+
+/// Returns the human-readable name for `tip` (`"Round"`, `"Square"`, `"Pixel 1px"`, `"Diamond"`, `"Dither"`).
+#[must_use]
+pub(super) const fn brush_tip_label(tip: BrushTip) -> &'static str {
+    match tip {
+        BrushTip::Round => "Round",
+        BrushTip::Square => "Square",
+        BrushTip::Pixel1px => "Pixel 1px",
+        BrushTip::Diamond => "Diamond",
+        BrushTip::Dither => "Dither",
+    }
+}
+
 /// Compact 7x7 icons for top-bar, status, timeline, palette, and transform actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ActionGlyph {
@@ -374,9 +511,15 @@ pub(super) const fn action_bitmap(glyph: ActionGlyph) -> [&'static str; 7] {
     }
 }
 
-fn physical_cell_metrics(painter: &egui::Painter, cell_points: f32) -> (f32, f32) {
+/// Returns a positive pixels-per-point scale factor, defaulting to `1.0` if non-positive.
+pub(super) fn effective_pixels_per_point(painter: &egui::Painter) -> f32 {
     let raw_ppp = painter.pixels_per_point();
-    let ppp = if raw_ppp > 0.0 { raw_ppp } else { 1.0 };
+    if raw_ppp > 0.0 { raw_ppp } else { 1.0 }
+}
+
+/// Returns `(ppp, cell)` where `cell` is `cell_points` rounded to at least 1 physical pixel.
+fn physical_cell_metrics(painter: &egui::Painter, cell_points: f32) -> (f32, f32) {
+    let ppp = effective_pixels_per_point(painter);
     let phys_cell = (cell_points.max(0.5) * ppp).round().max(1.0);
     (ppp, phys_cell / ppp)
 }
@@ -422,13 +565,19 @@ pub(super) fn paint_bitmap_with(
         reason = "icon grid dimensions are <= 16 pixels"
     )]
     let (grid_w, grid_h) = (col_count as f32 * cell, row_count as f32 * cell);
-    let snap = |val: f32| (val * ppp).round() / ppp;
-    let origin_x = snap(grid_w.mul_add(-0.5, bounds.center().x))
+    let origin_x = grid_w
+        .mul_add(-0.5, bounds.center().x)
+        .round_to_pixels(ppp)
         .clamp(bounds.min.x, (bounds.max.x - grid_w).max(bounds.min.x));
-    let origin_y = snap(grid_h.mul_add(-0.5, bounds.center().y))
+    let origin_y = grid_h
+        .mul_add(-0.5, bounds.center().y)
+        .round_to_pixels(ppp)
         .clamp(bounds.min.y, (bounds.max.y - grid_h).max(bounds.min.y));
     let accent_color = accent.unwrap_or(primary);
 
+    // Emit pixel-exact quads via a single unfeathered `Mesh`: `epaint`'s feathered
+    // `RectShape` collapses `1×1` physical-pixel rects to a zero-area point.
+    let mut mesh = egui::Mesh::default();
     for (r, row) in rows.iter().enumerate() {
         for (c, byte) in row.bytes().enumerate() {
             let color = match byte {
@@ -447,8 +596,11 @@ pub(super) fn paint_bitmap_with(
                 ((r + 1) as f32).mul_add(cell, origin_y),
             );
             let cell_rect = egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
-            painter.rect_filled(cell_rect, 0.0, color);
+            mesh.add_colored_rect(cell_rect, color);
         }
+    }
+    if !mesh.vertices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
     }
 }
 
@@ -480,14 +632,14 @@ pub(super) fn paint_brand_mark(painter: &egui::Painter, bounds: egui::Rect) {
 mod tests {
     use std::collections::HashSet;
 
-    use crust_core::Tool;
+    use crust_core::{BrushTip, Tool};
     use eframe::egui;
 
     use super::{
-        ActionGlyph, action_bitmap, brush_dot_bitmap, paint_bitmap, paint_bitmap_with,
-        paint_brand_mark, tool_bitmap,
+        ActionGlyph, action_bitmap, brush_dot_bitmap, brush_tip_bitmap, brush_tip_label,
+        paint_bitmap, paint_bitmap_with, paint_brand_mark, tool_bitmap,
     };
-    use crate::state::{BRUSH_PRESETS, tool_hotkey, tool_order};
+    use crate::state::{BRUSH_PRESETS, brush_tip_code, tool_hotkey, tool_order};
 
     const ALL_ACTION_GLYPHS: [ActionGlyph; 28] = [
         ActionGlyph::Undo,
@@ -519,6 +671,39 @@ mod tests {
         ActionGlyph::ShapeOutline,
         ActionGlyph::ShapeFilled,
     ];
+
+    #[test]
+    fn brush_tip_bitmaps_codes_and_labels_are_distinct_and_uniform() {
+        let mut seen_maps = HashSet::new();
+        let mut seen_codes = HashSet::new();
+        let mut seen_labels = HashSet::new();
+        for tip in BrushTip::ALL {
+            let map = brush_tip_bitmap(tip);
+            assert!(seen_maps.insert(map), "duplicate bitmap for {tip:?}");
+            assert!(seen_codes.insert(brush_tip_code(tip)));
+            assert!(seen_labels.insert(brush_tip_label(tip)));
+            let mut active = 0_usize;
+            for row in map {
+                assert_eq!(row.len(), 10);
+                assert!(row.bytes().all(|b| matches!(b, b'#' | b'.')));
+                active += row.bytes().filter(|&b| b == b'#').count();
+            }
+            assert!(active >= 10, "tip {tip:?} bitmap too sparse");
+        }
+        // Dither icon matches Round masked to checkerboard parity `((x ^ y) & 1) == 1`.
+        let round = brush_tip_bitmap(BrushTip::Round);
+        let dither = brush_tip_bitmap(BrushTip::Dither);
+        for (y, (r_row, d_row)) in round.iter().zip(dither.iter()).enumerate() {
+            for (x, (rb, db)) in r_row.bytes().zip(d_row.bytes()).enumerate() {
+                let expected = if rb == b'#' && ((x ^ y) & 1) == 1 {
+                    b'#'
+                } else {
+                    b'.'
+                };
+                assert_eq!(db, expected, "dither icon parity mismatch at ({x}, {y})");
+            }
+        }
+    }
 
     #[test]
     fn brush_dot_bitmaps_are_distinct_symmetric_and_monotonic() {
@@ -620,10 +805,10 @@ mod tests {
                 );
             });
             accent_out.textures_delta.clear();
-            let painted_accent = accent_out
-                .shapes
-                .iter()
-                .any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.fill == unique_accent));
+            let painted_accent = accent_out.shapes.iter().any(|c| match &c.shape {
+                egui::Shape::Mesh(m) => m.vertices.iter().any(|v| v.color == unique_accent),
+                _ => false,
+            });
             assert!(painted_accent, "expected '*' accent pixel at scale {scale}");
         }
     }
@@ -649,9 +834,18 @@ mod tests {
             .shapes
             .iter()
             .filter_map(|c| match &c.shape {
-                egui::Shape::Rect(r) if r.fill == egui::Color32::WHITE => Some(r.rect),
+                egui::Shape::Mesh(m) => Some(
+                    m.vertices
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|q| q.iter().all(|v| v.color == egui::Color32::WHITE))
+                        .map(|q| egui::Rect::from_points(&[q[0].pos, q[1].pos, q[2].pos, q[3].pos]))
+                        .collect::<Vec<_>>(),
+                ),
                 _ => None,
             })
+            .flatten()
             .collect();
         assert!(!rects.is_empty());
         let expected_cell = 1.0 / ppp;

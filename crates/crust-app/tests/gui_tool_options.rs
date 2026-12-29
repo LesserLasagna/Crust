@@ -153,3 +153,101 @@ fn settings_switches_to_slim_rail_top_strip_and_cancels_cleanly() {
     harness.get_by_label("Cancel").click();
     harness.run();
 }
+
+#[test]
+fn brush_tip_cards_drive_state_strokes_and_accessibility_targets() {
+    let mut harness = Harness::new_ui_state(|ui, app| app.render_ui(ui), PaintApp::new());
+    harness.get_by_label("8").click();
+    harness.run();
+
+    // Sidebar: select every brush tip card and verify widget toggled state + status summary.
+    for (label, expected_summary) in [
+        ("Square brush tip", "Pencil (8 px · SQR)"),
+        ("Pixel 1px brush tip", "Pencil (1 px · 1PX)"),
+        ("Diamond brush tip", "Pencil (8 px · DMD)"),
+        ("Dither brush tip", "Pencil (8 px · DTH)"),
+        ("Round brush tip", "Pencil (8 px)"),
+    ] {
+        harness.get_by_label(label).click();
+        harness.run();
+        assert_eq!(
+            harness.get_by_label(label).accesskit_node().toggled(),
+            Some(Toggled::True)
+        );
+        harness.get_by_label(&format!(
+            "(-, -) · 800x600 · {expected_summary} · 100% · Untitled · "
+        ));
+    }
+
+    // Switching to Slim Rail + Top Context Strip keeps all 5 brush tip cards accessible.
+    harness.get_by_label("Edit").click();
+    harness.run();
+    harness.get_by_label("Settings... (Ctrl+,)").click();
+    harness.run();
+    harness.get_by_label("Interface").click();
+    harness.run_steps(2);
+    harness
+        .get_by_label("Slim Rail + Top Context Strip")
+        .click();
+    harness.run();
+    harness.get_by_label("Cancel").click();
+    harness.run();
+
+    // Enable Accessibility mode via Settings and verify all 5 tip cards stay >= 28x28 pt.
+    harness.get_by_label("Edit").click();
+    harness.run();
+    harness.get_by_label("Settings... (Ctrl+,)").click();
+    harness.run();
+    harness.get_by_label("Accessibility").click();
+    harness.run_steps(2);
+    harness
+        .get_by_label("Accessible UI mode (WCAG AAA high contrast)")
+        .click();
+    harness.run();
+    harness.run_steps(2);
+    for label in [
+        "Round brush tip",
+        "Square brush tip",
+        "Pixel 1px brush tip",
+        "Diamond brush tip",
+        "Dither brush tip",
+    ] {
+        let rect = harness.get_by_label(label).rect();
+        assert!(
+            rect.width() >= 27.5 && rect.height() >= 27.5,
+            "{label} below 28x28 pt under AAA mode: {rect:?}"
+        );
+    }
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    harness.run_steps(2);
+    assert!(
+        harness
+            .query_by_label("Accessible UI mode (WCAG AAA high contrast)")
+            .is_none(),
+        "Settings modal did not close after clicking Cancel"
+    );
+
+    // Re-check Slim Rail top strip exposes all 5 brush tip cards while previewing.
+    harness.get_by_label("Edit").click();
+    harness.run();
+    harness.get_by_label("Settings... (Ctrl+,)").click();
+    harness.run();
+    harness.get_by_label("Interface").click();
+    harness.run_steps(2);
+    harness
+        .get_by_label("Slim Rail + Top Context Strip")
+        .click();
+    harness.run();
+    for label in [
+        "Round brush tip",
+        "Square brush tip",
+        "Pixel 1px brush tip",
+        "Diamond brush tip",
+        "Dither brush tip",
+    ] {
+        harness.get_by_label(label);
+    }
+    harness.get_by_label("Cancel").click();
+    harness.run();
+}
