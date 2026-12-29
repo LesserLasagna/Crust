@@ -25,6 +25,6 @@
    - On desktop, zero startup network calls occur when `auto_update` is `false`.
 
 5. **Non-Blocking Popup Placement & Accessibility (Milestone 2)**:
-   - Render `UpdateNotification` as a non-blocking `egui::Area` anchored bottom-right above the status bar instead of opening `ActiveModal::CheckUpdates`, keeping the canvas interactive and shortcuts active.
-   - Defer presentation while a pointer drag (`drag`, `resize_drag`, `selection_resize_drag`), active `text_entry`, or blocking modal (`modal != ActiveModal::None`) is active.
-   - Provide **Update Now** (desktop) / **Reload to Update** (`wasm32`) routed through `ConfirmUnsaved`, **Release Notes**, **Later**, and **Skip this version**, using active theme palette tokens across all four themes (`DawnSignalis`, `NocturneForge`, `A11yDark`, `A11yLight`) with WCAG contrast and keyboard accessibility.
+   - Render `UpdateNotification` as a non-blocking `egui::Area` anchored top-right below top chrome (`menu_bar` and `SlimRailTopStrip` when active) instead of opening `ActiveModal::CheckUpdates`, keeping the canvas interactive and shortcuts active.
+   - Defer presentation while a pointer drag (`drag`, `resize_drag`, `selection_resize_drag`) is active; hide without discarding state while a modal (`modal != ActiveModal::None`) is open so it reappears when the modal closes, and preserve any unplaced `text_entry`.
+   - Provide **View Release** (desktop) / **Reload to Update** (`wasm32`, routed through `ConfirmUnsaved`) and **Releases**, **Skip this version**, and **Dismiss**, using active theme palette tokens across all four themes (`DawnSignalis`, `NocturneForge`, `A11yDark`, `A11yLight`) with WCAG contrast, `>= 28×28` pt targets under `large_targets`, and keyboard accessibility.

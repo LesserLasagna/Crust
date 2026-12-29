@@ -49,12 +49,12 @@
 ## ADDED Requirements
 
 ### Requirement: Non-Blocking Update Available Popup and Version Suppression
-`crust-app` SHALL notify users of unsuppressed newer releases via a non-blocking bottom-right popup (deferred during drags, text entry, or blocking modals) without mutating `modal`, `text_entry`, `selection`, `canvas`, or `history`, supporting session-only dismissal (`Later`) and persisted `SemVer`-aware skip suppression (`Skip this version`), while `wasm32` checks only same-origin `/version.json` (`300s` focus cooldown, `connect-src 'self'`).
+`crust-app` SHALL notify users of unsuppressed newer releases via a non-blocking top-right popup (deferred during drags, hidden without discarding behind modals) without mutating `modal`, `text_entry`, `selection`, `canvas`, or `history`, supporting session-only dismissal (`Dismiss`) and persisted `SemVer`-aware skip suppression (`Skip this version`), while `wasm32` checks only same-origin `/version.json` (`300s` focus cooldown, `connect-src 'self'`).
 
 #### Scenario: Update popup suppresses skipped and dismissed versions while notifying on newer SemVer
 - GIVEN `PaintAppState` with `UpdateCheckState::UpdateAvailable` for `0.2.0`
-- WHEN the user calls `show_update_popup_from_check`, then either `dismiss_update_popup` (`Later`) or `skip_update_popup_version` (`Skip this version`)
-- THEN `modal`, `text_entry`, `selection`, `canvas`, and `history` remain unchanged, `Later` suppresses `0.2.0` only for the current session, `Skip this version` persists `skipped_update_version` without clobbering newer revoked `telemetry_opt_in` and suppresses `0.2.0`, `v0.2.0`, and older versions (`0.1.9`), while a newer release (`0.2.1`) notifies again
+- WHEN the user calls `show_update_popup_from_check`, then either `dismiss_update_popup` (`Dismiss`) or `skip_update_popup_version` (`Skip this version`)
+- THEN `modal`, `text_entry`, `selection`, `canvas`, and `history` remain unchanged, `Dismiss` suppresses `0.2.0` only for the current session, `Skip this version` persists `skipped_update_version` without clobbering newer revoked `telemetry_opt_in` and suppresses `0.2.0`, `v0.2.0`, and older versions (`0.1.9`), while a newer release (`0.2.1`) notifies again
 
 #### Scenario: Clearing skipped update version re-enables notification
 - GIVEN `UserPreferences` with `skipped_update_version` set to `"0.2.0"`

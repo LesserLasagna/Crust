@@ -463,16 +463,8 @@ pub(crate) struct PaintAppState {
     /// Latest status of any explicit `Help -> Check for Updates...` request.
     pub(crate) update_check: UpdateCheckState,
     /// Non-blocking update notification popup payload, if currently displayed.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired by update popup UI in Milestone 2")
-    )]
     pub(crate) update_popup: Option<updates::UpdateNotification>,
     /// Release version dismissed for the current session only (not persisted).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired by update popup UI in Milestone 2")
-    )]
     dismissed_update_version: Option<String>,
     /// Deferred action waiting for an untitled `Save As` completion.
     pub(crate) pending_after_save: Option<PendingAction>,

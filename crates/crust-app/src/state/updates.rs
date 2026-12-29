@@ -32,10 +32,6 @@ pub(crate) struct UpdateNotification {
 /// `0.1.9` or `0.2.0-rc.1`) while a newer release (`0.2.1`) notifies again.
 /// Non-`SemVer` values fall back to trimmed non-empty exact string equality.
 #[must_use]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired by update popup UI in Milestone 2")
-)]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
@@ -49,10 +45,6 @@ pub(crate) fn versions_match_for_suppression(candidate: &str, suppressed: &str) 
     !cand.is_empty() && cand == supp
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired by update popup UI in Milestone 2")
-)]
 impl PaintAppState {
     /// Returns `true` when `version` is suppressed by either the current
     /// session dismissal or the persisted skipped release version.
@@ -122,6 +114,13 @@ impl PaintAppState {
 
     /// Clears any persisted skipped update version while preserving newer
     /// persisted telemetry revocation and `auto_update` changes.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "retained for clearing skipped versions from state"
+        )
+    )]
     pub(crate) fn clear_skipped_update_version(&mut self) {
         self.persist_skipped_update_version(None);
     }

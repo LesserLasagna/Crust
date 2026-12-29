@@ -19,7 +19,10 @@ interface modeled after classic Paint:
   `Ctrl+Shift+P`), a miniature history timeline with clickable thumbnails and
   an undo/redo change highlight (`View -> History Timeline`), in-app `Settings...` (`Ctrl+,`) with persistent
   preferences (`preferences.json` on desktop, `localStorage` on `wasm32`),
-  `File -> Import / Place Image...` (alpha-composited floating PNG placement),
+  an opt-in non-blocking update available popup (`Help -> Auto-Update` and
+  `Settings -> Privacy & Telemetry`, default off on desktop with zero startup
+  network calls; same-origin `/version.json` with a 300s focus-return cooldown
+  on `wasm32`), `File -> Import / Place Image...` (alpha-composited floating PNG placement),
   and OS/browser image clipboard Copy/Cut/Paste (client-side `paste` events and
   `navigator.clipboard.read()`/`write()` on `wasm32` with bounded PNG validation
   and in-app fallback when denied or unavailable).
