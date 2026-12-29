@@ -660,9 +660,61 @@ for (const {
     "github-post-review.ts must track confirmed and ambiguous fixed-reply states separately",
   );
   assert.ok(
-    postReviewSource.includes("finding.fixedReplyState = replyState;"),
-    "github-post-review.ts must persist fixedReplyState across runs so confirmed replies are not duplicated",
+    postReviewSource.includes("finding.fixedReplyState = replyState;") &&
+      postReviewSource.includes('replyState === "confirmed" ? "confirmed" : undefined'),
+    "github-post-review.ts must persist confirmed fixedReplyState even after successful resolution",
   );
+  const markersSource = readFileSync(`${root}/src/core/review/markers/index.ts`, "utf8");
+  assert.ok(
+    markersSource.includes('...(finding.fixedReplyState === "confirmed"'),
+    "markers/index.ts must preserve confirmed fixedReplyState in compact closed finding serialization",
+  );
+
+  // 7h2. Ordinary same-head rerun does not skip when thread-backed pending thread work remains,
+  // and resumes skipping once resolved with confirmed fixedReplyState.
+  for (const [label, findingState, expectSkip] of [
+    [
+      "pending resolve on thread-backed finding",
+      [{
+        id: "f-pending", sev: "P2", state: "resolved", threadId: "T_1", commentId: 10,
+        finding: { id: "f-pending", state: "resolved", fixedIn: head, pendingThreadAction: "resolve", fixedReplyState: "needed" },
+      }],
+      false,
+    ],
+    [
+      "resolved thread-backed finding with confirmed receipt and no pending action",
+      [{
+        id: "f-done", sev: "P2", state: "resolved", threadId: "T_1", commentId: 10,
+        finding: { id: "f-done", state: "resolved", fixedIn: head, fixedReplyState: "confirmed" },
+      }],
+      true,
+    ],
+  ]) {
+    currentState = {
+      head, base, securityReviewedHead: head, securityReviewedBase: base,
+      diffHash: "same", findings: findingState,
+    };
+    liveBase = base;
+    const rerunCtx = {
+      repository: { owner: "owner", repo: "repo" },
+      entityNumber: 7, runId: "9", eventAction: "synchronize",
+      payload: { pull_request: { base: { sha: base } } },
+      inputs: { reviewConfig: { review_incremental: true, review_summary: "off", review_max_auto_runs: 0 } },
+    };
+    const rerunRes = await lifecycle({ context: rerunCtx, octokit, headSha: head, baseSha: base });
+    const rerunSkip = identical({
+      full: rerunRes.run.full, incrementalUsed: false,
+      empty: false, hash: "same", previousHash: "same", previousHead: head,
+    });
+    if (expectSkip) {
+      assert.match(rerunRes.skipReason, /No new changes/, `${label}: expected same-head skip`);
+      assert.match(rerunSkip, /No new changes/, `${label}: expected identical-diff skip`);
+    } else {
+      assert.equal(rerunRes.skipReason, undefined, `${label}: ordinary same-head rerun must not skip pending thread work`);
+      assert.equal(rerunSkip, undefined, `${label}: identical diff must not skip pending thread work`);
+      assert.equal(rerunRes.run.full, true, `${label}: run.full must be true while thread work is pending`);
+    }
+  }
 
   // 7i. Explicit manual resolve without head remains allowed
   const explicitThread = {

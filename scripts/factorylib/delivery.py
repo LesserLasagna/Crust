@@ -186,13 +186,12 @@ class StaleBaseDuringReviewWait(ValueError):
 class ReviewRevisionNeeded(ValueError):
     """Trusted current-head Droid review reported open findings eligible for bounded revision."""
 
-    def __init__(self, findings, *, open_finding_ids=()):
+    def __init__(self, findings):
         items = list(findings)
         if not items:
             raise ValueError("ReviewRevisionNeeded requires at least one finding")
         super().__init__("trusted current-head Droid review reported open findings")
         self.findings = items
-        self.open_finding_ids = frozenset(open_finding_ids)
 
 
 def _is_trusted_review_bot(author):
@@ -425,12 +424,13 @@ class Delivery:
             )
         return self.remote_main(timeout=min(30, remaining))
 
-    def _await_review_evidence(self, pr_number, expected_head, *, promote, expected_base=None):
-        initial_base_oid = expected_base
+    def _await_review_evidence(self, pr_number, expected_head, *, promote, expected_base):
+        if not isinstance(expected_base, str) or not re.fullmatch(r"[a-f0-9]{40}", expected_base):
+            raise ValueError("review wait requires a pinned expected base SHA")
         initial_remote_main = None
         if hasattr(self.c, "git"):
             initial_remote_main = self.remote_main()
-            if expected_base is not None and initial_remote_main != expected_base:
+            if initial_remote_main != expected_base:
                 raise StaleBaseDuringReviewWait(expected_base)
         if promote:
             self.forge("pr", "ready", str(pr_number))
@@ -458,12 +458,10 @@ class Delivery:
                         or head_oid != expected_head
                         or not re.fullmatch(r"[a-f0-9]{40}", base_oid)):
                     raise ValueError("PR target, head, or draft state changed while awaiting review")
-                if initial_base_oid is None:
-                    initial_base_oid = base_oid
-                elif base_oid != initial_base_oid:
-                    raise StaleBaseDuringReviewWait(initial_base_oid)
+                if base_oid != expected_base:
+                    raise StaleBaseDuringReviewWait(expected_base)
                 if initial_remote_main is not None and self._bounded_remote_main(deadline) != initial_remote_main:
-                    raise StaleBaseDuringReviewWait(initial_base_oid)
+                    raise StaleBaseDuringReviewWait(expected_base)
                 comments = self.c.forge.api(f"issues/{pr_number}/comments?per_page=100")
                 if len(comments) >= 100:
                     raise ValueError("review comment readback exceeds its bound")
@@ -476,7 +474,7 @@ class Delivery:
                     raise
                 except (ReviewEvidenceMissing, ReviewEvidencePending):
                     if initial_remote_main is not None and self._bounded_remote_main(deadline) != initial_remote_main:
-                        raise StaleBaseDuringReviewWait(initial_base_oid) from None
+                        raise StaleBaseDuringReviewWait(expected_base) from None
                     remaining = min(deadline - time.monotonic(), self.c.budget.remaining(5))
                     if remaining <= 0:
                         raise ValueError(
@@ -491,9 +489,11 @@ class Delivery:
                         "completed after wait deadline; resume this PR"
                     )
                 # Refresh live review state after evidence verification so a human reply, requested
-                # changes, retarget, or head move arriving during Actions lookups still vetoes launch.
+                # changes, retarget, or head move arriving during Actions lookups still vetoes launch,
+                # while a moved main base preserves the bounded stale-base retry signal.
                 thread_ids = self._refresh_live_pr_review_state(
-                    pr_number, expected_head=expected_head, expected_base=base_oid, expected_draft=False,
+                    pr_number, expected_head=expected_head, expected_base=expected_base,
+                    expected_draft=False, stale_base_on_move=True,
                 )
                 if time.monotonic() > deadline:
                     raise ValueError(
@@ -513,6 +513,7 @@ class Delivery:
 
     def _refresh_live_pr_review_state(
         self, pr_number, *, expected_head, expected_base, expected_draft=None,
+        stale_base_on_move=False,
     ):
         _, pr_after, threads_after, blocking_after = self.read_pr_threads(pr_number)
         if blocking_after:
@@ -522,15 +523,48 @@ class Delivery:
         view_after = self.view(pr_number)
         if (view_after.get("state") != "OPEN" or view_after.get("baseRefName") != "main"
                 or view_after.get("headRefOid") != expected_head
-                or view_after.get("baseRefOid") != expected_base
                 or (expected_draft is not None and view_after.get("isDraft") is not expected_draft)):
             raise ValueError("PR target, head, or draft state changed while verifying review state")
+        after_base = view_after.get("baseRefOid") or ""
+        if after_base != expected_base:
+            if stale_base_on_move and re.fullmatch(r"[a-f0-9]{40}", after_base):
+                raise StaleBaseDuringReviewWait(expected_base)
+            raise ValueError("PR target, head, or draft state changed while verifying review state")
         return frozenset(thread["finding_id"] for thread in threads_after)
+
+    def _refresh_promoted_draft_after_main_move(
+        self, pr_number, promoted_head, stale_base, *, refresh_kind=None,
+    ):
+        c = self.c
+        if hasattr(c, "execute") and hasattr(c, "git_binary"):
+            code, _ = c.execute(
+                [c.git_binary, "merge-base", "--is-ancestor", promoted_head, "HEAD"],
+                cwd=c.checkout, env=c.clean_env(),
+            )
+            if code != 0:
+                raise ValueError(
+                    "promoted PR head diverged from local checkout; resume after syncing branch"
+                )
+        if refresh_kind == "partial_handoff":
+            kind = "partial_handoff"
+            checkpoint_stage = "score"
+        elif refresh_kind in ("active_change", "implementation"):
+            kind = refresh_kind
+            checkpoint_stage = None
+        else:
+            change_dir = c.checkout / "openspec/changes" / c.state["slug"]
+            kind = "active_change" if change_dir.exists() else "implementation"
+            checkpoint_stage = None
+        return self.refresh_stale_base_pr(
+            c.state["branch"], pr_number, stale_base,
+            kind=kind, checkpoint_stage=checkpoint_stage,
+        )
 
     def ensure_no_blocking_pr_review_state(
         self, existing=None, *, expected_head=None, pre_push_verified_bot_ids=None,
         allow_pending_draft_bot_threads=False, promote_pending_draft=False,
         allow_stale_base_bot_threads=False, expected_pr_number=None,
+        refresh_kind=None,
     ):
         """Fail closed before any worker launch when an existing open PR has blocking review state."""
         self._admitted_stale_base = None
@@ -585,11 +619,17 @@ class Delivery:
                 )
                 if not refreshed_ids:
                     return frozenset()
-                return self._await_review_evidence(
-                    pr_view["number"], head_oid, promote=True, expected_base=base_oid,
-                )
-            if (allow_stale_base_bot_threads and pr_view.get("isDraft") is False
-                    and thread_ids):
+                try:
+                    return self._await_review_evidence(
+                        pr_view["number"], head_oid, promote=True, expected_base=base_oid,
+                    )
+                except StaleBaseDuringReviewWait as moved:
+                    return self._refresh_promoted_draft_after_main_move(
+                        pr_view["number"], head_oid, moved.stale_base,
+                        refresh_kind=refresh_kind,
+                    )
+            if ((allow_stale_base_bot_threads or promote_pending_draft)
+                    and pr_view.get("isDraft") is False and thread_ids):
                 try:
                     _, stale_state, stale_resolved = completed_review_details(
                         self.c.forge, comments, head_oid, pr_view["number"], "main", base_oid,
@@ -610,7 +650,14 @@ class Delivery:
                         refreshed_ids, stale_state, stale_resolved,
                     )
                     if verified:
-                        self._admitted_stale_base = stale_state.get("securityReviewedBase")
+                        stale_base = stale_state.get("securityReviewedBase")
+                        if allow_stale_base_bot_threads:
+                            self._admitted_stale_base = stale_base
+                            return verified
+                        return self._refresh_promoted_draft_after_main_move(
+                            pr_view["number"], head_oid, stale_base,
+                            refresh_kind=refresh_kind,
+                        )
                     return verified
             refreshed_ids = self._refresh_live_pr_review_state(
                 pr_view["number"], expected_head=head_oid, expected_base=base_oid,
@@ -623,7 +670,35 @@ class Delivery:
             if (pre_push_verified_bot_ids is not None
                     and head_oid == expected_head
                     and refreshed_ids <= pre_push_verified_bot_ids):
-                return refreshed_ids
+                # Confirm no exact-head completed or active review appeared during the live refresh
+                # before accepting the pre-push fallback.
+                comments_after = self.c.forge.api(f"issues/{pr_view['number']}/comments?per_page=100")
+                if len(comments_after) >= 100:
+                    raise ValueError("review comment readback exceeds its bound")
+                try:
+                    _, review_state_after, is_resolved_after = completed_review_details(
+                        self.c.forge, comments_after, head_oid, pr_view["number"], "main", base_oid,
+                        require_resolved=False,
+                    )
+                except (Cancelled, BudgetExhausted):
+                    raise
+                except ReviewEvidenceMissing:
+                    return refreshed_ids
+                except ReviewEvidencePending:
+                    final_ids = self._refresh_live_pr_review_state(
+                        pr_view["number"], expected_head=head_oid, expected_base=base_oid,
+                        expected_draft=pr_view.get("isDraft"),
+                    )
+                    if not final_ids:
+                        return frozenset()
+                    raise ValueError("review threads are unresolved or exceed bounded readback") from None
+                final_ids = self._refresh_live_pr_review_state(
+                    pr_view["number"], expected_head=head_oid, expected_base=base_oid,
+                    expected_draft=pr_view.get("isDraft"),
+                )
+                return self._verify_bot_thread_eligibility(
+                    final_ids, review_state_after, is_resolved_after,
+                )
             raise ValueError("review threads are unresolved or exceed bounded readback") from None
         refreshed_ids = self._refresh_live_pr_review_state(
             pr_view["number"], expected_head=head_oid, expected_base=base_oid,
@@ -645,6 +720,7 @@ class Delivery:
             existing=initial_prs,
             expected_head=c.state["head"] if source == "droid-review" else None,
             promote_pending_draft=True,
+            refresh_kind="implementation",
         )
         if source == "droid-review":
             if original_pr_number is None:
@@ -770,7 +846,7 @@ class Delivery:
             )
         except (Cancelled, BudgetExhausted):
             raise
-        except ValueError:
+        except (ReviewEvidenceMissing, ReviewEvidencePending):
             if pending_on_missing:
                 raise Pending("trusted current-head code/security review is pending") from None
             return None
@@ -783,8 +859,7 @@ class Delivery:
             findings = open_review_findings(review_state)
             if not findings:
                 raise ValueError("trusted current-head code/security review has unresolved findings")
-            open_ids = frozenset(fid for fid, status in finding_states.items() if status == "open")
-            return ("revise", ReviewRevisionNeeded(findings, open_finding_ids=open_ids))
+            return ("revise", ReviewRevisionNeeded(findings))
         return ("clean", run_id)
 
     def apply_review_revision(self, revision):
@@ -811,7 +886,7 @@ class Delivery:
             pr, bot_threads, blocking_threads, kind="implementation", pending_on_missing=False,
         )
         if outcome and outcome[0] == "revise":
-            refreshed_ids = self._refresh_live_pr_review_state(
+            self._refresh_live_pr_review_state(
                 pr["number"], expected_head=head, expected_base=base_oid, expected_draft=False,
             )
             # Re-verify the trusted summary/session after refreshing live PR state so a superseding
@@ -825,22 +900,24 @@ class Delivery:
                 )
             except (Cancelled, BudgetExhausted):
                 raise
-            except ValueError:
+            except (ReviewEvidenceMissing, ReviewEvidencePending):
                 return None
+            # Re-verify live PR identity, review decision, and thread participants after the final
+            # Actions lookup so a late maintainer veto arriving during evidence verification blocks launch.
+            final_ids = self._refresh_live_pr_review_state(
+                pr["number"], expected_head=head, expected_base=base_oid, expected_draft=False,
+            )
             if fresh_resolved:
-                if refreshed_ids:
+                if final_ids:
                     raise ValueError("review threads are unresolved or exceed bounded readback")
                 return None
             fresh_finding_states = review_finding_states(fresh_state)
-            if refreshed_ids and any(fresh_finding_states.get(fid) != "open" for fid in refreshed_ids):
+            if final_ids and any(fresh_finding_states.get(fid) != "open" for fid in final_ids):
                 raise ValueError("review threads are unresolved or exceed bounded readback")
             fresh_findings = open_review_findings(fresh_state)
             if not fresh_findings:
                 raise ValueError("trusted current-head code/security review has unresolved findings")
-            fresh_open_ids = frozenset(
-                fid for fid, status in fresh_finding_states.items() if status == "open"
-            )
-            return ReviewRevisionNeeded(fresh_findings, open_finding_ids=fresh_open_ids)
+            return ReviewRevisionNeeded(fresh_findings)
         return None
 
     def quality(self, branch=None, kind=None):
@@ -865,7 +942,7 @@ class Delivery:
         self.c.quality().handoff()
         return revised
 
-    def push(self, branch, kind=None):
+    def push(self, branch, kind=None, *, checkpoint_stage=None):
         self.c.git("push", "origin", f"HEAD:refs/heads/{branch}", timeout=self.c.budget.remaining(600))
         remote = self.c.git("ls-remote", "--heads", "origin", f"refs/heads/{branch}").split()
         if len(remote) != 2 or remote[0] != self.c.state["head"]:
@@ -873,7 +950,10 @@ class Delivery:
         if kind:
             self.c.state.setdefault("verified", {}).pop(kind, None)
             self.c.save()
-        self.c.publish()
+        if checkpoint_stage is not None:
+            self.c.publish(checkpoint_stage=checkpoint_stage)
+        else:
+            self.c.publish()
 
     def ensure_pr(self, branch, kind):
         found = self.prs(branch)
@@ -1019,7 +1099,7 @@ class Delivery:
                     raise ValueError(f"external wait budget exhausted: {error}; resume this PR") from None
                 time.sleep(min(0.2, remaining))
 
-    def _apply_main_refresh(self, branch, stale_base=None, kind=None):
+    def _apply_main_refresh(self, branch, stale_base=None, kind=None, *, checkpoint_stage=None):
         c = self.c
         c.git("fetch", "origin", "main")
         main = c.git("rev-parse", "origin/main")
@@ -1033,7 +1113,10 @@ class Delivery:
                 raise ValueError("main-refresh budget exhausted; resume the existing PR after integration")
             c.state["attempts"]["main_refresh"] += 1
             c.save()
-            c.publish()
+            if checkpoint_stage is not None:
+                c.publish(checkpoint_stage=checkpoint_stage)
+            else:
+                c.publish()
             env = {**c.clean_env(), **self.identity_env("AUTHOR"), **self.identity_env("COMMITTER")}
             tree = c.git("rev-parse", "HEAD^{tree}")
             parent = c.git("rev-parse", "HEAD")
@@ -1050,36 +1133,68 @@ class Delivery:
         else:
             if c.state["attempts"]["main_refresh"] >= c.policy["main_refresh_attempts"]:
                 raise ValueError("main-refresh budget exhausted; resume the existing PR after integration")
+            change_dir = c.checkout / "openspec/changes" / c.state["slug"]
+            had_change = change_dir.exists()
             c.state["attempts"]["main_refresh"] += 1
             c.save()
-            c.publish()
+            if checkpoint_stage is not None:
+                c.publish(checkpoint_stage=checkpoint_stage)
+            else:
+                c.publish()
             c.git("merge", "--no-edit", "origin/main")
             if kind == "implementation":
                 self.verify_handoff_invariants(require_handoff_status=True)
             elif kind == "metadata":
                 self.verify_work_item_status(
                     allowed=("done",), error="metadata refresh must keep work-item status at done")
+            elif kind == "active_change":
+                if not change_dir.exists():
+                    raise ValueError("active-change refresh cannot remove the active change directory")
+                self.verify_work_item_status(
+                    allowed=STAGES, error="active-change refresh must keep work-item status nonterminal")
+                self.verify_no_conflicting_archive()
+                c.intake()
+            elif kind == "partial_handoff":
+                if had_change:
+                    if not change_dir.exists():
+                        raise ValueError("active-change refresh cannot remove the active change directory")
+                    self.verify_work_item_status(
+                        allowed=STAGES, error="handoff revision must keep work-item status nonterminal")
+                    self.verify_active_change_tasks(change_dir)
+                    self.verify_no_conflicting_archive()
+                    c.run_intake()
+                else:
+                    self.verify_handoff_invariants(require_handoff_status=False)
         c.state["head"] = c.git("rev-parse", "HEAD")
         c.state["evidence"] = []
         c.save()
         return main
 
-    def refresh_stale_base_pr(self, branch, pr_number, stale_base):
+    def refresh_stale_base_pr(self, branch, pr_number, stale_base, *,
+                              kind="implementation", checkpoint_stage=None):
         """Refresh a stale-base PR through gate, push, and fresh review before any worker."""
         current_stale = stale_base
         while True:
-            refreshed_base = self._apply_main_refresh(
-                branch, stale_base=current_stale, kind="implementation",
-            )
+            if checkpoint_stage is not None:
+                refreshed_base = self._apply_main_refresh(
+                    branch, stale_base=current_stale, kind=kind,
+                    checkpoint_stage=checkpoint_stage,
+                )
+            else:
+                refreshed_base = self._apply_main_refresh(
+                    branch, stale_base=current_stale, kind=kind,
+                )
             if not refreshed_base:
                 raise ValueError("stale-base PR could not be refreshed against updated main")
             self.c.quality().gate()
-            self.push(branch, kind="implementation")
+            if checkpoint_stage is not None:
+                self.push(branch, kind="implementation", checkpoint_stage=checkpoint_stage)
+            else:
+                self.push(branch, kind="implementation")
             try:
-                self._await_review_evidence(
+                return self._await_review_evidence(
                     pr_number, self.c.state["head"], promote=False, expected_base=refreshed_base,
                 )
-                return
             except StaleBaseDuringReviewWait as moved:
                 current_stale = moved.stale_base
 

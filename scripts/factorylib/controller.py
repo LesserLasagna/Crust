@@ -571,6 +571,7 @@ class Controller:
             Delivery(self, issue).ensure_no_blocking_pr_review_state(
                 expected_head=self.state["head"],
                 promote_pending_draft=True,
+                refresh_kind="active_change",
             )
             self.adopt(self.worker(issue, "implement"))
             self.commit(f"feat(factory): implement issue-{self.issue_number}")
@@ -596,6 +597,7 @@ class Controller:
                     verified_bot_ids = delivery.ensure_no_blocking_pr_review_state(
                         existing=initial_prs,
                         promote_pending_draft=True,
+                        refresh_kind="active_change",
                     )
                     remote_before = self.git(
                         "ls-remote", "--heads", "origin", f"refs/heads/{self.state['branch']}"
@@ -673,6 +675,7 @@ class Controller:
                 verified_bot_ids = delivery.ensure_no_blocking_pr_review_state(
                     existing=initial_prs,
                     promote_pending_draft=True,
+                    refresh_kind="partial_handoff",
                 )
                 change_dir = self.checkout / "openspec/changes" / self.state["slug"]
                 had_change = change_dir.exists()

@@ -38,6 +38,16 @@ MARKERS_PENDING_ANCHOR = (
     "      ? { pendingThreadAction: data.pendingThreadAction }\n"
     "      : {}),"
 )
+MARKERS_CLOSED_FIXED_ANCHOR = (
+    "        ...(finding.fixedIn ? { fixedIn: finding.fixedIn } : {}),"
+)
+MARKERS_CLOSED_FIXED_REPLACEMENT = (
+    MARKERS_CLOSED_FIXED_ANCHOR
+    + "\n"
+    + '        ...(finding.fixedReplyState === "confirmed"\n'
+    + "          ? { fixedReplyState: finding.fixedReplyState }\n"
+    + "          : {}),"
+)
 MARKERS_PENDING_REPLACEMENT = (
     MARKERS_PENDING_ANCHOR
     + "\n"
@@ -83,11 +93,22 @@ LIFECYCLE_REPLACEMENT = (
     "      (state.securityReviewedHead !== state.head ||\n"
     "        (targetBase && state.securityReviewedBase !== targetBase)),\n"
     "  );\n"
+    "  const hasPendingThreadWork = state.findings.some(\n"
+    "    (item) =>\n"
+    "      (Boolean(item.finding?.pendingThreadAction) ||\n"
+    '        item.finding?.fixedReplyState === "needed" ||\n'
+    '        item.finding?.fixedReplyState === "ambiguous") &&\n'
+    "      (item.threadId !== undefined ||\n"
+    "        item.thread !== undefined ||\n"
+    "        item.commentId !== undefined ||\n"
+    "        item.finding?.threadId !== undefined),\n"
+    "  );\n"
     "  const full =\n"
     "    options.full ||\n"
     '    options.context.eventAction === "edited" ||\n'
     "    Boolean(state.base && targetBase && state.base !== targetBase) ||\n"
-    "    securityMissingForBaseline;\n"
+    "    securityMissingForBaseline ||\n"
+    "    hasPendingThreadWork;\n"
     + LIFECYCLE_ANCHOR
 )
 LIFECYCLE_FINISH_ANCHOR = "    run.state.securityReviewedHead = run.head;"
@@ -262,6 +283,13 @@ LIFECYCLE_RESOLVE_REPLACEMENT = (
     "    if (!liveBefore) return;\n"
     "    if (liveBefore.resolved) {\n"
     "      options.thread.resolved = true;\n"
+    "      if (\n"
+    "        expectedReply &&\n"
+    "        liveBefore.comments.some(\n"
+    "          (comment) => comment.byDroid && comment.body === expectedReply,\n"
+    "        )\n"
+    "      )\n"
+    "        options.onReplyConfirmed?.();\n"
     "      return;\n"
     "    }\n"
     "    if (\n"
@@ -356,7 +384,7 @@ POST_REVIEW_RESOLVE_REPLACEMENT = (
     "        if (!fixedIn) continue;\n"
     "        const prior = previous.find((item) => item.id === finding.id);\n"
     '        let replyState: "needed" | "ambiguous" | "confirmed" =\n'
-    '          prior?.state !== "resolved"\n'
+    '          prior?.state !== "resolved" || prior.fixedIn !== fixedIn\n'
     '            ? "needed"\n'
     '            : prior.fixedReplyState === "confirmed" ||\n'
     '                prior.fixedReplyState === "ambiguous" ||\n'
@@ -384,7 +412,8 @@ POST_REVIEW_RESOLVE_REPLACEMENT = (
     "          }, lifecycleWarning(lifecycle));\n"
     "        if (thread?.resolved) {\n"
     "          finding.pendingThreadAction = undefined;\n"
-    "          finding.fixedReplyState = undefined;\n"
+    "          finding.fixedReplyState =\n"
+    '            replyState === "confirmed" ? "confirmed" : undefined;\n'
     "        } else {\n"
     "          finding.fixedReplyState = replyState;\n"
     "        }"
@@ -635,6 +664,11 @@ def apply_patch(checkout_dir):
         raise ValueError(
             f"expected 1 securityReviewedHead decode anchor in {markers}, found {markers_decode_count}"
         )
+    markers_closed_fixed_count = markers_text.count(MARKERS_CLOSED_FIXED_ANCHOR)
+    if markers_closed_fixed_count != 1:
+        raise ValueError(
+            f"expected 1 closed fixedIn persist anchor in {markers}, found {markers_closed_fixed_count}"
+        )
     markers_pending_count = markers_text.count(MARKERS_PENDING_ANCHOR)
     if markers_pending_count != 1:
         raise ValueError(
@@ -643,6 +677,9 @@ def apply_patch(checkout_dir):
     patched_markers = markers_text.replace(MARKERS_TYPE_ANCHOR, MARKERS_TYPE_REPLACEMENT, 1)
     patched_markers = patched_markers.replace(
         MARKERS_DECODE_ANCHOR, MARKERS_DECODE_REPLACEMENT, 1
+    )
+    patched_markers = patched_markers.replace(
+        MARKERS_CLOSED_FIXED_ANCHOR, MARKERS_CLOSED_FIXED_REPLACEMENT, 1
     )
     patched_markers = patched_markers.replace(
         MARKERS_PENDING_ANCHOR, MARKERS_PENDING_REPLACEMENT, 1

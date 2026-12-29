@@ -318,11 +318,9 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             r"droid-review-completed:v1 head=([a-f0-9]{40}) run=([0-9]+) attempt=([0-9]+)",
         )
         matching_completed = [m for m in completed_markers if m[1] == head]
-        state_markers = _standalone_markers(top_level, r"droid-review-state:v1 (\{.*?\})")
-        if not matching_completed or not state_markers:
+        if not matching_completed:
             continue
         marker = matching_completed[-1]
-        state = state_markers[-1]
         # Inspect only visible top-level summary text outside HTML comments, collapsed
         # <details> blocks, and any trailing Previous review section so persisted finding
         # JSON cannot trip the skip check and a skipped rerun cannot inherit historical verdicts.
@@ -333,7 +331,15 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             summary_body,
         ):
             continue
-        value = json.loads(state[1])
+        state_markers = _standalone_markers(top_level, r"droid-review-state:v1 (\{.*?\})")
+        value = None
+        if state_markers:
+            try:
+                parsed_state = json.loads(state_markers[-1][1])
+            except ValueError:
+                parsed_state = None
+            if isinstance(parsed_state, dict):
+                value = parsed_state
         reviewed_base = value.get("securityReviewedBase") if isinstance(value, dict) else None
         stale_base_match = (
             isinstance(value, dict)
@@ -352,7 +358,6 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             continue
         target_base_sha = reviewed_base if (stale_base_match and allow_stale_base) else base_sha
         effective_workflow_ref = reviewed_base if (stale_base_match and allow_stale_base) else workflow_ref
-        saw_current_head_review = True
         run_id = int(marker[2])
         attempt_num = int(marker[3])
         run = forge.api(f"actions/runs/{run_id}")
@@ -363,6 +368,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         live_attempt = run.get("run_attempt")
         if not isinstance(live_attempt, int) or live_attempt < attempt_num:
             continue
+        saw_current_head_review = True
         status = run.get("status")
         conclusion = run.get("conclusion")
         if live_attempt > attempt_num:

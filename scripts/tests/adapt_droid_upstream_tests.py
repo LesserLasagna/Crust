@@ -559,7 +559,81 @@ LIFECYCLE_AMBIGUOUS_REPLACEMENT = (
     "    ).toHaveLength(1);\n"
     "    expect(\n"
     "      decodeReviewState(f.body())?.findings[0]?.finding?.fixedReplyState,\n"
+    '    ).toBe("confirmed");\n'
+    "    // Review 3: stale readback observes thread as unresolved without the reply -> must not duplicate reply.\n"
+    "    f.setThreads(false);\n"
+    "    await f.prepare(undefined, true);\n"
+    "    await f.post([], []);\n"
+    "    expect(reply).toHaveBeenCalledTimes(1);\n"
+    "    expect(\n"
+    "      f.calls.filter(\n"
+    "        (call) =>\n"
+    '          call.method === "graphql" &&\n'
+    '          call.input.query.includes("DroidResolveThread"),\n'
+    "      ),\n"
+    "    ).toHaveLength(2);\n"
+    "    expect(\n"
+    "      decodeReviewState(f.body())?.findings[0]?.finding?.fixedReplyState,\n"
+    '    ).toBe("confirmed");\n'
+    "  });\n"
+    '  it("incremental safety: ordinary same-head rerun retries pending fixed-reply and resolution work after recovery", async () => {\n'
+    "    const f = fixture();\n"
+    "    f.setThreads(false);\n"
+    "    let failReply = true;\n"
+    "    const origReply = f.octokit.rest.pulls.createReplyForReviewComment;\n"
+    "    const reply = spyOn(\n"
+    "      f.octokit.rest.pulls,\n"
+    '      "createReplyForReviewComment",\n'
+    "    ).mockImplementation(\n"
+    "      Object.assign(async (...args: Parameters<typeof origReply>) => {\n"
+    "        if (failReply)\n"
+    '          throw Object.assign(new Error("Temporary 422"), { status: 422 });\n'
+    "        return origReply(...args);\n"
+    "      }, origReply),\n"
+    "    );\n"
+    "    await f.prepare();\n"
+    "    await f.post(\n"
+    "      [],\n"
+    "      [\n"
+    "        {\n"
+    '          id: "f-known",\n'
+    '          status: "fixed",\n'
+    '          evidence: "The timeout guard is restored.",\n'
+    "        },\n"
+    "      ],\n"
+    "    );\n"
+    "    expect(reply).toHaveBeenCalledTimes(3);\n"
+    "    expect(\n"
+    "      decodeReviewState(f.body())?.findings[0]?.finding?.pendingThreadAction,\n"
+    '    ).toBe("resolve");\n'
+    "    expect(\n"
+    "      decodeReviewState(f.body())?.findings[0]?.finding?.fixedReplyState,\n"
+    '    ).toBe("needed");\n'
+    "    // Endpoint recovers; an ordinary same-head rerun (without force-full) must NOT skip.\n"
+    "    failReply = false;\n"
+    "    const rerun = await f.prepare();\n"
+    "    expect(rerun.skipReason).toBeUndefined();\n"
+    "    await f.post([], []);\n"
+    "    expect(reply).toHaveBeenCalledTimes(4);\n"
+    "    expect(\n"
+    '      f.calls.filter((call) => call.method === "reply"),\n'
+    "    ).toHaveLength(1);\n"
+    "    expect(\n"
+    "      f.calls.filter(\n"
+    "        (call) =>\n"
+    '          call.method === "graphql" &&\n'
+    '          call.input.query.includes("DroidResolveThread"),\n'
+    "      ),\n"
+    "    ).toHaveLength(1);\n"
+    "    expect(\n"
+    "      decodeReviewState(f.body())?.findings[0]?.finding?.pendingThreadAction,\n"
     "    ).toBeUndefined();\n"
+    "    expect(\n"
+    "      decodeReviewState(f.body())?.findings[0]?.finding?.fixedReplyState,\n"
+    '    ).toBe("confirmed");\n'
+    "    // Subsequent ordinary same-head rerun with no pending work skips cleanly.\n"
+    "    const afterClean = await f.prepare();\n"
+    '    expect(afterClean.skipReason).toContain("No new changes");\n'
     "  });"
 )
 UX_BY_ID_ANCHOR = (

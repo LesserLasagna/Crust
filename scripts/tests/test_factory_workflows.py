@@ -282,6 +282,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 '    data.pendingThreadAction === "reopen"\n'
                 "      ? { pendingThreadAction: data.pendingThreadAction }\n"
                 "      : {}),\n"
+                "        ...(finding.fixedIn ? { fixedIn: finding.fixedIn } : {}),\n"
                 "  };\n"
                 "}\n"
             )
@@ -398,6 +399,8 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn("securityReviewedBase?: string;", markers.read_text())
             self.assertIn("? { securityReviewedBase: value.securityReviewedBase }", markers.read_text())
+            self.assertIn('finding.fixedReplyState === "confirmed"', markers.read_text())
+            self.assertIn("hasPendingThreadWork", lc.read_text())
             self.assertIn("fixedReplyState?: \"needed\" | \"ambiguous\" | \"confirmed\";", types_file.read_text())
             self.assertIn("fixedReplyState: finding.fixedReplyState", retention.read_text())
             self.assertIn("state.base && targetBase && state.base !== targetBase", lc.read_text())
@@ -479,6 +482,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 '    data.pendingThreadAction === "reopen"\n'
                 "      ? { pendingThreadAction: data.pendingThreadAction }\n"
                 "      : {}),\n"
+                "        ...(finding.fixedIn ? { fixedIn: finding.fixedIn } : {}),\n"
             )
             types_file = root / ".reports/droid-action/src/core/review/validated/types.ts"
             types_file.parent.mkdir(parents=True)
@@ -624,6 +628,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 '    data.pendingThreadAction === "reopen"\n'
                 "      ? { pendingThreadAction: data.pendingThreadAction }\n"
                 "      : {}),\n"
+                "        ...(finding.fixedIn ? { fixedIn: finding.fixedIn } : {}),\n"
             )
             types_file = root / "src/core/review/validated/types.ts"
             types_file.parent.mkdir(parents=True, exist_ok=True)
