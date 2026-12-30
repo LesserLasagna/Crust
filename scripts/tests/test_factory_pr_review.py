@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -182,6 +183,8 @@ class PrLeanReviewTests(unittest.TestCase):
                 "opus",
                 "--permission-mode",
                 "plan",
+                "--tools",
+                "",
                 "--strict-mcp-config",
                 "--mcp-config",
                 '{"mcpServers":{}}',
@@ -239,6 +242,7 @@ class PrLeanReviewTests(unittest.TestCase):
         def fake_claude(_bin, *, model, prompt, timeout):
             if not first_entered.is_set():
                 first_entered.set()
+                time.sleep(0.15)
                 return "Verdict: FINDINGS"
             return "Verdict: CLEAN"
 
@@ -254,6 +258,7 @@ class PrLeanReviewTests(unittest.TestCase):
             t1 = threading.Thread(target=lambda: results.append(self.mod.main(["42", "--repo", "LesserLasagna/Crust"])))
             t2 = threading.Thread(target=lambda: results.append(self.mod.main(["42", "--repo", "lesserlasagna/crust"])))
             t1.start()
+            self.assertTrue(first_entered.wait(timeout=5))
             t2.start()
             t1.join(timeout=10)
             t2.join(timeout=10)

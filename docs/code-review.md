@@ -102,15 +102,17 @@ just check-pr-comments <pr>  # runs scripts/check-pr-comments <pr>
 ```
 
 - `scripts/pr-lean-review` fetches the exact PR diff from GitHub, runs read-only
-  Claude Opus (`--model opus --permission-mode plan --strict-mcp-config
+  Claude Opus (`--model opus --permission-mode plan --tools "" --strict-mcp-config
   --mcp-config '{"mcpServers":{}}' --setting-sources user`) in an empty
   temporary directory with `GH_TOKEN`, `GITHUB_TOKEN`, `PIPELINE_GH_TOKEN`, and
   `FACTORY_API_KEY` stripped, then posts a header-line marker comment
   (`<!-- crust-lean-review:v1 head=<sha> base=<base> status=<clean|findings> -->`)
-  without AI attribution. That isolates the run from candidate/repository hooks
-  and `.mcp.json` while keeping the operator's user-level `~/.claude` auth and
-  settings (`--permission-mode plan` is the read-only barrier; operator user
-  config and keyring auth are not isolated). If `claude` is unavailable it skips
+  without AI attribution. Because the full diff is embedded in the prompt,
+  `--tools ""` and `--strict-mcp-config` disable all built-in tools and MCP
+  servers, preventing diff prompt injections from reading local files or
+  running shell/`gh` commands, while empty cwd isolates from candidate hooks and
+  project `.mcp.json` (`--setting-sources user` retains operator `~/.claude`
+  auth). If `claude` is unavailable it skips
   with exit `0` (pass `--require-claude` to exit `2`). Already-reviewed
   `(head, base)` comparisons skip unless `--force` is given; legacy base-less
   markers never suppress a new comparison.

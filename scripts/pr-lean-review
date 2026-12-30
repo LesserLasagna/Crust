@@ -121,10 +121,27 @@ def has_review_for_comparison(comments: list[dict[str, object]], head_sha: str, 
     return latest_lean_and_addressed(comments, head_sha, base_sha)[0] is not None
 
 
+def _private_lock_dir() -> Path:
+    uid = os.getuid()
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        xdg_path = Path(xdg)
+        if xdg_path.is_dir() and not xdg_path.is_symlink() and xdg_path.stat().st_uid == uid:
+            lock_dir = xdg_path / "crust-lean-review"
+        else:
+            lock_dir = Path(tempfile.gettempdir()) / f"crust-lean-review-{uid}"
+    else:
+        lock_dir = Path(tempfile.gettempdir()) / f"crust-lean-review-{uid}"
+    lock_dir.mkdir(mode=0o700, exist_ok=True)
+    if lock_dir.is_symlink() or not lock_dir.is_dir() or lock_dir.stat().st_uid != uid:
+        raise RuntimeError("unsafe lean-review lock directory")
+    return lock_dir
+
+
 @contextmanager
 def review_lock(repo: str, pr_number: int, head_sha: str, base_sha: str):
     digest = hashlib.sha256(f"{repo.lower()}#{pr_number}#{base_sha}#{head_sha}".encode()).hexdigest()[:24]
-    lock_path = Path(tempfile.gettempdir()) / f"crust-lean-review-{digest}.lock"
+    lock_path = _private_lock_dir() / f"{digest}.lock"
     deadline = time.monotonic() + LOCK_WAIT_SECONDS
     with lock_path.open("a+", encoding="utf-8") as handle:
         while True:
@@ -152,6 +169,8 @@ def run_claude(claude_bin: str, *, model: str, prompt: str, timeout: int) -> str
                 model,
                 "--permission-mode",
                 "plan",
+                "--tools",
+                "",
                 "--strict-mcp-config",
                 "--mcp-config",
                 '{"mcpServers":{}}',

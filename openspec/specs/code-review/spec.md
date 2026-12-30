@@ -116,12 +116,12 @@ When `Droid Auto Review` skips or fails (quota exhaustion, missing `FACTORY_API_
 - AND the `droid-review` job fails rather than reporting a false approval
 
 ### Requirement: Optional Claude Opus Lean Review in Review Stage
-In `In Review` with an open PR and local `claude`, `scripts/pr-lean-review` SHALL run read-only Claude Opus isolated from repo hooks and `.mcp.json` (`--strict-mcp-config`, `--setting-sources user`, empty cwd, token env vars stripped) on the exact PR diff and post `<!-- crust-lean-review:v1 head=<sha> base=<base> status=<clean|findings> -->` with zero AI attribution. Missing `claude` exits `0` (`2` with `--require-claude`). Matching `(head, base)` skips unless `--force`.
+In `In Review` with an open PR and local `claude`, `scripts/pr-lean-review` SHALL run Claude Opus without repo hooks, MCP, or built-in tools (`--tools ""`, `--strict-mcp-config`, `--setting-sources user`, empty cwd, tokens stripped) on the exact PR diff and post `<!-- crust-lean-review:v1 head=<sha> base=<base> status=<clean|findings> -->` with zero AI attribution. Missing `claude` exits `0` (`2` with `--require-claude`). Matching `(head, base)` skips unless `--force`.
 
 #### Scenario: Claude CLI available posts marked comment once per comparison
 - GIVEN an open PR at base `base123` and head `abc123` with no existing trusted `crust-lean-review:v1` comment for `(abc123, base123)` and `claude` available
 - WHEN `scripts/pr-lean-review <pr>` runs
-- THEN `claude` runs read-only (`--model opus --permission-mode plan --strict-mcp-config --setting-sources user`) in an empty temp directory with `GH_TOKEN`, `GITHUB_TOKEN`, `PIPELINE_GH_TOKEN`, and `FACTORY_API_KEY` removed
+- THEN `claude` runs read-only (`--model opus --permission-mode plan --tools "" --strict-mcp-config --setting-sources user`) in an empty temp directory with `GH_TOKEN`, `GITHUB_TOKEN`, `PIPELINE_GH_TOKEN`, and `FACTORY_API_KEY` removed
 - AND the PR receives a `<!-- crust-lean-review:v1 head=abc123 base=base123 status=<clean|findings> -->` comment with zero AI attribution
 - AND re-running on `(abc123, base123)` without `--force` exits `0` without spawning `claude` again, while a legacy base-less marker does not suppress a new run
 
