@@ -232,6 +232,7 @@ if command -v just >/dev/null 2>&1; then
   just_status=0
   (
     cd "$repo_root"
+    # shellcheck disable=SC2016 # literal $LITERAL test argument
     TEST_STATE_DIR="$state_just" \
       FAKE_APP_EXIT=0 \
       ARGV_LOG="$argv_out" \
@@ -241,6 +242,7 @@ if command -v just >/dev/null 2>&1; then
       run_with_timeout 5 just dev --once -- "two words" "" '$LITERAL;keep'
   ) || just_status=$?
   [ "$just_status" -eq 0 ] || fail "just dev --once failed with $just_status"
+  # shellcheck disable=SC2016 # expected literal $LITERAL output
   expected_argv=$(printf '3\n<two words>\n<>\n<$LITERAL;keep>')
   actual_argv=$(cat "$argv_out")
   [ "$actual_argv" = "$expected_argv" ] \

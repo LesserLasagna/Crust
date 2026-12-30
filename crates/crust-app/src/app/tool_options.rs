@@ -592,7 +592,7 @@ fn render_shape_fill_toggle(ui: &mut egui::Ui, filled: bool, compact: bool) -> O
                 );
             }
             let total_w = icon.x + 5.0 + text_w;
-            let start_x = rect.center().x - total_w * 0.5;
+            let start_x = total_w.mul_add(-0.5, rect.center().x);
             let icon_rect = egui::Rect::from_center_size(
                 egui::pos2(icon.x.mul_add(0.5, start_x), rect.center().y),
                 icon,

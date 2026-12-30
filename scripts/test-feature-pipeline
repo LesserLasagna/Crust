@@ -14,7 +14,8 @@ state_dir="$tmpdir/state"
 bin_dir="$tmpdir/bin"
 worktree="$tmpdir/worktree"
 runtime_dir="$tmpdir/runtime"
-mkdir -m 700 -p "$runtime_dir"
+mkdir -p "$runtime_dir"
+chmod 700 "$runtime_dir"
 export XDG_RUNTIME_DIR="$runtime_dir"
 mkdir -p "$state_dir/issues" "$state_dir/labels" "$bin_dir" \
   "$worktree/factory/work-items" "$worktree/openspec/changes"
@@ -885,7 +886,7 @@ assert_stage_is 581 handoff
 pass "valid partial transitions pause cleanly to blocked while stale mismatches fail closed"
 
 init_issue 59 "feature-pipeline" "stage:handoff"
-if MOCK_DELIVERY_FAIL=1 "$pipeline" advance 59 --to done --slug unmerged >/dev/null 2>&1; then
+if MOCK_DELIVERY_FAIL=1 "$pipeline" advance 59 --to "done" --slug unmerged >/dev/null 2>&1; then
   fail "strict specs alone must not make unmerged delivery done"
 fi
 assert_stage_is 59 handoff
@@ -1096,7 +1097,7 @@ init_issue 75 "feature-pipeline" "stage:done"
 printf '<!-- crust-factory-checkpoint:v1 issue=75 stage=done slug=terminal wi=WI-075 -->\n' \
   >"$state_dir/issues/75/checkpoint"
 before=$(cksum "$state_dir/issues/75/labels" "$state_dir/issues/75/comments" "$state_dir/issues/75/checkpoint")
-MOCK_ISSUE_STATE=closed "$pipeline" advance 75 --to done --slug terminal >/dev/null ||
+MOCK_ISSUE_STATE=closed "$pipeline" advance 75 --to "done" --slug terminal >/dev/null ||
   fail "read-only terminal verification must permit a closed completed issue"
 after=$(cksum "$state_dir/issues/75/labels" "$state_dir/issues/75/comments" "$state_dir/issues/75/checkpoint")
 [ "$before" = "$after" ] || fail "terminal verification must remain read-only"

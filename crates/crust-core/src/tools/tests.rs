@@ -487,13 +487,13 @@ fn seed_bitset_handles_bounds_and_deduplication() {
     let mut bs = SeedBitset::new(8, 4);
     let mut out = Vec::new();
     bs.drain_into(&mut out, |_, _| true);
-    assert!(out.is_empty());
+    assert_eq!(out, [] as [(i32, i32); 0]);
 
     bs.set(-1, 0);
     bs.set(0, -1);
     bs.set(8, 0);
     bs.set(0, 4);
-    assert!(bs.active_words.is_empty());
+    assert_eq!(bs.active_words, [] as [usize; 0]);
 
     bs.set(3, 2);
     bs.set(3, 2);
@@ -510,7 +510,7 @@ fn seed_bitset_handles_bounds_and_deduplication() {
     out.clear();
     bs.drain_into(&mut out, |_, _| true);
     assert_eq!(out, vec![(7, 3)]);
-    assert!(bs.active_words.is_empty());
+    assert_eq!(bs.active_words, [] as [usize; 0]);
 }
 
 #[test]
@@ -801,7 +801,7 @@ fn brush_tip_stamp_geometry_and_helper_match_canvas() {
         StrokeStyle::new(3, false).with_tip(BrushTip::Dither),
         |pt| wrapped.push(pt),
     );
-    assert!(!wrapped.is_empty());
+    assert_ne!(wrapped, [] as [crate::canvas::Point; 0]);
 }
 
 #[test]

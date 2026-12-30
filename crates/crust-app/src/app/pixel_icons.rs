@@ -743,7 +743,7 @@ mod tests {
         assert_eq!(tool_order().count(), 9);
         for tool in tool_order() {
             let key = tool_hotkey(tool);
-            assert!(!key.is_empty());
+            assert_ne!(key, "");
             assert!(seen_keys.insert(key));
             let map = tool_bitmap(tool);
             assert!(seen_maps.insert(map));
@@ -847,7 +847,7 @@ mod tests {
             })
             .flatten()
             .collect();
-        assert!(!rects.is_empty());
+        assert_ne!(rects, [] as [egui::Rect; 0]);
         let expected_cell = 1.0 / ppp;
         for rect in rects {
             assert!(

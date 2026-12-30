@@ -125,3 +125,16 @@ isolate its extracted workspace and `stderr.log` in separate entries under a
 - WHEN `scripts/check-rust-lsp` runs
 - THEN the extracted workspace uses `tar --no-overwrite-dir` under a `0700` scratch directory separate from `stderr.log`
 - AND external symlink targets remain untouched and the scratch directory is removed on exit
+
+### Requirement: Pinned rust-devcontainer v1.0.0 kit and offline cargo-home isolation
+Crust SHALL pin the `rust-devcontainer` `v1.0.0` OCI digest across `.kit-image-digest`, `.devcontainer/compose.yaml`, and `factory/runners/rust-devcontainer.yaml`, mount `cargo-home` read-only in offline `gate`/`rust-lsp` services with an ephemeral `/tmp/cargo-home` entrypoint, allow package-scoped fast checks (`just check-pkg`, `just preflight-pkg`) while keeping `just gate` workspace-wide, and preserve the `e2e` sidecar and `wasm32-unknown-unknown` target.
+
+#### Scenario: Offline services isolate cargo-home read-only
+- GIVEN `.devcontainer/compose.yaml` starts `gate` or `rust-lsp`
+- WHEN the container runs `just gate` or `mcp-language-server`
+- THEN `cargo-home` is mounted read-only at `/cache/cargo:ro` and `CARGO_HOME` points to `/tmp/cargo-home` with unpacked sources stored in the service's own target volume
+
+#### Scenario: Package-scoped check mode rejects full-gate scoping
+- GIVEN a contributor invokes `scripts/gate` or `just check-pkg`
+- WHEN `-p <pkg>` is passed in `check` mode, clippy and tests scope to `<pkg>`
+- AND when `-p <pkg>` is passed in `full` mode, `scripts/gate` rejects it with exit `2`

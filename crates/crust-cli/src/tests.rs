@@ -138,7 +138,7 @@ fn help_flag_and_usage_errors_return_deterministic_exit_codes() {
     let (code, out, err) = invoke(&["--help"]);
     assert_eq!(code, 0);
     assert!(out.contains("Usage: crust-cli"));
-    assert!(err.is_empty());
+    assert_eq!(err, "");
 
     let bad_invocations: &[&[&str]] = &[
         &[],
@@ -334,11 +334,11 @@ fn headless_file_mode_resize_transform_export_and_guards() {
 
     let (b64_code, b64_out, _) = invoke(&["--file", &png_s, "--json", "canvas", "png"]);
     assert_eq!(b64_code, 0);
-    assert!(
-        !serde_json::from_str::<Value>(&b64_out).unwrap()["png_base64"]
+    assert_ne!(
+        serde_json::from_str::<Value>(&b64_out).unwrap()["png_base64"]
             .as_str()
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        ""
     );
 
     let exp_s = exported.display().to_string();
@@ -510,16 +510,16 @@ fn version_flags_match_shared_release_version_and_json_command() {
     let (short_code, short_out, short_err) = invoke(&["-V"]);
     assert_eq!(short_code, 0);
     assert_eq!(short_out, expected_line);
-    assert!(short_err.is_empty());
+    assert_eq!(short_err, "");
 
     let (long_code, long_out, long_err) = invoke(&["--version"]);
     assert_eq!(long_code, 0);
     assert_eq!(long_out, expected_line);
-    assert!(long_err.is_empty());
+    assert_eq!(long_err, "");
 
     let (json_code, json_out, json_err) = invoke(&["version", "--json"]);
     assert_eq!(json_code, 0);
-    assert!(json_err.is_empty());
+    assert_eq!(json_err, "");
     let parsed: Value = serde_json::from_str(&json_out).unwrap();
     assert_eq!(parsed["version"], expected);
 }
@@ -547,7 +547,7 @@ fn draw_text_accepts_literal_version_flag_value() {
         "--version",
     ]);
     assert_eq!(code, 0, "stderr: {err}");
-    assert!(err.is_empty());
+    assert_eq!(err, "");
     assert!(
         !out.starts_with("crust-cli "),
         "literal --version text triggered version flag: {out}"

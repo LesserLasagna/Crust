@@ -134,7 +134,7 @@ fn app_metadata_and_external_url_validation_match_contract() {
     let meta = AppMetadata::current();
     assert_eq!(meta.version, running_version());
     assert_eq!(meta.license, env!("CARGO_PKG_LICENSE"));
-    assert!(!meta.target.is_empty());
+    assert_ne!(meta.target, "");
     assert_eq!(meta.wiki_url, WIKI_URL);
     assert_eq!(meta.releases_url, RELEASES_URL);
     assert_eq!(meta.repository_url, REPOSITORY_URL);
@@ -264,7 +264,7 @@ fn atomic_replace_preserves_existing_bak_and_bak_named_executables() {
 
     // Missing staged binary leaves target intact.
     let err = atomic_replace_binary(&target, &base.join("missing")).unwrap_err();
-    assert!(!err.is_empty());
+    assert_ne!(err, "");
     assert_eq!(std::fs::read(&target).unwrap(), b"new-bin");
     let _ = std::fs::remove_dir_all(&base);
 }
