@@ -11,7 +11,7 @@ DEFAULT_REPO = "LesserLasagna/Crust"
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 TRUSTED_FALLBACK_BOTS = frozenset({"github-actions[bot]", "factory-droid[bot]"})
 LEAN_MARKER_LINE_RE = re.compile(
-    r"<!--\s*crust-lean-review:v1\s+head=([a-f0-9]{40})\s+status=(clean|findings)\s*-->"
+    r"<!--\s*crust-lean-review:v1\s+head=([a-f0-9]{40})(?:\s+base=([a-f0-9]{40}))?\s+status=(clean|findings)\s*-->"
 )
 ADDRESSED_MARKER_LINE_RE = re.compile(
     r"<!--\s*crust-review-addressed:v1\s+head=([a-f0-9]{40})\s*-->"
@@ -56,14 +56,14 @@ def is_trusted_fallback_author(comment: dict[str, object]) -> bool:
     return login in TRUSTED_FALLBACK_BOTS
 
 
-def parse_lean_marker(comment: dict[str, object]) -> tuple[str, str] | None:
+def parse_lean_marker(comment: dict[str, object]) -> tuple[str, str | None, str] | None:
     if not is_trusted_marker_author(comment):
         return None
     header = first_line(str(comment.get("body") or ""))
     match = LEAN_MARKER_LINE_RE.fullmatch(header)
     if not match:
         return None
-    return match.group(1), match.group(2)
+    return match.group(1), match.group(2), match.group(3)
 
 
 def parse_addressed_marker(comment: dict[str, object]) -> str | None:
@@ -76,6 +76,13 @@ def parse_addressed_marker(comment: dict[str, object]) -> str | None:
     return match.group(1)
 
 
+def is_unaddressed(finding_idx: int | None, addressed_idx: int | None) -> bool:
+    """Return True when a finding index is present and no later addressed marker clears it."""
+    if finding_idx is None:
+        return False
+    return addressed_idx is None or addressed_idx <= finding_idx
+
+
 def latest_lean_and_addressed(
     comments: list[dict[str, object]], head_sha: str
 ) -> tuple[tuple[int, str, str] | None, int | None]:
@@ -85,7 +92,7 @@ def latest_lean_and_addressed(
     for idx, comment in enumerate(comments):
         lean = parse_lean_marker(comment)
         if lean and lean[0] == head_sha:
-            latest_lean = (idx, lean[1], str(comment.get("html_url") or ""))
+            latest_lean = (idx, lean[2], str(comment.get("html_url") or ""))
         addressed = parse_addressed_marker(comment)
         if addressed == head_sha:
             latest_addressed = idx
@@ -97,4 +104,4 @@ def unaddressed_lean_review(comments: list[dict[str, object]], head_sha: str) ->
     latest_lean, latest_addressed = latest_lean_and_addressed(comments, head_sha)
     if latest_lean is None or latest_lean[1] != "findings":
         return False
-    return latest_addressed is None or latest_addressed <= latest_lean[0]
+    return is_unaddressed(latest_lean[0], latest_addressed)

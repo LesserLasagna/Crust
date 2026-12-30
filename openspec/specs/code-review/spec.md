@@ -131,7 +131,7 @@ In `In Review` with an open PR and local `claude` CLI available, `scripts/pr-lea
 - THEN it prints a skip notice and exits `0`, whereas passing `--require-claude` exits `2`
 
 ### Requirement: Mechanical PR Review Comment Check
-`scripts/check-pr-comments` SHALL validate GraphQL `reviewThreads` via the shared bounded validator, inspect `reviewDecision`, and check header-line trusted-author markers (`crust-lean-review:v1`, `Claude Automated Review (Fallback)`), failing closed on overflow (`>= 100`). It exits `0` only with zero unresolved threads, no `CHANGES_REQUESTED`, and no unaddressed current-head findings (else `1`). `delivery.py` MUST block unaddressed trusted `crust-lean-review:v1` findings.
+`scripts/check-pr-comments` SHALL validate GraphQL `reviewThreads` (`hasNextPage: false`), check `reviewDecision`, and verify header-line trusted markers (`crust-lean-review:v1`, `Claude Automated Review (Fallback)`), failing closed on full 100-item REST comment pages. It exits `0` only with zero unresolved threads, no `CHANGES_REQUESTED`, and no unaddressed current-head findings (else `1`). `delivery.py` MUST block unaddressed `crust-lean-review:v1` findings.
 
 #### Scenario: Clean PR with resolved threads and addressed comments passes
 - GIVEN an open PR with all `reviewThreads` resolved, no `CHANGES_REQUESTED`, and either no current-head findings or a later `status=clean` / `<!-- crust-review-addressed:v1 head=<sha> -->` comment

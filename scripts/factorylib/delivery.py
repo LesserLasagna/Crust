@@ -569,6 +569,9 @@ class Delivery:
                 "pr": pr["number"], "head": c.state["head"], "base": verified_base}
             c.save()
             c.publish()
+            final_comments = c.forge.fetch_issue_comments(pr["number"])
+            if unaddressed_lean_review(final_comments, c.state["head"]):
+                raise ValueError("unaddressed Claude lean-review findings on current head; fix or answer before merging")
             merged = self.atomic_merge(branch, pr, verified_base)
             if merged is None:
                 stale_base = verified_base
