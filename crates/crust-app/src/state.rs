@@ -685,8 +685,7 @@ impl PaintAppState {
 
     /// Resets zoom to `100%` ([`DEFAULT_ZOOM`]).
     pub(crate) fn reset_zoom(&mut self) {
-        self.zoom = DEFAULT_ZOOM;
-        self.refresh_pixel_grid_notice();
+        self.set_zoom(DEFAULT_ZOOM);
     }
 
     /// Maps a viewport-local logical offset `(rel_x, rel_y)` into canvas coordinates.

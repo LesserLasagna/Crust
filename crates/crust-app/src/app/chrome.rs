@@ -1213,20 +1213,11 @@ impl PaintApp {
         draw_panel_divider(ui, resp.rect.left_top(), resp.rect.right_top());
     }
 
-    fn status_message_for_width(&self, ui: &egui::Ui, palette: theme::ThemePalette) -> String {
+    fn status_message_for_width(&self, ui: &egui::Ui, full_msg_w: Option<f32>) -> String {
         if !self.state.is_pixel_grid_zoom_notice() {
             return self.state.status_message.clone();
         }
-        let full_w = ui
-            .painter()
-            .layout_no_wrap(
-                self.state.status_message.clone(),
-                theme::chrome_font_id(ui.ctx(), 11.5),
-                palette.text_secondary,
-            )
-            .size()
-            .x;
-        if full_w > ui.available_width() {
+        if full_msg_w.is_some_and(|w| w > ui.available_width()) {
             self.state.compact_pixel_grid_notice()
         } else {
             self.state.status_message.clone()
@@ -1236,6 +1227,7 @@ impl PaintApp {
     fn render_status_bar_text(&self, ui: &mut egui::Ui, max_width: f32) {
         let palette = theme::active_palette(ui.ctx());
         let summary = self.state.status_bar_summary();
+        let mut measured_msg_w = None;
         if let Some((facts, _)) = summary.rsplit_once(" · ") {
             let dirty = self.state.canvas.is_dirty();
             let state_word = crate::state::dirty_status_word(dirty);
@@ -1255,7 +1247,7 @@ impl PaintApp {
             let msg_reserve = if self.state.status_message.is_empty() {
                 0.0
             } else {
-                let raw_msg_w = ui
+                let raw_w = ui
                     .painter()
                     .layout_no_wrap(
                         self.state.status_message.clone(),
@@ -1263,8 +1255,9 @@ impl PaintApp {
                         palette.text_secondary,
                     )
                     .size()
-                    .x
-                    + 18.0;
+                    .x;
+                measured_msg_w = Some(raw_w);
+                let raw_msg_w = raw_w + 18.0;
                 if self.state.is_pixel_grid_zoom_notice() {
                     raw_msg_w.min((max_width - state_w - 46.0).max(64.0))
                 } else {
@@ -1316,7 +1309,7 @@ impl PaintApp {
         }
         if !self.state.status_message.is_empty() && ui.available_width() > 28.0 {
             ui.separator();
-            let display_msg = self.status_message_for_width(ui, palette);
+            let display_msg = self.status_message_for_width(ui, measured_msg_w);
             ui.add(
                 egui::Label::new(mono(ui.ctx(), display_msg, 11.5, palette.text_secondary))
                     .truncate(),

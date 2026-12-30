@@ -7,16 +7,6 @@ use super::PaintAppState;
 pub(super) const PIXEL_GRID_MIN_ZOOM: f32 = crate::preferences::DEFAULT_PIXEL_GRID_ZOOM;
 
 impl PaintAppState {
-    /// Returns the configured minimum pixel-grid zoom rounded upward as a whole percentage,
-    /// so the advertised cutoff never leaves the grid hidden at that zoom level.
-    #[must_use]
-    pub(crate) fn pixel_grid_min_zoom_percent(&self) -> String {
-        format!(
-            "{:.0}%",
-            (self.preferences.pixel_grid_min_zoom * 100.0).ceil()
-        )
-    }
-
     /// Returns `true` when `status_message` is the active below-threshold pixel-grid notice.
     #[must_use]
     pub(crate) fn is_pixel_grid_zoom_notice(&self) -> bool {

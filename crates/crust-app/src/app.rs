@@ -880,11 +880,7 @@ impl PaintApp {
                 Some(self.state.show_pixel_grid),
             );
             if self.state.show_pixel_grid && !self.state.pixel_grid_visible() {
-                grid_resp = grid_resp.on_hover_text(format!(
-                    "Visible at {}+ zoom (currently {})",
-                    self.state.pixel_grid_min_zoom_percent(),
-                    self.state.zoom_percent_label()
-                ));
+                grid_resp = grid_resp.on_hover_text(self.state.pixel_grid_menu_tooltip());
             }
             if grid_resp.clicked() {
                 self.state.toggle_pixel_grid();
