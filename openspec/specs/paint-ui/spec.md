@@ -315,7 +315,7 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 - THEN `crust-app` falls back to the in-app clipboard if present, or leaves the canvas unmodified with a non-failing status message
 
 ### Requirement: Pixel Grid Toggle and Shortcut
-`PaintAppState` SHALL hold `show_pixel_grid` (default `false`), toggled by `Ctrl+G` and `View -> Pixel Grid (Ctrl+G)`. `Ctrl+G` MUST be ignored behind modals or text focus; plain `G` selects `Fill`. Status MUST read `Pixel grid on` at/above `pixel_grid_min_zoom`, `Pixel grid on (zoom to <pct>%+ to show)` below it, and `Pixel grid off` when off. Below threshold, the menu item SHALL show a hover tooltip with the threshold and current zoom.
+`PaintAppState` SHALL hold `show_pixel_grid` (default `false`), toggled by `Ctrl+G` and `View -> Pixel Grid (Ctrl+G)`. `Ctrl+G` MUST be ignored behind modals or text focus; plain `G` selects `Fill`. Status MUST show `Pixel grid on` at/above `pixel_grid_min_zoom`, `Pixel grid on (zoom to <pct>%+ to show)` below (`Grid: <pct>%+` if narrow), rounded up and refreshed on zoom/threshold changes, and `Pixel grid off` when off. Below threshold, the menu SHALL tooltip cutoff and zoom.
 
 #### Scenario: Ctrl+G and the View menu toggle the grid
 - GIVEN a default application with `show_pixel_grid` set to `false` at zoom `4.0` (`400%`)

@@ -1213,6 +1213,26 @@ impl PaintApp {
         draw_panel_divider(ui, resp.rect.left_top(), resp.rect.right_top());
     }
 
+    fn status_message_for_width(&self, ui: &egui::Ui, palette: theme::ThemePalette) -> String {
+        if !self.state.is_pixel_grid_zoom_notice() {
+            return self.state.status_message.clone();
+        }
+        let full_w = ui
+            .painter()
+            .layout_no_wrap(
+                self.state.status_message.clone(),
+                theme::chrome_font_id(ui.ctx(), 11.5),
+                palette.text_secondary,
+            )
+            .size()
+            .x;
+        if full_w > ui.available_width() {
+            self.state.compact_pixel_grid_notice()
+        } else {
+            self.state.status_message.clone()
+        }
+    }
+
     fn render_status_bar_text(&self, ui: &mut egui::Ui, max_width: f32) {
         let palette = theme::active_palette(ui.ctx());
         let summary = self.state.status_bar_summary();
@@ -1245,7 +1265,11 @@ impl PaintApp {
                     .size()
                     .x
                     + 18.0;
-                raw_msg_w.min(64.0)
+                if self.state.is_pixel_grid_zoom_notice() {
+                    raw_msg_w.min((max_width - state_w - 46.0).max(64.0))
+                } else {
+                    raw_msg_w.min(64.0)
+                }
             };
             let facts_budget = (max_width - state_w - msg_reserve - 6.0).max(40.0);
             ui.horizontal(|ui| {
@@ -1292,14 +1316,10 @@ impl PaintApp {
         }
         if !self.state.status_message.is_empty() && ui.available_width() > 28.0 {
             ui.separator();
+            let display_msg = self.status_message_for_width(ui, palette);
             ui.add(
-                egui::Label::new(mono(
-                    ui.ctx(),
-                    &self.state.status_message,
-                    11.5,
-                    palette.text_secondary,
-                ))
-                .truncate(),
+                egui::Label::new(mono(ui.ctx(), display_msg, 11.5, palette.text_secondary))
+                    .truncate(),
             );
         }
     }

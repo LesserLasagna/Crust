@@ -258,4 +258,39 @@ mod tests {
         app.state.set_zoom(16.0);
         assert_eq!(grid_line_count(&ctx, &mut app), 0);
     }
+
+    #[test]
+    fn narrow_status_bar_keeps_required_zoom_cutoff_visible() {
+        use std::path::PathBuf;
+
+        let ctx = egui::Context::default();
+        let mut app = super::super::PaintApp::new();
+        app.state.active_path = Some(PathBuf::from(
+            "/very/long/directory/structure/for/pixel/art/assets/spritesheet_final_v12.png",
+        ));
+        app.state.set_zoom(1.0);
+        app.state.toggle_pixel_grid();
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.render_ui(ui));
+        output.textures_delta.clear();
+        let rendered_texts: Vec<String> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rendered_texts.iter().any(|t| t.contains("400%+")),
+            "expected rendered status text to keep 400%+ visible at 640px width, got: {rendered_texts:?}"
+        );
+    }
 }

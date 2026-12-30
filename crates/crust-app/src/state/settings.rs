@@ -376,6 +376,7 @@ impl PaintAppState {
         self.history.set_max_snapshots(clean.history_limit);
         self.show_history_timeline = clean.show_history_timeline;
         self.preferences = clean;
+        self.refresh_pixel_grid_notice();
     }
 
     /// Opens the `Settings...` modal dialog when no document modal is active,
