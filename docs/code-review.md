@@ -101,20 +101,24 @@ just lean-review <pr>        # runs scripts/pr-lean-review <pr>
 just check-pr-comments <pr>  # runs scripts/check-pr-comments <pr>
 ```
 
-- `scripts/pr-lean-review` runs read-only Claude Opus (`--model opus --permission-mode plan`)
-  invoking `/claude-toolkit:lean-review` with `GH_TOKEN`, `GITHUB_TOKEN`,
-  `PIPELINE_GH_TOKEN`, and `FACTORY_API_KEY` stripped, then posts a head-bound
-  comment (`<!-- crust-lean-review:v1 head=<sha> status=<clean|findings> -->`)
-  without AI attribution. If `claude` is unavailable it skips with exit `0`
-  (pass `--require-claude` to exit `2`). Already-reviewed heads skip unless
-  `--force` is given.
-- `scripts/check-pr-comments` inspects GraphQL `reviewThreads`,
-  `reviewDecision`, and issue comments (`crust-lean-review:v1` and
-  `Claude Automated Review (Fallback)`) for the current head, failing closed on
+- `scripts/pr-lean-review` fetches the exact PR diff from GitHub, runs read-only
+  Claude Opus (`--model opus --permission-mode plan --strict-mcp-config
+  --mcp-config '{"mcpServers":{}}' --setting-sources user`) in an empty
+  temporary directory with `GH_TOKEN`, `GITHUB_TOKEN`, `PIPELINE_GH_TOKEN`, and
+  `FACTORY_API_KEY` stripped, then posts a header-line marker comment
+  (`<!-- crust-lean-review:v1 head=<sha> status=<clean|findings> -->`) without
+  AI attribution. If `claude` is unavailable it skips with exit `0` (pass
+  `--require-claude` to exit `2`). Already-reviewed heads skip unless `--force`
+  is given.
+- `scripts/check-pr-comments` validates GraphQL `reviewThreads` with the shared
+  bounded validator, checks `reviewDecision`, and trusts only header-line
+  markers from `OWNER`/`MEMBER`/`COLLABORATOR` authors (plus trusted bot
+  metadata headers for `Claude Automated Review (Fallback)`), failing closed on
   pagination overflow (`>= 100`). It exits `0` only when zero unresolved
   threads, no `CHANGES_REQUESTED`, and no unaddressed current-head findings
   remain. Fix findings in a new commit (or reply with the rationale and post a
-  later `<!-- crust-review-addressed:v1 head=<sha> -->` comment) before merge.
+  later `<!-- crust-review-addressed:v1 head=<sha> -->` comment on line 1)
+  before merge.
 - `scripts/factorylib/delivery.py` enforces the same
   `crust-lean-review:v1` guard before atomic merge.
 

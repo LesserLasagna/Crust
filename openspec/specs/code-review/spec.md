@@ -116,12 +116,12 @@ When `Droid Auto Review` skips or fails (quota exhaustion, missing `FACTORY_API_
 - AND the `droid-review` job fails rather than reporting a false approval
 
 ### Requirement: Optional Claude Opus Lean Review in Review Stage
-In `In Review` with an open PR and local `claude` CLI available, `scripts/pr-lean-review` SHALL run read-only Claude Opus (`--model opus --permission-mode plan`) invoking `/claude-toolkit:lean-review` with GitHub/Factory tokens stripped, posting `<!-- crust-lean-review:v1 head=<sha> status=<clean|findings> -->` with zero AI attribution. Missing `claude` exits `0` (`2` with `--require-claude`); already-reviewed heads skip unless `--force`.
+In `In Review` with an open PR and local `claude` CLI available, `scripts/pr-lean-review` SHALL fetch the exact GitHub PR diff and run read-only Claude Opus isolated (`--strict-mcp-config`, `--setting-sources user`, empty cwd, secrets stripped), posting a header-marked comment (`<!-- crust-lean-review:v1 head=<sha> status=<clean|findings> -->`) with zero AI attribution. Missing `claude` exits `0` (`2` with `--require-claude`); reviewed heads skip unless `--force`.
 
 #### Scenario: Claude CLI available posts marked comment once per head
-- GIVEN an open PR at head SHA `abc123` with no existing `crust-lean-review:v1` comment for that head and `claude` available
+- GIVEN an open PR at head SHA `abc123` with no existing trusted `crust-lean-review:v1` comment for that head and `claude` available
 - WHEN `scripts/pr-lean-review <pr>` runs
-- THEN `claude` runs read-only (`--model opus --permission-mode plan`) with `GH_TOKEN`, `GITHUB_TOKEN`, `PIPELINE_GH_TOKEN`, and `FACTORY_API_KEY` removed
+- THEN `claude` runs read-only (`--model opus --permission-mode plan --strict-mcp-config --setting-sources user`) in an empty temp directory with `GH_TOKEN`, `GITHUB_TOKEN`, `PIPELINE_GH_TOKEN`, and `FACTORY_API_KEY` removed
 - AND the PR receives a `<!-- crust-lean-review:v1 head=abc123 status=<clean|findings> -->` comment with zero AI attribution
 - AND re-running on `abc123` without `--force` exits `0` without spawning `claude` again
 
@@ -131,7 +131,7 @@ In `In Review` with an open PR and local `claude` CLI available, `scripts/pr-lea
 - THEN it prints a skip notice and exits `0`, whereas passing `--require-claude` exits `2`
 
 ### Requirement: Mechanical PR Review Comment Check
-`scripts/check-pr-comments` SHALL inspect GraphQL `reviewThreads`, `reviewDecision`, and issue comments (`crust-lean-review:v1`, `Claude Automated Review (Fallback)`) for the current head, failing closed on overflow (`>= 100`). It exits `0` only with zero unresolved threads, no `CHANGES_REQUESTED`, and no unaddressed current-head actionable findings (else `1`). `delivery.py` MUST block unaddressed `crust-lean-review:v1` findings.
+`scripts/check-pr-comments` SHALL validate GraphQL `reviewThreads` via the shared bounded validator, inspect `reviewDecision`, and check header-line trusted-author markers (`crust-lean-review:v1`, `Claude Automated Review (Fallback)`), failing closed on overflow (`>= 100`). It exits `0` only with zero unresolved threads, no `CHANGES_REQUESTED`, and no unaddressed current-head findings (else `1`). `delivery.py` MUST block unaddressed trusted `crust-lean-review:v1` findings.
 
 #### Scenario: Clean PR with resolved threads and addressed comments passes
 - GIVEN an open PR with all `reviewThreads` resolved, no `CHANGES_REQUESTED`, and either no current-head findings or a later `status=clean` / `<!-- crust-review-addressed:v1 head=<sha> -->` comment

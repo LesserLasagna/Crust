@@ -10,9 +10,9 @@ import tempfile
 import uuid
 
 from .contract import STAGES
-from .forge import completed_review
+from .forge import Forge, completed_review
+from .pr_review import unaddressed_lean_review
 from .quality import RevisionNeeded, SECRETS, remove_owned_containers
-from .forge import Forge
 from .protection import (approval_requirements, classic_protection_selection,
                          main_classic_rules, required_checks, validated_connection)
 from .process import BudgetExhausted, Cancelled, run
@@ -60,31 +60,6 @@ def owned_prs(forge, repository, branch, fields):
         if value.get("headRefName") != branch or value.get("baseRefName") != "main":
             raise ValueError("delivery PR identity does not match the owned branch")
     return values
-
-LEAN_REVIEW_MARKER = re.compile(
-    r"<!--\s*crust-lean-review:v1\s+head=([a-f0-9]{40})\s+status=(clean|findings)\s*-->"
-)
-REVIEW_ADDRESSED_MARKER = re.compile(
-    r"<!--\s*crust-review-addressed:v1\s+head=([a-f0-9]{40})\s*-->"
-)
-
-
-def unaddressed_lean_review(comments, head):
-    """Return True when the latest current-head lean-review has findings without a later addressed marker."""
-    latest_lean = None
-    latest_addressed = None
-    for idx, comment in enumerate(comments):
-        body = comment.get("body") or ""
-        for match in LEAN_REVIEW_MARKER.finditer(body):
-            if match.group(1) == head:
-                latest_lean = (idx, match.group(2))
-        for match in REVIEW_ADDRESSED_MARKER.finditer(body):
-            if match.group(1) == head:
-                latest_addressed = idx
-    if latest_lean is None or latest_lean[1] != "findings":
-        return False
-    return latest_addressed is None or latest_addressed <= latest_lean[0]
-
 
 def delivery_marker(issue, kind):
     return f"<!-- crust-factory-delivery:v1 issue={issue} kind={kind} -->"
@@ -431,9 +406,7 @@ class Delivery:
         if merge_state not in ("CLEAN", "HAS_HOOKS"):
             raise ValueError(f"PR is not mergeable under branch protection ({merge_state}); "
                              "cannot bypass protection")
-        comments = c.forge.api(f"issues/{pr['number']}/comments?per_page=100")
-        if len(comments) >= 100:
-            raise ValueError("review comment readback exceeds its bound")
+        comments = c.forge.fetch_issue_comments(pr["number"])
         if unaddressed_lean_review(comments, head):
             raise ValueError("unaddressed Claude lean-review findings on current head; fix or answer before merging")
         try:

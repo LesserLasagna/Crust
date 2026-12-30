@@ -81,12 +81,14 @@ test-pipeline:
     python3 -B -m unittest discover -s scripts/tests -p 'test_factory_*.py'
 
 # Run optional local read-only Claude Opus /lean-review on an In Review PR.
+[positional-arguments]
 lean-review pr *args:
-    scripts/pr-lean-review {{ pr }} {{ args }}
+    scripts/pr-lean-review "$@"
 
 # Mechanically verify all PR review threads and actionable review comments are addressed.
+[positional-arguments]
 check-pr-comments pr *args:
-    scripts/check-pr-comments {{ pr }} {{ args }}
+    scripts/check-pr-comments "$@"
 
 # Run the offline PostHog provisioning tests.
 test-posthog:

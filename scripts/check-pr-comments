@@ -9,18 +9,23 @@ import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 
-DEFAULT_REPO = "LesserLasagna/Crust"
-MAX_ITEMS = 100
-LEAN_MARKER_RE = re.compile(
-    r"<!--\s*crust-lean-review:v1\s+head=([a-f0-9]{40})\s+status=(clean|findings)\s*-->"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from factorylib.forge import Forge  # noqa: E402
+from factorylib.pr_review import (  # noqa: E402
+    default_repo,
+    is_trusted_fallback_author,
+    latest_lean_and_addressed,
+    normalize_pr,
+    validate_repo,
 )
-ADDRESSED_MARKER_RE = re.compile(
-    r"<!--\s*crust-review-addressed:v1\s+head=([a-f0-9]{40})\s*-->"
-)
-FALLBACK_HEAD_RE = re.compile(r"##\s+Claude Automated Review \(Fallback\)")
+from factorylib.protection import validated_connection  # noqa: E402
+
+FALLBACK_HEAD_RE = re.compile(r"(?m)^##\s+Claude Automated Review \(Fallback\)\s*$")
+FALLBACK_COMMIT_RE = re.compile(r"(?m)^-\s+\*\*Head commit\*\*:\s*`([a-f0-9]{40})`\s*$")
 BLOCKING_SECTION_RE = re.compile(
-    r"(?is)###\s+Blocking Findings[^\n]*\n(.*?)(?:\n###\s+|\Z)"
+    r"(?ims)^###\s+Blocking Findings[^\n]*\n(.*?)(?=^###\s+|\Z)"
 )
 PR_THREADS_QUERY = """
 query($owner: String!, $repo: String!, $number: Int!) {
@@ -37,7 +42,7 @@ query($owner: String!, $repo: String!, $number: Int!) {
           isOutdated
           path
           line
-          comments(first: 10) {
+          comments(first: 1) {
             nodes {
               author { login }
               url
@@ -50,23 +55,6 @@ query($owner: String!, $repo: String!, $number: Int!) {
   }
 }
 """
-
-
-def normalize_pr(raw: str) -> int:
-    text = raw.removeprefix("#")
-    if not re.fullmatch(r"[0-9]+", text) or len(text) > 9:
-        raise ValueError(f"invalid PR number: {raw}")
-    value = int(text)
-    if value < 1:
-        raise ValueError(f"invalid PR number: {raw}")
-    return value
-
-
-def validate_repo(repo: str) -> tuple[str, str]:
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
-        raise ValueError(f"invalid repository: {repo}")
-    owner, name = repo.split("/", 1)
-    return owner, name
 
 
 def has_blocking_fallback_findings(body: str) -> bool:
@@ -110,27 +98,21 @@ def evaluate_pr_comments(
             }
         )
 
-    latest_lean_idx: int | None = None
-    latest_lean_status: str | None = None
-    latest_lean_url: str | None = None
-    latest_addressed_idx: int | None = None
+    latest_lean, latest_addressed_idx = latest_lean_and_addressed(issue_comments, head_sha)
+    latest_lean_status = latest_lean[1] if latest_lean is not None else None
     fallback_findings: list[tuple[int, str]] = []
 
-    head_token = f"`{head_sha}`"
     for idx, comment in enumerate(issue_comments):
+        if not is_trusted_fallback_author(comment):
+            continue
         body = str(comment.get("body") or "")
-        url = str(comment.get("html_url") or "")
-        for m in LEAN_MARKER_RE.finditer(body):
-            if m.group(1) == head_sha:
-                latest_lean_idx = idx
-                latest_lean_status = m.group(2)
-                latest_lean_url = url
-        for m in ADDRESSED_MARKER_RE.finditer(body):
-            if m.group(1) == head_sha:
-                latest_addressed_idx = idx
-        if FALLBACK_HEAD_RE.search(body) and head_token in body:
-            if has_blocking_fallback_findings(body):
-                fallback_findings.append((idx, url))
+        if not FALLBACK_HEAD_RE.search(body):
+            continue
+        commit_match = FALLBACK_COMMIT_RE.search(body)
+        if not commit_match or commit_match.group(1) != head_sha:
+            continue
+        if has_blocking_fallback_findings(body):
+            fallback_findings.append((idx, str(comment.get("html_url") or "")))
 
     unaddressed_comments: list[dict[str, object]] = []
     if require_lean_review and latest_lean_status is None:
@@ -141,15 +123,14 @@ def evaluate_pr_comments(
                 "url": None,
             }
         )
-    if latest_lean_status == "findings" and (
-        latest_addressed_idx is None
-        or (latest_lean_idx is not None and latest_addressed_idx <= latest_lean_idx)
+    if latest_lean is not None and latest_lean[1] == "findings" and (
+        latest_addressed_idx is None or latest_addressed_idx <= latest_lean[0]
     ):
         unaddressed_comments.append(
             {
                 "kind": "lean_review_findings",
                 "message": f"unaddressed Claude lean-review findings for head {head_sha[:7]}",
-                "url": latest_lean_url,
+                "url": latest_lean[2],
             }
         )
     for idx, url in fallback_findings:
@@ -201,27 +182,8 @@ def fetch_pr_threads(gh_bin: str, owner: str, repo: str, pr_number: int) -> dict
     pr_data = data["data"]["repository"]["pullRequest"]
     if not isinstance(pr_data, dict):
         raise ValueError(f"PR #{pr_number} not found in {owner}/{repo}")
-    threads_conn = pr_data.get("reviewThreads") or {}
-    page_info = threads_conn.get("pageInfo") or {}
-    if page_info.get("hasNextPage") is True:
-        raise ValueError("reviewThreads pagination exceeds 100 items; failing closed")
+    validated_connection(pr_data.get("reviewThreads"), "review threads")
     return pr_data
-
-
-def fetch_issue_comments(gh_bin: str, full_repo: str, pr_number: int) -> list[dict[str, object]]:
-    proc = subprocess.run(
-        [gh_bin, "api", f"repos/{full_repo}/issues/{pr_number}/comments?per_page={MAX_ITEMS}"],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    data = json.loads(proc.stdout)
-    if not isinstance(data, list):
-        raise ValueError("unexpected issue comments response")
-    if len(data) >= MAX_ITEMS:
-        raise ValueError(f"issue comment count reached {MAX_ITEMS}; failing closed")
-    return data
 
 
 def format_report(result: dict[str, object]) -> str:
@@ -247,7 +209,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         description="Check that PR review threads and actionable review comments are addressed."
     )
     parser.add_argument("pr", help="Pull request number")
-    parser.add_argument("--repo", default=os.environ.get("FACTORY_REPO", DEFAULT_REPO))
+    parser.add_argument("--repo", default=default_repo())
     parser.add_argument("--head-sha", help="Expected PR head commit SHA")
     parser.add_argument("--require-lean-review", action="store_true")
     parser.add_argument("--json", action="store_true", dest="as_json")
@@ -267,6 +229,7 @@ def main(argv: list[str]) -> int:
 
     full_repo = f"{owner}/{name}"
     gh_bin = os.environ.get("FACTORY_GH_BIN", "gh")
+    forge = Forge(full_repo)
     try:
         pr_data = fetch_pr_threads(gh_bin, owner, name, pr_number)
         if pr_data.get("state") != "OPEN":
@@ -276,8 +239,8 @@ def main(argv: list[str]) -> int:
             raise ValueError(f"invalid PR head SHA: {head_sha}")
         if args.head_sha and head_sha != args.head_sha:
             raise ValueError(f"PR head {head_sha} does not match expected {args.head_sha}")
-        threads = list((pr_data.get("reviewThreads") or {}).get("nodes") or [])  # type: ignore[union-attr]
-        issue_comments = fetch_issue_comments(gh_bin, full_repo, pr_number)
+        threads = validated_connection(pr_data.get("reviewThreads"), "review threads")
+        issue_comments = forge.fetch_issue_comments(pr_number)
         result = evaluate_pr_comments(
             pr_number=pr_number,
             head_sha=head_sha,
