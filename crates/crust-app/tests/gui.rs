@@ -615,7 +615,7 @@ fn view_menu_and_ctrl_g_toggle_the_pixel_grid() {
     harness.run();
     harness.get_by_label("Pixel Grid (Ctrl+G)").click();
     harness.run();
-    harness.get_by_label("Pixel grid on");
+    harness.get_by_label("Pixel grid on (zoom to 400%+ to show)");
 
     harness.key_press_modifiers(Modifiers::COMMAND, Key::G);
     harness.run();
@@ -628,7 +628,7 @@ fn view_menu_and_ctrl_g_toggle_the_pixel_grid() {
     harness.get_by_label("Place Text");
     harness.key_press_modifiers(Modifiers::COMMAND, Key::G);
     harness.run();
-    assert!(harness.query_by_label("Pixel grid on").is_none());
+    assert!(harness.query_by_label_contains("Pixel grid on").is_none());
 }
 
 #[test]
@@ -649,7 +649,7 @@ fn ctrl_g_toggles_pixel_grid_while_non_text_button_has_focus() {
 
     harness.key_press_modifiers(Modifiers::COMMAND, Key::G);
     harness.run();
-    harness.get_by_label("Pixel grid on");
+    harness.get_by_label("Pixel grid on (zoom to 400%+ to show)");
 
     harness.key_press_modifiers(Modifiers::COMMAND, Key::G);
     harness.run();

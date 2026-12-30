@@ -11,11 +11,35 @@ fn pixel_grid_is_off_by_default_and_toggles_with_status() {
 
     state.toggle_pixel_grid();
     assert!(state.show_pixel_grid);
+    assert_eq!(
+        state.status_message,
+        "Pixel grid on (zoom to 400%+ to show)"
+    );
+
+    state.toggle_pixel_grid();
+    assert!(!state.show_pixel_grid);
+    assert_eq!(state.status_message, "Pixel grid off");
+
+    state.set_zoom(4.0);
+    state.toggle_pixel_grid();
+    assert!(state.show_pixel_grid);
     assert_eq!(state.status_message, "Pixel grid on");
 
     state.toggle_pixel_grid();
     assert!(!state.show_pixel_grid);
     assert_eq!(state.status_message, "Pixel grid off");
+
+    state.preferences.pixel_grid_min_zoom = 2.0;
+    state.set_zoom(1.0);
+    state.toggle_pixel_grid();
+    assert_eq!(
+        state.status_message,
+        "Pixel grid on (zoom to 200%+ to show)"
+    );
+    state.toggle_pixel_grid();
+    state.set_zoom(2.0);
+    state.toggle_pixel_grid();
+    assert_eq!(state.status_message, "Pixel grid on");
 }
 
 #[test]

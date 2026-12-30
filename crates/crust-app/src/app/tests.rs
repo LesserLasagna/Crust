@@ -4,7 +4,7 @@ use eframe::egui;
 use super::{OpenModalKind, PaintApp, from_color32, to_color32};
 use crate::state::{ActiveModal, ExitAction, PendingAction, PointerButton};
 
-fn key_press(key: egui::Key, ctrl: bool, shift: bool) -> egui::RawInput {
+pub(super) fn key_press(key: egui::Key, ctrl: bool, shift: bool) -> egui::RawInput {
     let modifiers = egui::Modifiers {
         ctrl,
         command: ctrl,
@@ -34,7 +34,7 @@ fn key_press(key: egui::Key, ctrl: bool, shift: bool) -> egui::RawInput {
     }
 }
 
-fn run_frame(ctx: &egui::Context, app: &mut PaintApp, input: egui::RawInput) {
+pub(super) fn run_frame(ctx: &egui::Context, app: &mut PaintApp, input: egui::RawInput) {
     let mut output = ctx.run_ui(input, |ui| app.render_ui(ui));
     output.textures_delta.clear();
 }
@@ -313,7 +313,7 @@ fn headless_viewport_pointer_drag() {
     );
 }
 
-fn viewport_input(events: Vec<egui::Event>) -> egui::RawInput {
+pub(super) fn viewport_input(events: Vec<egui::Event>) -> egui::RawInput {
     egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::pos2(0.0, 0.0),
@@ -661,51 +661,6 @@ fn headless_viewport_close_interception_and_confirm_unsaved() {
     assert_eq!(app.state.pending_after_save, Some(PendingAction::NewCanvas));
     run_frame(&ctx, &mut app, egui::RawInput::default());
     assert_eq!(app.last_modal_kind, OpenModalKind::SaveAsPath);
-}
-
-fn grid_line_count(ctx: &egui::Context, app: &mut PaintApp) -> usize {
-    let grid_color = crate::theme::active_palette(ctx).pixel_grid_color();
-    let mut output = ctx.run_ui(viewport_input(Vec::new()), |ui| app.render_ui(ui));
-    output.textures_delta.clear();
-    output
-        .shapes
-        .iter()
-        .filter(|clipped| {
-            matches!(
-                &clipped.shape,
-                egui::Shape::LineSegment { stroke, .. } if stroke.color == grid_color
-            )
-        })
-        .count()
-}
-
-#[test]
-fn headless_ctrl_g_toggles_the_grid_drawn_only_at_high_zoom() {
-    let ctx = egui::Context::default();
-    let mut app = PaintApp::new();
-    app.state.set_zoom(4.0);
-    assert_eq!(grid_line_count(&ctx, &mut app), 0);
-
-    run_frame(&ctx, &mut app, key_press(egui::Key::G, true, false));
-    assert!(app.state.show_pixel_grid);
-    assert_eq!(app.state.tool, Tool::Pencil);
-    let canvas_before = app.state.canvas.as_rgba().to_vec();
-    assert!(grid_line_count(&ctx, &mut app) > 0);
-    assert_eq!(app.state.canvas.as_rgba(), canvas_before.as_slice());
-    assert!(!app.state.canvas.is_dirty());
-
-    app.state.set_zoom(2.0);
-    assert_eq!(grid_line_count(&ctx, &mut app), 0);
-
-    app.state.open_resize_modal();
-    run_frame(&ctx, &mut app, key_press(egui::Key::G, true, false));
-    assert!(app.state.show_pixel_grid);
-    run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
-
-    run_frame(&ctx, &mut app, key_press(egui::Key::G, true, false));
-    assert!(!app.state.show_pixel_grid);
-    app.state.set_zoom(16.0);
-    assert_eq!(grid_line_count(&ctx, &mut app), 0);
 }
 
 #[test]

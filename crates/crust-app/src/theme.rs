@@ -207,15 +207,12 @@ impl ThemePalette {
         }
     }
 
-    /// Returns the translucent pixel-grid overlay stroke color (`text_secondary` at 50% alpha).
+    /// Returns the balanced translucent pixel-grid overlay color (`#68728a` at `0xc8` alpha),
+    /// tuned for `>= 3.0:1` WCAG non-text contrast over both white and black canvas pixels.
     #[must_use]
     pub(crate) const fn pixel_grid_color(self) -> egui::Color32 {
-        egui::Color32::from_rgba_unmultiplied_const(
-            self.text_secondary.r(),
-            self.text_secondary.g(),
-            self.text_secondary.b(),
-            0x80,
-        )
+        let _ = self;
+        egui::Color32::from_rgba_unmultiplied_const(0x68, 0x72, 0x8a, 0xc8)
     }
 
     /// Returns the standard `1px` hairline stroke for this palette.
@@ -845,6 +842,52 @@ mod tests {
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
     }
 
+    fn composite_over(fg: egui::Color32, bg: egui::Color32) -> egui::Color32 {
+        let inv = 1.0 - f64::from(fg.a()) / 255.0;
+        let mix = |p: u8, b: u8| -> u8 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "composited RGBA channel stays within 0..=255"
+            )]
+            let out = f64::from(p)
+                .mul_add(1.0, f64::from(b) * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            out
+        };
+        egui::Color32::from_rgb(
+            mix(fg.r(), bg.r()),
+            mix(fg.g(), bg.g()),
+            mix(fg.b(), bg.b()),
+        )
+    }
+
+    #[test]
+    fn pixel_grid_color_meets_non_text_contrast_on_white_and_black() {
+        let palettes = [
+            ("nocturne_forge", ThemePalette::nocturne_forge()),
+            ("dawn_signalis", ThemePalette::dawn_signalis()),
+            ("a11y_dark", ThemePalette::a11y_dark()),
+            ("a11y_light", ThemePalette::a11y_light()),
+        ];
+        for (name, palette) in palettes {
+            let grid = palette.pixel_grid_color();
+            let over_white = composite_over(grid, egui::Color32::WHITE);
+            let over_black = composite_over(grid, egui::Color32::BLACK);
+            let cr_white = contrast_ratio(over_white, egui::Color32::WHITE);
+            let cr_black = contrast_ratio(over_black, egui::Color32::BLACK);
+            assert!(
+                cr_white >= 3.0,
+                "{name} pixel grid contrast on white is {cr_white:.3} (< 3.0)"
+            );
+            assert!(
+                cr_black >= 3.0,
+                "{name} pixel grid contrast on black is {cr_black:.3} (< 3.0)"
+            );
+        }
+    }
+
     #[test]
     fn nocturne_forge_palette_tokens_match_spec() {
         let nf = ThemePalette::nocturne_forge();
@@ -866,25 +909,12 @@ mod tests {
         assert_eq!(STATUS_LIVE, egui::Color32::from_rgb(0xe1, 0xe4, 0x9e));
         assert_eq!(STATUS_WAITING, egui::Color32::from_rgb(0xff, 0xa4, 0x4e));
         assert_eq!(STATUS_ERROR, egui::Color32::from_rgb(0xff, 0x7a, 0x73));
-        assert_eq!(
-            nf.pixel_grid_color(),
-            egui::Color32::from_rgba_unmultiplied(
-                TEXT_SECONDARY.r(),
-                TEXT_SECONDARY.g(),
-                TEXT_SECONDARY.b(),
-                0x80,
-            )
-        );
+        let expected_grid = egui::Color32::from_rgba_unmultiplied(0x68, 0x72, 0x8a, 0xc8);
+        assert_eq!(nf.pixel_grid_color(), expected_grid);
         let ds = ThemePalette::dawn_signalis();
-        assert_eq!(
-            ds.pixel_grid_color(),
-            egui::Color32::from_rgba_unmultiplied(
-                ds.text_secondary.r(),
-                ds.text_secondary.g(),
-                ds.text_secondary.b(),
-                0x80,
-            )
-        );
+        assert_eq!(ds.pixel_grid_color(), expected_grid);
+        assert_eq!(ThemePalette::a11y_dark().pixel_grid_color(), expected_grid);
+        assert_eq!(ThemePalette::a11y_light().pixel_grid_color(), expected_grid);
 
         assert_eq!(RADIUS_FRAME, 4);
         assert_eq!(RADIUS_MODAL, 8);

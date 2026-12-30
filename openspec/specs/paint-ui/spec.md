@@ -315,12 +315,17 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 - THEN `crust-app` falls back to the in-app clipboard if present, or leaves the canvas unmodified with a non-failing status message
 
 ### Requirement: Pixel Grid Toggle and Shortcut
-`PaintAppState` SHALL hold `show_pixel_grid` (default `false`), flipped by `toggle_pixel_grid`, by `Ctrl+G` (`ShortcutCommand::TogglePixelGrid`), and by the `View -> Pixel Grid (Ctrl+G)` checkbox. `Ctrl+G` MUST be ignored while a modal is open or a text field has focus, and plain `G` MUST keep selecting `Fill`.
+`PaintAppState` SHALL hold `show_pixel_grid` (default `false`), toggled by `Ctrl+G` and `View -> Pixel Grid (Ctrl+G)`. `Ctrl+G` MUST be ignored behind modals or text focus; plain `G` selects `Fill`. Status MUST read `Pixel grid on` at/above `pixel_grid_min_zoom`, `Pixel grid on (zoom to <pct>%+ to show)` below it, and `Pixel grid off` when off. Below threshold, the menu item SHALL show a hover tooltip with the threshold and current zoom.
 
 #### Scenario: Ctrl+G and the View menu toggle the grid
-- GIVEN a default application with `show_pixel_grid` set to `false`
+- GIVEN a default application with `show_pixel_grid` set to `false` at zoom `4.0` (`400%`)
 - WHEN `Ctrl+G` is pressed and then `View -> Pixel Grid (Ctrl+G)` is clicked
 - THEN `show_pixel_grid` becomes `true` with status `Pixel grid on`, then `false` with status `Pixel grid off`
+
+#### Scenario: Enabling the grid below threshold reports the required zoom
+- GIVEN a default application with `show_pixel_grid` set to `false` at zoom `1.0` (`100%`) and `pixel_grid_min_zoom` set to `4.0`
+- WHEN `toggle_pixel_grid` is called
+- THEN `show_pixel_grid` becomes `true`, `pixel_grid_visible()` is `false`, status reads `Pixel grid on (zoom to 400%+ to show)`, and hovering `View -> Pixel Grid` shows a tooltip naming the `400%+` threshold and current `100%` zoom
 
 #### Scenario: Ctrl+G is ignored while a modal is open
 - GIVEN an open modal dialog
@@ -328,7 +333,7 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 - THEN `show_pixel_grid` is unchanged and the modal stays open
 
 ### Requirement: Pixel Grid Zoom Threshold and Crisp Rendering
-`crust-app` SHALL draw the pixel grid only when `pixel_grid_visible()` holds (`show_pixel_grid` and `zoom >= preferences.pixel_grid_min_zoom`, defaulting to `4.0` / `400%` and configurable within `2.0..=16.0`), as lines one physical pixel wide snapped to physical pixel centers at every interior canvas pixel boundary inside the visible viewport, above the canvas image and below the selection outline.
+`crust-app` SHALL draw the pixel grid only when `pixel_grid_visible()` holds (`show_pixel_grid` and `zoom >= preferences.pixel_grid_min_zoom`, default `4.0`, range `2.0..=16.0`), as unfeathered 1-physical-pixel `egui::Shape::Mesh` quads snapped to physical pixel boundaries inside the visible viewport, above the canvas and below the selection outline, with `>= 3.0:1` WCAG non-text contrast over white and black pixels across all themes.
 
 #### Scenario: Grid visibility follows the default 400 percent and custom thresholds
 - GIVEN `show_pixel_grid` set to `true`
