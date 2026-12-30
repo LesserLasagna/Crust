@@ -159,14 +159,15 @@ elif command -v cargo >/dev/null 2>&1; then
   fi
   if cargo metadata --locked --offline --format-version 1 >/dev/null; then
     ok 'cargo metadata --locked --offline: the workspace resolves with no network'
-    if command -v jq >/dev/null 2>&1; then
-      if ws_meta=$(cargo metadata --locked --offline --no-deps --format-version 1 2>/dev/null); then
-        mapfile -t ws_members < <(printf '%s\n' "$ws_meta" | jq -r '.packages[].name')
-        if [ "${#ws_members[@]}" -gt 1 ]; then
-          ok "multi-crate workspace (${#ws_members[@]} members): ${ws_members[*]}"
-        elif [ "${#ws_members[@]}" -eq 1 ]; then
-          ok "workspace member: ${ws_members[0]}"
-        fi
+    if command -v jq >/dev/null 2>&1 \
+      && ws_meta=$(cargo metadata --locked --offline --no-deps --format-version 1 2>/dev/null); then
+      mapfile -t ws_members < <(printf '%s\n' "$ws_meta" | jq -r '.packages[].name')
+      if [ "${#ws_members[@]}" -gt 1 ]; then
+        ok "multi-crate workspace (${#ws_members[@]} members): ${ws_members[*]}"
+      elif [ "${#ws_members[@]}" -eq 1 ]; then
+        ok "workspace member: ${ws_members[0]}"
+      fi
+      if [ "${#packages[@]}" -gt 0 ]; then
         for pkg in "${packages[@]}"; do
           if printf '%s\n' "${ws_members[@]}" | grep -qxF -- "$pkg"; then
             ok "workspace package: $pkg"
@@ -175,6 +176,8 @@ elif command -v cargo >/dev/null 2>&1; then
           fi
         done
       fi
+    elif [ "${#packages[@]}" -gt 0 ]; then
+      bad 'cannot validate -p package selection (requires jq and cargo metadata --no-deps)'
     fi
   else
     bad 'offline resolution (cargo metadata --locked --offline): fetch first'

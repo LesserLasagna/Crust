@@ -46,8 +46,10 @@ x-env: &env
 # Offline services (gate, rust-lsp) mount cargo-home read-only and build an
 # ephemeral per-container CARGO_HOME in /tmp, symlinking fetched archives/index
 # read-only and keeping unpacked crate sources in their own target volume.
-# This stops untrusted build.rs/proc-macros from planting config.toml or
-# tampering with shared caches read by fetch or other services.
+# This prevents offline builds from mutating the shared cargo-home archive or
+# index volume or persisting a rogue config.toml across container runs;
+# unpacked sources stay scoped to each service's target volume (which callers
+# can isolate per run via RDC_GATE_TARGET_VOLUME / RDC_LSP_TARGET_VOLUME).
 x-offline-cargo-entrypoint: &offline-cargo-entrypoint
   entrypoint:
     - bash

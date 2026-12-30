@@ -136,5 +136,6 @@ Crust SHALL pin the `rust-devcontainer` `v1.0.0` OCI digest across `.kit-image-d
 
 #### Scenario: Package-scoped check mode rejects full-gate scoping
 - GIVEN a contributor invokes `scripts/gate` or `just check-pkg`
-- WHEN `-p <pkg>` is passed in `check` mode, clippy and tests scope to `<pkg>`
-- AND when `-p <pkg>` is passed in `full` mode, `scripts/gate` rejects it with exit `2`
+- WHEN `-p <pkg>` is passed in `check` mode or in `full` mode
+- THEN `check` mode scopes clippy and tests to `<pkg>`
+- AND `full` mode rejects `-p <pkg>` with exit `2`
