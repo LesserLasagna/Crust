@@ -74,6 +74,8 @@ cargo run --release -p crust-app --bin crust --locked
 - [Code review](docs/code-review.md): automated pull request reviewers and
   how to answer them.
 - [Operations and CI recovery](docs/runbooks/operations.md).
+- [Review workflow](docs/runbooks/review-workflow.md): batch pull request
+  review and architecture review to backlog issues.
 - [Observability](docs/observability.md) and [privacy](PRIVACY.md).
 
 Remote telemetry is opt-in and off by default. Configuration names and safe
