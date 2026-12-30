@@ -135,6 +135,13 @@ Run [Crust factory](factory/factory.yaml) work items serially from end to end:
   run a read-only Claude Code review across Standards and Spec axes, fix valid
   findings, pass `just gate` and CI, and post the summary comment on the PR
   before merging.
+- **In Review Opus `/lean-review` & comment check**: when a PR is in
+  `In Review` and the local `claude` CLI is available, run
+  `scripts/pr-lean-review <pr>` (`just lean-review <pr>`) to run read-only
+  Claude Opus `/claude-toolkit:lean-review` and post its findings on the PR.
+  Before merging, run `scripts/check-pr-comments <pr>`
+  (`just check-pr-comments <pr>`) to mechanically confirm zero unresolved
+  threads, no `CHANGES_REQUESTED`, and no unaddressed review findings.
 - **Full handoff checklist**: follow [handoff](factory/stages/handoff.md) and
   [Code review](docs/code-review.md) for `WI-NNN` uniqueness, OpenSpec
   validation, merge, and board closeout.

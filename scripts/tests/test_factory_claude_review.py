@@ -42,6 +42,8 @@ class ClaudeReviewTests(unittest.TestCase):
             )
             self.assertIn("No unwrap.", prompt)
             self.assertIn("### Requirement: Fallback", prompt)
+            self.assertIn("### Blocking Findings", prompt)
+            self.assertIn("None.", prompt)
 
             oversized = "+" * (mod.MAX_DIFF_CHARS + 1)
             with self.assertRaises(ValueError):
@@ -125,26 +127,99 @@ class ClaudeReviewTests(unittest.TestCase):
             mock_diff.assert_not_called()
             mock_req.assert_not_called()
 
+        valid_clean = (
+            "### Standards\n- OK.\n\n"
+            "### Spec\n- OK.\n\n"
+            "### Blocking Findings\nNone.\n\n"
+            "Verdict: CLEAN"
+        )
         posted = {}
         with (
             mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-test"}, clear=False),
-            mock.patch.object(mod, "fetch_pr_meta", return_value=("feat: test", "head456")),
+            mock.patch.object(mod, "fetch_pr_meta", return_value=("feat: test", "a" * 40)),
             mock.patch.object(mod, "fetch_pr_diff", return_value="diff --git a/a b/a\n+ok\n"),
-            mock.patch.object(mod, "request_claude_review", return_value="LGTM"),
+            mock.patch.object(mod, "request_claude_review", return_value=valid_clean),
             mock.patch.object(mod, "post_pr_comment", side_effect=lambda repo, pr, body: posted.update({"repo": repo, "pr": pr, "body": body})),
         ):
             rc = mod.main([
                 "--pr", "219",
                 "--repo", "LesserLasagna/Crust",
-                "--head-sha", "head456",
+                "--head-sha", "a" * 40,
                 "--trusted-root", str(REPO_ROOT),
                 "--reason", "usage_limit",
             ])
         self.assertEqual(rc, 0)
         self.assertEqual(posted["repo"], "LesserLasagna/Crust")
         self.assertEqual(posted["pr"], "219")
-        self.assertIn("`head456`", posted["body"])
-        self.assertIn("LGTM", posted["body"])
+        self.assertTrue(posted["body"].startswith(f"<!-- crust-claude-fallback:v1 head={'a' * 40} status=clean -->\n"))
+        self.assertIn(f"`{'a' * 40}`", posted["body"])
+
+        valid_prose = (
+            "### Standards\n- OK.\n\n"
+            "### Spec\n- OK.\n\n"
+            "### Blocking Findings\nNone. No blocking findings were identified.\n\n"
+            "Verdict: CLEAN"
+        )
+        posted.clear()
+        with (
+            mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-test"}, clear=False),
+            mock.patch.object(mod, "fetch_pr_meta", return_value=("feat: test", "a" * 40)),
+            mock.patch.object(mod, "fetch_pr_diff", return_value="diff --git a/a b/a\n+ok\n"),
+            mock.patch.object(mod, "request_claude_review", return_value=valid_prose),
+            mock.patch.object(mod, "post_pr_comment", side_effect=lambda repo, pr, body: posted.update({"repo": repo, "pr": pr, "body": body})),
+        ):
+            rc = mod.main([
+                "--pr", "219",
+                "--repo", "LesserLasagna/Crust",
+                "--head-sha", "a" * 40,
+                "--trusted-root", str(REPO_ROOT),
+            ])
+        self.assertEqual(rc, 0)
+        self.assertTrue(posted["body"].startswith(f"<!-- crust-claude-fallback:v1 head={'a' * 40} status=clean -->\n"))
+
+        valid_findings = (
+            "### Standards\n- Missing doc comment.\n\n"
+            "### Spec\n- OK.\n\n"
+            "### Blocking Findings\n- foo.rs:12 panics on empty input.\n\n"
+            "Verdict: FINDINGS"
+        )
+        posted.clear()
+        with (
+            mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-test"}, clear=False),
+            mock.patch.object(mod, "fetch_pr_meta", return_value=("feat: test", "a" * 40)),
+            mock.patch.object(mod, "fetch_pr_diff", return_value="diff --git a/a b/a\n+ok\n"),
+            mock.patch.object(mod, "request_claude_review", return_value=valid_findings),
+            mock.patch.object(mod, "post_pr_comment", side_effect=lambda repo, pr, body: posted.update({"repo": repo, "pr": pr, "body": body})),
+        ):
+            rc = mod.main([
+                "--pr", "219",
+                "--repo", "LesserLasagna/Crust",
+                "--head-sha", "a" * 40,
+                "--trusted-root", str(REPO_ROOT),
+            ])
+        self.assertEqual(rc, 0)
+        self.assertTrue(posted["body"].startswith(f"<!-- crust-claude-fallback:v1 head={'a' * 40} status=findings -->\n"))
+
+        for bad_output in (
+            "LGTM",
+            "### Standards\n- OK.\n\n### Spec\n- OK.\n\n### Blocking Findings\n- real bug\n\nVerdict: CLEAN",
+        ):
+            with (
+                mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sk-ant-test"}, clear=False),
+                mock.patch.object(mod, "fetch_pr_meta", return_value=("feat: test", "a" * 40)),
+                mock.patch.object(mod, "fetch_pr_diff", return_value="diff --git a/a b/a\n+ok\n"),
+                mock.patch.object(mod, "request_claude_review", return_value=bad_output),
+                mock.patch.object(mod, "post_pr_comment") as post_mock,
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                rc = mod.main([
+                    "--pr", "219",
+                    "--repo", "LesserLasagna/Crust",
+                    "--head-sha", "a" * 40,
+                    "--trusted-root", str(REPO_ROOT),
+                ])
+            self.assertEqual(rc, 1)
+            post_mock.assert_not_called()
 
 
 if __name__ == "__main__":
