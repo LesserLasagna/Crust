@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 LEAN_SCRIPT = REPO_ROOT / "scripts" / "pr-lean-review"
 CHECK_SCRIPT = REPO_ROOT / "scripts" / "check-pr-comments"
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
-from factorylib.delivery import unaddressed_lean_review  # noqa: E402
+from factorylib.delivery import Delivery, unaddressed_lean_review  # noqa: E402
 from factorylib.forge import Forge  # noqa: E402
 from factorylib.quality import SECRETS  # noqa: E402
 
@@ -124,6 +124,7 @@ class PrLeanReviewTests(unittest.TestCase):
             trusted_comment(f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=clean -->", assoc="NONE"),
             trusted_comment(f"quoted:\n<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=clean -->", assoc="OWNER"),
             trusted_comment(f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_B} status=clean -->", assoc="OWNER"),
+            trusted_comment(f"<!-- crust-lean-review:v1 head={HEAD_A} status=clean -->", assoc="OWNER"),
         ]
         self.assertFalse(self.mod.has_review_for_comparison(untrusted_and_quoted, HEAD_A, BASE_A))
 
@@ -260,8 +261,11 @@ class PrLeanReviewTests(unittest.TestCase):
         self.assertEqual(len(stored_comments), 1)
 
         with self.mod.review_lock("LesserLasagna/Crust", 99, HEAD_A, BASE_A):
-            with self.assertRaises(RuntimeError):
-                with self.mod.review_lock("lesserlasagna/crust", 99, HEAD_A, BASE_A, wait_seconds=0.05):
+            with (
+                mock.patch.object(self.mod, "LOCK_WAIT_SECONDS", 0.05),
+                self.assertRaises(RuntimeError),
+            ):
+                with self.mod.review_lock("lesserlasagna/crust", 99, HEAD_A, BASE_A):
                     pass
 
     def test_justfile_preserves_hash_prefixed_pr_numbers(self):
@@ -373,14 +377,93 @@ class CheckPrCommentsTests(unittest.TestCase):
             )["ok"]
         )
 
-    def test_checker_fails_closed_when_head_moves_during_check(self):
-        before = ({"state": "OPEN", "headRefOid": HEAD_A, "reviewDecision": None}, [])
-        after = ({"state": "OPEN", "headRefOid": HEAD_B, "reviewDecision": None}, [])
+    def test_checker_fails_closed_when_head_or_base_moves_during_check(self):
+        before = ({"state": "OPEN", "headRefOid": HEAD_A, "baseRefOid": BASE_A, "reviewDecision": None}, [])
+        after_head = ({"state": "OPEN", "headRefOid": HEAD_B, "baseRefOid": BASE_A, "reviewDecision": None}, [])
+        after_base = ({"state": "OPEN", "headRefOid": HEAD_A, "baseRefOid": BASE_B, "reviewDecision": None}, [])
         with (
-            mock.patch.object(self.mod, "fetch_pr_threads", side_effect=[before, after]),
+            mock.patch.object(self.mod, "fetch_pr_threads", side_effect=[before, after_head]),
             mock.patch.object(Forge, "fetch_issue_comments", return_value=[]),
         ):
             self.assertEqual(self.mod.main(["42"]), 2)
+        with (
+            mock.patch.object(self.mod, "fetch_pr_threads", side_effect=[before, after_base]),
+            mock.patch.object(Forge, "fetch_issue_comments", return_value=[]),
+        ):
+            self.assertEqual(self.mod.main(["42"]), 2)
+
+    def test_checker_uses_final_read_threads_and_review_decision(self):
+        before = ({"state": "OPEN", "headRefOid": HEAD_A, "baseRefOid": BASE_A, "reviewDecision": None}, [])
+        late_thread = [
+            {
+                "id": "t2",
+                "isResolved": False,
+                "isOutdated": False,
+                "path": "a.rs",
+                "line": 2,
+                "comments": {"nodes": [{"author": {"login": "rev"}, "url": "https://x/t2", "body": "fix this"}]},
+            }
+        ]
+        after_thread = ({"state": "OPEN", "headRefOid": HEAD_A, "baseRefOid": BASE_A, "reviewDecision": None}, late_thread)
+        after_decision = (
+            {"state": "OPEN", "headRefOid": HEAD_A, "baseRefOid": BASE_A, "reviewDecision": "CHANGES_REQUESTED"},
+            [],
+        )
+        with (
+            mock.patch.object(self.mod, "fetch_pr_threads", side_effect=[before, after_thread]),
+            mock.patch.object(Forge, "fetch_issue_comments", return_value=[]),
+            mock.patch("sys.stderr", io.StringIO()),
+        ):
+            self.assertEqual(self.mod.main(["42"]), 1)
+        with (
+            mock.patch.object(self.mod, "fetch_pr_threads", side_effect=[before, after_decision]),
+            mock.patch.object(Forge, "fetch_issue_comments", return_value=[]),
+            mock.patch("sys.stderr", io.StringIO()),
+        ):
+            self.assertEqual(self.mod.main(["42"]), 1)
+
+    def test_base_sha_scoping_and_legacy_baseless_markers(self):
+        other_base_clean = [
+            trusted_comment(f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=findings -->", url="https://x/1"),
+            trusted_comment(f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_B} status=clean -->", url="https://x/2"),
+        ]
+        res = self.mod.evaluate_pr_comments(
+            pr_number=42,
+            head_sha=HEAD_A,
+            base_sha=BASE_A,
+            review_decision=None,
+            threads=[],
+            issue_comments=other_base_clean,
+        )
+        self.assertFalse(res["ok"])
+        self.assertEqual([i["kind"] for i in res["unaddressed_comments"]], ["lean_review_findings"])
+
+        legacy_findings = [
+            trusted_comment(f"<!-- crust-lean-review:v1 head={HEAD_A} status=findings -->", url="https://x/legacy"),
+        ]
+        res_legacy_findings = self.mod.evaluate_pr_comments(
+            pr_number=42,
+            head_sha=HEAD_A,
+            base_sha=BASE_A,
+            review_decision=None,
+            threads=[],
+            issue_comments=legacy_findings,
+        )
+        self.assertFalse(res_legacy_findings["ok"])
+
+        legacy_clean_cannot_clear = [
+            trusted_comment(f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=findings -->", url="https://x/1"),
+            trusted_comment(f"<!-- crust-lean-review:v1 head={HEAD_A} status=clean -->", url="https://x/2"),
+        ]
+        res_legacy_clean = self.mod.evaluate_pr_comments(
+            pr_number=42,
+            head_sha=HEAD_A,
+            base_sha=BASE_A,
+            review_decision=None,
+            threads=[],
+            issue_comments=legacy_clean_cannot_clear,
+        )
+        self.assertFalse(res_legacy_clean["ok"])
 
     def test_thread_validation_uses_shared_fail_closed_contract(self):
         bad_payloads = [
@@ -423,6 +506,79 @@ class DeliveryLeanReviewGuardTests(unittest.TestCase):
                 HEAD_A,
             )
         )
+        self.assertTrue(
+            unaddressed_lean_review(
+                [
+                    trusted_comment(f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=findings -->"),
+                    trusted_comment(f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_B} status=clean -->"),
+                ],
+                HEAD_A,
+                BASE_A,
+            )
+        )
+
+    def test_delivery_merge_does_not_persist_verified_on_late_lean_review_blocker(self):
+        saves: list[dict[str, object]] = []
+        publishes = 0
+
+        class FakeQuality:
+            def handoff(self):
+                pass
+
+        class FakeForge:
+            repository = "LesserLasagna/Crust"
+
+            def read(self, *args):
+                return {
+                    "headRefOid": HEAD_A,
+                    "baseRefName": "main",
+                    "baseRefOid": BASE_A,
+                    "isDraft": False,
+                    "state": "OPEN",
+                    "closingIssuesReferences": [],
+                    "reviewDecision": None,
+                    "mergeStateStatus": "CLEAN",
+                }
+
+            def fetch_issue_comments(self, _pr_number):
+                return [
+                    trusted_comment(f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=findings -->"),
+                ]
+
+        class FakeController:
+            def __init__(self):
+                self.state: dict[str, object] = {"work_item": "WI-999", "slug": "test", "head": HEAD_A}
+                self.repository = "LesserLasagna/Crust"
+                self.forge = FakeForge()
+
+            def git(self, *args):
+                if args == ("rev-parse", "origin/main"):
+                    return BASE_A
+                raise AssertionError(f"unexpected git call: {args}")
+
+            def quality(self):
+                return FakeQuality()
+
+            def save(self):
+                saves.append(dict(self.state))
+
+            def publish(self):
+                nonlocal publishes
+                publishes += 1
+
+        ctrl = FakeController()
+        delivery = Delivery(ctrl, {"number": 239})
+        with (
+            mock.patch.object(delivery, "refresh", return_value=False),
+            mock.patch.object(delivery, "wait", return_value=(BASE_A, False)),
+            mock.patch.object(delivery, "atomic_merge") as atomic_mock,
+        ):
+            with self.assertRaisesRegex(ValueError, "unaddressed Claude lean-review findings"):
+                delivery.merge("feat/test", {"number": 257, "state": "OPEN"}, "impl_pr", "implementation")
+        self.assertNotIn("verified", ctrl.state)
+        self.assertEqual(publishes, 1)  # only the initial PR identity publish before the loop
+        self.assertTrue(all("verified" not in snapshot for snapshot in saves))
+        atomic_mock.assert_not_called()
 
 
 class SharedForgeHelpersTests(unittest.TestCase):
@@ -438,6 +594,15 @@ class SharedForgeHelpersTests(unittest.TestCase):
         forge_err = Forge("LesserLasagna/Crust", execute=lambda _cmd, timeout=60: (1, ""))
         with self.assertRaises(ValueError):
             forge_err.fetch_pr_diff_raw(42)
+
+        default_forge = Forge("LesserLasagna/Crust")
+        fake_proc = subprocess.CompletedProcess([], 0, SAMPLE_DIFF, "HTTP/2 200 diagnostic stderr\n")
+        with mock.patch("factorylib.forge.subprocess.run", return_value=fake_proc) as run_mock:
+            self.assertEqual(default_forge.fetch_pr_diff_raw(42), SAMPLE_DIFF)
+        self.assertEqual(run_mock.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        self.assertTrue(run_mock.call_args.kwargs["capture_output"])
+        self.assertTrue(run_mock.call_args.kwargs["text"])
+        self.assertEqual(run_mock.call_args.kwargs["timeout"], 60)
 
 
 if __name__ == "__main__":

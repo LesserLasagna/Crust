@@ -76,22 +76,20 @@ def parse_addressed_marker(comment: dict[str, object]) -> str | None:
     return match.group(1)
 
 
-def is_unaddressed(finding_idx: int | None, addressed_idx: int | None) -> bool:
-    """Return True when a finding index is present and no later addressed marker clears it."""
-    if finding_idx is None:
-        return False
+def is_unaddressed(finding_idx: int, addressed_idx: int | None) -> bool:
+    """Return True when no later addressed marker clears the finding at finding_idx."""
     return addressed_idx is None or addressed_idx <= finding_idx
 
 
 def latest_lean_and_addressed(
-    comments: list[dict[str, object]], head_sha: str
+    comments: list[dict[str, object]], head_sha: str, base_sha: str | None = None
 ) -> tuple[tuple[int, str, str] | None, int | None]:
-    """Return ((idx, status, url) for latest trusted lean-review, latest trusted addressed idx)."""
+    """Return ((idx, status, url) for latest matching trusted lean-review, latest trusted addressed idx)."""
     latest_lean: tuple[int, str, str] | None = None
     latest_addressed: int | None = None
     for idx, comment in enumerate(comments):
         lean = parse_lean_marker(comment)
-        if lean and lean[0] == head_sha:
+        if lean and lean[0] == head_sha and (base_sha is None or lean[1] == base_sha or (lean[1] is None and lean[2] == "findings")):
             latest_lean = (idx, lean[2], str(comment.get("html_url") or ""))
         addressed = parse_addressed_marker(comment)
         if addressed == head_sha:
@@ -99,9 +97,11 @@ def latest_lean_and_addressed(
     return latest_lean, latest_addressed
 
 
-def unaddressed_lean_review(comments: list[dict[str, object]], head_sha: str) -> bool:
-    """Return True when the latest trusted current-head lean-review has unaddressed findings."""
-    latest_lean, latest_addressed = latest_lean_and_addressed(comments, head_sha)
+def unaddressed_lean_review(
+    comments: list[dict[str, object]], head_sha: str, base_sha: str | None = None
+) -> bool:
+    """Return True when the latest trusted matching lean-review has unaddressed findings."""
+    latest_lean, latest_addressed = latest_lean_and_addressed(comments, head_sha, base_sha)
     if latest_lean is None or latest_lean[1] != "findings":
         return False
     return is_unaddressed(latest_lean[0], latest_addressed)

@@ -34,6 +34,7 @@ query($owner: String!, $repo: String!, $number: Int!) {
     pullRequest(number: $number) {
       state
       headRefOid
+      baseRefOid
       reviewDecision
       reviewThreads(first: 100) {
         pageInfo { hasNextPage }
@@ -80,6 +81,7 @@ def evaluate_pr_comments(
     *,
     pr_number: int,
     head_sha: str,
+    base_sha: str | None = None,
     review_decision: str | None,
     threads: list[dict[str, object]],
     issue_comments: list[dict[str, object]],
@@ -106,7 +108,7 @@ def evaluate_pr_comments(
             }
         )
 
-    latest_lean, latest_addressed_idx = latest_lean_and_addressed(issue_comments, head_sha)
+    latest_lean, latest_addressed_idx = latest_lean_and_addressed(issue_comments, head_sha, base_sha)
     latest_lean_status = latest_lean[1] if latest_lean is not None else None
     fallback_findings: list[tuple[int, str]] = []
 
@@ -237,24 +239,32 @@ def main(argv: list[str]) -> int:
     gh_bin = os.environ.get("FACTORY_GH_BIN", "gh")
     forge = Forge(full_repo)
     try:
-        pr_data, threads = fetch_pr_threads(gh_bin, owner, name, pr_number)
+        pr_data, _threads = fetch_pr_threads(gh_bin, owner, name, pr_number)
         if pr_data.get("state") != "OPEN":
             raise ValueError(f"PR #{pr_number} is not OPEN (state={pr_data.get('state')})")
         head_sha = str(pr_data.get("headRefOid") or "").strip()
+        base_sha = str(pr_data.get("baseRefOid") or "").strip()
         if not re.fullmatch(r"[a-f0-9]{40}", head_sha):
             raise ValueError(f"invalid PR head SHA: {head_sha}")
+        if not re.fullmatch(r"[a-f0-9]{40}", base_sha):
+            raise ValueError(f"invalid PR base SHA: {base_sha}")
         if args.head_sha and head_sha != args.head_sha:
             raise ValueError(f"PR head {head_sha} does not match expected {args.head_sha}")
         issue_comments = forge.fetch_issue_comments(pr_number)
-        after_data, _ = fetch_pr_threads(gh_bin, owner, name, pr_number)
+        after_data, after_threads = fetch_pr_threads(gh_bin, owner, name, pr_number)
         after_head = str(after_data.get("headRefOid") or "").strip()
-        if after_data.get("state") != "OPEN" or after_head != head_sha:
-            raise ValueError(f"PR #{pr_number} changed during check ({head_sha[:7]} -> {after_head[:7]}); retry")
+        after_base = str(after_data.get("baseRefOid") or "").strip()
+        if after_data.get("state") != "OPEN" or after_head != head_sha or after_base != base_sha:
+            raise ValueError(
+                f"PR #{pr_number} changed during check "
+                f"({base_sha[:7]}...{head_sha[:7]} -> {after_base[:7]}...{after_head[:7]}); retry"
+            )
         result = evaluate_pr_comments(
             pr_number=pr_number,
             head_sha=head_sha,
-            review_decision=pr_data.get("reviewDecision"),  # type: ignore[arg-type]
-            threads=threads,
+            base_sha=base_sha,
+            review_decision=after_data.get("reviewDecision"),  # type: ignore[arg-type]
+            threads=after_threads,
             issue_comments=issue_comments,
             require_lean_review=args.require_lean_review,
         )

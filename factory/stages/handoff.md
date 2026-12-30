@@ -22,7 +22,7 @@ Finish one work item end-to-end before starting another (`board.maxInFlight: 1`)
    when the PR is in `In Review` and the local `claude` CLI is available, run
    read-only Claude Opus `/claude-toolkit:lean-review` via
    `scripts/pr-lean-review <pr>` (`just lean-review <pr>`) to post marked review
-   comments on the PR (`<!-- crust-lean-review:v1 head=<sha> status=<clean|findings> -->`).
+   comments on the PR (`<!-- crust-lean-review:v1 head=<sha> base=<base> status=<clean|findings> -->`).
    Require current-head CI and a completed trusted code/security review on the
    final PR head with executed preflight and review steps. If Droid skips or
    fails on usage quota, turn budget, or availability, follow the mandatory

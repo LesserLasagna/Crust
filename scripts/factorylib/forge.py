@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import re
+import subprocess
 
 from .process import run
 
@@ -45,20 +46,23 @@ class Forge:
         return data
 
     def fetch_pr_diff_raw(self, pr_number):
-        """Fetch raw unified PR diff from GitHub API without interpreting its contents."""
-        code, output = self.execute(
-            [
-                self.binary,
-                "api",
-                f"repos/{self.repository}/pulls/{pr_number}",
-                "-H",
-                "Accept: application/vnd.github.v3.diff",
-            ],
-            timeout=60,
-        )
-        if code:
+        """Fetch raw unified PR diff stdout from GitHub API without mixing stderr diagnostics."""
+        cmd = [
+            self.binary,
+            "api",
+            f"repos/{self.repository}/pulls/{pr_number}",
+            "-H",
+            "Accept: application/vnd.github.v3.diff",
+        ]
+        if self.execute is not run:
+            code, output = self.execute(cmd, timeout=60)
+            if code:
+                raise ValueError("forge PR diff read failed; verify effective token access")
+            return output
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        if proc.returncode:
             raise ValueError("forge PR diff read failed; verify effective token access")
-        return output
+        return proc.stdout
 
     def read_paginated(self, path):
         """Enumerate a list endpoint within strict internal page bounds; fail closed if truncated."""

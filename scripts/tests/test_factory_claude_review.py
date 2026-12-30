@@ -42,6 +42,8 @@ class ClaudeReviewTests(unittest.TestCase):
             )
             self.assertIn("No unwrap.", prompt)
             self.assertIn("### Requirement: Fallback", prompt)
+            self.assertIn("### Blocking Findings", prompt)
+            self.assertIn("None.", prompt)
 
             oversized = "+" * (mod.MAX_DIFF_CHARS + 1)
             with self.assertRaises(ValueError):

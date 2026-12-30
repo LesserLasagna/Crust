@@ -407,7 +407,7 @@ class Delivery:
             raise ValueError(f"PR is not mergeable under branch protection ({merge_state}); "
                              "cannot bypass protection")
         comments = c.forge.fetch_issue_comments(pr["number"])
-        if unaddressed_lean_review(comments, head):
+        if unaddressed_lean_review(comments, head, base_oid):
             raise ValueError("unaddressed Claude lean-review findings on current head; fix or answer before merging")
         try:
             run_id = completed_review(c.forge, comments, head, pr["number"], "main", base_oid)
@@ -565,13 +565,13 @@ class Delivery:
                 raise ValueError("PR target or state changed before merge; revalidate before resuming")
             if current.get("mergeStateStatus") not in ("CLEAN", "HAS_HOOKS"):
                 raise ValueError("PR mergeability changed before merge; revalidate before resuming")
+            final_comments = c.forge.fetch_issue_comments(pr["number"])
+            if unaddressed_lean_review(final_comments, c.state["head"], verified_base):
+                raise ValueError("unaddressed Claude lean-review findings on current head; fix or answer before merging")
             c.state.setdefault("verified", {})[kind] = {
                 "pr": pr["number"], "head": c.state["head"], "base": verified_base}
             c.save()
             c.publish()
-            final_comments = c.forge.fetch_issue_comments(pr["number"])
-            if unaddressed_lean_review(final_comments, c.state["head"]):
-                raise ValueError("unaddressed Claude lean-review findings on current head; fix or answer before merging")
             merged = self.atomic_merge(branch, pr, verified_base)
             if merged is None:
                 stale_base = verified_base

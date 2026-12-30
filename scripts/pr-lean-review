@@ -129,16 +129,16 @@ def fetch_pr_diff(forge: Forge, pr_number: int) -> str:
 def has_review_for_comparison(comments: list[dict[str, object]], head_sha: str, base_sha: str) -> bool:
     for comment in comments:
         parsed = parse_lean_marker(comment)
-        if parsed and parsed[0] == head_sha and (parsed[1] is None or parsed[1] == base_sha):
+        if parsed and parsed[0] == head_sha and parsed[1] == base_sha:
             return True
     return False
 
 
 @contextmanager
-def review_lock(repo: str, pr_number: int, head_sha: str, base_sha: str, *, wait_seconds: float = LOCK_WAIT_SECONDS):
+def review_lock(repo: str, pr_number: int, head_sha: str, base_sha: str):
     digest = hashlib.sha256(f"{repo.lower()}#{pr_number}#{base_sha}#{head_sha}".encode()).hexdigest()[:24]
     lock_path = Path(tempfile.gettempdir()) / f"crust-lean-review-{digest}.lock"
-    deadline = time.monotonic() + wait_seconds
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
     with lock_path.open("a+", encoding="utf-8") as handle:
         while True:
             try:
