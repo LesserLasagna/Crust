@@ -68,6 +68,9 @@ x-offline-cargo-entrypoint: &offline-cargo-entrypoint
       done
       ln -sfn /cache/target/.cargo-src /tmp/cargo-home/registry/src
       ln -sfn /cache/target/.cargo-git-checkouts /tmp/cargo-home/git/checkouts
+      touch /cache/target/.package-cache /cache/target/.package-cache-mutate
+      ln -sfn /cache/target/.package-cache /tmp/cargo-home/.package-cache
+      ln -sfn /cache/target/.package-cache-mutate /tmp/cargo-home/.package-cache-mutate
       export CARGO_HOME=/tmp/cargo-home
       exec "$$@"
     - _
@@ -112,6 +115,9 @@ services:
         ln -sfn /cache/cargo/registry/cache /tmp/cargo-home/registry/cache
         ln -sfn /cache/cargo/registry/index /tmp/cargo-home/registry/index
         ln -sfn /cache/cargo/git/db /tmp/cargo-home/git/db
+        touch /cache/cargo/.package-cache /cache/cargo/.package-cache-mutate
+        ln -sfn /cache/cargo/.package-cache /tmp/cargo-home/.package-cache
+        ln -sfn /cache/cargo/.package-cache-mutate /tmp/cargo-home/.package-cache-mutate
         export CARGO_HOME=/tmp/cargo-home
         exec "$$@"
       - _

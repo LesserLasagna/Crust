@@ -88,7 +88,7 @@ fi
 
 if [ -n "${RDC_CARGO_BUILD_JOBS:-}" ]; then
   case "$RDC_CARGO_BUILD_JOBS" in
-    *[!0-9]* | 0)
+    *[!0-9]* | 0*)
       printf 'gate: RDC_CARGO_BUILD_JOBS must be a positive integer, not %s\n' "$RDC_CARGO_BUILD_JOBS" >&2
       exit 2
       ;;
@@ -476,7 +476,7 @@ clean_cov_objects() {
             ;;
         esac
       done < <(find "$deps_dir" -maxdepth 1 -type f -print0)
-    done < <(find "$cov_phys" -mindepth 2 -maxdepth 3 -type d -name deps -print0)
+    done < <(find "$cov_phys" -name '.cargo-*' -prune -o -mindepth 2 -maxdepth 3 -type d -name deps -print0)
   done
 }
 

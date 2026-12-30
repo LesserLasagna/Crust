@@ -639,3 +639,37 @@ status=0
 grep -q 'cannot validate -p package selection' "$tmp/preflight-no-jq.log" \
   || fail 'preflight.sh did not explain why -p could not be validated'
 printf 'PASS: scripts/preflight.sh fails loudly when -p cannot be validated without jq\n'
+
+# scripts/gate rejects leading-zero/zero RDC_CARGO_BUILD_JOBS values.
+status=0
+RDC_CARGO_BUILD_JOBS=00 run_gate check >"$tmp/bad-jobs.log" 2>&1 || status=$?
+[ "$status" -eq 2 ] || fail "RDC_CARGO_BUILD_JOBS=00 was not rejected (exit $status)"
+printf 'PASS: scripts/gate rejects RDC_CARGO_BUILD_JOBS=00\n'
+
+# scripts/gate flock re-exec preserves check -p xtask via orig_args.
+: >"$tmp/flock-args"
+: >"$tmp/cargo-args"
+env -u GATE_LOCKED PATH="$tmp/bin:$PATH" timeout 30 "$tmp/tree/scripts/gate" check -p xtask \
+  >"$tmp/reexec-pkg.log" 2>&1 || fail 'flock re-exec check -p xtask failed'
+grep -q 'scripts/gate check -p xtask' "$tmp/flock-args" \
+  || fail 'flock re-exec did not preserve check -p xtask'
+grep -q '^clippy -p xtask ' "$tmp/cargo-args" \
+  || fail 'flock re-exec check -p xtask did not scope clippy to xtask'
+! grep -q '^clippy --workspace ' "$tmp/cargo-args" \
+  || fail 'flock re-exec check -p xtask fell back to workspace clippy'
+printf 'PASS: scripts/gate flock re-exec preserves check -p xtask\n'
+
+# .devcontainer/compose.yaml isolates cargo-home read-only and shares Cargo package-cache locks.
+ro_mounts=$(grep -c 'cargo-home:/cache/cargo:ro' "$top/.devcontainer/compose.yaml")
+[ "$ro_mounts" -eq 2 ] || fail "expected 2 read-only cargo-home mounts in compose.yaml, found $ro_mounts"
+grep -q 'export CARGO_HOME=/tmp/cargo-home' "$top/.devcontainer/compose.yaml" \
+  || fail 'compose.yaml missing ephemeral CARGO_HOME=/tmp/cargo-home'
+grep -q 'ln -sfn /cache/target/.package-cache /tmp/cargo-home/.package-cache' "$top/.devcontainer/compose.yaml" \
+  || fail 'compose.yaml offline entrypoint missing shared target .package-cache lock symlink'
+grep -q 'ln -sfn /cache/target/.package-cache-mutate /tmp/cargo-home/.package-cache-mutate' "$top/.devcontainer/compose.yaml" \
+  || fail 'compose.yaml offline entrypoint missing shared target .package-cache-mutate lock symlink'
+grep -q 'ln -sfn /cache/cargo/.package-cache /tmp/cargo-home/.package-cache' "$top/.devcontainer/compose.yaml" \
+  || fail 'compose.yaml fetch entrypoint missing shared cargo .package-cache lock symlink'
+grep -q 'ln -sfn /cache/cargo/.package-cache-mutate /tmp/cargo-home/.package-cache-mutate' "$top/.devcontainer/compose.yaml" \
+  || fail 'compose.yaml fetch entrypoint missing shared cargo .package-cache-mutate lock symlink'
+printf 'PASS: compose.yaml isolates cargo-home read-only and shares Cargo package-cache locks\n'
