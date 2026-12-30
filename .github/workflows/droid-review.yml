@@ -155,7 +155,7 @@ jobs:
           if [ -x .reports/review-base/scripts/claude-review ]; then
             script=".reports/review-base/scripts/claude-review"
           else
-            expected="43bdeddae84143303036b8e7aa1a4f063a5c5fadb92dfdba25fd58e005280840"
+            expected="186a6cc394e13c5a8d695d14338e8eea2fdb381d493b296b56d829f7a3b831c5"
             actual="$(sha256sum scripts/claude-review | awk '{print $1}')"
             if [ "$actual" != "$expected" ]; then
               echo "::error::Refusing unverified PR-controlled claude-review during bootstrap"
