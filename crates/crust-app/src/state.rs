@@ -653,12 +653,13 @@ impl PaintAppState {
 
     /// Sets the viewport zoom, resetting non-finite values to `DEFAULT_ZOOM`
     /// and clamping finite values to `[MIN_ZOOM, MAX_ZOOM]`.
-    pub(crate) const fn set_zoom(&mut self, zoom: f32) {
+    pub(crate) fn set_zoom(&mut self, zoom: f32) {
         if zoom.is_finite() {
             self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         } else {
             self.zoom = DEFAULT_ZOOM;
         }
+        self.refresh_pixel_grid_notice();
     }
 
     /// Steps zoom in to the next preset in [`ZOOM_PRESETS`].
@@ -683,8 +684,8 @@ impl PaintAppState {
     }
 
     /// Resets zoom to `100%` ([`DEFAULT_ZOOM`]).
-    pub(crate) const fn reset_zoom(&mut self) {
-        self.zoom = DEFAULT_ZOOM;
+    pub(crate) fn reset_zoom(&mut self) {
+        self.set_zoom(DEFAULT_ZOOM);
     }
 
     /// Maps a viewport-local logical offset `(rel_x, rel_y)` into canvas coordinates.

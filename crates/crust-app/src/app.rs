@@ -872,15 +872,17 @@ impl PaintApp {
             ui.separator();
             let (grid_label, grid_hint) =
                 menu_parts(OmniCommand::Shortcut(ShortcutCommand::TogglePixelGrid));
-            if chrome::menu_item_with_hint(
+            let mut grid_resp = chrome::menu_item_with_hint(
                 ui,
                 grid_label,
                 &grid_hint,
                 true,
                 Some(self.state.show_pixel_grid),
-            )
-            .clicked()
-            {
+            );
+            if self.state.show_pixel_grid && !self.state.pixel_grid_visible() {
+                grid_resp = grid_resp.on_hover_text(self.state.pixel_grid_menu_tooltip());
+            }
+            if grid_resp.clicked() {
                 self.state.toggle_pixel_grid();
                 ui.close();
             }

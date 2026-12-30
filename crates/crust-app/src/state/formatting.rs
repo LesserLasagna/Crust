@@ -48,6 +48,45 @@ impl PaintAppState {
         format!("{:.0}%", (self.zoom * 100.0).round())
     }
 
+    /// Formats the configured minimum pixel-grid zoom as the smallest whole percentage
+    /// whose stored `f32` zoom factor meets or exceeds `pixel_grid_min_zoom`.
+    #[must_use]
+    pub(crate) fn pixel_grid_min_zoom_percent(&self) -> String {
+        let threshold = self.preferences.pixel_grid_min_zoom;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "pixel-grid zoom bounds are positive finite preferences"
+        )]
+        let min_pct = (crate::preferences::MIN_PIXEL_GRID_ZOOM * 100.0).floor() as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "pixel-grid zoom bounds are positive finite preferences"
+        )]
+        let max_pct = (crate::preferences::MAX_PIXEL_GRID_ZOOM * 100.0).ceil() as u32;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "pixel grid percentages are bounded by MAX_PIXEL_GRID_ZOOM"
+        )]
+        let pct = (min_pct..=max_pct)
+            .find(|&p| (p as f32 / 100.0) >= threshold)
+            .unwrap_or(max_pct);
+        format!("{pct}%")
+    }
+
+    /// Formats the hover tooltip for `View -> Pixel Grid` when enabled below threshold.
+    #[must_use]
+    pub(crate) fn pixel_grid_menu_tooltip(&self) -> String {
+        let min_pct = self.pixel_grid_min_zoom_percent();
+        let current = self.zoom_percent_label();
+        if current == min_pct {
+            format!("Visible at {min_pct}+ zoom (currently below {min_pct})")
+        } else {
+            format!("Visible at {min_pct}+ zoom (currently {current})")
+        }
+    }
+
     /// Formats the bottom status-bar summary string.
     #[must_use]
     pub(crate) fn status_bar_summary(&self) -> String {

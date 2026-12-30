@@ -7,16 +7,53 @@ use super::PaintAppState;
 pub(super) const PIXEL_GRID_MIN_ZOOM: f32 = crate::preferences::DEFAULT_PIXEL_GRID_ZOOM;
 
 impl PaintAppState {
+    /// Returns `true` when `status_message` is the active below-threshold pixel-grid notice.
+    #[must_use]
+    pub(crate) fn is_pixel_grid_zoom_notice(&self) -> bool {
+        self.status_message.starts_with("Pixel grid on (zoom to ")
+    }
+
+    /// Returns the compact status-bar fallback showing the required zoom cutoff when narrow.
+    #[must_use]
+    pub(crate) fn compact_pixel_grid_notice(&self) -> String {
+        format!("Grid: {}+", self.pixel_grid_min_zoom_percent())
+    }
+
+    fn active_pixel_grid_status(&self) -> String {
+        if self.pixel_grid_visible() {
+            "Pixel grid on".to_owned()
+        } else {
+            format!(
+                "Pixel grid on (zoom to {}+ to show)",
+                self.pixel_grid_min_zoom_percent()
+            )
+        }
+    }
+
+    fn set_pixel_grid_status(&mut self) {
+        if self.show_pixel_grid {
+            self.status_message = self.active_pixel_grid_status();
+        } else {
+            "Pixel grid off".clone_into(&mut self.status_message);
+        }
+    }
+
+    /// Refreshes an active pixel-grid status message after zoom or threshold changes,
+    /// leaving unrelated status messages untouched.
+    pub(crate) fn refresh_pixel_grid_notice(&mut self) {
+        if self.status_message != "Pixel grid on" && !self.is_pixel_grid_zoom_notice() {
+            return;
+        }
+        self.set_pixel_grid_status();
+    }
+
     /// Flips the pixel grid overlay and reports the new state in the status bar.
-    /// The canvas, history, and any open preview are left untouched.
+    /// When enabled below the configured minimum zoom threshold, names the zoom
+    /// needed before lines appear. The canvas, history, and any open preview are
+    /// left untouched.
     pub(crate) fn toggle_pixel_grid(&mut self) {
         self.show_pixel_grid = !self.show_pixel_grid;
-        let label = if self.show_pixel_grid {
-            "Pixel grid on"
-        } else {
-            "Pixel grid off"
-        };
-        label.clone_into(&mut self.status_message);
+        self.set_pixel_grid_status();
     }
 
     /// Returns `true` when the pixel grid is enabled and zoom meets or exceeds
