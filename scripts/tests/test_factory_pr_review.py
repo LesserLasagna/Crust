@@ -21,6 +21,7 @@ CHECK_SCRIPT = REPO_ROOT / "scripts" / "check-pr-comments"
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 from factorylib.delivery import Delivery, unaddressed_lean_review  # noqa: E402
 from factorylib.forge import Forge  # noqa: E402
+from factorylib.process import LIMIT  # noqa: E402
 from factorylib.quality import SECRETS  # noqa: E402
 
 
@@ -291,6 +292,7 @@ class CheckPrCommentsTests(unittest.TestCase):
         res = self.mod.evaluate_pr_comments(
             pr_number=42,
             head_sha=HEAD_A,
+            base_sha=BASE_A,
             review_decision="APPROVED",
             threads=threads,
             issue_comments=comments,
@@ -309,6 +311,7 @@ class CheckPrCommentsTests(unittest.TestCase):
         res = self.mod.evaluate_pr_comments(
             pr_number=42,
             head_sha=HEAD_A,
+            base_sha=BASE_A,
             review_decision=None,
             threads=[],
             issue_comments=comments,
@@ -331,6 +334,7 @@ class CheckPrCommentsTests(unittest.TestCase):
             self.mod.evaluate_pr_comments(
                 pr_number=42,
                 head_sha=HEAD_A,
+                base_sha=BASE_A,
                 review_decision=None,
                 threads=[],
                 issue_comments=stale_metadata_matching_prose,
@@ -351,6 +355,7 @@ class CheckPrCommentsTests(unittest.TestCase):
             self.mod.evaluate_pr_comments(
                 pr_number=42,
                 head_sha=HEAD_A,
+                base_sha=BASE_A,
                 review_decision=None,
                 threads=[],
                 issue_comments=missing_heading,
@@ -367,15 +372,157 @@ class CheckPrCommentsTests(unittest.TestCase):
                 url="https://x/empty",
             )
         ]
-        self.assertTrue(
+        self.assertFalse(
             self.mod.evaluate_pr_comments(
                 pr_number=42,
                 head_sha=HEAD_A,
+                base_sha=BASE_A,
                 review_decision=None,
                 threads=[],
                 issue_comments=empty_adjacent,
             )["ok"]
         )
+
+        explanatory_clean = [
+            trusted_comment(
+                f"## Claude Automated Review (Fallback)\n\n"
+                f"- **Head commit**: `{HEAD_A}`\n\n"
+                f"### Blocking Findings\nNone. No blocking findings were identified.\n\n"
+                f"Verdict: CLEAN\n",
+                login="github-actions[bot]",
+                assoc="NONE",
+                url="https://x/clean-prose",
+            )
+        ]
+        self.assertTrue(
+            self.mod.evaluate_pr_comments(
+                pr_number=42,
+                head_sha=HEAD_A,
+                base_sha=BASE_A,
+                review_decision=None,
+                threads=[],
+                issue_comments=explanatory_clean,
+            )["ok"]
+        )
+
+        marked_clean = [
+            trusted_comment(
+                f"<!-- crust-claude-fallback:v1 head={HEAD_A} status=clean -->\n"
+                f"## Claude Automated Review (Fallback)\n\n"
+                f"- **Head commit**: `{HEAD_A}`\n\n"
+                f"### Blocking Findings\nNone. No blocking findings were identified.\n\n"
+                f"Verdict: CLEAN\n",
+                login="github-actions[bot]",
+                assoc="NONE",
+                url="https://x/marked-clean",
+            )
+        ]
+        self.assertTrue(
+            self.mod.evaluate_pr_comments(
+                pr_number=42,
+                head_sha=HEAD_A,
+                base_sha=BASE_A,
+                review_decision=None,
+                threads=[],
+                issue_comments=marked_clean,
+            )["ok"]
+        )
+
+        contradictory_clean = [
+            trusted_comment(
+                f"## Claude Automated Review (Fallback)\n\n"
+                f"- **Head commit**: `{HEAD_A}`\n\n"
+                f"### Blocking Findings\nNone, except foo.rs:12 panics.\n\n"
+                f"Verdict: CLEAN\n",
+                login="github-actions[bot]",
+                assoc="NONE",
+                url="https://x/contrast",
+            )
+        ]
+        self.assertFalse(
+            self.mod.evaluate_pr_comments(
+                pr_number=42,
+                head_sha=HEAD_A,
+                base_sha=BASE_A,
+                review_decision=None,
+                threads=[],
+                issue_comments=contradictory_clean,
+            )["ok"]
+        )
+
+        marked_findings = [
+            trusted_comment(
+                f"<!-- crust-claude-fallback:v1 head={HEAD_A} status=findings -->\n"
+                f"## Claude Automated Review (Fallback)\n\n"
+                f"- **Head commit**: `{HEAD_A}`\n\n"
+                f"### Blocking Findings\nNone.\n\n"
+                f"Verdict: CLEAN\n",
+                login="github-actions[bot]",
+                assoc="NONE",
+                url="https://x/marked-findings",
+            )
+        ]
+        self.assertFalse(
+            self.mod.evaluate_pr_comments(
+                pr_number=42,
+                head_sha=HEAD_A,
+                base_sha=BASE_A,
+                review_decision=None,
+                threads=[],
+                issue_comments=marked_findings,
+            )["ok"]
+        )
+
+        verdict_findings = [
+            trusted_comment(
+                f"## Claude Automated Review (Fallback)\n\n"
+                f"- **Head commit**: `{HEAD_A}`\n\n"
+                f"### Blocking Findings\nNone.\n\n"
+                f"Verdict: FINDINGS\n",
+                login="github-actions[bot]",
+                assoc="NONE",
+                url="https://x/verdict-findings",
+            )
+        ]
+        self.assertFalse(
+            self.mod.evaluate_pr_comments(
+                pr_number=42,
+                head_sha=HEAD_A,
+                base_sha=BASE_A,
+                review_decision=None,
+                threads=[],
+                issue_comments=verdict_findings,
+            )["ok"]
+        )
+
+    def test_addressed_legacy_findings_do_not_satisfy_required_comparison_review(self):
+        addressed_legacy = [
+            trusted_comment(f"<!-- crust-lean-review:v1 head={HEAD_A} status=findings -->", url="https://x/legacy"),
+            trusted_comment(f"<!-- crust-review-addressed:v1 head={HEAD_A} -->", assoc="OWNER", url="https://x/ack"),
+        ]
+        res_required = self.mod.evaluate_pr_comments(
+            pr_number=42,
+            head_sha=HEAD_A,
+            base_sha=BASE_A,
+            review_decision=None,
+            threads=[],
+            issue_comments=addressed_legacy,
+            require_lean_review=True,
+        )
+        self.assertFalse(res_required["ok"])
+        self.assertEqual([i["kind"] for i in res_required["unaddressed_comments"]], ["missing_lean_review"])
+        self.assertIsNone(res_required["lean_review_status"])
+
+        res_optional = self.mod.evaluate_pr_comments(
+            pr_number=42,
+            head_sha=HEAD_A,
+            base_sha=BASE_A,
+            review_decision=None,
+            threads=[],
+            issue_comments=addressed_legacy,
+            require_lean_review=False,
+        )
+        self.assertTrue(res_optional["ok"])
 
     def test_checker_fails_closed_when_head_or_base_moves_during_check(self):
         before = ({"state": "OPEN", "headRefOid": HEAD_A, "baseRefOid": BASE_A, "reviewDecision": None}, [])
@@ -481,11 +628,12 @@ class CheckPrCommentsTests(unittest.TestCase):
 
 class DeliveryLeanReviewGuardTests(unittest.TestCase):
     def test_unaddressed_lean_review_enforces_trusted_header_markers(self):
-        self.assertFalse(unaddressed_lean_review([], HEAD_A))
+        self.assertFalse(unaddressed_lean_review([], HEAD_A, BASE_A))
         self.assertTrue(
             unaddressed_lean_review(
                 [trusted_comment(f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=findings -->")],
                 HEAD_A,
+                BASE_A,
             )
         )
         self.assertTrue(
@@ -495,6 +643,7 @@ class DeliveryLeanReviewGuardTests(unittest.TestCase):
                     trusted_comment(f"<!-- crust-review-addressed:v1 head={HEAD_A} -->", assoc="NONE"),
                 ],
                 HEAD_A,
+                BASE_A,
             )
         )
         self.assertFalse(
@@ -504,6 +653,7 @@ class DeliveryLeanReviewGuardTests(unittest.TestCase):
                     trusted_comment(f"<!-- crust-review-addressed:v1 head={HEAD_A} -->", assoc="OWNER"),
                 ],
                 HEAD_A,
+                BASE_A,
             )
         )
         self.assertTrue(
@@ -595,14 +745,30 @@ class SharedForgeHelpersTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             forge_err.fetch_pr_diff_raw(42)
 
-        default_forge = Forge("LesserLasagna/Crust")
-        fake_proc = subprocess.CompletedProcess([], 0, SAMPLE_DIFF, "HTTP/2 200 diagnostic stderr\n")
-        with mock.patch("factorylib.forge.subprocess.run", return_value=fake_proc) as run_mock:
-            self.assertEqual(default_forge.fetch_pr_diff_raw(42), SAMPLE_DIFF)
-        self.assertEqual(run_mock.call_args.kwargs["stdin"], subprocess.DEVNULL)
-        self.assertTrue(run_mock.call_args.kwargs["capture_output"])
-        self.assertTrue(run_mock.call_args.kwargs["text"])
-        self.assertEqual(run_mock.call_args.kwargs["timeout"], 60)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_gh = Path(tmp) / "fake-gh"
+            fake_gh.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "mode = os.environ.get('FAKE_GH_MODE', 'mixed')\n"
+                "if mode == 'mixed':\n"
+                "    sys.stderr.buffer.write(b'HTTP/2 200 diagnostic stderr\\n')\n"
+                "    sys.stdout.buffer.write(b'-value\\r\\n+value\\n')\n"
+                "elif mode == 'big_stdout':\n"
+                f"    sys.stdout.buffer.write(b'x' * {LIMIT + 1})\n"
+                "elif mode == 'big_stderr':\n"
+                f"    sys.stderr.buffer.write(b'e' * {LIMIT + 1})\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(0o755)
+            with mock.patch.dict(os.environ, {"FACTORY_GH_BIN": str(fake_gh), "FAKE_GH_MODE": "mixed"}, clear=False):
+                self.assertEqual(Forge("LesserLasagna/Crust").fetch_pr_diff_raw(42), "-value\r\n+value\n")
+            with mock.patch.dict(os.environ, {"FACTORY_GH_BIN": str(fake_gh), "FAKE_GH_MODE": "big_stdout"}, clear=False):
+                with self.assertRaisesRegex(ValueError, "exceeds 1 MiB"):
+                    Forge("LesserLasagna/Crust").fetch_pr_diff_raw(42)
+            with mock.patch.dict(os.environ, {"FACTORY_GH_BIN": str(fake_gh), "FAKE_GH_MODE": "big_stderr"}, clear=False):
+                with self.assertRaisesRegex(ValueError, "exceeds 1 MiB"):
+                    Forge("LesserLasagna/Crust").fetch_pr_diff_raw(42)
 
 
 if __name__ == "__main__":

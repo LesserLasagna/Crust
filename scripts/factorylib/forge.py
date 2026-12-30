@@ -4,7 +4,6 @@ import base64
 import json
 import os
 import re
-import subprocess
 
 from .process import run
 
@@ -54,15 +53,13 @@ class Forge:
             "-H",
             "Accept: application/vnd.github.v3.diff",
         ]
-        if self.execute is not run:
+        if self.execute is run:
+            code, output = run(cmd, timeout=60, separate_stderr=True)
+        else:
             code, output = self.execute(cmd, timeout=60)
-            if code:
-                raise ValueError("forge PR diff read failed; verify effective token access")
-            return output
-        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-        if proc.returncode:
+        if code:
             raise ValueError("forge PR diff read failed; verify effective token access")
-        return proc.stdout
+        return output
 
     def read_paginated(self, path):
         """Enumerate a list endpoint within strict internal page bounds; fail closed if truncated."""
