@@ -280,17 +280,40 @@ mod tests {
         };
         let mut output = ctx.run_ui(input, |ui| app.render_ui(ui));
         output.textures_delta.clear();
-        let rendered_texts: Vec<String> = output
-            .shapes
-            .iter()
-            .filter_map(|clipped| match &clipped.shape {
-                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
-                _ => None,
-            })
-            .collect();
+        let needle = "400%+";
+        let mut found_visible = false;
+        let mut laid_out_rows = Vec::new();
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                for row in &text.galley.rows {
+                    let row_str: String = row.glyphs.iter().map(|g| g.chr).collect();
+                    laid_out_rows.push(row_str.clone());
+                    if let Some(byte_idx) = row_str.find(needle) {
+                        let start_char = row_str[..byte_idx].chars().count();
+                        let end_char = start_char + needle.chars().count();
+                        let all_in_clip = row.glyphs[start_char..end_char].iter().all(|g| {
+                            let gx0 = text.pos.x + row.pos.x + g.pos.x;
+                            let gx1 = gx0 + g.advance_width;
+                            let gy0 = text.pos.y + row.pos.y;
+                            let gy1 = gy0 + row.size.y;
+                            let grect = egui::Rect::from_min_max(
+                                egui::pos2(gx0, gy0),
+                                egui::pos2(gx1, gy1),
+                            );
+                            clipped.clip_rect.intersects(grect)
+                                && grect.max.x <= clipped.clip_rect.max.x + 0.5
+                                && grect.min.x >= clipped.clip_rect.min.x - 0.5
+                        });
+                        if all_in_clip {
+                            found_visible = true;
+                        }
+                    }
+                }
+            }
+        }
         assert!(
-            rendered_texts.iter().any(|t| t.contains("400%+")),
-            "expected rendered status text to keep 400%+ visible at 640px width, got: {rendered_texts:?}"
+            found_visible,
+            "expected laid-out unclipped glyphs for {needle} at 640px width, got: {laid_out_rows:?}"
         );
     }
 }

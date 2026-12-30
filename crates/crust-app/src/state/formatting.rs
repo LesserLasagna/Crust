@@ -54,12 +54,24 @@ impl PaintAppState {
     pub(crate) fn pixel_grid_min_zoom_percent(&self) -> String {
         let threshold = self.preferences.pixel_grid_min_zoom;
         #[expect(
-            clippy::cast_precision_loss,
-            reason = "pixel grid percentages are <= 1600 and fit exactly in f32"
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "pixel-grid zoom bounds are positive finite preferences"
         )]
-        let pct = (200_u32..=1600_u32)
+        let min_pct = (crate::preferences::MIN_PIXEL_GRID_ZOOM * 100.0).floor() as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "pixel-grid zoom bounds are positive finite preferences"
+        )]
+        let max_pct = (crate::preferences::MAX_PIXEL_GRID_ZOOM * 100.0).ceil() as u32;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "pixel grid percentages are bounded by MAX_PIXEL_GRID_ZOOM"
+        )]
+        let pct = (min_pct..=max_pct)
             .find(|&p| (p as f32 / 100.0) >= threshold)
-            .unwrap_or(1600);
+            .unwrap_or(max_pct);
         format!("{pct}%")
     }
 

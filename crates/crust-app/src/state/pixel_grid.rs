@@ -30,17 +30,21 @@ impl PaintAppState {
         }
     }
 
+    fn set_pixel_grid_status(&mut self) {
+        if self.show_pixel_grid {
+            self.status_message = self.active_pixel_grid_status();
+        } else {
+            "Pixel grid off".clone_into(&mut self.status_message);
+        }
+    }
+
     /// Refreshes an active pixel-grid status message after zoom or threshold changes,
     /// leaving unrelated status messages untouched.
     pub(crate) fn refresh_pixel_grid_notice(&mut self) {
         if self.status_message != "Pixel grid on" && !self.is_pixel_grid_zoom_notice() {
             return;
         }
-        if self.show_pixel_grid {
-            self.status_message = self.active_pixel_grid_status();
-        } else {
-            "Pixel grid off".clone_into(&mut self.status_message);
-        }
+        self.set_pixel_grid_status();
     }
 
     /// Flips the pixel grid overlay and reports the new state in the status bar.
@@ -49,11 +53,7 @@ impl PaintAppState {
     /// left untouched.
     pub(crate) fn toggle_pixel_grid(&mut self) {
         self.show_pixel_grid = !self.show_pixel_grid;
-        if self.show_pixel_grid {
-            self.status_message = self.active_pixel_grid_status();
-        } else {
-            "Pixel grid off".clone_into(&mut self.status_message);
-        }
+        self.set_pixel_grid_status();
     }
 
     /// Returns `true` when the pixel grid is enabled and zoom meets or exceeds
