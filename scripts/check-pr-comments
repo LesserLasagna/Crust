@@ -91,26 +91,25 @@ def evaluate_pr_comments(
 
     exact_lean, latest_lean, latest_addressed_idx = latest_lean_and_addressed(issue_comments, head_sha, base_sha)
     latest_lean_status = exact_lean[1] if exact_lean is not None else None
-    fallback_findings: list[tuple[int, str]] = []
+    latest_fallback: tuple[int, bool, str] | None = None
 
     for idx, comment in enumerate(issue_comments):
         if not is_trusted_fallback_author(comment):
             continue
         body = str(comment.get("body") or "")
+        url = str(comment.get("html_url") or "")
         marker = parse_fallback_marker(comment)
         if marker is not None:
             if marker[0] != head_sha:
                 continue
-            if marker[1] != "clean" or has_blocking_fallback_findings(body):
-                fallback_findings.append((idx, str(comment.get("html_url") or "")))
+            latest_fallback = (idx, marker[1] != "clean" or has_blocking_fallback_findings(body), url)
             continue
         if not FALLBACK_HEAD_RE.search(body):
             continue
         commit_match = FALLBACK_COMMIT_RE.search(body)
         if not commit_match or commit_match.group(1) != head_sha:
             continue
-        if has_blocking_fallback_findings(body):
-            fallback_findings.append((idx, str(comment.get("html_url") or "")))
+        latest_fallback = (idx, has_blocking_fallback_findings(body), url)
 
     unaddressed_comments: list[dict[str, object]] = []
     if require_lean_review and exact_lean is None:
@@ -129,15 +128,14 @@ def evaluate_pr_comments(
                 "url": latest_lean[2],
             }
         )
-    for idx, url in fallback_findings:
-        if is_unaddressed(idx, latest_addressed_idx):
-            unaddressed_comments.append(
-                {
-                    "kind": "claude_fallback_blocking",
-                    "message": f"unaddressed Claude fallback blocking findings for head {head_sha[:7]}",
-                    "url": url,
-                }
-            )
+    if latest_fallback is not None and latest_fallback[1] and is_unaddressed(latest_fallback[0], latest_addressed_idx):
+        unaddressed_comments.append(
+            {
+                "kind": "claude_fallback_blocking",
+                "message": f"unaddressed Claude fallback blocking findings for head {head_sha[:7]}",
+                "url": latest_fallback[2],
+            }
+        )
 
     changes_requested = review_decision == "CHANGES_REQUESTED"
     ok = not changes_requested and not unresolved_threads and not unaddressed_comments

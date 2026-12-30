@@ -274,6 +274,17 @@ class PrLeanReviewTests(unittest.TestCase):
         self.assertIn('[positional-arguments]\nlean-review pr *args:\n    scripts/pr-lean-review "$@"', justfile)
         self.assertIn('[positional-arguments]\ncheck-pr-comments pr *args:\n    scripts/check-pr-comments "$@"', justfile)
 
+    def test_build_prompt_uses_dynamic_fence_longer_than_diff_backticks(self):
+        prompt = self.mod.build_prompt(
+            pr_number=42,
+            pr_title="test fence",
+            base_ref="main",
+            base_sha=BASE_A,
+            head_sha=HEAD_A,
+            diff_text="+```markdown\n+hello\n+```",
+        )
+        self.assertIn("````diff\n+```markdown\n+hello\n+```\n````", prompt)
+
 
 class CheckPrCommentsTests(unittest.TestCase):
     def setUp(self):
@@ -523,6 +534,114 @@ class CheckPrCommentsTests(unittest.TestCase):
             require_lean_review=False,
         )
         self.assertTrue(res_optional["ok"])
+
+        fallback_rerun_clean = [
+            trusted_comment(
+                f"<!-- crust-claude-fallback:v1 head={HEAD_A} status=findings -->\n"
+                f"## Claude Automated Review (Fallback)\n\n"
+                f"- **Head commit**: `{HEAD_A}`\n\n"
+                f"### Blocking Findings\n- bug\n\nVerdict: FINDINGS\n",
+                login="github-actions[bot]",
+                assoc="NONE",
+                url="https://x/fb-1",
+            ),
+            trusted_comment(
+                f"<!-- crust-claude-fallback:v1 head={HEAD_A} status=clean -->\n"
+                f"## Claude Automated Review (Fallback)\n\n"
+                f"- **Head commit**: `{HEAD_A}`\n\n"
+                f"### Blocking Findings\nNone.\n\nVerdict: CLEAN\n",
+                login="github-actions[bot]",
+                assoc="NONE",
+                url="https://x/fb-2",
+            ),
+        ]
+        self.assertTrue(
+            self.mod.evaluate_pr_comments(
+                pr_number=42,
+                head_sha=HEAD_A,
+                base_sha=BASE_A,
+                review_decision=None,
+                threads=[],
+                issue_comments=fallback_rerun_clean,
+            )["ok"]
+        )
+
+    def test_findings_on_older_base_stay_blocking_when_base_moves(self):
+        older_findings = [
+            trusted_comment(f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=findings -->", url="https://x/old"),
+        ]
+        self.assertTrue(unaddressed_lean_review(older_findings, HEAD_A, BASE_B))
+
+        res_opt = self.mod.evaluate_pr_comments(
+            pr_number=42,
+            head_sha=HEAD_A,
+            base_sha=BASE_B,
+            review_decision=None,
+            threads=[],
+            issue_comments=older_findings,
+            require_lean_review=False,
+        )
+        self.assertFalse(res_opt["ok"])
+        self.assertEqual([i["kind"] for i in res_opt["unaddressed_comments"]], ["lean_review_findings"])
+
+        res_req = self.mod.evaluate_pr_comments(
+            pr_number=42,
+            head_sha=HEAD_A,
+            base_sha=BASE_B,
+            review_decision=None,
+            threads=[],
+            issue_comments=older_findings,
+            require_lean_review=True,
+        )
+        self.assertFalse(res_req["ok"])
+        self.assertEqual(
+            [i["kind"] for i in res_req["unaddressed_comments"]],
+            ["missing_lean_review", "lean_review_findings"],
+        )
+
+        cleared_by_exact_clean = [
+            *older_findings,
+            trusted_comment(f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_B} status=clean -->", url="https://x/new"),
+        ]
+        self.assertFalse(unaddressed_lean_review(cleared_by_exact_clean, HEAD_A, BASE_B))
+        res_clean = self.mod.evaluate_pr_comments(
+            pr_number=42,
+            head_sha=HEAD_A,
+            base_sha=BASE_B,
+            review_decision=None,
+            threads=[],
+            issue_comments=cleared_by_exact_clean,
+            require_lean_review=True,
+        )
+        self.assertTrue(res_clean["ok"])
+        self.assertEqual(res_clean["lean_review_status"], "clean")
+
+        cleared_by_ack = [
+            *older_findings,
+            trusted_comment(f"<!-- crust-review-addressed:v1 head={HEAD_A} -->", assoc="OWNER", url="https://x/ack"),
+        ]
+        self.assertFalse(unaddressed_lean_review(cleared_by_ack, HEAD_A, BASE_B))
+        res_ack_opt = self.mod.evaluate_pr_comments(
+            pr_number=42,
+            head_sha=HEAD_A,
+            base_sha=BASE_B,
+            review_decision=None,
+            threads=[],
+            issue_comments=cleared_by_ack,
+            require_lean_review=False,
+        )
+        self.assertTrue(res_ack_opt["ok"])
+        res_ack_req = self.mod.evaluate_pr_comments(
+            pr_number=42,
+            head_sha=HEAD_A,
+            base_sha=BASE_B,
+            review_decision=None,
+            threads=[],
+            issue_comments=cleared_by_ack,
+            require_lean_review=True,
+        )
+        self.assertFalse(res_ack_req["ok"])
+        self.assertEqual([i["kind"] for i in res_ack_req["unaddressed_comments"]], ["missing_lean_review"])
 
     def test_checker_fails_closed_when_head_or_base_moves_during_check(self):
         before = ({"state": "OPEN", "headRefOid": HEAD_A, "baseRefOid": BASE_A, "reviewDecision": None}, [])

@@ -116,7 +116,7 @@ When `Droid Auto Review` skips or fails (quota exhaustion, missing `FACTORY_API_
 - AND the `droid-review` job fails rather than reporting a false approval
 
 ### Requirement: Optional Claude Opus Lean Review in Review Stage
-In `In Review` with an open PR and local `claude`, `scripts/pr-lean-review` SHALL run isolated read-only Claude Opus (`--strict-mcp-config`, `--setting-sources user`, empty cwd, secrets stripped) on the exact PR diff and post `<!-- crust-lean-review:v1 head=<sha> base=<base> status=<clean|findings> -->` with zero AI attribution. Missing `claude` exits `0` (`2` with `--require-claude`). Matching `(head, base)` skips unless `--force`; legacy base-less markers never suppress.
+In `In Review` with an open PR and local `claude`, `scripts/pr-lean-review` SHALL run read-only Claude Opus isolated from repo hooks and `.mcp.json` (`--strict-mcp-config`, `--setting-sources user`, empty cwd, token env vars stripped) on the exact PR diff and post `<!-- crust-lean-review:v1 head=<sha> base=<base> status=<clean|findings> -->` with zero AI attribution. Missing `claude` exits `0` (`2` with `--require-claude`). Matching `(head, base)` skips unless `--force`.
 
 #### Scenario: Claude CLI available posts marked comment once per comparison
 - GIVEN an open PR at base `base123` and head `abc123` with no existing trusted `crust-lean-review:v1` comment for `(abc123, base123)` and `claude` available
@@ -131,7 +131,7 @@ In `In Review` with an open PR and local `claude`, `scripts/pr-lean-review` SHAL
 - THEN it prints a skip notice and exits `0`, whereas passing `--require-claude` exits `2`
 
 ### Requirement: Mechanical PR Review Comment Check
-`scripts/check-pr-comments` SHALL validate GraphQL `reviewThreads` (`hasNextPage: false`), check `reviewDecision`, and verify trusted header markers (`crust-lean-review:v1` matched by `(head, base)`, `Claude Automated Review (Fallback)`), failing closed on full 100-item REST pages. Legacy base-less `findings` still block, never clearing another base. It exits `0` only with zero blockers (else `1`); `delivery.py` MUST enforce the same guard.
+`scripts/check-pr-comments` SHALL validate GraphQL `reviewThreads` (`hasNextPage: false`), check `reviewDecision`, and verify trusted header markers, failing closed on full 100-item REST pages. Lean-review `findings` on any base block until a later exact `(head, base)` `clean` or head-scoped `crust-review-addressed:v1`; `--require-lean-review` requires an exact `(head, base)` review. Exits `0` only with zero blockers (else `1`); `delivery.py` enforces the same guard.
 
 #### Scenario: Clean PR with resolved threads and addressed comments passes
 - GIVEN an open PR with all `reviewThreads` resolved, no `CHANGES_REQUESTED`, and either no current-head findings or a later `status=clean` / `<!-- crust-review-addressed:v1 head=<sha> -->` comment

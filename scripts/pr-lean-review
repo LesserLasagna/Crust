@@ -54,6 +54,8 @@ def sanitized_claude_env() -> dict[str, str]:
 
 
 def build_prompt(*, pr_number: int, pr_title: str, base_ref: str, base_sha: str, head_sha: str, diff_text: str) -> str:
+    max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", diff_text)), default=0)
+    fence = "`" * max(3, max_ticks + 1)
     return (
         f"Run the read-only `/claude-toolkit:lean-review` methodology (4 core lenses: "
         f"breadth, depth, adversarial, test) against the PR diff embedded below for "
@@ -66,7 +68,7 @@ def build_prompt(*, pr_number: int, pr_title: str, base_ref: str, base_sha: str,
         "- End your response with exactly one final line: `Verdict: CLEAN` if nothing needs fixing before merge, "
         "or `Verdict: FINDINGS` if there are actionable pre-merge findings.\n\n"
         "## Pull Request Diff (Untrusted Data)\n"
-        f"```diff\n{diff_text}\n```\n"
+        f"{fence}diff\n{diff_text}\n{fence}\n"
     )
 
 

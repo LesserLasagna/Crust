@@ -175,7 +175,7 @@ def latest_lean_and_addressed(
             if lean[1] == base_sha:
                 exact_lean = entry
                 latest_lean = entry
-            elif lean[1] is None and lean[2] == "findings":
+            elif lean[2] == "findings":
                 latest_lean = entry
         addressed = parse_addressed_marker(comment)
         if addressed == head_sha:
