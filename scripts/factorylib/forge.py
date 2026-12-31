@@ -222,7 +222,7 @@ def review_finding_states(state):
         if status not in ("open", "resolved", "dismissed"):
             continue
         detail = entry.get("finding")
-        identifier = detail.get("id") if isinstance(detail, dict) else entry.get("id")
+        identifier = (detail.get("id") or entry.get("id")) if isinstance(detail, dict) else entry.get("id")
         if isinstance(identifier, str) and identifier:
             if states.get(identifier) == "dismissed":
                 continue
@@ -414,10 +414,11 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         if live_attempt > attempt_num:
             # A newer rerun attempt of this workflow run supersedes the completed marker's attempt.
             live_key = (run_id, live_attempt)
-            if ((status in PENDING_RUN_STATUSES and conclusion is None)
-                    or (status == "completed" and conclusion == "success")):
+            if status in PENDING_RUN_STATUSES and conclusion is None:
                 if best_pending is None or live_key > best_pending:
                     best_pending = live_key
+            elif status == "completed" and conclusion == "success":
+                unobserved_success_sessions.add(live_key)
             else:
                 if best_failed is None or live_key > best_failed:
                     best_failed = live_key
@@ -463,10 +464,11 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 live_key = (run_id, live_attempt_after)
                 status_after = run_after.get("status")
                 conclusion_after = run_after.get("conclusion")
-                if ((status_after in PENDING_RUN_STATUSES and conclusion_after is None)
-                        or (status_after == "completed" and conclusion_after == "success")):
+                if status_after in PENDING_RUN_STATUSES and conclusion_after is None:
                     if best_pending is None or live_key > best_pending:
                         best_pending = live_key
+                elif status_after == "completed" and conclusion_after == "success":
+                    unobserved_success_sessions.add(live_key)
                 else:
                     if best_failed is None or live_key > best_failed:
                         best_failed = live_key
@@ -489,6 +491,10 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             )
             if best_completed is None or session_key > best_completed[:2]:
                 best_completed = (run_id, attempt_num, value, is_resolved)
+            elif (session_key == best_completed[:2]
+                    and (value != best_completed[2] or is_resolved != best_completed[3])):
+                if best_failed is None or session_key > best_failed:
+                    best_failed = session_key
         else:
             if best_failed is None or session_key > best_failed:
                 best_failed = session_key
