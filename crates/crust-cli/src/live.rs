@@ -422,8 +422,7 @@ fn send_http(
             .call(),
         "POST" => {
             let body = payload
-                .map(|v| serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec()))
-                .unwrap_or_default();
+                .map_or_default(|v| serde_json::to_vec(v).unwrap_or_else(|_| b"{}".to_vec()));
             agent
                 .post(&url)
                 .header("Authorization", &format!("Bearer {}", creds.token))

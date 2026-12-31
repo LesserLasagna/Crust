@@ -462,7 +462,7 @@ mod tests {
         );
         let err = map_get_image_result(Err(ArboardError::ClipboardNotSupported))
             .expect_err("unsupported error propagates");
-        assert!(!err.is_empty());
+        assert_ne!(err, "");
 
         let ok = map_get_image_result(Ok(ImageData {
             width: 1,
@@ -501,7 +501,7 @@ mod tests {
 
         let corrupt_err =
             decode_bounded_clipboard_png(b"not-a-png").expect_err("corrupt PNG must fail");
-        assert!(!corrupt_err.is_empty());
+        assert_ne!(corrupt_err, "");
 
         let too_large = vec![0_u8; MAX_CLIPBOARD_PNG_BYTES + 1];
         let size_err =

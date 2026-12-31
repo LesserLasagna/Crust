@@ -867,7 +867,7 @@ fn confirm_unsaved_save_with_active_path_writes_png_and_continues() {
     );
     assert!(bad_state.canvas.is_dirty());
     assert_eq!(bad_state.exit_action, ExitAction::None);
-    assert!(!bad_state.status_message.is_empty());
+    assert_ne!(bad_state.status_message, "");
 }
 
 fn submit_save_as_path(state: &mut PaintAppState, path: &str) {

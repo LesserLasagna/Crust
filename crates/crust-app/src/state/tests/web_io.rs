@@ -57,7 +57,7 @@ fn open_png_bytes_loads_valid_image_clears_history_and_rejects_corrupt_bytes() {
     let err = state
         .open_png_bytes("broken.png", b"not-a-png")
         .unwrap_err();
-    assert!(!err.is_empty());
+    assert_ne!(err, "");
     assert_eq!(state.status_message, err);
     assert_eq!(state.canvas.width(), 5);
     assert_eq!(state.canvas.height(), 3);
@@ -292,7 +292,7 @@ fn web_place_picker_and_place_png_bytes_preserve_canvas_and_handle_errors() {
 
     // Invalid PNG bytes surface error in status_message without mutating canvas or history.
     let err = state.place_png_bytes(b"not a png").unwrap_err();
-    assert!(!err.is_empty());
+    assert_ne!(err, "");
     assert_eq!(state.status_message, err);
     assert!(state.selection.is_none());
     assert!(!state.history.can_undo());

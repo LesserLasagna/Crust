@@ -80,12 +80,8 @@ fn http_call(
     token: Option<&str>,
     json_body: Option<&Value>,
 ) -> RawHttpResponse {
-    let body_bytes = json_body
-        .map(|v| serde_json::to_vec(v).unwrap())
-        .unwrap_or_default();
-    let auth_hdr = token
-        .map(|t| format!("Authorization: Bearer {t}\r\n"))
-        .unwrap_or_default();
+    let body_bytes = json_body.map_or_default(|v| serde_json::to_vec(v).unwrap());
+    let auth_hdr = token.map_or_default(|t| format!("Authorization: Bearer {t}\r\n"));
     let len_hdr = if json_body.is_some() || method == "POST" {
         format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",

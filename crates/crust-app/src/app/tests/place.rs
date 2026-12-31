@@ -217,7 +217,7 @@ fn place_imported_canvas_rejects_oversized_dimensions_before_copying() {
         .state
         .place_imported_canvas(&oversized, None)
         .unwrap_err();
-    assert!(!err.is_empty());
+    assert_ne!(err, "");
     assert_eq!(app.state.canvas.width(), 10);
     assert_eq!(app.state.canvas.height(), 10);
     assert!(app.state.selection.is_none());

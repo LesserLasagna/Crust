@@ -95,10 +95,10 @@ mod tests {
 
     #[test]
     fn single_pixel_axis_or_empty_span_yields_no_boundaries() {
-        assert!(positions(1, 0.0, 16.0, (0.0, 100.0)).is_empty());
-        assert!(positions(0, 0.0, 16.0, (0.0, 100.0)).is_empty());
-        assert!(positions(10, 0.0, 4.0, (50.0, 60.0)).is_empty());
-        assert!(positions(10, 0.0, 4.0, (30.0, 10.0)).is_empty());
+        assert_eq!(positions(1, 0.0, 16.0, (0.0, 100.0)), [] as [f32; 0]);
+        assert_eq!(positions(0, 0.0, 16.0, (0.0, 100.0)), [] as [f32; 0]);
+        assert_eq!(positions(10, 0.0, 4.0, (50.0, 60.0)), [] as [f32; 0]);
+        assert_eq!(positions(10, 0.0, 4.0, (30.0, 10.0)), [] as [f32; 0]);
     }
 
     fn grid_quads(
@@ -187,7 +187,10 @@ mod tests {
         assert_eq!(quads.len(), 11 + 6);
 
         let hidden = egui::Rect::from_min_size(egui::pos2(500.0, 500.0), egui::vec2(10.0, 10.0));
-        assert!(grid_quads(hidden, rect, 100, 100, 1.0).0.is_empty());
+        assert_eq!(
+            grid_quads(hidden, rect, 100, 100, 1.0).0,
+            [] as [egui::Rect; 0]
+        );
     }
 
     fn grid_line_count(ctx: &egui::Context, app: &mut super::super::PaintApp) -> usize {
