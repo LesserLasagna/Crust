@@ -101,11 +101,11 @@ LIFECYCLE_REPLACEMENT = (
     "    (item) =>\n"
     '      (item.finding?.pendingThreadAction === "reopen" ||\n'
     "        (autoResolveEnabled &&\n"
+    '          item.finding?.fixedReplyState !== "ambiguous" &&\n'
     '          (item.finding?.pendingThreadAction === "resolve" ||\n'
     '            (item.state === "resolved" &&\n'
     "              Boolean(item.finding?.fixedIn) &&\n"
-    '              (item.finding?.fixedReplyState === "needed" ||\n'
-    '                item.finding?.fixedReplyState === "ambiguous"))))) &&\n'
+    '              item.finding?.fixedReplyState === "needed")))) &&\n'
     "      (item.threadId !== undefined ||\n"
     "        item.thread !== undefined ||\n"
     "        item.commentId !== undefined ||\n"

@@ -741,8 +741,10 @@ for (const {
   );
   const markersSource = readFileSync(`${root}/src/core/review/markers/index.ts`, "utf8");
   assert.ok(
-    markersSource.includes('...(finding.fixedReplyState === "confirmed"'),
-    "markers/index.ts must preserve confirmed fixedReplyState in compact closed finding serialization",
+    markersSource.includes('finding.fixedReplyState === "needed"') &&
+      markersSource.includes('finding.fixedReplyState === "ambiguous"') &&
+      markersSource.includes('finding.fixedReplyState === "confirmed"'),
+    "markers/index.ts must preserve needed/ambiguous/confirmed fixedReplyState in compact closed finding serialization",
   );
 
   // 7h2. Ordinary same-head rerun does not skip when thread-backed pending thread work remains,
@@ -763,6 +765,14 @@ for (const {
         finding: { id: "f-reply", state: "resolved", fixedIn: head, fixedReplyState: "needed" },
       }],
       false,
+    ],
+    [
+      "resolved thread-backed finding with pending resolve and ambiguous reply state skips automatic full rerun",
+      [{
+        id: "f-ambig", sev: "P2", state: "resolved", threadId: "T_1", commentId: 10,
+        finding: { id: "f-ambig", state: "resolved", fixedIn: head, pendingThreadAction: "resolve", fixedReplyState: "ambiguous" },
+      }],
+      true,
     ],
     [
       "reopened thread-backed finding with abandoned needed reply state",
