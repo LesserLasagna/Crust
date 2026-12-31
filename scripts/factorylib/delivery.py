@@ -1,5 +1,6 @@
 """Exact-head protected delivery and nonterminal metadata finalization."""
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,10 @@ import tempfile
 import uuid
 
 from .contract import STAGES
-from .forge import Forge, completed_review
+from .forge import (Forge, ReviewEvidenceMissing, ReviewEvidencePending,
+                    TRUSTED_REVIEW_BOT_LOGINS, TRUSTED_REVIEW_BOT_REST_LOGINS,
+                    completed_review_details, open_review_findings,
+                    review_finding_states)
 from .pr_review import unaddressed_lean_review
 from .quality import RevisionNeeded, SECRETS, remove_owned_containers
 from .protection import (approval_requirements, classic_protection_selection,
@@ -22,10 +26,28 @@ from .worker import exact_work_item, ROOT, tree_work_item_identity
 PR_CHECKS_QUERY = (
     "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){"
     "pullRequest(number:$number){reviewDecision mergeStateStatus "
-    "reviewThreads(first:100){pageInfo{hasNextPage}nodes{isResolved}}"
+    "reviewThreads(first:100){pageInfo{hasNextPage}nodes{"
+    "id isResolved resolvedBy{__typename login} "
+    "comments(first:10){pageInfo{hasNextPage}nodes{author{__typename login}}}}}"
     "latestOpinionatedReviews(first:100){pageInfo{hasNextPage}nodes{state commit{oid}}}}"
     + classic_protection_selection()
     + "}}")
+
+THREAD_COMMENTS_QUERY = (
+    "query($ids:[ID!]!){nodes(ids:$ids){... on PullRequestReviewThread{"
+    "id isResolved resolvedBy{__typename login} "
+    "comments(first:10){pageInfo{hasNextPage}nodes{author{__typename login}body}}}}}"
+)
+
+THREAD_FETCH_BATCH = 10
+
+DROID_INLINE_MARKER = "<!-- factory-pr-inline-comment: run-type=droid-review -->"
+DROID_FINDING_RE = re.compile(r"<!-- droid-finding:v1 (\{.*?\}) -->")
+
+REVISION_REASONS = {
+    "scorers": "Independent scorers require a bounded revision",
+    "droid-review": "Droid review findings require a bounded revision",
+}
 
 
 CLOSING = re.compile(
@@ -46,7 +68,7 @@ FEATURE_PATHS = ("scripts/factorylib/", "scripts/tests/", "factory/stages/", "fa
 def owned_prs(forge, repository, branch, fields):
     """Every non-closed same-repository PR for an owned branch; ambiguity and truncation fail closed."""
     values = forge.read("pr", "list", "--repo", repository, "--state", "all",
-                        "--head", branch, "--base", "main", "--limit", "100",
+                        "--head", branch, "--limit", "100",
                         "--json", fields + ",headRefName,baseRefName,state,isCrossRepository")
     if len(values) >= 100:
         raise ValueError("owned PR readback exceeds its bound; verify recovery")
@@ -154,6 +176,127 @@ class Pending(ValueError):
     """External verification can be retried within the configured deadline."""
 
 
+class ReviewRevisionNeeded(ValueError):
+    """Trusted current-head Droid review reported open findings eligible for bounded revision."""
+
+    def __init__(self, findings, *, deadline=None):
+        items = list(findings)
+        if not items:
+            raise ValueError("ReviewRevisionNeeded requires at least one finding")
+        super().__init__("trusted current-head Droid review reported open findings")
+        self.findings = items
+        self.deadline = deadline
+
+
+def _is_trusted_review_bot(author):
+    return (
+        isinstance(author, dict)
+        and author.get("__typename") == "Bot"
+        and author.get("login") in TRUSTED_REVIEW_BOT_LOGINS
+    )
+
+
+def _is_verified_human_resolver(resolver):
+    if not isinstance(resolver, dict) or resolver.get("__typename") != "User":
+        return False
+    login = resolver.get("login")
+    if not isinstance(login, str) or not login:
+        return False
+    return (
+        login not in TRUSTED_REVIEW_BOT_LOGINS
+        and login not in TRUSTED_REVIEW_BOT_REST_LOGINS
+        and not login.endswith("[bot]")
+    )
+
+
+def _thread_comments_are_bot_only(node):
+    """Return True only when comment history is complete, non-empty, and solely trusted-bot authored."""
+    comments = node.get("comments")
+    if not isinstance(comments, dict):
+        return False
+    try:
+        comment_nodes = validated_connection(comments, "review thread comments")
+    except ValueError:
+        return False
+    if not comment_nodes:
+        return False
+    return all(
+        isinstance(item, dict) and _is_trusted_review_bot(item.get("author"))
+        for item in comment_nodes
+    )
+
+
+def _is_resolved_thread_blocking(node):
+    """Fail closed on any non-human-resolved thread carrying non-bot replies or truncated history."""
+    if _is_verified_human_resolver(node.get("resolvedBy")):
+        return False
+    return not _thread_comments_are_bot_only(node)
+
+
+def classify_unresolved_threads(thread_nodes, *, list_blocking_ids=frozenset()):
+    """Partition PR threads into verified droid-review bot threads and blocking threads."""
+    bot_threads = []
+    blocking_threads = []
+    for thread in thread_nodes:
+        if not isinstance(thread, dict):
+            blocking_threads.append(thread)
+            continue
+        thread_id = thread.get("id")
+        if thread.get("isResolved") is True:
+            if _is_verified_human_resolver(thread.get("resolvedBy")):
+                continue
+            if thread_id in list_blocking_ids or _is_resolved_thread_blocking(thread):
+                blocking_threads.append(thread)
+            continue
+        if (not isinstance(thread_id, str) or not thread_id
+                or thread_id in list_blocking_ids):
+            blocking_threads.append(thread)
+            continue
+        comments = thread.get("comments")
+        if not isinstance(comments, dict):
+            blocking_threads.append(thread)
+            continue
+        try:
+            comment_nodes = validated_connection(comments, "review thread comments")
+        except ValueError:
+            blocking_threads.append(thread)
+            continue
+        if not comment_nodes or not all(
+            isinstance(item, dict) and _is_trusted_review_bot(item.get("author"))
+            for item in comment_nodes
+        ):
+            blocking_threads.append(thread)
+            continue
+        root_body = comment_nodes[0].get("body")
+        if not isinstance(root_body, str) or DROID_INLINE_MARKER not in root_body:
+            blocking_threads.append(thread)
+            continue
+        match = DROID_FINDING_RE.search(root_body)
+        if not match:
+            blocking_threads.append(thread)
+            continue
+        try:
+            marker = json.loads(match.group(1))
+        except ValueError:
+            blocking_threads.append(thread)
+            continue
+        if (not isinstance(marker, dict)
+                or not isinstance(marker.get("id"), str) or not marker["id"]
+                or not isinstance(marker.get("head"), str)
+                or not re.fullmatch(r"[a-f0-9]{40}", marker["head"])
+                or marker.get("sev") not in ("P0", "P1", "P2")
+                or not isinstance(marker.get("title"), str) or not marker["title"]):
+            blocking_threads.append(thread)
+            continue
+        bot_threads.append({"finding_id": marker["id"]})
+    return bot_threads, blocking_threads
+
+
+def _check_deadline(deadline, message="external wait budget exhausted; resume this PR"):
+    if deadline is not None and time.monotonic() > deadline:
+        raise ValueError(message)
+
+
 class Delivery:
     def __init__(self, controller, issue):
         self.c = controller
@@ -258,21 +401,337 @@ class Delivery:
         self.verify_work_item_status(allowed=allowed, error=error)
         self.strict()
 
-    def revise_implementation(self, revision):
+    def _bounded_forge(self, deadline=None):
+        if deadline is None:
+            return contextlib.nullcontext()
+        _check_deadline(deadline)
+        return self.c.forge.bounded(deadline)
+
+    @staticmethod
+    def _verify_bot_thread_eligibility(thread_ids, review_state, is_resolved):
+        if not thread_ids:
+            return frozenset()
+        finding_states = review_finding_states(review_state)
+        if is_resolved or any(finding_states.get(fid) != "open" for fid in thread_ids):
+            raise ValueError("review threads are unresolved or exceed bounded readback")
+        return thread_ids
+
+    def _refresh_live_pr_review_state(
+        self, pr_number, *, expected_head, expected_base, expected_draft=None, deadline=None,
+    ):
+        with self._bounded_forge(deadline):
+            _, pr_after, threads_after, blocking_after = self.read_pr_threads(pr_number)
+            if blocking_after:
+                raise ValueError("review threads are unresolved or exceed bounded readback")
+            if pr_after.get("reviewDecision") == "CHANGES_REQUESTED":
+                raise ValueError("PR has requested changes; resolve before merging")
+            view_after = self.view(pr_number)
+            if (view_after.get("state") != "OPEN" or view_after.get("baseRefName") != "main"
+                    or view_after.get("headRefOid") != expected_head
+                    or view_after.get("baseRefOid") != expected_base
+                    or (expected_draft is not None and view_after.get("isDraft") is not expected_draft)):
+                raise ValueError("PR target, head, or draft state changed while verifying review state")
+            return frozenset(thread["finding_id"] for thread in threads_after)
+
+    def ensure_no_blocking_pr_review_state(
+        self, existing=None, *, expected_head=None, allow_pending_draft_bot_threads=False,
+        expected_pr_number=None, deadline=None,
+    ):
+        """Fail closed before any worker launch when an existing open PR has blocking review state."""
+        with self._bounded_forge(deadline):
+            prs = self.prs(self.c.state["branch"]) if existing is None else existing
+            if not prs or prs[0].get("state") != "OPEN":
+                if expected_pr_number is not None:
+                    raise ValueError("PR target, head, or draft state changed while verifying review state")
+                return frozenset()
+            pr = prs[0]
+            if expected_pr_number is not None and pr.get("number") != expected_pr_number:
+                raise ValueError("PR target, head, or draft state changed while verifying review state")
+            _, pr_data, _, blocking_threads = self.read_pr_threads(pr["number"])
+            if blocking_threads:
+                raise ValueError("review threads are unresolved or exceed bounded readback")
+            if pr_data.get("reviewDecision") == "CHANGES_REQUESTED":
+                raise ValueError("PR has requested changes; resolve before merging")
+            pr_view = self.view(pr["number"])
+            head_oid = pr_view.get("headRefOid") or ""
+            base_oid = pr_view.get("baseRefOid") or ""
+            if pr_view.get("state") != "OPEN":
+                raise ValueError("PR target, head, or draft state changed while verifying review state")
+            if pr_view.get("baseRefName") != "main":
+                raise ValueError("PR target is not main; resolve before merging")
+            if not re.fullmatch(r"[a-f0-9]{40}", head_oid) or not re.fullmatch(r"[a-f0-9]{40}", base_oid):
+                raise ValueError("PR target, head, or draft state changed while verifying review state")
+            if expected_head is not None and head_oid != expected_head:
+                raise ValueError("PR head changed after checkpoint push; resume after syncing branch")
+            comments = self.c.forge.fetch_issue_comments(pr_view["number"])
+            try:
+                _, review_state, is_resolved = completed_review_details(
+                    self.c.forge, comments, head_oid, pr_view["number"], "main", base_oid,
+                    require_resolved=False,
+                )
+            except (Cancelled, BudgetExhausted):
+                raise
+            except ReviewEvidencePending:
+                refreshed_ids = self._refresh_live_pr_review_state(
+                    pr_view["number"], expected_head=head_oid, expected_base=base_oid,
+                )
+                if not refreshed_ids:
+                    return frozenset()
+                raise ValueError("review threads are unresolved or exceed bounded readback") from None
+            except ReviewEvidenceMissing:
+                refreshed_ids = self._refresh_live_pr_review_state(
+                    pr_view["number"], expected_head=head_oid, expected_base=base_oid,
+                    expected_draft=pr_view.get("isDraft"),
+                )
+                if not refreshed_ids:
+                    return frozenset()
+                if allow_pending_draft_bot_threads and pr_view.get("isDraft") is True:
+                    return refreshed_ids
+                raise ValueError("review threads are unresolved or exceed bounded readback") from None
+            refreshed_ids = self._refresh_live_pr_review_state(
+                pr_view["number"], expected_head=head_oid, expected_base=base_oid,
+            )
+            return self._verify_bot_thread_eligibility(refreshed_ids, review_state, is_resolved)
+
+    def revise_implementation(self, revision, *, source="scorers", expected_pr_number=None, deadline=None):
+        reason = REVISION_REASONS.get(source)
+        if reason is None:
+            raise ValueError(f"unsupported revision source: {source!r}")
         c = self.c
         branch = c.state["branch"]
-        c.consume_revision_attempt(reason="Independent scorers require a bounded revision")
-        # Preserve an already gate-verified head (such as a main refresh) before launching the worker
-        # so an interrupted revision resumes from it instead of re-consuming a main-refresh attempt.
-        remote = c.git("ls-remote", "--heads", "origin", f"refs/heads/{branch}").split()
-        if len(remote) != 2 or remote[0] != c.state["head"]:
-            self.push(branch, kind="implementation")
-        else:
-            c.publish()
-        feedback = c.revision_feedback(revision.findings, handoff=True)
+        with self._bounded_forge(deadline):
+            initial_prs = self.prs(branch)
+            original_pr_number = (
+                initial_prs[0]["number"]
+                if initial_prs and initial_prs[0].get("state") == "OPEN" else None
+            )
+            if expected_pr_number is not None:
+                if original_pr_number != expected_pr_number:
+                    raise ValueError("PR target, head, or draft state changed while verifying review state")
+                original_pr_number = expected_pr_number
+            self.ensure_no_blocking_pr_review_state(
+                existing=initial_prs,
+                expected_head=c.state["head"] if source == "droid-review" else None,
+                expected_pr_number=expected_pr_number,
+            )
+            if source == "droid-review":
+                if original_pr_number is None:
+                    raise ValueError("PR head changed or is not open; invalidate all delivery evidence")
+                pr_view = self.view(original_pr_number)
+                if (pr_view.get("state") != "OPEN"
+                        or pr_view.get("headRefOid") != c.state["head"]
+                        or pr_view.get("isDraft") is not False
+                        or pr_view.get("baseRefName") != "main"):
+                    raise ValueError("PR target, head, or draft state changed while verifying review state")
+                current_revision = self.open_droid_review_revision(pr_view)
+                if current_revision is None:
+                    return False
+                revision = current_revision
+            previous_attempts = c.state["attempts"]["revision"]
+            previous_reason = c.state.get("reason")
+            c.consume_revision_attempt(reason=reason)
+
+            def restore():
+                c.state["attempts"]["revision"] = previous_attempts
+                c.state["reason"] = previous_reason
+                c.save()
+                c.publish()
+
+            try:
+                # Preserve an already gate-verified head (such as a main refresh) before launching the worker
+                # so an interrupted revision resumes from it instead of re-consuming a main-refresh attempt.
+                remote = c.git("ls-remote", "--heads", "origin", f"refs/heads/{branch}").split()
+                if len(remote) != 2 or remote[0] != c.state["head"]:
+                    self.push(branch, kind="implementation")
+                else:
+                    c.publish()
+                # Re-check live PR review state immediately before worker spawn so a maintainer veto,
+                # PR closure, or external branch push arriving during push or checkpoint publication cannot be bypassed.
+                self.ensure_no_blocking_pr_review_state(
+                    expected_head=c.state["head"],
+                    expected_pr_number=original_pr_number,
+                )
+                if source == "droid-review":
+                    pr_final = self.view(original_pr_number)
+                    if (pr_final.get("state") != "OPEN"
+                            or pr_final.get("isDraft") is not False
+                            or pr_final.get("baseRefName") != "main"
+                            or pr_final.get("headRefOid") != c.state["head"]):
+                        raise ValueError("PR target, head, or draft state changed while verifying review state")
+                    final_revision = self.open_droid_review_revision(pr_final)
+                    if final_revision is None:
+                        restore()
+                        return False
+                    revision = final_revision
+                _check_deadline(deadline, "external wait budget exhausted before launching review revision")
+            except (Cancelled, BudgetExhausted):
+                raise
+            except Exception:
+                restore()
+                raise
+        feedback = c.revision_feedback(revision.findings, handoff=True, source=source)
         c.adopt(c.worker(self.issue, "implement", feedback=feedback))
         self.verify_handoff_invariants(require_handoff_status=True)
         c.commit(f"fix(factory): revise issue-{c.issue_number}")
+        return True
+
+    def fetch_unresolved_threads(self, thread_nodes):
+        """Fetch comment bodies only for unresolved threads while auditing bot-resolved participants."""
+        unresolved_ids = []
+        list_blocking_ids = set()
+        blocking = []
+        for node in thread_nodes:
+            if not isinstance(node, dict):
+                blocking.append(node)
+                continue
+            if node.get("isResolved") is True:
+                # Independent defense-in-depth: unless a verified human User resolved the thread,
+                # any non-bot reply or truncated comment history must still block delivery.
+                if _is_resolved_thread_blocking(node):
+                    blocking.append(node)
+                continue
+            thread_id = node.get("id")
+            if not isinstance(thread_id, str) or not thread_id:
+                blocking.append(node)
+                continue
+            if "comments" in node and not _thread_comments_are_bot_only(node):
+                list_blocking_ids.add(thread_id)
+            unresolved_ids.append(thread_id)
+        if not unresolved_ids:
+            return [], blocking
+        fetched = {}
+        for index in range(0, len(unresolved_ids), THREAD_FETCH_BATCH):
+            batch = unresolved_ids[index:index + THREAD_FETCH_BATCH]
+            args = ["api", "graphql", "-f", f"query={THREAD_COMMENTS_QUERY}"]
+            for thread_id in batch:
+                args.extend(["-f", f"ids[]={thread_id}"])
+            payload = self.c.forge.read(*args)
+            nodes = (payload.get("data") or {}).get("nodes")
+            if not isinstance(nodes, list) or len(nodes) != len(batch):
+                raise ValueError("review threads are unresolved or exceed bounded readback")
+            for expected_id, detail in zip(batch, nodes):
+                if isinstance(detail, dict) and detail.get("id") == expected_id:
+                    fetched[expected_id] = detail
+                else:
+                    blocking.append({"id": expected_id, "isResolved": False})
+        bot_threads, extra_blocking = classify_unresolved_threads(
+            [fetched[thread_id] for thread_id in unresolved_ids if thread_id in fetched],
+            list_blocking_ids=frozenset(list_blocking_ids),
+        )
+        return bot_threads, blocking + extra_blocking
+
+    def read_pr_threads(self, pr_number):
+        owner, repo = self.c.repository.split("/")
+        value = self.c.forge.read(
+            "api", "graphql",
+            "-f", f"query={PR_CHECKS_QUERY}",
+            "-f", f"owner={owner}",
+            "-f", f"repo={repo}",
+            "-F", f"number={pr_number}",
+        )
+        repository = value["data"]["repository"]
+        pr_data = repository["pullRequest"]
+        thread_nodes = validated_connection(pr_data.get("reviewThreads"), "review threads")
+        bot_threads, blocking_threads = self.fetch_unresolved_threads(thread_nodes)
+        return repository, pr_data, bot_threads, blocking_threads
+
+    def evaluate_review_state(
+        self, pr, bot_threads, blocking_threads, *, kind, pending_on_missing, deadline=None,
+    ):
+        """Shared bounded review-evidence evaluation for resume and delivery wait paths."""
+        if blocking_threads or (bot_threads and kind != "implementation"):
+            raise ValueError("review threads are unresolved or exceed bounded readback")
+        c = self.c
+        head = c.state["head"]
+        base_oid = pr.get("baseRefOid") or ""
+        with self._bounded_forge(deadline):
+            comments = c.forge.fetch_issue_comments(pr["number"])
+            if unaddressed_lean_review(comments, head, base_oid):
+                raise ValueError("unaddressed Claude lean-review findings on current head; fix or answer before merging")
+            try:
+                run_id, review_state, is_resolved = completed_review_details(
+                    c.forge, comments, head, pr["number"], "main", base_oid, require_resolved=False,
+                )
+            except (Cancelled, BudgetExhausted):
+                raise
+            except (ReviewEvidenceMissing, ReviewEvidencePending):
+                if pending_on_missing:
+                    raise Pending("trusted current-head code/security review is pending") from None
+                return None
+        if not is_resolved:
+            if kind != "implementation":
+                raise ValueError("trusted current-head code/security review has unresolved findings")
+            self._verify_bot_thread_eligibility(
+                frozenset(thread["finding_id"] for thread in bot_threads),
+                review_state,
+                is_resolved,
+            )
+            findings = open_review_findings(review_state)
+            if not findings:
+                raise ValueError("trusted current-head code/security review has unresolved findings")
+            return ("revise", ReviewRevisionNeeded(findings, deadline=deadline))
+        return ("clean", run_id)
+
+    def apply_review_revision(self, *, expected_pr_number=None, deadline=None):
+        branch = self.c.state["branch"]
+        if not self.revise_implementation(
+            None, source="droid-review", expected_pr_number=expected_pr_number, deadline=deadline,
+        ):
+            return False
+        if not self.quality(branch=branch, kind="implementation"):
+            self.push(branch, kind="implementation")
+        return True
+
+    def open_droid_review_revision(self, pr, *, deadline=None):
+        """Return ReviewRevisionNeeded when an open implementation PR already has actionable Droid findings."""
+        c = self.c
+        head = c.state["head"]
+        base_oid = pr.get("baseRefOid") or ""
+        if (pr.get("state") != "OPEN" or pr.get("isDraft")
+                or pr.get("baseRefName") != "main" or pr.get("headRefOid") != head
+                or not re.fullmatch(r"[a-f0-9]{40}", base_oid)):
+            return None
+        with self._bounded_forge(deadline):
+            _, pr_data, bot_threads, blocking_threads = self.read_pr_threads(pr["number"])
+            if pr_data.get("reviewDecision") == "CHANGES_REQUESTED":
+                raise ValueError("PR has requested changes; resolve before merging")
+            outcome = self.evaluate_review_state(
+                pr, bot_threads, blocking_threads, kind="implementation",
+                pending_on_missing=False,
+            )
+            if outcome and outcome[0] == "revise":
+                self._refresh_live_pr_review_state(
+                    pr["number"], expected_head=head, expected_base=base_oid,
+                    expected_draft=False,
+                )
+                # Re-verify the trusted summary/session after refreshing live PR state so a superseding
+                # clean or pending same-head review arriving during Actions lookups never returns stale findings.
+                comments_after = c.forge.fetch_issue_comments(pr["number"])
+                if unaddressed_lean_review(comments_after, head, base_oid):
+                    raise ValueError("unaddressed Claude lean-review findings on current head; fix or answer before merging")
+                try:
+                    _, fresh_state, fresh_resolved = completed_review_details(
+                        c.forge, comments_after, head, pr["number"], "main", base_oid,
+                        require_resolved=False,
+                    )
+                except (Cancelled, BudgetExhausted):
+                    raise
+                except (ReviewEvidenceMissing, ReviewEvidencePending):
+                    return None
+                # Re-verify live PR identity, review decision, and thread participants after the final
+                # Actions lookup so a late maintainer veto arriving during evidence verification blocks launch.
+                final_ids = self._refresh_live_pr_review_state(
+                    pr["number"], expected_head=head, expected_base=base_oid,
+                    expected_draft=False,
+                )
+                self._verify_bot_thread_eligibility(final_ids, fresh_state, fresh_resolved)
+                if fresh_resolved:
+                    return None
+                fresh_findings = open_review_findings(fresh_state)
+                if not fresh_findings:
+                    raise ValueError("trusted current-head code/security review has unresolved findings")
+                return ReviewRevisionNeeded(fresh_findings, deadline=deadline)
+        return None
 
     def quality(self, branch=None, kind=None):
         allow_revision = kind == "implementation" and branch == self.c.state["branch"]
@@ -342,9 +801,10 @@ class Delivery:
             raise ValueError("delivery requires a non-draft PR targeting main")
         return value
 
-    def checks(self, pr):
+    def checks(self, pr, *, kind=None, deadline=None):
         c = self.c
         head = c.state["head"]
+        _check_deadline(deadline)
         if pr.get("headRefOid") != head or pr.get("state") != "OPEN":
             raise ValueError("PR head changed or is not open; invalidate all delivery evidence")
         base_oid = pr.get("baseRefOid") or ""
@@ -372,15 +832,10 @@ class Delivery:
             if not matching or matching[0].get("status") != "completed":
                 raise Pending("required current-head CI is pending")
             if matching[0].get("conclusion") != "success":
-                kind = "feature-specific test-pipeline" if requirement.get("feature") else "current-head CI"
-                raise ValueError(f"required {kind} failed or was skipped")
-        owner, repo = c.repository.split("/")
-        value = c.forge.read("api", "graphql", "-f", f"query={PR_CHECKS_QUERY}", "-f", f"owner={owner}",
-                             "-f", f"repo={repo}", "-F", f"number={pr['number']}")
-        repository = value["data"]["repository"]
-        pr_data = repository["pullRequest"]
-        thread_nodes = validated_connection(pr_data.get("reviewThreads"), "review threads")
-        if any(thread.get("isResolved") is not True for thread in thread_nodes):
+                kind_name = "feature-specific test-pipeline" if requirement.get("feature") else "current-head CI"
+                raise ValueError(f"required {kind_name} failed or was skipped")
+        repository, pr_data, bot_threads, blocking_threads = self.read_pr_threads(pr["number"])
+        if blocking_threads or (bot_threads and kind != "implementation"):
             raise ValueError("review threads are unresolved or exceed bounded readback")
         classic = main_classic_rules(repository.get("ref"))
         if any(rule.get("requiresCommitSignatures") is True for rule in classic):
@@ -389,6 +844,24 @@ class Delivery:
         decision = pr_data.get("reviewDecision")
         if decision == "CHANGES_REQUESTED":
             raise ValueError("PR has requested changes; resolve before merging")
+        if kind != "implementation" and (decision == "REVIEW_REQUIRED" or (needs_approval and decision != "APPROVED")):
+            raise ValueError("required PR approval is missing; cannot bypass approval rules")
+        merge_state = pr_data.get("mergeStateStatus")
+        if merge_state == "UNKNOWN":
+            raise Pending("PR mergeability status is pending")
+        if merge_state == "BEHIND":
+            raise Pending("PR branch is behind main")
+        allowed_states = ("CLEAN", "HAS_HOOKS", "BLOCKED") if kind == "implementation" else ("CLEAN", "HAS_HOOKS")
+        if merge_state not in allowed_states:
+            raise ValueError(f"PR is not mergeable under branch protection ({merge_state}); "
+                             "cannot bypass protection")
+        outcome = self.evaluate_review_state(
+            pr, bot_threads, blocking_threads, kind=kind,
+            pending_on_missing=True, deadline=deadline,
+        )
+        if outcome[0] == "revise":
+            return outcome
+        _, run_id = outcome
         if decision == "REVIEW_REQUIRED" or (needs_approval and decision != "APPROVED"):
             raise ValueError("required PR approval is missing; cannot bypass approval rules")
         if needs_approval:
@@ -398,24 +871,12 @@ class Delivery:
                 raise ValueError("required PR approval count is not met; cannot bypass approval rules")
             if needs_last_push and not any((item.get("commit") or {}).get("oid") == head for item in approved):
                 raise ValueError("required last-push PR approval is missing; cannot bypass approval rules")
-        merge_state = pr_data.get("mergeStateStatus")
-        if merge_state == "UNKNOWN":
-            raise Pending("PR mergeability status is pending")
-        if merge_state == "BEHIND":
-            raise Pending("PR branch is behind main")
+        if bot_threads:
+            raise ValueError("review threads are unresolved or exceed bounded readback")
         if merge_state not in ("CLEAN", "HAS_HOOKS"):
             raise ValueError(f"PR is not mergeable under branch protection ({merge_state}); "
                              "cannot bypass protection")
-        comments = c.forge.fetch_issue_comments(pr["number"])
-        if unaddressed_lean_review(comments, head, base_oid):
-            raise ValueError("unaddressed Claude lean-review findings on current head; fix or answer before merging")
-        try:
-            run_id = completed_review(c.forge, comments, head, pr["number"], "main", base_oid)
-        except ValueError:
-            raise Pending("trusted current-head code/security review is pending") from None
-        c.state["evidence"] = [f"https://github.com/{c.repository}/actions/runs/{run_id}"]
-        c.save()
-        return base_oid, needs_approval
+        return ("ready", base_oid, needs_approval, run_id)
 
     def remote_main(self):
         remote = self.c.git("ls-remote", "origin", "refs/heads/main").split()
@@ -426,16 +887,22 @@ class Delivery:
     def main_moved(self):
         return self.remote_main() != self.c.git("rev-parse", "origin/main")
 
-    def wait(self, number):
-        """Return (verified_base_oid, needs_approval) once evidence passes, or None when main moved."""
-        deadline = time.monotonic() + self.c.policy["external_wait_seconds"]
+    def wait(self, number, *, kind=None, deadline=None):
+        """Return (verified_base_oid, needs_approval), None on main move, or raise ReviewRevisionNeeded."""
+        deadline = time.monotonic() + self.c.policy["external_wait_seconds"] if deadline is None else deadline
         while True:
             self.c.budget.remaining(1)
             try:
-                verified = self.checks(self.view(number))
+                with self._bounded_forge(deadline):
+                    outcome = self.checks(self.view(number), kind=kind, deadline=deadline)
                 if time.monotonic() > deadline:
                     raise ValueError("external wait budget exhausted during verification; resume this PR")
-                return verified
+                if outcome[0] == "revise":
+                    raise outcome[1]
+                _, base_oid, needs_approval, run_id = outcome
+                self.c.state["evidence"] = [f"https://github.com/{self.c.repository}/actions/runs/{run_id}"]
+                self.c.save()
+                return base_oid, needs_approval
             except Pending as error:
                 # Main movement does not re-trigger review of an unchanged head, so waiting longer cannot help.
                 if self.main_moved():
@@ -523,12 +990,27 @@ class Delivery:
         # Preserve PR identity before any ref update so interrupted runs can always recover it.
         c.publish()
         stale_base = None
+        wait_deadline = None
         while True:
             self.refresh(branch, stale_base=stale_base, kind=kind)
             stale_base = None
             c.quality().handoff()
             before_wait_main = c.git("rev-parse", "origin/main")
-            verified = self.wait(pr["number"])
+            try:
+                verified = (
+                    self.wait(pr["number"], kind=kind)
+                    if wait_deadline is None
+                    else self.wait(pr["number"], kind=kind, deadline=wait_deadline)
+                )
+            except ReviewRevisionNeeded as revision:
+                if kind != "implementation":
+                    raise ValueError("trusted current-head code/security review has unresolved findings") from None
+                revised = self.apply_review_revision(
+                    expected_pr_number=pr["number"], deadline=revision.deadline,
+                )
+                wait_deadline = None if revised else revision.deadline
+                continue
+            wait_deadline = None
             if verified is None:
                 stale_base = before_wait_main
                 continue
@@ -568,6 +1050,11 @@ class Delivery:
             final_comments = c.forge.fetch_issue_comments(pr["number"])
             if unaddressed_lean_review(final_comments, c.state["head"], verified_base):
                 raise ValueError("unaddressed Claude lean-review findings on current head; fix or answer before merging")
+            _, final_pr_data, final_bot_threads, final_blocking_threads = self.read_pr_threads(pr["number"])
+            if final_blocking_threads or final_bot_threads:
+                raise ValueError("review threads are unresolved or exceed bounded readback")
+            if final_pr_data.get("reviewDecision") == "CHANGES_REQUESTED":
+                raise ValueError("PR has requested changes; resolve before merging")
             c.state.setdefault("verified", {})[kind] = {
                 "pr": pr["number"], "head": c.state["head"], "base": verified_base}
             c.save()
@@ -704,12 +1191,30 @@ class Delivery:
             c.state["delivery_pr"] = implementation["number"]
         else:
             if existing:
+                # Reject blocking threads or CHANGES_REQUESTED on any existing PR (including drafts)
+                # before preparation or quality checks can commit or launch a revision worker.
+                # For a draft PR whose pushed head has no completed review yet (Droid skips drafts),
+                # allow safe adoption toward ready-for-review while still rejecting completed-review
+                # dismissed/unknown bot threads and still blocking revision workers on unverified threads.
+                self.ensure_no_blocking_pr_review_state(
+                    existing,
+                    allow_pending_draft_bot_threads=True,
+                )
                 c.git("fetch", "origin", branch)
                 c.git("merge", "--ff-only", f"origin/{branch}")
                 c.state["head"] = c.git("rev-parse", "HEAD")
                 c.state["evidence"] = []
             self.prepare_implementation(adopting=bool(existing))
-            if not self.quality(branch=branch, kind="implementation"):
+            review_revision = None
+            if existing and existing[0].get("state") == "OPEN" and not existing[0].get("isDraft"):
+                pr_view = self.view(existing[0]["number"])
+                if pr_view.get("headRefOid") == c.state["head"]:
+                    review_revision = self.open_droid_review_revision(pr_view)
+            if review_revision is not None and self.apply_review_revision(
+                expected_pr_number=existing[0]["number"], deadline=review_revision.deadline,
+            ):
+                pass
+            elif not self.quality(branch=branch, kind="implementation"):
                 self.push(branch, kind="implementation")
             implementation = self.merge(branch, self.ensure_pr(branch, "implementation"),
                                         "delivery_pr", "implementation")

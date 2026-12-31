@@ -1,0 +1,196 @@
+"""Unit tests for Slice 3 read-only PR thread audit and Droid-review revision loop."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import factorylib.delivery as delivery_mod  # noqa: E402
+from factorylib.delivery import ReviewRevisionNeeded  # noqa: E402
+from factorylib.process import BudgetExhausted, Cancelled  # noqa: E402
+from factory_delivery_helpers import (  # noqa: E402
+    BASE_B, HEAD_A, StubForge, droid_jobs, make_delivery, pr_view, review_run, summary_comment,
+)
+
+
+def _clean(run_id):
+    return summary_comment(run_id, [{"id": "f-1", "sev": "P2", "state": "resolved"}])
+
+
+def _open(run_id, fid="f-1"):
+    finding = {"id": fid, "title": "Fix README", "severity": "P2",
+               "path": "README.md", "line": 1, "body": "Fix it.", "state": "open"}
+    return summary_comment(run_id, [{"id": fid, "sev": "P2", "state": "open", "finding": finding}],
+                           security_line="Security review: 1 finding.")
+
+
+def _threads(bot=(), blocking=(), decision="REVIEW_REQUIRED"):
+    return (HEAD_A, {"reviewDecision": decision}, list(bot), list(blocking))
+
+
+class DeliveryReviewLoopTests(unittest.TestCase):
+    def enforces_external_wait_deadline_before_review_revision(self):
+        ctrl, delivery = make_delivery(StubForge(), wait_seconds=10)
+        ticks = iter([100.0, 111.0])
+        delivery.checks = lambda _pr, kind=None, deadline=None: (
+            "revise", ReviewRevisionNeeded(["[P2] (f-1) README.md:1 Fix"], deadline=deadline))
+        with mock.patch.object(delivery_mod.time, "monotonic", side_effect=lambda: next(ticks)):
+            with self.assertRaisesRegex(ValueError, "external wait budget exhausted"):
+                delivery.wait(42, kind="implementation")
+        self.assertEqual(ctrl.saves, [])
+
+    def propagates_cancellation_and_budget_exhaustion_during_resume_review_readback(self):
+        for exc_cls in (Cancelled, BudgetExhausted):
+            with self.subTest(exc=exc_cls.__name__):
+                _, delivery = make_delivery(StubForge(), threads_fn=lambda _n: ({}, {}, [], []))
+                with mock.patch.object(delivery_mod, "completed_review_details", side_effect=exc_cls("stop")):
+                    with self.assertRaises(exc_cls):
+                        delivery.open_droid_review_revision(pr_view())
+
+    def verifies_published_review_even_when_bot_threads_are_empty(self):
+        forge = StubForge(comments_fn=lambda _p: [summary_comment(779, [])],
+                          runs={779: review_run(42, conclusion="failure")})
+        _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads())
+        with self.assertRaisesRegex(ValueError, "failed verification"):
+            delivery.ensure_no_blocking_pr_review_state(expected_head=HEAD_A)
+
+    def skips_droid_review_revision_without_charging_budget_when_findings_cleared_on_same_head(self):
+        forge = StubForge(comments_fn=lambda _p: [_clean(830)], runs={830: review_run(42)})
+        ctrl, delivery = make_delivery(forge, threads_fn=lambda _n: _threads())
+        self.assertFalse(delivery.revise_implementation(ReviewRevisionNeeded(["stale"]), source="droid-review"))
+        self.assertEqual((ctrl.consumed, ctrl.workers), ([], []))
+
+    def rejects_droid_revision_when_findings_clear_or_pr_closes_during_checkpoint_publication(self):
+        for scenario in ("cleared", "closed"):
+            with self.subTest(scenario=scenario):
+                pub = {"done": False}
+                forge = StubForge(
+                    comments_fn=lambda _p: [_clean(901)] if scenario == "cleared" and pub["done"] else [_open(900)],
+                    runs={900: review_run(42), 901: review_run(42)})
+                ctrl, delivery = make_delivery(
+                    forge,
+                    prs_fn=lambda _b: [] if scenario == "closed" and pub["done"] else [{"number": 42, "state": "OPEN", "isDraft": False}],
+                    threads_fn=lambda _n: _threads() if scenario == "cleared" and pub["done"] else _threads([{"finding_id": "f-1"}]))
+                ctrl.publish = lambda: (pub.__setitem__("done", True), setattr(ctrl, "publishes", ctrl.publishes + 1))
+                if scenario == "cleared":
+                    self.assertFalse(delivery.revise_implementation(ReviewRevisionNeeded(["stale"]), source="droid-review"))
+                    self.assertEqual(ctrl.state["attempts"]["revision"], 0)
+                else:
+                    with self.assertRaisesRegex(ValueError, "PR target, head, or draft state changed"):
+                        delivery.revise_implementation(ReviewRevisionNeeded(["stale"]), source="droid-review")
+                self.assertEqual(ctrl.workers, [])
+
+    def rejects_scorer_revision_when_open_pr_closes_during_checkpoint_publication(self):
+        pub = {"done": False}
+        forge = StubForge(comments_fn=lambda _p: [_open(905)], runs={905: review_run(42)})
+        ctrl, delivery = make_delivery(
+            forge,
+            prs_fn=lambda _b: [] if pub["done"] else [{"number": 42, "state": "OPEN", "isDraft": False}],
+            threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
+        ctrl.publish = lambda: pub.__setitem__("done", True)
+        with self.assertRaisesRegex(ValueError, "PR target, head, or draft state changed"):
+            delivery.revise_implementation(ReviewRevisionNeeded(["scorer finding"]), source="scorers")
+        self.assertEqual(ctrl.state["attempts"]["revision"], 0)
+        self.assertEqual(ctrl.workers, [])
+
+    def rolls_back_revision_attempt_when_deadline_expires_before_worker_launch(self):
+        forge = StubForge(comments_fn=lambda _p: [_open(930)], runs={930: review_run(42)})
+        ctrl, delivery = make_delivery(forge, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
+        ctrl.publish = lambda: setattr(forge, "expired", True)
+        ticks = iter([100.0] * 30)
+        with mock.patch.object(delivery_mod.time, "monotonic", side_effect=lambda: 200.0 if getattr(forge, "expired", False) else next(ticks)):
+            with self.assertRaisesRegex(ValueError, "external wait budget exhausted"):
+                delivery.revise_implementation(ReviewRevisionNeeded(["stale"]), source="droid-review", deadline=150.0)
+        self.assertEqual(ctrl.state["attempts"]["revision"], 0)
+        self.assertEqual(ctrl.workers, [])
+
+    def preserves_wait_deadline_when_review_revision_is_noop_in_merge(self):
+        class FakeQuality:
+            def handoff(self):
+                pass
+
+        seen = []
+        ctrl, delivery = make_delivery(StubForge())
+        ctrl.quality = FakeQuality
+
+        def fake_wait(_num, *, kind=None, deadline=None):
+            seen.append(deadline)
+            raise ReviewRevisionNeeded(["[P2] (f-1) README.md:1 Fix"], deadline=123.0) if len(seen) == 1 else ValueError("stop")
+
+        with (mock.patch.object(delivery, "refresh", return_value=False),
+              mock.patch.object(delivery, "wait", side_effect=fake_wait),
+              mock.patch.object(delivery, "apply_review_revision", return_value=False)):
+            with self.assertRaisesRegex(ValueError, "stop"):
+                delivery.merge("feat/issue-42-demo", {"number": 42, "state": "OPEN"}, "delivery_pr", "implementation")
+        self.assertEqual(seen, [None, 123.0])
+
+    def rechecks_trusted_summary_freshness_in_open_droid_review_revision(self):
+        calls = {"n": 0}
+
+        def comments_fn(_p):
+            calls["n"] += 1
+            return [_open(910)] if calls["n"] == 1 else [_clean(911)]
+
+        forge = StubForge(comments_fn=comments_fn, runs={910: review_run(42), 911: review_run(42)})
+        _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}] if calls["n"] == 1 else []))
+        self.assertIsNone(delivery.open_droid_review_revision(pr_view()))
+
+    def rejects_late_maintainer_veto_arriving_during_final_open_droid_review_verification(self):
+        cases = (
+            ("human-thread", "review threads are unresolved", _threads(blocking=[{"id": "PRRT_late"}])),
+            ("changes-requested", "PR has requested changes", _threads([{"finding_id": "f-1"}], decision="CHANGES_REQUESTED")),
+            ("unknown-bot-thread", "review threads are unresolved", _threads([{"finding_id": "f-unknown"}])),
+        )
+        for veto, expected_err, late_threads in cases:
+            with self.subTest(veto=veto):
+                lookups = {"n": 0}
+
+                def jobs_fn(_r, _a):
+                    lookups["n"] += 1
+                    return droid_jobs()
+
+                forge = StubForge(comments_fn=lambda _p: [_open(920)], runs={920: review_run(42)}, jobs_fn=jobs_fn)
+                ctrl, delivery = make_delivery(
+                    forge, threads_fn=lambda _n: late_threads if lookups["n"] >= 6 else _threads([{"finding_id": "f-1"}]))
+                with self.assertRaisesRegex(ValueError, expected_err):
+                    delivery.revise_implementation(ReviewRevisionNeeded(["stale"]), source="droid-review")
+                self.assertEqual(ctrl.workers, [])
+
+    def rejects_late_human_reply_on_bot_resolved_thread_before_merge(self):
+        class FakeQuality:
+            def handoff(self):
+                pass
+
+        forge = StubForge(read_fn=lambda *_a: {
+            "headRefOid": HEAD_A, "baseRefName": "main", "baseRefOid": BASE_B, "isDraft": False,
+            "state": "OPEN", "closingIssuesReferences": [], "reviewDecision": None, "mergeStateStatus": "CLEAN"})
+        ctrl, delivery = make_delivery(
+            forge, threads_fn=lambda _n: _threads(blocking=[{"id": "PRRT_bot_late_human", "isResolved": True}], decision=None))
+        ctrl.quality = FakeQuality
+        with (mock.patch.object(delivery, "refresh", return_value=False),
+              mock.patch.object(delivery, "wait", return_value=(BASE_B, False)),
+              mock.patch.object(delivery, "atomic_merge") as atomic_mock):
+            with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
+                delivery.merge("feat/issue-42-demo", {"number": 42, "state": "OPEN"}, "delivery_pr", "implementation")
+        self.assertNotIn("verified", ctrl.state)
+        atomic_mock.assert_not_called()
+
+
+def load_tests(_loader, _tests, _pattern):
+    return unittest.TestSuite(DeliveryReviewLoopTests(name) for name in (
+        "enforces_external_wait_deadline_before_review_revision",
+        "propagates_cancellation_and_budget_exhaustion_during_resume_review_readback",
+        "verifies_published_review_even_when_bot_threads_are_empty",
+        "skips_droid_review_revision_without_charging_budget_when_findings_cleared_on_same_head",
+        "rejects_droid_revision_when_findings_clear_or_pr_closes_during_checkpoint_publication",
+        "rejects_scorer_revision_when_open_pr_closes_during_checkpoint_publication",
+        "rechecks_trusted_summary_freshness_in_open_droid_review_revision",
+        "rejects_late_maintainer_veto_arriving_during_final_open_droid_review_verification",
+        "rejects_late_human_reply_on_bot_resolved_thread_before_merge",
+        "rolls_back_revision_attempt_when_deadline_expires_before_worker_launch",
+        "preserves_wait_deadline_when_review_revision_is_noop_in_merge"))
