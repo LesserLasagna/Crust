@@ -6,6 +6,7 @@ from datetime import datetime
 import json
 import os
 import re
+import subprocess
 import time
 
 from .process import run
@@ -52,8 +53,15 @@ class Forge:
         if self._deadline is not None and time.monotonic() >= self._deadline:
             raise ValueError("external wait budget exhausted during forge read; resume this PR")
 
+    def _execute(self, argv):
+        try:
+            return self.execute(argv, timeout=self._effective_timeout())
+        except subprocess.TimeoutExpired as exc:
+            self._check_deadline_exhausted()
+            raise ValueError("forge read timed out; retry") from exc
+
     def read(self, *args):
-        code, output = self.execute([self.binary, *args], timeout=self._effective_timeout())
+        code, output = self._execute([self.binary, *args])
         if code:
             self._check_deadline_exhausted()
             raise ValueError("forge read failed; verify effective token access")
@@ -93,9 +101,9 @@ class Forge:
         items = []
         separator = "&" if "?" in path else "?"
         for page in range(1, MAX_PAGES + 1):
-            code, output = self.execute(
+            code, output = self._execute(
                 [self.binary, "api", f"{path}{separator}per_page={PER_PAGE}&page={page}", "--include"],
-                timeout=self._effective_timeout())
+            )
             if code:
                 self._check_deadline_exhausted()
                 raise ValueError("forge read failed; verify effective token access")
@@ -122,9 +130,9 @@ class Forge:
         return base64.b64decode(value["content"]).decode("utf-8")
 
     def capabilities(self):
-        code, output = self.execute(
+        code, output = self._execute(
             [self.binary, "api", f"repos/{self.repository}", "--include"],
-            timeout=self._effective_timeout())
+        )
         if code:
             self._check_deadline_exhausted()
             raise ValueError("repository access unavailable")
@@ -310,12 +318,26 @@ def _jobs_have_succeeded_droid_steps(jobs):
     )
 
 
-def _has_succeeded_droid_review_steps(forge, run_id, attempt_num):
+def _fetch_attempt_jobs(forge, run_id, attempt_num):
     if not isinstance(attempt_num, int) or attempt_num <= 0:
-        return False
+        return None
     jobs_payload = forge.api(f"actions/runs/{run_id}/attempts/{attempt_num}/jobs?per_page=100")
-    jobs = jobs_payload.get("jobs") if isinstance(jobs_payload, dict) else None
-    return _jobs_have_succeeded_droid_steps(jobs)
+    return jobs_payload.get("jobs") if isinstance(jobs_payload, dict) else None
+
+
+def _has_succeeded_droid_review_steps(forge, run_id, attempt_num):
+    return _jobs_have_succeeded_droid_steps(_fetch_attempt_jobs(forge, run_id, attempt_num))
+
+
+def _parse_single_state_marker(top_level):
+    state_markers = _standalone_markers(top_level, r"droid-review-state:v1 (\{.*?\})")
+    if len(state_markers) != 1:
+        return None
+    try:
+        parsed_state = json.loads(state_markers[0][1])
+    except ValueError:
+        return None
+    return parsed_state if isinstance(parsed_state, dict) else None
 
 
 def _strip_embedded_summary_blocks(body):
@@ -377,6 +399,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
     best_pending = None
     best_failed = None
     best_skipped = None
+    skipped_retained_same_head = False
     best_completed = None
     observed_completed_sessions = set()
     unobserved_success_sessions = {}
@@ -386,6 +409,23 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         existing = unobserved_success_sessions.get(key)
         if existing is None or _session_gt(order, existing):
             unobserved_success_sessions[key] = order
+
+    def _record_live_session(run_obj, session_run_id, session_attempt, *, mark_failed_as_reviewed):
+        nonlocal best_pending, best_failed, saw_current_head_review
+        session_key = (session_run_id, session_attempt)
+        session_order = _session_order_key(run_obj, session_run_id, session_attempt)
+        status = run_obj.get("status")
+        conclusion = run_obj.get("conclusion")
+        if status in PENDING_RUN_STATUSES and conclusion is None:
+            if best_pending is None or _session_gt(session_order, best_pending):
+                best_pending = session_order
+        elif status == "completed" and conclusion == "success":
+            _record_unobserved_success(session_key, session_order)
+        else:
+            if mark_failed_as_reviewed:
+                saw_current_head_review = True
+            if best_failed is None or _session_gt(session_order, best_failed):
+                best_failed = session_order
 
     for comment in comments:
         if comment.get("user", {}).get("login") not in TRUSTED_REVIEW_BOT_REST_LOGINS:
@@ -415,22 +455,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 session_attempt = live_attempt
             else:
                 session_attempt = live_attempt if isinstance(live_attempt, int) else 0
-            session_key = (active_run_id, session_attempt)
-            session_order = _session_order_key(active_run, active_run_id, session_attempt)
-            status = active_run.get("status")
-            conclusion = active_run.get("conclusion")
-            if status in PENDING_RUN_STATUSES and conclusion is None:
-                if best_pending is None or _session_gt(session_order, best_pending):
-                    best_pending = session_order
-            elif status == "completed" and conclusion == "success":
-                # Run finished between comment read and run lookup; defer until completed
-                # markers are scanned so an observed failed/skipped completion is not masked.
-                _record_unobserved_success(session_key, session_order)
-            else:
-                # Failed, cancelled, or otherwise terminal non-success run must fail closed.
-                saw_current_head_review = True
-                if best_failed is None or _session_gt(session_order, best_failed):
-                    best_failed = session_order
+            _record_live_session(active_run, active_run_id, session_attempt, mark_failed_as_reviewed=True)
         completed_markers = _standalone_markers(
             top_level,
             r"droid-review-completed:v1 head=([a-f0-9]{40}) run=([0-9]+) attempt=([0-9]+)",
@@ -472,35 +497,27 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             if not isinstance(live_attempt, int) or live_attempt < skip_attempt:
                 continue
             if live_attempt > skip_attempt:
-                live_key = (skip_run_id, live_attempt)
-                live_order = _session_order_key(skip_run, skip_run_id, live_attempt)
-                status = skip_run.get("status")
-                conclusion = skip_run.get("conclusion")
-                if status in PENDING_RUN_STATUSES and conclusion is None:
-                    if best_pending is None or _session_gt(live_order, best_pending):
-                        best_pending = live_order
-                elif status == "completed" and conclusion == "success":
-                    _record_unobserved_success(live_key, live_order)
-                else:
-                    saw_current_head_review = True
-                    if best_failed is None or _session_gt(live_order, best_failed):
-                        best_failed = live_order
+                _record_live_session(skip_run, skip_run_id, live_attempt, mark_failed_as_reviewed=True)
                 continue
             skip_key = (skip_run_id, skip_attempt)
             skip_order = _session_order_key(skip_run, skip_run_id, skip_attempt)
             observed_completed_sessions.add(skip_key)
             if best_skipped is None or _session_gt(skip_order, best_skipped):
                 best_skipped = skip_order
+            retained_state = _parse_single_state_marker(top_level)
+            has_same_head_state = (
+                isinstance(retained_state, dict)
+                and (retained_state.get("head") == head
+                     or retained_state.get("securityReviewedHead") == head)
+            )
+            if has_same_head_state:
+                skipped_retained_same_head = True
+                for prev_attempt in range(skip_attempt - 1, 0, -1):
+                    if _has_succeeded_droid_review_steps(forge, skip_run_id, prev_attempt):
+                        saw_current_head_review = True
+                        break
             continue
-        state_markers = _standalone_markers(top_level, r"droid-review-state:v1 (\{.*?\})")
-        value = None
-        if len(state_markers) == 1:
-            try:
-                parsed_state = json.loads(state_markers[0][1])
-            except ValueError:
-                parsed_state = None
-            if isinstance(parsed_state, dict):
-                value = parsed_state
+        value = _parse_single_state_marker(top_level)
         reviewed_base = value.get("securityReviewedBase") if isinstance(value, dict) else None
         stale_base_match = (
             isinstance(value, dict)
@@ -539,16 +556,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         conclusion = run.get("conclusion")
         if live_attempt > attempt_num:
             # A newer rerun attempt of this workflow run supersedes the completed marker's attempt.
-            live_key = (run_id, live_attempt)
-            live_order = _session_order_key(run, run_id, live_attempt)
-            if status in PENDING_RUN_STATUSES and conclusion is None:
-                if best_pending is None or _session_gt(live_order, best_pending):
-                    best_pending = live_order
-            elif status == "completed" and conclusion == "success":
-                _record_unobserved_success(live_key, live_order)
-            else:
-                if best_failed is None or _session_gt(live_order, best_failed):
-                    best_failed = live_order
+            _record_live_session(run, run_id, live_attempt, mark_failed_as_reviewed=False)
             continue
         session_key = (run_id, attempt_num)
         session_order = _session_order_key(run, run_id, attempt_num)
@@ -570,10 +578,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 if best_failed is None or _session_gt(session_order, best_failed):
                     best_failed = session_order
                 continue
-            jobs_payload = forge.api(
-                f"actions/runs/{run_id}/attempts/{attempt_num}/jobs?per_page=100"
-            )
-            jobs = jobs_payload.get("jobs") if isinstance(jobs_payload, dict) else None
+            jobs = _fetch_attempt_jobs(forge, run_id, attempt_num)
             # Re-read the run after fetching attempt-scoped jobs so a rerun starting mid-verification
             # is treated as retryable pending instead of a terminal failure or mixed-attempt acceptance.
             run_after = forge.api(f"actions/runs/{run_id}")
@@ -589,18 +594,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                     best_failed = session_order
                 continue
             if live_attempt_after > attempt_num:
-                live_key = (run_id, live_attempt_after)
-                live_order = _session_order_key(run_after, run_id, live_attempt_after)
-                status_after = run_after.get("status")
-                conclusion_after = run_after.get("conclusion")
-                if status_after in PENDING_RUN_STATUSES and conclusion_after is None:
-                    if best_pending is None or _session_gt(live_order, best_pending):
-                        best_pending = live_order
-                elif status_after == "completed" and conclusion_after == "success":
-                    _record_unobserved_success(live_key, live_order)
-                else:
-                    if best_failed is None or _session_gt(live_order, best_failed):
-                        best_failed = live_order
+                _record_live_session(run_after, run_id, live_attempt_after, mark_failed_as_reviewed=False)
                 continue
             if not _jobs_have_succeeded_droid_steps(jobs):
                 if best_failed is None or _session_gt(session_order, best_failed):
@@ -658,6 +652,10 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         if session_key in observed_completed_sessions:
             continue
         if best_skipped is not None and _session_le(session_order, best_skipped):
+            if (skipped_retained_same_head and not saw_current_head_review
+                    and _session_cmp(session_order, best_skipped) < 0):
+                if _has_succeeded_droid_review_steps(forge, session_key[0], session_key[1]):
+                    saw_current_head_review = True
             continue
         if best_completed is not None and _session_le(session_order, best_completed[0]):
             continue

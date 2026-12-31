@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import subprocess
 import sys
 import time
 import unittest
@@ -1014,14 +1015,92 @@ class FactoryForgeTests(unittest.TestCase):
                 [make_comment(11, attempt=1)], head, 42, "main", base,
             )
 
-        # 3a. Skipped run 11 + historical run 10 (no prior current-head review) -> Missing (NOT Pending).
+        # 3a. Skipped run 11 + historical run 10 with skipped Droid steps (or older-head state) -> Missing (NOT Pending).
         run10_hist = make_run(10, attempt=1, started_at="2026-12-31T09:00:00Z")
         run11_skip = make_run(11, attempt=1, started_at="2026-12-31T09:10:00Z")
         with self.assertRaises(ReviewEvidenceMissing):
             completed_review_details(
-                FakeForge({10: run10_hist, 11: run11_skip}, [run10_hist, run11_skip]),
+                FakeForge(
+                    {10: run10_hist, 11: run11_skip},
+                    [run10_hist, run11_skip],
+                    jobs_by_key={(10, 1): make_jobs("skipped")},
+                ),
                 [make_comment(11, attempt=1, skipped=True)], head, 42, "main", base,
             )
+
+        older_head_state = json.dumps({
+            "head": "9" * 40,
+            "securityReviewedHead": "9" * 40,
+            "securityReviewedBase": base,
+            "findings": [],
+        })
+        older_state_skip_comment = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-state:v1 {older_head_state} -->\n"
+                "## Review skipped\n"
+                f"<!-- droid-review-completed:v1 head={head} run=11 attempt=1 -->\n"
+            ),
+        }
+        with self.assertRaises(ReviewEvidenceMissing):
+            completed_review_details(
+                FakeForge({10: run10_hist, 11: run11_skip}, [run10_hist, run11_skip]),
+                [older_state_skip_comment], head, 42, "main", base,
+            )
+
+        # 3a-ii. Cross-run sticky skipped rerun retaining same-head state + succeeded prior run 10 -> terminal ValueError.
+        sticky_state = json.dumps({
+            "head": head,
+            "securityReviewedHead": head,
+            "securityReviewedBase": base,
+            "findings": [],
+        })
+        sticky_skip_comment = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-state:v1 {sticky_state} -->\n"
+                "## Review skipped\n\n"
+                "#### Previous review\n"
+                "Security review: no findings.\n"
+                f"<!-- droid-review-completed:v1 head={head} run=11 attempt=1 -->\n"
+            ),
+        }
+        with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+            completed_review_details(
+                FakeForge(
+                    {10: run10_hist, 11: run11_skip},
+                    [run10_hist, run11_skip],
+                    jobs_by_key={(10, 1): make_jobs("success")},
+                ),
+                [sticky_skip_comment], head, 42, "main", base,
+            )
+        self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        # 3a-iii. Same-run multi-attempt sticky skipped rerun (attempt 1 succeeded, attempt 2 skipped) -> terminal ValueError.
+        run73_a2 = make_run(73, attempt=2, started_at="2026-12-31T09:15:00Z")
+        sticky_same_run_skip = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-state:v1 {sticky_state} -->\n"
+                "## Review skipped\n\n"
+                "#### Previous review\n"
+                "Security review: no findings.\n"
+                f"<!-- droid-review-completed:v1 head={head} run=73 attempt=2 -->\n"
+            ),
+        }
+        with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+            completed_review_details(
+                FakeForge(
+                    {73: run73_a2},
+                    [run73_a2],
+                    jobs_by_key={(73, 1): make_jobs("success")},
+                ),
+                [sticky_same_run_skip], head, 42, "main", base,
+            )
+        self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
 
         # 3b. Run 70 clean + run 71 attempt 1 open + run 71 attempt 2 skipped -> terminal ValueError.
         run70_clean = make_run(70, attempt=1, started_at="2026-12-31T09:00:00Z")
@@ -1171,25 +1250,34 @@ class FactoryForgeTests(unittest.TestCase):
             )
         self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
 
-        # 4. Deadline expiring during read / read_paginated / capabilities reports exhausted wait budget.
+        # 4. Deadline expiring during read / read_paginated / capabilities reports exhausted wait budget
+        # for both nonzero exit and subprocess.TimeoutExpired; unbounded timeout reports retryable error.
         class ExpiringForge(Forge):
-            def __init__(self):
+            def __init__(self, *, raise_timeout=False):
+                self._raise_timeout = raise_timeout
                 super().__init__("LesserLasagna/Crust", execute=self._exec)
 
-            def _exec(self, *_a, **_kw):
+            def _exec(self, argv, timeout=None):
                 time.sleep(0.05)
+                if self._raise_timeout:
+                    raise subprocess.TimeoutExpired(argv, timeout)
                 return (1, "")
 
-        exp = ExpiringForge()
-        for label, call in (
-            ("read", lambda: exp.read("api", "repos/LesserLasagna/Crust")),
-            ("read_paginated", lambda: exp.read_paginated("repos/LesserLasagna/Crust/issues")),
-            ("capabilities", exp.capabilities),
-        ):
-            with self.subTest(call=label):
-                with exp.bounded(time.monotonic() + 0.01):
-                    with self.assertRaisesRegex(ValueError, "external wait budget exhausted"):
-                        call()
+        for raise_timeout in (False, True):
+            exp = ExpiringForge(raise_timeout=raise_timeout)
+            for label, call in (
+                ("read", lambda f=exp: f.read("api", "repos/LesserLasagna/Crust")),
+                ("read_paginated", lambda f=exp: f.read_paginated("repos/LesserLasagna/Crust/issues")),
+                ("capabilities", exp.capabilities),
+            ):
+                with self.subTest(raise_timeout=raise_timeout, call=label):
+                    with exp.bounded(time.monotonic() + 0.01):
+                        with self.assertRaisesRegex(ValueError, "external wait budget exhausted"):
+                            call()
+
+        unbounded_exp = ExpiringForge(raise_timeout=True)
+        with self.assertRaisesRegex(ValueError, "forge read timed out; retry"):
+            unbounded_exp.read("api", "repos/LesserLasagna/Crust")
 
 
 def load_tests(_loader, _tests, _pattern):
