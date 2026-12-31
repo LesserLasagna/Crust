@@ -1342,6 +1342,60 @@ class FactoryForgeTests(unittest.TestCase):
             )
         self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
 
+        # 7. Obsolete sticky skip must not fetch prior-attempt jobs when newer clean run 2 wins.
+        class SkipJobsErrorForge(FakeForge):
+            def api(self, endpoint):
+                if endpoint == "actions/runs/1/attempts/1/jobs?per_page=100":
+                    raise ValueError("unavailable")
+                return super().api(endpoint)
+
+        r1_skip = make_run(1, attempt=2, started_at="2026-12-31T08:00:00Z")
+        r2_clean = make_run(2, attempt=1, started_at="2026-12-31T08:10:00Z")
+        sticky_r1 = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-state:v1 {json.dumps({'head': head, 'securityReviewedHead': head, 'securityReviewedBase': base, 'findings': []})} -->\n"
+                "## Review skipped\n"
+                f"<!-- droid-review-completed:v1 head={head} run=1 attempt=2 -->\n"
+            ),
+        }
+        run_id, _, _ = completed_review_details(
+            SkipJobsErrorForge({1: r1_skip, 2: r2_clean}, [r1_skip, r2_clean]),
+            [sticky_r1, make_comment(2)], head, 42, "main", base,
+        )
+        self.assertEqual(run_id, 2)
+
+        # 8. Cross-run sticky skip finds earlier succeeded attempt 1 when attempt 2 skipped Droid.
+        class AttemptJobsForge(FakeForge):
+            def api(self, endpoint):
+                if endpoint == "actions/runs/10/attempts/2/jobs?per_page=100":
+                    return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
+                        {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "skipped"},
+                    ]}]}
+                return super().api(endpoint)
+
+        r10_a2 = make_run(10, attempt=2, started_at="2026-12-31T08:00:00Z")
+        r11_sk = make_run(11, attempt=1, started_at="2026-12-31T08:10:00Z")
+        sticky_r11 = dict(sticky_r1, body=sticky_r1["body"].replace("run=1 attempt=2", "run=11 attempt=1"))
+        with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+            completed_review_details(
+                AttemptJobsForge({10: r10_a2, 11: r11_sk}, [r10_a2, r11_sk]),
+                [sticky_r11], head, 42, "main", base,
+            )
+        self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        # 9. Newer unlisted failed run on accepted ancestor base vetoes older clean stale-base review.
+        r403_fail = dict(make_run(403, status="completed", conclusion="failure", started_at="2026-12-31T09:10:00Z"),
+                         pull_requests=[{"number": 42, "base": {"ref": "main", "sha": old_base}}])
+        with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+            completed_review_details(
+                FakeForge({400: r400}, [r403_fail]),
+                [clean_ancestor], head, 42, "main", base,
+                is_trusted_ancestor=lambda a, b: (a, b) == (old_base, base),
+            )
+        self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
 
 def load_tests(_loader, _tests, _pattern):
     return unittest.TestSuite(

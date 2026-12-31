@@ -342,6 +342,15 @@ def _has_succeeded_droid_review_steps(forge, run_id, attempt_num):
     return _jobs_have_succeeded_droid_steps(_fetch_attempt_jobs(forge, run_id, attempt_num))
 
 
+def _any_attempt_has_droid_steps(forge, run_id, max_attempt):
+    if not isinstance(max_attempt, int) or max_attempt <= 0:
+        return False
+    return any(
+        _has_succeeded_droid_review_steps(forge, run_id, attempt)
+        for attempt in range(max_attempt, 0, -1)
+    )
+
+
 def _parse_single_state_marker(top_level):
     state_markers = _standalone_markers(top_level, r"droid-review-state:v1 (\{.*?\})")
     if len(state_markers) != 1:
@@ -412,7 +421,8 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
     pending_sessions = []
     failed_sessions = []
     skipped_sessions = []
-    skipped_retained_same_head = False
+    older_unobserved_runs = []
+    accepted_ancestor_bases = set()
     completed_sessions = []
     completed_by_key = {}
     observed_completed_sessions = set()
@@ -535,19 +545,13 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             skip_key = (skip_run_id, skip_attempt)
             skip_order = _session_order_key(skip_run, skip_run_id, skip_attempt)
             observed_completed_sessions.add(skip_key)
-            skipped_sessions.append(skip_order)
             retained_state = _parse_single_state_marker(top_level)
             has_same_head_state = (
                 isinstance(retained_state, dict)
                 and (retained_state.get("head") == head
                      or retained_state.get("securityReviewedHead") == head)
             )
-            if has_same_head_state:
-                skipped_retained_same_head = True
-                for prev_attempt in range(skip_attempt - 1, 0, -1):
-                    if _has_succeeded_droid_review_steps(forge, skip_run_id, prev_attempt):
-                        saw_current_head_review = True
-                        break
+            skipped_sessions.append((skip_order, skip_run_id, skip_attempt, has_same_head_state))
             continue
         value = _parse_single_state_marker(top_level)
         reviewed_base = value.get("securityReviewedBase") if isinstance(value, dict) else None
@@ -576,6 +580,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             if not is_trusted_ancestor(reviewed_base, base_sha):
                 saw_current_head_review = True
                 continue
+            accepted_ancestor_bases.add(reviewed_base)
             target_base_sha = reviewed_base
             effective_workflow_ref = reviewed_base
         else:
@@ -653,9 +658,17 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
     for listed_run in workflow_runs:
         if not isinstance(listed_run, dict) or not isinstance(listed_run.get("id"), int):
             continue
-        if not _matches_trusted_review_run(
+        if not (
+            _matches_trusted_review_run(
                 forge, listed_run, head, pr_number, base_ref, base_sha,
-                workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache):
+                workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache)
+            or any(
+                _matches_trusted_review_run(
+                    forge, listed_run, head, pr_number, base_ref, ancestor_base,
+                    workflow_ref=ancestor_base, workflow_match_cache=workflow_match_cache)
+                for ancestor_base in accepted_ancestor_bases
+            )
+        ):
             continue
         listed_id = listed_run["id"]
         listed_attempt = listed_run.get("run_attempt")
@@ -668,18 +681,16 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             pending_sessions.append(listed_order)
         elif listed_status == "completed" and listed_conclusion == "success":
             _record_unobserved_success(listed_key, listed_order)
-        elif (listed_status == "completed"
-                and listed_conclusion not in ("success", "skipped", "neutral")):
+        elif listed_status == "completed" and listed_conclusion in ("skipped", "neutral"):
+            older_unobserved_runs.append((listed_order, listed_id, listed_session_attempt))
+        elif listed_status == "completed":
             saw_current_head_review = True
             failed_sessions.append(listed_order)
     for session_key, session_order in unobserved_success_sessions.items():
         if session_key in observed_completed_sessions:
             continue
-        if any(_is_known_not_newer(session_order, s) for s in skipped_sessions):
-            if (skipped_retained_same_head and not saw_current_head_review
-                    and any(_is_known_strictly_older(session_order, s) for s in skipped_sessions)):
-                if _has_succeeded_droid_review_steps(forge, session_key[0], session_key[1]):
-                    saw_current_head_review = True
+        if any(_is_known_not_newer(session_order, s[0]) for s in skipped_sessions):
+            older_unobserved_runs.append((session_order, session_key[0], session_key[1]))
             continue
         if any(_is_known_not_newer(session_order, c[0]) for c in completed_sessions):
             continue
@@ -692,13 +703,28 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
     if any(
         all(_may_block(p, c[0], strict=True) for c in completed_sessions)
         and all(_may_block(p, f, strict=True) for f in failed_sessions)
-        and all(_may_block(p, s, strict=True) for s in skipped_sessions)
+        and all(_may_block(p, s[0], strict=True) for s in skipped_sessions)
         for p in pending_sessions
     ):
         raise ReviewEvidencePending("current-head code/security review run is still in progress")
     if any(all(_may_block(f, c[0], strict=False) for c in completed_sessions) for f in failed_sessions):
         raise ValueError("current-head code/security review failed verification")
-    if any(all(_may_block(s, c[0], strict=False) for c in completed_sessions) for s in skipped_sessions):
+    blocking_skips = [
+        s for s in skipped_sessions
+        if all(_may_block(s[0], c[0], strict=False) for c in completed_sessions)
+    ]
+    if blocking_skips:
+        if not saw_current_head_review:
+            sticky_blocking = [s for s in blocking_skips if s[3]]
+            if sticky_blocking and (
+                any(_any_attempt_has_droid_steps(forge, s[1], s[2] - 1) for s in sticky_blocking)
+                or any(
+                    _any_attempt_has_droid_steps(forge, rid, att)
+                    for order, rid, att in older_unobserved_runs
+                    if any(_is_known_strictly_older(order, s[0]) for s in sticky_blocking)
+                )
+            ):
+                saw_current_head_review = True
         if saw_current_head_review:
             raise ValueError("current-head code/security review failed verification")
         raise ReviewEvidenceMissing("no trusted current-head completed code/security review")
