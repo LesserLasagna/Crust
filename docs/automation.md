@@ -41,6 +41,41 @@ Passed configuration checks do not establish live end-to-end acceptance.
 Missing tools, credentials, dependency approval, or access block execution;
 they do not authorize environment repairs or policy changes.
 
+### Cache volume hygiene and board audits
+
+*Blocker remediation*: offline readiness blocks on `orphaned-volumes` when an
+interrupted run leaves unused local per-run factory cache volumes behind. Run
+the exact-name command printed by readiness
+(`scripts/factory-volumes cleanup <volume...>`) so caches created after
+inspection are not deleted.
+
+*Host-wide maintenance*: when no factory runs are in flight, inspect unused
+local per-run factory cache volumes with `scripts/factory-volumes list` and
+sweep all matching unused local volumes with bare
+`scripts/factory-volumes cleanup`. Bare cleanup performs a fresh daemon-wide
+sweep rather than restricting removal to an earlier list or readiness output,
+while leaving in-use, cluster, and unrelated volumes untouched.
+
+Audit Project #4 built-in workflows with `scripts/feature-pipeline audit-project`
+and verify repository issue label taxonomy for up to 200 open and closed issues
+with `scripts/feature-pipeline audit-labels --all --state all`. Beyond 200
+issues, `audit-labels --all --state all` silently truncates without raising an
+error for omitted issues.
+
+Routine inspection and board/label audits (read-only):
+
+```sh
+scripts/factory-volumes list
+scripts/feature-pipeline audit-project
+scripts/feature-pipeline audit-labels --all --state all
+```
+
+Deliberate host-wide cache sweep (only when no factory runs are in flight):
+
+```sh
+scripts/factory-volumes cleanup
+```
+
 ## Execute and advance
 
 For an authorized issue, add the `feature-pipeline` label or manually dispatch
