@@ -1057,6 +1057,140 @@ class FactoryForgeTests(unittest.TestCase):
         )
         self.assertEqual((run_id, is_resolved), (70, True))
 
+    def fails_closed_on_duplicate_completed_markers_undated_runs_malformed_jobs_and_deadline_expiry(self):
+        head = "a" * 40
+        base = "b" * 40
+
+        def make_run(rid, *, attempt=1, status="completed", conclusion="success", started_at=None):
+            run = {
+                "id": rid,
+                "run_attempt": attempt,
+                "status": status,
+                "conclusion": conclusion,
+                "event": "pull_request",
+                "head_sha": head,
+                "path": ".github/workflows/droid-review.yml",
+                "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+            }
+            if started_at is not None:
+                run["run_started_at"] = started_at
+            return run
+
+        def make_comment(rid, attempt=1):
+            state_json = json.dumps({
+                "head": head,
+                "securityReviewedHead": head,
+                "securityReviewedBase": base,
+                "findings": [],
+            })
+            return {
+                "user": {"login": "github-actions[bot]"},
+                "body": (
+                    "<!-- droid-review-summary:v1 -->\n"
+                    f"<!-- droid-review-completed:v1 head={head} run={rid} attempt={attempt} -->\n"
+                    f"<!-- droid-review-state:v1 {state_json} -->\n"
+                    "Security review: no findings.\n"
+                ),
+            }
+
+        class FakeForge:
+            def __init__(self, runs_by_id, listed_runs, jobs_payload=None):
+                self._runs = runs_by_id
+                self._listed = listed_runs
+                self._jobs_payload = jobs_payload
+
+            def api(self, endpoint):
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": len(self._listed), "workflow_runs": self._listed}
+                if "/attempts/" in endpoint and "/jobs?" in endpoint:
+                    if self._jobs_payload is not None:
+                        return self._jobs_payload
+                    return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
+                        {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
+                        {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
+                    ]}]}
+                if endpoint.startswith("actions/runs/"):
+                    return self._runs[int(endpoint.split("/")[2])]
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            def file(self, _path, ref="main"):
+                return "same-workflow"
+
+        # 1. Duplicate distinct completed markers for head in one comment fail closed (never Pending livelock).
+        state_json = json.dumps({
+            "head": head, "securityReviewedHead": head, "securityReviewedBase": base, "findings": [],
+        })
+        dup_comment = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=200 attempt=1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=100 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {state_json} -->\n"
+                "Security review: no findings.\n"
+            ),
+        }
+        r100 = make_run(100, started_at="2026-12-31T09:00:00Z")
+        r200 = make_run(200, started_at="2026-12-31T09:05:00Z")
+        with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+            completed_review_details(FakeForge({100: r100, 200: r200}, [r100, r200]), [dup_comment], head, 42, "main", base)
+        self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        # 2a. Undated pending rerun with higher run ID falls back to (run_id, attempt) and beats older dated clean run.
+        r300_dated = make_run(300, started_at="2026-12-31T10:00:00Z")
+        r301_undated = make_run(301, status="in_progress", conclusion=None)
+        with self.assertRaises(ReviewEvidencePending):
+            completed_review_details(
+                FakeForge({300: r300_dated, 301: r301_undated}, [r300_dated, r301_undated]),
+                [make_comment(300)], head, 42, "main", base,
+            )
+
+        # 2b. Sub-microsecond ISO UTC timestamp parses cleanly and supersedes an earlier timestamp.
+        r299_submicro = make_run(
+            299, attempt=2, status="in_progress", conclusion=None,
+            started_at="2026-12-31T10:00:00.5000001Z",
+        )
+        with self.assertRaises(ReviewEvidencePending):
+            completed_review_details(
+                FakeForge({300: r300_dated, 299: r299_submicro}, [r300_dated, r299_submicro]),
+                [make_comment(300)], head, 42, "main", base,
+            )
+
+        # 3. Malformed jobs payload (null steps, non-dict job/step) fails closed with ValueError.
+        malformed_jobs = {
+            "jobs": [
+                "bad-job",
+                {"status": "completed", "conclusion": "success", "steps": None},
+                {"status": "completed", "conclusion": "success", "steps": ["bad-step"]},
+            ]
+        }
+        with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+            completed_review_details(
+                FakeForge({300: r300_dated}, [r300_dated], jobs_payload=malformed_jobs),
+                [make_comment(300)], head, 42, "main", base,
+            )
+        self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        # 4. Deadline expiring during read / read_paginated / capabilities reports exhausted wait budget.
+        class ExpiringForge(Forge):
+            def __init__(self):
+                super().__init__("LesserLasagna/Crust", execute=self._exec)
+
+            def _exec(self, *_a, **_kw):
+                time.sleep(0.05)
+                return (1, "")
+
+        exp = ExpiringForge()
+        for label, call in (
+            ("read", lambda: exp.read("api", "repos/LesserLasagna/Crust")),
+            ("read_paginated", lambda: exp.read_paginated("repos/LesserLasagna/Crust/issues")),
+            ("capabilities", exp.capabilities),
+        ):
+            with self.subTest(call=label):
+                with exp.bounded(time.monotonic() + 0.01):
+                    with self.assertRaisesRegex(ValueError, "external wait budget exhausted"):
+                        call()
+
 
 def load_tests(_loader, _tests, _pattern):
     return unittest.TestSuite(
@@ -1074,6 +1208,7 @@ def load_tests(_loader, _tests, _pattern):
             "resolves_finding_states_with_dismissed_precedence",
             "verifies_stale_base_ancestry_gating_skipped_rerun_and_conflicting_session_payloads",
             "orders_reruns_chronologically_checks_droid_steps_and_authenticates_skips",
+            "fails_closed_on_duplicate_completed_markers_undated_runs_malformed_jobs_and_deadline_expiry",
         )
     )
 
