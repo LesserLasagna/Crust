@@ -22,9 +22,9 @@ Preconditions: `git remote -v` confirms `origin` is the target repository, and
    request by (1) the item's `"linked pull requests"` field, (2)
    `gh pr list --repo LesserLasagna/Crust --state open --limit 500 --json number,title,body,closingIssuesReferences`
    (verify the returned array length is `< 500`, or run issue-specific lookups
-   with `gh pr list --repo LesserLasagna/Crust --state open --search '"Closes #<N>" in:body'`
+   with `gh pr list --repo LesserLasagna/Crust --state open --search '"Closes #<N>" in:body' --json number,body,closingIssuesReferences`
    and
-   `gh pr list --repo LesserLasagna/Crust --state open --search '"crust-factory-delivery:v1 issue=<N> kind=implementation" in:body'`,
+   `gh pr list --repo LesserLasagna/Crust --state open --search '"crust-factory-delivery:v1 issue=<N> kind=implementation" in:body' --json number,body,closingIssuesReferences`,
    validating exact matches against `closingIssuesReferences` or body text
    before mapping),
    (3) `Closes #N` text (formatted ones like `**(Closes #N)**` are not parsed
