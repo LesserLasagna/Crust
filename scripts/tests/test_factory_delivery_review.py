@@ -95,6 +95,18 @@ class DeliveryReviewLoopTests(unittest.TestCase):
         ctrl.publish = lambda: pub.__setitem__("done", True)
         with self.assertRaisesRegex(ValueError, "PR target, head, or draft state changed"):
             delivery.revise_implementation(ReviewRevisionNeeded(["scorer finding"]), source="scorers")
+        self.assertEqual(ctrl.state["attempts"]["revision"], 0)
+        self.assertEqual(ctrl.workers, [])
+
+    def rolls_back_revision_attempt_when_deadline_expires_before_worker_launch(self):
+        forge = StubForge(comments_fn=lambda _p: [_open(930)], runs={930: review_run(42)})
+        ctrl, delivery = make_delivery(forge, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
+        ctrl.publish = lambda: setattr(forge, "expired", True)
+        ticks = iter([100.0] * 30)
+        with mock.patch.object(delivery_mod.time, "monotonic", side_effect=lambda: 200.0 if getattr(forge, "expired", False) else next(ticks)):
+            with self.assertRaisesRegex(ValueError, "external wait budget exhausted"):
+                delivery.revise_implementation(ReviewRevisionNeeded(["stale"]), source="droid-review", deadline=150.0)
+        self.assertEqual(ctrl.state["attempts"]["revision"], 0)
         self.assertEqual(ctrl.workers, [])
 
     def rechecks_trusted_summary_freshness_in_open_droid_review_revision(self):
@@ -159,4 +171,5 @@ def load_tests(_loader, _tests, _pattern):
         "rejects_scorer_revision_when_open_pr_closes_during_checkpoint_publication",
         "rechecks_trusted_summary_freshness_in_open_droid_review_revision",
         "rejects_late_maintainer_veto_arriving_during_final_open_droid_review_verification",
-        "rejects_late_human_reply_on_bot_resolved_thread_before_merge"))
+        "rejects_late_human_reply_on_bot_resolved_thread_before_merge",
+        "rolls_back_revision_attempt_when_deadline_expires_before_worker_launch"))

@@ -455,10 +455,12 @@ class Delivery:
             pr_view = self.view(pr["number"])
             head_oid = pr_view.get("headRefOid") or ""
             base_oid = pr_view.get("baseRefOid") or ""
-            if (pr_view.get("state") != "OPEN" or pr_view.get("baseRefName") != "main"
-                    or not re.fullmatch(r"[a-f0-9]{40}", head_oid)
-                    or not re.fullmatch(r"[a-f0-9]{40}", base_oid)):
-                raise ValueError("review threads are unresolved or exceed bounded readback")
+            if pr_view.get("state") != "OPEN":
+                raise ValueError("PR target, head, or draft state changed while verifying review state")
+            if pr_view.get("baseRefName") != "main":
+                raise ValueError("PR target is not main; resolve before merging")
+            if not re.fullmatch(r"[a-f0-9]{40}", head_oid) or not re.fullmatch(r"[a-f0-9]{40}", base_oid):
+                raise ValueError("PR target, head, or draft state changed while verifying review state")
             if expected_head is not None and head_oid != expected_head:
                 raise ValueError("PR head changed after checkpoint push; resume after syncing branch")
             comments = self.c.forge.fetch_issue_comments(pr_view["number"])
@@ -528,35 +530,47 @@ class Delivery:
             previous_attempts = c.state["attempts"]["revision"]
             previous_reason = c.state.get("reason")
             c.consume_revision_attempt(reason=reason)
-            # Preserve an already gate-verified head (such as a main refresh) before launching the worker
-            # so an interrupted revision resumes from it instead of re-consuming a main-refresh attempt.
-            remote = c.git("ls-remote", "--heads", "origin", f"refs/heads/{branch}").split()
-            if len(remote) != 2 or remote[0] != c.state["head"]:
-                self.push(branch, kind="implementation")
-            else:
-                c.publish()
-            # Re-check live PR review state immediately before worker spawn so a maintainer veto,
-            # PR closure, or external branch push arriving during push or checkpoint publication cannot be bypassed.
-            self.ensure_no_blocking_pr_review_state(
-                expected_head=c.state["head"],
-                expected_pr_number=original_pr_number,
-            )
-            if source == "droid-review":
-                pr_final = self.view(original_pr_number)
-                if (pr_final.get("state") != "OPEN"
-                        or pr_final.get("isDraft") is not False
-                        or pr_final.get("baseRefName") != "main"
-                        or pr_final.get("headRefOid") != c.state["head"]):
-                    raise ValueError("PR target, head, or draft state changed while verifying review state")
-                final_revision = self.open_droid_review_revision(pr_final)
-                if final_revision is None:
-                    c.state["attempts"]["revision"] = previous_attempts
-                    c.state["reason"] = previous_reason
-                    c.save()
+
+            def restore(publish=True):
+                c.state["attempts"]["revision"] = previous_attempts
+                c.state["reason"] = previous_reason
+                c.save()
+                if publish:
                     c.publish()
-                    return False
-                revision = final_revision
-        _check_deadline(deadline, "external wait budget exhausted before launching review revision")
+
+            try:
+                # Preserve an already gate-verified head (such as a main refresh) before launching the worker
+                # so an interrupted revision resumes from it instead of re-consuming a main-refresh attempt.
+                remote = c.git("ls-remote", "--heads", "origin", f"refs/heads/{branch}").split()
+                if len(remote) != 2 or remote[0] != c.state["head"]:
+                    self.push(branch, kind="implementation")
+                else:
+                    c.publish()
+                # Re-check live PR review state immediately before worker spawn so a maintainer veto,
+                # PR closure, or external branch push arriving during push or checkpoint publication cannot be bypassed.
+                self.ensure_no_blocking_pr_review_state(
+                    expected_head=c.state["head"],
+                    expected_pr_number=original_pr_number,
+                )
+                if source == "droid-review":
+                    pr_final = self.view(original_pr_number)
+                    if (pr_final.get("state") != "OPEN"
+                            or pr_final.get("isDraft") is not False
+                            or pr_final.get("baseRefName") != "main"
+                            or pr_final.get("headRefOid") != c.state["head"]):
+                        raise ValueError("PR target, head, or draft state changed while verifying review state")
+                    final_revision = self.open_droid_review_revision(pr_final)
+                    if final_revision is None:
+                        restore()
+                        return False
+                    revision = final_revision
+                _check_deadline(deadline, "external wait budget exhausted before launching review revision")
+            except (Cancelled, BudgetExhausted):
+                restore(publish=False)
+                raise
+            except Exception:
+                restore()
+                raise
         feedback = c.revision_feedback(revision.findings, handoff=True, source=source)
         c.adopt(c.worker(self.issue, "implement", feedback=feedback))
         self.verify_handoff_invariants(require_handoff_status=True)

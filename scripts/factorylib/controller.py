@@ -592,19 +592,18 @@ class Controller:
                     previous_attempts = self.state["attempts"]["revision"]
                     previous_reason = self.state.get("reason")
                     self.consume_revision_attempt()
-                    self.publish()
                     try:
+                        self.push_checkpoint()
+                        self.publish()
                         delivery.ensure_no_blocking_pr_review_state(
                             expected_head=self.state["head"],
                             expected_pr_number=original_pr_number,
                         )
                     except (Cancelled, BudgetExhausted):
+                        self._restore_revision_attempt(previous_attempts, previous_reason, publish=False)
                         raise
                     except Exception:
-                        self.state["attempts"]["revision"] = previous_attempts
-                        self.state["reason"] = previous_reason
-                        self.save()
-                        self.publish()
+                        self._restore_revision_attempt(previous_attempts, previous_reason)
                         raise
                     self.advance("implement", "Independent scorers require a bounded revision")
                     feedback = self.revision_feedback(revision.findings)
@@ -626,6 +625,14 @@ class Controller:
         if reason is not None:
             self.state["reason"] = reason
         self.save()
+
+    def _restore_revision_attempt(self, previous_attempts, previous_reason, *,
+                                  publish=True, checkpoint_stage=None):
+        self.state["attempts"]["revision"] = previous_attempts
+        self.state["reason"] = previous_reason
+        self.save()
+        if publish:
+            self.publish(checkpoint_stage=checkpoint_stage)
 
     def revision_feedback(self, findings, *, handoff=False, source="scorers"):
         if source == "droid-review":
@@ -674,13 +681,22 @@ class Controller:
                 if had_change:
                     delivery.verify_work_item_status(allowed=STAGES, error=nonterminal_error)
                     self.run_intake()
+                previous_attempts = self.state["attempts"]["revision"]
+                previous_reason = self.state.get("reason")
                 self.consume_revision_attempt(reason="Independent scorers require a bounded revision")
-                self.push_checkpoint()
-                self.publish(checkpoint_stage="score")
-                delivery.ensure_no_blocking_pr_review_state(
-                    expected_head=self.state["head"],
-                    expected_pr_number=original_pr_number,
-                )
+                try:
+                    self.push_checkpoint()
+                    self.publish(checkpoint_stage="score")
+                    delivery.ensure_no_blocking_pr_review_state(
+                        expected_head=self.state["head"],
+                        expected_pr_number=original_pr_number,
+                    )
+                except (Cancelled, BudgetExhausted):
+                    self._restore_revision_attempt(previous_attempts, previous_reason, publish=False)
+                    raise
+                except Exception:
+                    self._restore_revision_attempt(previous_attempts, previous_reason, checkpoint_stage="score")
+                    raise
                 feedback = self.revision_feedback(revision.findings, handoff=not had_change)
                 self.adopt(self.worker(issue, "implement", feedback=feedback))
                 if had_change:

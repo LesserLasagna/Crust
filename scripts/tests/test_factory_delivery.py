@@ -2190,7 +2190,9 @@ os.execv(real,[real,*args])
 
         class StubCtrl:
             repository = "LesserLasagna/Crust"
-            state = {"work_item": "WI-001", "slug": "demo", "head": "a" * 40, "branch": "feat/issue-1-demo"}
+
+            def __init__(self):
+                self.state = {"work_item": "WI-001", "slug": "demo", "head": "a" * 40, "branch": "feat/issue-1-demo"}
 
         delivery = Delivery(StubCtrl(), {"number": 1, "title": "demo", "body": ""})
         delivery.read_pr_threads = lambda _n: ({}, {"reviewDecision": "CHANGES_REQUESTED"}, [], [])
@@ -2257,16 +2259,19 @@ os.execv(real,[real,*args])
                                         ("veto-human-thread-on-checkpoint", "review threads are unresolved")):
             for path_kind in ("revise-implementation", "partial-handoff"):
                 with self.subTest(veto=veto_flag, path_kind=path_kind):
-                    state_path, state = self._seed_open_pr()
-                    if path_kind == "partial-handoff":
-                        state["comments"] = [{"id": 1, "user": {"login": "maintainer"}, "author_association": "OWNER",
-                                              "body": "<!-- crust-factory-checkpoint:v1 issue=1001 stage=score slug=issue-1001 wi=WI-1001 -->"}]
-                        state_path.write_text(json.dumps(state))
-                    (self.directory / "mode").write_text("revision-loop")
-                    (self.directory / veto_flag).touch()
-                    self._assert_blocked(expected_err)
-                    self.tearDown()
-                    self.setUp()
+                    try:
+                        state_path, state = self._seed_open_pr()
+                        if path_kind == "partial-handoff":
+                            state["comments"] = [{"id": 1, "user": {"login": "maintainer"}, "author_association": "OWNER",
+                                                  "body": "<!-- crust-factory-checkpoint:v1 issue=1001 stage=score slug=issue-1001 wi=WI-1001 -->"}]
+                            state_path.write_text(json.dumps(state))
+                        (self.directory / "mode").write_text("revision-loop")
+                        (self.directory / veto_flag).touch()
+                        self._assert_blocked(expected_err)
+                        self.assertEqual(self._revision_count(), 0)
+                    finally:
+                        self.tearDown()
+                        self.setUp()
 
     def rejects_ordinary_score_stage_revision_when_existing_pr_has_review_objection(self):
         for objection, expected_err in (("human-thread", "review threads are unresolved"),

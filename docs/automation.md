@@ -149,7 +149,7 @@ evidence are required for the new head before merge. The controller never
 mutates or resolves PR review threads itself: unresolved threads after a clean
 review fail closed for manual resolution, and resolved threads without verified
 human `User` resolution still block if they contain human replies or truncated
-history. Review-driven revisions and scorer rejections on metadata-only PRs
+history. Droid review findings and scorer rejections on metadata-only PRs
 stop without launching an implementation worker.
 
 `factory/runtime-policy.json` is the budget source: three revision attempts,

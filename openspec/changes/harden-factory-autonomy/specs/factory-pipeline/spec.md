@@ -98,7 +98,7 @@ A worker's successful process exit SHALL not complete a stage by itself. The con
 - THEN controller-owned operations remain constrained to the authorized issue and protected delivery policy
 
 ### Requirement: Bounded Execution and Recoverable Failure
-The controller SHALL persist sanitized identity, checkpoints, attempt counts, and blockers with finite limits on revisions, waits, and runtime. Scorer rejections and trusted current-head Droid review findings on open implementation PRs SHALL share the same bounded revision budget, keeping review threads read-only. Failure, timeout, or cancellation SHALL stop owned workers, preserve recoverable state, and report unverified remote mutations rather than claiming success.
+The controller SHALL persist sanitized identity, verified checkpoints, attempt counts, and blockers with finite limits on revisions, waits, and runtime. Scorer rejections and trusted current-head Droid review findings on open implementation PRs SHALL share the same bounded revision budget, keeping review threads read-only. Failure, timeout, or cancellation SHALL stop owned workers, preserve recoverable state, and report unverified remote mutations rather than claiming success.
 
 #### Scenario: Resume after a failed hosted run
 - GIVEN a previous run stopped after a verified checkpoint
