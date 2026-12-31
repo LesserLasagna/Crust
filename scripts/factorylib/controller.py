@@ -600,7 +600,6 @@ class Controller:
                             expected_pr_number=original_pr_number,
                         )
                     except (Cancelled, BudgetExhausted):
-                        self._restore_revision_attempt(previous_attempts, previous_reason, publish=False)
                         raise
                     except Exception:
                         self._restore_revision_attempt(previous_attempts, previous_reason)
@@ -627,12 +626,11 @@ class Controller:
         self.save()
 
     def _restore_revision_attempt(self, previous_attempts, previous_reason, *,
-                                  publish=True, checkpoint_stage=None):
+                                  checkpoint_stage=None):
         self.state["attempts"]["revision"] = previous_attempts
         self.state["reason"] = previous_reason
         self.save()
-        if publish:
-            self.publish(checkpoint_stage=checkpoint_stage)
+        self.publish(checkpoint_stage=checkpoint_stage)
 
     def revision_feedback(self, findings, *, handoff=False, source="scorers"):
         if source == "droid-review":
@@ -692,7 +690,6 @@ class Controller:
                         expected_pr_number=original_pr_number,
                     )
                 except (Cancelled, BudgetExhausted):
-                    self._restore_revision_attempt(previous_attempts, previous_reason, publish=False)
                     raise
                 except Exception:
                     self._restore_revision_attempt(previous_attempts, previous_reason, checkpoint_stage="score")

@@ -531,12 +531,11 @@ class Delivery:
             previous_reason = c.state.get("reason")
             c.consume_revision_attempt(reason=reason)
 
-            def restore(publish=True):
+            def restore():
                 c.state["attempts"]["revision"] = previous_attempts
                 c.state["reason"] = previous_reason
                 c.save()
-                if publish:
-                    c.publish()
+                c.publish()
 
             try:
                 # Preserve an already gate-verified head (such as a main refresh) before launching the worker
@@ -566,7 +565,6 @@ class Delivery:
                     revision = final_revision
                 _check_deadline(deadline, "external wait budget exhausted before launching review revision")
             except (Cancelled, BudgetExhausted):
-                restore(publish=False)
                 raise
             except Exception:
                 restore()
@@ -853,7 +851,8 @@ class Delivery:
             raise Pending("PR mergeability status is pending")
         if merge_state == "BEHIND":
             raise Pending("PR branch is behind main")
-        if merge_state not in ("CLEAN", "HAS_HOOKS", "BLOCKED"):
+        allowed_states = ("CLEAN", "HAS_HOOKS", "BLOCKED") if kind == "implementation" else ("CLEAN", "HAS_HOOKS")
+        if merge_state not in allowed_states:
             raise ValueError(f"PR is not mergeable under branch protection ({merge_state}); "
                              "cannot bypass protection")
         outcome = self.evaluate_review_state(
@@ -888,9 +887,9 @@ class Delivery:
     def main_moved(self):
         return self.remote_main() != self.c.git("rev-parse", "origin/main")
 
-    def wait(self, number, *, kind=None):
-        """Return (verified_base_oid, needs_approval) once evidence passes, or None when main moved."""
-        deadline = time.monotonic() + self.c.policy["external_wait_seconds"]
+    def wait(self, number, *, kind=None, deadline=None):
+        """Return (verified_base_oid, needs_approval), None on main move, or raise ReviewRevisionNeeded."""
+        deadline = time.monotonic() + self.c.policy["external_wait_seconds"] if deadline is None else deadline
         while True:
             self.c.budget.remaining(1)
             try:
@@ -991,18 +990,27 @@ class Delivery:
         # Preserve PR identity before any ref update so interrupted runs can always recover it.
         c.publish()
         stale_base = None
+        wait_deadline = None
         while True:
             self.refresh(branch, stale_base=stale_base, kind=kind)
             stale_base = None
             c.quality().handoff()
             before_wait_main = c.git("rev-parse", "origin/main")
             try:
-                verified = self.wait(pr["number"], kind=kind)
+                verified = (
+                    self.wait(pr["number"], kind=kind)
+                    if wait_deadline is None
+                    else self.wait(pr["number"], kind=kind, deadline=wait_deadline)
+                )
             except ReviewRevisionNeeded as revision:
                 if kind != "implementation":
                     raise ValueError("trusted current-head code/security review has unresolved findings") from None
-                self.apply_review_revision(expected_pr_number=pr["number"], deadline=revision.deadline)
+                revised = self.apply_review_revision(
+                    expected_pr_number=pr["number"], deadline=revision.deadline,
+                )
+                wait_deadline = None if revised else revision.deadline
                 continue
+            wait_deadline = None
             if verified is None:
                 stale_base = before_wait_main
                 continue

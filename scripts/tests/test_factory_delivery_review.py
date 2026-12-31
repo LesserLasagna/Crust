@@ -109,6 +109,26 @@ class DeliveryReviewLoopTests(unittest.TestCase):
         self.assertEqual(ctrl.state["attempts"]["revision"], 0)
         self.assertEqual(ctrl.workers, [])
 
+    def preserves_wait_deadline_when_review_revision_is_noop_in_merge(self):
+        class FakeQuality:
+            def handoff(self):
+                pass
+
+        seen = []
+        ctrl, delivery = make_delivery(StubForge())
+        ctrl.quality = FakeQuality
+
+        def fake_wait(_num, *, kind=None, deadline=None):
+            seen.append(deadline)
+            raise ReviewRevisionNeeded(["[P2] (f-1) README.md:1 Fix"], deadline=123.0) if len(seen) == 1 else ValueError("stop")
+
+        with (mock.patch.object(delivery, "refresh", return_value=False),
+              mock.patch.object(delivery, "wait", side_effect=fake_wait),
+              mock.patch.object(delivery, "apply_review_revision", return_value=False)):
+            with self.assertRaisesRegex(ValueError, "stop"):
+                delivery.merge("feat/issue-42-demo", {"number": 42, "state": "OPEN"}, "delivery_pr", "implementation")
+        self.assertEqual(seen, [None, 123.0])
+
     def rechecks_trusted_summary_freshness_in_open_droid_review_revision(self):
         calls = {"n": 0}
 
@@ -172,4 +192,5 @@ def load_tests(_loader, _tests, _pattern):
         "rechecks_trusted_summary_freshness_in_open_droid_review_revision",
         "rejects_late_maintainer_veto_arriving_during_final_open_droid_review_verification",
         "rejects_late_human_reply_on_bot_resolved_thread_before_merge",
-        "rolls_back_revision_attempt_when_deadline_expires_before_worker_launch"))
+        "rolls_back_revision_attempt_when_deadline_expires_before_worker_launch",
+        "preserves_wait_deadline_when_review_revision_is_noop_in_merge"))
