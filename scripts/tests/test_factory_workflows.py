@@ -253,24 +253,49 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 patch_mod.extract_pinned_ref(bad_wf)
 
-            # Applying the patch transforms all four files atomically and fails closed on anchor drift.
+            # Applying the patch transforms all target files atomically and fails closed on anchor drift.
             markers = root / "src/core/review/markers/index.ts"
+            types_file = root / "src/core/review/validated/types.ts"
+            retention = root / "src/core/review/state-retention.ts"
             lc = root / "src/github/operations/review-lifecycle.ts"
+            post_review = root / "src/entrypoints/github-post-review.ts"
             tag = root / "src/tag/index.ts"
             action = root / "action.yml"
             markers.parent.mkdir(parents=True)
+            types_file.parent.mkdir(parents=True)
+            retention.parent.mkdir(parents=True, exist_ok=True)
             lc.parent.mkdir(parents=True)
+            post_review.parent.mkdir(parents=True)
             tag.parent.mkdir(parents=True)
             markers_orig = (
                 "export type ReviewState = {\n"
                 "  head: string;\n"
                 "  securityReviewedHead?: string;\n"
                 "};\n"
-                "export function decodeReviewState(value: any) {\n"
+                "export function decodeReviewState(value: any, data: any = {}) {\n"
                 "  return {\n"
                 '    ...(typeof value.securityReviewedHead === "string" &&\n'
                 "    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value.securityReviewedHead)\n"
                 "      ? { securityReviewedHead: value.securityReviewedHead }\n"
+                "      : {}),\n"
+                '    ...(data.pendingThreadAction === "resolve" ||\n'
+                '    data.pendingThreadAction === "reopen"\n'
+                "      ? { pendingThreadAction: data.pendingThreadAction }\n"
+                "      : {}),\n"
+                "        ...(finding.fixedIn ? { fixedIn: finding.fixedIn } : {}),\n"
+                "  };\n"
+                "}\n"
+            )
+            types_orig = (
+                "export type ValidatedFinding = {\n"
+                '  pendingThreadAction?: "resolve" | "reopen";\n'
+                "};\n"
+            )
+            retention_orig = (
+                "export function compact(finding: any) {\n"
+                "  return {\n"
+                "    ...(finding.pendingThreadAction\n"
+                "      ? { pendingThreadAction: finding.pendingThreadAction }\n"
                 "      : {}),\n"
                 "  };\n"
                 "}\n"
@@ -290,6 +315,80 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "  )\n"
                 "    run.state.securityReviewedHead = run.head;\n"
                 "}\n"
+                "  /** Whether Droid, not a person, resolved the thread. */\n"
+                "  resolvedByDroid?: boolean;\n"
+                "};\n"
+                "      const comments = node.comments.nodes.map(toComment);\n"
+                "      let commentPage = node.comments.pageInfo;\n"
+                "      const seenCursors = new Set<string>();\n"
+                "      while (commentPage?.hasNextPage) {\n"
+                "        const after = commentPage.endCursor;\n"
+                "        if (!after || seenCursors.has(after))\n"
+                "          throw new Error(\n"
+                '            "GitHub did not provide a new review-comment page cursor.",\n'
+                "          );\n"
+                "        seenCursors.add(after);\n"
+                "        const next = await options.octokit.graphql<{\n"
+                "          node: {\n"
+                "            comments: {\n"
+                "              nodes: Array<\n"
+                "                Pick<\n"
+                '                  ThreadNode["comments"]["nodes"][number],\n'
+                '                  "databaseId" | "body" | "author"\n'
+                "                >\n"
+                "              >;\n"
+                "              pageInfo: { hasNextPage: boolean; endCursor: string | null };\n"
+                "            };\n"
+                "          };\n"
+                "        }>(\n"
+                "          `query DroidReviewThreadComments($id:ID!,$cursor:String!) {\n"
+                "            node(id:$id) { ... on PullRequestReviewThread { comments(first:100,after:$cursor) {\n"
+                "              nodes { databaseId body author { __typename login ... on User { databaseId } ... on Bot { databaseId } } } pageInfo { hasNextPage endCursor }\n"
+                "            } } }\n"
+                "          }`,\n"
+                "          { id: node.id, cursor: after },\n"
+                "        );\n"
+                "        comments.push(...next.node.comments.nodes.map(toComment));\n"
+                "        commentPage = next.node.comments.pageInfo;\n"
+                "      }\n"
+                "        resolvedByDroid: node.isResolved && byDroid(node.resolvedBy),\n"
+                "        url: root.url,\n"
+                "        findingId: marker.id,\n"
+                "        comments,\n"
+                "      });\n"
+                "export async function resolveDroidThread(options: {\n"
+                "  octokit: Octokits;\n"
+                "  owner: string;\n"
+                "  repo: string;\n"
+                "  prNumber: number;\n"
+                "  thread: DroidReviewThread;\n"
+                "  head?: string;\n"
+                "  reply?: boolean;\n"
+                "}): Promise<void> {\n"
+                "  if (options.thread.resolved) return;\n"
+                "  const reply =\n"
+                "    options.reply !== false && options.head\n"
+                "      ? fixedReplyBody(options.head)\n"
+                "      : undefined;\n"
+                "  if (\n"
+                "    reply &&\n"
+                "    !options.thread.comments.some((comment) => comment.body === reply)\n"
+                "  ) {\n"
+                "    const response =\n"
+                "      await options.octokit.rest.pulls.createReplyForReviewComment({\n"
+                "        owner: options.owner,\n"
+                "        repo: options.repo,\n"
+                "        pull_number: options.prNumber,\n"
+                "        comment_id: options.thread.commentId,\n"
+                "        body: reply,\n"
+                "      });\n"
+                "    options.thread.comments.push({\n"
+                "      id: response.data.id,\n"
+                "      body: reply,\n"
+                "      byDroid: true,\n"
+                "    });\n"
+                "  }\n"
+                "}\n"
             )
             tag_orig = (
                 "export async function hasExistingSecurityReview(octokit, context): Promise<boolean> {\n"
@@ -307,19 +406,60 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 '          REVIEW_SECURITY_ONLY="${REVIEW_SECURITY_ONLY:-}" \\\n' * 8
                 + "        REVIEW_SECURITY_ONLY: ${{ steps.prepare.outputs.review_security_only }}\n" * 8
             )
+            post_review_orig = (
+                'import { lastFixedIn } from "../core/review/state-retention";\n'
+                "async function post() {\n"
+                "        let reply =\n"
+                "          previous.find((prior) => prior.id === finding.id)?.state !==\n"
+                '          "resolved";\n'
+                "        if (thread && !thread.resolved)\n"
+                "          await optionalGitHubOperation(() => {\n"
+                "            const sendReply = reply;\n"
+                "            reply = false;\n"
+                "            return resolveDroidThread({\n"
+                "              octokit,\n"
+                "              owner: lifecycle.owner,\n"
+                "              repo: lifecycle.repo,\n"
+                "              prNumber: lifecycle.prNumber,\n"
+                "              thread,\n"
+                "              head: finding.fixedIn,\n"
+                "              reply: sendReply,\n"
+                "            });\n"
+                "          }, lifecycleWarning(lifecycle));\n"
+                "        if (thread?.resolved) finding.pendingThreadAction = undefined;\n"
+                "}\n"
+            )
             markers.write_text(markers_orig)
+            types_file.write_text(types_orig)
+            retention.write_text(retention_orig)
             lc.write_text(lc_orig)
+            post_review.write_text(post_review_orig)
             tag.write_text(tag_orig)
             action.write_text(action_orig)
             ok = subprocess.run([script, str(root)], capture_output=True, text=True, timeout=15)
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn("securityReviewedBase?: string;", markers.read_text())
             self.assertIn("? { securityReviewedBase: value.securityReviewedBase }", markers.read_text())
+            self.assertIn('finding.fixedReplyState === "confirmed"', markers.read_text())
+            self.assertIn("hasPendingThreadWork", lc.read_text())
+            self.assertIn("fixedReplyState?: \"needed\" | \"ambiguous\" | \"confirmed\";", types_file.read_text())
+            self.assertIn("fixedReplyState: finding.fixedReplyState", retention.read_text())
             self.assertIn("state.base && targetBase && state.base !== targetBase", lc.read_text())
             self.assertIn("delete state.securityReviewedHead;", lc.read_text())
             self.assertIn("delete state.securityReviewedBase;", lc.read_text())
             self.assertIn("state.securityReviewedBase !== targetBase", lc.read_text())
             self.assertIn("run.state.securityReviewedBase = run.base;", lc.read_text())
+            self.assertIn("options.thread.comments.some((comment) => !comment.byDroid)", lc.read_text())
+            self.assertIn("loadDroidThreadById", lc.read_text())
+            self.assertIn("appendRemainingThreadComments", lc.read_text())
+            self.assertEqual(lc.read_text().count("query DroidReviewThreadComments("), 1)
+            self.assertIn("trustedViewer?: string;", lc.read_text())
+            self.assertIn("autoResolveEnabled", lc.read_text())
+            self.assertIn("not confirmed on GitHub", lc.read_text())
+            self.assertIn("onReplyConfirmed", post_review.read_text())
+            self.assertIn("onReplyAmbiguous", post_review.read_text())
+            self.assertIn("onSkipAutoResolve", lc.read_text())
+            self.assertIn("onSkipAutoResolve", post_review.read_text())
             self.assertNotIn("full: options.full,", lc.read_text())
             self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
             self.assertIn("await octokit.rest.pulls.get(", tag.read_text())
@@ -340,13 +480,19 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
 
             # Drift in a later file leaves earlier files untouched.
             markers.write_text(markers_orig)
+            types_file.write_text(types_orig)
+            retention.write_text(retention_orig)
             lc.write_text(lc_orig)
+            post_review.write_text(post_review_orig)
             tag.write_text(tag_orig)
             action.write_text("runs:\n  steps: []\n")
             drift = subprocess.run([script, str(root)], capture_output=True, text=True, timeout=15)
             self.assertEqual(drift.returncode, 1)
             self.assertEqual(markers.read_text(), markers_orig)
+            self.assertEqual(types_file.read_text(), types_orig)
+            self.assertEqual(retention.read_text(), retention_orig)
             self.assertEqual(lc.read_text(), lc_orig)
+            self.assertEqual(post_review.read_text(), post_review_orig)
             self.assertEqual(tag.read_text(), tag_orig)
 
     def isolates_retarget_patch_python_from_pr_working_directory(self):
@@ -380,6 +526,26 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value.securityReviewedHead)\n"
                 "      ? { securityReviewedHead: value.securityReviewedHead }\n"
                 "      : {}),\n"
+                '    ...(data.pendingThreadAction === "resolve" ||\n'
+                '    data.pendingThreadAction === "reopen"\n'
+                "      ? { pendingThreadAction: data.pendingThreadAction }\n"
+                "      : {}),\n"
+                "        ...(finding.fixedIn ? { fixedIn: finding.fixedIn } : {}),\n"
+            )
+            types_file = root / ".reports/droid-action/src/core/review/validated/types.ts"
+            types_file.parent.mkdir(parents=True)
+            types_file.write_text(
+                "export type F = {\n"
+                '  pendingThreadAction?: "resolve" | "reopen";\n'
+                "};\n"
+            )
+            retention = root / ".reports/droid-action/src/core/review/state-retention.ts"
+            retention.write_text(
+                "export const c = (finding: any) => ({\n"
+                "    ...(finding.pendingThreadAction\n"
+                "      ? { pendingThreadAction: finding.pendingThreadAction }\n"
+                "      : {}),\n"
+                "});\n"
             )
             lifecycle = root / ".reports/droid-action/src/github/operations/review-lifecycle.ts"
             lifecycle.parent.mkdir(parents=True)
@@ -395,6 +561,105 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "    run.securityOnly\n"
                 "  )\n"
                 "    run.state.securityReviewedHead = run.head;\n"
+                "}\n"
+                "  /** Whether Droid, not a person, resolved the thread. */\n"
+                "  resolvedByDroid?: boolean;\n"
+                "};\n"
+                "      const comments = node.comments.nodes.map(toComment);\n"
+                "      let commentPage = node.comments.pageInfo;\n"
+                "      const seenCursors = new Set<string>();\n"
+                "      while (commentPage?.hasNextPage) {\n"
+                "        const after = commentPage.endCursor;\n"
+                "        if (!after || seenCursors.has(after))\n"
+                "          throw new Error(\n"
+                '            "GitHub did not provide a new review-comment page cursor.",\n'
+                "          );\n"
+                "        seenCursors.add(after);\n"
+                "        const next = await options.octokit.graphql<{\n"
+                "          node: {\n"
+                "            comments: {\n"
+                "              nodes: Array<\n"
+                "                Pick<\n"
+                '                  ThreadNode["comments"]["nodes"][number],\n'
+                '                  "databaseId" | "body" | "author"\n'
+                "                >\n"
+                "              >;\n"
+                "              pageInfo: { hasNextPage: boolean; endCursor: string | null };\n"
+                "            };\n"
+                "          };\n"
+                "        }>(\n"
+                "          `query DroidReviewThreadComments($id:ID!,$cursor:String!) {\n"
+                "            node(id:$id) { ... on PullRequestReviewThread { comments(first:100,after:$cursor) {\n"
+                "              nodes { databaseId body author { __typename login ... on User { databaseId } ... on Bot { databaseId } } } pageInfo { hasNextPage endCursor }\n"
+                "            } } }\n"
+                "          }`,\n"
+                "          { id: node.id, cursor: after },\n"
+                "        );\n"
+                "        comments.push(...next.node.comments.nodes.map(toComment));\n"
+                "        commentPage = next.node.comments.pageInfo;\n"
+                "      }\n"
+                "        resolvedByDroid: node.isResolved && byDroid(node.resolvedBy),\n"
+                "        url: root.url,\n"
+                "        findingId: marker.id,\n"
+                "        comments,\n"
+                "      });\n"
+                "export async function resolveDroidThread(options: {\n"
+                "  octokit: Octokits;\n"
+                "  owner: string;\n"
+                "  repo: string;\n"
+                "  prNumber: number;\n"
+                "  thread: DroidReviewThread;\n"
+                "  head?: string;\n"
+                "  reply?: boolean;\n"
+                "}): Promise<void> {\n"
+                "  if (options.thread.resolved) return;\n"
+                "  const reply =\n"
+                "    options.reply !== false && options.head\n"
+                "      ? fixedReplyBody(options.head)\n"
+                "      : undefined;\n"
+                "  if (\n"
+                "    reply &&\n"
+                "    !options.thread.comments.some((comment) => comment.body === reply)\n"
+                "  ) {\n"
+                "    const response =\n"
+                "      await options.octokit.rest.pulls.createReplyForReviewComment({\n"
+                "        owner: options.owner,\n"
+                "        repo: options.repo,\n"
+                "        pull_number: options.prNumber,\n"
+                "        comment_id: options.thread.commentId,\n"
+                "        body: reply,\n"
+                "      });\n"
+                "    options.thread.comments.push({\n"
+                "      id: response.data.id,\n"
+                "      body: reply,\n"
+                "      byDroid: true,\n"
+                "    });\n"
+                "  }\n"
+                "}\n"
+            )
+            post_review = root / ".reports/droid-action/src/entrypoints/github-post-review.ts"
+            post_review.parent.mkdir(parents=True)
+            post_review.write_text(
+                'import { lastFixedIn } from "../core/review/state-retention";\n'
+                "async function post() {\n"
+                "        let reply =\n"
+                "          previous.find((prior) => prior.id === finding.id)?.state !==\n"
+                '          "resolved";\n'
+                "        if (thread && !thread.resolved)\n"
+                "          await optionalGitHubOperation(() => {\n"
+                "            const sendReply = reply;\n"
+                "            reply = false;\n"
+                "            return resolveDroidThread({\n"
+                "              octokit,\n"
+                "              owner: lifecycle.owner,\n"
+                "              repo: lifecycle.repo,\n"
+                "              prNumber: lifecycle.prNumber,\n"
+                "              thread,\n"
+                "              head: finding.fixedIn,\n"
+                "              reply: sendReply,\n"
+                "            });\n"
+                "          }, lifecycleWarning(lifecycle));\n"
+                "        if (thread?.resolved) finding.pendingThreadAction = undefined;\n"
                 "}\n"
             )
             tag = root / ".reports/droid-action/src/tag/index.ts"
@@ -426,6 +691,7 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(marker.exists(), "PR-controlled pathlib.py executed during workflow patch")
             self.assertIn('options.context.eventAction === "edited"', lifecycle.read_text())
+            self.assertIn("options.thread.comments.some((comment) => !comment.byDroid)", lifecycle.read_text())
             self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
             self.assertIn("SECURITY_REVIEW_ENABLED: ${{ steps.prepare.outputs.run_security_review }}", action.read_text())
 
@@ -447,6 +713,26 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(value.securityReviewedHead)\n"
                 "      ? { securityReviewedHead: value.securityReviewedHead }\n"
                 "      : {}),\n"
+                '    ...(data.pendingThreadAction === "resolve" ||\n'
+                '    data.pendingThreadAction === "reopen"\n'
+                "      ? { pendingThreadAction: data.pendingThreadAction }\n"
+                "      : {}),\n"
+                "        ...(finding.fixedIn ? { fixedIn: finding.fixedIn } : {}),\n"
+            )
+            types_file = root / "src/core/review/validated/types.ts"
+            types_file.parent.mkdir(parents=True, exist_ok=True)
+            types_file.write_text(
+                "export type F = {\n"
+                '  pendingThreadAction?: "resolve" | "reopen";\n'
+                "};\n"
+            )
+            retention = root / "src/core/review/state-retention.ts"
+            retention.write_text(
+                "export const c = (finding: any) => ({\n"
+                "    ...(finding.pendingThreadAction\n"
+                "      ? { pendingThreadAction: finding.pendingThreadAction }\n"
+                "      : {}),\n"
+                "});\n"
             )
             lifecycle = root / "src/github/operations/review-lifecycle.ts"
             lifecycle.parent.mkdir(parents=True, exist_ok=True)
@@ -462,6 +748,105 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
                 "    run.securityOnly\n"
                 "  )\n"
                 "    run.state.securityReviewedHead = run.head;\n"
+                "}\n"
+                "  /** Whether Droid, not a person, resolved the thread. */\n"
+                "  resolvedByDroid?: boolean;\n"
+                "};\n"
+                "      const comments = node.comments.nodes.map(toComment);\n"
+                "      let commentPage = node.comments.pageInfo;\n"
+                "      const seenCursors = new Set<string>();\n"
+                "      while (commentPage?.hasNextPage) {\n"
+                "        const after = commentPage.endCursor;\n"
+                "        if (!after || seenCursors.has(after))\n"
+                "          throw new Error(\n"
+                '            "GitHub did not provide a new review-comment page cursor.",\n'
+                "          );\n"
+                "        seenCursors.add(after);\n"
+                "        const next = await options.octokit.graphql<{\n"
+                "          node: {\n"
+                "            comments: {\n"
+                "              nodes: Array<\n"
+                "                Pick<\n"
+                '                  ThreadNode["comments"]["nodes"][number],\n'
+                '                  "databaseId" | "body" | "author"\n'
+                "                >\n"
+                "              >;\n"
+                "              pageInfo: { hasNextPage: boolean; endCursor: string | null };\n"
+                "            };\n"
+                "          };\n"
+                "        }>(\n"
+                "          `query DroidReviewThreadComments($id:ID!,$cursor:String!) {\n"
+                "            node(id:$id) { ... on PullRequestReviewThread { comments(first:100,after:$cursor) {\n"
+                "              nodes { databaseId body author { __typename login ... on User { databaseId } ... on Bot { databaseId } } } pageInfo { hasNextPage endCursor }\n"
+                "            } } }\n"
+                "          }`,\n"
+                "          { id: node.id, cursor: after },\n"
+                "        );\n"
+                "        comments.push(...next.node.comments.nodes.map(toComment));\n"
+                "        commentPage = next.node.comments.pageInfo;\n"
+                "      }\n"
+                "        resolvedByDroid: node.isResolved && byDroid(node.resolvedBy),\n"
+                "        url: root.url,\n"
+                "        findingId: marker.id,\n"
+                "        comments,\n"
+                "      });\n"
+                "export async function resolveDroidThread(options: {\n"
+                "  octokit: Octokits;\n"
+                "  owner: string;\n"
+                "  repo: string;\n"
+                "  prNumber: number;\n"
+                "  thread: DroidReviewThread;\n"
+                "  head?: string;\n"
+                "  reply?: boolean;\n"
+                "}): Promise<void> {\n"
+                "  if (options.thread.resolved) return;\n"
+                "  const reply =\n"
+                "    options.reply !== false && options.head\n"
+                "      ? fixedReplyBody(options.head)\n"
+                "      : undefined;\n"
+                "  if (\n"
+                "    reply &&\n"
+                "    !options.thread.comments.some((comment) => comment.body === reply)\n"
+                "  ) {\n"
+                "    const response =\n"
+                "      await options.octokit.rest.pulls.createReplyForReviewComment({\n"
+                "        owner: options.owner,\n"
+                "        repo: options.repo,\n"
+                "        pull_number: options.prNumber,\n"
+                "        comment_id: options.thread.commentId,\n"
+                "        body: reply,\n"
+                "      });\n"
+                "    options.thread.comments.push({\n"
+                "      id: response.data.id,\n"
+                "      body: reply,\n"
+                "      byDroid: true,\n"
+                "    });\n"
+                "  }\n"
+                "}\n"
+            )
+            post_review = root / "src/entrypoints/github-post-review.ts"
+            post_review.parent.mkdir(parents=True, exist_ok=True)
+            post_review.write_text(
+                'import { lastFixedIn } from "../core/review/state-retention";\n'
+                "async function post() {\n"
+                "        let reply =\n"
+                "          previous.find((prior) => prior.id === finding.id)?.state !==\n"
+                '          "resolved";\n'
+                "        if (thread && !thread.resolved)\n"
+                "          await optionalGitHubOperation(() => {\n"
+                "            const sendReply = reply;\n"
+                "            reply = false;\n"
+                "            return resolveDroidThread({\n"
+                "              octokit,\n"
+                "              owner: lifecycle.owner,\n"
+                "              repo: lifecycle.repo,\n"
+                "              prNumber: lifecycle.prNumber,\n"
+                "              thread,\n"
+                "              head: finding.fixedIn,\n"
+                "              reply: sendReply,\n"
+                "            });\n"
+                "          }, lifecycleWarning(lifecycle));\n"
+                "        if (thread?.resolved) finding.pendingThreadAction = undefined;\n"
                 "}\n"
             )
             close_indent = security_indent[:-2]
