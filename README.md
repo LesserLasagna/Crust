@@ -8,7 +8,8 @@ Crust aims for instant startup, crisp pixel editing, and a distraction-free
 interface modeled after classic Paint:
 
 - `crates/crust-core` — pure-Rust headless pixel canvas, raster drawing tools
-  (pencil/brush, eraser, flood fill, line, rectangle, ellipse, eyedropper,
+  (pencil/brush with `Round`, `Square`, `Pixel 1px`, `Diamond`, and world-aligned
+  `Dither` tip shapes, eraser, flood fill, line, rectangle, ellipse, eyedropper,
   and built-in 5x8 bitmap text), bounded undo/redo history, and PNG load/save.
 - `crates/crust-app` — lightweight desktop and WebAssembly (`wasm32`) GUI built on `eframe`/`egui` with
   zoom/pan, live shape preview (hold Shift for squares, circles, and
@@ -18,7 +19,10 @@ interface modeled after classic Paint:
   `Ctrl+Shift+P`), a miniature history timeline with clickable thumbnails and
   an undo/redo change highlight (`View -> History Timeline`), in-app `Settings...` (`Ctrl+,`) with persistent
   preferences (`preferences.json` on desktop, `localStorage` on `wasm32`),
-  `File -> Import / Place Image...` (alpha-composited floating PNG placement),
+  an opt-in non-blocking update available popup (`Help -> Auto-Update` and
+  `Settings -> Privacy & Telemetry`, default off on desktop with zero startup
+  network calls; same-origin `/version.json` with a 300s focus-return cooldown
+  on `wasm32`), `File -> Import / Place Image...` (alpha-composited floating PNG placement),
   and OS/browser image clipboard Copy/Cut/Paste (client-side `paste` events and
   `navigator.clipboard.read()`/`write()` on `wasm32` with bounded PNG validation
   and in-app fallback when denied or unavailable).

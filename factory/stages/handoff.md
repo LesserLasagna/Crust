@@ -19,7 +19,11 @@ Finish one work item end-to-end before starting another (`board.maxInFlight: 1`)
    non-draft implementation PR referencing the issue without closing it.
    Keep genuinely uncertain work draft and blocked from delivery.
 4. **Obtain independent Droid or Claude Code review (`gates.independent_review`)**:
-   require current-head CI and a completed trusted code/security review on the
+   when the PR is in `In Review` and the local `claude` CLI is available, run
+   read-only Claude Opus `/claude-toolkit:lean-review` via
+   `scripts/pr-lean-review <pr>` (`just lean-review <pr>`) to post marked review
+   comments on the PR (`<!-- crust-lean-review:v1 head=<sha> base=<base> status=<clean|findings> -->`).
+   Require current-head CI and a completed trusted code/security review on the
    final PR head with executed preflight and review steps. If Droid skips or
    fails on usage quota, turn budget, or availability, follow the mandatory
    read-only **Claude Code** review procedure along Standards and Spec axes in
@@ -30,11 +34,15 @@ Finish one work item end-to-end before starting another (`board.maxInFlight: 1`)
    satisfy its delivery guard.
 5. **Resolve findings and merge implementation**: fix valid findings, rerun
    affected validation, and reply to every review thread under the policy in
-   [Code review](../../docs/code-review.md#responding). Wait for current-head
-   CI, resolved threads, `main`-bound review evidence, and all required PR
-   approvals. Deliver only the verified head onto verified `origin/main` via a
-   non-force locally built merge commit to `refs/heads/main`. A moved main
-   requires a normal feature-branch merge and fresh validation within policy.
+   [Code review](../../docs/code-review.md#responding). Run
+   `scripts/check-pr-comments <pr>` (`just check-pr-comments <pr>`) to
+   mechanically confirm zero unresolved threads, no `CHANGES_REQUESTED`, and no
+   unaddressed current-head lean-review or fallback blocking findings. Wait for
+   current-head CI, resolved threads, `main`-bound review evidence, and all
+   required PR approvals. Deliver only the verified head onto verified
+   `origin/main` via a non-force locally built merge commit to
+   `refs/heads/main`. A moved main requires a normal feature-branch merge and
+   fresh validation within policy.
 6. **Deliver completion metadata**: create a second protected PR from current
    main containing only the work item's `done` metadata. Apply the same review,
    validation, approval, and protected atomic delivery requirements. Verify both

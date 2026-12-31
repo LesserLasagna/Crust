@@ -694,3 +694,53 @@ fn draw_text_align_and_outline_delegate_to_crust_cli() {
     assert_eq!(out[0]["result"]["isError"], false);
     assert_eq!(out[1]["result"]["isError"], true);
 }
+
+#[test]
+fn draw_stroke_tip_schema_and_argv_forwarding() {
+    let tools = crate::tools::list_tools_json();
+    let draw_stroke = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "draw_stroke")
+        .unwrap();
+    assert_eq!(
+        draw_stroke["inputSchema"]["properties"]["tip"]["enum"],
+        json!(["round", "square", "pixel_1px", "diamond", "dither"])
+    );
+
+    let ok = Ok(MockRunner::ok_json(&json!({"ok": true})));
+    let requests = vec![json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "draw_stroke",
+            "arguments": {
+                "tool": "pencil",
+                "size": 5,
+                "tip": "dither",
+                "points": [{"x": 2, "y": 3}, {"x": 8, "y": 3}]
+            }
+        }
+    })];
+    let (out, calls) = roundtrip_lines(&requests, vec![ok]);
+    assert_eq!(out[0]["result"]["isError"], false);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0],
+        vec![
+            "draw",
+            "stroke",
+            "--tool",
+            "pencil",
+            "--size",
+            "5",
+            "--tip",
+            "dither",
+            "--points",
+            "[{\"x\":2,\"y\":3},{\"x\":8,\"y\":3}]",
+            "--json"
+        ]
+    );
+}

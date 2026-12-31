@@ -276,7 +276,7 @@ mod tests {
                 .map(|f| f.message)
                 .collect::<Vec<_>>()
         };
-        assert!(grid(on_time).is_empty());
+        assert_eq!(grid(on_time), [] as [std::string::String; 0]);
         assert_eq!(
             grid(Date::parse("2027-04-01").expect("date")),
             vec![
@@ -293,7 +293,7 @@ mod tests {
             .expect("repository root");
         let registry = std::fs::read_to_string(root.join(REGISTRY)).expect("registry");
         let flags = declared(&registry);
-        assert!(!flags.is_empty());
+        assert_ne!(flags, [] as [super::Declared; 0]);
         for flag in flags {
             assert!(flag.owner.is_some(), "{} has no owner", flag.name);
             let (Some(review), Some(expires)) = (flag.review, flag.expires) else {
@@ -306,7 +306,10 @@ mod tests {
     #[test]
     fn no_registry_means_no_findings() {
         let dir = TempDir::new("flags-none");
-        assert!(check(dir.path(), &[], today()).expect("check").is_empty());
+        assert_eq!(
+            check(dir.path(), &[], today()).expect("check"),
+            [] as [crate::Finding; 0]
+        );
         dir.write(REGISTRY, REG);
         assert!(check(dir.path(), &[PathBuf::from("gone.rs")], today()).is_err());
     }

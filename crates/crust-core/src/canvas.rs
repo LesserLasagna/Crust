@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::color::Color;
-use crate::io::MAX_CANVAS_RGBA_BYTES;
+use crate::io::{MAX_CANVAS_RGBA_BYTES, MAX_PNG_DIMENSION};
 
 /// Signed 2D integer pixel coordinate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -95,22 +95,28 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    /// Validates that `width x height` is non-zero, does not overflow, and fits
-    /// within [`MAX_CANVAS_RGBA_BYTES`], returning the exact RGBA byte length.
+    /// Validates that `width x height` is non-zero, at most [`MAX_PNG_DIMENSION`]
+    /// per side, does not overflow, and fits within [`MAX_CANVAS_RGBA_BYTES`],
+    /// returning the exact RGBA byte length.
     ///
     /// # Errors
     /// Returns [`CanvasError::ZeroDimension`] if `width == 0` or `height == 0`,
-    /// or [`CanvasError::DimensionsOverflow`] if `width * height * 4` overflows
-    /// or exceeds [`MAX_CANVAS_RGBA_BYTES`].
+    /// or [`CanvasError::DimensionsOverflow`] if either side exceeds
+    /// [`MAX_PNG_DIMENSION`] or `width * height * 4` overflows or exceeds
+    /// [`MAX_CANVAS_RGBA_BYTES`].
     pub fn validate_dimensions(width: u32, height: u32) -> Result<usize, CanvasError> {
         Self::checked_byte_len(width, height)
     }
 
     /// Computes the exact RGBA byte count for `width x height`, rejecting zero,
-    /// overflowing, or over-budget (`> MAX_CANVAS_RGBA_BYTES`) sizes.
+    /// oversized (`> MAX_PNG_DIMENSION` per side), overflowing, or over-budget
+    /// (`> MAX_CANVAS_RGBA_BYTES`) sizes.
     pub(crate) fn checked_byte_len(width: u32, height: u32) -> Result<usize, CanvasError> {
         if width == 0 || height == 0 {
             return Err(CanvasError::ZeroDimension { width, height });
+        }
+        if width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION {
+            return Err(CanvasError::DimensionsOverflow { width, height });
         }
         let bytes = width
             .checked_mul(height)
@@ -145,8 +151,9 @@ impl Canvas {
     ///
     /// # Errors
     /// Returns [`CanvasError::ZeroDimension`] if `width == 0` or `height == 0`,
-    /// or [`CanvasError::DimensionsOverflow`] if `width * height * 4` overflows
-    /// or exceeds [`MAX_CANVAS_RGBA_BYTES`].
+    /// or [`CanvasError::DimensionsOverflow`] if either side exceeds
+    /// [`MAX_PNG_DIMENSION`] or `width * height * 4` overflows or exceeds
+    /// [`MAX_CANVAS_RGBA_BYTES`].
     pub fn new(width: u32, height: u32, fill: Color) -> Result<Self, CanvasError> {
         let byte_len = Self::checked_byte_len(width, height)?;
         let pixels = Self::filled_buffer(byte_len, fill);
@@ -374,7 +381,8 @@ impl Canvas {
     ///
     /// # Errors
     /// Returns [`CanvasError::ZeroDimension`] or [`CanvasError::DimensionsOverflow`]
-    /// if the new dimensions are invalid.
+    /// if the new dimensions are zero, exceed [`MAX_PNG_DIMENSION`] per side,
+    /// overflow, or exceed [`MAX_CANVAS_RGBA_BYTES`].
     pub fn resize(
         &mut self,
         new_width: u32,
@@ -436,7 +444,8 @@ impl Canvas {
     ///
     /// # Errors
     /// Returns [`CanvasError::ZeroDimension`] or [`CanvasError::DimensionsOverflow`]
-    /// if the new dimensions are invalid.
+    /// if the new dimensions are zero, exceed [`MAX_PNG_DIMENSION`] per side,
+    /// overflow, or exceed [`MAX_CANVAS_RGBA_BYTES`].
     pub fn resize_stretch(&mut self, new_width: u32, new_height: u32) -> Result<(), CanvasError> {
         if new_width == self.width && new_height == self.height {
             return Ok(());
@@ -880,5 +889,48 @@ mod tests {
         let bigger = Canvas::new(7, 5, Color::WHITE).unwrap();
         assert_eq!(bigger.diff_bounds(&base), Some((0, 0, 7, 5)));
         assert_eq!(base.diff_bounds(&bigger), Some((0, 0, 6, 5)));
+    }
+
+    #[test]
+    fn per_side_dimension_limit_is_enforced_across_constructors_and_resizes() {
+        use crate::io::MAX_PNG_DIMENSION;
+        for (width, height) in [
+            (MAX_PNG_DIMENSION + 1, 1),
+            (1, MAX_PNG_DIMENSION + 1),
+            (20_000, 10),
+            (10, 20_000),
+        ] {
+            let expected = CanvasError::DimensionsOverflow { width, height };
+            assert_eq!(
+                Canvas::validate_dimensions(width, height),
+                Err(expected.clone())
+            );
+            assert_eq!(
+                Canvas::new(width, height, Color::WHITE),
+                Err(expected.clone())
+            );
+            assert_eq!(
+                Canvas::from_rgba(width, height, Vec::new()),
+                Err(expected.clone())
+            );
+
+            let mut canvas = patterned_2x2();
+            assert_eq!(
+                canvas.resize(width, height, Color::WHITE),
+                Err(expected.clone())
+            );
+            assert!(!canvas.is_dirty());
+            assert_eq!((canvas.width(), canvas.height()), (2, 2));
+
+            assert_eq!(canvas.resize_stretch(width, height), Err(expected));
+            assert!(!canvas.is_dirty());
+            assert_eq!((canvas.width(), canvas.height()), (2, 2));
+        }
+
+        for (width, height) in [(MAX_PNG_DIMENSION, 1), (1, MAX_PNG_DIMENSION)] {
+            let canvas = Canvas::new(width, height, Color::WHITE).unwrap();
+            assert_eq!((canvas.width(), canvas.height()), (width, height));
+            assert!(!canvas.is_dirty());
+        }
     }
 }

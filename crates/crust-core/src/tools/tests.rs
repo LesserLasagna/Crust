@@ -1,4 +1,9 @@
-use super::{StrokeStyle, Tool};
+use std::ops::ControlFlow;
+
+use super::{
+    BrushTip, StrokeStyle, Tool, brush_stamp_bounds, for_each_brush_stamp_pixel,
+    for_each_line_point,
+};
 use crate::canvas::{Canvas, Point};
 use crate::color::Color;
 
@@ -29,8 +34,17 @@ fn stroke_style_clamping_and_defaults() {
     let direct_zero = StrokeStyle {
         size: 0,
         filled: false,
+        tip: BrushTip::Round,
     };
     assert_eq!(direct_zero.effective_size(), 1);
+    assert_eq!(direct_zero.effective_stamp_size(), 1);
+    assert_eq!(direct_zero.tip, BrushTip::Round);
+
+    let pixel_with_size = StrokeStyle::new(7, false).with_tip(BrushTip::Pixel1px);
+    assert_eq!(pixel_with_size.size, 7);
+    assert_eq!(pixel_with_size.effective_size(), 7);
+    assert_eq!(pixel_with_size.effective_stamp_size(), 1);
+    assert_eq!(brush_stamp_bounds(pixel_with_size), (0, 0));
 }
 
 #[test]
@@ -473,13 +487,13 @@ fn seed_bitset_handles_bounds_and_deduplication() {
     let mut bs = SeedBitset::new(8, 4);
     let mut out = Vec::new();
     bs.drain_into(&mut out, |_, _| true);
-    assert!(out.is_empty());
+    assert_eq!(out, [] as [(i32, i32); 0]);
 
     bs.set(-1, 0);
     bs.set(0, -1);
     bs.set(8, 0);
     bs.set(0, 4);
-    assert!(bs.active_words.is_empty());
+    assert_eq!(bs.active_words, [] as [usize; 0]);
 
     bs.set(3, 2);
     bs.set(3, 2);
@@ -496,7 +510,7 @@ fn seed_bitset_handles_bounds_and_deduplication() {
     out.clear();
     bs.drain_into(&mut out, |_, _| true);
     assert_eq!(out, vec![(7, 3)]);
-    assert!(bs.active_words.is_empty());
+    assert_eq!(bs.active_words, [] as [usize; 0]);
 }
 
 #[test]
@@ -680,21 +694,385 @@ fn stroke_reaches_canvas_matches_exact_circular_stamp_geometry() {
         }
     }
 
-    // Near-edge segments whose truncated early-exit clip previously disagreed with `draw_line`.
-    for (w, h, size, from, to) in [
-        (16, 16, 1_u16, Point::new(-13, 0), Point::new(10, -2)),
-        (23, 19, 3_u16, Point::new(41, -1), Point::new(-40, -6)),
+    // Near-edge segments: verify true phase-preserving `draw_line` matches `stroke_reaches_canvas`.
+    // `(-13, 0) -> (10, -2)` and `(41, -1) -> (-40, -6)` miss the canvas on true unclipped Bresenham
+    // (old Liang-Barsky restart had distorted their phase onto the top edge).
+    for (w, h, size, from, to, expect_dirty) in [
+        (16, 16, 1_u16, Point::new(-13, 0), Point::new(10, -2), false),
+        (
+            23,
+            19,
+            3_u16,
+            Point::new(41, -1),
+            Point::new(-40, -6),
+            false,
+        ),
+        (16, 16, 1_u16, Point::new(-11, 0), Point::new(12, -1), true),
+        (23, 19, 3_u16, Point::new(41, -1), Point::new(-40, -2), true),
     ] {
         let style = StrokeStyle::new(size, false);
         let mut line_canvas = Canvas::new(w, h, Color::WHITE).unwrap();
         line_canvas.draw_line(from, to, Color::BLACK, style);
-        assert!(
+        assert_eq!(
             line_canvas.is_dirty(),
-            "expected counterexample to paint on {w}x{h} size={size}"
+            expect_dirty,
+            "unexpected dirty state on {w}x{h} size={size} {from:?}->{to:?}"
         );
-        assert!(
+        assert_eq!(
             line_canvas.stroke_reaches_canvas(from, to, style),
-            "expected stroke_reaches_canvas parity on {w}x{h} size={size}"
+            expect_dirty,
+            "expected stroke_reaches_canvas parity on {w}x{h} size={size} {from:?}->{to:?}"
         );
     }
+}
+
+#[test]
+fn brush_tip_wire_roundtrip_and_invalid_values() {
+    assert_eq!(BrushTip::default(), BrushTip::Round);
+    assert_eq!(
+        BrushTip::ALL,
+        [
+            BrushTip::Round,
+            BrushTip::Square,
+            BrushTip::Pixel1px,
+            BrushTip::Diamond,
+            BrushTip::Dither,
+        ]
+    );
+    let expected = ["round", "square", "pixel_1px", "diamond", "dither"];
+    for (tip, wire) in BrushTip::ALL.into_iter().zip(expected) {
+        assert_eq!(tip.as_str(), wire);
+        assert_eq!(BrushTip::from_wire(wire), Some(tip));
+    }
+    for bad in ["", "ROUND", "star", "pixel1px", "circle"] {
+        assert_eq!(BrushTip::from_wire(bad), None);
+    }
+}
+
+#[test]
+fn brush_tip_stamp_geometry_and_helper_match_canvas() {
+    // Exact shapes at size 5 on center (7, 7)
+    let mut square = Canvas::new(15, 15, Color::WHITE).unwrap();
+    let sq_style = StrokeStyle::new(5, false).with_tip(BrushTip::Square);
+    square.draw_brush_stamp_styled(Point::new(7, 7), Color::BLACK, sq_style);
+    assert_eq!(count_color(&square, Color::BLACK), 25);
+
+    let mut pixel = Canvas::new(15, 15, Color::WHITE).unwrap();
+    let px_style = StrokeStyle::new(9, false).with_tip(BrushTip::Pixel1px);
+    assert_eq!(px_style.size, 9);
+    assert_eq!(px_style.effective_stamp_size(), 1);
+    pixel.draw_brush_stamp_styled(Point::new(7, 7), Color::BLACK, px_style);
+    assert_eq!(count_color(&pixel, Color::BLACK), 1);
+    assert_eq!(pixel.get_pixel(7, 7), Some(Color::BLACK));
+
+    let mut diamond = Canvas::new(15, 15, Color::WHITE).unwrap();
+    let dm_style = StrokeStyle::new(5, false).with_tip(BrushTip::Diamond);
+    diamond.draw_brush_stamp_styled(Point::new(7, 7), Color::BLACK, dm_style);
+    // Manhattan radius 2 has 1 + 4 + 8 = 13 pixels
+    assert_eq!(count_color(&diamond, Color::BLACK), 13);
+    assert_eq!(diamond.get_pixel(5, 7), Some(Color::BLACK));
+    assert_eq!(diamond.get_pixel(6, 6), Some(Color::BLACK));
+    assert_eq!(diamond.get_pixel(5, 6), Some(Color::WHITE));
+
+    // Helper parity across all 5 tips and diameters 1..=9 (odd and even)
+    for tip in BrushTip::ALL {
+        for size in 1_u16..=9 {
+            let style = StrokeStyle::new(size, false).with_tip(tip);
+            let center = Point::new(10, 10);
+            let mut from_canvas = Canvas::new(24, 24, Color::WHITE).unwrap();
+            from_canvas.draw_brush_stamp_styled(center, Color::BLACK, style);
+
+            let mut from_helper = Canvas::new(24, 24, Color::WHITE).unwrap();
+            for_each_brush_stamp_pixel(center, style, |pt| {
+                let _ = from_helper.set_pixel(pt.x, pt.y, Color::BLACK);
+            });
+            assert_eq!(
+                from_canvas.as_rgba(),
+                from_helper.as_rgba(),
+                "helper mismatch tip={tip:?} size={size}"
+            );
+        }
+    }
+
+    // Extreme coordinate wrap check does not panic
+    let mut wrapped = Vec::new();
+    for_each_brush_stamp_pixel(
+        Point::new(i32::MAX, i32::MIN),
+        StrokeStyle::new(3, false).with_tip(BrushTip::Dither),
+        |pt| wrapped.push(pt),
+    );
+    assert_ne!(wrapped, [] as [crate::canvas::Point; 0]);
+}
+
+#[test]
+fn dither_checkerboard_stays_world_aligned_across_strokes() {
+    let mut canvas = Canvas::new(32, 32, Color::WHITE).unwrap();
+    let style = StrokeStyle::new(7, false).with_tip(BrushTip::Dither);
+    canvas.draw_line(Point::new(4, 4), Point::new(24, 18), Color::BLACK, style);
+    canvas.draw_line(Point::new(24, 18), Point::new(8, 25), Color::BLACK, style);
+
+    let mut painted = 0_usize;
+    for y in 0..32_i32 {
+        for x in 0..32_i32 {
+            let is_black = canvas.get_pixel(x, y) == Some(Color::BLACK);
+            if is_black {
+                assert_eq!((x ^ y) & 1, 0, "dither painted odd-parity pixel ({x}, {y})");
+                painted += 1;
+            }
+        }
+    }
+    assert!(painted > 20);
+
+    // Size-1 Dither line obeys world-aligned checkerboard parity too.
+    let mut d1_line = Canvas::new(8, 4, Color::WHITE).unwrap();
+    let d1_style = StrokeStyle::new(1, false).with_tip(BrushTip::Dither);
+    d1_line.draw_line(Point::new(0, 0), Point::new(3, 0), Color::BLACK, d1_style);
+    assert_eq!(d1_line.get_pixel(0, 0), Some(Color::BLACK));
+    assert_eq!(d1_line.get_pixel(1, 0), Some(Color::WHITE));
+    assert_eq!(d1_line.get_pixel(2, 0), Some(Color::BLACK));
+    assert_eq!(d1_line.get_pixel(3, 0), Some(Color::WHITE));
+    assert_eq!(count_color(&d1_line, Color::BLACK), 2);
+    assert!(d1_line.stroke_reaches_canvas(Point::new(0, 0), Point::new(3, 0), d1_style));
+
+    // Isolated odd-parity size-1 Dither stamp paints zero pixels and reports unreachable.
+    let mut d1_odd = Canvas::new(8, 8, Color::WHITE).unwrap();
+    let odd_pt = Point::new(1, 0);
+    assert!(!d1_odd.stroke_reaches_canvas(odd_pt, odd_pt, d1_style));
+    d1_odd.draw_brush_stamp_styled(odd_pt, Color::BLACK, d1_style);
+    assert!(!d1_odd.is_dirty());
+    assert_eq!(count_color(&d1_odd, Color::BLACK), 0);
+}
+
+#[test]
+fn rect_and_ellipse_outlines_stay_circular_with_non_round_tip() {
+    let round_style = StrokeStyle::new(5, false).with_tip(BrushTip::Round);
+    let square_style = StrokeStyle::new(5, false).with_tip(BrushTip::Square);
+    let dither_style = StrokeStyle::new(5, false).with_tip(BrushTip::Dither);
+
+    for shape in ["rect", "ellipse"] {
+        let mut base = Canvas::new(32, 32, Color::WHITE).unwrap();
+        let mut with_sq = Canvas::new(32, 32, Color::WHITE).unwrap();
+        let mut with_dth = Canvas::new(32, 32, Color::WHITE).unwrap();
+        if shape == "rect" {
+            base.draw_rect(
+                Point::new(6, 6),
+                Point::new(25, 25),
+                Color::BLACK,
+                round_style,
+            );
+            with_sq.draw_rect(
+                Point::new(6, 6),
+                Point::new(25, 25),
+                Color::BLACK,
+                square_style,
+            );
+            with_dth.draw_rect(
+                Point::new(6, 6),
+                Point::new(25, 25),
+                Color::BLACK,
+                dither_style,
+            );
+        } else {
+            base.draw_ellipse(
+                Point::new(6, 6),
+                Point::new(25, 25),
+                Color::BLACK,
+                round_style,
+            );
+            with_sq.draw_ellipse(
+                Point::new(6, 6),
+                Point::new(25, 25),
+                Color::BLACK,
+                square_style,
+            );
+            with_dth.draw_ellipse(
+                Point::new(6, 6),
+                Point::new(25, 25),
+                Color::BLACK,
+                dither_style,
+            );
+        }
+        assert_eq!(base.as_rgba(), with_sq.as_rgba(), "{shape} square mismatch");
+        assert_eq!(
+            base.as_rgba(),
+            with_dth.as_rgba(),
+            "{shape} dither mismatch"
+        );
+    }
+
+    // Degenerate 1xN ellipse outline also remains circular
+    let mut e_base = Canvas::new(16, 16, Color::WHITE).unwrap();
+    let mut e_sq = Canvas::new(16, 16, Color::WHITE).unwrap();
+    e_base.draw_ellipse(
+        Point::new(8, 2),
+        Point::new(8, 13),
+        Color::BLACK,
+        round_style,
+    );
+    e_sq.draw_ellipse(
+        Point::new(8, 2),
+        Point::new(8, 13),
+        Color::BLACK,
+        square_style,
+    );
+    assert_eq!(e_base.as_rgba(), e_sq.as_rgba());
+}
+
+#[test]
+fn stroke_reaches_canvas_exact_parity_all_tips() {
+    for tip in BrushTip::ALL {
+        for size in 1_u16..=9 {
+            let style = StrokeStyle::new(size, false).with_tip(tip);
+            let r = i32::from(style.effective_stamp_size());
+            // Exhaustive corner checks on 12x12 canvas
+            for (bx, by) in [(-r, -r), (11, -r), (-r, 11), (11, 11)] {
+                for dy in 0..=r + 1 {
+                    for dx in 0..=r + 1 {
+                        let p = Point::new(bx + dx, by + dy);
+                        let mut c = Canvas::new(12, 12, Color::WHITE).unwrap();
+                        c.draw_brush_stamp_styled(p, Color::BLACK, style);
+                        assert_eq!(
+                            c.stroke_reaches_canvas(p, p, style),
+                            c.is_dirty(),
+                            "parity failed tip={tip:?} size={size} p={p:?}"
+                        );
+                    }
+                }
+            }
+            // Diagonal segments skirting corners and 1x1 canvas edges
+            for (from, to) in [
+                (Point::new(-r, 0), Point::new(0, -r)),
+                (Point::new(11, -r), Point::new(11 + r, 0)),
+                (Point::new(-r, 11), Point::new(0, 11 + r)),
+                (Point::new(-r - 1, -1), Point::new(13, -1)),
+            ] {
+                let mut c = Canvas::new(12, 12, Color::WHITE).unwrap();
+                c.draw_line(from, to, Color::BLACK, style);
+                assert_eq!(
+                    c.stroke_reaches_canvas(from, to, style),
+                    c.is_dirty(),
+                    "line parity failed tip={tip:?} size={size} from={from:?} to={to:?}"
+                );
+            }
+            // 1x1 canvas corner check (critical for odd-parity center Dither stamps)
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let p = Point::new(dx, dy);
+                    let mut c = Canvas::new(1, 1, Color::WHITE).unwrap();
+                    c.draw_brush_stamp_styled(p, Color::BLACK, style);
+                    assert_eq!(
+                        c.stroke_reaches_canvas(p, p, style),
+                        c.is_dirty(),
+                        "1x1 parity failed tip={tip:?} size={size} p={p:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn unclipped_bresenham_in_box(
+    from: Point,
+    to: Point,
+    min_x: i64,
+    max_x: i64,
+    min_y: i64,
+    max_y: i64,
+) -> Vec<Point> {
+    let mut x = i64::from(from.x);
+    let mut y = i64::from(from.y);
+    let x1 = i64::from(to.x);
+    let y1 = i64::from(to.y);
+    let adx = (x1 - x).abs();
+    let ady = -(y1 - y).abs();
+    let sx = if x < x1 { 1 } else { -1 };
+    let sy = if y < y1 { 1 } else { -1 };
+    let mut err = adx + ady;
+    let mut out = Vec::new();
+    loop {
+        if min_x <= x && x <= max_x && min_y <= y && y <= max_y {
+            out.push(Point::new(
+                i32::try_from(x).unwrap(),
+                i32::try_from(y).unwrap(),
+            ));
+        }
+        if x == x1 && y == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= ady {
+            err += ady;
+            x += sx;
+        }
+        if e2 <= adx {
+            err += adx;
+            y += sy;
+        }
+    }
+    out
+}
+
+#[test]
+fn bresenham_clip_preserves_phase_and_matches_unclipped_reference() {
+    // Regression: size-1 Dither line `(-5, 0) -> (2, 5)` on 8x8 hits even-parity `(0, 4)`.
+    let mut visited = Vec::new();
+    let _ = for_each_line_point(8, 8, Point::new(-5, 0), Point::new(2, 5), 1, |pt| {
+        visited.push(pt);
+        ControlFlow::Continue(())
+    });
+    assert!(
+        visited.contains(&Point::new(0, 4)),
+        "expected clipped line to preserve (0, 4), got {visited:?}"
+    );
+    let d1 = StrokeStyle::new(1, false).with_tip(BrushTip::Dither);
+    let mut canvas = Canvas::new(8, 8, Color::WHITE).unwrap();
+    assert!(canvas.stroke_reaches_canvas(Point::new(-5, 0), Point::new(2, 5), d1));
+    canvas.draw_line(Point::new(-5, 0), Point::new(2, 5), Color::BLACK, d1);
+    assert_eq!(canvas.get_pixel(0, 4), Some(Color::BLACK));
+
+    // Brute-force equivalence across octants, slopes, ties, axes, single points, and negative starts.
+    let (w, h, size) = (8_u32, 7_u32, 2_u16);
+    let pad = i64::from(size) + 2;
+    let (min_x, max_x) = (-pad, i64::from(w) - 1 + pad);
+    let (min_y, max_y) = (-pad, i64::from(h) - 1 + pad);
+    let cases = [
+        (Point::new(-5, 0), Point::new(2, 5)),
+        (Point::new(2, 5), Point::new(-5, 0)),
+        (Point::new(-9, -6), Point::new(14, 11)),
+        (Point::new(14, -6), Point::new(-9, 11)),
+        (Point::new(-7, 13), Point::new(10, -8)),
+        (Point::new(-6, -6), Point::new(12, 12)), // exact diagonal tie
+        (Point::new(12, 12), Point::new(-6, -6)),
+        (Point::new(-3, 2), Point::new(15, 2)),   // horizontal
+        (Point::new(3, -9), Point::new(3, 15)),   // vertical
+        (Point::new(4, 3), Point::new(4, 3)),     // single point inside
+        (Point::new(-20, 3), Point::new(-20, 3)), // single point outside
+        (Point::new(-12, -10), Point::new(-8, 20)), // clipped past corner
+        (Point::new(-4, -3), Point::new(11, 18)), // steep slope (ady > adx)
+        (Point::new(11, 18), Point::new(-4, -3)),
+    ];
+    for (from, to) in cases {
+        let expected = unclipped_bresenham_in_box(from, to, min_x, max_x, min_y, max_y);
+        let mut actual = Vec::new();
+        let _ = for_each_line_point(w, h, from, to, size, |pt| {
+            actual.push(pt);
+            ControlFlow::Continue(())
+        });
+        assert_eq!(actual, expected, "phase mismatch from={from:?} to={to:?}");
+    }
+
+    // Extreme i32::MIN..=i32::MAX endpoints remain bounded and non-empty.
+    let mut extreme_count = 0_usize;
+    let _ = for_each_line_point(
+        16,
+        16,
+        Point::new(i32::MIN, i32::MIN),
+        Point::new(i32::MAX, i32::MAX),
+        1,
+        |_| {
+            extreme_count += 1;
+            ControlFlow::Continue(())
+        },
+    );
+    assert!(extreme_count > 0 && extreme_count <= 32);
 }

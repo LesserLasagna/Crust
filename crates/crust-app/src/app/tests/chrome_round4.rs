@@ -297,18 +297,20 @@ fn compact_sidebar_tool_glyphs_stay_inside_tiles_at_quarter_dpi() {
     let select_cells: Vec<egui::Rect> = shapes
         .iter()
         .filter_map(|c| match &c.shape {
-            egui::Shape::Rect(r)
-                if r.fill == ds.viewport
-                    && r.rect.width() <= 4.2
-                    && r.rect.height() <= 4.2
-                    && r.rect.center().x >= select_tile.left() - 10.0
-                    && r.rect.center().x <= select_tile.right() + 10.0
-                    && r.rect.center().y >= select_tile.top() - 16.0
-                    && r.rect.center().y <= select_tile.bottom() + 20.0 =>
-            {
-                Some(r.rect)
-            }
+            egui::Shape::Mesh(m) => Some(m),
             _ => None,
+        })
+        .flat_map(|m| m.vertices.as_chunks::<4>().0.iter())
+        .filter_map(|q| {
+            let rect = egui::Rect::from_points(&[q[0].pos, q[1].pos, q[2].pos, q[3].pos]);
+            (q.iter().all(|v| v.color == ds.viewport)
+                && rect.width() <= 4.2
+                && rect.height() <= 4.2
+                && rect.center().x >= select_tile.left() - 10.0
+                && rect.center().x <= select_tile.right() + 10.0
+                && rect.center().y >= select_tile.top() - 16.0
+                && rect.center().y <= select_tile.bottom() + 20.0)
+                .then_some(rect)
         })
         .collect();
     assert!(!select_cells.is_empty(), "Select bitmap cells rendered");
@@ -665,6 +667,97 @@ fn startup_update_notification_defers_until_active_shape_drag_finishes() {
     assert!(app.state.drag.is_none());
     app.pump_update_check();
 
-    assert_eq!(app.state.modal, ActiveModal::CheckUpdates);
+    assert_eq!(app.state.modal, ActiveModal::None);
+    assert!(app.state.update_popup.is_some());
+    assert_eq!(
+        app.state.update_popup.as_ref().map(|p| p.latest.as_str()),
+        Some("9.9.9")
+    );
     assert!(!app.pending_update_notify);
+}
+
+#[test]
+fn web_focus_update_cooldown_and_version_tag_formatting() {
+    use super::super::update_popup::{
+        WEB_FOCUS_UPDATE_COOLDOWN_SECS, format_version_tag, should_spawn_web_focus_update_check,
+    };
+
+    // Single `v` prefix normalization (never `vv0.2.0`).
+    assert_eq!(format_version_tag("0.2.0"), "v0.2.0");
+    assert_eq!(format_version_tag("v0.2.0"), "v0.2.0");
+    assert_eq!(format_version_tag("vv0.2.0"), "v0.2.0");
+    assert_eq!(format_version_tag("  V1.0.0  "), "v1.0.0");
+
+    // Focus-return cooldown gating (300s).
+    assert!(!should_spawn_web_focus_update_check(
+        true, true, 500.0, None, false
+    ));
+    assert!(!should_spawn_web_focus_update_check(
+        false, false, 500.0, None, false
+    ));
+    assert!(!should_spawn_web_focus_update_check(
+        false, true, 500.0, None, true
+    ));
+    assert!(!should_spawn_web_focus_update_check(
+        false,
+        true,
+        f64::NAN,
+        None,
+        false
+    ));
+    assert!(should_spawn_web_focus_update_check(
+        false, true, 10.0, None, false
+    ));
+    assert!(!should_spawn_web_focus_update_check(
+        false,
+        true,
+        10.0 + WEB_FOCUS_UPDATE_COOLDOWN_SECS - 1.0,
+        Some(10.0),
+        false
+    ));
+    assert!(should_spawn_web_focus_update_check(
+        false,
+        true,
+        10.0 + WEB_FOCUS_UPDATE_COOLDOWN_SECS,
+        Some(10.0),
+        false
+    ));
+    assert!(!should_spawn_web_focus_update_check(
+        false,
+        true,
+        100.0,
+        Some(200.0),
+        false
+    ));
+
+    // Skipped or dismissed versions suppress popup notifications until a newer SemVer arrives.
+    let mut app = PaintApp::new();
+    assert!(app.notify_update_available(
+        "0.1.0",
+        "0.2.0",
+        "Crust 0.2.0",
+        crate::updates::RELEASES_URL
+    ));
+    app.state.dismiss_update_popup();
+    assert!(!app.has_update_popup());
+    assert!(!app.notify_update_available(
+        "0.1.0",
+        "v0.2.0",
+        "Crust 0.2.0",
+        crate::updates::RELEASES_URL
+    ));
+    assert!(app.notify_update_available(
+        "0.1.0",
+        "0.2.1",
+        "Crust 0.2.1",
+        crate::updates::RELEASES_URL
+    ));
+    app.state.skip_update_popup_version();
+    assert_eq!(app.skipped_update_version(), Some("0.2.1"));
+    assert!(!app.notify_update_available(
+        "0.1.0",
+        "0.2.1",
+        "Crust 0.2.1",
+        crate::updates::RELEASES_URL
+    ));
 }

@@ -1,5 +1,6 @@
 //! Typed MCP tool schemas and deterministic `crust-cli --json` argv builders.
 
+use crust_core::BrushTip;
 use serde_json::{Map, Value, json};
 
 struct ToolSpec {
@@ -167,10 +168,25 @@ fn canvas_tools() -> Vec<ToolSpec> {
     ]
 }
 
+fn coord_props() -> (Value, Value) {
+    (
+        prop_int("X coordinate in pixels", None, None),
+        prop_int("Y coordinate in pixels", None, None),
+    )
+}
+
+fn color_prop() -> Value {
+    prop_str("Hex color (#RRGGBB or #RRGGBBAA)")
+}
+
 fn draw_tools() -> Vec<ToolSpec> {
-    let color = prop_str("Hex color (#RRGGBB or #RRGGBBAA)");
-    let px = prop_int("X coordinate in pixels", None, None);
-    let py = prop_int("Y coordinate in pixels", None, None);
+    let color = color_prop();
+    let (px, py) = coord_props();
+    let tip_values: Vec<&'static str> = BrushTip::ALL.into_iter().map(BrushTip::as_str).collect();
+    let tip = prop_enum(
+        "Brush tip shape (pixel_1px ignores size and stamps 1x1)",
+        &tip_values,
+    );
     vec![
         ToolSpec {
             name: "draw_stroke",
@@ -182,6 +198,7 @@ fn draw_tools() -> Vec<ToolSpec> {
                     "size",
                     prop_int("Brush diameter in pixels (1..=64)", Some(1), Some(64)),
                 ),
+                ("tip", tip),
                 (
                     "points",
                     json!({"type": "array", "description": "Ordered {x,y} points (1..=10000)", "items": prop_point("Canvas pixel point")}),
@@ -221,37 +238,11 @@ fn draw_tools() -> Vec<ToolSpec> {
             properties: with_file(object_props(&[
                 ("x", px.clone()),
                 ("y", py.clone()),
-                ("color", color.clone()),
+                ("color", color),
             ])),
             required: &["x", "y"],
         },
-        ToolSpec {
-            name: "draw_text",
-            description: "Stamp bitmap text onto the canvas at (x, y).",
-            properties: with_file(object_props(&[
-                ("x", px.clone()),
-                ("y", py.clone()),
-                ("text", prop_str("Text string to render (1..=4096 chars)")),
-                (
-                    "scale",
-                    prop_int("Bitmap scale factor (1..=16)", Some(1), Some(16)),
-                ),
-                ("color", color),
-                (
-                    "align",
-                    prop_enum("Horizontal alignment", &["left", "center", "right"]),
-                ),
-                (
-                    "outline_width",
-                    prop_int("Outline stroke width in pixels (0..=8)", Some(0), Some(8)),
-                ),
-                (
-                    "outline_color",
-                    prop_str("Outline hex color (#RRGGBB or #RRGGBBAA)"),
-                ),
-            ])),
-            required: &["x", "y", "text"],
-        },
+        draw_text_tool(),
         ToolSpec {
             name: "draw_eyedropper",
             description: "Sample pixel color at (x, y) into primary or secondary slot.",
@@ -263,6 +254,38 @@ fn draw_tools() -> Vec<ToolSpec> {
             required: &["x", "y"],
         },
     ]
+}
+
+fn draw_text_tool() -> ToolSpec {
+    let (px, py) = coord_props();
+    let color = color_prop();
+    ToolSpec {
+        name: "draw_text",
+        description: "Stamp bitmap text onto the canvas at (x, y).",
+        properties: with_file(object_props(&[
+            ("x", px),
+            ("y", py),
+            ("text", prop_str("Text string to render (1..=4096 chars)")),
+            (
+                "scale",
+                prop_int("Bitmap scale factor (1..=16)", Some(1), Some(16)),
+            ),
+            ("color", color),
+            (
+                "align",
+                prop_enum("Horizontal alignment", &["left", "center", "right"]),
+            ),
+            (
+                "outline_width",
+                prop_int("Outline stroke width in pixels (0..=8)", Some(0), Some(8)),
+            ),
+            (
+                "outline_color",
+                prop_str("Outline hex color (#RRGGBB or #RRGGBBAA)"),
+            ),
+        ])),
+        required: &["x", "y", "text"],
+    }
 }
 
 fn selection_tools() -> Vec<ToolSpec> {
@@ -557,6 +580,7 @@ fn build_draw_argv(name: &str, map: &Map<String, Value>) -> Result<Vec<String>, 
             push_opt_str(&mut argv, map, "tool", "--tool")?;
             push_opt_str(&mut argv, map, "color", "--color")?;
             push_opt_int(&mut argv, map, "size", "--size")?;
+            push_opt_str(&mut argv, map, "tip", "--tip")?;
             let pts = map
                 .get("points")
                 .and_then(Value::as_array)

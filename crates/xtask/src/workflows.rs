@@ -439,8 +439,7 @@ fn collect_droid_pins(rel: &Path, lines: &[&str], steps: &[Range<usize>]) -> Vec
             && step_with_input(lines, step, "repository") == Some("Factory-AI/droid-action")
         {
             let sha = step_with_input(lines, step, "ref")
-                .map(|r| r.trim().to_ascii_lowercase())
-                .unwrap_or_default();
+                .map_or_default(|r| r.trim().to_ascii_lowercase());
             pins.push(DroidPin {
                 rel: rel.to_path_buf(),
                 line: at + 1,
@@ -499,8 +498,7 @@ fn collect_inline_pr_types<'a>(
     let types = entries
         .into_iter()
         .find(|(k, _)| k == "types")
-        .map(|(_, value)| flow_items(value))
-        .unwrap_or_default();
+        .map_or_default(|(_, value)| flow_items(value));
     Some(types)
 }
 

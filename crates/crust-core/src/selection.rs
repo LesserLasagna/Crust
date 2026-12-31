@@ -227,15 +227,10 @@ impl SelectionBuffer {
     ///
     /// # Errors
     /// Returns [`CanvasError::ZeroDimension`] or [`CanvasError::DimensionsOverflow`]
-    /// if `new_width` or `new_height` is zero or exceeds the RGBA8 canvas budget.
+    /// if `new_width` or `new_height` is zero, exceeds [`crate::io::MAX_PNG_DIMENSION`]
+    /// per side, or exceeds the RGBA8 canvas budget.
     pub fn resize_stretch(&self, new_width: u32, new_height: u32) -> Result<Self, CanvasError> {
         Canvas::validate_dimensions(new_width, new_height)?;
-        if new_width > crate::io::MAX_PNG_DIMENSION || new_height > crate::io::MAX_PNG_DIMENSION {
-            return Err(CanvasError::DimensionsOverflow {
-                width: new_width,
-                height: new_height,
-            });
-        }
         if new_width == self.width && new_height == self.height {
             return Ok(self.clone());
         }

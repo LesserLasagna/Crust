@@ -115,7 +115,7 @@ fn omni_matches_filters_case_insensitively_and_ranks_contiguous_matches_first() 
     assert_eq!(tool.len(), 9);
     assert_eq!(labels("tool: pen"), ["Pencil"]);
     assert_eq!(labels("image inv"), ["Invert Colors"]);
-    assert!(labels("zzzz").is_empty());
+    assert_eq!(labels("zzzz"), [] as [&str; 0]);
 }
 
 #[test]

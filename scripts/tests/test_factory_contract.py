@@ -107,8 +107,8 @@ class FactoryContractTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("compose image", result.stderr)
         gate_override = original.replace(
-            "  gate:\n    <<: [*image, *hardening]\n",
-            "  gate:\n    <<: [*image, *hardening]\n"
+            "  gate:\n    <<: [*image, *hardening, *offline-cargo-entrypoint]\n",
+            "  gate:\n    <<: [*image, *hardening, *offline-cargo-entrypoint]\n"
             "    image: ${E2E_IMAGE:-mcr.microsoft.com/playwright:v1.52.0-noble}\n",
         )
         self.assertNotEqual(gate_override, original)

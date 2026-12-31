@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Mechanically verify all PR review threads and actionable review comments are addressed."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from factorylib.forge import Forge  # noqa: E402
+from factorylib.pr_review import (  # noqa: E402
+    FALLBACK_COMMIT_RE,
+    FALLBACK_HEAD_RE,
+    default_repo,
+    has_blocking_fallback_findings,
+    is_trusted_fallback_author,
+    is_unaddressed,
+    latest_lean_and_addressed,
+    normalize_pr,
+    parse_fallback_marker,
+    validate_repo,
+)
+from factorylib.protection import validated_connection  # noqa: E402
+
+PR_THREADS_QUERY = """
+query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      state
+      headRefOid
+      baseRefOid
+      reviewDecision
+      reviewThreads(first: 100) {
+        pageInfo { hasNextPage }
+        nodes {
+          id
+          isResolved
+          isOutdated
+          path
+          line
+          comments(first: 1) {
+            nodes {
+              author { login }
+              url
+              body
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def evaluate_pr_comments(
+    *,
+    pr_number: int,
+    head_sha: str,
+    base_sha: str,
+    review_decision: str | None,
+    threads: list[dict[str, object]],
+    issue_comments: list[dict[str, object]],
+    require_lean_review: bool = False,
+) -> dict[str, object]:
+    unresolved_threads: list[dict[str, object]] = []
+    for thread in threads:
+        if thread.get("isResolved") is True:
+            continue
+        comment_nodes = ((thread.get("comments") or {}).get("nodes") or [])  # type: ignore[union-attr]
+        first = comment_nodes[0] if comment_nodes else {}
+        author = ((first.get("author") or {}).get("login")) or "unknown"
+        raw_body = str(first.get("body") or "").strip()
+        snippet = raw_body.splitlines()[0][:120] if raw_body else ""
+        unresolved_threads.append(
+            {
+                "id": thread.get("id"),
+                "path": thread.get("path"),
+                "line": thread.get("line"),
+                "is_outdated": bool(thread.get("isOutdated")),
+                "author": author,
+                "url": first.get("url"),
+                "snippet": snippet,
+            }
+        )
+
+    exact_lean, latest_lean, latest_addressed_idx = latest_lean_and_addressed(issue_comments, head_sha, base_sha)
+    latest_lean_status = exact_lean[1] if exact_lean is not None else None
+    latest_fallback: tuple[int, bool, str] | None = None
+
+    for idx, comment in enumerate(issue_comments):
+        if not is_trusted_fallback_author(comment):
+            continue
+        body = str(comment.get("body") or "")
+        url = str(comment.get("html_url") or "")
+        marker = parse_fallback_marker(comment)
+        if marker is not None:
+            if marker[0] != head_sha:
+                continue
+            latest_fallback = (idx, marker[1] != "clean" or has_blocking_fallback_findings(body), url)
+            continue
+        if not FALLBACK_HEAD_RE.search(body):
+            continue
+        commit_match = FALLBACK_COMMIT_RE.search(body)
+        if not commit_match or commit_match.group(1) != head_sha:
+            continue
+        latest_fallback = (idx, has_blocking_fallback_findings(body), url)
+
+    unaddressed_comments: list[dict[str, object]] = []
+    if require_lean_review and exact_lean is None:
+        unaddressed_comments.append(
+            {
+                "kind": "missing_lean_review",
+                "message": f"missing crust-lean-review:v1 comment for head {head_sha[:7]}",
+                "url": None,
+            }
+        )
+    if latest_lean is not None and latest_lean[1] == "findings" and is_unaddressed(latest_lean[0], latest_addressed_idx):
+        unaddressed_comments.append(
+            {
+                "kind": "lean_review_findings",
+                "message": f"unaddressed Claude lean-review findings for head {head_sha[:7]}",
+                "url": latest_lean[2],
+            }
+        )
+    if latest_fallback is not None and latest_fallback[1] and is_unaddressed(latest_fallback[0], latest_addressed_idx):
+        unaddressed_comments.append(
+            {
+                "kind": "claude_fallback_blocking",
+                "message": f"unaddressed Claude fallback blocking findings for head {head_sha[:7]}",
+                "url": latest_fallback[2],
+            }
+        )
+
+    changes_requested = review_decision == "CHANGES_REQUESTED"
+    ok = not changes_requested and not unresolved_threads and not unaddressed_comments
+    return {
+        "pr": pr_number,
+        "head_sha": head_sha,
+        "review_decision": review_decision,
+        "lean_review_status": latest_lean_status,
+        "unresolved_threads": unresolved_threads,
+        "unaddressed_comments": unaddressed_comments,
+        "ok": ok,
+    }
+
+
+def fetch_pr_threads(gh_bin: str, owner: str, repo: str, pr_number: int) -> tuple[dict[str, object], list[dict[str, object]]]:
+    proc = subprocess.run(
+        [
+            gh_bin,
+            "api",
+            "graphql",
+            "-f",
+            f"query={PR_THREADS_QUERY}",
+            "-f",
+            f"owner={owner}",
+            "-f",
+            f"repo={repo}",
+            "-F",
+            f"number={pr_number}",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    data = json.loads(proc.stdout)
+    if data.get("errors"):
+        raise RuntimeError(json.dumps(data["errors"]))
+    pr_data = data["data"]["repository"]["pullRequest"]
+    if not isinstance(pr_data, dict):
+        raise ValueError(f"PR #{pr_number} not found in {owner}/{repo}")
+    threads = validated_connection(pr_data.get("reviewThreads"), "review threads")
+    return pr_data, threads
+
+
+def format_report(result: dict[str, object]) -> str:
+    pr = result["pr"]
+    head = str(result["head_sha"])[:7]
+    if result["ok"]:
+        status = result["lean_review_status"] or "none"
+        return f"check-pr-comments: OK (PR #{pr} @ {head}, lean-review={status})"
+    lines = [f"check-pr-comments: FAIL (PR #{pr} @ {head})"]
+    if result["review_decision"] == "CHANGES_REQUESTED":
+        lines.append("  - reviewDecision: CHANGES_REQUESTED")
+    for t in result["unresolved_threads"]:  # type: ignore[union-attr]
+        loc = f"{t['path']}:{t['line']}" if t.get("line") else str(t.get("path") or "<thread>")
+        lines.append(f"  - unresolved thread {loc} ({t['author']}): {t['snippet']} {t.get('url') or ''}".rstrip())
+    for item in result["unaddressed_comments"]:  # type: ignore[union-attr]
+        suffix = f" {item['url']}" if item.get("url") else ""
+        lines.append(f"  - {item['kind']}: {item['message']}{suffix}")
+    return "\n".join(lines)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Check that PR review threads and actionable review comments are addressed."
+    )
+    parser.add_argument("pr", help="Pull request number")
+    parser.add_argument("--repo", default=default_repo())
+    parser.add_argument("--head-sha", help="Expected PR head commit SHA")
+    parser.add_argument("--require-lean-review", action="store_true")
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    try:
+        args = parse_args(argv)
+        pr_number = normalize_pr(args.pr)
+        owner, name = validate_repo(args.repo)
+    except (ValueError, SystemExit) as exc:
+        if isinstance(exc, SystemExit):
+            return int(exc.code) if isinstance(exc.code, int) else 2
+        print(f"check-pr-comments: {exc}", file=sys.stderr)
+        return 2
+
+    full_repo = f"{owner}/{name}"
+    gh_bin = os.environ.get("FACTORY_GH_BIN", "gh")
+    forge = Forge(full_repo)
+    try:
+        pr_data, _threads = fetch_pr_threads(gh_bin, owner, name, pr_number)
+        if pr_data.get("state") != "OPEN":
+            raise ValueError(f"PR #{pr_number} is not OPEN (state={pr_data.get('state')})")
+        head_sha = str(pr_data.get("headRefOid") or "").strip()
+        base_sha = str(pr_data.get("baseRefOid") or "").strip()
+        if not re.fullmatch(r"[a-f0-9]{40}", head_sha):
+            raise ValueError(f"invalid PR head SHA: {head_sha}")
+        if not re.fullmatch(r"[a-f0-9]{40}", base_sha):
+            raise ValueError(f"invalid PR base SHA: {base_sha}")
+        if args.head_sha and head_sha != args.head_sha:
+            raise ValueError(f"PR head {head_sha} does not match expected {args.head_sha}")
+        issue_comments = forge.fetch_issue_comments(pr_number)
+        after_data, after_threads = fetch_pr_threads(gh_bin, owner, name, pr_number)
+        after_head = str(after_data.get("headRefOid") or "").strip()
+        after_base = str(after_data.get("baseRefOid") or "").strip()
+        if after_data.get("state") != "OPEN" or after_head != head_sha or after_base != base_sha:
+            raise ValueError(
+                f"PR #{pr_number} changed during check "
+                f"({base_sha[:7]}...{head_sha[:7]} -> {after_base[:7]}...{after_head[:7]}); retry"
+            )
+        result = evaluate_pr_comments(
+            pr_number=pr_number,
+            head_sha=head_sha,
+            base_sha=base_sha,
+            review_decision=after_data.get("reviewDecision"),  # type: ignore[arg-type]
+            threads=after_threads,
+            issue_comments=issue_comments,
+            require_lean_review=args.require_lean_review,
+        )
+    except ValueError as exc:
+        print(f"check-pr-comments: {exc}", file=sys.stderr)
+        return 2
+    except (subprocess.SubprocessError, OSError, RuntimeError, KeyError, json.JSONDecodeError) as exc:
+        print(f"check-pr-comments: error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        stream = sys.stdout if result["ok"] else sys.stderr
+        print(format_report(result), file=stream)
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

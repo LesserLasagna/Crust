@@ -11,11 +11,132 @@ fn pixel_grid_is_off_by_default_and_toggles_with_status() {
 
     state.toggle_pixel_grid();
     assert!(state.show_pixel_grid);
+    assert_eq!(
+        state.status_message,
+        "Pixel grid on (zoom to 400%+ to show)"
+    );
+
+    state.toggle_pixel_grid();
+    assert!(!state.show_pixel_grid);
+    assert_eq!(state.status_message, "Pixel grid off");
+
+    state.set_zoom(4.0);
+    state.toggle_pixel_grid();
+    assert!(state.show_pixel_grid);
     assert_eq!(state.status_message, "Pixel grid on");
 
     state.toggle_pixel_grid();
     assert!(!state.show_pixel_grid);
     assert_eq!(state.status_message, "Pixel grid off");
+
+    state.preferences.pixel_grid_min_zoom = 2.0;
+    state.set_zoom(1.0);
+    state.toggle_pixel_grid();
+    assert_eq!(
+        state.status_message,
+        "Pixel grid on (zoom to 200%+ to show)"
+    );
+    state.toggle_pixel_grid();
+    state.set_zoom(2.0);
+    state.toggle_pixel_grid();
+    assert_eq!(state.status_message, "Pixel grid on");
+}
+
+#[test]
+fn fractional_threshold_rounds_upward_so_advertised_zoom_shows_grid() {
+    let mut state = small_state(8, 8);
+    state.preferences.pixel_grid_min_zoom = 2.4;
+    state.set_zoom(1.0);
+    assert_eq!(state.pixel_grid_min_zoom_percent(), "240%");
+    state.toggle_pixel_grid();
+    assert!(!state.pixel_grid_visible());
+    assert_eq!(
+        state.status_message,
+        "Pixel grid on (zoom to 240%+ to show)"
+    );
+    state.set_zoom(2.4);
+    assert!(state.pixel_grid_visible());
+    assert_eq!(state.status_message, "Pixel grid on");
+    state.toggle_pixel_grid();
+
+    state.preferences.pixel_grid_min_zoom = 4.001;
+    state.set_zoom(4.0);
+    state.toggle_pixel_grid();
+    assert!(!state.pixel_grid_visible());
+    assert_eq!(state.pixel_grid_min_zoom_percent(), "401%");
+    assert_eq!(
+        state.status_message,
+        "Pixel grid on (zoom to 401%+ to show)"
+    );
+    assert_eq!(
+        state.pixel_grid_menu_tooltip(),
+        "Visible at 401%+ zoom (currently 400%)"
+    );
+
+    state.preferences.pixel_grid_min_zoom = 4.0;
+    state.set_zoom(3.999);
+    assert!(!state.pixel_grid_visible());
+    assert_eq!(
+        state.pixel_grid_menu_tooltip(),
+        "Visible at 400%+ zoom (currently below 400%)"
+    );
+}
+
+#[test]
+fn active_grid_notice_refreshes_on_zoom_and_threshold_changes_only() {
+    let mut state = small_state(8, 8);
+    state.set_zoom(1.0);
+    state.toggle_pixel_grid();
+    assert_eq!(
+        state.status_message,
+        "Pixel grid on (zoom to 400%+ to show)"
+    );
+
+    state.zoom_in();
+    assert!((state.zoom - 2.0).abs() < f32::EPSILON);
+    assert_eq!(
+        state.status_message,
+        "Pixel grid on (zoom to 400%+ to show)"
+    );
+
+    state.zoom_in();
+    assert!((state.zoom - 4.0).abs() < f32::EPSILON);
+    assert_eq!(state.status_message, "Pixel grid on");
+
+    state.zoom_out();
+    assert!((state.zoom - 2.0).abs() < f32::EPSILON);
+    assert_eq!(
+        state.status_message,
+        "Pixel grid on (zoom to 400%+ to show)"
+    );
+
+    state.set_zoom(4.0);
+    assert_eq!(state.status_message, "Pixel grid on");
+    state.reset_zoom();
+    assert_eq!(
+        state.status_message,
+        "Pixel grid on (zoom to 400%+ to show)"
+    );
+
+    let mut prefs = state.preferences.clone();
+    prefs.pixel_grid_default = true;
+    prefs.pixel_grid_min_zoom = 2.0;
+    state.apply_preferences(prefs.clone());
+    assert_eq!(
+        state.status_message,
+        "Pixel grid on (zoom to 200%+ to show)"
+    );
+
+    prefs.pixel_grid_default = false;
+    state.apply_preferences(prefs);
+    assert_eq!(state.status_message, "Pixel grid off");
+
+    state.status_message = "Saved".to_owned();
+    state.set_zoom(4.0);
+    state.zoom_in();
+    state.zoom_out();
+    state.reset_zoom();
+    assert_eq!(state.status_message, "Saved");
 }
 
 #[test]

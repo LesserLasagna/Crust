@@ -115,6 +115,34 @@ When `Droid Auto Review` skips or fails (quota exhaustion, missing `FACTORY_API_
 - THEN it emits a clear `::notice::` that neither reviewer succeeded
 - AND the `droid-review` job fails rather than reporting a false approval
 
+### Requirement: Optional Claude Opus Lean Review in Review Stage
+In `In Review` with an open PR and local `claude`, `scripts/pr-lean-review` SHALL run Claude Opus without repo hooks, MCP, or built-in tools (`--tools ""`, `--strict-mcp-config`, `--setting-sources user`, empty cwd, tokens stripped) on the exact PR diff and post `<!-- crust-lean-review:v1 head=<sha> base=<base> status=<clean|findings> -->` with zero AI attribution. Missing `claude` exits `0` (`2` with `--require-claude`). Matching `(head, base)` skips unless `--force`.
+
+#### Scenario: Claude CLI available posts marked comment once per comparison
+- GIVEN an open PR at base `base123` and head `abc123` with no existing trusted `crust-lean-review:v1` comment for `(abc123, base123)` and `claude` available
+- WHEN `scripts/pr-lean-review <pr>` runs
+- THEN `claude` runs read-only (`--model opus --permission-mode plan --tools "" --strict-mcp-config --setting-sources user`) in an empty temp directory with `GH_TOKEN`, `GITHUB_TOKEN`, `PIPELINE_GH_TOKEN`, and `FACTORY_API_KEY` removed
+- AND the PR receives a `<!-- crust-lean-review:v1 head=abc123 base=base123 status=<clean|findings> -->` comment with zero AI attribution
+- AND re-running on `(abc123, base123)` without `--force` exits `0` without spawning `claude` again, while a legacy base-less marker does not suppress a new run
+
+#### Scenario: Claude CLI unavailable skips gracefully
+- GIVEN `claude` CLI is not available on `PATH`
+- WHEN `scripts/pr-lean-review <pr>` runs without `--require-claude`
+- THEN it prints a skip notice and exits `0`, whereas passing `--require-claude` exits `2`
+
+### Requirement: Mechanical PR Review Comment Check
+`scripts/check-pr-comments` SHALL validate GraphQL `reviewThreads` (`hasNextPage: false`), check `reviewDecision`, and verify trusted header markers, failing closed on full 100-item REST pages. Lean-review `findings` on any base block until a later exact `(head, base)` `clean` or head-scoped `crust-review-addressed:v1`; `--require-lean-review` requires an exact `(head, base)` review. Exits `0` only with zero blockers (else `1`); `delivery.py` enforces the same guard.
+
+#### Scenario: Clean PR with resolved threads and addressed comments passes
+- GIVEN an open PR with all `reviewThreads` resolved, no `CHANGES_REQUESTED`, and either no current-head findings or a later `status=clean` / `<!-- crust-review-addressed:v1 head=<sha> -->` comment
+- WHEN `scripts/check-pr-comments <pr>` runs
+- THEN it exits `0` and reports the PR clear of unaddressed review feedback
+
+#### Scenario: Unresolved thread or unaddressed lean-review findings fail closed
+- GIVEN an open PR with an unresolved review thread, `CHANGES_REQUESTED`, or a current-head `crust-lean-review:v1` comment with `status=findings` and no later addressed marker
+- WHEN `scripts/check-pr-comments <pr>` runs (or `delivery.py` evaluates `Delivery.checks`)
+- THEN `scripts/check-pr-comments` lists every blocker and exits `1`, and `delivery.py` refuses merge
+
 ## Cross-Spec Impact
 
 The quality-gate capability continues to validate workflow trust rules.

@@ -33,10 +33,6 @@ pub(crate) enum PendingAction {
     )]
     RestartForUpdate,
     /// Reload the browser page (`wasm32`) to activate a newer deployed build.
-    #[cfg_attr(
-        all(not(target_arch = "wasm32"), not(test)),
-        expect(dead_code, reason = "page reload is wasm32-only")
-    )]
     ReloadForUpdate,
 }
 
@@ -212,8 +208,7 @@ impl PaintAppState {
         let path_text = self
             .active_path
             .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+            .map_or_default(|p| p.display().to_string());
         self.modal = ActiveModal::OpenPath {
             path_text,
             error: None,
@@ -265,10 +260,6 @@ impl PaintAppState {
     }
 
     /// Requests reloading the browser page after a web update, prompting if the canvas is dirty.
-    #[cfg_attr(
-        all(not(target_arch = "wasm32"), not(test)),
-        expect(dead_code, reason = "page reload is wasm32-only")
-    )]
     pub(crate) fn request_update_reload(&mut self) {
         self.request_guarded_action(PendingAction::ReloadForUpdate);
     }

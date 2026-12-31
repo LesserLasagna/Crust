@@ -3,11 +3,11 @@
 use crust_core::Color;
 use eframe::egui;
 
-use super::chrome::mono;
+use super::chrome::{add_focus_ring_text_edit, focus_scroll_margin, mono};
 use super::{PaintApp, forge_primary_button, forge_secondary_button, to_color32};
 use crate::preferences::{
     ChromeDensity, MAX_HISTORY_LIMIT, MAX_PIXEL_GRID_ZOOM, MIN_HISTORY_LIMIT, MIN_PIXEL_GRID_ZOOM,
-    UiTheme, format_hex_rgb, parse_hex_rgb,
+    UiTheme, WorkspaceLayout, format_hex_rgb, parse_hex_rgb,
 };
 use crate::state::{
     ActiveModal, COMMANDS, CommandEntry, EXTRA_SHORTCUTS, SettingsDraft, SettingsSection,
@@ -31,26 +31,34 @@ fn section_tab_button(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::R
 fn render_canvas_section(ui: &mut egui::Ui, draft: &mut SettingsDraft, just_opened: bool) -> bool {
     let palette = theme::active_palette(ui.ctx());
     let mut acted = false;
-    ui.label(mono("CANVAS & DEFAULTS", 11.0, palette.spark).strong());
+    ui.label(mono(ui.ctx(), "CANVAS & DEFAULTS", 11.0, palette.spark).strong());
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let label = ui.label("Default width (px):");
-        let field = ui
-            .add(egui::TextEdit::singleline(&mut draft.width_text).desired_width(90.0))
-            .labelled_by(label.id);
+        let field = add_focus_ring_text_edit(
+            ui,
+            egui::TextEdit::singleline(&mut draft.width_text).desired_width(90.0),
+        )
+        .labelled_by(label.id);
         if just_opened {
             field.request_focus();
         }
     });
     ui.horizontal(|ui| {
         let label = ui.label("Default height (px):");
-        ui.add(egui::TextEdit::singleline(&mut draft.height_text).desired_width(90.0))
-            .labelled_by(label.id);
+        add_focus_ring_text_edit(
+            ui,
+            egui::TextEdit::singleline(&mut draft.height_text).desired_width(90.0),
+        )
+        .labelled_by(label.id);
     });
     ui.horizontal(|ui| {
         let label = ui.label("Default background:");
-        ui.add(egui::TextEdit::singleline(&mut draft.background_hex_text).desired_width(90.0))
-            .labelled_by(label.id);
+        add_focus_ring_text_edit(
+            ui,
+            egui::TextEdit::singleline(&mut draft.background_hex_text).desired_width(90.0),
+        )
+        .labelled_by(label.id);
         let (swatch, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
         if let Some(parsed) = parse_hex_rgb(&draft.background_hex_text) {
             ui.painter().rect(
@@ -72,7 +80,7 @@ fn render_canvas_section(ui: &mut egui::Ui, draft: &mut SettingsDraft, just_open
                 swatch.center(),
                 egui::Align2::CENTER_CENTER,
                 "?",
-                egui::FontId::monospace(11.0),
+                theme::chrome_font_id(ui.ctx(), 11.0),
                 palette.status_error,
             );
         }
@@ -88,16 +96,23 @@ fn render_canvas_section(ui: &mut egui::Ui, draft: &mut SettingsDraft, just_open
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let label = ui.label("Default brush size (px):");
-        ui.add(egui::TextEdit::singleline(&mut draft.brush_size_text).desired_width(90.0))
-            .labelled_by(label.id);
+        add_focus_ring_text_edit(
+            ui,
+            egui::TextEdit::singleline(&mut draft.brush_size_text).desired_width(90.0),
+        )
+        .labelled_by(label.id);
     });
     let grid_cb = ui.checkbox(&mut draft.pixel_grid_default, "Show pixel grid by default");
     acted |= grid_cb.clicked() || grid_cb.changed();
     ui.horizontal_wrapped(|ui| {
         let label = ui.label("Pixel grid min zoom (x):");
-        ui.add(egui::TextEdit::singleline(&mut draft.pixel_grid_min_zoom_text).desired_width(80.0))
-            .labelled_by(label.id);
+        add_focus_ring_text_edit(
+            ui,
+            egui::TextEdit::singleline(&mut draft.pixel_grid_min_zoom_text).desired_width(80.0),
+        )
+        .labelled_by(label.id);
         ui.label(mono(
+            ui.ctx(),
             format!("({MIN_PIXEL_GRID_ZOOM:.1}..={MAX_PIXEL_GRID_ZOOM:.1})"),
             10.5,
             palette.text_secondary,
@@ -114,13 +129,17 @@ fn render_history_section(
     max_snapshots: usize,
 ) -> bool {
     let palette = theme::active_palette(ui.ctx());
-    ui.label(mono("HISTORY", 11.0, palette.spark).strong());
+    ui.label(mono(ui.ctx(), "HISTORY", 11.0, palette.spark).strong());
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         let label = ui.label("Max undo/redo snapshots:");
-        ui.add(egui::TextEdit::singleline(&mut draft.history_limit_text).desired_width(80.0))
-            .labelled_by(label.id);
+        add_focus_ring_text_edit(
+            ui,
+            egui::TextEdit::singleline(&mut draft.history_limit_text).desired_width(80.0),
+        )
+        .labelled_by(label.id);
         ui.label(mono(
+            ui.ctx(),
             format!("({MIN_HISTORY_LIMIT}..={MAX_HISTORY_LIMIT})"),
             10.5,
             palette.text_secondary,
@@ -138,6 +157,7 @@ fn render_history_section(
     ui.add_space(4.0);
     let total = undo_len.saturating_add(redo_len);
     ui.label(mono(
+        ui.ctx(),
         format!(
             "Current session: Undo {undo_len} · Redo {redo_len} · Total {total}/{max_snapshots}"
         ),
@@ -150,7 +170,7 @@ fn render_history_section(
              also bounded automatically.",
         )
         .color(palette.text_secondary)
-        .size(11.0),
+        .font(theme::proportional_font_id(ui.ctx(), 11.0)),
     );
     acted
 }
@@ -158,12 +178,25 @@ fn render_history_section(
 fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool {
     let palette = theme::active_palette(ui.ctx());
     let mut acted = false;
-    ui.label(mono("INTERFACE", 11.0, palette.spark).strong());
+    ui.label(mono(ui.ctx(), "INTERFACE", 11.0, palette.spark).strong());
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         ui.label("Theme:");
         for theme in UiTheme::ALL {
-            let rb = ui.radio_value(&mut draft.theme, theme, theme.label());
+            let mut selected = draft.theme;
+            let rb = ui.radio_value(&mut selected, theme, theme.label());
+            if rb.changed() {
+                draft.set_theme(selected);
+                acted = true;
+            }
+            acted |= rb.clicked();
+        }
+    });
+    ui.add_space(2.0);
+    ui.label(mono(ui.ctx(), "WORKSPACE LAYOUT", 10.5, palette.spark).strong());
+    ui.horizontal_wrapped(|ui| {
+        for layout in WorkspaceLayout::ALL {
+            let rb = ui.radio_value(&mut draft.workspace_layout, layout, layout.label());
             acted |= rb.clicked() || rb.changed();
         }
     });
@@ -183,7 +216,7 @@ fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> boo
     );
     acted |= hints_cb.clicked() || hints_cb.changed();
     ui.add_space(6.0);
-    ui.label(mono("KEYBOARD SHORTCUTS", 11.0, palette.spark).strong());
+    ui.label(mono(ui.ctx(), "KEYBOARD SHORTCUTS", 11.0, palette.spark).strong());
     ui.add_space(2.0);
     egui::Grid::new("settings_shortcuts_grid")
         .num_columns(2)
@@ -208,24 +241,84 @@ fn render_interface_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> boo
                         .map(|entry| (entry.hint(), format!("{} tool", entry.label))),
                 );
             for (keys, desc) in rows {
-                ui.label(mono(keys, 10.5, palette.steel));
-                ui.label(mono(desc, 10.5, palette.text_secondary));
+                ui.label(mono(ui.ctx(), keys, 10.5, palette.steel));
+                ui.label(mono(ui.ctx(), desc, 10.5, palette.text_secondary));
                 ui.end_row();
             }
         });
     acted
 }
 
-#[cfg_attr(
-    target_arch = "wasm32",
-    expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "desktop target mutates draft.telemetry_opt_in; wasm32 disables outbound telemetry"
-    )
-)]
+fn render_accessibility_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool {
+    let ctx = ui.ctx().clone();
+    let palette = theme::active_palette(&ctx);
+    let mut acted = false;
+    ui.label(mono(&ctx, "ACCESSIBILITY", 11.0, palette.spark).strong());
+    ui.add_space(4.0);
+    let mut master = draft.accessible_ui_mode;
+    let master_cb = ui.checkbox(&mut master, "Accessible UI mode (WCAG AAA high contrast)");
+    if master_cb.changed() {
+        draft.set_accessible_ui_mode(master);
+        acted = true;
+    }
+    acted |= master_cb.clicked();
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label("AAA theme polarity:");
+        for theme in UiTheme::ALL.into_iter().filter(|t| t.is_a11y()) {
+            let rb = ui.radio_value(&mut draft.theme, theme, theme.label());
+            acted |= rb.clicked() || rb.changed();
+        }
+    });
+    ui.add_space(4.0);
+    ui.label(mono(&ctx, "GRANULAR OVERRIDES", 10.5, palette.spark).strong());
+    if draft.accessible_ui_mode {
+        for label in [
+            "Readable sans font (minimum 12px)",
+            "Large pointer & touch targets (minimum 28×28px)",
+            "Static 2px focus rings & reduced flash overlays",
+        ] {
+            let mut checked = true;
+            ui.add_enabled(false, egui::Checkbox::new(&mut checked, label));
+        }
+        ui.label(
+            egui::RichText::new("Enabled by Accessible UI mode above.")
+                .font(theme::proportional_font_id(&ctx, 10.5))
+                .color(palette.text_secondary),
+        );
+    } else {
+        let sans_cb = ui.checkbox(
+            &mut draft.readable_sans_font,
+            "Readable sans font (minimum 12px)",
+        );
+        let targets_cb = ui.checkbox(
+            &mut draft.large_targets,
+            "Large pointer & touch targets (minimum 28×28px)",
+        );
+        let focus_cb = ui.checkbox(
+            &mut draft.strong_focus_and_reduced_flash,
+            "Static 2px focus rings & reduced flash overlays",
+        );
+        acted |= [sans_cb, targets_cb, focus_cb]
+            .iter()
+            .any(|cb| cb.clicked() || cb.changed());
+    }
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(
+            "Bundled offline proportional sans is used when readable sans is enabled. \
+             Changes preview live and revert on Cancel or Escape.",
+        )
+        .font(theme::proportional_font_id(&ctx, 11.0))
+        .color(palette.text_secondary),
+    );
+    acted
+}
+
 fn render_privacy_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool {
     let palette = theme::active_palette(ui.ctx());
-    ui.label(mono("PRIVACY & TELEMETRY", 11.0, palette.spark).strong());
+    let mut acted = false;
+    ui.label(mono(ui.ctx(), "PRIVACY & TELEMETRY", 11.0, palette.spark).strong());
     ui.add_space(4.0);
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -233,7 +326,7 @@ fn render_privacy_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool 
             &mut draft.telemetry_opt_in,
             "Opt in to content-free remote telemetry (takes effect on restart)",
         );
-        let acted = cb.clicked() || cb.changed();
+        acted |= cb.clicked() || cb.changed();
         let env_override =
             crate::telemetry::Config::env_consent_override_os(|key| std::env::var_os(key));
         if let Some(enabled) = env_override {
@@ -242,7 +335,7 @@ fn render_privacy_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool 
             } else {
                 "Environment override active: CRUST_TELEMETRY overrides telemetry OFF"
             };
-            ui.label(mono(status, 11.0, palette.status_waiting));
+            ui.label(mono(ui.ctx(), status, 11.0, palette.status_waiting));
         }
         ui.add_space(4.0);
         ui.label(
@@ -252,13 +345,11 @@ fn render_privacy_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool 
                  (see PRIVACY.md).",
             )
             .color(palette.text_secondary)
-            .size(11.0),
+            .font(theme::proportional_font_id(ui.ctx(), 11.0)),
         );
-        acted
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = draft;
         let mut disabled = false;
         ui.add_enabled(
             false,
@@ -271,10 +362,27 @@ fn render_privacy_section(ui: &mut egui::Ui, draft: &mut SettingsDraft) -> bool 
                  beacons (strict connect-src 'self'). Preferences stay in browser localStorage.",
             )
             .color(palette.text_secondary)
-            .size(11.0),
+            .font(theme::proportional_font_id(ui.ctx(), 11.0)),
         );
-        false
     }
+    ui.add_space(8.0);
+    ui.label(mono(ui.ctx(), "UPDATES", 11.0, palette.spark).strong());
+    ui.add_space(4.0);
+    let update_cb = ui.checkbox(
+        &mut draft.auto_update,
+        "Notify when a new version is available",
+    );
+    acted |= update_cb.clicked() || update_cb.changed();
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(
+            "Desktop checks GitHub Releases only when opted in (off by default). \
+             WebAssembly checks same-origin /version.json only (zero third-party requests).",
+        )
+        .color(palette.text_secondary)
+        .font(theme::proportional_font_id(ui.ctx(), 11.0)),
+    );
+    acted
 }
 
 impl PaintApp {
@@ -306,7 +414,10 @@ impl PaintApp {
             ui.add_space(6.0);
 
             egui::ScrollArea::vertical()
+                .id_salt(("settings_section_scroll", draft.section as u8))
                 .max_height(max_scroll_height)
+                .content_margin(focus_scroll_margin(ui.ctx()))
+                .animated(false)
                 .show(ui, |ui| {
                     ui.set_max_width(max_width);
                     match draft.section {
@@ -325,6 +436,9 @@ impl PaintApp {
                         SettingsSection::Interface => {
                             body_acted |= render_interface_section(ui, draft);
                         }
+                        SettingsSection::Accessibility => {
+                            body_acted |= render_accessibility_section(ui, draft);
+                        }
                         SettingsSection::Privacy => {
                             body_acted |= render_privacy_section(ui, draft);
                         }
@@ -341,6 +455,7 @@ impl PaintApp {
 
         if let Some(section) = selected_section {
             self.state.set_settings_section(section);
+            ui.ctx().request_repaint();
         }
         body_acted
     }

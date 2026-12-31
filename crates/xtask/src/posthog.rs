@@ -309,7 +309,7 @@ mod tests {
             TELEMETRY,
             "Self::Save => \"save\",\nSelf::Open => \"open\",\nSelf::Tool => \"tool\",\n",
         );
-        assert!(check(dir.path()).expect("check").is_empty());
+        assert_eq!(check(dir.path()).expect("check"), [] as [crate::Finding; 0]);
     }
 
     #[test]
@@ -346,6 +346,6 @@ mod tests {
             .ancestors()
             .nth(2)
             .expect("repository root");
-        assert!(check(root).expect("check").is_empty());
+        assert_eq!(check(root).expect("check"), [] as [crate::Finding; 0]);
     }
 }

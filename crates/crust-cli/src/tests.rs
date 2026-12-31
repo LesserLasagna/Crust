@@ -138,7 +138,7 @@ fn help_flag_and_usage_errors_return_deterministic_exit_codes() {
     let (code, out, err) = invoke(&["--help"]);
     assert_eq!(code, 0);
     assert!(out.contains("Usage: crust-cli"));
-    assert!(err.is_empty());
+    assert_eq!(err, "");
 
     let bad_invocations: &[&[&str]] = &[
         &[],
@@ -334,11 +334,11 @@ fn headless_file_mode_resize_transform_export_and_guards() {
 
     let (b64_code, b64_out, _) = invoke(&["--file", &png_s, "--json", "canvas", "png"]);
     assert_eq!(b64_code, 0);
-    assert!(
-        !serde_json::from_str::<Value>(&b64_out).unwrap()["png_base64"]
+    assert_ne!(
+        serde_json::from_str::<Value>(&b64_out).unwrap()["png_base64"]
             .as_str()
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        ""
     );
 
     let exp_s = exported.display().to_string();
@@ -510,16 +510,16 @@ fn version_flags_match_shared_release_version_and_json_command() {
     let (short_code, short_out, short_err) = invoke(&["-V"]);
     assert_eq!(short_code, 0);
     assert_eq!(short_out, expected_line);
-    assert!(short_err.is_empty());
+    assert_eq!(short_err, "");
 
     let (long_code, long_out, long_err) = invoke(&["--version"]);
     assert_eq!(long_code, 0);
     assert_eq!(long_out, expected_line);
-    assert!(long_err.is_empty());
+    assert_eq!(long_err, "");
 
     let (json_code, json_out, json_err) = invoke(&["version", "--json"]);
     assert_eq!(json_code, 0);
-    assert!(json_err.is_empty());
+    assert_eq!(json_err, "");
     let parsed: Value = serde_json::from_str(&json_out).unwrap();
     assert_eq!(parsed["version"], expected);
 }
@@ -547,7 +547,7 @@ fn draw_text_accepts_literal_version_flag_value() {
         "--version",
     ]);
     assert_eq!(code, 0, "stderr: {err}");
-    assert!(err.is_empty());
+    assert_eq!(err, "");
     assert!(
         !out.starts_with("crust-cli "),
         "literal --version text triggered version flag: {out}"
@@ -906,6 +906,90 @@ fn draw_text_align_and_outline_headless_and_live() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn draw_stroke_tip_headless_live_and_validation() {
+    use crust_core::{BrushTip, Canvas, Color, Point, StrokeStyle};
+
+    for tip in BrushTip::ALL {
+        let target = Canvas::new(16, 16, Color::WHITE).unwrap();
+        let overlay = Canvas::new(1, 1, Color::WHITE).unwrap();
+        let (dir, target_path, _overlay) =
+            create_place_fixtures(&format!("tip-{}", tip.as_str()), &target, &overlay);
+        let target_s = target_path.to_string_lossy().into_owned();
+        let (code, out, err) = invoke(&[
+            "--file",
+            &target_s,
+            "--json",
+            "draw",
+            "stroke",
+            "--tool",
+            "pencil",
+            "--color",
+            "#000000",
+            "--size",
+            "5",
+            "--tip",
+            tip.as_str(),
+            "--point",
+            "8,8",
+        ]);
+        assert_eq!(code, 0, "tip={tip:?} stderr={err}");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["state"]["brush_tip"], "round");
+        let updated = Canvas::load_png(&target_path).unwrap();
+        let mut expected = Canvas::new(16, 16, Color::WHITE).unwrap();
+        expected.draw_brush_stamp_styled(
+            Point::new(8, 8),
+            Color::BLACK,
+            StrokeStyle::new(5, false).with_tip(tip),
+        );
+        assert_eq!(updated.as_rgba(), expected.as_rgba(), "tip={tip:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Invalid --tip exits 2
+    let (code, _out, err) = invoke(&["draw", "stroke", "--tip", "triangle", "--point", "1,1"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("--tip"));
+
+    // Live mode omits "tip" for default Round and forwards non-Round "tip" in POST /v1/draw/stroke.
+    let ok_body = serde_json::to_vec(&json!({"ok": true, "message": "ok", "state": {}})).unwrap();
+    let (url, log, handle) = spawn_mock_api(2, "200 OK", "application/json", ok_body);
+    assert_eq!(
+        run_live_json(
+            &url,
+            "tok-212",
+            &[
+                "draw", "stroke", "--tool", "pencil", "--size", "5", "--point", "3,4",
+            ],
+        ),
+        0
+    );
+    assert_eq!(
+        run_live_json(
+            &url,
+            "tok-212",
+            &[
+                "draw", "stroke", "--tool", "pencil", "--size", "5", "--tip", "diamond", "--point",
+                "3,4",
+            ],
+        ),
+        0
+    );
+    handle.join().unwrap();
+    let calls = log.lock().unwrap();
+    let default_body: Value = serde_json::from_str(&calls[0].body).unwrap();
+    let diamond_body: Value = serde_json::from_str(&calls[1].body).unwrap();
+    drop(calls);
+    assert!(
+        default_body.get("tip").is_none(),
+        "default round live stroke should omit 'tip': {default_body}"
+    );
+    assert_eq!(default_body["size"], 5);
+    assert_eq!(diamond_body["tip"], "diamond");
+    assert_eq!(diamond_body["size"], 5);
 }
 
 #[cfg(unix)]

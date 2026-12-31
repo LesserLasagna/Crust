@@ -80,12 +80,8 @@ fn http_call(
     token: Option<&str>,
     json_body: Option<&Value>,
 ) -> RawHttpResponse {
-    let body_bytes = json_body
-        .map(|v| serde_json::to_vec(v).unwrap())
-        .unwrap_or_default();
-    let auth_hdr = token
-        .map(|t| format!("Authorization: Bearer {t}\r\n"))
-        .unwrap_or_default();
+    let body_bytes = json_body.map_or_default(|v| serde_json::to_vec(v).unwrap());
+    let auth_hdr = token.map_or_default(|t| format!("Authorization: Bearer {t}\r\n"));
     let len_hdr = if json_body.is_some() || method == "POST" {
         format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -773,16 +769,22 @@ fn api_stroke_that_never_reaches_the_canvas_records_no_history() {
     assert_eq!(stroke(&mut state, entering), 200);
     assert_eq!((state.history.undo_len(), state.history.redo_len()), (1, 0));
 
-    // Near-edge segment painted by `draw_line` also records a pre-stroke snapshot.
+    // Near-edge segment truly grazing (0, 0) records a pre-stroke snapshot.
     let mut edge_state =
         PaintAppState::with_canvas(Canvas::new(16, 16, crust_core::Color::WHITE).unwrap());
     let edge_blank = edge_state.canvas.clone();
-    let near_edge = br##"{"tool": "pencil", "color": "#FF0000", "size": 1, "points": [{"x": -13, "y": 0}, {"x": 10, "y": -2}]}"##;
+    let near_edge = br##"{"tool": "pencil", "color": "#FF0000", "size": 1, "points": [{"x": -11, "y": 0}, {"x": 12, "y": -1}]}"##;
     assert_eq!(stroke(&mut edge_state, near_edge), 200);
     assert_ne!(edge_state.canvas, edge_blank);
     assert_eq!(edge_state.history.undo_len(), 1);
     assert!(edge_state.undo());
     assert_eq!(edge_state.canvas, edge_blank);
+
+    // `(-13, 0) -> (10, -2)` misses the canvas under true unclipped Bresenham phase.
+    let misses_edge = br##"{"tool": "pencil", "color": "#FF0000", "size": 1, "points": [{"x": -13, "y": 0}, {"x": 10, "y": -2}]}"##;
+    assert_eq!(stroke(&mut edge_state, misses_edge), 200);
+    assert_eq!(edge_state.canvas, edge_blank);
+    assert_eq!(edge_state.history.undo_len(), 0);
 }
 
 #[test]
@@ -962,6 +964,64 @@ fn draw_text_with_align_and_outline_and_validation() {
         state.canvas.get_pixel(13, 2),
         Some(crust_core::Color::BLACK)
     );
+}
+
+#[test]
+fn draw_stroke_brush_tips_state_reflection_and_openapi_parity() {
+    use crust_core::{BrushTip, Color, Point, StrokeStyle};
+
+    let mut state = PaintAppState::with_canvas(Canvas::new(16, 16, Color::WHITE).unwrap());
+
+    // Default state reports brush_tip = "round"
+    let initial = execute_command(&mut state, parse_route("GET", "/v1/state", b"").unwrap());
+    assert_eq!(initial.status, 200);
+    let initial_json: Value = serde_json::from_slice(&initial.body).unwrap();
+    assert_eq!(initial_json["brush_tip"], "round");
+
+    // Invalid tip rejected with 422 without mutating canvas, history, or brush_tip
+    let bad = parse_route(
+        "POST",
+        "/v1/draw/stroke",
+        br##"{"tool":"pencil","color":"#FF0000","size":5,"tip":"star","points":[{"x":8,"y":8}]}"##,
+    )
+    .unwrap_err();
+    assert_eq!(bad.into_response().status, 422);
+    assert_eq!(state.history.undo_len(), 0);
+    assert_eq!(state.brush_tip(), BrushTip::Round);
+
+    // Every valid BrushTip matches crust-core rasterization and updates GET /v1/state
+    for tip in BrushTip::ALL {
+        let mut s = PaintAppState::with_canvas(Canvas::new(16, 16, Color::WHITE).unwrap());
+        let body = serde_json::to_vec(&json!({
+            "tool": "pencil",
+            "color": "#000000",
+            "size": 5,
+            "tip": tip.as_str(),
+            "points": [{"x": 8, "y": 8}]
+        }))
+        .unwrap();
+        let cmd = parse_route("POST", "/v1/draw/stroke", &body).unwrap();
+        let resp = execute_command(&mut s, cmd);
+        assert_eq!(resp.status, 200);
+        let resp_json: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(resp_json["state"]["brush_tip"], tip.as_str());
+
+        let mut expected = Canvas::new(16, 16, Color::WHITE).unwrap();
+        expected.draw_brush_stamp_styled(
+            Point::new(8, 8),
+            Color::BLACK,
+            StrokeStyle::new(5, false).with_tip(tip),
+        );
+        assert_eq!(s.canvas.as_rgba(), expected.as_rgba(), "tip={tip:?}");
+        assert_eq!(s.brush_tip(), tip);
+    }
+
+    // OpenAPI schema defines BrushTip, DrawStrokeRequest.tip, and StateResponse.brush_tip
+    let spec = super::handlers::OPENAPI_YAML;
+    assert!(spec.contains("BrushTip:"));
+    assert!(spec.contains("enum: [round, square, pixel_1px, diamond, dither]"));
+    assert!(spec.contains("- brush_tip"));
+    assert!(spec.contains("$ref: \"#/components/schemas/BrushTip\""));
 }
 
 #[cfg(unix)]

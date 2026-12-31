@@ -35,6 +35,32 @@ class Forge:
     def api(self, suffix):
         return self.read("api", f"repos/{self.repository}/{suffix}")
 
+    def fetch_issue_comments(self, pr_number):
+        """Read bounded issue comments for a PR or issue; fail closed if truncated or malformed."""
+        data = self.api(f"issues/{pr_number}/comments?per_page={PER_PAGE}")
+        if not isinstance(data, list):
+            raise ValueError("unexpected issue comments response")
+        if len(data) >= PER_PAGE:
+            raise ValueError("review comment readback exceeds its bound")
+        return data
+
+    def fetch_pr_diff_raw(self, pr_number):
+        """Fetch raw unified PR diff stdout from GitHub API without mixing stderr diagnostics."""
+        cmd = [
+            self.binary,
+            "api",
+            f"repos/{self.repository}/pulls/{pr_number}",
+            "-H",
+            "Accept: application/vnd.github.v3.diff",
+        ]
+        if self.execute is run:
+            code, output = run(cmd, timeout=60, separate_stderr=True)
+        else:
+            code, output = self.execute(cmd, timeout=60)
+        if code:
+            raise ValueError("forge PR diff read failed; verify effective token access")
+        return output
+
     def read_paginated(self, path):
         """Enumerate a list endpoint within strict internal page bounds; fail closed if truncated."""
         items = []

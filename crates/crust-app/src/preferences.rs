@@ -23,6 +23,24 @@ pub const MAX_PIXEL_GRID_ZOOM: f32 = 16.0;
 pub const DEFAULT_PIXEL_GRID_ZOOM: f32 = 4.0;
 /// Maximum preferences payload size read from storage (`64 KiB`).
 const MAX_PREFERENCES_BYTES: u64 = 64 * 1024;
+/// Maximum allowed character length for a persisted skipped update version.
+pub const MAX_SKIPPED_UPDATE_VERSION_CHARS: usize = 64;
+
+/// Sanitizes an optional skipped release version string.
+///
+/// Trims leading/trailing whitespace and returns `None` when empty, containing
+/// control characters, or longer than [`MAX_SKIPPED_UPDATE_VERSION_CHARS`] characters.
+#[must_use]
+pub fn sanitize_skipped_update_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().count() > MAX_SKIPPED_UPDATE_VERSION_CHARS
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
 
 /// Density mode for workspace chrome controls and tool tiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -55,7 +73,7 @@ impl ChromeDensity {
     }
 }
 
-/// Visual UI theme selectable in `Settings -> Interface`.
+/// Visual UI theme selectable in `Settings -> Interface` and `Settings -> Accessibility`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiTheme {
     /// Tactile pixel-terminal `Dawn × Signalis` `v1.1` theme (WCAG AA, `0px` radii, corner brackets).
@@ -63,18 +81,36 @@ pub enum UiTheme {
     DawnSignalis,
     /// Legacy `Nocturne Forge` theme (`4px`/`8px` radii, violet hairlines).
     NocturneForge,
+    /// High-contrast WCAG 2.1 AAA dark accessibility theme (`0px` radii, no corner brackets).
+    A11yDark,
+    /// High-contrast WCAG 2.1 AAA light accessibility theme (`0px` radii, no corner brackets).
+    A11yLight,
 }
 
 impl UiTheme {
     /// All supported UI themes in display order.
-    pub const ALL: [Self; 2] = [Self::DawnSignalis, Self::NocturneForge];
+    pub const ALL: [Self; 4] = [
+        Self::DawnSignalis,
+        Self::NocturneForge,
+        Self::A11yDark,
+        Self::A11yLight,
+    ];
 
-    /// Returns the canonical serialized name (`"dawn_signalis"` or `"nocturne_forge"`).
+    /// Returns whether this theme is one of the WCAG AAA accessibility themes.
+    #[must_use]
+    pub const fn is_a11y(self) -> bool {
+        matches!(self, Self::A11yDark | Self::A11yLight)
+    }
+
+    /// Returns the canonical serialized name (`"dawn_signalis"`, `"nocturne_forge"`,
+    /// `"a11y_dark"`, or `"a11y_light"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::DawnSignalis => "dawn_signalis",
             Self::NocturneForge => "nocturne_forge",
+            Self::A11yDark => "a11y_dark",
+            Self::A11yLight => "a11y_light",
         }
     }
 
@@ -84,19 +120,109 @@ impl UiTheme {
         match self {
             Self::DawnSignalis => "Dawn × Signalis",
             Self::NocturneForge => "Nocturne Forge",
+            Self::A11yDark => "A11y Dark (AAA)",
+            Self::A11yLight => "A11y Light (AAA)",
         }
     }
 
     /// Parses a persisted UI theme value, falling back to [`Self::DawnSignalis`].
     #[must_use]
     pub const fn from_str_lossy(raw: &str) -> Self {
-        if raw.eq_ignore_ascii_case("nocturne_forge")
+        if raw.eq_ignore_ascii_case(Self::NocturneForge.as_str())
             || raw.eq_ignore_ascii_case("nocturne-forge")
             || raw.eq_ignore_ascii_case("nocturne")
         {
             Self::NocturneForge
+        } else if raw.eq_ignore_ascii_case(Self::A11yDark.as_str())
+            || raw.eq_ignore_ascii_case("a11y-dark")
+        {
+            Self::A11yDark
+        } else if raw.eq_ignore_ascii_case(Self::A11yLight.as_str())
+            || raw.eq_ignore_ascii_case("a11y-light")
+        {
+            Self::A11yLight
         } else {
             Self::DawnSignalis
+        }
+    }
+}
+
+/// Effective runtime accessibility toggles derived from [`UserPreferences`] or a draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct AccessibilityConfig {
+    /// Enforce offline proportional sans (`>= 12.0` pt floor) across all chrome labels.
+    pub(crate) readable_sans: bool,
+    /// Enforce `>= 28×28` pt interactive pointer and touch targets.
+    pub(crate) large_targets: bool,
+    /// Paint static `2.0`-pt outer focus rings (`palette.spark`), disable cursor blinking,
+    /// and suppress transient `history_flash` overlays.
+    pub(crate) strong_focus_and_reduced_flash: bool,
+}
+
+impl AccessibilityConfig {
+    /// Resolves effective runtime flags where `master` ORs with each granular override.
+    #[must_use]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "master toggle and three independent accessibility override checkboxes"
+    )]
+    pub(crate) const fn from_flags(
+        master: bool,
+        readable_sans: bool,
+        large_targets: bool,
+        focus_and_reduced_flash: bool,
+    ) -> Self {
+        Self {
+            readable_sans: master || readable_sans,
+            large_targets: master || large_targets,
+            strong_focus_and_reduced_flash: master || focus_and_reduced_flash,
+        }
+    }
+}
+
+/// Workspace panel layout selectable in `Settings -> Interface`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WorkspaceLayout {
+    /// `176.0` pt left sidebar holding tools, contextual options, and colors.
+    #[default]
+    ContextualSidebar,
+    /// Slim left tool rail paired with a scrollable horizontal top context strip.
+    SlimRailTopStrip,
+}
+
+impl WorkspaceLayout {
+    /// All supported workspace layouts in display order.
+    pub const ALL: [Self; 2] = [Self::ContextualSidebar, Self::SlimRailTopStrip];
+
+    /// Returns the canonical serialized name (`"contextual_sidebar"` or `"slim_rail_top_strip"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ContextualSidebar => "contextual_sidebar",
+            Self::SlimRailTopStrip => "slim_rail_top_strip",
+        }
+    }
+
+    /// Returns the human-readable layout label shown in Settings.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ContextualSidebar => "Contextual Sidebar",
+            Self::SlimRailTopStrip => "Slim Rail + Top Context Strip",
+        }
+    }
+
+    /// Parses a persisted workspace layout value, falling back to [`Self::ContextualSidebar`].
+    #[must_use]
+    pub const fn from_str_lossy(raw: &str) -> Self {
+        if raw.eq_ignore_ascii_case(Self::SlimRailTopStrip.as_str())
+            || raw.eq_ignore_ascii_case("slim-rail-top-strip")
+            || raw.eq_ignore_ascii_case("slim_rail")
+            || raw.eq_ignore_ascii_case("slim")
+        {
+            Self::SlimRailTopStrip
+        } else {
+            Self::ContextualSidebar
         }
     }
 }
@@ -130,12 +256,24 @@ pub struct UserPreferences {
     pub chrome_density: ChromeDensity,
     /// Whether keyboard shortcut badges appear on tool tiles.
     pub show_shortcut_hints: bool,
-    /// Active UI color and geometry theme (`DawnSignalis` or `NocturneForge`).
+    /// Active UI color and geometry theme (`DawnSignalis`, `NocturneForge`, `A11yDark`, or `A11yLight`).
     pub theme: UiTheme,
+    /// Workspace panel layout (`ContextualSidebar` or `SlimRailTopStrip`).
+    pub workspace_layout: WorkspaceLayout,
+    /// Master toggle enabling WCAG AAA high-contrast defaults and all accessibility overrides.
+    pub accessible_ui_mode: bool,
+    /// Enforce offline readable proportional sans font with a `>= 12.0` pt floor.
+    pub readable_sans_font: bool,
+    /// Enforce `>= 28×28` pt interactive pointer and touch targets.
+    pub large_targets: bool,
+    /// Enforce static `2.0`-pt outer focus rings, no cursor blink, and suppressed flash overlays.
+    pub strong_focus_and_reduced_flash: bool,
     /// Opt-in remote telemetry preference (default `false`; `CRUST_TELEMETRY` env overrides).
     pub telemetry_opt_in: bool,
     /// Opt-in automatic update checking/prompting preference (default `false`).
     pub auto_update: bool,
+    /// Optional release version persistently suppressed by `Skip this version`.
+    pub skipped_update_version: Option<String>,
 }
 
 impl Default for UserPreferences {
@@ -153,13 +291,29 @@ impl Default for UserPreferences {
             chrome_density: ChromeDensity::Standard,
             show_shortcut_hints: true,
             theme: UiTheme::default(),
+            workspace_layout: WorkspaceLayout::default(),
+            accessible_ui_mode: false,
+            readable_sans_font: false,
+            large_targets: false,
+            strong_focus_and_reduced_flash: false,
             telemetry_opt_in: false,
             auto_update: false,
+            skipped_update_version: None,
         }
     }
 }
 
 impl UserPreferences {
+    /// Resolves effective runtime accessibility flags (`accessible_ui_mode` ORs with each granular flag).
+    #[must_use]
+    pub(crate) const fn effective_accessibility(&self) -> AccessibilityConfig {
+        AccessibilityConfig::from_flags(
+            self.accessible_ui_mode,
+            self.readable_sans_font,
+            self.large_targets,
+            self.strong_focus_and_reduced_flash,
+        )
+    }
     /// Clamps every field to valid, finite runtime bounds.
     #[must_use]
     pub fn sanitized(mut self) -> Self {
@@ -178,6 +332,13 @@ impl UserPreferences {
         self.history_limit = self
             .history_limit
             .clamp(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT);
+        if self.accessible_ui_mode && !self.theme.is_a11y() {
+            self.accessible_ui_mode = false;
+        }
+        self.skipped_update_version = self
+            .skipped_update_version
+            .as_deref()
+            .and_then(sanitize_skipped_update_version);
         self
     }
 
@@ -185,6 +346,17 @@ impl UserPreferences {
     #[must_use]
     pub fn to_json_string(&self) -> String {
         let clean = self.clone().sanitized();
+        let mut updates = serde_json::json!({
+            "auto_update": clean.auto_update,
+        });
+        if let Some(skipped) = &clean.skipped_update_version
+            && let Some(map) = updates.as_object_mut()
+        {
+            map.insert(
+                "skipped_update_version".to_owned(),
+                serde_json::Value::String(skipped.clone()),
+            );
+        }
         let value = serde_json::json!({
             "version": PREFERENCES_SCHEMA_VERSION,
             "canvas": {
@@ -204,13 +376,18 @@ impl UserPreferences {
                 "chrome_density": clean.chrome_density.as_str(),
                 "show_shortcut_hints": clean.show_shortcut_hints,
                 "theme": clean.theme.as_str(),
+                "workspace_layout": clean.workspace_layout.as_str(),
+            },
+            "accessibility": {
+                "accessible_ui_mode": clean.accessible_ui_mode,
+                "readable_sans_font": clean.readable_sans_font,
+                "large_targets": clean.large_targets,
+                "strong_focus_and_reduced_flash": clean.strong_focus_and_reduced_flash,
             },
             "privacy": {
                 "telemetry_opt_in": clean.telemetry_opt_in,
             },
-            "updates": {
-                "auto_update": clean.auto_update,
-            },
+            "updates": updates,
         });
         serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned())
     }
@@ -297,7 +474,14 @@ impl UserPreferences {
             if let Some(theme) = iface.get("theme").and_then(serde_json::Value::as_str) {
                 prefs.theme = UiTheme::from_str_lossy(theme);
             }
+            if let Some(layout) = iface
+                .get("workspace_layout")
+                .and_then(serde_json::Value::as_str)
+            {
+                prefs.workspace_layout = WorkspaceLayout::from_str_lossy(layout);
+            }
         }
+        apply_accessibility_json(&root, &mut prefs);
         if let Some(opt_in) = root
             .get("privacy")
             .and_then(|p| p.get("telemetry_opt_in"))
@@ -305,14 +489,46 @@ impl UserPreferences {
         {
             prefs.telemetry_opt_in = opt_in;
         }
-        if let Some(auto_update) = root
-            .get("updates")
-            .and_then(|u| u.get("auto_update"))
+        apply_updates_json(&root, &mut prefs);
+        prefs.sanitized()
+    }
+}
+
+fn apply_updates_json(root: &serde_json::Value, prefs: &mut UserPreferences) {
+    if let Some(updates) = root.get("updates") {
+        if let Some(auto_update) = updates
+            .get("auto_update")
             .and_then(serde_json::Value::as_bool)
         {
             prefs.auto_update = auto_update;
         }
-        prefs.sanitized()
+        if let Some(skipped) = updates
+            .get("skipped_update_version")
+            .and_then(serde_json::Value::as_str)
+        {
+            prefs.skipped_update_version = sanitize_skipped_update_version(skipped);
+        }
+    }
+}
+
+fn apply_accessibility_json(root: &serde_json::Value, prefs: &mut UserPreferences) {
+    if let Some(a11y) = root
+        .get("accessibility")
+        .and_then(serde_json::Value::as_object)
+    {
+        let flag = |key: &str| a11y.get(key).and_then(serde_json::Value::as_bool);
+        if let Some(v) = flag("accessible_ui_mode") {
+            prefs.accessible_ui_mode = v;
+        }
+        if let Some(v) = flag("readable_sans_font") {
+            prefs.readable_sans_font = v;
+        }
+        if let Some(v) = flag("large_targets") {
+            prefs.large_targets = v;
+        }
+        if let Some(v) = flag("strong_focus_and_reduced_flash") {
+            prefs.strong_focus_and_reduced_flash = v;
+        }
     }
 }
 
@@ -682,7 +898,7 @@ export function write_preferences_json(payload) {
 mod tests {
     use super::{
         ChromeDensity, DEFAULT_PIXEL_GRID_ZOOM, MAX_HISTORY_LIMIT, MIN_HISTORY_LIMIT, UiTheme,
-        UserPreferences, format_hex_rgb, parse_hex_rgb,
+        UserPreferences, WorkspaceLayout, format_hex_rgb, parse_hex_rgb,
     };
     use crust_core::{Color, MAX_PNG_DIMENSION};
 
@@ -700,9 +916,15 @@ mod tests {
             history_transition_effects: false,
             chrome_density: ChromeDensity::Compact,
             show_shortcut_hints: false,
-            theme: UiTheme::NocturneForge,
+            theme: UiTheme::A11yDark,
+            workspace_layout: WorkspaceLayout::SlimRailTopStrip,
+            accessible_ui_mode: true,
+            readable_sans_font: true,
+            large_targets: true,
+            strong_focus_and_reduced_flash: true,
             telemetry_opt_in: true,
             auto_update: true,
+            skipped_update_version: Some("0.2.0".to_owned()),
         };
         let encoded = custom.to_json_string();
         let decoded = UserPreferences::from_json_str(&encoded);
@@ -1073,5 +1295,67 @@ mod tests {
 
         let malformed = r#"{"version": 1, "updates": {"auto_update": "yes"}}"#;
         assert!(!UserPreferences::from_json_str(malformed).auto_update);
+    }
+
+    #[test]
+    fn skipped_update_version_omits_when_none_and_sanitizes() {
+        let defaults = UserPreferences::default();
+        assert_eq!(defaults.skipped_update_version, None);
+        let default_json = defaults.to_json_string();
+        assert!(!default_json.contains("skipped_update_version"));
+
+        // Legacy v1 JSON without "updates" or "skipped_update_version" parses cleanly.
+        let legacy = r#"{"version": 1, "canvas": {"default_width": 640}}"#;
+        assert_eq!(
+            UserPreferences::from_json_str(legacy).skipped_update_version,
+            None
+        );
+
+        // Trimmed valid version round-trips under "updates".
+        let trimmed = UserPreferences {
+            skipped_update_version: Some("  v0.2.0  ".to_owned()),
+            ..UserPreferences::default()
+        };
+        let encoded = trimmed.to_json_string();
+        assert!(encoded.contains("\"skipped_update_version\": \"v0.2.0\""));
+        assert_eq!(
+            UserPreferences::from_json_str(&encoded).skipped_update_version,
+            Some("v0.2.0".to_owned())
+        );
+
+        // Empty, whitespace-only, control characters, and over-length strings normalize to None.
+        let too_long = "1".repeat(super::MAX_SKIPPED_UPDATE_VERSION_CHARS + 1);
+        for bad in ["", "   \t ", "0.2.0\n1", "0.2.0\x07", too_long.as_str()] {
+            let sanitized = UserPreferences {
+                skipped_update_version: Some(bad.to_owned()),
+                ..UserPreferences::default()
+            }
+            .sanitized();
+            assert_eq!(sanitized.skipped_update_version, None, "bad value: {bad:?}");
+        }
+
+        // Exact max length is preserved.
+        let exact_max = "a".repeat(super::MAX_SKIPPED_UPDATE_VERSION_CHARS);
+        let exact_prefs = UserPreferences {
+            skipped_update_version: Some(exact_max.clone()),
+            ..UserPreferences::default()
+        }
+        .sanitized();
+        assert_eq!(exact_prefs.skipped_update_version, Some(exact_max));
+
+        // Non-string JSON values fall back gracefully to None.
+        for bad_json in [
+            r#"{"version": 1, "updates": {"skipped_update_version": null}}"#,
+            r#"{"version": 1, "updates": {"skipped_update_version": 20}}"#,
+            r#"{"version": 1, "updates": {"skipped_update_version": true}}"#,
+            r#"{"version": 1, "updates": {"skipped_update_version": ["0.2.0"]}}"#,
+            r#"{"version": 1, "updates": {"skipped_update_version": "0.2.0\u0000"}}"#,
+        ] {
+            assert_eq!(
+                UserPreferences::from_json_str(bad_json).skipped_update_version,
+                None,
+                "bad json: {bad_json}"
+            );
+        }
     }
 }
