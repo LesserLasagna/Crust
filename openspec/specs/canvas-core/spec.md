@@ -220,6 +220,11 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - WHEN `blit_region(offset, &patch)` runs
 - THEN only in-bounds pixels are written without panicking or out-of-bounds indexing and `is_dirty()` becomes `true`
 
+#### Scenario: Clipped negative-origin placement geometry
+- GIVEN a `4x4` canvas and a `4x4` patch placed at negative origin `(-2, 1)`
+- WHEN `compute_placement_geometry(4, 4, 4, 4, Point::new(-2, 1))` runs
+- THEN projected dimensions stay `(4, 4)`, `needs_expand` is `false`, and `bounds` clamps to `SelectionRect { x: 0, y: 1, width: 2, height: 3 }`
+
 #### Scenario: Crop canvas to selection bounds
 - GIVEN a canvas with distinct pixels inside `rect`
 - WHEN `Canvas::crop(rect)` is called

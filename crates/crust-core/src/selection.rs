@@ -875,8 +875,7 @@ mod tests {
 
     #[test]
     fn compute_placement_geometry_clips_a_patch_partly_outside_negative_origin() {
-        let geom =
-            super::compute_placement_geometry(4, 4, 4, 4, Point::new(-2, 1)).unwrap();
+        let geom = super::compute_placement_geometry(4, 4, 4, 4, Point::new(-2, 1)).unwrap();
 
         assert_eq!((geom.projected_width, geom.projected_height), (4, 4));
         assert!(!geom.needs_expand);
