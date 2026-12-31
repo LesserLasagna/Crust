@@ -124,17 +124,33 @@ Remote readback is authoritative, and saved reports cannot fabricate passing
 evidence. Hosted recovery preserves published checkpoints, not unpublished
 edits. Local failed checkouts remain available for diagnosis.
 
+During ordinary `score` retries, if independent scorers return `revise`, the
+controller checks any existing PR for blocking review state (formal
+`CHANGES_REQUESTED`, human-participated or truncated threads, or unverified bot
+threads) before charging the shared `attempts.revision` budget (capped by
+`factory/runtime-policy.json`), re-checks live PR state after publishing the
+checkpoint, advances to `implement`, runs a bounded worker revision, commits,
+re-runs the full gate, and returns to `score`.
+
 During handoff resume, main refresh, and partial score-to-handoff recovery, if
-independent scorers return `revise` on the implementation head, the controller
-consumes one attempt from the shared persisted `attempts.revision` budget
-(capped by `factory/runtime-policy.json`), preserves any already gate-verified
-head before worker launch, runs a bounded `implement` revision with the scorer
-findings, re-verifies handoff artifacts (archived spec, nonterminal work-item
-status, active-change tasks/intake when unarchived), re-runs the full gate,
-pushes the revised head, and re-scores. Because a revision replaces the PR head,
-fresh CI and trusted Droid review evidence are required for the new head before
-merge. Scorer rejections on metadata-only PRs stay outside the implementation
-revision loop and stop without launching an implementation worker.
+independent scorers return `revise` — or a trusted completed current-head Droid
+code/security review on an open implementation PR reports actionable open
+findings (without formal `CHANGES_REQUESTED` or human-participated/truncated
+threads) — the controller consumes one attempt from `attempts.revision`,
+preserves any already gate-verified head before worker launch, re-checks live
+PR state and active wait deadline immediately before spawning the worker (and
+skips Droid revisions without consuming a slot if findings cleared on the same
+head), frames Droid findings as untrusted review data, runs a bounded
+`implement` revision, re-verifies handoff artifacts (archived spec and
+nonterminal work-item status; active-change tasks and intake when unarchived on
+partial handoff), re-runs the full gate, pushes the revised head, and re-scores.
+Because a revision replaces the PR head, fresh CI and trusted Droid review
+evidence are required for the new head before merge. The controller never
+mutates or resolves PR review threads itself: unresolved threads after a clean
+review fail closed for manual resolution, and resolved threads without verified
+human `User` resolution still block if they contain human replies or truncated
+history. Review-driven revisions and scorer rejections on metadata-only PRs
+stop without launching an implementation worker.
 
 `factory/runtime-policy.json` is the budget source: three revision attempts,
 three main-refresh attempts, ten minutes per worker/external wait, and a

@@ -98,7 +98,7 @@ A worker's successful process exit SHALL not complete a stage by itself. The con
 - THEN controller-owned operations remain constrained to the authorized issue and protected delivery policy
 
 ### Requirement: Bounded Execution and Recoverable Failure
-The controller SHALL persist sanitized identity, verified checkpoints, attempt counts, and blockers. Revision loops, external waits, and total execution SHALL have finite limits. Scorer rejections during implementation handoff revalidation, main refresh, or partial handoff recovery SHALL enter the same bounded revision budget. Failure, timeout, or cancellation SHALL stop owned workers, preserve recoverable state, and report any unverified remote mutation instead of claiming success.
+The controller SHALL persist sanitized identity, checkpoints, attempt counts, and blockers with finite limits on revisions, waits, and runtime. Scorer rejections and trusted current-head Droid review findings on open implementation PRs SHALL share the same bounded revision budget, keeping review threads read-only. Failure, timeout, or cancellation SHALL stop owned workers, preserve recoverable state, and report unverified remote mutations rather than claiming success.
 
 #### Scenario: Resume after a failed hosted run
 - GIVEN a previous run stopped after a verified checkpoint
@@ -109,6 +109,26 @@ The controller SHALL persist sanitized identity, verified checkpoints, attempt c
 - GIVEN a resumed implementation at handoff, main refresh, or partial handoff recovery whose independent scorers return `RevisionNeeded`
 - WHEN remaining revision budget allows another attempt
 - THEN the controller persists the incremented revision count before launch, passes scorer findings to the implementation worker, verifies handoff archive and work-item invariants, commits, re-runs the full gate, pushes the verified head, and re-scores without launching workers for metadata-only PRs
+
+#### Scenario: Implementation delivery routes trusted Droid review findings through bounded revision
+- GIVEN an open implementation PR without formal `CHANGES_REQUESTED` whose trusted completed current-head `droid-review` reports actionable open findings, whose resolved threads without verified human `User` resolution contain no human participation or truncated history, and whose unresolved threads are exclusively bot-authored `droid-finding:v1` threads with no human replies matching open findings in the current-head review state
+- WHEN remaining revision budget allows another attempt within the active wait deadline
+- THEN the controller verifies actionable findings before charging budget, re-checks live PR state, deadline, and review evidence immediately before spawning the worker (cancelling cleanly without charging budget if findings cleared), frames findings as untrusted data, verifies handoff invariants, commits, passes the full gate and scorers, pushes without mutating any thread, and awaits fresh exact-head CI and `droid-review` auto-resolve evidence before merging
+
+#### Scenario: Unresolved review threads after clean review fail closed for manual resolution
+- GIVEN an open implementation PR whose trusted completed current-head `droid-review` passes cleanly with zero open findings, while any review thread remains unresolved or any resolved thread without verified human `User` resolution contains a human reply or truncated comment history
+- WHEN delivery evaluates merge readiness (including the final post-wait audit before merging)
+- THEN the controller never calls `resolveReviewThread` or posts thread replies and fails closed requiring manual resolution
+
+#### Scenario: Human-authored review threads and formal change requests fail closed before worker launch
+- GIVEN an existing same-repository PR discovered on the owned branch before validating its `main` target — draft or ready, during `score` recovery, adoption, partial handoff recovery, repeated scorer retries, or after checkpoint publication before worker spawn — with a non-`main` target, formal `CHANGES_REQUESTED`, any human-participated unresolved thread, any blocking resolved thread without verified human `User` resolution (including threads resolved between list and detail reads), a closed original PR, external head drift, or any bot thread not open in a trusted current-head review state
+- WHEN delivery evaluates the PR or prepares any implementation revision
+- THEN the controller fails closed without launching a worker (and before consuming revision budget prior to checkpoint publication) and never mutates any review thread
+
+#### Scenario: Metadata PRs never enter Droid review revision
+- GIVEN an open metadata-only PR with an unresolved review thread or open `droid-review` finding
+- WHEN delivery evaluates review readiness
+- THEN the controller fails closed without launching an implementation worker and without resolving any thread
 
 #### Scenario: Exhaust revision or wait budget
 - GIVEN the configured attempt or time budget is exhausted
