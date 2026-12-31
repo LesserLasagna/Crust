@@ -1,9 +1,11 @@
 """Bounded forge reads with no credential-bearing output in diagnostics."""
 
 import base64
+import contextlib
 import json
 import os
 import re
+import time
 
 from .process import run
 
@@ -25,9 +27,28 @@ class Forge:
         self.repository = repository
         self.binary = os.environ.get("FACTORY_GH_BIN", "gh")
         self.execute = execute or run
+        self._deadline = None
+
+    @contextlib.contextmanager
+    def bounded(self, deadline):
+        previous = self._deadline
+        self._deadline = min(previous, deadline) if previous is not None else deadline
+        try:
+            yield
+        finally:
+            self._deadline = previous
+
+    def _effective_timeout(self):
+        default = 30
+        if self._deadline is None:
+            return default
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("external wait budget exhausted during forge read; resume this PR")
+        return min(default, remaining)
 
     def read(self, *args):
-        code, output = self.execute([self.binary, *args], timeout=30)
+        code, output = self.execute([self.binary, *args], timeout=self._effective_timeout())
         if code:
             raise ValueError("forge read failed; verify effective token access")
         return json.loads(output)
@@ -68,7 +89,7 @@ class Forge:
         for page in range(1, MAX_PAGES + 1):
             code, output = self.execute(
                 [self.binary, "api", f"{path}{separator}per_page={PER_PAGE}&page={page}", "--include"],
-                timeout=30)
+                timeout=self._effective_timeout())
             if code:
                 raise ValueError("forge read failed; verify effective token access")
             headers, body = _split_http_envelope(output, "forge paginated response headers unavailable")
@@ -94,7 +115,9 @@ class Forge:
         return base64.b64decode(value["content"]).decode("utf-8")
 
     def capabilities(self):
-        code, output = self.execute([self.binary, "api", f"repos/{self.repository}", "--include"], timeout=30)
+        code, output = self.execute(
+            [self.binary, "api", f"repos/{self.repository}", "--include"],
+            timeout=self._effective_timeout())
         if code:
             raise ValueError("repository access unavailable")
         headers, body = _split_http_envelope(output, "repository capability headers unavailable")
@@ -133,58 +156,395 @@ def valid_findings(findings, *, require_resolved=True):
     return True
 
 
-def completed_review(forge, comments, head, pr_number, base_ref, base_sha, *,
-                     require_resolved=True, workflow_ref="main"):
-    security_pattern = (r"security review:\s*no findings\." if require_resolved
-                        else r"security review:\s*(?:no findings\.|[1-9][0-9]*\s+(?:open\s+|security\s+)?findings?\b)")
+def _clean_review_text(value, limit):
+    if not isinstance(value, str):
+        return ""
+    cleaned = re.sub(r"<!--.*?-->", " ", value, flags=re.S)
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:limit]
+
+
+TRUSTED_REVIEW_BOT_LOGINS = ("github-actions", "factory-droid")
+TRUSTED_REVIEW_BOT_REST_LOGINS = tuple(f"{login}[bot]" for login in TRUSTED_REVIEW_BOT_LOGINS)
+MAX_OPEN_REVIEW_FINDINGS = 12
+
+
+def open_review_findings(state):
+    """Extract bounded untrusted finding summaries from validated droid-review state."""
+    if not isinstance(state, dict) or not isinstance(state.get("findings"), list):
+        return []
+    summaries = []
+    seen = set()
+    for entry in state["findings"]:
+        if not isinstance(entry, dict) or entry.get("state") != "open":
+            continue
+        detail = entry.get("finding")
+        if not isinstance(detail, dict):
+            detail = entry
+        finding_id = _clean_review_text(detail.get("id") or entry.get("id") or "", 120)
+        severity = detail.get("severity") or detail.get("sev") or entry.get("sev") or ""
+        title = _clean_review_text(detail.get("title"), 240)
+        body = _clean_review_text(detail.get("body"), 800)
+        if not title and not body:
+            continue
+        path = _clean_review_text(detail.get("path"), 240)
+        line = detail.get("line")
+        location = f"{path}:{line}" if path and isinstance(line, int) and line > 0 else path
+        key = (finding_id or title, location)
+        if key in seen:
+            continue
+        seen.add(key)
+        parts = [f"[{severity}]" if severity in ("P0", "P1", "P2") else "[finding]"]
+        if finding_id:
+            parts.append(f"({finding_id})")
+        if location:
+            parts.append(location)
+        if title:
+            parts.append(title)
+        prefix = " ".join(parts)
+        text = f"{prefix}: {body}" if body else prefix
+        summaries.append(text[:1200])
+        if len(summaries) >= MAX_OPEN_REVIEW_FINDINGS:
+            break
+    return summaries
+
+
+def review_finding_states(state):
+    """Map each validated finding ID in droid-review state to its recorded status."""
+    if not isinstance(state, dict) or not isinstance(state.get("findings"), list):
+        return {}
+    states = {}
+    for entry in state["findings"]:
+        if not isinstance(entry, dict):
+            continue
+        status = entry.get("state")
+        if status not in ("open", "resolved", "dismissed"):
+            continue
+        detail = entry.get("finding")
+        identifier = detail.get("id") if isinstance(detail, dict) else entry.get("id")
+        if isinstance(identifier, str) and identifier:
+            if states.get(identifier) == "dismissed":
+                continue
+            states[identifier] = status
+    return states
+
+
+class ReviewEvidenceMissing(ValueError):
+    """Raised only when no trusted non-skipped current-head review summary exists."""
+
+
+class ReviewEvidencePending(ValueError):
+    """Raised when a matching current-head review summary exists for an unfinished Actions run."""
+
+
+PENDING_RUN_STATUSES = frozenset({"queued", "in_progress", "pending", "waiting", "requested"})
+
+
+def _strip_embedded_summary_blocks(body):
+    """Strip fenced code blocks and collapsed details so embedded examples cannot shadow session markers."""
+    lines = []
+    fence_char = None
+    fence_len = 0
+    for line in body.splitlines(keepends=True):
+        if fence_char is None:
+            match = re.match(r"^[ \t]*(`{3,}|~{3,})", line)
+            if match:
+                fence_char = match.group(1)[0]
+                fence_len = len(match.group(1))
+                continue
+            lines.append(line)
+        elif re.match(rf"^[ \t]*{re.escape(fence_char)}{{{fence_len},}}[ \t]*\r?\n?$", line):
+            fence_char = None
+            fence_len = 0
+    stripped = "".join(lines)
+    stripped = re.sub(r"<details\b[^>]*>.*?</details>", "", stripped, flags=re.I | re.S)
+    return re.split(r"<details\b", stripped, maxsplit=1, flags=re.I)[0]
+
+
+def _standalone_markers(top_level_body, inner_pattern):
+    return list(re.finditer(rf"(?m)^[ \t]*<!-- {inner_pattern} -->[ \t]*$", top_level_body))
+
+
+def _matches_trusted_review_run(forge, run, head, pr_number, base_ref, base_sha, *,
+                                workflow_match_cache, workflow_ref="main"):
+    workflow = ".github/workflows/droid-review.yml"
+    if (not isinstance(run, dict)
+            or run.get("event") != "pull_request" or run.get("head_sha") != head
+            or run.get("path") != workflow):
+        return False
+    if (not isinstance(base_ref, str) or not base_ref
+            or not isinstance(base_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", base_sha)
+            or not any(pr.get("number") == pr_number
+                       and pr.get("base", {}).get("ref") == base_ref
+                       and pr.get("base", {}).get("sha") == base_sha
+                       for pr in run.get("pull_requests", []))):
+        return False
+    # A head that edits the review workflow could attest to its own review.
+    key = (head, workflow_ref)
+    if key not in workflow_match_cache:
+        workflow_match_cache[key] = (
+            forge.file(workflow, ref=head) == forge.file(workflow, ref=workflow_ref)
+        )
+    return workflow_match_cache[key]
+
+
+def completed_review_details(forge, comments, head, pr_number, base_ref, base_sha, *,
+                             require_resolved=True, workflow_ref="main",
+                             is_trusted_ancestor=None):
+    if is_trusted_ancestor is not None and not callable(is_trusted_ancestor):
+        raise ValueError("stale-base review verification requires a trusted ancestry verifier")
+    clean_security = r"security review:\s*no findings\."
+    any_security = r"security review:\s*(?:no findings\.|[1-9][0-9]*\s+(?:open\s+|security\s+)?findings?\b)"
+    security_pattern = clean_security if require_resolved else any_security
+    saw_current_head_review = False
+    best_pending = None
+    best_failed = None
+    best_completed = None
+    observed_completed_sessions = set()
+    workflow_match_cache = {}
     for comment in comments:
-        if comment.get("user", {}).get("login") not in ("github-actions[bot]", "factory-droid[bot]"):
+        if comment.get("user", {}).get("login") not in TRUSTED_REVIEW_BOT_REST_LOGINS:
             continue
         body = comment.get("body", "")
-        marker = re.search(r"<!-- droid-review-completed:v1 head=([a-f0-9]{40}) run=([0-9]+) attempt=([0-9]+) -->", body)
-        state = re.search(r"<!-- droid-review-state:v1 (\{.*?\}) -->", body)
-        if not marker or marker[1] != head or not state or "<!-- droid-review-summary:v1 -->" not in body:
+        top_level = _strip_embedded_summary_blocks(body)
+        has_summary_marker = bool(_standalone_markers(top_level, r"droid-review-summary:v1"))
+        if not has_summary_marker:
             continue
-        value = json.loads(state[1])
-        if (not isinstance(value, dict) or value.get("head") != head
-                or value.get("securityReviewedHead") != head
-                or value.get("securityReviewedBase") != base_sha
-                or not valid_findings(value.get("findings"), require_resolved=require_resolved)):
-            continue
-        # Inspect only visible top-level summary text outside HTML comments and collapsed
-        # <details> blocks so persisted finding JSON cannot trip the skip check and a
-        # skipped rerun cannot be credited for a historical summary under Previous review.
-        summary_body = re.sub(r"<!--.*?-->", "", body, flags=re.S)
-        summary_body = re.sub(r"<details\b[^>]*>.*?</details>", "", summary_body, flags=re.I | re.S)
-        summary_body = re.split(r"<details\b", summary_body, maxsplit=1, flags=re.I)[0]
-        if re.search(r"^\s*#{1,6}\s+[^\n]*\breview\s+skipped\b", summary_body, re.I | re.M):
-            continue
-        if not re.search(security_pattern, summary_body, re.I):
-            continue
-        run = forge.api(f"actions/runs/{marker[2]}")
-        if (run.get("status") == "completed" and run.get("conclusion") == "success"
-                and run.get("event") == "pull_request" and run.get("head_sha") == head
-                and run.get("path") == ".github/workflows/droid-review.yml"
-                and run.get("run_attempt") == int(marker[3])):
-            if (not isinstance(base_ref, str) or not base_ref
-                    or not isinstance(base_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", base_sha)
-                    or not any(pr.get("number") == pr_number
-                               and pr.get("base", {}).get("ref") == base_ref
-                               and pr.get("base", {}).get("sha") == base_sha
-                               for pr in run.get("pull_requests", []))):
+        for active_marker in _standalone_markers(
+            top_level,
+            r"droid-review-active:v1 head=([a-f0-9]{40}) run=([0-9]+)(?: attempt=([0-9]+))?",
+        ):
+            if active_marker[1] != head:
                 continue
-            # A head that edits the review workflow could attest to its own review.
-            workflow = ".github/workflows/droid-review.yml"
-            if forge.file(workflow, ref=head) != forge.file(workflow, ref=workflow_ref):
+            active_run_id = int(active_marker[2])
+            active_attempt = int(active_marker[3]) if active_marker[3] is not None else None
+            active_run = forge.api(f"actions/runs/{active_run_id}")
+            if not _matches_trusted_review_run(
+                    forge, active_run, head, pr_number, base_ref, base_sha,
+                    workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache):
                 continue
-            jobs = forge.api(f"actions/runs/{marker[2]}/jobs?per_page=100")["jobs"]
-            if len(jobs) >= 100:
+            live_attempt = active_run.get("run_attempt")
+            if active_attempt is not None:
+                if not isinstance(live_attempt, int) or live_attempt < active_attempt:
+                    continue
+                session_attempt = live_attempt
+            else:
+                session_attempt = live_attempt if isinstance(live_attempt, int) else 0
+            session_key = (active_run_id, session_attempt)
+            status = active_run.get("status")
+            conclusion = active_run.get("conclusion")
+            if status in PENDING_RUN_STATUSES and conclusion is None:
+                if best_pending is None or session_key > best_pending:
+                    best_pending = session_key
+            elif status == "completed" and conclusion == "success":
+                # Run finished between comment read and run lookup; treat as pending so callers
+                # never take a missing-evidence fallback and pollers refresh the completed summary.
+                if best_pending is None or session_key > best_pending:
+                    best_pending = session_key
+            else:
+                # Failed, cancelled, or otherwise terminal non-success run must fail closed.
+                saw_current_head_review = True
+                if best_failed is None or session_key > best_failed:
+                    best_failed = session_key
+        completed_markers = _standalone_markers(
+            top_level,
+            r"droid-review-completed:v1 head=([a-f0-9]{40}) run=([0-9]+) attempt=([0-9]+)",
+        )
+        matching_completed = [m for m in completed_markers if m[1] == head]
+        if not matching_completed:
+            continue
+        marker = matching_completed[-1]
+        # Inspect only visible top-level summary text outside HTML comments, collapsed
+        # <details> blocks, and any trailing Previous review section so persisted finding
+        # JSON cannot trip the skip check and a skipped rerun cannot inherit historical verdicts.
+        summary_body = re.sub(r"<!--.*?-->", "", top_level, flags=re.S)
+        summary_body = re.split(r"(?im)^\s*#{1,6}\s+previous\s+review\b", summary_body, maxsplit=1)[0]
+        if re.search(
+            r"(?im)^(?:\s*#{1,6}\s+[^\n]*\breview\s+skipped\b|\s*(?:>\s*)?\*\*review\s+skipped:?\*\*)",
+            summary_body,
+        ):
+            observed_completed_sessions.add((int(marker[2]), int(marker[3])))
+            continue
+        state_markers = _standalone_markers(top_level, r"droid-review-state:v1 (\{.*?\})")
+        value = None
+        if state_markers:
+            try:
+                parsed_state = json.loads(state_markers[-1][1])
+            except ValueError:
+                parsed_state = None
+            if isinstance(parsed_state, dict):
+                value = parsed_state
+        reviewed_base = value.get("securityReviewedBase") if isinstance(value, dict) else None
+        stale_base_match = (
+            isinstance(value, dict)
+            and value.get("head") == head
+            and value.get("securityReviewedHead") == head
+            and isinstance(reviewed_base, str)
+            and re.fullmatch(r"[a-f0-9]{40}", reviewed_base) is not None
+            and reviewed_base != base_sha
+        )
+        run_id = int(marker[2])
+        attempt_num = int(marker[3])
+        run = forge.api(f"actions/runs/{run_id}")
+        # Authenticate the run's actual PR base before classifying a different-base receipt as stale,
+        # so a current-base run carrying a conflicting receipt fails verification instead of being skipped.
+        if _matches_trusted_review_run(
+                forge, run, head, pr_number, base_ref, base_sha,
+                workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache):
+            target_base_sha = base_sha
+            effective_workflow_ref = workflow_ref
+        elif (stale_base_match and is_trusted_ancestor is not None
+                and _matches_trusted_review_run(
+                    forge, run, head, pr_number, base_ref, reviewed_base,
+                    workflow_ref=reviewed_base, workflow_match_cache=workflow_match_cache)):
+            if not is_trusted_ancestor(reviewed_base, base_sha):
+                saw_current_head_review = True
+                continue
+            target_base_sha = reviewed_base
+            effective_workflow_ref = reviewed_base
+        else:
+            continue
+        live_attempt = run.get("run_attempt")
+        if not isinstance(live_attempt, int) or live_attempt < attempt_num:
+            continue
+        saw_current_head_review = True
+        status = run.get("status")
+        conclusion = run.get("conclusion")
+        if live_attempt > attempt_num:
+            # A newer rerun attempt of this workflow run supersedes the completed marker's attempt.
+            live_key = (run_id, live_attempt)
+            if ((status in PENDING_RUN_STATUSES and conclusion is None)
+                    or (status == "completed" and conclusion == "success")):
+                if best_pending is None or live_key > best_pending:
+                    best_pending = live_key
+            else:
+                if best_failed is None or live_key > best_failed:
+                    best_failed = live_key
+            continue
+        session_key = (run_id, attempt_num)
+        observed_completed_sessions.add(session_key)
+        if status in PENDING_RUN_STATUSES and conclusion is None:
+            if best_pending is None or session_key > best_pending:
+                best_pending = session_key
+            continue
+        if status == "completed" and conclusion == "success":
+            payload_valid = (
+                isinstance(value, dict)
+                and value.get("head") == head
+                and value.get("securityReviewedHead") == head
+                and value.get("securityReviewedBase") == target_base_sha
+                and valid_findings(value.get("findings"), require_resolved=require_resolved)
+                and bool(re.search(security_pattern, summary_body, re.I))
+            )
+            if not payload_valid:
+                if best_failed is None or session_key > best_failed:
+                    best_failed = session_key
+                continue
+            jobs_payload = forge.api(
+                f"actions/runs/{run_id}/attempts/{attempt_num}/jobs?per_page=100"
+            )
+            jobs = jobs_payload.get("jobs") if isinstance(jobs_payload, dict) else None
+            # Re-read the run after fetching attempt-scoped jobs so a rerun starting mid-verification
+            # is treated as retryable pending instead of a terminal failure or mixed-attempt acceptance.
+            run_after = forge.api(f"actions/runs/{run_id}")
+            if not _matches_trusted_review_run(
+                    forge, run_after, head, pr_number, base_ref, target_base_sha,
+                    workflow_ref=effective_workflow_ref, workflow_match_cache=workflow_match_cache):
+                if best_failed is None or session_key > best_failed:
+                    best_failed = session_key
+                continue
+            live_attempt_after = run_after.get("run_attempt")
+            if not isinstance(live_attempt_after, int) or live_attempt_after < attempt_num:
+                if best_failed is None or session_key > best_failed:
+                    best_failed = session_key
+                continue
+            if live_attempt_after > attempt_num:
+                live_key = (run_id, live_attempt_after)
+                status_after = run_after.get("status")
+                conclusion_after = run_after.get("conclusion")
+                if ((status_after in PENDING_RUN_STATUSES and conclusion_after is None)
+                        or (status_after == "completed" and conclusion_after == "success")):
+                    if best_pending is None or live_key > best_pending:
+                        best_pending = live_key
+                else:
+                    if best_failed is None or live_key > best_failed:
+                        best_failed = live_key
+                continue
+            if not isinstance(jobs, list) or len(jobs) >= 100:
+                if best_failed is None or session_key > best_failed:
+                    best_failed = session_key
                 continue
             required = {"Run Droid Auto Review", "Verify the pinned review environment"}
             if not any(job.get("status") == "completed" and job.get("conclusion") == "success"
                        and required.issubset({step.get("name") for step in job.get("steps", [])
                                             if step.get("status") == "completed"
                                             and step.get("conclusion") == "success"}) for job in jobs):
+                if best_failed is None or session_key > best_failed:
+                    best_failed = session_key
                 continue
-            return int(marker[2])
-    raise ValueError("no trusted current-head completed code/security review")
+            is_resolved = (
+                valid_findings(value.get("findings"), require_resolved=True)
+                and bool(re.search(clean_security, summary_body, re.I))
+            )
+            if best_completed is None or session_key > best_completed[:2]:
+                best_completed = (run_id, attempt_num, value, is_resolved)
+        else:
+            if best_failed is None or session_key > best_failed:
+                best_failed = session_key
+    # Discover newer matching workflow runs that may be queued or running before the action
+    # publishes its active summary marker, failing closed if discovery exceeds its page bound.
+    runs_payload = forge.api(
+        f"actions/workflows/droid-review.yml/runs?head_sha={head}&event=pull_request&per_page=100"
+    )
+    workflow_runs = runs_payload.get("workflow_runs") if isinstance(runs_payload, dict) else None
+    total_runs = runs_payload.get("total_count") if isinstance(runs_payload, dict) else None
+    if (not isinstance(workflow_runs, list)
+            or len(workflow_runs) >= 100
+            or (isinstance(total_runs, int) and total_runs > len(workflow_runs))):
+        raise ValueError("review workflow run discovery exceeds its bound")
+    for listed_run in workflow_runs:
+        if not isinstance(listed_run, dict) or not isinstance(listed_run.get("id"), int):
+            continue
+        if not _matches_trusted_review_run(
+                forge, listed_run, head, pr_number, base_ref, base_sha,
+                workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache):
+            continue
+        listed_id = listed_run["id"]
+        listed_attempt = listed_run.get("run_attempt")
+        listed_session_attempt = listed_attempt if isinstance(listed_attempt, int) else 0
+        listed_key = (listed_id, listed_session_attempt)
+        listed_status = listed_run.get("status")
+        listed_conclusion = listed_run.get("conclusion")
+        if listed_status in PENDING_RUN_STATUSES and listed_conclusion is None:
+            if best_pending is None or listed_key > best_pending:
+                best_pending = listed_key
+        elif listed_status == "completed" and listed_conclusion == "success":
+            if listed_key not in observed_completed_sessions:
+                if best_pending is None or listed_key > best_pending:
+                    best_pending = listed_key
+        elif (listed_status == "completed"
+                and listed_conclusion not in ("success", "skipped", "neutral")):
+            saw_current_head_review = True
+            if best_failed is None or listed_key > best_failed:
+                best_failed = listed_key
+    if (best_pending is not None
+            and (best_completed is None or best_pending > best_completed[:2])
+            and (best_failed is None or best_pending >= best_failed)):
+        raise ReviewEvidencePending("current-head code/security review run is still in progress")
+    if best_failed is not None and (best_completed is None or best_failed >= best_completed[:2]):
+        raise ValueError("current-head code/security review failed verification")
+    if best_completed is not None:
+        return best_completed[0], best_completed[2], best_completed[3]
+    if saw_current_head_review:
+        raise ValueError("current-head code/security review failed verification")
+    raise ReviewEvidenceMissing("no trusted current-head completed code/security review")
+
+
+def completed_review(forge, comments, head, pr_number, base_ref, base_sha, *,
+                     require_resolved=True, workflow_ref="main"):
+    run_id, _, _ = completed_review_details(
+        forge, comments, head, pr_number, base_ref, base_sha,
+        require_resolved=require_resolved, workflow_ref=workflow_ref,
+    )
+    return run_id

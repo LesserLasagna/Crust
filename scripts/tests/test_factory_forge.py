@@ -1,0 +1,673 @@
+"""Unit tests for factorylib.forge review-evidence verification and bounded timeouts."""
+
+from pathlib import Path
+import sys
+import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from factorylib.forge import (
+    Forge,
+    ReviewEvidenceMissing,
+    ReviewEvidencePending,
+    completed_review_details,
+    open_review_findings,
+)
+
+
+class FactoryForgeTests(unittest.TestCase):
+
+    def rejects_blockquote_skip_banner_with_previous_review_history(self):
+        head = "a" * 40
+        base = "b" * 40
+        state_json = json.dumps({"head": head, "base": base, "securityReviewedHead": head, "securityReviewedBase": base, "findings": []})
+
+        class FakeForge:
+            def api(self, endpoint):
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
+                raise AssertionError(f"skipped comment must not trigger Actions API lookup: {endpoint}")
+
+            def file(self, path, ref="main"):
+                return "workflow"
+
+        for banner in (
+            "> **Review skipped:** PR is unchanged.",
+            "**Review skipped**: rate limit reached.",
+            "### Review skipped",
+        ):
+            with self.subTest(banner=banner):
+                comments = [{
+                    "user": {"login": "github-actions[bot]"},
+                    "body": (
+                        f"<!-- droid-review-summary:v1 -->\n"
+                        f"<!-- droid-review-completed:v1 head={head} run=101 attempt=1 -->\n"
+                        f"<!-- droid-review-state:v1 {state_json} -->\n"
+                        f"{banner}\n\n"
+                        "## Previous review\n"
+                        "Security review: no findings.\n"
+                    ),
+                }]
+                with self.assertRaises(ReviewEvidenceMissing):
+                    completed_review_details(FakeForge(), comments, head, 42, "main", base)
+
+
+    def parses_top_level_active_markers_and_enforces_session_precedence(self):
+        from factorylib.forge import ReviewEvidencePending, completed_review_details
+        head = "a" * 40
+        older_head = "9" * 40
+        base = "b" * 40
+        embedded_example_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                "```markdown\n"
+                f"<!-- droid-review-active:v1 head={older_head} run=800 -->\n"
+                "```\n"
+                f"<!-- droid-review-active:v1 head={head} run=830 -->\n"
+                "Reviewing current head...\n"
+            ),
+        }
+        old_completed_state = json.dumps({
+            "head": head, "securityReviewedHead": head, "securityReviewedBase": base,
+            "findings": [{"id": "f-1", "sev": "P2", "state": "open"}],
+        })
+        old_completed_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=820 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {old_completed_state} -->\n"
+                "Security review: 1 finding.\n"
+            ),
+        }
+        newer_active_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-active:v1 head={head} run=830 attempt=1 -->\n"
+                "Rerunning review...\n"
+            ),
+        }
+        same_session_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-active:v1 head={head} run=820 attempt=1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=820 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {old_completed_state} -->\n"
+                "Security review: 1 finding.\n"
+            ),
+        }
+
+        class FakeForge:
+            def __init__(self, run830_status="in_progress", run830_conclusion=None):
+                self.run830_status = run830_status
+                self.run830_conclusion = run830_conclusion
+
+            def api(self, endpoint):
+                if endpoint == "actions/runs/820":
+                    return {
+                        "status": "completed", "conclusion": "success",
+                        "event": "pull_request", "head_sha": head,
+                        "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                        "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                    }
+                if endpoint == "actions/runs/820/attempts/1/jobs?per_page=100":
+                    return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
+                        {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
+                        {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
+                    ]}]}
+                if endpoint == "actions/runs/830":
+                    return {
+                        "status": self.run830_status, "conclusion": self.run830_conclusion,
+                        "event": "pull_request", "head_sha": head,
+                        "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                        "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                    }
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            def file(self, path, ref="main"):
+                return "same-workflow"
+
+        # Embedded fenced older-head marker does not shadow real top-level current-head active marker.
+        with self.assertRaises(ReviewEvidencePending):
+            completed_review_details(
+                FakeForge(), [embedded_example_comment], head, 42, "main", base,
+                require_resolved=False,
+            )
+        # Newer active session takes precedence over older completed summary in either API order.
+        for ordered in (
+            [old_completed_comment, newer_active_comment],
+            [newer_active_comment, old_completed_comment],
+        ):
+            with self.subTest(case="pending", order=ordered[0]["body"][:40]):
+                with self.assertRaises(ReviewEvidencePending):
+                    completed_review_details(
+                        FakeForge("in_progress", None), ordered, head, 42, "main", base,
+                        require_resolved=False,
+                    )
+            with self.subTest(case="failed", order=ordered[0]["body"][:40]):
+                with self.assertRaisesRegex(ValueError, "failed verification"):
+                    completed_review_details(
+                        FakeForge("completed", "failure"), ordered, head, 42, "main", base,
+                        require_resolved=False,
+                    )
+        # Same-session active + completed markers for a completed/success run return completed details.
+        run_id, state_obj, is_resolved = completed_review_details(
+            FakeForge(), [same_session_comment], head, 42, "main", base,
+            require_resolved=False,
+        )
+        self.assertEqual(run_id, 820)
+        self.assertEqual(state_obj["findings"][0]["id"], "f-1")
+        self.assertFalse(is_resolved)
+
+
+    def enforces_newer_invalid_review_precedence_reruns_and_explicit_ancestry_verifier(self):
+        from factorylib.forge import ReviewEvidencePending, completed_review_details
+        head = "a" * 40
+        base = "b" * 40
+        clean_state = json.dumps({
+            "head": head, "securityReviewedHead": head, "securityReviewedBase": base,
+            "findings": [],
+        })
+        invalid_state = json.dumps({
+            "head": head, "securityReviewedHead": head, "securityReviewedBase": base,
+            "findings": [{"id": "f-bad", "sev": "P99", "state": "open"}],
+        })
+        older_clean_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=820 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {clean_state} -->\n"
+                "Security review: no findings.\n"
+            ),
+        }
+        newer_invalid_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=830 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {invalid_state} -->\n"
+                "Security review: no findings.\n"
+            ),
+        }
+        newer_missing_security_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=830 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {clean_state} -->\n"
+                "Review summary without security receipt.\n"
+            ),
+        }
+        active_attempt1_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-active:v1 head={head} run=840 attempt=1 -->\n"
+                "Reviewing...\n"
+            ),
+        }
+
+        class FakeForge:
+            def __init__(self, run820_attempt=1, run820_status="completed", run820_conclusion="success"):
+                self.run820_attempt = run820_attempt
+                self.run820_status = run820_status
+                self.run820_conclusion = run820_conclusion
+
+            def api(self, endpoint):
+                if endpoint == "actions/runs/820":
+                    return {
+                        "status": self.run820_status, "conclusion": self.run820_conclusion,
+                        "event": "pull_request", "head_sha": head,
+                        "path": ".github/workflows/droid-review.yml", "run_attempt": self.run820_attempt,
+                        "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                    }
+                if endpoint in ("actions/runs/820/attempts/1/jobs?per_page=100", "actions/runs/830/attempts/1/jobs?per_page=100"):
+                    return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
+                        {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
+                        {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
+                    ]}]}
+                if endpoint == "actions/runs/830":
+                    return {
+                        "status": "completed", "conclusion": "success",
+                        "event": "pull_request", "head_sha": head,
+                        "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                        "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                    }
+                if endpoint == "actions/runs/840":
+                    return {
+                        "status": "in_progress", "conclusion": None,
+                        "event": "pull_request", "head_sha": head,
+                        "path": ".github/workflows/droid-review.yml", "run_attempt": 2,
+                        "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                    }
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            def file(self, path, ref="main"):
+                return "same-workflow"
+
+        # 1. Newer invalid review completion (invalid findings or missing security receipt) vetoes older clean review.
+        for bad_comment in (newer_invalid_comment, newer_missing_security_comment):
+            for ordered in ([older_clean_comment, bad_comment], [bad_comment, older_clean_comment]):
+                with self.assertRaisesRegex(ValueError, "failed verification"):
+                    completed_review_details(
+                        FakeForge(), ordered, head, 42, "main", base, require_resolved=False,
+                    )
+
+        # 2. Active marker at attempt 1 while run is live at rerun attempt 2 stays ReviewEvidencePending.
+        with self.assertRaises(ReviewEvidencePending):
+            completed_review_details(
+                FakeForge(), [active_attempt1_comment], head, 42, "main", base, require_resolved=False,
+            )
+
+        # 3. Completed marker at attempt 1 while run is live at rerun attempt 2 stays ReviewEvidencePending.
+        with self.assertRaises(ReviewEvidencePending):
+            completed_review_details(
+                FakeForge(run820_attempt=2, run820_status="in_progress", run820_conclusion=None),
+                [older_clean_comment], head, 42, "main", base, require_resolved=False,
+            )
+
+        # 4.  without an explicit trusted ancestry verifier fails closed.
+        with self.assertRaisesRegex(ValueError, "trusted ancestry verifier"):
+            completed_review_details(
+                FakeForge(), [older_clean_comment], head, 42, "main", base,
+                require_resolved=False,
+            )
+
+
+    def authenticates_incomplete_completions_and_preserves_session_precedence(self):
+        from factorylib.forge import ReviewEvidenceMissing, ReviewEvidencePending, completed_review_details
+        head = "a" * 40
+        base = "b" * 40
+        clean_state = json.dumps({
+            "head": head, "securityReviewedHead": head, "securityReviewedBase": base,
+            "findings": [],
+        })
+        older_clean = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=940 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {clean_state} -->\n"
+                "Security review: no findings.\n"
+            ),
+        }
+        missing_state_trusted = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=950 attempt=1 -->\n"
+                "Security review: no findings.\n"
+            ),
+        }
+        malformed_state_trusted = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=950 attempt=1 -->\n"
+                "<!-- droid-review-state:v1 {not-json} -->\n"
+                "Security review: no findings.\n"
+            ),
+        }
+        missing_state_untrusted = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=960 attempt=1 -->\n"
+                "Security review: no findings.\n"
+            ),
+        }
+
+        class FakeForge:
+            def api(self, endpoint):
+                if endpoint in ("actions/runs/940", "actions/runs/950"):
+                    return {
+                        "status": "completed", "conclusion": "success",
+                        "event": "pull_request", "head_sha": head,
+                        "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                        "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                    }
+                if endpoint == "actions/runs/960":
+                    return {
+                        "status": "completed", "conclusion": "success",
+                        "event": "pull_request", "head_sha": head,
+                        "path": ".github/workflows/other.yml", "run_attempt": 1,
+                        "pull_requests": [{"number": 999, "base": {"ref": "main", "sha": base}}],
+                    }
+                if endpoint == "actions/runs/940/attempts/1/jobs?per_page=100":
+                    return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
+                        {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
+                        {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
+                    ]}]}
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 0, "workflow_runs": []}
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            def file(self, path, ref="main"):
+                return "same-workflow"
+
+        # 1. Lone trusted completion missing/malformed state receipt fails closed (never ReviewEvidenceMissing).
+        for incomplete in (missing_state_trusted, malformed_state_trusted):
+            with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+                completed_review_details(FakeForge(), [incomplete], head, 42, "main", base, require_resolved=False)
+            self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        # 2. Newer trusted incomplete completion overrides older clean session in either order.
+        for incomplete in (missing_state_trusted, malformed_state_trusted):
+            for ordered in ([older_clean, incomplete], [incomplete, older_clean]):
+                with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+                    completed_review_details(FakeForge(), ordered, head, 42, "main", base, require_resolved=False)
+                self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        # 3. Unrelated untrusted completion missing state receipt is ignored alone and cannot poison older clean run.
+        with self.assertRaises(ReviewEvidenceMissing):
+            completed_review_details(FakeForge(), [missing_state_untrusted], head, 42, "main", base, require_resolved=False)
+        run_id, _, is_resolved = completed_review_details(
+            FakeForge(), [older_clean, missing_state_untrusted], head, 42, "main", base, require_resolved=False,
+        )
+        self.assertEqual(run_id, 940)
+        self.assertTrue(is_resolved)
+
+
+    def verifies_unpublished_runs_mismatched_base_receipts_and_mid_check_reruns(self):
+        from factorylib.forge import ReviewEvidenceMissing, ReviewEvidencePending, completed_review_details
+        head = "a" * 40
+        base = "b" * 40
+        other_base = "c" * 40
+        clean_state = json.dumps({
+            "head": head, "securityReviewedHead": head, "securityReviewedBase": base,
+            "findings": [],
+        })
+        mismatched_base_state = json.dumps({
+            "head": head, "securityReviewedHead": head, "securityReviewedBase": other_base,
+            "findings": [],
+        })
+        clean_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=990 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {clean_state} -->\n"
+                "Security review: no findings.\n"
+            ),
+        }
+        mismatched_comment = {
+            "user": {"login": "factory-droid[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=991 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {mismatched_base_state} -->\n"
+                "Security review: no findings.\n"
+            ),
+        }
+
+        # 1. Unpublished queued/in_progress replacement workflow run overrides older clean summary.
+        class DiscoveryForge:
+            def __init__(self, listed_runs, total_count=None):
+                self.listed_runs = listed_runs
+                self.total_count = len(listed_runs) if total_count is None else total_count
+
+            def api(self, endpoint):
+                if endpoint == "actions/runs/990":
+                    return {
+                        "status": "completed", "conclusion": "success",
+                        "event": "pull_request", "head_sha": head,
+                        "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                        "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                    }
+                if endpoint == "actions/runs/990/attempts/1/jobs?per_page=100":
+                    return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
+                        {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
+                        {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
+                    ]}]}
+                if endpoint == f"actions/workflows/droid-review.yml/runs?head_sha={head}&event=pull_request&per_page=100":
+                    return {"total_count": self.total_count, "workflow_runs": self.listed_runs}
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            def file(self, path, ref="main"):
+                return "same-workflow"
+
+        unpublished_pending = {
+            "id": 995, "status": "queued", "conclusion": None,
+            "event": "pull_request", "head_sha": head,
+            "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+            "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+        }
+        with self.assertRaises(ReviewEvidencePending):
+            completed_review_details(
+                DiscoveryForge([unpublished_pending]), [clean_comment], head, 42, "main", base,
+                require_resolved=False,
+            )
+
+        unpublished_failed = dict(unpublished_pending, status="completed", conclusion="failure")
+        with self.assertRaisesRegex(ValueError, "failed verification") as fail_ctx:
+            completed_review_details(
+                DiscoveryForge([unpublished_failed]), [clean_comment], head, 42, "main", base,
+                require_resolved=False,
+            )
+        self.assertNotIsInstance(fail_ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        with self.assertRaisesRegex(ValueError, "exceeds its bound"):
+            completed_review_details(
+                DiscoveryForge([unpublished_pending], total_count=5), [clean_comment], head, 42, "main", base,
+                require_resolved=False,
+            )
+
+        # 2. Current-base run carrying a conflicting securityReviewedBase receipt fails verification.
+        class MismatchedReceiptForge:
+            def api(self, endpoint):
+                if endpoint == "actions/runs/991":
+                    return {
+                        "status": "completed", "conclusion": "success",
+                        "event": "pull_request", "head_sha": head,
+                        "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                        "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                    }
+                if endpoint == f"actions/workflows/droid-review.yml/runs?head_sha={head}&event=pull_request&per_page=100":
+                    return {"total_count": 0, "workflow_runs": []}
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            def file(self, path, ref="main"):
+                return "same-workflow"
+
+        for allow_stale in (False, True):
+            with self.subTest(allow_stale=allow_stale):
+                with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+                    completed_review_details(
+                        MismatchedReceiptForge(), [mismatched_comment], head, 42, "main", base,
+                        require_resolved=False, allow_stale_base=allow_stale,
+                        is_trusted_ancestor=(lambda _a, _b: True) if allow_stale else None,
+                    )
+                self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        # 3. Rerun starting between attempt-scoped jobs read and run re-read is classified cleanly.
+        for rerun_status, rerun_conclusion, expect_pending in (
+            ("in_progress", None, True),
+            ("completed", "failure", False),
+        ):
+            with self.subTest(rerun_status=rerun_status, rerun_conclusion=rerun_conclusion):
+                reads = {"run": 0}
+
+                class RerunRaceForge:
+                    def api(self, endpoint):
+                        if endpoint == "actions/runs/990":
+                            reads["run"] += 1
+                            if reads["run"] == 1:
+                                return {
+                                    "status": "completed", "conclusion": "success",
+                                    "event": "pull_request", "head_sha": head,
+                                    "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                                    "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                                }
+                            return {
+                                "status": rerun_status, "conclusion": rerun_conclusion,
+                                "event": "pull_request", "head_sha": head,
+                                "path": ".github/workflows/droid-review.yml", "run_attempt": 2,
+                                "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                            }
+                        if endpoint == "actions/runs/990/attempts/1/jobs?per_page=100":
+                            return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
+                                {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
+                                {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
+                            ]}]}
+                        if endpoint == f"actions/workflows/droid-review.yml/runs?head_sha={head}&event=pull_request&per_page=100":
+                            return {"total_count": 0, "workflow_runs": []}
+                        raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+                    def file(self, path, ref="main"):
+                        return "same-workflow"
+
+                if expect_pending:
+                    with self.assertRaises(ReviewEvidencePending):
+                        completed_review_details(
+                            RerunRaceForge(), [clean_comment], head, 42, "main", base,
+                            require_resolved=False,
+                        )
+                else:
+                    with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+                        completed_review_details(
+                            RerunRaceForge(), [clean_comment], head, 42, "main", base,
+                            require_resolved=False,
+                        )
+                    self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+
+    def treats_unobserved_newer_successful_run_as_pending_and_keeps_older_ignored(self):
+        head = "a" * 40
+        base = "b" * 40
+        workflow = "name: droid\n"
+
+        def make_comment(run_id, attempt=1):
+            return {
+                "user": {"login": "github-actions[bot]"},
+                "body": (
+                    f"<!-- droid-review-completed:v1 head={head} run={run_id} attempt={attempt} -->\n"
+                    f'<!-- droid-review-state:v1 {{"head":"{head}","securityReviewedHead":"{head}","securityReviewedBase":"{base}","findings":[]}} -->\n'
+                    "Security review: no findings.\n"
+                ),
+            }
+
+        def make_run(run_id, *, attempt=1, status="completed", conclusion="success"):
+            return {
+                "id": run_id,
+                "run_attempt": attempt,
+                "status": status,
+                "conclusion": conclusion,
+                "event": "pull_request",
+                "head_sha": head,
+                "path": ".github/workflows/droid-review.yml",
+                "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+            }
+
+        class FakeForge:
+            def __init__(self, runs_by_id, listed_runs):
+                self.runs_by_id = runs_by_id
+                self.listed_runs = listed_runs
+
+            def api(self, endpoint):
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": len(self.listed_runs), "workflow_runs": self.listed_runs}
+                if "/attempts/" in endpoint and "/jobs?" in endpoint:
+                    return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
+                        {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
+                        {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
+                    ]}]}
+                if endpoint.startswith("actions/runs/"):
+                    rid = int(endpoint.split("/")[2])
+                    return self.runs_by_id[rid]
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            def file(self, _path, ref="main"):
+                return workflow
+
+        # Newer successful run absent from earlier comment snapshot -> ReviewEvidencePending
+        with self.assertRaises(ReviewEvidencePending):
+            completed_review_details(
+                FakeForge({10: make_run(10)}, [make_run(10), make_run(11)]),
+                [make_comment(10)], head, 42, "main", base,
+            )
+
+        # Older historical successful run does NOT block newer verified clean verdict
+        run_id, _, resolved = completed_review_details(
+            FakeForge({10: make_run(10)}, [make_run(9), make_run(10)]),
+            [make_comment(10)], head, 42, "main", base,
+        )
+        self.assertEqual((run_id, resolved), (10, True))
+
+        # Unobserved successful run with no comments yet raises Pending instead of Missing
+        with self.assertRaises(ReviewEvidencePending):
+            completed_review_details(
+                FakeForge({}, [make_run(12)]),
+                [], head, 42, "main", base,
+            )
+
+        # Observed failed run (conclusion failure) stays terminal ValueError, not Pending
+        with self.assertRaises(ValueError) as ctx:
+            completed_review_details(
+                FakeForge(
+                    {10: make_run(10, conclusion="failure")},
+                    [make_run(10, conclusion="failure")],
+                ),
+                [make_comment(10)], head, 42, "main", base,
+            )
+        self.assertNotIsInstance(ctx.exception, ReviewEvidencePending)
+
+    def extracts_flat_and_nested_open_review_findings(self):
+        state = {
+            "findings": [
+                {
+                    "id": "f-flat",
+                    "state": "open",
+                    "sev": "P1",
+                    "title": "Flat title",
+                    "body": "Flat body detail",
+                    "path": "scripts/factorylib/forge.py",
+                    "line": 158,
+                },
+                {
+                    "state": "open",
+                    "finding": {
+                        "id": "f-nested",
+                        "severity": "P2",
+                        "title": "Nested title",
+                        "body": "Nested body detail",
+                        "path": "scripts/factorylib/delivery.py",
+                        "line": 803,
+                    },
+                },
+                {"id": "f-closed", "state": "resolved", "title": "Ignored"},
+            ]
+        }
+        items = open_review_findings(state)
+        self.assertEqual(len(items), 2)
+        self.assertIn("[P1] (f-flat) scripts/factorylib/forge.py:158 Flat title: Flat body detail", items[0])
+        self.assertIn("[P2] (f-nested) scripts/factorylib/delivery.py:803 Nested title: Nested body detail", items[1])
+
+    def rejects_non_callable_ancestry_verifier_and_bounds_forge_deadline(self):
+        head = "a" * 40
+        base = "b" * 40
+        with self.assertRaises(ValueError):
+            completed_review_details(
+                object(), [], head, 42, "main", base, is_trusted_ancestor="not-callable",
+            )
+
+        class DummyForge(Forge):
+            def __init__(self):
+                super().__init__(Path("."), "LesserLasagna/Crust", gh="gh", timeout=30)
+
+        forge = DummyForge()
+        bounded = forge.bounded(time.monotonic() + 2.0)
+        self.assertIsNot(bounded, forge)
+        self.assertTrue(0 < bounded._effective_timeout() <= 2.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

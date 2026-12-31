@@ -228,6 +228,8 @@ elif args[:2] == ['api','graphql']:
                     [{'isResolved':False}] if (root/'unresolved-thread').exists() else []},
                 'latestOpinionatedReviews':{'pageInfo':{'hasNextPage':False},'nodes':reviews}},
             'ref':{'name':'main','branchProtectionRule':classic_rule}}}}
+elif args[0] == 'api' and '/actions/workflows/droid-review.yml/runs?' in args[1]:
+    value = {'total_count':0,'workflow_runs':state.get('workflow_runs', [])}
 elif args[0] == 'api' and '/jobs?' in args[1]:
     value = {'jobs':[{'status':'completed','conclusion':'success','steps':[
         {'name':name,'status':'completed','conclusion':

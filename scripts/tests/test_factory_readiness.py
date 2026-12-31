@@ -1260,10 +1260,16 @@ trap _test_inject_startup_sigterm DEBUG
                 "status": "completed", "conclusion": "success", "event": "pull_request",
                 "head_sha": head, "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
                 "pull_requests": [{"number":40, "base":{"ref":"main","sha":base_sha}}]},
-            "repos/LesserLasagna/Crust/actions/runs/7/jobs?per_page=100": {
+            "repos/LesserLasagna/Crust/actions/runs/7/attempts/1/jobs?per_page=100": {
                 "jobs": [{"status":"completed", "conclusion":"success", "steps":[
                     {"name":name, "status":"completed", "conclusion":"success"} for name in (
                         "Run Droid Auto Review", "Verify the pinned review environment")]}]},
+            f"repos/LesserLasagna/Crust/actions/workflows/droid-review.yml/runs?head_sha={head}&event=pull_request&per_page=100": {
+                "total_count": 1, "workflow_runs": [{
+                    "id": 7, "status": "completed", "conclusion": "success", "event": "pull_request",
+                    "head_sha": head, "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
+                    "pull_requests": [{"number": 40, "base": {"ref": "main", "sha": base_sha}}],
+                }]},
             "repos/LesserLasagna/Crust/actions/secrets": {
                 "secrets": [{"name": "FACTORY_API_KEY"}]},
         }
@@ -1335,7 +1341,7 @@ trap _test_inject_startup_sigterm DEBUG
                  (self.tree / ".github/workflows/droid-review.yml").read_text().replace(
                      "opened, edited,", "opened,").encode()).decode()}, "workflow-triggers"),
             ("repos/LesserLasagna/Crust/actions/runs/7", {"status": "in_progress"}, "review-evidence"),
-            ("repos/LesserLasagna/Crust/actions/runs/7/jobs?per_page=100",
+            ("repos/LesserLasagna/Crust/actions/runs/7/attempts/1/jobs?per_page=100",
              {"jobs":[{"status":"completed","conclusion":"success","steps":[]}]}, "review-evidence"),
             ("repos/LesserLasagna/Crust/actions/runs/7",
              {**baseline["repos/LesserLasagna/Crust/actions/runs/7"], "head_sha": "b" * 40}, "review-evidence"),
@@ -1722,6 +1728,9 @@ trap _test_inject_startup_sigterm DEBUG
              "baseRefName": "main", "baseRefOid": base_sha},
         ]
         stale_case["repos/LesserLasagna/Crust/issues/42/comments?per_page=100"] = []
+        stale_case[
+            f"repos/LesserLasagna/Crust/actions/workflows/droid-review.yml/runs?head_sha={failing_head}&event=pull_request&per_page=100"
+        ] = {"total_count": 0, "workflow_runs": []}
         stale_case[f"repos/LesserLasagna/Crust/contents/.github/workflows/droid-review.yml?ref={failing_head}"] = {
             "encoding": "base64",
             "content": base64.b64encode((self.tree / ".github/workflows/droid-review.yml").read_bytes()).decode(),
@@ -1758,9 +1767,12 @@ trap _test_inject_startup_sigterm DEBUG
             "head_sha": current_head, "path": ".github/workflows/droid-review.yml", "run_attempt": 1,
             "pull_requests": [{"number": 43, "base": {"ref": "main", "sha": base_sha}}],
         }
-        upgrade_case["repos/LesserLasagna/Crust/actions/runs/8/jobs?per_page=100"] = (
-            baseline["repos/LesserLasagna/Crust/actions/runs/7/jobs?per_page=100"]
+        upgrade_case["repos/LesserLasagna/Crust/actions/runs/8/attempts/1/jobs?per_page=100"] = (
+            baseline["repos/LesserLasagna/Crust/actions/runs/7/attempts/1/jobs?per_page=100"]
         )
+        upgrade_case[
+            f"repos/LesserLasagna/Crust/actions/workflows/droid-review.yml/runs?head_sha={current_head}&event=pull_request&per_page=100"
+        ] = {"total_count": 0, "workflow_runs": []}
         response_path.write_text(json.dumps(upgrade_case))
         result = self.readiness("--online")
         checks = self.assert_ready(result)
