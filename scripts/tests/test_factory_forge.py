@@ -1,5 +1,6 @@
 """Unit tests for factorylib.forge review-evidence verification and bounded timeouts."""
 
+import json
 from pathlib import Path
 import sys
 import time
@@ -13,6 +14,7 @@ from factorylib.forge import (
     ReviewEvidencePending,
     completed_review_details,
     open_review_findings,
+    review_finding_states,
 )
 
 
@@ -275,12 +277,17 @@ class FactoryForgeTests(unittest.TestCase):
                 [older_clean_comment], head, 42, "main", base, require_resolved=False,
             )
 
-        # 4.  without an explicit trusted ancestry verifier fails closed.
+        # 4. Non-callable ancestry verifier fails closed; omitted verifier ignores stale-base receipt.
         with self.assertRaisesRegex(ValueError, "trusted ancestry verifier"):
             completed_review_details(
                 FakeForge(), [older_clean_comment], head, 42, "main", base,
-                require_resolved=False,
+                require_resolved=False, is_trusted_ancestor="not-callable",
             )
+        run_id, _, is_resolved = completed_review_details(
+            FakeForge(), [older_clean_comment], head, 42, "main", base,
+            require_resolved=False,
+        )
+        self.assertEqual((run_id, is_resolved), (820, True))
 
 
     def authenticates_incomplete_completions_and_preserves_session_precedence(self):
@@ -483,7 +490,7 @@ class FactoryForgeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
                     completed_review_details(
                         MismatchedReceiptForge(), [mismatched_comment], head, 42, "main", base,
-                        require_resolved=False, allow_stale_base=allow_stale,
+                        require_resolved=False,
                         is_trusted_ancestor=(lambda _a, _b: True) if allow_stale else None,
                     )
                 self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
@@ -549,6 +556,7 @@ class FactoryForgeTests(unittest.TestCase):
             return {
                 "user": {"login": "github-actions[bot]"},
                 "body": (
+                    "<!-- droid-review-summary:v1 -->\n"
                     f"<!-- droid-review-completed:v1 head={head} run={run_id} attempt={attempt} -->\n"
                     f'<!-- droid-review-state:v1 {{"head":"{head}","securityReviewedHead":"{head}","securityReviewedBase":"{base}","findings":[]}} -->\n'
                     "Security review: no findings.\n"
@@ -659,14 +667,133 @@ class FactoryForgeTests(unittest.TestCase):
                 object(), [], head, 42, "main", base, is_trusted_ancestor="not-callable",
             )
 
-        class DummyForge(Forge):
-            def __init__(self):
-                super().__init__(Path("."), "LesserLasagna/Crust", gh="gh", timeout=30)
+        forge = Forge("LesserLasagna/Crust", execute=lambda *_a, **_kw: (0, "{}"))
+        self.assertIsNone(forge._deadline)
+        with forge.bounded(time.monotonic() + 2.0):
+            self.assertTrue(0 < forge._effective_timeout() <= 2.0)
+        self.assertIsNone(forge._deadline)
+        with forge.bounded(time.monotonic() - 1.0):
+            with self.assertRaisesRegex(ValueError, "external wait budget exhausted"):
+                forge._effective_timeout()
 
-        forge = DummyForge()
-        bounded = forge.bounded(time.monotonic() + 2.0)
-        self.assertIsNot(bounded, forge)
-        self.assertTrue(0 < bounded._effective_timeout() <= 2.0)
+    def fails_closed_on_same_session_active_tie_and_rejects_duplicate_state_markers(self):
+        head = "a" * 40
+        base = "b" * 40
+
+        def make_run(rid):
+            return {
+                "id": rid,
+                "run_attempt": 1,
+                "status": "completed",
+                "conclusion": "success",
+                "event": "pull_request",
+                "head_sha": head,
+                "path": ".github/workflows/droid-review.yml",
+                "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+            }
+
+        class FakeForge:
+            def __init__(self, run):
+                self._run = run
+
+            def api(self, endpoint):
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": 1, "workflow_runs": [self._run]}
+                if "/attempts/" in endpoint and "/jobs?" in endpoint:
+                    return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
+                        {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
+                        {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
+                    ]}]}
+                if endpoint.startswith("actions/runs/"):
+                    return self._run
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            def file(self, _path, ref="main"):
+                return "same-workflow"
+
+        # F2a: Same-session active + completed marker with open finding fails closed under require_resolved=True.
+        open_state = json.dumps({
+            "head": head, "securityReviewedHead": head, "securityReviewedBase": base,
+            "findings": [{"id": "f-1", "state": "open", "sev": "P1"}],
+        })
+        tie_comment = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-active:v1 head={head} run=50 attempt=1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=50 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {open_state} -->\n"
+                "Security review: no findings.\n"
+            ),
+        }
+        with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+            completed_review_details(FakeForge(make_run(50)), [tie_comment], head, 42, "main", base)
+        self.assertNotIsInstance(ctx.exception, ReviewEvidencePending)
+
+        # F2b: Same-session active + skipped completed banner does not loop as Pending.
+        skipped_comment = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-active:v1 head={head} run=51 attempt=1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=51 attempt=1 -->\n"
+                "## Review skipped\n"
+            ),
+        }
+        with self.assertRaises(ReviewEvidenceMissing):
+            completed_review_details(FakeForge(make_run(51)), [skipped_comment], head, 42, "main", base)
+
+        # F3: Multiple droid-review-state:v1 markers fail closed instead of trusting the trailing marker.
+        clean_state = json.dumps({
+            "head": head, "securityReviewedHead": head, "securityReviewedBase": base,
+            "findings": [],
+        })
+        injected_comment = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=52 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {open_state} -->\n"
+                f"<!-- droid-review-state:v1 {clean_state} -->\n"
+                "Security review: no findings.\n"
+            ),
+        }
+        with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+            completed_review_details(FakeForge(make_run(52)), [injected_comment], head, 42, "main", base)
+        self.assertNotIsInstance(ctx.exception, ReviewEvidencePending)
+
+    def resolves_finding_states_with_dismissed_precedence(self):
+        state = {
+            "findings": [
+                {"id": "f-1", "state": "open"},
+                {"id": "f-1", "state": "dismissed"},
+                {"id": "f-1", "state": "resolved"},
+                {"state": "resolved", "finding": {"id": "f-2"}},
+                {"id": "f-3", "state": "open"},
+            ]
+        }
+        self.assertEqual(
+            review_finding_states(state),
+            {"f-1": "dismissed", "f-2": "resolved", "f-3": "open"},
+        )
+
+
+def load_tests(_loader, _tests, _pattern):
+    return unittest.TestSuite(
+        FactoryForgeTests(name)
+        for name in (
+            "rejects_blockquote_skip_banner_with_previous_review_history",
+            "parses_top_level_active_markers_and_enforces_session_precedence",
+            "enforces_newer_invalid_review_precedence_reruns_and_explicit_ancestry_verifier",
+            "authenticates_incomplete_completions_and_preserves_session_precedence",
+            "verifies_unpublished_runs_mismatched_base_receipts_and_mid_check_reruns",
+            "treats_unobserved_newer_successful_run_as_pending_and_keeps_older_ignored",
+            "extracts_flat_and_nested_open_review_findings",
+            "rejects_non_callable_ancestry_verifier_and_bounds_forge_deadline",
+            "fails_closed_on_same_session_active_tie_and_rejects_duplicate_state_markers",
+            "resolves_finding_states_with_dismissed_precedence",
+        )
+    )
 
 
 if __name__ == "__main__":

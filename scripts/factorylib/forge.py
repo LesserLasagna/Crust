@@ -302,6 +302,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
     best_failed = None
     best_completed = None
     observed_completed_sessions = set()
+    unobserved_success_sessions = set()
     workflow_match_cache = {}
     for comment in comments:
         if comment.get("user", {}).get("login") not in TRUSTED_REVIEW_BOT_REST_LOGINS:
@@ -338,10 +339,9 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 if best_pending is None or session_key > best_pending:
                     best_pending = session_key
             elif status == "completed" and conclusion == "success":
-                # Run finished between comment read and run lookup; treat as pending so callers
-                # never take a missing-evidence fallback and pollers refresh the completed summary.
-                if best_pending is None or session_key > best_pending:
-                    best_pending = session_key
+                # Run finished between comment read and run lookup; defer until completed
+                # markers are scanned so an observed failed/skipped completion is not masked.
+                unobserved_success_sessions.add(session_key)
             else:
                 # Failed, cancelled, or otherwise terminal non-success run must fail closed.
                 saw_current_head_review = True
@@ -368,9 +368,9 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             continue
         state_markers = _standalone_markers(top_level, r"droid-review-state:v1 (\{.*?\})")
         value = None
-        if state_markers:
+        if len(state_markers) == 1:
             try:
-                parsed_state = json.loads(state_markers[-1][1])
+                parsed_state = json.loads(state_markers[0][1])
             except ValueError:
                 parsed_state = None
             if isinstance(parsed_state, dict):
@@ -520,17 +520,19 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             if best_pending is None or listed_key > best_pending:
                 best_pending = listed_key
         elif listed_status == "completed" and listed_conclusion == "success":
-            if listed_key not in observed_completed_sessions:
-                if best_pending is None or listed_key > best_pending:
-                    best_pending = listed_key
+            unobserved_success_sessions.add(listed_key)
         elif (listed_status == "completed"
                 and listed_conclusion not in ("success", "skipped", "neutral")):
             saw_current_head_review = True
             if best_failed is None or listed_key > best_failed:
                 best_failed = listed_key
+    for session_key in unobserved_success_sessions:
+        if session_key not in observed_completed_sessions:
+            if best_pending is None or session_key > best_pending:
+                best_pending = session_key
     if (best_pending is not None
             and (best_completed is None or best_pending > best_completed[:2])
-            and (best_failed is None or best_pending >= best_failed)):
+            and (best_failed is None or best_pending > best_failed)):
         raise ReviewEvidencePending("current-head code/security review run is still in progress")
     if best_failed is not None and (best_completed is None or best_failed >= best_completed[:2]):
         raise ValueError("current-head code/security review failed verification")
