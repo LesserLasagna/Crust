@@ -567,6 +567,12 @@ class Controller:
             current = "implement"
         if current == "implement":
             self.intake()
+            from .delivery import Delivery
+            Delivery(self, issue).ensure_no_blocking_pr_review_state(
+                expected_head=self.state["head"],
+                promote_pending_draft=True,
+                refresh_kind="active_change",
+            )
             self.adopt(self.worker(issue, "implement"))
             self.commit(f"feat(factory): implement issue-{self.issue_number}")
             self.quality().gate()
@@ -579,6 +585,7 @@ class Controller:
             from .delivery import Delivery
             delivery = Delivery(self, issue)
             while True:
+                evaluated_head = self.state["head"]
                 try:
                     self.quality().score(issue)
                     break
@@ -588,15 +595,24 @@ class Controller:
                         initial_prs[0]["number"]
                         if initial_prs and initial_prs[0].get("state") == "OPEN" else None
                     )
-                    delivery.ensure_no_blocking_pr_review_state(existing=initial_prs)
+                    verified_bot_ids = delivery.ensure_no_blocking_pr_review_state(
+                        existing=initial_prs,
+                        promote_pending_draft=True,
+                        refresh_kind="active_change",
+                    )
+                    if self.state["head"] != evaluated_head:
+                        continue
+                    pushed = self.head_needs_push()
                     previous_attempts = self.state["attempts"]["revision"]
                     previous_reason = self.state.get("reason")
                     self.consume_revision_attempt()
                     try:
-                        self.push_checkpoint()
+                        if pushed:
+                            self.push_checkpoint()
                         self.publish()
                         delivery.ensure_no_blocking_pr_review_state(
                             expected_head=self.state["head"],
+                            pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
                             expected_pr_number=original_pr_number,
                         )
                     except (Cancelled, BudgetExhausted):
@@ -614,6 +630,12 @@ class Controller:
         from .delivery import Delivery
         Delivery(self, issue).run()
         self.completed = True
+
+    def head_needs_push(self, branch=None):
+        """Return True when the owned remote ref is missing or differs from self.state['head']."""
+        target = branch or self.state["branch"]
+        remote = self.git("ls-remote", "--heads", "origin", f"refs/heads/{target}").split()
+        return len(remote) != 2 or remote[0] != self.state["head"]
 
     def consume_revision_attempt(self, *, reason=None):
         if self.state["attempts"]["revision"] >= self.policy["revision_attempts"]:
@@ -661,6 +683,7 @@ class Controller:
         nonterminal_error = "handoff revision must keep work-item status nonterminal"
         revised = False
         while True:
+            evaluated_head = self.state["head"]
             try:
                 self.quality().score(issue)
                 if revised:
@@ -673,12 +696,19 @@ class Controller:
                     initial_prs[0]["number"]
                     if initial_prs and initial_prs[0].get("state") == "OPEN" else None
                 )
-                delivery.ensure_no_blocking_pr_review_state(existing=initial_prs)
+                verified_bot_ids = delivery.ensure_no_blocking_pr_review_state(
+                    existing=initial_prs,
+                    promote_pending_draft=True,
+                    refresh_kind="partial_handoff",
+                )
+                if self.state["head"] != evaluated_head:
+                    continue
                 change_dir = self.checkout / "openspec/changes" / self.state["slug"]
                 had_change = change_dir.exists()
                 if had_change:
                     delivery.verify_work_item_status(allowed=STAGES, error=nonterminal_error)
                     self.run_intake()
+                pushed = self.head_needs_push()
                 previous_attempts = self.state["attempts"]["revision"]
                 previous_reason = self.state.get("reason")
                 self.consume_revision_attempt(reason="Independent scorers require a bounded revision")
@@ -687,6 +717,7 @@ class Controller:
                     self.publish(checkpoint_stage="score")
                     delivery.ensure_no_blocking_pr_review_state(
                         expected_head=self.state["head"],
+                        pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
                         expected_pr_number=original_pr_number,
                     )
                 except (Cancelled, BudgetExhausted):

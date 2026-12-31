@@ -40,6 +40,13 @@ def summary_comment(run_id, findings, *, head=HEAD_A, base=BASE_B, attempt=1,
                      f"<!-- droid-review-state:v1 {state} -->\n{security_line}\n")}
 
 
+def active_comment(run_id, *, head=HEAD_A, attempt=1, author="github-actions[bot]"):
+    return {"user": {"login": author},
+            "body": (f"<!-- droid-review-summary:v1 -->\n"
+                     f"<!-- droid-review-active:v1 head={head} run={run_id} attempt={attempt} -->\n"
+                     "Review in progress.\n")}
+
+
 def pr_view(number=42, *, head=HEAD_A, base=BASE_B, state="OPEN", is_draft=False, base_ref="main"):
     return {"number": number, "state": state, "isDraft": is_draft,
             "baseRefName": base_ref, "headRefOid": head, "baseRefOid": base}
@@ -119,9 +126,10 @@ class StubController:
     repository = "LesserLasagna/Crust"
     issue_number = 42
 
-    def __init__(self, forge, *, head=HEAD_A, branch="feat/issue-42-demo",
+    def __init__(self, forge, *, head=HEAD_A, base=BASE_B, branch="feat/issue-42-demo",
                  wait_seconds=5, revision_attempts=2):
         self.forge = forge
+        self.main_sha = base
         self.policy = {"external_wait_seconds": wait_seconds, "revision_attempts": revision_attempts}
         self.budget = StubBudget()
         self.state = {"branch": branch, "work_item": "WI-042", "slug": "demo", "head": head,
@@ -133,10 +141,18 @@ class StubController:
         self.state["attempts"]["revision"] += 1
         self.state["reason"] = reason
 
-    def git(self, *args):
+    def git(self, *args, **kwargs):
+        del kwargs
         if args[:2] == ("ls-remote", "--heads"):
             return f"{self.state['head']}\trefs/heads/{self.state['branch']}"
-        return BASE_B if args == ("rev-parse", "origin/main") else ""
+        if args[:2] == ("ls-remote", "origin"):
+            return f"{self.main_sha}\trefs/heads/main"
+        return self.main_sha if args == ("rev-parse", "origin/main") else ""
+
+    def head_needs_push(self, branch=None):
+        target = branch or self.state["branch"]
+        remote = self.git("ls-remote", "--heads", "origin", f"refs/heads/{target}").split()
+        return len(remote) != 2 or remote[0] != self.state["head"]
 
     def save(self):
         self.saves.append(dict(self.state))
@@ -155,7 +171,7 @@ class StubController:
 
 def make_delivery(forge, *, pr_number=42, head=HEAD_A, base=BASE_B, prs_fn=None,
                   view_fn=None, threads_fn=None, **ctrl_kwargs):
-    ctrl = StubController(forge, head=head, **ctrl_kwargs)
+    ctrl = StubController(forge, head=head, base=base, **ctrl_kwargs)
     delivery = Delivery(ctrl, {"number": pr_number, "title": "demo", "body": ""})
     delivery.prs = prs_fn or (lambda _b: [{"number": pr_number, "state": "OPEN", "isDraft": False}])
     delivery.view = view_fn or (lambda num: pr_view(num, head=head, base=base))
