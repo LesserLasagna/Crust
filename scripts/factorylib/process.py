@@ -1,5 +1,6 @@
 """Bounded external commands with owned process-group cleanup."""
 
+import contextlib
 import os
 import select
 import signal
@@ -47,17 +48,26 @@ def install_termination_handlers():
     signal.signal(signal.SIGHUP, _terminate_process)
 
 
-def run(argv, cwd=None, env=None, timeout=60, budget=None, pass_fds=()):
+def run(argv, cwd=None, env=None, timeout=60, budget=None, pass_fds=(), *, separate_stderr=False):
     if budget:
         timeout = budget.remaining(timeout)
     # A helper already running inside an owned group keeps its children there,
     # so cancelling the outer owner also reaches them.
     nested = os.environ.get(OWNED) == "1"
     env = {**(os.environ if env is None else env), OWNED: "1"}
-    with tempfile.TemporaryFile() as output:
-        child = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                 stdout=output, stderr=subprocess.STDOUT,
-                                 start_new_session=not nested, pass_fds=pass_fds)
+    with contextlib.ExitStack() as stack:
+        output = stack.enter_context(tempfile.TemporaryFile())
+        err_output = stack.enter_context(tempfile.TemporaryFile()) if separate_stderr else None
+        child = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=err_output if err_output is not None else subprocess.STDOUT,
+            start_new_session=not nested,
+            pass_fds=pass_fds,
+        )
         deadline = time.monotonic() + timeout
         pidfd = None
         try:
@@ -72,7 +82,9 @@ def run(argv, cwd=None, env=None, timeout=60, budget=None, pass_fds=()):
                 status = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
                 if status:
                     break
-                if os.fstat(output.fileno()).st_size > LIMIT:
+                if os.fstat(output.fileno()).st_size > LIMIT or (
+                    err_output is not None and os.fstat(err_output.fileno()).st_size > LIMIT
+                ):
                     raise ValueError("command output exceeds 1 MiB")
                 if time.monotonic() >= deadline:
                     raise subprocess.TimeoutExpired(argv, timeout)
@@ -99,6 +111,8 @@ def run(argv, cwd=None, env=None, timeout=60, budget=None, pass_fds=()):
         code = child.returncode
         if budget:
             budget.remaining(timeout)
+        if err_output is not None and os.fstat(err_output.fileno()).st_size > LIMIT:
+            raise ValueError("command output exceeds 1 MiB")
         output.seek(0)
         body = output.read(LIMIT + 1)
         if len(body) > LIMIT:

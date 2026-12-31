@@ -141,8 +141,9 @@ impl PaintApp {
     }
 
     pub(super) fn ui_viewport(&mut self, ui: &mut egui::Ui) {
+        let palette = theme::active_palette(ui.ctx());
         egui::CentralPanel::default()
-            .frame(theme::viewport_panel_frame())
+            .frame(palette.viewport_panel_frame())
             .show(ui, |ui| {
                 let viewport_rect = ui.max_rect();
                 let bg_response = ui.interact(
@@ -151,7 +152,7 @@ impl PaintApp {
                     egui::Sense::click(),
                 );
                 let mut canvas_rect = None;
-                egui::ScrollArea::both().show(ui, |ui| {
+                let scroll_out = egui::ScrollArea::both().show(ui, |ui| {
                     #[expect(
                         clippy::cast_precision_loss,
                         reason = "canvas dimensions are <= 16_384 and fit exactly in f32"
@@ -204,44 +205,106 @@ impl PaintApp {
                     ui.painter().rect_stroke(
                         rect,
                         0.0,
-                        theme::hairline_stroke(),
+                        palette.hairline_stroke(),
                         egui::StrokeKind::Outside,
                     );
 
                     self.paint_selection_outline(&painter, rect);
                     self.paint_history_flash(&painter, rect);
-                    selection_handles::draw_and_handle_selection_handles(ui, rect, &mut self.state);
+                    // Register canvas resize handles inside ScrollArea; selection handles are
+                    // registered and painted after ScrollArea so visible grips beat both canvas
+                    // resize handles and overlapping floating scrollbars.
                     resize_handles::draw_and_handle_resize_handles(ui, rect, &mut self.state);
                     if self.texture_error.is_none() {
                         self.handle_viewport_pointer(&response, rect);
                     }
                 });
+                let handle_clip = ui.clip_rect().intersect(
+                    scroll_out
+                        .inner_rect
+                        .expand(selection_handles::HANDLE_SIZE * 0.5),
+                );
+                let selection_handle_visuals = canvas_rect.map_or_else(Vec::new, |rect| {
+                    selection_handles::handle_selection_handles(
+                        ui,
+                        rect,
+                        handle_clip,
+                        &mut self.state,
+                    )
+                });
+                paint_viewport_overlays(
+                    ui,
+                    viewport_rect,
+                    handle_clip,
+                    canvas_rect,
+                    &selection_handle_visuals,
+                    palette,
+                );
                 self.commit_floating_on_surrounding_click(&bg_response, canvas_rect);
                 if self.texture.is_none()
                     && let Some(err) = &self.texture_error
                 {
-                    let wrap_width = (viewport_rect.width() - 24.0).max(1.0);
-                    let galley = ui.painter().layout(
-                        err.clone(),
-                        egui::FontId::proportional(14.0),
-                        theme::STATUS_ERROR,
-                        wrap_width,
-                    );
-                    let pos = egui::pos2(
-                        galley.size().x.mul_add(-0.5, viewport_rect.center().x),
-                        galley.size().y.mul_add(-0.5, viewport_rect.center().y),
-                    );
-                    let bg_rect = egui::Rect::from_min_size(pos, galley.size()).expand(8.0);
-                    let vp_painter = ui.painter_at(viewport_rect);
-                    vp_painter.rect_filled(bg_rect, theme::RADIUS_FRAME, theme::PANEL);
-                    vp_painter.rect_stroke(
-                        bg_rect,
-                        theme::RADIUS_FRAME,
-                        theme::hairline_stroke(),
-                        egui::StrokeKind::Outside,
-                    );
-                    vp_painter.galley(pos, galley, theme::STATUS_ERROR);
+                    paint_texture_error(ui, viewport_rect, palette, err);
                 }
             });
     }
+}
+
+fn paint_viewport_overlays(
+    ui: &egui::Ui,
+    viewport_rect: egui::Rect,
+    handle_clip: egui::Rect,
+    canvas_rect: Option<egui::Rect>,
+    selection_handles: &[selection_handles::SelectionHandlePaint],
+    palette: theme::ThemePalette,
+) {
+    if palette.use_corner_brackets
+        && let Some(rect) = canvas_rect
+    {
+        // Paint after ScrollArea so its post-pass clip does not trim the 1px L-reticles
+        // on initial scroll, while bounding them to the viewport margin.
+        let bracket_painter = ui.painter().with_clip_rect(
+            ui.clip_rect()
+                .intersect(viewport_rect.expand(theme::HAIRLINE_WIDTH)),
+        );
+        theme::paint_corner_brackets(
+            &bracket_painter,
+            rect.expand(theme::HAIRLINE_WIDTH),
+            8.0,
+            palette.spark,
+        );
+    }
+    if !selection_handles.is_empty() {
+        let handle_painter = ui.painter().with_clip_rect(handle_clip);
+        selection_handles::paint_selection_handles(&handle_painter, selection_handles, palette);
+    }
+}
+
+fn paint_texture_error(
+    ui: &egui::Ui,
+    viewport_rect: egui::Rect,
+    palette: theme::ThemePalette,
+    err: &str,
+) {
+    let wrap_width = (viewport_rect.width() - 24.0).max(1.0);
+    let galley = ui.painter().layout(
+        err.to_owned(),
+        egui::FontId::proportional(14.0),
+        palette.status_error,
+        wrap_width,
+    );
+    let pos = egui::pos2(
+        galley.size().x.mul_add(-0.5, viewport_rect.center().x),
+        galley.size().y.mul_add(-0.5, viewport_rect.center().y),
+    );
+    let bg_rect = egui::Rect::from_min_size(pos, galley.size()).expand(8.0);
+    let vp_painter = ui.painter_at(viewport_rect);
+    vp_painter.rect_filled(bg_rect, palette.radius_frame, palette.panel);
+    vp_painter.rect_stroke(
+        bg_rect,
+        palette.radius_frame,
+        palette.hairline_stroke(),
+        egui::StrokeKind::Outside,
+    );
+    vp_painter.galley(pos, galley, palette.status_error);
 }

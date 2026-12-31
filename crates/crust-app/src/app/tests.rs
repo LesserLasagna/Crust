@@ -2,9 +2,9 @@ use crust_core::{Color, Point, Tool};
 use eframe::egui;
 
 use super::{OpenModalKind, PaintApp, from_color32, to_color32};
-use crate::state::{ActiveModal, PendingAction, PointerButton};
+use crate::state::{ActiveModal, ExitAction, PendingAction, PointerButton};
 
-fn key_press(key: egui::Key, ctrl: bool, shift: bool) -> egui::RawInput {
+pub(super) fn key_press(key: egui::Key, ctrl: bool, shift: bool) -> egui::RawInput {
     let modifiers = egui::Modifiers {
         ctrl,
         command: ctrl,
@@ -34,7 +34,7 @@ fn key_press(key: egui::Key, ctrl: bool, shift: bool) -> egui::RawInput {
     }
 }
 
-fn run_frame(ctx: &egui::Context, app: &mut PaintApp, input: egui::RawInput) {
+pub(super) fn run_frame(ctx: &egui::Context, app: &mut PaintApp, input: egui::RawInput) {
     let mut output = ctx.run_ui(input, |ui| app.render_ui(ui));
     output.textures_delta.clear();
 }
@@ -211,7 +211,7 @@ fn headless_render_frames_modals_and_shortcuts() {
     app.state
         .begin_stroke(Point::new(2, 2), PointerButton::Primary);
     app.state.end_stroke();
-    app.state.should_quit = true;
+    app.state.exit_action = ExitAction::Quit;
     run_frame(&ctx, &mut app, egui::RawInput::default());
     assert!(!app.state.texture_dirty);
 
@@ -313,7 +313,7 @@ fn headless_viewport_pointer_drag() {
     );
 }
 
-fn viewport_input(events: Vec<egui::Event>) -> egui::RawInput {
+pub(super) fn viewport_input(events: Vec<egui::Event>) -> egui::RawInput {
     egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::pos2(0.0, 0.0),
@@ -554,30 +554,36 @@ fn headless_render_active_selection_and_shortcuts() {
 
 #[test]
 fn headless_forge_theme_is_applied() {
+    let ds = crate::theme::ThemePalette::dawn_signalis();
     let ctx = egui::Context::default();
-    let mut app = PaintApp::new_with_ctx(&ctx);
-    assert!(app.theme_applied);
+    let mut app =
+        PaintApp::from_loaded_preferences(&ctx, crate::preferences::UserPreferences::default());
+    assert_eq!(
+        crate::theme::applied_theme(&ctx),
+        Some(crate::preferences::UiTheme::DawnSignalis)
+    );
     run_frame(&ctx, &mut app, egui::RawInput::default());
 
     let style = ctx.global_style();
     assert!(style.visuals.dark_mode);
-    assert_eq!(style.visuals.panel_fill, crate::theme::GROUND);
-    assert_eq!(style.visuals.window_fill, crate::theme::PANEL);
-    assert_eq!(style.visuals.extreme_bg_color, crate::theme::VIEWPORT);
-    assert_eq!(style.visuals.selection.bg_fill, crate::theme::ACCENT_CORAL);
+    assert_eq!(style.visuals.panel_fill, ds.ground);
+    assert_eq!(style.visuals.window_fill, ds.panel);
+    assert_eq!(style.visuals.extreme_bg_color, ds.viewport);
+    assert_eq!(style.visuals.selection.bg_fill, ds.accent_coral);
+    assert_eq!(style.visuals.window_corner_radius, egui::CornerRadius::ZERO);
     assert_eq!(style.visuals.window_shadow, egui::Shadow::NONE);
     assert_eq!(style.visuals.popup_shadow, egui::Shadow::NONE);
     assert!(style.animation_time.abs() < f32::EPSILON);
 
     let ctx_lazy = egui::Context::default();
     let mut lazy_app = PaintApp::new();
-    assert!(!lazy_app.theme_applied);
+    assert_eq!(crate::theme::applied_theme(&ctx_lazy), None);
     run_frame(&ctx_lazy, &mut lazy_app, egui::RawInput::default());
-    assert!(lazy_app.theme_applied);
     assert_eq!(
-        ctx_lazy.global_style().visuals.panel_fill,
-        crate::theme::GROUND
+        crate::theme::applied_theme(&ctx_lazy),
+        Some(crate::preferences::UiTheme::DawnSignalis)
     );
+    assert_eq!(ctx_lazy.global_style().visuals.panel_fill, ds.ground);
 }
 
 fn close_request_input() -> egui::RawInput {
@@ -601,8 +607,7 @@ fn run_frame_commands(
     output
         .viewport_output
         .get(&egui::ViewportId::ROOT)
-        .map(|v| v.commands.clone())
-        .unwrap_or_default()
+        .map_or_default(|v| v.commands.clone())
 }
 
 #[test]
@@ -611,7 +616,7 @@ fn headless_viewport_close_interception_and_confirm_unsaved() {
     let clean_ctx = egui::Context::default();
     let mut clean_app = PaintApp::new();
     let clean_cmds = run_frame_commands(&clean_ctx, &mut clean_app, close_request_input());
-    assert!(clean_app.state.should_quit);
+    assert_eq!(clean_app.state.exit_action, ExitAction::Quit);
     assert_eq!(clean_app.state.modal, ActiveModal::None);
     assert!(clean_cmds.contains(&egui::ViewportCommand::Close));
     assert!(!clean_cmds.contains(&egui::ViewportCommand::CancelClose));
@@ -627,7 +632,7 @@ fn headless_viewport_close_interception_and_confirm_unsaved() {
     let dirty_cmds = run_frame_commands(&ctx, &mut app, close_request_input());
     assert!(dirty_cmds.contains(&egui::ViewportCommand::CancelClose));
     assert!(!dirty_cmds.contains(&egui::ViewportCommand::Close));
-    assert!(!app.state.should_quit);
+    assert_eq!(app.state.exit_action, ExitAction::None);
     assert_eq!(
         app.state.modal,
         ActiveModal::ConfirmUnsaved {
@@ -640,7 +645,7 @@ fn headless_viewport_close_interception_and_confirm_unsaved() {
     run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
     assert_eq!(app.state.modal, ActiveModal::None);
     assert_eq!(app.last_modal_kind, OpenModalKind::None);
-    assert!(!app.state.should_quit);
+    assert_eq!(app.state.exit_action, ExitAction::None);
 
     // Ctrl+N on dirty untitled canvas -> ConfirmUnsaved -> Enter -> SaveAsPath tracks variant
     run_frame(&ctx, &mut app, key_press(egui::Key::N, true, false));
@@ -655,50 +660,6 @@ fn headless_viewport_close_interception_and_confirm_unsaved() {
     assert_eq!(app.state.pending_after_save, Some(PendingAction::NewCanvas));
     run_frame(&ctx, &mut app, egui::RawInput::default());
     assert_eq!(app.last_modal_kind, OpenModalKind::SaveAsPath);
-}
-
-fn grid_line_count(ctx: &egui::Context, app: &mut PaintApp) -> usize {
-    let mut output = ctx.run_ui(viewport_input(Vec::new()), |ui| app.render_ui(ui));
-    output.textures_delta.clear();
-    output
-        .shapes
-        .iter()
-        .filter(|clipped| {
-            matches!(
-                &clipped.shape,
-                egui::Shape::LineSegment { stroke, .. } if stroke.color == crate::theme::PIXEL_GRID
-            )
-        })
-        .count()
-}
-
-#[test]
-fn headless_ctrl_g_toggles_the_grid_drawn_only_at_high_zoom() {
-    let ctx = egui::Context::default();
-    let mut app = PaintApp::new();
-    app.state.set_zoom(4.0);
-    assert_eq!(grid_line_count(&ctx, &mut app), 0);
-
-    run_frame(&ctx, &mut app, key_press(egui::Key::G, true, false));
-    assert!(app.state.show_pixel_grid);
-    assert_eq!(app.state.tool, Tool::Pencil);
-    let canvas_before = app.state.canvas.as_rgba().to_vec();
-    assert!(grid_line_count(&ctx, &mut app) > 0);
-    assert_eq!(app.state.canvas.as_rgba(), canvas_before.as_slice());
-    assert!(!app.state.canvas.is_dirty());
-
-    app.state.set_zoom(2.0);
-    assert_eq!(grid_line_count(&ctx, &mut app), 0);
-
-    app.state.open_resize_modal();
-    run_frame(&ctx, &mut app, key_press(egui::Key::G, true, false));
-    assert!(app.state.show_pixel_grid);
-    run_frame(&ctx, &mut app, key_press(egui::Key::Escape, false, false));
-
-    run_frame(&ctx, &mut app, key_press(egui::Key::G, true, false));
-    assert!(!app.state.show_pixel_grid);
-    app.state.set_zoom(16.0);
-    assert_eq!(grid_line_count(&ctx, &mut app), 0);
 }
 
 #[test]
@@ -764,8 +725,9 @@ fn walk_shapes(
             }
         }
         egui::Shape::Rect(rect) => {
-            if rect.fill == crate::theme::SURFACE_HOVER
-                && rect.stroke.color == crate::theme::ACCENT_LAVENDER
+            let ds = crate::theme::ThemePalette::dawn_signalis();
+            if rect.fill == ds.surface_hover
+                && rect.stroke.color == ds.accent_lavender
                 && rect.stroke.width > 0.0
             {
                 highlight_rects.push(rect.rect);
@@ -848,14 +810,18 @@ fn headless_menu_hover_and_open_header_highlight_painted() {
     // Popup opens cleanly on the following frame after toggle.
     let open_shapes = run_frame_shapes(&ctx, &mut app, viewport_input(Vec::new()));
     let (_, open_texts) = extract_highlights_and_texts(&open_shapes);
-    let new_item_pos = open_texts
-        .iter()
-        .find(|(label, _)| label == "New... (Ctrl+N)")
-        .expect("missing opened File dropdown item")
-        .1
-        .center();
+    let text_center = |needle: &str| {
+        open_texts
+            .iter()
+            .find(|(label, _)| label == needle)
+            .unwrap_or_else(|| panic!("missing opened File dropdown text {needle}"))
+            .1
+            .center()
+    };
+    let new_item_pos = text_center("New...");
+    assert!(text_center("Ctrl+N").x > new_item_pos.x);
 
-    // Moving pointer onto "New... (Ctrl+N)" keeps "File" header highlighted AND highlights the item.
+    // Moving pointer onto "New..." keeps "File" header highlighted AND highlights the item.
     let item_hover_shapes = run_frame_shapes(
         &ctx,
         &mut app,
@@ -1006,6 +972,7 @@ fn headless_check_updates_modal_renders_and_closes_cleanly() {
         UpdateCheckState::UpdateAvailable {
             current: "0.1.0".to_owned(),
             latest: "0.2.0".to_owned(),
+            tag_name: "v0.2.0".to_owned(),
             release_name: "Crust 0.2.0".to_owned(),
             release_url: crate::updates::RELEASES_URL.to_owned(),
             notes_excerpt: Some("- Added Help menu".to_owned()),
@@ -1480,5 +1447,7 @@ fn clicking_texture_error_notice_leaves_hidden_canvas_untouched() {
 
 #[path = "tests/chrome.rs"]
 mod chrome;
+mod chrome_round4;
 #[path = "tests/place.rs"]
 mod place;
+mod tool_options;

@@ -164,26 +164,11 @@ pub(crate) struct ActiveSelection {
     pub(crate) floating: Option<FloatingSelection>,
 }
 
-/// Deferred document action waiting on unsaved-changes confirmation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) enum PendingAction {
-    /// Open the New Canvas modal.
-    NewCanvas,
-    /// Open a PNG file via the path prompt (desktop) or browser file picker (`wasm32`).
-    OpenPath,
-    /// Open a drag-and-dropped PNG image buffer.
-    OpenDropped,
-    /// Close the application window.
-    #[cfg_attr(
-        all(target_arch = "wasm32", not(test)),
-        expect(dead_code, reason = "window quit is desktop-only")
-    )]
-    Quit,
-}
+pub(crate) use persistence::{ExitAction, PendingAction};
 
 #[expect(
     clippy::redundant_pub_crate,
@@ -191,9 +176,14 @@ pub(crate) enum PendingAction {
 )]
 pub(crate) use commands::{
     CANCEL_CHORD, COMMANDS, CONFIRM_CHORD, CommandEntry, DECREASE_BRUSH_CHORD, EXTRA_SHORTCUTS,
-    INCREASE_BRUSH_CHORD, OmniCommand, chord_command, global_chord_command, menu_text,
-    omni_bar_menu_text, tool_hotkey, tool_order,
+    INCREASE_BRUSH_CHORD, OmniCommand, chord_command, global_chord_command, menu_parts,
+    omni_bar_menu_parts, tool_hotkey, tool_order,
 };
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) use formatting::{brush_tip_code, dirty_status_word};
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
@@ -472,6 +462,10 @@ pub(crate) struct PaintAppState {
     pub(crate) modal: ActiveModal,
     /// Latest status of any explicit `Help -> Check for Updates...` request.
     pub(crate) update_check: UpdateCheckState,
+    /// Non-blocking update notification popup payload, if currently displayed.
+    pub(crate) update_popup: Option<updates::UpdateNotification>,
+    /// Release version dismissed for the current session only (not persisted).
+    dismissed_update_version: Option<String>,
     /// Deferred action waiting for an untitled `Save As` completion.
     pub(crate) pending_after_save: Option<PendingAction>,
     /// Deferred drag-and-dropped PNG `(name, bytes)` awaiting confirmation.
@@ -508,8 +502,12 @@ pub(crate) struct PaintAppState {
     max_texture_side: Option<u32>,
     /// Whether the GPU canvas texture needs re-upload.
     pub(crate) texture_dirty: bool,
-    /// Set to `true` when the user triggers Quit.
-    pub(crate) should_quit: bool,
+    /// Pending window exit or update relaunch action.
+    pub(crate) exit_action: ExitAction,
+    /// Executable path to relaunch when [`PendingAction::RestartForUpdate`] executes.
+    pub(crate) pending_update_exe: Option<std::path::PathBuf>,
+    /// Set to `true` when `wasm32` should reload the browser page for a web update.
+    pub(crate) should_reload_web: bool,
     /// Whether `Shift` is held, constraining `Line`, `Rect`, and `Ellipse` drags.
     pub(crate) constrain_shapes: bool,
     /// Open Text tool entry awaiting commit or cancel, if any.
@@ -572,6 +570,8 @@ impl PaintAppState {
             cursor_pos: None,
             modal: ActiveModal::None,
             update_check: UpdateCheckState::Idle,
+            update_popup: None,
+            dismissed_update_version: None,
             pending_after_save: None,
             pending_dropped_file: None,
             pending_web_intent: None,
@@ -590,7 +590,9 @@ impl PaintAppState {
             system_clipboard: Box::new(NoopClipboard),
             max_texture_side: None,
             texture_dirty: true,
-            should_quit: false,
+            exit_action: ExitAction::None,
+            pending_update_exe: None,
+            should_reload_web: false,
             constrain_shapes: false,
             text_entry: None,
             next_text_entry_id: 1,
@@ -619,6 +621,16 @@ impl PaintAppState {
         telemetry::record(Event::Tool, true, std::time::Duration::ZERO);
     }
 
+    /// Returns the active freehand brush tip shape.
+    pub(crate) const fn brush_tip(&self) -> crust_core::BrushTip {
+        self.style.tip
+    }
+
+    /// Sets the active freehand brush tip shape without altering stored `size`.
+    pub(crate) const fn set_brush_tip(&mut self, tip: crust_core::BrushTip) {
+        self.style.tip = tip;
+    }
+
     /// Sets brush/stroke diameter clamped to `[MIN_BRUSH_SIZE, MAX_BRUSH_SIZE]`.
     pub(crate) fn set_brush_size(&mut self, size: u16) {
         self.style.size = size.clamp(MIN_BRUSH_SIZE, MAX_BRUSH_SIZE);
@@ -639,47 +651,15 @@ impl PaintAppState {
         self.style.filled = filled;
     }
 
-    /// Sets the primary (foreground) color, refreshing any open text preview if it changed.
-    pub(crate) const fn set_primary_color(&mut self, color: Color) {
-        self.primary_color = color;
-        if let Some(entry) = &mut self.text_entry {
-            let entry_changed = entry.color.r != color.r
-                || entry.color.g != color.g
-                || entry.color.b != color.b
-                || entry.color.a != color.a;
-            if entry_changed {
-                entry.color = color;
-                self.texture_dirty = true;
-            }
-        }
-    }
-
-    /// Sets the secondary (background / eraser) color.
-    pub(crate) const fn set_secondary_color(&mut self, color: Color) {
-        self.secondary_color = color;
-    }
-
-    /// Swaps primary and secondary colors, refreshing any open text preview if primary changed.
-    pub(crate) const fn swap_colors(&mut self) {
-        let changed = self.primary_color.r != self.secondary_color.r
-            || self.primary_color.g != self.secondary_color.g
-            || self.primary_color.b != self.secondary_color.b
-            || self.primary_color.a != self.secondary_color.a;
-        std::mem::swap(&mut self.primary_color, &mut self.secondary_color);
-        if changed && let Some(entry) = &mut self.text_entry {
-            entry.color = self.primary_color;
-            self.texture_dirty = true;
-        }
-    }
-
     /// Sets the viewport zoom, resetting non-finite values to `DEFAULT_ZOOM`
     /// and clamping finite values to `[MIN_ZOOM, MAX_ZOOM]`.
-    pub(crate) const fn set_zoom(&mut self, zoom: f32) {
+    pub(crate) fn set_zoom(&mut self, zoom: f32) {
         if zoom.is_finite() {
             self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         } else {
             self.zoom = DEFAULT_ZOOM;
         }
+        self.refresh_pixel_grid_notice();
     }
 
     /// Steps zoom in to the next preset in [`ZOOM_PRESETS`].
@@ -704,8 +684,8 @@ impl PaintAppState {
     }
 
     /// Resets zoom to `100%` ([`DEFAULT_ZOOM`]).
-    pub(crate) const fn reset_zoom(&mut self) {
-        self.zoom = DEFAULT_ZOOM;
+    pub(crate) fn reset_zoom(&mut self) {
+        self.set_zoom(DEFAULT_ZOOM);
     }
 
     /// Maps a viewport-local logical offset `(rel_x, rel_y)` into canvas coordinates.
@@ -746,15 +726,15 @@ impl PaintAppState {
                 let reaches = stroke_reaches_canvas(&self.canvas, self.style, point, point);
                 if reaches {
                     self.history.push_labeled(&self.canvas, label);
+                    self.canvas
+                        .draw_brush_stamp_styled(point, color, self.style);
+                    self.texture_dirty = true;
                 }
-                self.canvas
-                    .draw_brush_stamp(point, color, self.style.effective_size());
                 self.drag = Some(DragState::Stroke {
                     last_point: point,
                     color,
                     pending_label: (!reaches).then_some(label),
                 });
-                self.texture_dirty = true;
             }
             Tool::Fill => {
                 if self
@@ -973,13 +953,13 @@ impl PaintAppState {
             }) => {
                 if *last_point != point {
                     let from = std::mem::replace(last_point, point);
-                    if stroke_reaches_canvas(&self.canvas, self.style, from, point)
-                        && let Some(label) = pending_label.take()
-                    {
-                        self.history.push_labeled(&self.canvas, label);
+                    if stroke_reaches_canvas(&self.canvas, self.style, from, point) {
+                        if let Some(label) = pending_label.take() {
+                            self.history.push_labeled(&self.canvas, label);
+                        }
+                        self.canvas.draw_line(from, point, *color, self.style);
+                        self.texture_dirty = true;
                     }
-                    self.canvas.draw_line(from, point, *color, self.style);
-                    self.texture_dirty = true;
                 }
             }
             Some(DragState::Shape { current, .. } | DragState::SelectMarquee { current, .. })
@@ -1027,10 +1007,11 @@ impl PaintAppState {
             }) => {
                 let end = self.shape_end(tool, start, current);
                 self.history.push_labeled(&self.canvas, tool_label(tool));
+                let shape_style = StrokeStyle::new(self.style.size, self.style.filled);
                 match tool {
-                    Tool::Line => self.canvas.draw_line(start, end, color, self.style),
-                    Tool::Rect => self.canvas.draw_rect(start, end, color, self.style),
-                    Tool::Ellipse => self.canvas.draw_ellipse(start, end, color, self.style),
+                    Tool::Line => self.canvas.draw_line(start, end, color, shape_style),
+                    Tool::Rect => self.canvas.draw_rect(start, end, color, shape_style),
+                    Tool::Ellipse => self.canvas.draw_ellipse(start, end, color, shape_style),
                     Tool::Pencil
                     | Tool::Eraser
                     | Tool::Fill
@@ -1286,7 +1267,7 @@ impl PaintAppState {
                 start,
                 end,
                 color,
-                self.style,
+                StrokeStyle::new(self.style.size, self.style.filled),
             );
             &self.preview_buf
         } else if let Some(floating) = self.selection.as_ref().and_then(|s| s.floating.as_ref()) {
@@ -1392,32 +1373,6 @@ impl PaintAppState {
         self.modal = ActiveModal::None;
     }
 
-    /// Opens the `Help -> About Crust` modal dialog when no document modal is active.
-    pub(crate) fn open_about_modal(&mut self) {
-        if self.modal != ActiveModal::None
-            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
-        {
-            return;
-        }
-        self.drag = None;
-        self.modal = ActiveModal::About;
-    }
-
-    /// Opens the `Help -> Check for Updates...` modal dialog when no document modal is active.
-    pub(crate) fn open_check_updates_modal(&mut self) {
-        if self.modal != ActiveModal::None
-            && !matches!(self.modal, ActiveModal::About | ActiveModal::CheckUpdates)
-        {
-            return;
-        }
-        self.drag = None;
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.update_check = UpdateCheckState::WebManaged;
-        }
-        self.modal = ActiveModal::CheckUpdates;
-    }
-
     /// Dispatches a keyboard shortcut command.
     /// When a modal is open, only [`ShortcutCommand::CancelOrCloseModal`] is handled.
     pub(crate) fn handle_shortcut(&mut self, cmd: ShortcutCommand) {
@@ -1472,6 +1427,7 @@ impl PaintAppState {
 }
 
 mod clipboard;
+mod colors;
 mod commands;
 mod constrain;
 mod formatting;
@@ -1486,6 +1442,7 @@ mod tests;
 mod text;
 mod timeline;
 mod transforms;
+mod updates;
 mod web_clipboard;
 
 #[expect(

@@ -4,10 +4,22 @@ use crust_core::{ImageTransform, Tool};
 use eframe::egui::Key;
 
 use super::super::commands::{
-    COMMANDS, EXTRA_SHORTCUTS, OmniCommand, chord_command, global_chord_command, menu_text,
-    omni_bar_menu_text, tool_hotkey, tool_order,
+    COMMANDS, EXTRA_SHORTCUTS, OmniCommand, chord_command, global_chord_command, menu_parts,
+    omni_bar_menu_parts, tool_hotkey, tool_order,
 };
 use super::super::{ShortcutCommand, tool_label};
+
+fn format_menu_pair((label, hint): (&str, String)) -> String {
+    if hint.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label} ({hint})")
+    }
+}
+
+fn menu_text(command: OmniCommand) -> String {
+    format_menu_pair(menu_parts(command))
+}
 
 fn command_label(command: OmniCommand) -> &'static str {
     COMMANDS
@@ -143,7 +155,10 @@ fn menu_text_comes_from_the_table_with_the_first_shortcut_hint() {
     );
     // A command that is not in the table has no text rather than a wrong one.
     assert_eq!(shortcut(ShortcutCommand::OpenOmniBar), "");
-    assert_eq!(omni_bar_menu_text(), "Command Palette... (Ctrl+K)");
+    assert_eq!(
+        format_menu_pair(omni_bar_menu_parts()),
+        "Command Palette... (Ctrl+K)"
+    );
 }
 
 #[test]

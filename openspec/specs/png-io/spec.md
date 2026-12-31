@@ -12,12 +12,12 @@ Defines pure-Rust PNG encoding, decoding, dimension safety guards, pixel format 
 ## Requirements
 
 ### Requirement: Memory-First PNG Encoding
-`Canvas` SHALL encode its RGBA8 buffer into standard 8-bit RGBA PNG bytes via `to_png_bytes` and write files via `save_png` without altering `is_dirty()` or truncating an existing file on encode error.
+`Canvas` SHALL encode its RGBA8 buffer into standard 8-bit RGBA PNG bytes via `to_png_bytes` and write files via `save_png` without altering `is_dirty()` or truncating an existing file on encode error. Because every constructed `Canvas` enforces `MAX_PNG_DIMENSION` and `MAX_CANVAS_RGBA_BYTES`, PNG encode and decode dimension limits are symmetric and any constructed canvas round-trips back through `from_png_bytes`.
 
 #### Scenario: Encode and save PNG round-trip
-- GIVEN a canvas containing multi-color and transparent pixels
+- GIVEN a canvas containing multi-color and transparent pixels (including boundary dimensions such as `16384x1024`)
 - WHEN `to_png_bytes()` or `save_png(path)` succeeds
-- THEN decoding the produced PNG restores identical dimensions and RGBA bytes while `save_png` leaves `is_dirty()` unchanged
+- THEN decoding the produced PNG via `from_png_bytes` or `load_png` restores identical dimensions and RGBA bytes while `save_png` leaves `is_dirty()` unchanged
 
 #### Scenario: Save failure on invalid path surfaces IoError
 - GIVEN a non-existent parent directory path

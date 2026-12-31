@@ -230,7 +230,10 @@ mod tests {
             ]
         );
         assert_eq!(relative_links(md), vec![(5, "docs/qa.md".to_owned())]);
-        assert!(relative_links("```\n[a](b.md)\n```\n[c](d.md\n").is_empty());
+        assert_eq!(
+            relative_links("```\n[a](b.md)\n```\n[c](d.md\n"),
+            [] as [(usize, std::string::String); 0]
+        );
     }
 
     #[test]

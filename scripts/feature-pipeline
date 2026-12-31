@@ -1226,6 +1226,7 @@ cmd_audit_project() {
   # The API exposes only each workflow's name and enabled flag; the auto-add
   # filter and the Status values they set are checked by the runbook's test issue.
   local query rows
+  # shellcheck disable=SC2016 # GraphQL variables, not shell expansion
   query='query($owner: String!, $number: Int!) { user(login: $owner) { projectV2(number: $number) { workflows(first: 50) { nodes { name enabled } } } } }'
   if ! rows=$("$gh_bin" api graphql -f query="$query" -f owner="$owner" -F number="$number" \
     --jq '.data.user.projectV2.workflows.nodes[] | "\(.enabled)|\(.name)"'); then

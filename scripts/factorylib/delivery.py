@@ -10,9 +10,9 @@ import tempfile
 import uuid
 
 from .contract import STAGES
-from .forge import completed_review
+from .forge import Forge, completed_review
+from .pr_review import unaddressed_lean_review
 from .quality import RevisionNeeded, SECRETS, remove_owned_containers
-from .forge import Forge
 from .protection import (approval_requirements, classic_protection_selection,
                          main_classic_rules, required_checks, validated_connection)
 from .process import BudgetExhausted, Cancelled, run
@@ -406,9 +406,9 @@ class Delivery:
         if merge_state not in ("CLEAN", "HAS_HOOKS"):
             raise ValueError(f"PR is not mergeable under branch protection ({merge_state}); "
                              "cannot bypass protection")
-        comments = c.forge.api(f"issues/{pr['number']}/comments?per_page=100")
-        if len(comments) >= 100:
-            raise ValueError("review comment readback exceeds its bound")
+        comments = c.forge.fetch_issue_comments(pr["number"])
+        if unaddressed_lean_review(comments, head, base_oid):
+            raise ValueError("unaddressed Claude lean-review findings on current head; fix or answer before merging")
         try:
             run_id = completed_review(c.forge, comments, head, pr["number"], "main", base_oid)
         except ValueError:
@@ -565,6 +565,9 @@ class Delivery:
                 raise ValueError("PR target or state changed before merge; revalidate before resuming")
             if current.get("mergeStateStatus") not in ("CLEAN", "HAS_HOOKS"):
                 raise ValueError("PR mergeability changed before merge; revalidate before resuming")
+            final_comments = c.forge.fetch_issue_comments(pr["number"])
+            if unaddressed_lean_review(final_comments, c.state["head"], verified_base):
+                raise ValueError("unaddressed Claude lean-review findings on current head; fix or answer before merging")
             c.state.setdefault("verified", {})[kind] = {
                 "pr": pr["number"], "head": c.state["head"], "base": verified_base}
             c.save()

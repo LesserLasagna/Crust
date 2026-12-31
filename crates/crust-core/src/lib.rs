@@ -25,7 +25,7 @@ pub use text::{
     DEFAULT_FONT_SIZE, GLYPH_HEIGHT, GLYPH_WIDTH, MAX_FONT_SIZE, MAX_OUTLINE_WIDTH, MIN_FONT_SIZE,
     TextAlign, TextStyle, font_scale, normalize_font_size, text_extent, text_extent_styled,
 };
-pub use tools::{StrokeStyle, Tool};
+pub use tools::{BrushTip, StrokeStyle, Tool, brush_stamp_bounds, for_each_brush_stamp_pixel};
 pub use transforms::ImageTransform;
 
 /// Returns the crate name for smoke verification during bootstrap.

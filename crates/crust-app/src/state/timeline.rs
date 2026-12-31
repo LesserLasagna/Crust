@@ -50,11 +50,20 @@ impl PaintAppState {
         }
     }
 
+    /// Returns whether undo/redo change highlight flashes are enabled.
+    const fn history_flash_enabled(&self) -> bool {
+        self.preferences.history_transition_effects
+            && !self
+                .preferences
+                .effective_accessibility()
+                .strong_focus_and_reduced_flash
+    }
+
     /// Records the highlight for a history move that changed `bounds`.
     fn finish_history_move(&mut self, bounds: Option<(u32, u32, u32, u32)>) {
         self.texture_dirty = true;
         self.history_flash = bounds
-            .filter(|_| self.preferences.history_transition_effects)
+            .filter(|_| self.history_flash_enabled())
             .map(|bounds| HistoryFlash {
                 bounds,
                 revision: self.history.revision(),
@@ -71,7 +80,7 @@ impl PaintAppState {
         previous_size: (u32, u32),
         previous: Option<usize>,
     ) -> Option<(u32, u32, u32, u32)> {
-        if !self.preferences.history_transition_effects {
+        if !self.history_flash_enabled() {
             return None;
         }
         let size = (self.canvas.width(), self.canvas.height());
@@ -162,14 +171,13 @@ impl PaintAppState {
         };
         let size = (self.canvas.width(), self.canvas.height());
         let outgoing_after = self
-            .preferences
-            .history_transition_effects
+            .history_flash_enabled()
             .then(|| self.history.jump_outgoing_index(&self.canvas, target))
             .flatten();
         // Only clone the outgoing canvas when the jump can evict it; otherwise
         // diff against its retained post-trimming snapshot directly.
-        let before = (self.preferences.history_transition_effects && outgoing_after.is_none())
-            .then(|| self.canvas.clone());
+        let before =
+            (self.history_flash_enabled() && outgoing_after.is_none()).then(|| self.canvas.clone());
         let revision = self.history.revision();
         let reached = self.history.jump_to(&mut self.canvas, target);
         if self.history.revision() == revision {
@@ -221,10 +229,11 @@ impl PaintAppState {
     /// UI time `now`, starting the fade on the first call and dropping the
     /// highlight once it expired, history changed, or the effect was disabled.
     pub(crate) fn history_flash_at(&mut self, now: f64) -> Option<((u32, u32, u32, u32), f32)> {
+        let flash_enabled = self.history_flash_enabled();
         let flash = self.history_flash.as_mut()?;
         let elapsed = now - *flash.started.get_or_insert(now);
         if flash.revision != self.history.revision()
-            || !self.preferences.history_transition_effects
+            || !flash_enabled
             || !(0.0..HISTORY_FLASH_SECONDS).contains(&elapsed)
         {
             self.history_flash = None;

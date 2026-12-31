@@ -115,7 +115,7 @@ fn omni_matches_filters_case_insensitively_and_ranks_contiguous_matches_first() 
     assert_eq!(tool.len(), 9);
     assert_eq!(labels("tool: pen"), ["Pencil"]);
     assert_eq!(labels("image inv"), ["Invert Colors"]);
-    assert!(labels("zzzz").is_empty());
+    assert_eq!(labels("zzzz"), [] as [&str; 0]);
 }
 
 #[test]
@@ -291,7 +291,7 @@ fn place_image_command_is_indexed_and_opens_flow_without_confirm_unsaved() {
         .find(|e| e.command == OmniCommand::PlaceImage)
         .expect("PlaceImage must be in COMMANDS");
     assert_eq!(entry.title(), "File: Import / Place Image...");
-    assert_eq!(entry.menu_text(), "Import / Place Image...");
+    assert_eq!(entry.menu, "Import / Place Image...");
 
     let mut state = small_state(8, 8);
     assert!(state.canvas.set_pixel(1, 1, Color::RED));

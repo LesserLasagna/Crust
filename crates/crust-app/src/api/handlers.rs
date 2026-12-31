@@ -201,6 +201,7 @@ pub(super) fn state_to_json(state: &PaintAppState) -> Value {
         "primary_color": format_rgba_hex(state.primary_color),
         "secondary_color": format_rgba_hex(state.secondary_color),
         "active_tool": tool_name(state.tool),
+        "brush_tip": state.brush_tip().as_str(),
         "undo_depth": state.history.undo_len(),
         "redo_depth": state.history.redo_len(),
         "can_undo": state.history.can_undo(),
@@ -236,6 +237,7 @@ pub(super) fn update_check_to_response(outcome: UpdateCheckState) -> HttpRespons
             release_name,
             release_url,
             notes_excerpt,
+            ..
         } => {
             let mut obj = json!({
                 "current_version": current,
@@ -346,8 +348,9 @@ fn exec_draw_command(state: &mut PaintAppState, cmd: ApiCommand) -> Result<HttpR
             tool,
             color,
             size,
+            tip,
             points,
-        } => Ok(exec_draw_stroke(state, tool, color, size, &points)),
+        } => Ok(exec_draw_stroke(state, tool, color, size, tip, &points)),
         ApiCommand::DrawShape {
             kind,
             from,
@@ -685,6 +688,7 @@ fn exec_draw_stroke(
     tool: StrokeKind,
     color: Option<Color>,
     size: u16,
+    tip: crust_core::BrushTip,
     points: &[Point],
 ) -> HttpResponse {
     let target_tool = match tool {
@@ -693,11 +697,12 @@ fn exec_draw_stroke(
     };
     state.set_tool(target_tool);
     state.set_brush_size(size);
+    state.set_brush_tip(tip);
     let draw_color = color.unwrap_or(match tool {
         StrokeKind::Pencil => state.primary_color,
         StrokeKind::Eraser => state.secondary_color,
     });
-    let style = StrokeStyle::new(size, false);
+    let style = StrokeStyle::new(size, false).with_tip(tip);
     // Like a pointer stroke, one that cannot touch the canvas records no history.
     let reaches = points.first().is_some_and(|&first| {
         std::iter::once(first)
@@ -713,7 +718,7 @@ fn exec_draw_stroke(
     if let Some(&first) = points.first() {
         state
             .canvas
-            .draw_brush_stamp(first, draw_color, style.effective_size());
+            .draw_brush_stamp_styled(first, draw_color, style);
         let mut prev = first;
         for &next in points.iter().skip(1) {
             state.canvas.draw_line(prev, next, draw_color, style);

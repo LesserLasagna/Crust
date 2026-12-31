@@ -51,14 +51,20 @@ fn reads_every_on_form() {
         names("on: # events\n  - pull_request # PRs\n  - push\n"),
         pairs(&[("pull_request", 2), ("push", 3)])
     );
-    assert!(names("name: x\njobs: {}\n").is_empty());
+    assert_eq!(
+        names("name: x\njobs: {}\n"),
+        [] as [(std::string::String, usize); 0]
+    );
 }
 
 #[test]
 fn a_reviewed_and_pinned_tree_is_clean() {
     let schedule = "on:\n  schedule:\n    - cron: '0 0 * * 1'\njobs:\n  x:\n    steps:\n      - uses: actions/checkout@abc\n        with:\n          token: t\n";
-    assert!(run(&[("review.yml", REVIEW), ("weekly.yaml", schedule)]).is_empty());
-    assert!(run(&[]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", REVIEW), ("weekly.yaml", schedule)]),
+        [] as [std::string::String; 0]
+    );
+    assert_eq!(run(&[]), [] as [std::string::String; 0]);
 }
 
 #[test]
@@ -73,7 +79,10 @@ fn local_review_requires_an_earlier_pinned_upstream_checkout_in_the_same_job() {
         "      - uses: ./.reports/droid-action",
         &format!("{checkout}      - uses: ./.reports/droid-action"),
     );
-    assert!(run(&[("review.yml", &pinned)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &pinned)]),
+        [] as [std::string::String; 0]
+    );
     let unpinned_findings = run(&[(
         "review.yml",
         &pinned.replace("035954f0d86a72304d87a75a8625aa34699e1274", "main"),
@@ -104,7 +113,10 @@ fn local_review_requires_an_earlier_pinned_upstream_checkout_in_the_same_job() {
 #[test]
 fn the_repository_review_workflow_is_recognized() {
     let text = include_str!("../../../../.github/workflows/droid-review.yml");
-    assert!(run(&[("droid-review.yml", text)]).is_empty());
+    assert_eq!(
+        run(&[("droid-review.yml", text)]),
+        [] as [std::string::String; 0]
+    );
 }
 
 #[test]
@@ -222,17 +234,26 @@ fn accepts_inline_mapping_ref_group_and_or_action_guard() {
         "  pull_request:\n    types: [opened, ready_for_review, reopened, synchronize]",
         "  pull_request: {types: [opened, ready_for_review, reopened, synchronize]}",
     );
-    assert!(run(&[("review.yml", &inline_pr)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &inline_pr)]),
+        [] as [std::string::String; 0]
+    );
     let ref_group = REVIEW.replace(
         "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}",
         "${{ github.workflow }}-${{ github.ref }}",
     );
-    assert!(run(&[("review.yml", &ref_group)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &ref_group)]),
+        [] as [std::string::String; 0]
+    );
     let or_guard = REVIEW.replace(
         "  review:\n    steps:",
         "  review:\n    if: github.event_name == 'pull_request' || github.event.action == 'created'\n    steps:",
     );
-    assert!(run(&[("review.yml", &or_guard)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &or_guard)]),
+        [] as [std::string::String; 0]
+    );
 }
 
 #[test]
@@ -241,7 +262,10 @@ fn accepts_indentless_activity_list_under_types() {
         "    types: [opened, ready_for_review, reopened, synchronize]",
         "    types:\n    - opened\n    - ready_for_review\n    - reopened\n    - synchronize",
     );
-    assert!(run(&[("review.yml", &indentless)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &indentless)]),
+        [] as [std::string::String; 0]
+    );
 }
 
 #[test]
@@ -282,7 +306,10 @@ fn ignores_files_outside_the_workflow_directory() {
         PathBuf::from(".github/dependabot.yml"),
         PathBuf::from(".github/workflows/notes.md"),
     ];
-    assert!(check(dir.path(), &files).expect("check").is_empty());
+    assert_eq!(
+        check(dir.path(), &files).expect("check"),
+        [] as [crate::Finding; 0]
+    );
 }
 
 #[test]
@@ -310,7 +337,10 @@ jobs:
           automatic_review: true
 ";
     let valid = base_local.replace("CHECKOUT_IF", "steps.key.outputs.present == 'true'");
-    assert!(run(&[("review.yml", &valid)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &valid)]),
+        [] as [std::string::String; 0]
+    );
 
     for bad in [
         "false",
@@ -371,19 +401,28 @@ fn enforces_parenthesized_boolean_precedence_in_if_guards() {
         "  review:\n    steps:",
         "  review:\n    if: (github.event_name == 'pull_request' || github.event_name == 'issues') && (github.event.action == 'opened' || github.event.action == 'ready_for_review' || github.event.action == 'reopened' || github.event.action == 'synchronize')\n    steps:",
     );
-    assert!(run(&[("review.yml", &admits_all_actions)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &admits_all_actions)]),
+        [] as [std::string::String; 0]
+    );
 
     let with_call_and_rel = REVIEW.replace(
         "  review:\n    steps:",
         "  review:\n    if: (github.event_name == 'pull_request' || github.event_name == 'issues') && !contains(github.event.pull_request.labels.*.name, 'skip') && github.run_number > 0\n    steps:",
     );
-    assert!(run(&[("review.yml", &with_call_and_rel)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &with_call_and_rel)]),
+        [] as [std::string::String; 0]
+    );
 }
 
 #[test]
 fn matches_event_name_literals_exactly() {
     let review_event_checkout = "on: [pull_request, pull_request_review]\njobs:\n  on_review:\n    if: github.event_name == 'pull_request_review'\n    steps:\n      - uses: actions/checkout@abc\n";
-    assert!(run(&[("review.yml", REVIEW), ("mixed.yml", review_event_checkout)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", REVIEW), ("mixed.yml", review_event_checkout)]),
+        [] as [std::string::String; 0]
+    );
 
     let combined_checkout = "on: [pull_request, pull_request_review]\njobs:\n  both:\n    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_review'\n    steps:\n      - uses: actions/checkout@abc\n";
     assert_eq!(
@@ -440,7 +479,10 @@ fn matches_concurrency_group_properties_on_exact_boundaries() {
         "concurrency:\n  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}\n  cancel-in-progress: true",
         "concurrency: { group: '${{ github.workflow }}-${{ github.ref }}', cancel-in-progress: true }",
     );
-    assert!(run(&[("review.yml", &inline_concurrency)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &inline_concurrency)]),
+        [] as [std::string::String; 0]
+    );
 }
 
 #[test]
@@ -481,7 +523,10 @@ fn parses_sibling_and_reordered_keys_in_inline_flow_mappings() {
         "        with:\n          persist-credentials: false",
         "        with: { fetch-depth: 0, persist-credentials: 'false' }",
     );
-    assert!(run(&[("review.yml", &inline_with)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &inline_with)]),
+        [] as [std::string::String; 0]
+    );
 }
 
 #[test]
@@ -509,7 +554,10 @@ fn handles_wrapped_quoted_triggers_yaml_escapes_apostrophes_numbers_and_indents(
         "  review:\n    steps:",
         "  review:\n    if: 'github.event_name == ''pull_request'''\n    steps:",
     );
-    assert!(run(&[("review.yml", &yaml_quoted_guard)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &yaml_quoted_guard)]),
+        [] as [std::string::String; 0]
+    );
 
     // Plain-scalar apostrophes in inline flow mappings (branches and checkout with:).
     let apostrophe_branch = REVIEW
@@ -521,7 +569,10 @@ fn handles_wrapped_quoted_triggers_yaml_escapes_apostrophes_numbers_and_indents(
             "        with:\n          persist-credentials: false",
             "        with: { path: don't, persist-credentials: false }",
         );
-    assert!(run(&[("review.yml", &apostrophe_branch)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &apostrophe_branch)]),
+        [] as [std::string::String; 0]
+    );
 
     // Quoted `}}` inside interpolation strings (concurrency group and if: wrapper).
     let quoted_braces = REVIEW
@@ -533,7 +584,10 @@ fn handles_wrapped_quoted_triggers_yaml_escapes_apostrophes_numbers_and_indents(
             "  review:\n    steps:",
             "  review:\n    if: ${{ github.event_name == 'pull_request' && '}}' != '' }}\n    steps:",
         );
-    assert!(run(&[("review.yml", &quoted_braces)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &quoted_braces)]),
+        [] as [std::string::String; 0]
+    );
 
     // Numeric guards: -0 disables reviewer; 1 and 1e+3 remain enabled.
     let neg_zero = REVIEW.replace("  review:\n    steps:", "  review:\n    if: -0\n    steps:");
@@ -584,7 +638,10 @@ fn enforces_typed_numbers_yaml_escapes_nested_comparisons_and_quoted_hashes() {
         "  review:\n    steps:",
         "  review:\n    if: 1 != 2\n    steps:",
     );
-    assert!(run(&[("review.yml", &ne_enabled)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &ne_enabled)]),
+        [] as [std::string::String; 0]
+    );
 
     // YAML Unicode escape `\u0031` == '1' is true: checkout MUST NOT be exempted.
     let unicode_checkout = "on: [pull_request]\njobs:\n  build:\n    if: \"'\\u0031' == '1'\"\n    steps:\n      - uses: actions/checkout@abc\n";
@@ -598,7 +655,10 @@ fn enforces_typed_numbers_yaml_escapes_nested_comparisons_and_quoted_hashes() {
         "  review:\n    steps:",
         "  review:\n    if: \"'\\x31' == '\\u0031'\"\n    steps:",
     );
-    assert!(run(&[("review.yml", &hex_unicode_reviewer)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &hex_unicode_reviewer)]),
+        [] as [std::string::String; 0]
+    );
 
     // Nested comparison `(github.event.action == 'opened') == true` skips other actions.
     let nested_cmp = REVIEW.replace(
@@ -612,21 +672,30 @@ fn enforces_typed_numbers_yaml_escapes_nested_comparisons_and_quoted_hashes() {
         "    types: [opened, ready_for_review, reopened, synchronize]",
         "    types: [opened, ready_for_review, \"converted_to_\\\n      draft\", reopened, synchronize]",
     );
-    assert!(run(&[("review.yml", &wrapped_types)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &wrapped_types)]),
+        [] as [std::string::String; 0]
+    );
 
     // Whitespace-prefixed `#` inside a double-quoted condition is preserved, trailing comment stripped.
     let quoted_hash = REVIEW.replace(
         "  review:\n    steps:",
         "  review:\n    if: \"github.event_name == 'pull_request' && ' #tag' != ''\" # trailing comment\n    steps:",
     );
-    assert!(run(&[("review.yml", &quoted_hash)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &quoted_hash)]),
+        [] as [std::string::String; 0]
+    );
 
     // Top-level inline `on:` flow mapping with complete vs incomplete PR types.
     let inline_on_ok = REVIEW.replace(
         "on:\n  pull_request:\n    types: [opened, ready_for_review, reopened, synchronize]",
         "on: { push: {}, pull_request: { types: [opened, ready_for_review, reopened, synchronize] } }",
     );
-    assert!(run(&[("review.yml", &inline_on_ok)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &inline_on_ok)]),
+        [] as [std::string::String; 0]
+    );
     let inline_on_missing = REVIEW.replace(
         "on:\n  pull_request:\n    types: [opened, ready_for_review, reopened, synchronize]",
         "on: { push: {}, pull_request: { types: [opened, reopened, synchronize] } }",
@@ -677,14 +746,17 @@ fn enforces_logical_operands_unicode_octals_wrapped_guards_and_escaped_triggers(
         "  review:\n    steps:",
         "  review:\n    if: 0o7\n    steps:",
     );
-    assert!(run(&[("review.yml", &octal_ok)]).is_empty());
+    assert_eq!(run(&[("review.yml", &octal_ok)]), [] as [String; 0]);
 
     // Plain-scalar apostrophe with trailing YAML comment.
     let plain_apostrophe_comment = REVIEW.replace(
         "        with:\n          persist-credentials: false",
         "        with: { path: a 'b, persist-credentials: false } # real comment",
     );
-    assert!(run(&[("review.yml", &plain_apostrophe_comment)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &plain_apostrophe_comment)]),
+        [] as [String; 0]
+    );
 
     // Hex-escaped forbidden trigger in flow sequence & escaped activity in inline flow mapping.
     let escaped_target = "on: [\"pull_request\\x5ftarget\"]\njobs: {}\n";
@@ -698,7 +770,10 @@ fn enforces_logical_operands_unicode_octals_wrapped_guards_and_escaped_triggers(
         "  pull_request:\n    types: [opened, ready_for_review, reopened, synchronize]",
         "  pull_request: {types: [\"opened\", \"ready\\x5ffor_review\", reopened, synchronize]}",
     );
-    assert!(run(&[("review.yml", &escaped_inline_type)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &escaped_inline_type)]),
+        [] as [String; 0]
+    );
 
     // Implicit-null flow mappings, wrapped mappings, indented sequences, and escaped block keys.
     for (name, yaml) in [
@@ -731,10 +806,16 @@ fn enforces_logical_operands_unicode_octals_wrapped_guards_and_escaped_triggers(
             "expected pull_request_target finding for {name}"
         );
     }
+}
 
+#[test]
+fn skips_parenthesized_non_pr_guards_and_catches_wrapped_comment_continuations() {
     // Parenthesized `skips_pull_request` guard and wrapped quoted guard with `\` + trailing `#`.
     let paren_skip = "on: [pull_request, push]\njobs:\n  build:\n    if: (github.event_name == 'push' || github.event_name == 'schedule') && true\n    steps:\n      - uses: actions/checkout@abc\n";
-    assert!(run(&[("review.yml", REVIEW), ("skip.yml", paren_skip)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", REVIEW), ("skip.yml", paren_skip)]),
+        [] as [String; 0]
+    );
     let wrapped_comment_cont = REVIEW.replace(
         "  review:\n    steps:",
         "  review:\n    if: \"github.event_name == 'pull_request' && \\\n      github.event.action != 'synchronize'\" # trailing\n    steps:",
@@ -778,7 +859,10 @@ fn enforces_coercion_signed_radix_blank_line_folding_padded_types_and_exact_map_
         "  pull_request:\n    types: [opened, ready_for_review, reopened, synchronize]",
         "  pull_request: { types: [opened, \"ready_for_\\\n    review\", reopened, synchronize] }",
     );
-    assert!(run(&[("review.yml", &inline_escaped)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &inline_escaped)]),
+        [] as [std::string::String; 0]
+    );
 
     // Quoted trailing whitespace inside activity list is preserved and fails exact match.
     let padded_activity = REVIEW.replace(
@@ -828,7 +912,10 @@ fn enforces_coercion_signed_radix_blank_line_folding_padded_types_and_exact_map_
         "  review:\n    steps:",
         "  review:\n    if: \"true \\\n\n      && true\"\n    steps:",
     );
-    assert!(run(&[("review.yml", &esc_break_blank)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", &esc_break_blank)]),
+        [] as [std::string::String; 0]
+    );
 }
 
 #[test]
@@ -836,7 +923,10 @@ fn matching_droid_action_shas_across_uses_and_checkout_pass() {
     let checkout_wf = format!(
         "on: [workflow_dispatch]\njobs:\n  prep:\n    steps:\n      - uses: actions/checkout@abc\n        with:\n          repository: Factory-AI/droid-action\n          ref: {DROID_SHA}\n          persist-credentials: false\n"
     );
-    assert!(run(&[("review.yml", REVIEW), ("prep.yml", &checkout_wf)]).is_empty());
+    assert_eq!(
+        run(&[("review.yml", REVIEW), ("prep.yml", &checkout_wf)]),
+        [] as [std::string::String; 0]
+    );
 }
 
 #[test]
