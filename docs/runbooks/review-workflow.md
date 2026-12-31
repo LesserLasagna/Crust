@@ -22,7 +22,9 @@ Preconditions: `git remote -v` confirms `origin` is the target repository, and
    request by (1) the item's `"linked pull requests"` field, (2)
    `gh pr list --repo LesserLasagna/Crust --state open --limit 500 --json number,title,body,closingIssuesReferences`
    (verify the returned array length is `< 500`, or run an issue-specific lookup
-   with `gh pr list --repo LesserLasagna/Crust --state open --search "<N>"`),
+   with `gh pr list --repo LesserLasagna/Crust --state open --search '"Closes #<N>" in:body'`
+   and validate matches against `closingIssuesReferences` or body text before
+   mapping),
    (3) `Closes #N` text in pull request bodies (formatted ones like
    `**(Closes #N)**` are not parsed by GitHub, so grep the body). Report any
    item with no pull request instead of guessing.
@@ -44,11 +46,13 @@ Preconditions: `git remote -v` confirms `origin` is the target repository, and
    scratchpad or a temp dir outside the repository:
 
    ```sh
-   git diff "origin/${base}...refs/remotes/pr/<N>"
+   git diff "origin/${base}...refs/remotes/pr/<N>" > "$scratch/pr-<N>.diff"
    ```
 
-4. Measure size with `gh pr view <N> --repo LesserLasagna/Crust --json changedFiles,additions,deletions`
-   and `wc -l` of the saved diff. Above ~800 diff lines or ~10 files, split the
+4. Measure size from the exact fetched snapshot with
+   `git diff --numstat "origin/${base}...refs/remotes/pr/<N>"` and
+   `wc -l "$scratch/pr-<N>.diff"` (never from a separate `gh pr view` lookup
+   that can race with a push). Above ~800 diff lines or ~10 files, split the
    review by file subset.
 5. Review in parallel with read-only reviewers, at most ~6 per pull request:
    breadth (one per file subset for a big diff), depth, adversarial, and tests,
@@ -70,15 +74,17 @@ Preconditions: `git remote -v` confirms `origin` is the target repository, and
    `state` via
    `gh pr view <N> --repo LesserLasagna/Crust --json headRefOid,baseRefName,state`
    and compare against the recorded local `head_sha` and `base`. If the head
-   moved or the pull request was retargeted to a different base, re-fetch with
-   `git fetch origin "$base" +pull/<N>/head:refs/remotes/pr/<N>`, recompute the
-   comparison range `origin/${base}...refs/remotes/pr/<N>`, and re-review the
-   changed diff (or explicitly name the unreviewed commits / base change). If
-   merged, re-verify every finding on the merged base
-   (`git fetch origin "$base" && git show "origin/${base}:<path>"`); mark fixed
-   ones "fixed before merge" and drop them. Never mark a finding CONFIRMED
-   unless you read it at the head you report (a lagging ref gives stale
-   CONFIRMED verdicts).
+   moved or the pull request was retargeted to a different base, update
+   `base=<new baseRefName>`, re-fetch with
+   `git fetch origin "$base" +pull/<N>/head:refs/remotes/pr/<N>`, re-record
+   `head_sha=$(git rev-parse refs/remotes/pr/<N>)`, recompute the comparison
+   range `origin/${base}...refs/remotes/pr/<N>`, and re-review the changed diff
+   (or explicitly name the unreviewed commits / base change). If merged, update
+   `base=<new baseRefName>` if needed, then re-verify every finding on the
+   merged base (`git fetch origin "$base" && git show "origin/${base}:<path>"`);
+   mark fixed ones "fixed before merge" and drop them. Never mark a finding
+   CONFIRMED unless you read it at the head you report (a lagging ref gives
+   stale CONFIRMED verdicts).
 9. Report in fixed sections: Recommendation, Summary (with the reviewed SHA of
    each pull request), Findings, Review fleet, Not covered. Say which issues
    each reviewed pull request closes.
@@ -93,9 +99,10 @@ Preconditions: `git remote -v` confirms `origin` is the target repository, and
 
 1. Draft fixes per pull request as unified diffs (text only). Re-verify each
    finding first; downgrade or retract the ones that do not hold.
-2. Post one comment per pull request. Order findings by severity, mark patches
-   as unverified, and list "Checked and dropped" items. Write in English, add
-   no AI attribution, and give no exploit recipes on a public repository.
+2. Show the drafted comments to the user and get a go before posting. Post one
+   comment per pull request. Order findings by severity, mark patches as
+   unverified, and list "Checked and dropped" items. Write in English, add no
+   AI attribution, and give no exploit recipes on a public repository.
 3. Do not push fixes to a pull request branch unless asked. Answer automated
    review threads as described in [Code review](../code-review.md).
 
@@ -143,7 +150,8 @@ scripts/feature-pipeline audit-labels <issue-number>
 - Do not add the `factory` or `feature-pipeline` label to backlog items; that
   dispatches them (Step 2). A factory ticket is not needed for the backlog.
 - Verify the new issue appears on project #4 directly via
-  `gh project item-list 4 --owner LesserLasagna --limit 500 --format json`; use
+  `gh project item-list 4 --owner LesserLasagna --limit 500 --format json`
+  (comparing `.totalCount` with `.items | length` as in Step 1); use
   `scripts/feature-pipeline audit-project` only as a workflow diagnostic
   confirming auto-add workflows are enabled.
 - Body: Goal, Scope and acceptance criteria, `## Surface Parity`, affected
