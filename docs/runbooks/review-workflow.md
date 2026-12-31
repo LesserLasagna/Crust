@@ -21,13 +21,19 @@ Preconditions: `git remote -v` confirms `origin` is the target repository, and
 2. Items are often issues, not pull requests. Map each item to its pull
    request by (1) the item's `"linked pull requests"` field, (2)
    `gh pr list --repo LesserLasagna/Crust --state open --limit 500 --json number,title,body,closingIssuesReferences`
-   (verify the returned array length is `< 500`, or run an issue-specific lookup
+   (verify the returned array length is `< 500`, or run issue-specific lookups
    with `gh pr list --repo LesserLasagna/Crust --state open --search '"Closes #<N>" in:body'`
-   and validate matches against `closingIssuesReferences` or body text before
-   mapping),
-   (3) `Closes #N` text in pull request bodies (formatted ones like
-   `**(Closes #N)**` are not parsed by GitHub, so grep the body). Report any
-   item with no pull request instead of guessing.
+   and
+   `gh pr list --repo LesserLasagna/Crust --state open --search '"crust-factory-delivery:v1 issue=<N> kind=implementation" in:body'`,
+   validating exact matches against `closingIssuesReferences` or body text
+   before mapping),
+   (3) `Closes #N` text (formatted ones like `**(Closes #N)**` are not parsed
+   by GitHub, so grep the body) or the exact factory implementation delivery
+   marker `<!-- crust-factory-delivery:v1 issue=<N> kind=implementation -->`
+   (factory implementation PRs reference their issues without closing them,
+   so match the exact issue number and `kind=implementation` without accepting
+   ambiguous substring matches). Report any item with no pull request instead
+   of guessing.
 3. Look up the pull request's target branch and fetch both it and the pull
    request head as a ref, without checking it out (the leading `+` ensures
    force-pushes replace stale refs):
@@ -36,22 +42,24 @@ Preconditions: `git remote -v` confirms `origin` is the target repository, and
    scratch=$(mktemp -d)
    base=$(gh pr view <N> --repo LesserLasagna/Crust --json baseRefName -q .baseRefName)
    git fetch origin "+refs/heads/${base}:refs/remotes/origin/${base}" +pull/<N>/head:refs/remotes/pr/<N>
+   base_sha=$(git rev-parse "refs/remotes/origin/${base}")
    head_sha=$(git rev-parse refs/remotes/pr/<N>)
    ```
 
-   Pull request heads move during a review (agents push to open pull
-   requests), so record `head_sha` from the fetched local ref (never from a
-   separate `gh pr view` lookup that can race with a push), along with `base`
-   and the comparison range `origin/${base}...refs/remotes/pr/<N>`. Save the
-   diff from that same fetched ref, not from `gh pr diff`, in the session
+   Pull request heads and target branches move during a review (agents push to
+   open pull requests and other PRs merge into `base`), so record `base_sha`
+   and `head_sha` from the fetched local refs (never from a separate
+   `gh pr view` lookup that can race with a push), along with `base` and the
+   pinned comparison range `"${base_sha}...${head_sha}"`. Save the diff from
+   that same fetched snapshot, not from `gh pr diff`, in the session
    scratchpad or a temp dir outside the repository:
 
    ```sh
-   git diff "origin/${base}...refs/remotes/pr/<N>" > "$scratch/pr-<N>.diff"
+   git diff "${base_sha}...${head_sha}" > "$scratch/pr-<N>.diff"
    ```
 
 4. Measure size from the exact fetched snapshot with
-   `git diff --numstat "origin/${base}...refs/remotes/pr/<N>"` and
+   `git diff --numstat "${base_sha}...${head_sha}"` and
    `wc -l "$scratch/pr-<N>.diff"` (never from a separate `gh pr view` lookup
    that can race with a push). Above ~800 diff lines or ~10 files, split the
    review by file subset.
@@ -71,19 +79,22 @@ Preconditions: `git remote -v` confirms `origin` is the target repository, and
    the final head; reviewers that read the same stale ref count as one
    observation. When reviewers contradict each other (one says safe, another
    unsafe), read the code yourself and report which was right.
-8. Immediately before reporting, re-check `headRefOid`, `baseRefName`, and
-   `state` via
-   `gh pr view <N> --repo LesserLasagna/Crust --json headRefOid,baseRefName,state`
-   and compare against the recorded local `head_sha` and `base`. If the head
-   moved or the pull request was retargeted to a different base, update
-   `base=<new baseRefName>`, re-fetch with
+8. Immediately before reporting, re-check `headRefOid`, `baseRefName`,
+   `baseRefOid`, and `state` via
+   `gh pr view <N> --repo LesserLasagna/Crust --json headRefOid,baseRefName,baseRefOid,state`
+   and compare against the recorded local `head_sha`, `base`, and `base_sha`.
+   If the head moved, the pull request was retargeted to a different base, or
+   the base commit moved (for example, a stacked dependency merged into `base`
+   and shrunk the three-dot diff while `headRefOid` and `baseRefName` stayed
+   identical), update `base=<new baseRefName>`, re-fetch with
    `git fetch origin "+refs/heads/${base}:refs/remotes/origin/${base}" +pull/<N>/head:refs/remotes/pr/<N>`,
-   re-record `head_sha=$(git rev-parse refs/remotes/pr/<N>)`, recompute the
-   comparison range `origin/${base}...refs/remotes/pr/<N>`, and re-review the
-   changed diff (or explicitly name the unreviewed commits / base change). If
-   closed without merge, skip posting review comments and note the pull request
-   as closed. If merged, update `base=<new baseRefName>` if needed, then
-   re-verify every finding on the merged base
+   re-record `base_sha=$(git rev-parse "refs/remotes/origin/${base}")` and
+   `head_sha=$(git rev-parse refs/remotes/pr/<N>)`, recompute the comparison
+   range `"${base_sha}...${head_sha}"`, and re-review the changed diff (or
+   explicitly name the unreviewed commits / base change). If closed without
+   merge, skip posting review comments and note the pull request as closed. If
+   merged, update `base=<new baseRefName>` if needed, then re-verify every
+   finding on the merged base
    (`git fetch origin "+refs/heads/${base}:refs/remotes/origin/${base}" && git show "origin/${base}:<path>"`);
    mark fixed ones "fixed before merge" and drop them. Never mark a finding
    CONFIRMED unless you read it at the head you report (a lagging ref gives
@@ -102,10 +113,15 @@ Preconditions: `git remote -v` confirms `origin` is the target repository, and
 
 1. Draft fixes per pull request as unified diffs (text only). Re-verify each
    finding first; downgrade or retract the ones that do not hold.
-2. Show the drafted comments to the user and get a go before posting. Post one
-   comment per pull request. Order findings by severity, mark patches as
-   unverified, and list "Checked and dropped" items. Write in English, add no
-   AI attribution, and give no exploit recipes on a public repository.
+2. Show the drafted comments to the user and get a go before posting.
+   Immediately before posting an approved comment, repeat step 8 of *Review
+   the board's In Review items* (`state`, `headRefOid`, `baseRefName`, and
+   `baseRefOid`): skip closed pull requests without posting, and if the head,
+   base branch, or base commit changed while awaiting approval, refresh the
+   comparison, update the draft, and get approval again. Post one comment per
+   pull request. Order findings by severity, mark patches as unverified, and
+   list "Checked and dropped" items. Write in English, add no AI attribution,
+   and give no exploit recipes on a public repository.
 3. Do not push fixes to a pull request branch unless asked. Answer automated
    review threads as described in [Code review](../code-review.md).
 
@@ -146,7 +162,7 @@ url=$(gh issue create --repo LesserLasagna/Crust \
   --label "P2" --label "type: feature" --label "area: ui" \
   --body-file <path-to-body.md>)
 issue_num=${url##*/}
-scripts/feature-pipeline audit-labels "$issue_num"
+scripts/feature-pipeline audit-labels "$issue_num" --repo LesserLasagna/Crust
 ```
 
 - Set one priority (`P0` to `P3` or `needs-triage`), one `type:` label, and at
