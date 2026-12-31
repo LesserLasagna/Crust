@@ -1262,6 +1262,41 @@ class FactoryForgeTests(unittest.TestCase):
                 [make_comment(505, skipped=True)], head, 42, "main", base,
             )
 
+        # 16. Superseded run 11 (attempt 2 skipped) blocks fallback to older clean run 10 (even open/unresolved).
+        r10_ok = make_run(10, attempt=1, started_at="2026-12-31T10:00:00Z")
+        r11_a1 = make_run(11, attempt=1, started_at="2026-12-31T10:05:00Z")
+        r11_a2 = make_run(11, attempt=2, started_at="2026-12-31T10:10:00Z")
+        for r11_findings, req_res in (([], True), ([{"id": "f-1", "state": "open", "sev": "P1"}], False)):
+            with self.subTest(require_resolved=req_res):
+                with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+                    completed_review_details(
+                        _StubForge({10: r10_ok, 11: r11_a1}, [r10_ok, r11_a2],
+                                   jobs_by_key={(11, 2): _make_jobs("skipped")}),
+                        [make_comment(10), make_comment(11, findings=r11_findings)],
+                        head, 42, "main", base, require_resolved=req_res,
+                    )
+                self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        # 17. Incomplete ancestor receipt (missing state marker) fails closed instead of looping Pending.
+        r510 = _make_run(510, started_at="2026-12-31T09:10:00Z", base=old_base)
+        missing_state_510 = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=510 attempt=1 -->\n"
+                "Security review: no findings.\n"
+            ),
+        }
+        for prior_comments in ([missing_state_510], [clean_ancestor, missing_state_510]):
+            with self.subTest(prior_count=len(prior_comments)):
+                with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+                    completed_review_details(
+                        FakeForge({400: r400, 510: r510}, [r510]),
+                        prior_comments, head, 42, "main", base,
+                        is_trusted_ancestor=lambda a, b: (a, b) == (old_base, base),
+                    )
+                self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
 
 def load_tests(_loader, _tests, _pattern):
     return unittest.TestSuite(

@@ -404,9 +404,7 @@ def _matches_trusted_review_run(forge, run, head, pr_number, base_ref, base_sha,
 
 def _authenticate_ancestor_base(forge, run, head, pr_number, base_ref, base_sha, candidate_base, *,
                                 is_trusted_ancestor, workflow_match_cache):
-    if (is_trusted_ancestor is None or not isinstance(candidate_base, str)
-            or re.fullmatch(r"[a-f0-9]{40}", candidate_base) is None
-            or candidate_base == base_sha
+    if (is_trusted_ancestor is None or candidate_base == base_sha
             or not _matches_trusted_review_run(
                 forge, run, head, pr_number, base_ref, candidate_base,
                 workflow_ref=candidate_base, workflow_match_cache=workflow_match_cache)):
@@ -453,6 +451,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
     failed_sessions = []
     skipped_sessions = []
     older_unobserved_runs = []
+    superseded_discovery_keys = set()
     completed_by_key = {}
     observed_completed_sessions = set()
     unobserved_success_sessions = {}
@@ -605,6 +604,8 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         run = forge.api(f"actions/runs/{run_id}")
         # Authenticate the run's actual PR base before classifying a different-base receipt as stale,
         # so a current-base run carrying a conflicting receipt fails verification instead of being skipped.
+        target_base_sha = None
+        effective_workflow_ref = None
         if _matches_trusted_review_run(
                 forge, run, head, pr_number, base_ref, base_sha,
                 workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache):
@@ -622,10 +623,17 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             elif ancestor_status == "rejected":
                 saw_current_head_review = True
                 continue
-            else:
+        if target_base_sha is None:
+            auth = _authenticate_run_base(
+                forge, run, head, pr_number, base_ref, base_sha,
+                workflow_ref=workflow_ref, is_trusted_ancestor=is_trusted_ancestor,
+                workflow_match_cache=workflow_match_cache,
+            )
+            if auth == "rejected":
+                saw_current_head_review = True
                 continue
-        else:
-            continue
+            if auth != "trusted":
+                continue
         live_attempt = run.get("run_attempt")
         if not isinstance(live_attempt, int) or live_attempt < attempt_num:
             continue
@@ -644,7 +652,8 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             continue
         if status == "completed" and conclusion == "success":
             payload_valid = (
-                isinstance(value, dict)
+                target_base_sha is not None
+                and isinstance(value, dict)
                 and value.get("head") == head
                 and value.get("securityReviewedHead") == head
                 and value.get("securityReviewedBase") == target_base_sha
@@ -711,15 +720,21 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         listed_id = listed_run["id"]
         listed_attempt = listed_run.get("run_attempt")
         listed_session_attempt = listed_attempt if isinstance(listed_attempt, int) else 0
-        for superseded_key in [
+        superseded_keys = [
             key for key in completed_by_key
             if key[0] == listed_id and key[1] < listed_session_attempt
-        ]:
+        ]
+        for superseded_key in superseded_keys:
             completed_by_key.pop(superseded_key)
         listed_key = (listed_id, listed_session_attempt)
         listed_order = _session_order_key(listed_run, listed_id, listed_session_attempt)
         listed_status = listed_run.get("status")
         listed_conclusion = listed_run.get("conclusion")
+        if superseded_keys:
+            if listed_status == "completed" and listed_conclusion == "success":
+                superseded_discovery_keys.add(listed_key)
+            elif listed_status == "completed" and listed_conclusion in ("skipped", "neutral"):
+                failed_sessions.append(listed_order)
         if listed_status in PENDING_RUN_STATUSES and listed_conclusion is None:
             pending_sessions.append(listed_order)
         elif listed_status == "completed" and listed_conclusion == "success":
@@ -743,6 +758,8 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             continue
         if _has_succeeded_droid_review_steps(forge, session_key[0], session_key[1]):
             pending_sessions.append(session_order)
+        elif session_key in superseded_discovery_keys:
+            failed_sessions.append(session_order)
     if any(
         all(not _is_known_not_newer(p, c[0]) for c in completed_by_key.values())
         and all(not _is_known_not_newer(p, f) for f in failed_sessions)

@@ -168,8 +168,8 @@ Before merging a delivery or metadata PR, the controller SHALL require a complet
 
 #### Scenario: Authenticated skipped completion prevents historical pending loops and blocks stale clean revival
 - GIVEN an authenticated skipped completion marker on the current head and base
-- WHEN no prior current-head review exists alongside an older successful run, or a newer skipped rerun follows a prior clean or open current-head review
-- THEN the skipped-only head raises `ReviewEvidenceMissing` instead of `ReviewEvidencePending`, and the skipped rerun after prior current-head review raises terminal `ValueError` without reviving the older clean verdict
+- WHEN its workflow run is still in progress, or it has terminated without prior current-head review alongside an older successful run, or it supersedes a prior clean or open current-head review
+- THEN an in-progress skipped run raises `ReviewEvidencePending`, a terminal skipped-only head raises `ReviewEvidenceMissing` instead of `ReviewEvidencePending`, and a terminal skipped rerun after prior current-head review raises terminal `ValueError` without reviving the older clean verdict
 
 #### Scenario: Conflicting payloads for the same run and attempt fail closed
 - GIVEN two authenticated completion comments claim the same `(run_id, attempt)` with different state payloads or resolution statuses
