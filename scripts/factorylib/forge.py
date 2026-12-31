@@ -303,13 +303,6 @@ def _is_known_strictly_older(left, right):
     return cmp_val is not None and cmp_val < 0
 
 
-def _may_block(challenger, incumbent, *, strict):
-    cmp_val = _session_known_cmp(challenger, incumbent)
-    if cmp_val is None:
-        return True
-    return cmp_val > 0 if strict else cmp_val >= 0
-
-
 def _jobs_have_succeeded_droid_steps(jobs):
     return (
         isinstance(jobs, list)
@@ -409,6 +402,18 @@ def _matches_trusted_review_run(forge, run, head, pr_number, base_ref, base_sha,
     return workflow_match_cache[key]
 
 
+def _authenticate_ancestor_base(forge, run, head, pr_number, base_ref, base_sha, candidate_base, *,
+                                is_trusted_ancestor, workflow_match_cache):
+    if (is_trusted_ancestor is None or not isinstance(candidate_base, str)
+            or re.fullmatch(r"[a-f0-9]{40}", candidate_base) is None
+            or candidate_base == base_sha
+            or not _matches_trusted_review_run(
+                forge, run, head, pr_number, base_ref, candidate_base,
+                workflow_ref=candidate_base, workflow_match_cache=workflow_match_cache)):
+        return "unmatched"
+    return "trusted" if is_trusted_ancestor(candidate_base, base_sha) else "rejected"
+
+
 def completed_review_details(forge, comments, head, pr_number, base_ref, base_sha, *,
                              require_resolved=True, workflow_ref="main",
                              is_trusted_ancestor=None):
@@ -423,7 +428,6 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
     skipped_sessions = []
     older_unobserved_runs = []
     accepted_ancestor_bases = set()
-    completed_sessions = []
     completed_by_key = {}
     observed_completed_sessions = set()
     unobserved_success_sessions = {}
@@ -496,26 +500,31 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                     forge, dup_run, head, pr_number, base_ref, base_sha,
                     workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache,
                 )
-                if not matched and is_trusted_ancestor is not None and isinstance(dup_run, dict):
+                if not matched and isinstance(dup_run, dict):
                     for pr in dup_run.get("pull_requests", []):
                         if (not isinstance(pr, dict) or pr.get("number") != pr_number
                                 or not isinstance(pr.get("base"), dict)
                                 or pr["base"].get("ref") != base_ref):
                             continue
-                        cand_base = pr["base"].get("sha")
-                        if (isinstance(cand_base, str)
-                                and re.fullmatch(r"[a-f0-9]{40}", cand_base)
-                                and cand_base != base_sha
-                                and _matches_trusted_review_run(
-                                    forge, dup_run, head, pr_number, base_ref, cand_base,
-                                    workflow_ref=cand_base,
-                                    workflow_match_cache=workflow_match_cache)):
-                            if is_trusted_ancestor(cand_base, base_sha):
-                                matched = True
-                                break
+                        ancestor_status = _authenticate_ancestor_base(
+                            forge, dup_run, head, pr_number, base_ref, base_sha,
+                            pr["base"].get("sha"),
+                            is_trusted_ancestor=is_trusted_ancestor,
+                            workflow_match_cache=workflow_match_cache,
+                        )
+                        if ancestor_status == "trusted":
+                            matched = True
+                            break
+                        if ancestor_status == "rejected":
                             saw_current_head_review = True
                 if matched:
+                    live_attempt = dup_run.get("run_attempt")
+                    if not isinstance(live_attempt, int) or live_attempt < dup_attempt:
+                        continue
                     saw_current_head_review = True
+                    if live_attempt > dup_attempt:
+                        _record_live_session(dup_run, dup_run_id, live_attempt, mark_failed_as_reviewed=True)
+                        continue
                     observed_completed_sessions.add((dup_run_id, dup_attempt))
                     failed_sessions.append(_session_order_key(dup_run, dup_run_id, dup_attempt))
             continue
@@ -573,16 +582,21 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache):
             target_base_sha = base_sha
             effective_workflow_ref = workflow_ref
-        elif (stale_base_match and is_trusted_ancestor is not None
-                and _matches_trusted_review_run(
-                    forge, run, head, pr_number, base_ref, reviewed_base,
-                    workflow_ref=reviewed_base, workflow_match_cache=workflow_match_cache)):
-            if not is_trusted_ancestor(reviewed_base, base_sha):
+        elif stale_base_match:
+            ancestor_status = _authenticate_ancestor_base(
+                forge, run, head, pr_number, base_ref, base_sha, reviewed_base,
+                is_trusted_ancestor=is_trusted_ancestor,
+                workflow_match_cache=workflow_match_cache,
+            )
+            if ancestor_status == "trusted":
+                accepted_ancestor_bases.add(reviewed_base)
+                target_base_sha = reviewed_base
+                effective_workflow_ref = reviewed_base
+            elif ancestor_status == "rejected":
                 saw_current_head_review = True
                 continue
-            accepted_ancestor_bases.add(reviewed_base)
-            target_base_sha = reviewed_base
-            effective_workflow_ref = reviewed_base
+            else:
+                continue
         else:
             continue
         live_attempt = run.get("run_attempt")
@@ -636,11 +650,10 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 valid_findings(value.get("findings"), require_resolved=True)
                 and bool(re.search(clean_security, summary_body, re.I))
             )
-            existing_payload = completed_by_key.get(session_key)
-            if existing_payload is None:
-                completed_by_key[session_key] = (value, is_resolved)
-                completed_sessions.append((session_order, session_key, value, is_resolved))
-            elif existing_payload != (value, is_resolved):
+            existing_record = completed_by_key.get(session_key)
+            if existing_record is None:
+                completed_by_key[session_key] = (session_order, value, is_resolved)
+            elif existing_record[1:] != (value, is_resolved):
                 failed_sessions.append(session_order)
         else:
             failed_sessions.append(session_order)
@@ -692,7 +705,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         if any(_is_known_not_newer(session_order, s[0]) for s in skipped_sessions):
             older_unobserved_runs.append((session_order, session_key[0], session_key[1]))
             continue
-        if any(_is_known_not_newer(session_order, c[0]) for c in completed_sessions):
+        if any(_is_known_not_newer(session_order, c[0]) for c in completed_by_key.values()):
             continue
         if any(_is_known_not_newer(session_order, f) for f in failed_sessions):
             continue
@@ -701,17 +714,17 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         if _has_succeeded_droid_review_steps(forge, session_key[0], session_key[1]):
             pending_sessions.append(session_order)
     if any(
-        all(_may_block(p, c[0], strict=True) for c in completed_sessions)
-        and all(_may_block(p, f, strict=True) for f in failed_sessions)
-        and all(_may_block(p, s[0], strict=True) for s in skipped_sessions)
+        all(not _is_known_not_newer(p, c[0]) for c in completed_by_key.values())
+        and all(not _is_known_not_newer(p, f) for f in failed_sessions)
+        and all(not _is_known_not_newer(p, s[0]) for s in skipped_sessions)
         for p in pending_sessions
     ):
         raise ReviewEvidencePending("current-head code/security review run is still in progress")
-    if any(all(_may_block(f, c[0], strict=False) for c in completed_sessions) for f in failed_sessions):
+    if any(all(not _is_known_strictly_older(f, c[0]) for c in completed_by_key.values()) for f in failed_sessions):
         raise ValueError("current-head code/security review failed verification")
     blocking_skips = [
         s for s in skipped_sessions
-        if all(_may_block(s[0], c[0], strict=False) for c in completed_sessions)
+        if all(not _is_known_strictly_older(s[0], c[0]) for c in completed_by_key.values())
     ]
     if blocking_skips:
         if not saw_current_head_review:
@@ -728,15 +741,15 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         if saw_current_head_review:
             raise ValueError("current-head code/security review failed verification")
         raise ReviewEvidenceMissing("no trusted current-head completed code/security review")
-    if completed_sessions:
+    if completed_by_key:
         winners = [
-            c for c in completed_sessions
-            if all(_is_known_not_newer(other[0], c[0]) for other in completed_sessions)
+            (key, rec) for key, rec in completed_by_key.items()
+            if all(_is_known_not_newer(other[0], rec[0]) for other in completed_by_key.values())
         ]
         if not winners:
             raise ValueError("current-head code/security review failed verification")
-        winner = winners[0]
-        return winner[1][0], winner[2], winner[3]
+        winner_key, winner_rec = winners[0]
+        return winner_key[0], winner_rec[1], winner_rec[2]
     if saw_current_head_review:
         raise ValueError("current-head code/security review failed verification")
     raise ReviewEvidenceMissing("no trusted current-head completed code/security review")

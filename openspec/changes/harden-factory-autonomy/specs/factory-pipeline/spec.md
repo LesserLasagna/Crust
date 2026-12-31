@@ -154,7 +154,7 @@ Before merging a delivery or metadata PR, the controller SHALL require a complet
 - THEN the old review is rejected and a new automatic review must complete
 
 ### Requirement: Verified Review Session Precedence
-`completed_review_details` SHALL order authenticated review sessions by ISO UTC `run_started_at` (falling back to `(run_id, attempt)`), verify attempt-scoped Droid steps before treating unobserved `completed/success` runs as pending, authenticate skipped completions so old runs do not stall skipped heads as pending and skipped reruns cannot revive older clean verdicts, and fail closed on conflicting payloads for the same `(run_id, attempt)`.
+`completed_review_details` SHALL order authenticated review sessions by ISO UTC `run_started_at` (using `(run_id, attempt)` when timestamps are absent and failing closed on mixed dated/undated run IDs), verify attempt-scoped Droid steps before treating unobserved `completed/success` runs as pending, authenticate skipped completions so old runs do not stall skipped heads and skipped reruns cannot revive older clean verdicts, and fail closed on conflicting same-session payloads.
 
 #### Scenario: Later rerun attempt of an older run ID supersedes an earlier run
 - GIVEN a clean completed review for a higher run ID started earlier than a pending or failed rerun attempt of a lower run ID on the same head and base
