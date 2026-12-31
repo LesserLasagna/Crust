@@ -108,7 +108,8 @@ fn checked_pixel_count(width: u32, height: u32) -> Result<usize, IoError> {
 }
 
 /// Computes `width * height * 4` via [`Canvas::checked_byte_len`], enforcing
-/// non-zero bounds, overflow safety, and [`MAX_CANVAS_RGBA_BYTES`].
+/// non-zero bounds, [`MAX_PNG_DIMENSION`] per side, overflow safety, and
+/// [`MAX_CANVAS_RGBA_BYTES`].
 fn checked_rgba_len(width: u32, height: u32) -> Result<usize, IoError> {
     Canvas::checked_byte_len(width, height).map_err(IoError::from)
 }
@@ -280,9 +281,11 @@ impl Canvas {
     /// Encodes the canvas as an 8-bit RGBA PNG byte vector.
     ///
     /// # Errors
-    /// Returns [`IoError::InvalidBufferSize`] if internal pixel storage does
-    /// not match `width * height * 4`, or [`IoError::Encode`] if the PNG
-    /// encoder fails.
+    /// Returns [`IoError::InvalidDimensions`] if dimensions violate
+    /// [`Canvas::validate_dimensions`] (`0`, `> MAX_PNG_DIMENSION`, overflow, or
+    /// `> MAX_CANVAS_RGBA_BYTES`), [`IoError::InvalidBufferSize`] if internal
+    /// pixel storage does not match `width * height * 4`, or [`IoError::Encode`]
+    /// if the PNG encoder fails.
     pub fn to_png_bytes(&self) -> Result<Vec<u8>, IoError> {
         let width = self.width();
         let height = self.height();
@@ -322,9 +325,9 @@ impl Canvas {
     /// # Errors
     /// Returns [`IoError::Encode`] or [`IoError::InvalidBufferSize`] on encode
     /// failure, [`IoError::InvalidDimensions`] if dimensions exceed
-    /// [`MAX_CANVAS_RGBA_BYTES`], or [`IoError::Io`] if the encoded PNG exceeds
-    /// [`MAX_PNG_FILE_BYTES`] ([`ErrorKind::InvalidData`]) or writing `path`
-    /// fails.
+    /// [`MAX_PNG_DIMENSION`] per side or [`MAX_CANVAS_RGBA_BYTES`], or
+    /// [`IoError::Io`] if the encoded PNG exceeds [`MAX_PNG_FILE_BYTES`]
+    /// ([`ErrorKind::InvalidData`]) or writing `path` fails.
     pub fn save_png(&self, path: impl AsRef<Path>) -> Result<(), IoError> {
         let bytes = self.to_png_bytes()?;
         let encoded_len = u64::try_from(bytes.len())
@@ -376,17 +379,6 @@ impl Canvas {
 
         let width = reader.info().width;
         let height = reader.info().height;
-        if width == 0 || height == 0 {
-            return Err(IoError::InvalidDimensions(CanvasError::ZeroDimension {
-                width,
-                height,
-            }));
-        }
-        if width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION {
-            return Err(IoError::InvalidDimensions(
-                CanvasError::DimensionsOverflow { width, height },
-            ));
-        }
         let rgba_len = checked_rgba_len(width, height)?;
         if rgba_len > max_rgba_bytes {
             return Err(IoError::InvalidDimensions(

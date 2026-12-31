@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crust_core::{
-    Canvas, CanvasError, Color, History, IoError, MAX_CANVAS_RGBA_BYTES, MAX_PNG_FILE_BYTES, Point,
-    StrokeStyle,
+    Canvas, CanvasError, Color, History, IoError, MAX_CANVAS_RGBA_BYTES, MAX_PNG_DIMENSION,
+    MAX_PNG_FILE_BYTES, Point, StrokeStyle,
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -271,4 +271,25 @@ fn creation_resize_save_and_reopen_share_the_rgba_budget() {
     assert_eq!((reopened.width(), reopened.height()), (8, 6));
     assert_eq!(reopened.as_rgba(), canvas.as_rgba());
     assert!(!reopened.is_dirty());
+}
+
+#[test]
+fn constructed_edge_canvases_round_trip_through_png_encode_and_decode() {
+    for (width, height) in [
+        (MAX_PNG_DIMENSION, 1),
+        (1, MAX_PNG_DIMENSION),
+        (MAX_PNG_DIMENSION, 1024),
+    ] {
+        let mut canvas = Canvas::new(width, height, Color::WHITE).expect("edge canvas constructs");
+        let max_x = i32::try_from(width - 1).expect("max_x fits i32");
+        let max_y = i32::try_from(height - 1).expect("max_y fits i32");
+        assert!(canvas.set_pixel(0, 0, Color::RED));
+        assert!(canvas.set_pixel(max_x, max_y, Color::BLUE));
+
+        let encoded = canvas.to_png_bytes().expect("edge canvas encodes");
+        let decoded = Canvas::from_png_bytes(&encoded).expect("edge canvas decodes");
+        assert_eq!((decoded.width(), decoded.height()), (width, height));
+        assert_eq!(decoded.get_pixel(0, 0), Some(Color::RED));
+        assert_eq!(decoded.get_pixel(max_x, max_y), Some(Color::BLUE));
+    }
 }

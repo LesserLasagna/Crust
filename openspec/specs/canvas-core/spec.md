@@ -66,10 +66,10 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - THEN it contains exactly 16 distinct opaque colors
 
 ### Requirement: Canvas Dimension Validation and Buffer Invariants
-`Canvas` SHALL store a tightly packed RGBA8 buffer of `width * height * 4` bytes within `MAX_CANVAS_RGBA_BYTES` (`64 MiB`), rejecting zero dimensions, arithmetic overflows, over-budget sizes, and mismatched buffer lengths without modifying dirty state on construction or resize.
+`Canvas` SHALL store a tightly packed RGBA8 buffer of `width * height * 4` bytes with each side at most `MAX_PNG_DIMENSION` (`16_384`) and total size within `MAX_CANVAS_RGBA_BYTES` (`64 MiB`), rejecting zero dimensions, oversized sides, arithmetic overflows, over-budget sizes, and mismatched buffer lengths without modifying dirty state on construction or resize.
 
-#### Scenario: Reject zero, overflowing, or over-budget dimensions
-- GIVEN a width or height of `0` or dimensions whose `width * height * 4` overflows `u32`/`usize` or exceeds `MAX_CANVAS_RGBA_BYTES` (such as `4097x4096`)
+#### Scenario: Reject zero, oversized, overflowing, or over-budget dimensions
+- GIVEN a width or height of `0`, a side above `MAX_PNG_DIMENSION` (such as `20000x10` or `16385x1`), or dimensions whose `width * height * 4` overflows `u32`/`usize` or exceeds `MAX_CANVAS_RGBA_BYTES` (such as `4097x4096`)
 - WHEN `Canvas::new`, `Canvas::from_rgba`, `Canvas::resize`, or `Canvas::resize_stretch` is called
 - THEN it returns `CanvasError::ZeroDimension` or `CanvasError::DimensionsOverflow` without mutating existing state or saved files
 
