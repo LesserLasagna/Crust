@@ -44,14 +44,20 @@ they do not authorize environment repairs or policy changes.
 ### Cache volume hygiene and board audits
 
 Offline readiness blocks on `orphaned-volumes` when an interrupted run leaves
-unused local per-run factory cache volumes behind. Inspect them with
-`scripts/factory-volumes list` and remove matching unused local volumes with
-`scripts/factory-volumes cleanup`; in-use, cluster, and unrelated volumes remain
+unused local per-run factory cache volumes behind. To resolve that blocker
+without deleting caches created after inspection, run the exact-name command
+printed by readiness (`scripts/factory-volumes cleanup <volume...>`). For
+deliberate host-wide cache maintenance, inspect unused local per-run factory
+cache volumes with `scripts/factory-volumes list` and remove all matching
+unused local volumes with `scripts/factory-volumes cleanup`; bare cleanup
+performs a fresh daemon-wide sweep rather than restricting removal to an earlier
+list or readiness output, while leaving in-use, cluster, and unrelated volumes
 untouched.
 
 Audit Project #4 built-in workflows with `scripts/feature-pipeline audit-project`
-and verify repository issue label taxonomy across open and closed issues with
-`scripts/feature-pipeline audit-labels --all --state all`:
+and verify repository issue label taxonomy for up to 200 open and closed issues
+with `scripts/feature-pipeline audit-labels --all --state all` (repositories
+with more than 200 issues exceed this command's limit):
 
 ```sh
 scripts/factory-volumes list

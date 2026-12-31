@@ -5,8 +5,8 @@
 `docs/automation.md` serves as the primary operator guide for Crust's software factory. Its `## Prerequisites` section currently covers required GitHub secrets and variables, brokered worker inference isolation, and the baseline environment checks (`scripts/in-container just preflight`, `scripts/factory-readiness --offline`, and `scripts/factory-readiness --online --json`).
 
 Two supporting operator maintenance workflows already exist in the repository but are not yet documented under `## Prerequisites`:
-- **Cache volume hygiene**: `scripts/factory-volumes list` reports unused local per-run factory cache volumes, and `scripts/factory-volumes cleanup` removes matching unused local volumes without touching in-use, cluster, or unrelated volumes. Offline readiness surfaces leftover volumes via the `orphaned-volumes` check.
-- **Board and label audits**: `scripts/feature-pipeline audit-project` verifies that Project #4 has all required built-in workflows enabled, and `scripts/feature-pipeline audit-labels --all --state all` audits every open and closed repository issue against the label taxonomy policy.
+- **Cache volume hygiene**: `scripts/factory-volumes list` reports unused local per-run factory cache volumes, and bare `scripts/factory-volumes cleanup` sweeps all matching unused local volumes without touching in-use, cluster, or unrelated volumes. Offline readiness surfaces leftover volumes via the `orphaned-volumes` check and prints an exact-name `scripts/factory-volumes cleanup <volume...>` remediation for scoped recovery.
+- **Board and label audits**: `scripts/feature-pipeline audit-project` verifies that Project #4 has all required built-in workflows enabled, and `scripts/feature-pipeline audit-labels --all --state all` audits up to 200 repository issues, including open and closed issues, against the label taxonomy policy.
 
 ## Goals / Non-Goals
 
@@ -27,8 +27,8 @@ Two supporting operator maintenance workflows already exist in the repository bu
 ### 1. Subsection Placement and Structure
 
 Place `### Cache volume hygiene and board audits` at the end of `## Prerequisites` in `docs/automation.md`, right after the online readiness paragraph and before `## Execute and advance`. Present a brief explanation covering:
-- Inspecting and removing unused local per-run factory cache volumes when offline readiness reports `orphaned-volumes` (`scripts/factory-volumes list` and `scripts/factory-volumes cleanup`, noting that in-use, cluster, and unrelated volumes remain untouched).
-- Auditing Project #4 built-in workflows and repository issue label taxonomy (`scripts/feature-pipeline audit-project` and `scripts/feature-pipeline audit-labels --all --state all`).
+- Recovering from an `orphaned-volumes` offline readiness blocker by running the exact-name `scripts/factory-volumes cleanup <volume...>` command printed by readiness, distinguished from deliberate host-wide cache maintenance with `scripts/factory-volumes list` and bare `scripts/factory-volumes cleanup` (noting that bare cleanup performs a fresh sweep and leaves in-use, cluster, and unrelated volumes untouched).
+- Auditing Project #4 built-in workflows and repository issue label taxonomy (`scripts/feature-pipeline audit-project` and `scripts/feature-pipeline audit-labels --all --state all`, noting the 200-issue limit on `audit-labels`).
 
 Follow the explanation with a single `sh` fenced code block containing the four exact commands:
 
