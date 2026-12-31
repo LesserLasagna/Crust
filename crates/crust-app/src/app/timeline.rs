@@ -399,7 +399,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut app = PaintApp::new();
         frame(&ctx, &mut app);
-        assert!(cached(&app).is_empty());
+        assert_eq!(cached(&app), [] as [usize; 0]);
         assert!(app.timeline_thumbs.current.is_some());
 
         dot(&mut app, 0);
@@ -422,7 +422,7 @@ mod tests {
 
         app.state.toggle_history_timeline();
         frame(&ctx, &mut app);
-        assert!(cached(&app).is_empty());
+        assert_eq!(cached(&app), [] as [usize; 0]);
         assert!(app.timeline_thumbs.current.is_none());
         assert_eq!(app.timeline_thumbs.revision, None);
     }
@@ -721,7 +721,7 @@ mod tests {
 
         let mut after = frame_sized(&ctx, &mut app, size, vec![]);
         after.textures_delta.clear();
-        assert!(cached(&app).is_empty());
+        assert_eq!(cached(&app), [] as [usize; 0]);
         assert!(app.timeline_thumbs.current.is_none());
         assert_eq!(app.timeline_thumbs.revision, None);
     }

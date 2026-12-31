@@ -300,9 +300,7 @@ pub(crate) fn applied_visual_state(ctx: &egui::Context) -> Option<AppliedVisualS
     reason = "binary crate enforces rustc unreachable_pub"
 )]
 pub(crate) fn active_a11y(ctx: &egui::Context) -> AccessibilityConfig {
-    applied_visual_state(ctx)
-        .map(|s| s.a11y)
-        .unwrap_or_default()
+    applied_visual_state(ctx).map_or_default(|s| s.a11y)
 }
 
 /// Returns the [`UiTheme`] explicitly applied to `ctx`, or `None` if not yet applied.
@@ -1134,7 +1132,7 @@ mod tests {
             let proportional = fonts.families.get(&egui::FontFamily::Proportional).unwrap();
             assert!(!proportional.iter().any(|name| name == "Hack"));
             let monospace = fonts.families.get(&egui::FontFamily::Monospace).unwrap();
-            assert!(!monospace.is_empty());
+            assert_ne!(monospace, &[] as &[String]);
         }
     }
 
@@ -1282,7 +1280,7 @@ mod tests {
             paint_focus_ring(ui.painter(), rect, palette, AccessibilityConfig::default());
         });
         out_off.textures_delta.clear();
-        assert!(out_off.shapes.is_empty());
+        assert_eq!(out_off.shapes, [] as [eframe::epaint::ClippedShape; 0]);
 
         let on = AccessibilityConfig {
             strong_focus_and_reduced_flash: true,

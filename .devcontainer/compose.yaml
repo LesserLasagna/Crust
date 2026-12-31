@@ -20,7 +20,7 @@
 name: crust
 
 x-image: &image
-  image: ${RDC_IMAGE:-ghcr.io/lesserlasagna/rust-devcontainer@sha256:d56c473f846547fe697b25c3f5e59bc23476f2bc7ad40e73b5b99e1177eb9bd4}
+  image: ${RDC_IMAGE:-ghcr.io/lesserlasagna/rust-devcontainer@sha256:ab90f80478d1e7638a31e777297f23fe105467e250391ade1c620c016e57618c}
   pull_policy: missing
 
 x-hardening: &hardening
@@ -39,6 +39,41 @@ x-env: &env
   # The image actually running, for scripts/kit-drift.
   RDC_IMAGE_REF: ${RDC_IMAGE:-pinned}
   GATE_COVERAGE_MIN: ${GATE_COVERAGE_MIN:-90}
+  # Optional Cargo build tuning for large multi-crate workspaces.
+  RDC_CARGO_BUILD_JOBS: ${RDC_CARGO_BUILD_JOBS:-}
+  RDC_CARGO_INCREMENTAL: ${RDC_CARGO_INCREMENTAL:-}
+
+# Offline services (gate, rust-lsp) mount cargo-home read-only and build an
+# ephemeral per-container CARGO_HOME in /tmp, symlinking fetched archives/index
+# read-only and keeping unpacked crate sources in their own target volume.
+# This prevents offline builds from mutating the shared cargo-home archive or
+# index volume or persisting a rogue config.toml across container runs;
+# unpacked sources stay scoped to each service's target volume (which callers
+# can isolate per run via RDC_GATE_TARGET_VOLUME / RDC_LSP_TARGET_VOLUME).
+x-offline-cargo-entrypoint: &offline-cargo-entrypoint
+  entrypoint:
+    - bash
+    - -euo
+    - pipefail
+    - -c
+    - |
+      mkdir -p /tmp/cargo-home/registry /tmp/cargo-home/git \
+        /cache/target/.cargo-src /cache/target/.cargo-git-checkouts
+      for d in registry/cache registry/index git/db; do
+        if [ -d "/cache/cargo/$$d" ]; then
+          ln -sfn "/cache/cargo/$$d" "/tmp/cargo-home/$$d"
+        else
+          mkdir -p "/tmp/cargo-home/$$d"
+        fi
+      done
+      ln -sfn /cache/target/.cargo-src /tmp/cargo-home/registry/src
+      ln -sfn /cache/target/.cargo-git-checkouts /tmp/cargo-home/git/checkouts
+      touch /cache/target/.package-cache /cache/target/.package-cache-mutate
+      ln -sfn /cache/target/.package-cache /tmp/cargo-home/.package-cache
+      ln -sfn /cache/target/.package-cache-mutate /tmp/cargo-home/.package-cache-mutate
+      export CARGO_HOME=/tmp/cargo-home
+      exec "$$@"
+    - _
 
 services:
   dev:
@@ -69,10 +104,27 @@ services:
         target: /workspace
         read_only: true
       - cargo-home:/cache/cargo
+    entrypoint:
+      - bash
+      - -euo
+      - pipefail
+      - -c
+      - |
+        mkdir -p /tmp/cargo-home/registry /tmp/cargo-home/git \
+          /cache/cargo/registry/cache /cache/cargo/registry/index /cache/cargo/git/db
+        ln -sfn /cache/cargo/registry/cache /tmp/cargo-home/registry/cache
+        ln -sfn /cache/cargo/registry/index /tmp/cargo-home/registry/index
+        ln -sfn /cache/cargo/git/db /tmp/cargo-home/git/db
+        touch /cache/cargo/.package-cache /cache/cargo/.package-cache-mutate
+        ln -sfn /cache/cargo/.package-cache /tmp/cargo-home/.package-cache
+        ln -sfn /cache/cargo/.package-cache-mutate /tmp/cargo-home/.package-cache-mutate
+        export CARGO_HOME=/tmp/cargo-home
+        exec "$$@"
+      - _
     command: ["cargo", "fetch", "--locked"]
 
   gate:
-    <<: [*image, *hardening]
+    <<: [*image, *hardening, *offline-cargo-entrypoint]
     profiles: [tools]
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     read_only: true
@@ -93,7 +145,7 @@ services:
         source: ${RDC_TREE:-..}
         target: /workspace
         read_only: true
-      - cargo-home:/cache/cargo
+      - cargo-home:/cache/cargo:ro
       - gate-target:/cache/target
       # The gate's reports (JUnit, coverage, timings, summary.md), the one
       # writable path: scripts/in-container creates it as the host user.
@@ -103,7 +155,7 @@ services:
     command: ["just", "gate"]
 
   rust-lsp:
-    <<: [*image, *hardening]
+    <<: [*image, *hardening, *offline-cargo-entrypoint]
     profiles: [tools]
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     read_only: true
@@ -116,15 +168,18 @@ services:
       CARGO_NET_OFFLINE: "true"
       LOG_LEVEL: ERROR
       RA_LOG: "off"
+      RDC_TRACE_ID: ${RDC_TRACE_ID:-}
+      RDC_LSP_METRICS_FILE: ${RDC_LSP_METRICS_FILE:-}
+      RDC_LSP_ERROR_REPORT_FILE: ${RDC_LSP_ERROR_REPORT_FILE:-}
+      RDC_LSP_ANALYTICS_FILE: ${RDC_LSP_ANALYTICS_FILE:-}
     volumes:
       - type: bind
         source: ${RDC_LSP_ROOT:-..}
         target: ${RDC_LSP_ROOT:-/workspace}
         read_only: true
-      - cargo-home:/cache/cargo
+      - cargo-home:/cache/cargo:ro
       - lsp-target:/cache/target
-    entrypoint: ["mcp-language-server"]
-    command: ["--workspace", "${RDC_LSP_ROOT:-/workspace}", "--lsp", "rust-analyzer"]
+    command: ["mcp-language-server", "--workspace", "${RDC_LSP_ROOT:-/workspace}", "--lsp", "rust-analyzer"]
 
   # Optional Playwright sidecar for WebAssembly runtime smoke checks.
   # Keeps rust-devcontainer single-image; only starts with `--profile e2e`.
@@ -172,4 +227,4 @@ volumes:
   gate-target:
     name: ${RDC_GATE_TARGET_VOLUME:-crust-gate-target}
   lsp-target:
-    name: crust-lsp-target
+    name: ${RDC_LSP_TARGET_VOLUME:-crust-lsp-target}

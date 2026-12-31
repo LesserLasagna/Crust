@@ -293,7 +293,7 @@ fn apply_keeps_the_token_out_of_argv_and_output_and_removes_its_header_file() {
         5
     );
     let header_file = fake.read("auth.path");
-    assert!(!header_file.trim().is_empty());
+    assert_ne!(header_file.trim(), "");
     assert!(!Path::new(header_file.trim()).exists());
 }
 
@@ -325,8 +325,8 @@ fn apply_without_credentials_stops_before_contacting_sentry() {
         assert_eq!(code, Some(2), "{err}");
         assert!(err.contains(message), "{err}");
     }
-    assert!(fake.read("curl.log").is_empty());
-    assert!(fake.read("cargo.args").is_empty());
+    assert_eq!(fake.read("curl.log"), "");
+    assert_eq!(fake.read("cargo.args"), "");
 }
 
 #[test]
@@ -340,7 +340,7 @@ fn apply_refuses_a_paginated_list() {
         let (code, _, err) = fake.apply();
         assert_eq!(code, Some(1), "{kind}: {err}");
         assert!(err.contains("more than one page"), "{err}");
-        assert!(fake.writes().is_empty());
+        assert_eq!(fake.writes(), [] as [std::string::String; 0]);
     }
 }
 
@@ -356,7 +356,7 @@ fn apply_refuses_duplicate_names_before_any_write() {
         err.contains(&format!("more than one monitor named '{SPIKE}'")),
         "{err}"
     );
-    assert!(monitors.writes().is_empty());
+    assert_eq!(monitors.writes(), [] as [std::string::String; 0]);
     let alerts = Fake::new(
         "[]",
         &listing(&[("5", ALERT, "alert"), ("6", ALERT, "alert")]),
@@ -367,7 +367,7 @@ fn apply_refuses_duplicate_names_before_any_write() {
         err.contains(&format!("more than one alert named '{ALERT}'")),
         "{err}"
     );
-    assert!(alerts.writes().is_empty());
+    assert_eq!(alerts.writes(), [] as [std::string::String; 0]);
 }
 
 #[test]
@@ -390,7 +390,7 @@ fn apply_rejects_a_list_that_is_not_an_array() {
     let (code, _, err) = fake.apply();
     assert_eq!(code, Some(1));
     assert!(err.contains("unexpected list of monitors"), "{err}");
-    assert!(fake.writes().is_empty());
+    assert_eq!(fake.writes(), [] as [std::string::String; 0]);
 }
 
 #[test]
@@ -406,7 +406,7 @@ fn plan_prints_the_bodies_without_contacting_sentry() {
     assert_eq!(code, Some(0), "{err}");
     assert_eq!(out, fake.read("bodies.jsonl"));
     assert!(fake.read("cargo.args").ends_with("--channel #ops\n"));
-    assert!(fake.read("curl.log").is_empty());
+    assert_eq!(fake.read("curl.log"), "");
 }
 
 #[test]

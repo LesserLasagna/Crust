@@ -3,7 +3,7 @@
 #[cfg(all(not(target_arch = "wasm32"), test))]
 use std::path::PathBuf;
 
-use crust_core::{Canvas, MAX_CANVAS_RGBA_BYTES};
+use crust_core::Canvas;
 
 use super::resize::parse_bounded_dimensions;
 use super::{ActiveModal, MAX_BRUSH_SIZE, MIN_BRUSH_SIZE, PaintAppState};
@@ -197,10 +197,7 @@ impl SettingsDraft {
                 "Default canvas dimensions exceed this renderer's {limit} px texture limit"
             ));
         }
-        let rgba_bytes = u64::from(width)
-            .saturating_mul(u64::from(height))
-            .saturating_mul(4);
-        if rgba_bytes > MAX_CANVAS_RGBA_BYTES as u64 {
+        if Canvas::validate_dimensions(width, height).is_err() {
             return Err(
                 "Default canvas dimensions exceed the 64 MiB startup memory budget".to_owned(),
             );
@@ -291,22 +288,22 @@ impl PaintAppState {
     #[must_use]
     pub(crate) fn with_preferences(prefs: UserPreferences) -> Self {
         let mut clean = prefs.sanitized();
-        let startup_bytes = u64::from(clean.default_canvas_width)
-            .saturating_mul(u64::from(clean.default_canvas_height))
-            .saturating_mul(4);
-        let (init_w, init_h, clamped_mem) = if startup_bytes > MAX_CANVAS_RGBA_BYTES as u64 {
-            (
-                super::DEFAULT_CANVAS_WIDTH,
-                super::DEFAULT_CANVAS_HEIGHT,
-                true,
-            )
-        } else {
-            (
-                clean.default_canvas_width,
-                clean.default_canvas_height,
-                false,
-            )
-        };
+        let (init_w, init_h, clamped_mem) =
+            if Canvas::validate_dimensions(clean.default_canvas_width, clean.default_canvas_height)
+                .is_err()
+            {
+                (
+                    super::DEFAULT_CANVAS_WIDTH,
+                    super::DEFAULT_CANVAS_HEIGHT,
+                    true,
+                )
+            } else {
+                (
+                    clean.default_canvas_width,
+                    clean.default_canvas_height,
+                    false,
+                )
+            };
         if clamped_mem {
             clean.default_canvas_width = init_w;
             clean.default_canvas_height = init_h;

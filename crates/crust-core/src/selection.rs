@@ -227,15 +227,10 @@ impl SelectionBuffer {
     ///
     /// # Errors
     /// Returns [`CanvasError::ZeroDimension`] or [`CanvasError::DimensionsOverflow`]
-    /// if `new_width` or `new_height` is zero or exceeds the RGBA8 canvas budget.
+    /// if `new_width` or `new_height` is zero, exceeds [`crate::io::MAX_PNG_DIMENSION`]
+    /// per side, or exceeds the RGBA8 canvas budget.
     pub fn resize_stretch(&self, new_width: u32, new_height: u32) -> Result<Self, CanvasError> {
         Canvas::validate_dimensions(new_width, new_height)?;
-        if new_width > crate::io::MAX_PNG_DIMENSION || new_height > crate::io::MAX_PNG_DIMENSION {
-            return Err(CanvasError::DimensionsOverflow {
-                width: new_width,
-                height: new_height,
-            });
-        }
         if new_width == self.width && new_height == self.height {
             return Ok(self.clone());
         }
@@ -876,6 +871,15 @@ mod tests {
         assert_eq!(no_expand.bounds, SelectionRect::new(2, 2, 4, 4).unwrap());
 
         assert!(super::compute_placement_geometry(4, 4, 8, 8, Point::new(20, 20)).is_err());
+    }
+
+    #[test]
+    fn compute_placement_geometry_clips_a_patch_partly_outside_negative_origin() {
+        let geom = super::compute_placement_geometry(4, 4, 4, 4, Point::new(-2, 1)).unwrap();
+
+        assert_eq!((geom.projected_width, geom.projected_height), (4, 4));
+        assert!(!geom.needs_expand);
+        assert_eq!(geom.bounds, SelectionRect::new(0, 1, 2, 3).unwrap());
     }
 
     #[test]

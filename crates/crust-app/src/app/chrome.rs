@@ -1164,7 +1164,7 @@ impl PaintApp {
                     let galley =
                         ui.painter()
                             .layout_no_wrap("Timeline".to_owned(), timeline_font, chip_fg);
-                    let start_x = chip_rect.center().x - total_w * 0.5;
+                    let start_x = total_w.mul_add(-0.5, chip_rect.center().x);
                     ui.painter().galley(
                         egui::pos2(start_x, galley.size().y.mul_add(-0.5, chip_rect.center().y)),
                         galley.clone(),

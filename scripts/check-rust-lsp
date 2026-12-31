@@ -31,7 +31,10 @@ cleanup() {
   rm -rf "$scratch"
 }
 trap cleanup EXIT
-(cd "$top" && tar --exclude=./.git --exclude=./target --exclude=./.local -cf - .) | tar --no-overwrite-dir -xf - -C "$copy"
+(cd "$top" && tar \
+  --exclude=./.git --exclude=./target --exclude=./.local --exclude=./.cloudflare \
+  --exclude='.env' --exclude='.env.*' --exclude='*.pem' --exclude='*.key' \
+  -cf - .) | tar --no-overwrite-dir -xf - -C "$copy"
 target=$copy/$file
 [ -f "$target" ] || { say "no such file: $file"; exit 1; }
 

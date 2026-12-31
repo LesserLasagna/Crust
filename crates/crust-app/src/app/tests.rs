@@ -607,8 +607,7 @@ fn run_frame_commands(
     output
         .viewport_output
         .get(&egui::ViewportId::ROOT)
-        .map(|v| v.commands.clone())
-        .unwrap_or_default()
+        .map_or_default(|v| v.commands.clone())
 }
 
 #[test]

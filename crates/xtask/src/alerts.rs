@@ -626,7 +626,7 @@ mod tests {
 
     #[test]
     fn a_runbook_with_every_section_is_clean() {
-        assert!(findings(Some(RUNBOOK_OK)).is_empty());
+        assert_eq!(findings(Some(RUNBOOK_OK)), [] as [std::string::String; 0]);
     }
 
     #[test]

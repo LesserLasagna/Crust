@@ -97,7 +97,7 @@ mod tests {
     #[test]
     fn sentry_release_derives_from_release_version() {
         let version = release_version();
-        assert!(!version.is_empty());
+        assert_ne!(version, "");
         assert_eq!(sentry_release(), format!("crust@{version}"));
     }
 

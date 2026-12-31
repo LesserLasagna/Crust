@@ -19,9 +19,19 @@ file over habits from other projects.
 One command decides whether a change is done:
 
 ```sh
-just gate     # full gate; from the host: scripts/in-container just gate
-just check    # fast inner loop while editing
+just gate               # full gate (always workspace-wide); host: scripts/in-container just gate
+just check              # fast inner loop while editing
+just check-pkg PKG      # fast inner loop scoped to one workspace crate (clippy + tests)
+just preflight-pkg PKG  # preflight + offline check for a specific workspace crate
 ```
+
+In multi-crate workspaces, use `just check-pkg <pkg>` (or
+`just check -p <pkg1> -p <pkg2>`) during inner-loop iteration to scope clippy
+and tests to the crate(s) you are editing. `just gate` always checks the full
+workspace and refuses package scoping. Set `RDC_CARGO_BUILD_JOBS` to bound
+parallel `rustc` jobs when memory is tight, and `RDC_CARGO_HOME_VOLUME` /
+`RDC_TARGET_VOLUME` / `RDC_GATE_TARGET_VOLUME` / `RDC_LSP_TARGET_VOLUME` to
+share or isolate Docker cache volumes across worktrees.
 
 `just gate` runs, in order: `cargo fmt --check`, `taplo fmt --check`,
 `typos`, `editorconfig-checker`, `gitleaks`, `cargo clippy --workspace
@@ -135,6 +145,13 @@ Run [Crust factory](factory/factory.yaml) work items serially from end to end:
   run a read-only Claude Code review across Standards and Spec axes, fix valid
   findings, pass `just gate` and CI, and post the summary comment on the PR
   before merging.
+- **In Review Opus `/lean-review` & comment check**: when a PR is in
+  `In Review` and the local `claude` CLI is available, run
+  `scripts/pr-lean-review <pr>` (`just lean-review <pr>`) to run read-only
+  Claude Opus `/claude-toolkit:lean-review` and post its findings on the PR.
+  Before merging, run `scripts/check-pr-comments <pr>`
+  (`just check-pr-comments <pr>`) to mechanically confirm zero unresolved
+  threads, no `CHANGES_REQUESTED`, and no unaddressed review findings.
 - **Full handoff checklist**: follow [handoff](factory/stages/handoff.md) and
   [Code review](docs/code-review.md) for `WI-NNN` uniqueness, OpenSpec
   validation, merge, and board closeout.

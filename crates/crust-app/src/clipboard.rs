@@ -144,11 +144,7 @@ pub(crate) fn validate_canvas_budget(
     if max_texture_side.is_some_and(|limit| width > limit || height > limit) {
         return Err("Paste failed: image exceeds renderer texture limit");
     }
-    let rgba_bytes = usize::try_from(width)
-        .ok()
-        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-        .and_then(|px| px.checked_mul(4));
-    if rgba_bytes.is_none_or(|bytes| bytes > MAX_CANVAS_RGBA_BYTES) {
+    if Canvas::validate_dimensions(width, height).is_err() {
         return Err("Paste failed: canvas size exceeds memory budget");
     }
     Ok(())
@@ -462,7 +458,7 @@ mod tests {
         );
         let err = map_get_image_result(Err(ArboardError::ClipboardNotSupported))
             .expect_err("unsupported error propagates");
-        assert!(!err.is_empty());
+        assert_ne!(err, "");
 
         let ok = map_get_image_result(Ok(ImageData {
             width: 1,
@@ -501,7 +497,7 @@ mod tests {
 
         let corrupt_err =
             decode_bounded_clipboard_png(b"not-a-png").expect_err("corrupt PNG must fail");
-        assert!(!corrupt_err.is_empty());
+        assert_ne!(corrupt_err, "");
 
         let too_large = vec![0_u8; MAX_CLIPBOARD_PNG_BYTES + 1];
         let size_err =
@@ -513,11 +509,34 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn patch_ihdr_dimensions(png: &mut [u8], width: u32, height: u32) {
+        png.get_mut(16..20)
+            .expect("IHDR width slice")
+            .copy_from_slice(&width.to_be_bytes());
+        png.get_mut(20..24)
+            .expect("IHDR height slice")
+            .copy_from_slice(&height.to_be_bytes());
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in png.get(12..29).expect("IHDR CRC payload") {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        png.get_mut(29..33)
+            .expect("IHDR CRC slice")
+            .copy_from_slice(&(!crc).to_be_bytes());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn decode_bounded_clipboard_png_rejects_dimensions_and_rgba_budget_over_limit() {
-        let too_wide =
-            Canvas::new(MAX_CLIPBOARD_DIM + 1, 1, Color::WHITE).expect("16385x1 canvas constructs");
-        let wide_png = too_wide.to_png_bytes().expect("wide PNG encodes");
+        let mut wide_png = Canvas::new(2, 2, Color::WHITE)
+            .expect("2x2 canvas")
+            .to_png_bytes()
+            .expect("2x2 PNG encodes");
+        patch_ihdr_dimensions(&mut wide_png, MAX_CLIPBOARD_DIM + 1, 1);
         let wide_err =
             decode_bounded_clipboard_png(&wide_png).expect_err("width > 16384 must fail");
         assert!(
@@ -532,26 +551,7 @@ mod tests {
             .to_png_bytes()
             .expect("2x2 PNG encodes");
         // Patch IHDR width/height to 4097x4096 (RGBA8 > 64 MiB) with valid CRC32.
-        budget_png
-            .get_mut(16..20)
-            .expect("IHDR width slice")
-            .copy_from_slice(&4097_u32.to_be_bytes());
-        budget_png
-            .get_mut(20..24)
-            .expect("IHDR height slice")
-            .copy_from_slice(&4096_u32.to_be_bytes());
-        let mut crc: u32 = 0xFFFF_FFFF;
-        for &byte in budget_png.get(12..29).expect("IHDR CRC payload") {
-            crc ^= u32::from(byte);
-            for _ in 0..8 {
-                let mask = (crc & 1).wrapping_neg();
-                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-            }
-        }
-        budget_png
-            .get_mut(29..33)
-            .expect("IHDR CRC slice")
-            .copy_from_slice(&(!crc).to_be_bytes());
+        patch_ihdr_dimensions(&mut budget_png, 4097, 4096);
         let budget_err =
             decode_bounded_clipboard_png(&budget_png).expect_err("RGBA8 > 64 MiB must fail");
         assert!(
