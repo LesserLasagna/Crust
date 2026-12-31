@@ -33,8 +33,9 @@ Preconditions: `git remote -v` confirms `origin` is the target repository, and
    force-pushes replace stale refs):
 
    ```sh
+   scratch=$(mktemp -d)
    base=$(gh pr view <N> --repo LesserLasagna/Crust --json baseRefName -q .baseRefName)
-   git fetch origin "$base" +pull/<N>/head:refs/remotes/pr/<N>
+   git fetch origin "+refs/heads/${base}:refs/remotes/origin/${base}" +pull/<N>/head:refs/remotes/pr/<N>
    head_sha=$(git rev-parse refs/remotes/pr/<N>)
    ```
 
@@ -76,12 +77,14 @@ Preconditions: `git remote -v` confirms `origin` is the target repository, and
    and compare against the recorded local `head_sha` and `base`. If the head
    moved or the pull request was retargeted to a different base, update
    `base=<new baseRefName>`, re-fetch with
-   `git fetch origin "$base" +pull/<N>/head:refs/remotes/pr/<N>`, re-record
-   `head_sha=$(git rev-parse refs/remotes/pr/<N>)`, recompute the comparison
-   range `origin/${base}...refs/remotes/pr/<N>`, and re-review the changed diff
-   (or explicitly name the unreviewed commits / base change). If merged, update
-   `base=<new baseRefName>` if needed, then re-verify every finding on the
-   merged base (`git fetch origin "$base" && git show "origin/${base}:<path>"`);
+   `git fetch origin "+refs/heads/${base}:refs/remotes/origin/${base}" +pull/<N>/head:refs/remotes/pr/<N>`,
+   re-record `head_sha=$(git rev-parse refs/remotes/pr/<N>)`, recompute the
+   comparison range `origin/${base}...refs/remotes/pr/<N>`, and re-review the
+   changed diff (or explicitly name the unreviewed commits / base change). If
+   closed without merge, skip posting review comments and note the pull request
+   as closed. If merged, update `base=<new baseRefName>` if needed, then
+   re-verify every finding on the merged base
+   (`git fetch origin "+refs/heads/${base}:refs/remotes/origin/${base}" && git show "origin/${base}:<path>"`);
    mark fixed ones "fixed before merge" and drop them. Never mark a finding
    CONFIRMED unless you read it at the head you report (a lagging ref gives
    stale CONFIRMED verdicts).
@@ -138,11 +141,12 @@ findings, file only findings that survive validation, one issue per root cause
 (not per reviewer), and link the pull request.
 
 ```sh
-gh issue create --repo LesserLasagna/Crust \
+url=$(gh issue create --repo LesserLasagna/Crust \
   --title "<conventional-commit style title>" \
   --label "P2" --label "type: feature" --label "area: ui" \
-  --body-file <path-to-body.md>
-scripts/feature-pipeline audit-labels <issue-number>
+  --body-file <path-to-body.md>)
+issue_num=${url##*/}
+scripts/feature-pipeline audit-labels "$issue_num"
 ```
 
 - Set one priority (`P0` to `P3` or `needs-triage`), one `type:` label, and at
@@ -151,7 +155,8 @@ scripts/feature-pipeline audit-labels <issue-number>
   dispatches them (Step 2). A factory ticket is not needed for the backlog.
 - Verify the new issue appears on project #4 directly via
   `gh project item-list 4 --owner LesserLasagna --limit 500 --format json`
-  (comparing `.totalCount` with `.items | length` as in Step 1); use
+  (comparing `.totalCount` with `.items | length` as in step 1 of *Review the
+  board's In Review items*); use
   `scripts/feature-pipeline audit-project` only as a workflow diagnostic
   confirming auto-add workflows are enabled.
 - Body: Goal, Scope and acceptance criteria, `## Surface Parity`, affected
