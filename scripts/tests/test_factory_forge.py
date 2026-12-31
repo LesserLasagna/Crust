@@ -1219,6 +1219,49 @@ class FactoryForgeTests(unittest.TestCase):
         )
         self.assertEqual(run_id, 400)
 
+        # 12. Discovery seeing attempt 2 with skipped Droid steps invalidates attempt-1 receipt.
+        r500_a1 = make_run(500, attempt=1, started_at="2026-12-31T10:00:00Z")
+        r500_a2 = make_run(500, attempt=2, started_at="2026-12-31T10:05:00Z")
+        with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+            completed_review_details(
+                _StubForge({500: r500_a1}, [r500_a2], jobs_by_key={(500, 2): _make_jobs("skipped")}),
+                [make_comment(500, attempt=1)], head, 42, "main", base,
+            )
+        self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        # 13. Newer commentless failure on a second distinct trusted ancestor vetoes older clean receipt.
+        other_old = "d" * 40
+        r501_fail = _make_run(501, status="completed", conclusion="failure",
+                              started_at="2026-12-31T09:10:00Z", base=other_old)
+        with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+            completed_review_details(
+                FakeForge({400: r400}, [r501_fail]), [clean_ancestor], head, 42, "main", base,
+                is_trusted_ancestor=lambda a, b: b == base and a in (old_base, other_old),
+            )
+        self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        # 14. Newer ancestor-base skip vetoes older clean ancestor receipt for both Droid conclusions.
+        r502_skip = _make_run(502, started_at="2026-12-31T09:10:00Z", base=old_base)
+        for droid_conclusion in ("skipped", "success"):
+            with self.subTest(droid_conclusion=droid_conclusion):
+                with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+                    completed_review_details(
+                        _StubForge({400: r400, 502: r502_skip}, [r502_skip],
+                                   jobs_by_key={(502, 1): _make_jobs(droid_conclusion)}),
+                        [clean_ancestor, make_comment(502, reviewed_base=old_base, skipped=True)],
+                        head, 42, "main", base,
+                        is_trusted_ancestor=lambda a, b: (a, b) == (old_base, base),
+                    )
+                self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        # 15. Skipped completion published while its workflow run is still in progress stays Pending.
+        r505_live = make_run(505, status="in_progress", conclusion=None)
+        with self.assertRaises(ReviewEvidencePending):
+            completed_review_details(
+                FakeForge({505: r505_live}, [r505_live]),
+                [make_comment(505, skipped=True)], head, 42, "main", base,
+            )
+
 
 def load_tests(_loader, _tests, _pattern):
     return unittest.TestSuite(

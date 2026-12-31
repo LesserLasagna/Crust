@@ -414,6 +414,32 @@ def _authenticate_ancestor_base(forge, run, head, pr_number, base_ref, base_sha,
     return "trusted" if is_trusted_ancestor(candidate_base, base_sha) else "rejected"
 
 
+def _authenticate_run_base(forge, run, head, pr_number, base_ref, base_sha, *,
+                           workflow_ref, is_trusted_ancestor, workflow_match_cache):
+    if _matches_trusted_review_run(
+            forge, run, head, pr_number, base_ref, base_sha,
+            workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache):
+        return "trusted"
+    if is_trusted_ancestor is None or not isinstance(run, dict):
+        return "unmatched"
+    saw_rejected = False
+    for pr in run.get("pull_requests", []):
+        if (not isinstance(pr, dict) or pr.get("number") != pr_number
+                or not isinstance(pr.get("base"), dict)
+                or pr["base"].get("ref") != base_ref):
+            continue
+        status = _authenticate_ancestor_base(
+            forge, run, head, pr_number, base_ref, base_sha, pr["base"].get("sha"),
+            is_trusted_ancestor=is_trusted_ancestor,
+            workflow_match_cache=workflow_match_cache,
+        )
+        if status == "trusted":
+            return "trusted"
+        if status == "rejected":
+            saw_rejected = True
+    return "rejected" if saw_rejected else "unmatched"
+
+
 def completed_review_details(forge, comments, head, pr_number, base_ref, base_sha, *,
                              require_resolved=True, workflow_ref="main",
                              is_trusted_ancestor=None):
@@ -427,7 +453,6 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
     failed_sessions = []
     skipped_sessions = []
     older_unobserved_runs = []
-    accepted_ancestor_bases = set()
     completed_by_key = {}
     observed_completed_sessions = set()
     unobserved_success_sessions = {}
@@ -473,9 +498,15 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             active_run_id = int(active_marker[2])
             active_attempt = int(active_marker[3]) if active_marker[3] is not None else None
             active_run = forge.api(f"actions/runs/{active_run_id}")
-            if not _matches_trusted_review_run(
-                    forge, active_run, head, pr_number, base_ref, base_sha,
-                    workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache):
+            auth = _authenticate_run_base(
+                forge, active_run, head, pr_number, base_ref, base_sha,
+                workflow_ref=workflow_ref, is_trusted_ancestor=is_trusted_ancestor,
+                workflow_match_cache=workflow_match_cache,
+            )
+            if auth == "rejected":
+                saw_current_head_review = True
+                continue
+            if auth != "trusted":
                 continue
             live_attempt = active_run.get("run_attempt")
             if active_attempt is not None:
@@ -496,37 +527,25 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         if len(distinct_sessions) > 1:
             for dup_run_id, dup_attempt in distinct_sessions:
                 dup_run = forge.api(f"actions/runs/{dup_run_id}")
-                matched = _matches_trusted_review_run(
+                auth = _authenticate_run_base(
                     forge, dup_run, head, pr_number, base_ref, base_sha,
-                    workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache,
+                    workflow_ref=workflow_ref, is_trusted_ancestor=is_trusted_ancestor,
+                    workflow_match_cache=workflow_match_cache,
                 )
-                if not matched and isinstance(dup_run, dict):
-                    for pr in dup_run.get("pull_requests", []):
-                        if (not isinstance(pr, dict) or pr.get("number") != pr_number
-                                or not isinstance(pr.get("base"), dict)
-                                or pr["base"].get("ref") != base_ref):
-                            continue
-                        ancestor_status = _authenticate_ancestor_base(
-                            forge, dup_run, head, pr_number, base_ref, base_sha,
-                            pr["base"].get("sha"),
-                            is_trusted_ancestor=is_trusted_ancestor,
-                            workflow_match_cache=workflow_match_cache,
-                        )
-                        if ancestor_status == "trusted":
-                            matched = True
-                            break
-                        if ancestor_status == "rejected":
-                            saw_current_head_review = True
-                if matched:
-                    live_attempt = dup_run.get("run_attempt")
-                    if not isinstance(live_attempt, int) or live_attempt < dup_attempt:
-                        continue
+                if auth == "rejected":
                     saw_current_head_review = True
-                    if live_attempt > dup_attempt:
-                        _record_live_session(dup_run, dup_run_id, live_attempt, mark_failed_as_reviewed=True)
-                        continue
-                    observed_completed_sessions.add((dup_run_id, dup_attempt))
-                    failed_sessions.append(_session_order_key(dup_run, dup_run_id, dup_attempt))
+                    continue
+                if auth != "trusted":
+                    continue
+                live_attempt = dup_run.get("run_attempt")
+                if not isinstance(live_attempt, int) or live_attempt < dup_attempt:
+                    continue
+                saw_current_head_review = True
+                if live_attempt > dup_attempt:
+                    _record_live_session(dup_run, dup_run_id, live_attempt, mark_failed_as_reviewed=True)
+                    continue
+                observed_completed_sessions.add((dup_run_id, dup_attempt))
+                failed_sessions.append(_session_order_key(dup_run, dup_run_id, dup_attempt))
             continue
         marker = matching_completed[0]
         # Inspect only visible top-level summary text outside HTML comments, collapsed
@@ -541,9 +560,15 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             skip_run_id = int(marker[2])
             skip_attempt = int(marker[3])
             skip_run = forge.api(f"actions/runs/{skip_run_id}")
-            if not _matches_trusted_review_run(
-                    forge, skip_run, head, pr_number, base_ref, base_sha,
-                    workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache):
+            auth = _authenticate_run_base(
+                forge, skip_run, head, pr_number, base_ref, base_sha,
+                workflow_ref=workflow_ref, is_trusted_ancestor=is_trusted_ancestor,
+                workflow_match_cache=workflow_match_cache,
+            )
+            if auth == "rejected":
+                saw_current_head_review = True
+                continue
+            if auth != "trusted":
                 continue
             live_attempt = skip_run.get("run_attempt")
             if not isinstance(live_attempt, int) or live_attempt < skip_attempt:
@@ -553,14 +578,17 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 continue
             skip_key = (skip_run_id, skip_attempt)
             skip_order = _session_order_key(skip_run, skip_run_id, skip_attempt)
-            observed_completed_sessions.add(skip_key)
-            retained_state = _parse_single_state_marker(top_level)
-            has_same_head_state = (
-                isinstance(retained_state, dict)
-                and (retained_state.get("head") == head
-                     or retained_state.get("securityReviewedHead") == head)
-            )
-            skipped_sessions.append((skip_order, skip_run_id, skip_attempt, has_same_head_state))
+            if skip_run.get("status") in PENDING_RUN_STATUSES and skip_run.get("conclusion") is None:
+                pending_sessions.append(skip_order)
+            else:
+                observed_completed_sessions.add(skip_key)
+                retained_state = _parse_single_state_marker(top_level)
+                has_same_head_state = (
+                    isinstance(retained_state, dict)
+                    and (retained_state.get("head") == head
+                         or retained_state.get("securityReviewedHead") == head)
+                )
+                skipped_sessions.append((skip_order, skip_run_id, skip_attempt, has_same_head_state))
             continue
         value = _parse_single_state_marker(top_level)
         reviewed_base = value.get("securityReviewedBase") if isinstance(value, dict) else None
@@ -589,7 +617,6 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 workflow_match_cache=workflow_match_cache,
             )
             if ancestor_status == "trusted":
-                accepted_ancestor_bases.add(reviewed_base)
                 target_base_sha = reviewed_base
                 effective_workflow_ref = reviewed_base
             elif ancestor_status == "rejected":
@@ -671,21 +698,24 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
     for listed_run in workflow_runs:
         if not isinstance(listed_run, dict) or not isinstance(listed_run.get("id"), int):
             continue
-        if not (
-            _matches_trusted_review_run(
-                forge, listed_run, head, pr_number, base_ref, base_sha,
-                workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache)
-            or any(
-                _matches_trusted_review_run(
-                    forge, listed_run, head, pr_number, base_ref, ancestor_base,
-                    workflow_ref=ancestor_base, workflow_match_cache=workflow_match_cache)
-                for ancestor_base in accepted_ancestor_bases
-            )
-        ):
+        auth = _authenticate_run_base(
+            forge, listed_run, head, pr_number, base_ref, base_sha,
+            workflow_ref=workflow_ref, is_trusted_ancestor=is_trusted_ancestor,
+            workflow_match_cache=workflow_match_cache,
+        )
+        if auth == "rejected":
+            saw_current_head_review = True
+            continue
+        if auth != "trusted":
             continue
         listed_id = listed_run["id"]
         listed_attempt = listed_run.get("run_attempt")
         listed_session_attempt = listed_attempt if isinstance(listed_attempt, int) else 0
+        for superseded_key in [
+            key for key in completed_by_key
+            if key[0] == listed_id and key[1] < listed_session_attempt
+        ]:
+            completed_by_key.pop(superseded_key)
         listed_key = (listed_id, listed_session_attempt)
         listed_order = _session_order_key(listed_run, listed_id, listed_session_attempt)
         listed_status = listed_run.get("status")
