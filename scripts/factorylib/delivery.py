@@ -311,6 +311,7 @@ class Delivery:
         self.c = controller
         self.issue = issue
         self.work = f"factory/work-items/{controller.state['work_item']}-{controller.state['slug']}.md"
+        self._pending_refresh_head = None
 
     def forge(self, *args):
         return self.c.call([self.c.forge.binary, *args, "--repo", self.c.repository])
@@ -1219,7 +1220,7 @@ class Delivery:
             c.git("merge", "--no-edit", "origin/main")
             self._verify_refresh_invariants(kind, change_dir, had_change)
         c.state["head"] = c.git("rev-parse", "HEAD")
-        c.state["pending_refresh_head"] = c.state["head"]
+        self._pending_refresh_head = c.state["head"]
         c.state["evidence"] = []
         c.save()
         return main
@@ -1234,7 +1235,7 @@ class Delivery:
             refreshed_base = None
             # Only reuse an unpublished local checkpoint explicitly recorded by _apply_main_refresh
             # that still matches HEAD and integrates current origin/main; always re-verify invariants.
-            pending_head = c.state.get("pending_refresh_head")
+            pending_head = self._pending_refresh_head
             if (pending_head and pending_head == c.state["head"]
                     and hasattr(c, "execute") and hasattr(c, "git_binary") and hasattr(c, "head_needs_push")):
                 c.git("fetch", "origin", "main")
@@ -1261,8 +1262,7 @@ class Delivery:
                 self.push(branch, kind="implementation", checkpoint_stage=checkpoint_stage)
             else:
                 self.push(branch, kind="implementation")
-            c.state.pop("pending_refresh_head", None)
-            c.save()
+            self._pending_refresh_head = None
             try:
                 if needs_promote:
                     pre_promote_ids = self._refresh_live_pr_review_state(
@@ -1284,6 +1284,7 @@ class Delivery:
             return False
         if not self.quality(branch=branch, kind=kind):
             self.push(branch, kind=kind)
+        self._pending_refresh_head = None
         return True
 
     def merged(self, number, head):

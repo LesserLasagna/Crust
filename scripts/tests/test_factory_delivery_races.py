@@ -376,14 +376,14 @@ class DeliveryRaceTests(unittest.TestCase):
         delivery.refresh_stale_base_pr("feat/issue-42-demo", 42, OLD_BASE)
         delivery._apply_main_refresh.assert_called_once()
 
-        # With matching pending_refresh_head, reuse the checkpoint, re-verify invariants, and clear marker.
-        ctrl.state["pending_refresh_head"] = HEAD_A
+        # With matching _pending_refresh_head, reuse the checkpoint, re-verify invariants, and clear marker.
+        delivery._pending_refresh_head = HEAD_A
         pushes.clear()
         delivery._apply_main_refresh = mock.Mock(side_effect=AssertionError("must not charge second refresh"))
         delivery.refresh_stale_base_pr("feat/issue-42-demo", 42, OLD_BASE)
         self.assertEqual(pushes, [("feat/issue-42-demo", "implementation")])
         self.assertEqual(verified_invariants, ["implementation"])
-        self.assertNotIn("pending_refresh_head", ctrl.state)
+        self.assertIsNone(delivery._pending_refresh_head)
         delivery._apply_main_refresh.assert_not_called()
 
 
