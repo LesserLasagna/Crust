@@ -1266,16 +1266,17 @@ class FactoryForgeTests(unittest.TestCase):
         r10_ok = make_run(10, attempt=1, started_at="2026-12-31T10:00:00Z")
         r11_a1 = make_run(11, attempt=1, started_at="2026-12-31T10:05:00Z")
         r11_a2 = make_run(11, attempt=2, started_at="2026-12-31T10:10:00Z")
-        for r11_findings, req_res in (([], True), ([{"id": "f-1", "state": "open", "sev": "P1"}], False)):
-            with self.subTest(require_resolved=req_res):
-                with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
-                    completed_review_details(
-                        _StubForge({10: r10_ok, 11: r11_a1}, [r10_ok, r11_a2],
-                                   jobs_by_key={(11, 2): _make_jobs("skipped")}),
-                        [make_comment(10), make_comment(11, findings=r11_findings)],
-                        head, 42, "main", base, require_resolved=req_res,
-                    )
-                self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+        for detail_r11 in (r11_a1, r11_a2):
+            for r11_findings, req_res in (([], True), ([{"id": "f-1", "state": "open", "sev": "P1"}], False)):
+                with self.subTest(detail_attempt=detail_r11["run_attempt"], require_resolved=req_res):
+                    with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+                        completed_review_details(
+                            _StubForge({10: r10_ok, 11: detail_r11}, [r10_ok, r11_a2],
+                                       jobs_by_key={(11, 2): _make_jobs("skipped")}),
+                            [make_comment(10), make_comment(11, findings=r11_findings)],
+                            head, 42, "main", base, require_resolved=req_res,
+                        )
+                    self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
 
         # 17. Incomplete ancestor receipt (missing state marker) fails closed instead of looping Pending.
         r510 = _make_run(510, started_at="2026-12-31T09:10:00Z", base=old_base)

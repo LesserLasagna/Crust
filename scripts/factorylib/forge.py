@@ -451,7 +451,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
     failed_sessions = []
     skipped_sessions = []
     older_unobserved_runs = []
-    superseded_discovery_keys = set()
+    superseded_rerun_keys = set()
     completed_by_key = {}
     observed_completed_sessions = set()
     unobserved_success_sessions = {}
@@ -465,7 +465,8 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 and _session_known_cmp(order, existing) == 1):
             unobserved_success_sessions[key] = order
 
-    def _record_live_session(run_obj, session_run_id, session_attempt, *, mark_failed_as_reviewed):
+    def _record_live_session(run_obj, session_run_id, session_attempt, *,
+                             mark_failed_as_reviewed, superseding=False):
         nonlocal saw_current_head_review
         session_key = (session_run_id, session_attempt)
         session_order = _session_order_key(run_obj, session_run_id, session_attempt)
@@ -475,6 +476,8 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             pending_sessions.append(session_order)
         elif status == "completed" and conclusion == "success":
             _record_unobserved_success(session_key, session_order)
+            if superseding:
+                superseded_rerun_keys.add(session_key)
         else:
             if mark_failed_as_reviewed:
                 saw_current_head_review = True
@@ -514,7 +517,11 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 session_attempt = live_attempt
             else:
                 session_attempt = live_attempt if isinstance(live_attempt, int) else 0
-            _record_live_session(active_run, active_run_id, session_attempt, mark_failed_as_reviewed=True)
+            _record_live_session(
+                active_run, active_run_id, session_attempt,
+                mark_failed_as_reviewed=True,
+                superseding=(active_attempt is not None and live_attempt > active_attempt),
+            )
         completed_markers = _standalone_markers(
             top_level,
             r"droid-review-completed:v1 head=([a-f0-9]{40}) run=([0-9]+) attempt=([0-9]+)",
@@ -541,7 +548,10 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                     continue
                 saw_current_head_review = True
                 if live_attempt > dup_attempt:
-                    _record_live_session(dup_run, dup_run_id, live_attempt, mark_failed_as_reviewed=True)
+                    _record_live_session(
+                        dup_run, dup_run_id, live_attempt,
+                        mark_failed_as_reviewed=True, superseding=True,
+                    )
                     continue
                 observed_completed_sessions.add((dup_run_id, dup_attempt))
                 failed_sessions.append(_session_order_key(dup_run, dup_run_id, dup_attempt))
@@ -573,7 +583,10 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             if not isinstance(live_attempt, int) or live_attempt < skip_attempt:
                 continue
             if live_attempt > skip_attempt:
-                _record_live_session(skip_run, skip_run_id, live_attempt, mark_failed_as_reviewed=True)
+                _record_live_session(
+                    skip_run, skip_run_id, live_attempt,
+                    mark_failed_as_reviewed=True, superseding=True,
+                )
                 continue
             skip_key = (skip_run_id, skip_attempt)
             skip_order = _session_order_key(skip_run, skip_run_id, skip_attempt)
@@ -642,7 +655,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         conclusion = run.get("conclusion")
         if live_attempt > attempt_num:
             # A newer rerun attempt of this workflow run supersedes the completed marker's attempt.
-            _record_live_session(run, run_id, live_attempt, mark_failed_as_reviewed=False)
+            _record_live_session(run, run_id, live_attempt, mark_failed_as_reviewed=False, superseding=True)
             continue
         session_key = (run_id, attempt_num)
         session_order = _session_order_key(run, run_id, attempt_num)
@@ -677,7 +690,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 failed_sessions.append(session_order)
                 continue
             if live_attempt_after > attempt_num:
-                _record_live_session(run_after, run_id, live_attempt_after, mark_failed_as_reviewed=False)
+                _record_live_session(run_after, run_id, live_attempt_after, mark_failed_as_reviewed=False, superseding=True)
                 continue
             if not _jobs_have_succeeded_droid_steps(jobs):
                 failed_sessions.append(session_order)
@@ -732,7 +745,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         listed_conclusion = listed_run.get("conclusion")
         if superseded_keys:
             if listed_status == "completed" and listed_conclusion == "success":
-                superseded_discovery_keys.add(listed_key)
+                superseded_rerun_keys.add(listed_key)
             elif listed_status == "completed" and listed_conclusion in ("skipped", "neutral"):
                 failed_sessions.append(listed_order)
         if listed_status in PENDING_RUN_STATUSES and listed_conclusion is None:
@@ -758,7 +771,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             continue
         if _has_succeeded_droid_review_steps(forge, session_key[0], session_key[1]):
             pending_sessions.append(session_order)
-        elif session_key in superseded_discovery_keys:
+        elif session_key in superseded_rerun_keys and (saw_current_head_review or completed_by_key):
             failed_sessions.append(session_order)
     if any(
         all(not _is_known_not_newer(p, c[0]) for c in completed_by_key.values())
