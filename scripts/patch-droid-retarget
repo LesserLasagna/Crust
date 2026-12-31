@@ -44,7 +44,9 @@ MARKERS_CLOSED_FIXED_ANCHOR = (
 MARKERS_CLOSED_FIXED_REPLACEMENT = (
     MARKERS_CLOSED_FIXED_ANCHOR
     + "\n"
-    + '        ...(finding.fixedReplyState === "confirmed"\n'
+    + '        ...((finding.fixedReplyState === "needed" ||\n'
+    + '          finding.fixedReplyState === "ambiguous" ||\n'
+    + '          finding.fixedReplyState === "confirmed")\n'
     + "          ? { fixedReplyState: finding.fixedReplyState }\n"
     + "          : {}),"
 )
@@ -397,6 +399,7 @@ LIFECYCLE_RESOLVE_REPLACEMENT = (
     "  replyConfirmed?: boolean;\n"
     "  onReplyConfirmed?: () => void;\n"
     "  onReplyAmbiguous?: () => void;\n"
+    "  onSkipAutoResolve?: () => void;\n"
     "}): Promise<void> {\n"
     "  if (options.thread.resolved) return;\n"
     "  const verifiedViewer = options.viewer ?? options.thread.trustedViewer;\n"
@@ -416,14 +419,19 @@ LIFECYCLE_RESOLVE_REPLACEMENT = (
     "    if (\n"
     "      !matchesRootFinding(options.thread.comments) ||\n"
     "      options.thread.comments.some((comment) => !comment.byDroid)\n"
-    "    )\n"
+    "    ) {\n"
+    "      options.onSkipAutoResolve?.();\n"
     "      return;\n"
+    "    }\n"
     "    const liveBefore = await loadDroidThreadById({\n"
     "      octokit: options.octokit,\n"
     "      threadId: options.thread.nodeId,\n"
     "      viewer: verifiedViewer,\n"
     "    });\n"
-    "    if (!liveBefore) return;\n"
+    "    if (!liveBefore) {\n"
+    "      options.onSkipAutoResolve?.();\n"
+    "      return;\n"
+    "    }\n"
     "    if (liveBefore.resolved) {\n"
     "      options.thread.resolved = true;\n"
     "      if (\n"
@@ -438,8 +446,10 @@ LIFECYCLE_RESOLVE_REPLACEMENT = (
     "    if (\n"
     "      !matchesRootFinding(liveBefore.comments) ||\n"
     "      liveBefore.comments.some((comment) => !comment.byDroid)\n"
-    "    )\n"
+    "    ) {\n"
+    "      options.onSkipAutoResolve?.();\n"
     "      return;\n"
+    "    }\n"
     "    const alreadyReplied =\n"
     "      Boolean(expectedReply) &&\n"
     "      (options.thread.comments.some(\n"
@@ -493,7 +503,10 @@ LIFECYCLE_RESOLVE_REPLACEMENT = (
     "      threadId: options.thread.nodeId,\n"
     "      viewer: verifiedViewer,\n"
     "    });\n"
-    "    if (!liveAfter) return;\n"
+    "    if (!liveAfter) {\n"
+    "      options.onSkipAutoResolve?.();\n"
+    "      return;\n"
+    "    }\n"
     "    if (liveAfter.resolved) {\n"
     "      options.thread.resolved = true;\n"
     "      return;\n"
@@ -501,8 +514,10 @@ LIFECYCLE_RESOLVE_REPLACEMENT = (
     "    if (\n"
     "      !matchesRootFinding(liveAfter.comments) ||\n"
     "      liveAfter.comments.some((comment) => !comment.byDroid)\n"
-    "    )\n"
+    "    ) {\n"
+    "      options.onSkipAutoResolve?.();\n"
     "      return;\n"
+    "    }\n"
     "    options.thread.comments = liveAfter.comments;\n"
     "  }"
 )
@@ -538,6 +553,7 @@ POST_REVIEW_RESOLVE_REPLACEMENT = (
     '                prior.fixedReplyState === "needed"\n'
     "              ? prior.fixedReplyState\n"
     '              : "needed";\n'
+    "        let autoResolveSkipped = false;\n"
     "        if (thread && !thread.resolved)\n"
     "          await optionalGitHubOperation(() => {\n"
     "            return resolveDroidThread({\n"
@@ -555,9 +571,12 @@ POST_REVIEW_RESOLVE_REPLACEMENT = (
     "              onReplyAmbiguous: () => {\n"
     '                if (replyState === "needed") replyState = "ambiguous";\n'
     "              },\n"
+    "              onSkipAutoResolve: () => {\n"
+    "                autoResolveSkipped = true;\n"
+    "              },\n"
     "            });\n"
     "          }, lifecycleWarning(lifecycle));\n"
-    "        if (thread?.resolved) {\n"
+    "        if (thread?.resolved || autoResolveSkipped) {\n"
     "          finding.pendingThreadAction = undefined;\n"
     "          finding.fixedReplyState =\n"
     '            replyState === "confirmed" ? "confirmed" : undefined;\n'

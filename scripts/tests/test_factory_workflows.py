@@ -458,6 +458,8 @@ class FeaturePipelineWorkflowTests(unittest.TestCase):
             self.assertIn("not confirmed on GitHub", lc.read_text())
             self.assertIn("onReplyConfirmed", post_review.read_text())
             self.assertIn("onReplyAmbiguous", post_review.read_text())
+            self.assertIn("onSkipAutoResolve", lc.read_text())
+            self.assertIn("onSkipAutoResolve", post_review.read_text())
             self.assertNotIn("full: options.full,", lc.read_text())
             self.assertIn('if (context.eventAction === "edited") return false;', tag.read_text())
             self.assertIn("await octokit.rest.pulls.get(", tag.read_text())

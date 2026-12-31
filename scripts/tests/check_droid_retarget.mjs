@@ -7,7 +7,7 @@ import vm from "node:vm";
 const root = resolve(process.argv[2]);
 function load(relative, name, scope) {
   const source = stripTypeScriptTypes(readFileSync(`${root}/src/${relative}`, "utf8"));
-  const match = source.match(new RegExp(`(?:export )?((?:async )?function ${name}\\([\\s\\S]*?^})`, "m"));
+  const match = source.match(new RegExp(`(?:export )?((?:async )?function ${name}\\s*\\([\\s\\S]*?^})`, "m"));
   assert.ok(match, `missing upstream function ${name}`);
   return vm.runInNewContext(`(${match[1]})`, scope);
 }
@@ -411,10 +411,13 @@ for (const {
       { id: 11, body: "Maintainer objection", byDroid: false },
     ],
   };
+  let humanSkipped = false;
   await resolveThread({
     octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
     thread: humanThread, head, reply: true,
+    onSkipAutoResolve: () => { humanSkipped = true; },
   });
+  assert.equal(humanSkipped, true, "declined human-participated thread must invoke onSkipAutoResolve");
   assert.equal(humanThread.resolved, false, "auto-resolve must not resolve a human-participated thread");
   assert.equal(byIdReads, 0, "human-participated snapshot should short-circuit before refresh");
   assert.equal(replies, 0, "auto-resolve must not reply on a human-participated thread");
@@ -491,6 +494,7 @@ for (const {
     comments: [{ id: 24, body: markerBody, byDroid: true }],
   };
   let replyState = "needed";
+  let retrySkipped = false;
   failNextByIdReads = 1;
   await assert.rejects(
     resolveThread({
@@ -498,10 +502,12 @@ for (const {
       thread: retryThread, head, reply: replyState === "needed", replyConfirmed: replyState === "confirmed",
       onReplyConfirmed: () => { replyState = "confirmed"; },
       onReplyAmbiguous: () => { if (replyState === "needed") replyState = "ambiguous"; },
+      onSkipAutoResolve: () => { retrySkipped = true; },
     }),
     /Transient GraphQL refresh unavailable/,
     "transient refresh error must throw so optionalGitHubOperation can retry and warn",
   );
+  assert.equal(retrySkipped, false, "transient refresh error must not invoke onSkipAutoResolve");
   assert.equal(replyState, "needed", "refresh failure before reply must keep replyState needed");
   assert.equal(retryThread.resolved, false, "failed refresh must not mark thread resolved");
   await resolveThread({
@@ -567,16 +573,19 @@ for (const {
     /Upstream 500/,
   );
   assert.equal(ambigState, "ambiguous", "500 error must record ambiguous replyState");
+  let ambigSkipped = false;
   await assert.rejects(
     resolveThread({
       octokit: resolveOctokit, owner: "owner", repo: "repo", prNumber: 7,
       thread: ambigUnconfirmed, head, reply: ambigState === "needed", replyConfirmed: false,
       onReplyConfirmed: () => { ambigState = "confirmed"; },
       onReplyAmbiguous: () => { if (ambigState === "needed") ambigState = "ambiguous"; },
+      onSkipAutoResolve: () => { ambigSkipped = true; },
     }),
     /not confirmed on GitHub/,
     "unconfirmed ambiguous reply must surface an error for retries/warnings rather than silently returning",
   );
+  assert.equal(ambigSkipped, false, "unconfirmed ambiguous reply must not invoke onSkipAutoResolve");
   assert.equal(replies - repliesBeforeAmbig, 1, "ambiguous retry must not duplicate POST");
   assert.equal(ambigUnconfirmed.resolved, false, "unconfirmed ambiguous reply must not resolve without fixed reply");
   assert.equal(resolves, 1, "unconfirmed ambiguous reply must not call resolveReviewThread");
