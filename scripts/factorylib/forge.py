@@ -50,8 +50,7 @@ class Forge:
         return min(default, remaining)
 
     def _check_deadline_exhausted(self):
-        if self._deadline is not None and time.monotonic() >= self._deadline:
-            raise ValueError("external wait budget exhausted during forge read; resume this PR")
+        self._effective_timeout()
 
     def _execute(self, argv):
         try:
@@ -277,24 +276,38 @@ def _session_order_key(run, run_id, attempt_num):
     return (stamp, run_id, attempt_num)
 
 
-def _session_cmp(left, right):
-    if left[0] is not None and right[0] is not None and left[0] != right[0]:
-        return -1 if left[0] < right[0] else 1
-    left_id = (left[1], left[2])
-    right_id = (right[1], right[2])
-    return -1 if left_id < right_id else (1 if left_id > right_id else 0)
+def _session_known_cmp(left, right):
+    """Compare session orders when unambiguous; return None for mixed dated/undated run IDs."""
+    if left[1:] == right[1:]:
+        return 0
+    if left[0] is not None and right[0] is not None:
+        left_key = (left[0], left[1], left[2])
+        right_key = (right[0], right[1], right[2])
+        return -1 if left_key < right_key else (1 if left_key > right_key else 0)
+    if left[0] is None and right[0] is None:
+        left_id = (left[1], left[2])
+        right_id = (right[1], right[2])
+        return -1 if left_id < right_id else (1 if left_id > right_id else 0)
+    if left[1] == right[1]:
+        return -1 if left[2] < right[2] else 1
+    return None
 
 
-def _session_gt(left, right):
-    return _session_cmp(left, right) > 0
+def _is_known_not_newer(left, right):
+    cmp_val = _session_known_cmp(left, right)
+    return cmp_val is not None and cmp_val <= 0
 
 
-def _session_ge(left, right):
-    return _session_cmp(left, right) >= 0
+def _is_known_strictly_older(left, right):
+    cmp_val = _session_known_cmp(left, right)
+    return cmp_val is not None and cmp_val < 0
 
 
-def _session_le(left, right):
-    return _session_cmp(left, right) <= 0
+def _may_block(challenger, incumbent, *, strict):
+    cmp_val = _session_known_cmp(challenger, incumbent)
+    if cmp_val is None:
+        return True
+    return cmp_val > 0 if strict else cmp_val >= 0
 
 
 def _jobs_have_succeeded_droid_steps(jobs):
@@ -396,36 +409,38 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
     any_security = r"security review:\s*(?:no findings\.|[1-9][0-9]*\s+(?:open\s+|security\s+)?findings?\b)"
     security_pattern = clean_security if require_resolved else any_security
     saw_current_head_review = False
-    best_pending = None
-    best_failed = None
-    best_skipped = None
+    pending_sessions = []
+    failed_sessions = []
+    skipped_sessions = []
     skipped_retained_same_head = False
-    best_completed = None
+    completed_sessions = []
+    completed_by_key = {}
     observed_completed_sessions = set()
     unobserved_success_sessions = {}
     workflow_match_cache = {}
 
     def _record_unobserved_success(key, order):
         existing = unobserved_success_sessions.get(key)
-        if existing is None or _session_gt(order, existing):
+        if existing is None or (existing[0] is None and order[0] is not None):
+            unobserved_success_sessions[key] = order
+        elif (existing[0] is not None and order[0] is not None
+                and _session_known_cmp(order, existing) == 1):
             unobserved_success_sessions[key] = order
 
     def _record_live_session(run_obj, session_run_id, session_attempt, *, mark_failed_as_reviewed):
-        nonlocal best_pending, best_failed, saw_current_head_review
+        nonlocal saw_current_head_review
         session_key = (session_run_id, session_attempt)
         session_order = _session_order_key(run_obj, session_run_id, session_attempt)
         status = run_obj.get("status")
         conclusion = run_obj.get("conclusion")
         if status in PENDING_RUN_STATUSES and conclusion is None:
-            if best_pending is None or _session_gt(session_order, best_pending):
-                best_pending = session_order
+            pending_sessions.append(session_order)
         elif status == "completed" and conclusion == "success":
             _record_unobserved_success(session_key, session_order)
         else:
             if mark_failed_as_reviewed:
                 saw_current_head_review = True
-            if best_failed is None or _session_gt(session_order, best_failed):
-                best_failed = session_order
+            failed_sessions.append(session_order)
 
     for comment in comments:
         if comment.get("user", {}).get("login") not in TRUSTED_REVIEW_BOT_REST_LOGINS:
@@ -467,14 +482,32 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         if len(distinct_sessions) > 1:
             for dup_run_id, dup_attempt in distinct_sessions:
                 dup_run = forge.api(f"actions/runs/{dup_run_id}")
-                if _matches_trusted_review_run(
-                        forge, dup_run, head, pr_number, base_ref, base_sha,
-                        workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache):
+                matched = _matches_trusted_review_run(
+                    forge, dup_run, head, pr_number, base_ref, base_sha,
+                    workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache,
+                )
+                if not matched and is_trusted_ancestor is not None and isinstance(dup_run, dict):
+                    for pr in dup_run.get("pull_requests", []):
+                        if (not isinstance(pr, dict) or pr.get("number") != pr_number
+                                or not isinstance(pr.get("base"), dict)
+                                or pr["base"].get("ref") != base_ref):
+                            continue
+                        cand_base = pr["base"].get("sha")
+                        if (isinstance(cand_base, str)
+                                and re.fullmatch(r"[a-f0-9]{40}", cand_base)
+                                and cand_base != base_sha
+                                and _matches_trusted_review_run(
+                                    forge, dup_run, head, pr_number, base_ref, cand_base,
+                                    workflow_ref=cand_base,
+                                    workflow_match_cache=workflow_match_cache)):
+                            if is_trusted_ancestor(cand_base, base_sha):
+                                matched = True
+                                break
+                            saw_current_head_review = True
+                if matched:
                     saw_current_head_review = True
                     observed_completed_sessions.add((dup_run_id, dup_attempt))
-                    dup_order = _session_order_key(dup_run, dup_run_id, dup_attempt)
-                    if best_failed is None or _session_gt(dup_order, best_failed):
-                        best_failed = dup_order
+                    failed_sessions.append(_session_order_key(dup_run, dup_run_id, dup_attempt))
             continue
         marker = matching_completed[0]
         # Inspect only visible top-level summary text outside HTML comments, collapsed
@@ -502,8 +535,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             skip_key = (skip_run_id, skip_attempt)
             skip_order = _session_order_key(skip_run, skip_run_id, skip_attempt)
             observed_completed_sessions.add(skip_key)
-            if best_skipped is None or _session_gt(skip_order, best_skipped):
-                best_skipped = skip_order
+            skipped_sessions.append(skip_order)
             retained_state = _parse_single_state_marker(top_level)
             has_same_head_state = (
                 isinstance(retained_state, dict)
@@ -562,8 +594,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         session_order = _session_order_key(run, run_id, attempt_num)
         observed_completed_sessions.add(session_key)
         if status in PENDING_RUN_STATUSES and conclusion is None:
-            if best_pending is None or _session_gt(session_order, best_pending):
-                best_pending = session_order
+            pending_sessions.append(session_order)
             continue
         if status == "completed" and conclusion == "success":
             payload_valid = (
@@ -575,8 +606,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 and bool(re.search(security_pattern, summary_body, re.I))
             )
             if not payload_valid:
-                if best_failed is None or _session_gt(session_order, best_failed):
-                    best_failed = session_order
+                failed_sessions.append(session_order)
                 continue
             jobs = _fetch_attempt_jobs(forge, run_id, attempt_num)
             # Re-read the run after fetching attempt-scoped jobs so a rerun starting mid-verification
@@ -585,34 +615,30 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             if not _matches_trusted_review_run(
                     forge, run_after, head, pr_number, base_ref, target_base_sha,
                     workflow_ref=effective_workflow_ref, workflow_match_cache=workflow_match_cache):
-                if best_failed is None or _session_gt(session_order, best_failed):
-                    best_failed = session_order
+                failed_sessions.append(session_order)
                 continue
             live_attempt_after = run_after.get("run_attempt")
             if not isinstance(live_attempt_after, int) or live_attempt_after < attempt_num:
-                if best_failed is None or _session_gt(session_order, best_failed):
-                    best_failed = session_order
+                failed_sessions.append(session_order)
                 continue
             if live_attempt_after > attempt_num:
                 _record_live_session(run_after, run_id, live_attempt_after, mark_failed_as_reviewed=False)
                 continue
             if not _jobs_have_succeeded_droid_steps(jobs):
-                if best_failed is None or _session_gt(session_order, best_failed):
-                    best_failed = session_order
+                failed_sessions.append(session_order)
                 continue
             is_resolved = (
                 valid_findings(value.get("findings"), require_resolved=True)
                 and bool(re.search(clean_security, summary_body, re.I))
             )
-            if best_completed is None or _session_gt(session_order, best_completed[0]):
-                best_completed = (session_order, session_key, value, is_resolved)
-            elif (session_key == best_completed[1]
-                    and (value != best_completed[2] or is_resolved != best_completed[3])):
-                if best_failed is None or _session_gt(session_order, best_failed):
-                    best_failed = session_order
+            existing_payload = completed_by_key.get(session_key)
+            if existing_payload is None:
+                completed_by_key[session_key] = (value, is_resolved)
+                completed_sessions.append((session_order, session_key, value, is_resolved))
+            elif existing_payload != (value, is_resolved):
+                failed_sessions.append(session_order)
         else:
-            if best_failed is None or _session_gt(session_order, best_failed):
-                best_failed = session_order
+            failed_sessions.append(session_order)
     # Discover newer matching workflow runs that may be queued or running before the action
     # publishes its active summary marker, failing closed if discovery exceeds its page bound.
     runs_payload = forge.api(
@@ -639,45 +665,52 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         listed_status = listed_run.get("status")
         listed_conclusion = listed_run.get("conclusion")
         if listed_status in PENDING_RUN_STATUSES and listed_conclusion is None:
-            if best_pending is None or _session_gt(listed_order, best_pending):
-                best_pending = listed_order
+            pending_sessions.append(listed_order)
         elif listed_status == "completed" and listed_conclusion == "success":
             _record_unobserved_success(listed_key, listed_order)
         elif (listed_status == "completed"
                 and listed_conclusion not in ("success", "skipped", "neutral")):
             saw_current_head_review = True
-            if best_failed is None or _session_gt(listed_order, best_failed):
-                best_failed = listed_order
+            failed_sessions.append(listed_order)
     for session_key, session_order in unobserved_success_sessions.items():
         if session_key in observed_completed_sessions:
             continue
-        if best_skipped is not None and _session_le(session_order, best_skipped):
+        if any(_is_known_not_newer(session_order, s) for s in skipped_sessions):
             if (skipped_retained_same_head and not saw_current_head_review
-                    and _session_cmp(session_order, best_skipped) < 0):
+                    and any(_is_known_strictly_older(session_order, s) for s in skipped_sessions)):
                 if _has_succeeded_droid_review_steps(forge, session_key[0], session_key[1]):
                     saw_current_head_review = True
             continue
-        if best_completed is not None and _session_le(session_order, best_completed[0]):
+        if any(_is_known_not_newer(session_order, c[0]) for c in completed_sessions):
             continue
-        if best_failed is not None and _session_le(session_order, best_failed):
+        if any(_is_known_not_newer(session_order, f) for f in failed_sessions):
             continue
-        if best_pending is not None and _session_le(session_order, best_pending):
+        if any(_is_known_not_newer(session_order, p) for p in pending_sessions):
             continue
         if _has_succeeded_droid_review_steps(forge, session_key[0], session_key[1]):
-            best_pending = session_order
-    if (best_pending is not None
-            and (best_completed is None or _session_gt(best_pending, best_completed[0]))
-            and (best_failed is None or _session_gt(best_pending, best_failed))
-            and (best_skipped is None or _session_gt(best_pending, best_skipped))):
+            pending_sessions.append(session_order)
+    if any(
+        all(_may_block(p, c[0], strict=True) for c in completed_sessions)
+        and all(_may_block(p, f, strict=True) for f in failed_sessions)
+        and all(_may_block(p, s, strict=True) for s in skipped_sessions)
+        for p in pending_sessions
+    ):
         raise ReviewEvidencePending("current-head code/security review run is still in progress")
-    if best_failed is not None and (best_completed is None or _session_ge(best_failed, best_completed[0])):
+    if any(all(_may_block(f, c[0], strict=False) for c in completed_sessions) for f in failed_sessions):
         raise ValueError("current-head code/security review failed verification")
-    if best_skipped is not None and (best_completed is None or _session_ge(best_skipped, best_completed[0])):
+    if any(all(_may_block(s, c[0], strict=False) for c in completed_sessions) for s in skipped_sessions):
         if saw_current_head_review:
             raise ValueError("current-head code/security review failed verification")
         raise ReviewEvidenceMissing("no trusted current-head completed code/security review")
-    if best_completed is not None:
-        return best_completed[1][0], best_completed[2], best_completed[3]
+    if completed_sessions:
+        winners = [
+            c for c in completed_sessions
+            if all(_is_known_not_newer(other[0], c[0]) for other in completed_sessions)
+        ]
+        if not winners:
+            raise ValueError("current-head code/security review failed verification")
+        winner = winners[0]
+        return winner[1][0], winner[2], winner[3]
     if saw_current_head_review:
         raise ValueError("current-head code/security review failed verification")
     raise ReviewEvidenceMissing("no trusted current-head completed code/security review")

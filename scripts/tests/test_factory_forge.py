@@ -1279,6 +1279,69 @@ class FactoryForgeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "forge read timed out; retry"):
             unbounded_exp.read("api", "repos/LesserLasagna/Crust")
 
+        # 5. Mixed-timestamp 3-session cycle (dated clean 300 @ 10:00, newer 100 @ 11:00, undated 200)
+        # must stay order-independent and fail closed in both enumeration orders.
+        r300_cycle = make_run(300, started_at="2026-12-31T10:00:00Z")
+        for label, status_100, concl_100, status_200, concl_200, expect_pending in (
+            ("pending", "in_progress", None, "queued", None, True),
+            ("failed", "completed", "failure", "completed", "failure", False),
+        ):
+            r100_late = make_run(100, status=status_100, conclusion=concl_100, started_at="2026-12-31T11:00:00Z")
+            r200_undated = make_run(200, status=status_200, conclusion=concl_200)
+            for order in ([r100_late, r200_undated, r300_cycle], [r200_undated, r100_late, r300_cycle]):
+                with self.subTest(case=label, first=order[0]["id"]):
+                    if expect_pending:
+                        with self.assertRaises(ReviewEvidencePending):
+                            completed_review_details(
+                                FakeForge({100: r100_late, 200: r200_undated, 300: r300_cycle}, order),
+                                [make_comment(300)], head, 42, "main", base,
+                            )
+                    else:
+                        with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+                            completed_review_details(
+                                FakeForge({100: r100_late, 200: r200_undated, 300: r300_cycle}, order),
+                                [make_comment(300)], head, 42, "main", base,
+                            )
+                        self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        # 6. Ambiguous duplicate completion markers against a trusted ancestor base block older clean evidence.
+        old_base = "c" * 40
+        ancestor_state = json.dumps({
+            "head": head, "securityReviewedHead": head, "securityReviewedBase": old_base, "findings": [],
+        })
+        r400 = dict(make_run(400, started_at="2026-12-31T09:00:00Z"),
+                    pull_requests=[{"number": 42, "base": {"ref": "main", "sha": old_base}}])
+        r401 = dict(make_run(401, started_at="2026-12-31T09:05:00Z"),
+                    pull_requests=[{"number": 42, "base": {"ref": "main", "sha": old_base}}])
+        r402 = dict(make_run(402, started_at="2026-12-31T09:06:00Z"),
+                    pull_requests=[{"number": 42, "base": {"ref": "main", "sha": old_base}}])
+        clean_ancestor = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=400 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {ancestor_state} -->\n"
+                "Security review: no findings.\n"
+            ),
+        }
+        dup_ancestor = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=401 attempt=1 -->\n"
+                f"<!-- droid-review-completed:v1 head={head} run=402 attempt=1 -->\n"
+                f"<!-- droid-review-state:v1 {ancestor_state} -->\n"
+                "Security review: no findings.\n"
+            ),
+        }
+        with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+            completed_review_details(
+                FakeForge({400: r400, 401: r401, 402: r402}, []),
+                [clean_ancestor, dup_ancestor], head, 42, "main", base,
+                is_trusted_ancestor=lambda a, b: (a, b) == (old_base, base),
+            )
+        self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
 
 def load_tests(_loader, _tests, _pattern):
     return unittest.TestSuite(
