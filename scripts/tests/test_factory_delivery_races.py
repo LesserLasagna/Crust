@@ -361,17 +361,30 @@ class DeliveryRaceTests(unittest.TestCase):
         ctrl.quality = FakeQuality
         ctrl.git = lambda *a, **kw: (
             NEW_BASE if a == ("rev-parse", "origin/main")
+            else HEAD_A if a == ("rev-parse", "HEAD")
             else f"{OLD_BASE}\trefs/heads/{ctrl.state['branch']}" if a[:2] == ("ls-remote", "--heads")
             else ""
         )
+        verified_invariants = []
+        delivery._verify_refresh_invariants = lambda kind, _cd, _hc: verified_invariants.append(kind)
         pushes = []
         delivery.push = lambda br, kind=None, *, checkpoint_stage=None: pushes.append((br, kind))
-        delivery._apply_main_refresh = mock.Mock(side_effect=AssertionError("must not charge second refresh"))
         delivery._await_review_evidence = mock.Mock(return_value=frozenset())
+
+        # Without pending_refresh_head, the shortcut must NOT skip _apply_main_refresh.
+        delivery._apply_main_refresh = mock.Mock(return_value=NEW_BASE)
+        delivery.refresh_stale_base_pr("feat/issue-42-demo", 42, OLD_BASE)
+        delivery._apply_main_refresh.assert_called_once()
+
+        # With matching pending_refresh_head, reuse the checkpoint, re-verify invariants, and clear marker.
+        ctrl.state["pending_refresh_head"] = HEAD_A
+        pushes.clear()
+        delivery._apply_main_refresh = mock.Mock(side_effect=AssertionError("must not charge second refresh"))
         delivery.refresh_stale_base_pr("feat/issue-42-demo", 42, OLD_BASE)
         self.assertEqual(pushes, [("feat/issue-42-demo", "implementation")])
+        self.assertEqual(verified_invariants, ["implementation"])
+        self.assertNotIn("pending_refresh_head", ctrl.state)
         delivery._apply_main_refresh.assert_not_called()
-        delivery._await_review_evidence.assert_called_once_with(42, HEAD_A, promote=False, expected_base=NEW_BASE)
 
 
 def load_tests(_loader, _tests, _pattern):

@@ -738,11 +738,11 @@ class Delivery:
             verified_bot_ids = self.ensure_no_blocking_pr_review_state(
                 existing=initial_prs,
                 expected_head=c.state["head"] if source == "droid-review" else None,
-                promote_pending_draft=True,
+                promote_pending_draft=(source == "scorers"),
                 refresh_kind="implementation",
                 expected_pr_number=expected_pr_number,
             )
-            if source == "scorers" and c.state["head"] != before_head:
+            if c.state["head"] != before_head:
                 return False
             if source == "droid-review":
                 if original_pr_number is None:
@@ -1150,6 +1150,31 @@ class Delivery:
                     raise ValueError(f"external wait budget exhausted: {error}; resume this PR") from None
                 time.sleep(min(0.2, remaining))
 
+    def _verify_refresh_invariants(self, kind, change_dir, had_change):
+        if kind == "implementation":
+            self.verify_handoff_invariants(require_handoff_status=True)
+        elif kind == "metadata":
+            self.verify_work_item_status(
+                allowed=("done",), error="metadata refresh must keep work-item status at done")
+        elif kind == "active_change":
+            if not change_dir.exists():
+                raise ValueError("active-change refresh cannot remove the active change directory")
+            self.verify_work_item_status(
+                allowed=STAGES, error="active-change refresh must keep work-item status nonterminal")
+            self.verify_no_conflicting_archive()
+            self.c.intake()
+        elif kind == "partial_handoff":
+            if had_change:
+                if not change_dir.exists():
+                    raise ValueError("active-change refresh cannot remove the active change directory")
+                self.verify_work_item_status(
+                    allowed=STAGES, error="handoff revision must keep work-item status nonterminal")
+                self.verify_active_change_tasks(change_dir)
+                self.verify_no_conflicting_archive()
+                self.c.run_intake()
+            else:
+                self.verify_handoff_invariants(require_handoff_status=False)
+
     def _apply_main_refresh(self, stale_base=None, kind=None, *, checkpoint_stage=None):
         c = self.c
         c.git("fetch", "origin", "main")
@@ -1192,30 +1217,9 @@ class Delivery:
             else:
                 c.publish()
             c.git("merge", "--no-edit", "origin/main")
-            if kind == "implementation":
-                self.verify_handoff_invariants(require_handoff_status=True)
-            elif kind == "metadata":
-                self.verify_work_item_status(
-                    allowed=("done",), error="metadata refresh must keep work-item status at done")
-            elif kind == "active_change":
-                if not change_dir.exists():
-                    raise ValueError("active-change refresh cannot remove the active change directory")
-                self.verify_work_item_status(
-                    allowed=STAGES, error="active-change refresh must keep work-item status nonterminal")
-                self.verify_no_conflicting_archive()
-                c.intake()
-            elif kind == "partial_handoff":
-                if had_change:
-                    if not change_dir.exists():
-                        raise ValueError("active-change refresh cannot remove the active change directory")
-                    self.verify_work_item_status(
-                        allowed=STAGES, error="handoff revision must keep work-item status nonterminal")
-                    self.verify_active_change_tasks(change_dir)
-                    self.verify_no_conflicting_archive()
-                    c.run_intake()
-                else:
-                    self.verify_handoff_invariants(require_handoff_status=False)
+            self._verify_refresh_invariants(kind, change_dir, had_change)
         c.state["head"] = c.git("rev-parse", "HEAD")
+        c.state["pending_refresh_head"] = c.state["head"]
         c.state["evidence"] = []
         c.save()
         return main
@@ -1228,16 +1232,23 @@ class Delivery:
         c = self.c
         while True:
             refreshed_base = None
-            # Reuse an unpublished local checkpoint that already integrates current origin/main
-            # instead of charging another main-refresh attempt for a redundant same-tree commit.
-            if hasattr(c, "execute") and hasattr(c, "git_binary") and hasattr(c, "head_needs_push"):
+            # Only reuse an unpublished local checkpoint explicitly recorded by _apply_main_refresh
+            # that still matches HEAD and integrates current origin/main; always re-verify invariants.
+            pending_head = c.state.get("pending_refresh_head")
+            if (pending_head and pending_head == c.state["head"]
+                    and hasattr(c, "execute") and hasattr(c, "git_binary") and hasattr(c, "head_needs_push")):
                 c.git("fetch", "origin", "main")
                 main_sha = c.git("rev-parse", "origin/main")
+                local_head = c.git("rev-parse", "HEAD")
                 code, _ = c.execute(
                     [c.git_binary, "merge-base", "--is-ancestor", "origin/main", "HEAD"],
                     cwd=c.checkout, env=c.clean_env(),
                 )
-                if code == 0 and c.head_needs_push(branch):
+                if local_head == pending_head and code == 0 and c.head_needs_push(branch):
+                    change_dir = c.checkout / "openspec/changes" / c.state["slug"]
+                    self._verify_refresh_invariants(kind, change_dir, change_dir.exists())
+                    c.state["evidence"] = []
+                    c.save()
                     refreshed_base = main_sha
             if refreshed_base is None:
                 refreshed_base = self._apply_main_refresh(
@@ -1250,6 +1261,8 @@ class Delivery:
                 self.push(branch, kind="implementation", checkpoint_stage=checkpoint_stage)
             else:
                 self.push(branch, kind="implementation")
+            c.state.pop("pending_refresh_head", None)
+            c.save()
             try:
                 if needs_promote:
                     pre_promote_ids = self._refresh_live_pr_review_state(

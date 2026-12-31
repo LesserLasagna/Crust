@@ -2453,14 +2453,16 @@ os.execv(real,[real,*args])
                     self.setUp()
 
     def rejects_review_verification_errors_for_both_prepush_fallback_and_pending_draft_adoption(self):
-        state_path, state = self._seed_open_pr()
-        prior_head = self._restore_score_status(state_path, state, "verify-err-scratch")
-        (self.directory / "dismiss-after-checkpoint-push").write_text(prior_head)
-        (self.directory / "fail-actions-run-after-head").write_text(prior_head)
-        (self.directory / "mode").write_text("revision-loop")
-        self._assert_blocked("forge read failed")
-        self.tearDown()
-        self.setUp()
+        try:
+            state_path, state = self._seed_open_pr()
+            prior_head = self._restore_score_status(state_path, state, "verify-err-scratch")
+            (self.directory / "dismiss-after-checkpoint-push").write_text(prior_head)
+            (self.directory / "fail-actions-run-after-head").write_text(prior_head)
+            (self.directory / "mode").write_text("revision-loop")
+            self._assert_blocked("forge read failed")
+        finally:
+            self.tearDown()
+            self.setUp()
         state_path, state = self._seed_open_pr()
         pr = state["prs"][0]
         pr["isDraft"] = True
