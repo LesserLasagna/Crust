@@ -153,6 +153,29 @@ Before merging a delivery or metadata PR, the controller SHALL require a complet
 - WHEN implementation pushes a replacement commit
 - THEN the old review is rejected and a new automatic review must complete
 
+### Requirement: Verified Review Session Precedence
+`completed_review_details` SHALL order authenticated review sessions by ISO UTC `run_started_at` (falling back to `(run_id, attempt)`), verify attempt-scoped Droid steps before treating unobserved `completed/success` runs as pending, authenticate skipped completions so old runs do not stall skipped heads as pending and skipped reruns cannot revive older clean verdicts, and fail closed on conflicting payloads for the same `(run_id, attempt)`.
+
+#### Scenario: Later rerun attempt of an older run ID supersedes an earlier run
+- GIVEN a clean completed review for a higher run ID started earlier than a pending or failed rerun attempt of a lower run ID on the same head and base
+- WHEN `completed_review_details` evaluates session precedence
+- THEN the later chronological rerun supersedes the earlier run, raising `ReviewEvidencePending` while in progress or `ValueError` once failed
+
+#### Scenario: Unobserved completed run requires succeeded Droid review steps before blocking as pending
+- GIVEN an unobserved newer `completed/success` workflow run on the current head and base
+- WHEN its attempt-scoped jobs show `Run Droid Auto Review` was skipped rather than completed with success
+- THEN the run is not promoted to `ReviewEvidencePending`, whereas a run with both required Droid review steps succeeded raises `ReviewEvidencePending`
+
+#### Scenario: Authenticated skipped completion prevents historical pending loops and blocks stale clean revival
+- GIVEN an authenticated skipped completion marker on the current head and base
+- WHEN no prior current-head review exists alongside an older successful run, or a newer skipped rerun follows a prior clean or open current-head review
+- THEN the skipped-only head raises `ReviewEvidenceMissing` instead of `ReviewEvidencePending`, and the skipped rerun after prior current-head review raises terminal `ValueError` without reviving the older clean verdict
+
+#### Scenario: Conflicting payloads for the same run and attempt fail closed
+- GIVEN two authenticated completion comments claim the same `(run_id, attempt)` with different state payloads or resolution statuses
+- WHEN `completed_review_details` evaluates the session
+- THEN verification fails closed with `ValueError` instead of accepting either verdict
+
 ### Requirement: Protected Automatic Delivery
 For explicitly authorized work, the controller SHALL deliver a ready PR only after current-head gate, scorer, Droid review, resolved-thread, and required PR approval evidence pass for the exact head and `main` base, pushing a locally built merge commit without force to `refs/heads/main` via a verified controller bypass. It SHALL not force-push, bypass required checks, reviews, or approvals, touch other branches, or treat unavailable CI as success.
 

@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+from datetime import datetime
 import json
 import os
 import re
@@ -239,6 +240,49 @@ class ReviewEvidencePending(ValueError):
 
 
 PENDING_RUN_STATUSES = frozenset({"queued", "in_progress", "pending", "waiting", "requested"})
+REVIEW_WORKFLOW_PATH = ".github/workflows/droid-review.yml"
+REVIEW_WORKFLOW_NAME = REVIEW_WORKFLOW_PATH.rsplit("/", 1)[-1]
+_REQUIRED_DROID_STEPS = frozenset({"Run Droid Auto Review", "Verify the pinned review environment"})
+_ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$")
+
+
+def _session_order_key(run, run_id, attempt_num):
+    """Order review sessions chronologically by ISO UTC start time before (run_id, attempt)."""
+    started = run.get("run_started_at") if isinstance(run, dict) else None
+    stamp = (0,)
+    if isinstance(started, str) and _ISO_UTC_RE.fullmatch(started):
+        try:
+            dt = datetime.fromisoformat(started.replace("Z", "+00:00"))
+        except ValueError:
+            stamp = (0,)
+        else:
+            stamp = (1, dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, dt.microsecond)
+    return (stamp, run_id, attempt_num)
+
+
+def _jobs_have_succeeded_droid_steps(jobs):
+    return (
+        isinstance(jobs, list)
+        and len(jobs) < 100
+        and any(
+            job.get("status") == "completed"
+            and job.get("conclusion") == "success"
+            and _REQUIRED_DROID_STEPS.issubset({
+                step.get("name")
+                for step in job.get("steps", [])
+                if step.get("status") == "completed" and step.get("conclusion") == "success"
+            })
+            for job in jobs
+        )
+    )
+
+
+def _has_succeeded_droid_review_steps(forge, run_id, attempt_num):
+    if not isinstance(attempt_num, int) or attempt_num <= 0:
+        return False
+    jobs_payload = forge.api(f"actions/runs/{run_id}/attempts/{attempt_num}/jobs?per_page=100")
+    jobs = jobs_payload.get("jobs") if isinstance(jobs_payload, dict) else None
+    return _jobs_have_succeeded_droid_steps(jobs)
 
 
 def _strip_embedded_summary_blocks(body):
@@ -268,10 +312,9 @@ def _standalone_markers(top_level_body, inner_pattern):
 
 def _matches_trusted_review_run(forge, run, head, pr_number, base_ref, base_sha, *,
                                 workflow_match_cache, workflow_ref="main"):
-    workflow = ".github/workflows/droid-review.yml"
     if (not isinstance(run, dict)
             or run.get("event") != "pull_request" or run.get("head_sha") != head
-            or run.get("path") != workflow):
+            or run.get("path") != REVIEW_WORKFLOW_PATH):
         return False
     if (not isinstance(base_ref, str) or not base_ref
             or not isinstance(base_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", base_sha)
@@ -284,7 +327,7 @@ def _matches_trusted_review_run(forge, run, head, pr_number, base_ref, base_sha,
     key = (head, workflow_ref)
     if key not in workflow_match_cache:
         workflow_match_cache[key] = (
-            forge.file(workflow, ref=head) == forge.file(workflow, ref=workflow_ref)
+            forge.file(REVIEW_WORKFLOW_PATH, ref=head) == forge.file(REVIEW_WORKFLOW_PATH, ref=workflow_ref)
         )
     return workflow_match_cache[key]
 
@@ -300,10 +343,17 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
     saw_current_head_review = False
     best_pending = None
     best_failed = None
+    best_skipped = None
     best_completed = None
     observed_completed_sessions = set()
-    unobserved_success_sessions = set()
+    unobserved_success_sessions = {}
     workflow_match_cache = {}
+
+    def _record_unobserved_success(key, order):
+        existing = unobserved_success_sessions.get(key)
+        if existing is None or order > existing:
+            unobserved_success_sessions[key] = order
+
     for comment in comments:
         if comment.get("user", {}).get("login") not in TRUSTED_REVIEW_BOT_REST_LOGINS:
             continue
@@ -333,20 +383,21 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             else:
                 session_attempt = live_attempt if isinstance(live_attempt, int) else 0
             session_key = (active_run_id, session_attempt)
+            session_order = _session_order_key(active_run, active_run_id, session_attempt)
             status = active_run.get("status")
             conclusion = active_run.get("conclusion")
             if status in PENDING_RUN_STATUSES and conclusion is None:
-                if best_pending is None or session_key > best_pending:
-                    best_pending = session_key
+                if best_pending is None or session_order > best_pending:
+                    best_pending = session_order
             elif status == "completed" and conclusion == "success":
                 # Run finished between comment read and run lookup; defer until completed
                 # markers are scanned so an observed failed/skipped completion is not masked.
-                unobserved_success_sessions.add(session_key)
+                _record_unobserved_success(session_key, session_order)
             else:
                 # Failed, cancelled, or otherwise terminal non-success run must fail closed.
                 saw_current_head_review = True
-                if best_failed is None or session_key > best_failed:
-                    best_failed = session_key
+                if best_failed is None or session_order > best_failed:
+                    best_failed = session_order
         completed_markers = _standalone_markers(
             top_level,
             r"droid-review-completed:v1 head=([a-f0-9]{40}) run=([0-9]+) attempt=([0-9]+)",
@@ -364,7 +415,36 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             r"(?im)^(?:\s*#{1,6}\s+[^\n]*\breview\s+skipped\b|\s*(?:>\s*)?\*\*review\s+skipped:?\*\*)",
             summary_body,
         ):
-            observed_completed_sessions.add((int(marker[2]), int(marker[3])))
+            skip_run_id = int(marker[2])
+            skip_attempt = int(marker[3])
+            skip_run = forge.api(f"actions/runs/{skip_run_id}")
+            if not _matches_trusted_review_run(
+                    forge, skip_run, head, pr_number, base_ref, base_sha,
+                    workflow_ref=workflow_ref, workflow_match_cache=workflow_match_cache):
+                continue
+            live_attempt = skip_run.get("run_attempt")
+            if not isinstance(live_attempt, int) or live_attempt < skip_attempt:
+                continue
+            if live_attempt > skip_attempt:
+                live_key = (skip_run_id, live_attempt)
+                live_order = _session_order_key(skip_run, skip_run_id, live_attempt)
+                status = skip_run.get("status")
+                conclusion = skip_run.get("conclusion")
+                if status in PENDING_RUN_STATUSES and conclusion is None:
+                    if best_pending is None or live_order > best_pending:
+                        best_pending = live_order
+                elif status == "completed" and conclusion == "success":
+                    _record_unobserved_success(live_key, live_order)
+                else:
+                    saw_current_head_review = True
+                    if best_failed is None or live_order > best_failed:
+                        best_failed = live_order
+                continue
+            skip_key = (skip_run_id, skip_attempt)
+            skip_order = _session_order_key(skip_run, skip_run_id, skip_attempt)
+            observed_completed_sessions.add(skip_key)
+            if best_skipped is None or skip_order > best_skipped:
+                best_skipped = skip_order
             continue
         state_markers = _standalone_markers(top_level, r"droid-review-state:v1 (\{.*?\})")
         value = None
@@ -414,20 +494,22 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         if live_attempt > attempt_num:
             # A newer rerun attempt of this workflow run supersedes the completed marker's attempt.
             live_key = (run_id, live_attempt)
+            live_order = _session_order_key(run, run_id, live_attempt)
             if status in PENDING_RUN_STATUSES and conclusion is None:
-                if best_pending is None or live_key > best_pending:
-                    best_pending = live_key
+                if best_pending is None or live_order > best_pending:
+                    best_pending = live_order
             elif status == "completed" and conclusion == "success":
-                unobserved_success_sessions.add(live_key)
+                _record_unobserved_success(live_key, live_order)
             else:
-                if best_failed is None or live_key > best_failed:
-                    best_failed = live_key
+                if best_failed is None or live_order > best_failed:
+                    best_failed = live_order
             continue
         session_key = (run_id, attempt_num)
+        session_order = _session_order_key(run, run_id, attempt_num)
         observed_completed_sessions.add(session_key)
         if status in PENDING_RUN_STATUSES and conclusion is None:
-            if best_pending is None or session_key > best_pending:
-                best_pending = session_key
+            if best_pending is None or session_order > best_pending:
+                best_pending = session_order
             continue
         if status == "completed" and conclusion == "success":
             payload_valid = (
@@ -439,8 +521,8 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 and bool(re.search(security_pattern, summary_body, re.I))
             )
             if not payload_valid:
-                if best_failed is None or session_key > best_failed:
-                    best_failed = session_key
+                if best_failed is None or session_order > best_failed:
+                    best_failed = session_order
                 continue
             jobs_payload = forge.api(
                 f"actions/runs/{run_id}/attempts/{attempt_num}/jobs?per_page=100"
@@ -452,56 +534,49 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             if not _matches_trusted_review_run(
                     forge, run_after, head, pr_number, base_ref, target_base_sha,
                     workflow_ref=effective_workflow_ref, workflow_match_cache=workflow_match_cache):
-                if best_failed is None or session_key > best_failed:
-                    best_failed = session_key
+                if best_failed is None or session_order > best_failed:
+                    best_failed = session_order
                 continue
             live_attempt_after = run_after.get("run_attempt")
             if not isinstance(live_attempt_after, int) or live_attempt_after < attempt_num:
-                if best_failed is None or session_key > best_failed:
-                    best_failed = session_key
+                if best_failed is None or session_order > best_failed:
+                    best_failed = session_order
                 continue
             if live_attempt_after > attempt_num:
                 live_key = (run_id, live_attempt_after)
+                live_order = _session_order_key(run_after, run_id, live_attempt_after)
                 status_after = run_after.get("status")
                 conclusion_after = run_after.get("conclusion")
                 if status_after in PENDING_RUN_STATUSES and conclusion_after is None:
-                    if best_pending is None or live_key > best_pending:
-                        best_pending = live_key
+                    if best_pending is None or live_order > best_pending:
+                        best_pending = live_order
                 elif status_after == "completed" and conclusion_after == "success":
-                    unobserved_success_sessions.add(live_key)
+                    _record_unobserved_success(live_key, live_order)
                 else:
-                    if best_failed is None or live_key > best_failed:
-                        best_failed = live_key
+                    if best_failed is None or live_order > best_failed:
+                        best_failed = live_order
                 continue
-            if not isinstance(jobs, list) or len(jobs) >= 100:
-                if best_failed is None or session_key > best_failed:
-                    best_failed = session_key
-                continue
-            required = {"Run Droid Auto Review", "Verify the pinned review environment"}
-            if not any(job.get("status") == "completed" and job.get("conclusion") == "success"
-                       and required.issubset({step.get("name") for step in job.get("steps", [])
-                                            if step.get("status") == "completed"
-                                            and step.get("conclusion") == "success"}) for job in jobs):
-                if best_failed is None or session_key > best_failed:
-                    best_failed = session_key
+            if not _jobs_have_succeeded_droid_steps(jobs):
+                if best_failed is None or session_order > best_failed:
+                    best_failed = session_order
                 continue
             is_resolved = (
                 valid_findings(value.get("findings"), require_resolved=True)
                 and bool(re.search(clean_security, summary_body, re.I))
             )
-            if best_completed is None or session_key > best_completed[:2]:
-                best_completed = (run_id, attempt_num, value, is_resolved)
-            elif (session_key == best_completed[:2]
+            if best_completed is None or session_order > best_completed[0]:
+                best_completed = (session_order, session_key, value, is_resolved)
+            elif (session_key == best_completed[1]
                     and (value != best_completed[2] or is_resolved != best_completed[3])):
-                if best_failed is None or session_key > best_failed:
-                    best_failed = session_key
+                if best_failed is None or session_order > best_failed:
+                    best_failed = session_order
         else:
-            if best_failed is None or session_key > best_failed:
-                best_failed = session_key
+            if best_failed is None or session_order > best_failed:
+                best_failed = session_order
     # Discover newer matching workflow runs that may be queued or running before the action
     # publishes its active summary marker, failing closed if discovery exceeds its page bound.
     runs_payload = forge.api(
-        f"actions/workflows/droid-review.yml/runs?head_sha={head}&event=pull_request&per_page=100"
+        f"actions/workflows/{REVIEW_WORKFLOW_NAME}/runs?head_sha={head}&event=pull_request&per_page=100"
     )
     workflow_runs = runs_payload.get("workflow_runs") if isinstance(runs_payload, dict) else None
     total_runs = runs_payload.get("total_count") if isinstance(runs_payload, dict) else None
@@ -520,30 +595,45 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         listed_attempt = listed_run.get("run_attempt")
         listed_session_attempt = listed_attempt if isinstance(listed_attempt, int) else 0
         listed_key = (listed_id, listed_session_attempt)
+        listed_order = _session_order_key(listed_run, listed_id, listed_session_attempt)
         listed_status = listed_run.get("status")
         listed_conclusion = listed_run.get("conclusion")
         if listed_status in PENDING_RUN_STATUSES and listed_conclusion is None:
-            if best_pending is None or listed_key > best_pending:
-                best_pending = listed_key
+            if best_pending is None or listed_order > best_pending:
+                best_pending = listed_order
         elif listed_status == "completed" and listed_conclusion == "success":
-            unobserved_success_sessions.add(listed_key)
+            _record_unobserved_success(listed_key, listed_order)
         elif (listed_status == "completed"
                 and listed_conclusion not in ("success", "skipped", "neutral")):
             saw_current_head_review = True
-            if best_failed is None or listed_key > best_failed:
-                best_failed = listed_key
-    for session_key in unobserved_success_sessions:
-        if session_key not in observed_completed_sessions:
-            if best_pending is None or session_key > best_pending:
-                best_pending = session_key
+            if best_failed is None or listed_order > best_failed:
+                best_failed = listed_order
+    for session_key, session_order in unobserved_success_sessions.items():
+        if session_key in observed_completed_sessions:
+            continue
+        if best_skipped is not None and session_order <= best_skipped:
+            continue
+        if best_completed is not None and session_order <= best_completed[0]:
+            continue
+        if best_failed is not None and session_order <= best_failed:
+            continue
+        if best_pending is not None and session_order <= best_pending:
+            continue
+        if _has_succeeded_droid_review_steps(forge, session_key[0], session_key[1]):
+            best_pending = session_order
     if (best_pending is not None
-            and (best_completed is None or best_pending > best_completed[:2])
-            and (best_failed is None or best_pending > best_failed)):
+            and (best_completed is None or best_pending > best_completed[0])
+            and (best_failed is None or best_pending > best_failed)
+            and (best_skipped is None or best_pending > best_skipped)):
         raise ReviewEvidencePending("current-head code/security review run is still in progress")
-    if best_failed is not None and (best_completed is None or best_failed >= best_completed[:2]):
+    if best_failed is not None and (best_completed is None or best_failed >= best_completed[0]):
         raise ValueError("current-head code/security review failed verification")
+    if best_skipped is not None and (best_completed is None or best_skipped >= best_completed[0]):
+        if saw_current_head_review:
+            raise ValueError("current-head code/security review failed verification")
+        raise ReviewEvidenceMissing("no trusted current-head completed code/security review")
     if best_completed is not None:
-        return best_completed[0], best_completed[2], best_completed[3]
+        return best_completed[1][0], best_completed[2], best_completed[3]
     if saw_current_head_review:
         raise ValueError("current-head code/security review failed verification")
     raise ReviewEvidenceMissing("no trusted current-head completed code/security review")

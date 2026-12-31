@@ -27,9 +27,20 @@ class FactoryForgeTests(unittest.TestCase):
 
         class FakeForge:
             def api(self, endpoint):
+                if endpoint == "actions/runs/101":
+                    return {
+                        "id": 101,
+                        "run_attempt": 1,
+                        "status": "completed",
+                        "conclusion": "success",
+                        "event": "pull_request",
+                        "head_sha": head,
+                        "path": ".github/workflows/droid-review.yml",
+                        "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": base}}],
+                    }
                 if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
                     return {"total_count": 0, "workflow_runs": []}
-                raise AssertionError(f"skipped comment must not trigger Actions API lookup: {endpoint}")
+                raise AssertionError(f"skipped comment must not fetch jobs or unexpected endpoint: {endpoint}")
 
             def file(self, path, ref="main"):
                 return "workflow"
@@ -877,6 +888,175 @@ class FactoryForgeTests(unittest.TestCase):
             )
         self.assertNotIsInstance(ctx.exception, ReviewEvidencePending)
 
+    def orders_reruns_chronologically_checks_droid_steps_and_authenticates_skips(self):
+        head = "a" * 40
+        base = "b" * 40
+
+        def make_run(rid, *, attempt=1, status="completed", conclusion="success",
+                     started_at=None, pr_num=42, path=".github/workflows/droid-review.yml"):
+            run = {
+                "id": rid,
+                "run_attempt": attempt,
+                "status": status,
+                "conclusion": conclusion,
+                "event": "pull_request",
+                "head_sha": head,
+                "path": path,
+                "pull_requests": [{"number": pr_num, "base": {"ref": "main", "sha": base}}],
+            }
+            if started_at is not None:
+                run["run_started_at"] = started_at
+            return run
+
+        def make_comment(rid, attempt=1, *, findings=None, skipped=False):
+            state_json = json.dumps({
+                "head": head,
+                "securityReviewedHead": head,
+                "securityReviewedBase": base,
+                "findings": [] if findings is None else findings,
+            })
+            visible = "## Review skipped\n" if skipped else "Security review: no findings.\n"
+            return {
+                "user": {"login": "github-actions[bot]"},
+                "body": (
+                    "<!-- droid-review-summary:v1 -->\n"
+                    f"<!-- droid-review-completed:v1 head={head} run={rid} attempt={attempt} -->\n"
+                    f"<!-- droid-review-state:v1 {state_json} -->\n"
+                    f"{visible}"
+                ),
+            }
+
+        def make_jobs(droid_conclusion="success"):
+            return {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
+                {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
+                {"name": "Run Droid Auto Review", "status": "completed", "conclusion": droid_conclusion},
+            ]}]}
+
+        class FakeForge:
+            def __init__(self, runs_by_id, listed_runs, jobs_by_key=None):
+                self._runs = runs_by_id
+                self._listed = listed_runs
+                self._jobs = {} if jobs_by_key is None else jobs_by_key
+
+            def api(self, endpoint):
+                if endpoint.startswith("actions/workflows/droid-review.yml/runs?"):
+                    return {"total_count": len(self._listed), "workflow_runs": self._listed}
+                if "/attempts/" in endpoint and "/jobs?" in endpoint:
+                    parts = endpoint.split("/")
+                    key = (int(parts[2]), int(parts[4]))
+                    return self._jobs.get(key, make_jobs("success"))
+                if endpoint.startswith("actions/runs/"):
+                    return self._runs[int(endpoint.split("/")[2])]
+                raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+            def file(self, _path, ref="main"):
+                return "same-workflow"
+
+        # 1. Later chronological rerun (10, 2) supersedes earlier higher run ID (11, 1).
+        run11_clean = make_run(11, attempt=1, started_at="2026-12-31T10:00:00Z")
+        run10_pending = make_run(
+            10, attempt=2, status="in_progress", conclusion=None, started_at="2026-12-31T10:05:00Z",
+        )
+        with self.assertRaises(ReviewEvidencePending):
+            completed_review_details(
+                FakeForge({11: run11_clean, 10: run10_pending}, [run11_clean, run10_pending]),
+                [make_comment(11, attempt=1)], head, 42, "main", base,
+            )
+
+        run10_failed = make_run(
+            10, attempt=2, status="completed", conclusion="failure", started_at="2026-12-31T10:05:00Z",
+        )
+        with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+            completed_review_details(
+                FakeForge({11: run11_clean, 10: run10_failed}, [run11_clean, run10_failed]),
+                [make_comment(11, attempt=1)], head, 42, "main", base,
+            )
+        self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        run10_frac = make_run(
+            10, attempt=2, status="in_progress", conclusion=None, started_at="2026-12-31T10:00:00.500Z",
+        )
+        with self.assertRaises(ReviewEvidencePending):
+            completed_review_details(
+                FakeForge({11: run11_clean, 10: run10_frac}, [run11_clean, run10_frac]),
+                [make_comment(11, attempt=1)], head, 42, "main", base,
+            )
+
+        # 2. Unobserved completed/success run with skipped Droid step is ignored; succeeded step raises Pending.
+        run12_skipped_step = make_run(12, attempt=1, started_at="2026-12-31T10:10:00Z")
+        run_id, _, is_resolved = completed_review_details(
+            FakeForge(
+                {11: run11_clean, 12: run12_skipped_step},
+                [run11_clean, run12_skipped_step],
+                jobs_by_key={(12, 1): make_jobs("skipped")},
+            ),
+            [make_comment(11, attempt=1)], head, 42, "main", base,
+        )
+        self.assertEqual((run_id, is_resolved), (11, True))
+
+        with self.assertRaises(ReviewEvidenceMissing):
+            completed_review_details(
+                FakeForge(
+                    {12: run12_skipped_step},
+                    [run12_skipped_step],
+                    jobs_by_key={(12, 1): make_jobs("skipped")},
+                ),
+                [], head, 42, "main", base,
+            )
+
+        with self.assertRaises(ReviewEvidencePending):
+            completed_review_details(
+                FakeForge(
+                    {11: run11_clean, 12: run12_skipped_step},
+                    [run11_clean, run12_skipped_step],
+                    jobs_by_key={(12, 1): make_jobs("success")},
+                ),
+                [make_comment(11, attempt=1)], head, 42, "main", base,
+            )
+
+        # 3a. Skipped run 11 + historical run 10 (no prior current-head review) -> Missing (NOT Pending).
+        run10_hist = make_run(10, attempt=1, started_at="2026-12-31T09:00:00Z")
+        run11_skip = make_run(11, attempt=1, started_at="2026-12-31T09:10:00Z")
+        with self.assertRaises(ReviewEvidenceMissing):
+            completed_review_details(
+                FakeForge({10: run10_hist, 11: run11_skip}, [run10_hist, run11_skip]),
+                [make_comment(11, attempt=1, skipped=True)], head, 42, "main", base,
+            )
+
+        # 3b. Run 70 clean + run 71 attempt 1 open + run 71 attempt 2 skipped -> terminal ValueError.
+        run70_clean = make_run(70, attempt=1, started_at="2026-12-31T09:00:00Z")
+        run71_a2 = make_run(71, attempt=2, started_at="2026-12-31T09:10:00Z")
+        with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+            completed_review_details(
+                FakeForge({70: run70_clean, 71: run71_a2}, [run70_clean, run71_a2]),
+                [
+                    make_comment(70, attempt=1),
+                    make_comment(71, attempt=1, findings=[{"id": "f-1", "state": "open", "sev": "P1"}]),
+                    make_comment(71, attempt=2, skipped=True),
+                ],
+                head, 42, "main", base,
+            )
+        self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        # 3c. Run 70 clean + run 71 skipped -> terminal ValueError (does NOT revive run 70).
+        run71_skip = make_run(71, attempt=1, started_at="2026-12-31T09:10:00Z")
+        with self.assertRaisesRegex(ValueError, "failed verification") as ctx:
+            completed_review_details(
+                FakeForge({70: run70_clean, 71: run71_skip}, [run70_clean, run71_skip]),
+                [make_comment(70, attempt=1), make_comment(71, attempt=1, skipped=True)],
+                head, 42, "main", base,
+            )
+        self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
+
+        # 3d. Untrusted/spoofed skipped comment cannot poison run 70 clean verdict.
+        run99_spoof = make_run(99, attempt=1, started_at="2026-12-31T09:20:00Z", pr_num=999, path=".github/workflows/other.yml")
+        run_id, _, is_resolved = completed_review_details(
+            FakeForge({70: run70_clean, 99: run99_spoof}, [run70_clean]),
+            [make_comment(70, attempt=1), make_comment(99, attempt=1, skipped=True)],
+            head, 42, "main", base,
+        )
+        self.assertEqual((run_id, is_resolved), (70, True))
+
 
 def load_tests(_loader, _tests, _pattern):
     return unittest.TestSuite(
@@ -893,6 +1073,7 @@ def load_tests(_loader, _tests, _pattern):
             "fails_closed_on_same_session_active_tie_and_rejects_duplicate_state_markers",
             "resolves_finding_states_with_dismissed_precedence",
             "verifies_stale_base_ancestry_gating_skipped_rerun_and_conflicting_session_payloads",
+            "orders_reruns_chronologically_checks_droid_steps_and_authenticates_skips",
         )
     )
 
