@@ -609,7 +609,6 @@ if [ "$mode" = full ]; then
   step editorconfig editorconfig-checker -- editorconfig-checker
 fi
 step gitleaks gitleaks -- gitleaks "${gitleaks_args[@]}"
-step_na_reason=
 
 wasm_clippy() {
   load_workspace_meta || return
