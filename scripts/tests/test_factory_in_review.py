@@ -64,114 +64,59 @@ def _project_payload(
     nodes: list[dict[str, object]],
     *,
     has_next: bool = False,
+    end_cursor: str | None = None,
     total_count: int | None = None,
 ) -> dict[str, object]:
     return {
-        "data": {
-            "user": {
-                "projectV2": {
-                    "id": "PVT_1",
-                    "field": {
-                        "id": "PVTSSF_1",
-                        "options": [
-                            {"id": "opt_review", "name": "In Review"},
-                            {"id": "opt_done", "name": "Done"},
-                        ],
-                    },
-                    "items": {
-                        "totalCount": len(nodes) if total_count is None else total_count,
-                        "pageInfo": {"hasNextPage": has_next},
-                        "nodes": nodes,
-                    },
-                }
-            }
-        }
+        "data": {"user": {"projectV2": {
+            "id": "PVT_1",
+            "field": {"id": "PVTSSF_1", "options": [{"id": "opt_review", "name": "In Review"}, {"id": "opt_done", "name": "Done"}]},
+            "items": {
+                "totalCount": len(nodes) if total_count is None else total_count,
+                "pageInfo": {"hasNextPage": has_next, "endCursor": end_cursor},
+                "nodes": nodes,
+            },
+        }}}
     }
 
 
 def _pr_view(
-    *,
-    pr_number: int = 42,
-    state: str = "OPEN",
-    is_draft: bool = False,
-    head: str = HEAD_A,
-    base: str = BASE_A,
-    base_ref: str = "main",
-    mergeable: str = "MERGEABLE",
-    merge_state: str = "CLEAN",
-    author: dict[str, object] | None = None,
-    body: str = "Closes #10",
+    *, pr_number: int = 42, state: str = "OPEN", is_draft: bool = False,
+    head: str = HEAD_A, base: str = BASE_A, base_ref: str = "main",
+    mergeable: str = "MERGEABLE", merge_state: str = "CLEAN",
+    author: dict[str, object] | None = None, body: str = "Closes #10",
     closing: list[dict[str, object]] | None = None,
     rollup: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     return {
-        "number": pr_number,
-        "state": state,
-        "isDraft": is_draft,
-        "headRefOid": head,
-        "baseRefName": base_ref,
-        "baseRefOid": base,
-        "mergeable": mergeable,
-        "mergeStateStatus": merge_state,
-        "reviewDecision": None,
-        "isCrossRepository": False,
+        "number": pr_number, "state": state, "isDraft": is_draft, "headRefOid": head,
+        "baseRefName": base_ref, "baseRefOid": base, "mergeable": mergeable,
+        "mergeStateStatus": merge_state, "reviewDecision": None, "isCrossRepository": False,
         "author": author if author is not None else {"__typename": "User", "login": "LesserLasagna"},
-        "body": body,
-        "closingIssuesReferences": closing if closing is not None else [{"number": 10}],
+        "body": body, "closingIssuesReferences": closing if closing is not None else [{"number": 10}],
         "statusCheckRollup": rollup if rollup is not None else [
             {"__typename": "CheckRun", "name": "gate", "status": "COMPLETED", "conclusion": "SUCCESS"}
         ],
     }
 
 
-def _threads_payload(
-    *, unresolved: int = 0, decision: str | None = None
-) -> dict[str, object]:
-    nodes = [
-        {"id": f"T{i}", "isResolved": i >= unresolved, "path": "a.py", "line": i + 1}
-        for i in range(max(unresolved, 1))
-    ]
+def _threads_payload(*, unresolved: int = 0, decision: str | None = None) -> dict[str, object]:
+    nodes = [{"id": f"T{i}", "isResolved": i >= unresolved, "path": "a.py", "line": i + 1} for i in range(max(unresolved, 1))]
     if unresolved == 0:
         nodes = [{"id": "T0", "isResolved": True, "path": "a.py", "line": 1}]
-    return {
-        "data": {
-            "repository": {
-                "pullRequest": {
-                    "state": "OPEN",
-                    "headRefOid": HEAD_A,
-                    "baseRefOid": BASE_A,
-                    "reviewDecision": decision,
-                    "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": nodes},
-                }
-            }
-        }
-    }
+    return {"data": {"repository": {"pullRequest": {
+        "state": "OPEN", "headRefOid": HEAD_A, "baseRefOid": BASE_A, "reviewDecision": decision,
+        "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": nodes},
+    }}}}
 
 
 class FakeForge:
-    def __init__(
-        self,
-        *,
-        pr_views: list[dict[str, object]] | None = None,
-        threads: list[dict[str, object]] | None = None,
-        comments: list[list[dict[str, object]]] | None = None,
-        rules: list[dict[str, object]] | None = None,
-        project_snapshots: list[dict[str, object]] | None = None,
-        open_prs: list[dict[str, object]] | None = None,
-    ) -> None:
-        self.pr_views = list(pr_views or [_pr_view()])
-        self.threads = list(threads or [_threads_payload()])
-        self.comments = list(comments or [[]])
-        self.rules = rules if rules is not None else [
-            {"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "gate"}]}}
-        ]
-        self.project_snapshots = list(project_snapshots or [_project_payload([])])
-        self.open_prs = list(open_prs or [])
+    def __init__(self, *, pr_views=None, threads=None, comments=None, rules=None, project_snapshots=None, open_prs=None) -> None:
+        self.pr_views, self.threads, self.comments = list(pr_views or [_pr_view()]), list(threads or [_threads_payload()]), list(comments or [[]])
+        self.rules = rules if rules is not None else [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "gate"}]}}]
+        self.project_snapshots, self.open_prs = list(project_snapshots or [_project_payload([])]), list(open_prs or [])
         self.mutations: list[tuple[str, ...]] = []
-        self._pr_idx = 0
-        self._th_idx = 0
-        self._c_idx = 0
-        self._proj_idx = 0
+        self._pr_idx = self._th_idx = self._c_idx = self._proj_idx = 0
 
     def _take(self, items: list[dict[str, object]], idx_attr: str) -> dict[str, object]:
         idx = getattr(self, idx_attr)
@@ -189,16 +134,11 @@ class FakeForge:
             if "updateProjectV2ItemFieldValue" in joined:
                 self.mutations.append(args)
                 return {"data": {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": "ok"}}}}
-            if "projectV2" in joined:
-                return self._take(self.project_snapshots, "_proj_idx")
-            return self._take(self.threads, "_th_idx")
+            return self._take(self.project_snapshots, "_proj_idx") if "projectV2" in joined else self._take(self.threads, "_th_idx")
         raise AssertionError(f"unexpected forge.read: {args}")
 
     def fetch_issue_comments(self, _pr: int) -> list[dict[str, object]]:
-        idx = self._c_idx
-        if idx < len(self.comments) - 1:
-            self._c_idx = idx + 1
-        return list(self.comments[min(idx, len(self.comments) - 1)])
+        return list(self._take(self.comments, "_c_idx"))
 
     def main_rules(self) -> list[dict[str, object]]:
         return self.rules
@@ -212,13 +152,15 @@ def _proj_item(item_id: str, status: str, typ: str, number: int, *, repo: str = 
 
 
 class InReviewProjectTests(unittest.TestCase):
-    def test_fetch_project_snapshot_fails_closed_on_truncation(self):
-        forge_next = FakeForge(project_snapshots=[_project_payload([], has_next=True)])
-        with self.assertRaisesRegex(ValueError, "hasNextPage"):
-            fetch_project_snapshot(forge_next, "LesserLasagna", 4)
-        forge_count = FakeForge(project_snapshots=[_project_payload([], has_next=False, total_count=5)])
+    def test_fetch_project_snapshot_paginates_and_fails_closed_on_truncation(self):
+        p1 = _project_payload([_proj_item("i1", "In Review", "PullRequest", 1)], has_next=True, end_cursor="c1", total_count=2)
+        p2 = _project_payload([_proj_item("i2", "Done", "PullRequest", 2)], has_next=False, total_count=2)
+        snap = fetch_project_snapshot(FakeForge(project_snapshots=[p1, p2]), "LesserLasagna", 4)
+        self.assertEqual(len(snap["items"]), 2)
+        with self.assertRaisesRegex(ValueError, "cursor"):
+            fetch_project_snapshot(FakeForge(project_snapshots=[_project_payload([], has_next=True)]), "LesserLasagna", 4)
         with self.assertRaisesRegex(ValueError, "0/5"):
-            fetch_project_snapshot(forge_count, "LesserLasagna", 4)
+            fetch_project_snapshot(FakeForge(project_snapshots=[_project_payload([], has_next=False, total_count=5)]), "LesserLasagna", 4)
 
     def test_discover_in_review_prs_includes_direct_prs_and_closing_issues(self):
         nodes = [
@@ -229,8 +171,9 @@ class InReviewProjectTests(unittest.TestCase):
             _proj_item("item_other", "In Review", "PullRequest", 77, repo="Other/Repo"),
         ]
         open_prs = [
-            {"number": 55, "isDraft": False, "isCrossRepository": False, "closingIssuesReferences": [{"number": 10}]},
+            {"number": 55, "isDraft": False, "isCrossRepository": False, "closingIssuesReferences": [{"number": 10, "repository": {"owner": {"login": "LesserLasagna"}, "name": "Crust"}}]},
             {"number": 66, "isDraft": False, "isCrossRepository": True, "closingIssuesReferences": [{"number": 10}]},
+            {"number": 77, "isDraft": False, "isCrossRepository": False, "closingIssuesReferences": [{"number": 10, "repository": {"owner": {"login": "Other"}, "name": "Repo"}}]},
         ]
         forge = FakeForge(project_snapshots=[_project_payload(nodes)], open_prs=open_prs)
         self.assertEqual(discover_in_review_prs(forge, "LesserLasagna/Crust", "LesserLasagna", 4), [42, 55])
@@ -413,7 +356,7 @@ class InReviewProcessorTests(unittest.TestCase):
             comments=[[_lean(), _fallback_clean()]],
         )
         calls: list[list[str]] = []
-        with mock.patch.object(in_review_mod, "completed_review_details", side_effect=ReviewEvidencePending("p")):
+        with mock.patch.object(in_review_mod, "completed_review_details", side_effect=ReviewEvidenceMissing("m")):
             res = self._make_processor(forge, calls).process_pr(42)
         self.assertEqual(res["action"], "toctou_drift")
         self.assertEqual(calls, [])
@@ -438,16 +381,20 @@ class InReviewProcessorTests(unittest.TestCase):
         self.assertEqual(res_c["action"], "toctou_drift")
         self.assertEqual(calls_c, [])
 
-        # Late Droid findings with clean Claude fallback still abort merge
+        # Late Droid findings or pending with clean Claude fallback still abort merge
         forge_late = FakeForge(pr_views=[_pr_view(), _pr_view()], comments=[[_lean(), _fallback_clean()]])
         calls_l: list[list[str]] = []
         with mock.patch.object(
             in_review_mod,
             "completed_review_details",
-            side_effect=[ReviewEvidencePending("p"), (1, {}, False)],
+            side_effect=[ReviewEvidenceMissing("m"), (1, {}, False)],
         ):
             self.assertEqual(self._make_processor(forge_late, calls_l).process_pr(42)["action"], "toctou_drift")
         self.assertEqual(calls_l, [])
+        # Pending Droid review waits even when Claude fallback is clean
+        forge_pend = FakeForge(comments=[[_lean(), _fallback_clean()]])
+        with mock.patch.object(in_review_mod, "completed_review_details", side_effect=ReviewEvidencePending("p")):
+            self.assertEqual(self._make_processor(forge_pend, []).process_pr(42)["action"], "waiting_review")
 
     def test_post_merge_sync_error_reports_merged_and_is_retryable(self):
         before = [_proj_item("item_pr", "In Review", "PullRequest", 42)]
@@ -518,6 +465,19 @@ class InReviewProcessorTests(unittest.TestCase):
         payload = json.loads(captured[0] or "{}")
         self.assertTrue(payload["untrusted"])
         self.assertEqual(payload["findings"], ["Fix null handling"])
+
+        # Failed dispatch posts no revision marker
+        fail_calls: list[list[str]] = []
+        forge_fail = FakeForge(comments=[[_lean(status="findings", extra="- Fix null handling")]])
+        p_fail = InReviewProcessor(
+            "LesserLasagna/Crust",
+            forge=forge_fail,
+            run_fn=lambda argv, timeout=60, stdin_text=None: (fail_calls.append(list(argv)), (1, ""))[1],
+            revision_cmd="r",
+        )
+        with mock.patch.object(in_review_mod, "completed_review_details", return_value=(1, {}, True)):
+            self.assertEqual(p_fail.process_pr(42)["action"], "revision_error")
+        self.assertFalse(any("comments" in " ".join(c) for c in fail_calls))
 
         # Exhausted revision budget persists across heads and ignores untrusted markers
         prior = [

@@ -53,6 +53,7 @@ FACTORY_DELIVERY_MARKER_RE = re.compile(
 )
 TRUSTED_PERMISSIONS = frozenset({"admin", "maintain", "write"})
 MAX_DEPENDABOT_REBASES = 3
+MAX_PROJECT_PAGES = 10
 DEFAULT_PROJECT_NUMBER = 4
 DEFAULT_MAX_REVISIONS = 3
 PR_VIEW_FIELDS = (
@@ -61,10 +62,10 @@ PR_VIEW_FIELDS = (
     "closingIssuesReferences,statusCheckRollup"
 )
 
-PROJECT_ITEMS_QUERY = """query($owner: String!, $number: Int!) {
+PROJECT_ITEMS_QUERY = """query($owner: String!, $number: Int!, $cursor: String) {
   user(login: $owner) { projectV2(number: $number) {
     id field(name: "Status") { ... on ProjectV2SingleSelectField { id options { id name } } }
-    items(first: 100) { totalCount pageInfo { hasNextPage } nodes {
+    items(first: 100, after: $cursor) { totalCount pageInfo { hasNextPage endCursor } nodes {
       id fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
       content { __typename
         ... on PullRequest { number state isDraft isCrossRepository repository { nameWithOwner } }
@@ -92,23 +93,31 @@ REVISION_MARKER_RE = re.compile(
 RunFn = Callable[..., tuple[int, str]]
 
 
-def _closing_issue_numbers(pr: dict[str, object]) -> list[int]:
+def _ref_matches_repo(ref: object, repository: str) -> bool:
+    if not isinstance(ref, dict) or not isinstance(ref.get("number"), int) or ref["number"] < 1:
+        return False
+    repo_obj = ref.get("repository")
+    if isinstance(repo_obj, dict):
+        full_name = repo_obj.get("nameWithOwner")
+        if isinstance(full_name, str) and full_name:
+            return full_name.casefold() == repository.casefold()
+        owner_obj = repo_obj.get("owner")
+        owner_login = owner_obj.get("login") if isinstance(owner_obj, dict) else None
+        name = repo_obj.get("name")
+        if isinstance(owner_login, str) and isinstance(name, str) and owner_login and name:
+            return f"{owner_login}/{name}".casefold() == repository.casefold()
+        return False
+    return True
+
+
+def _closing_issue_numbers(pr: dict[str, object], repository: str) -> list[int]:
     refs = pr.get("closingIssuesReferences") or []
-    return [int(r["number"]) for r in refs if isinstance(r, dict) and isinstance(r.get("number"), int) and r["number"] > 0]
+    return [int(r["number"]) for r in refs if _ref_matches_repo(r, repository)]
 
 
-def _default_run(
-    argv: list[str], *, timeout: int = 60, stdin_text: str | None = None
-) -> tuple[int, str]:
+def _default_run(argv: list[str], *, timeout: int = 60, stdin_text: str | None = None) -> tuple[int, str]:
     try:
-        proc = subprocess.run(
-            argv,
-            input=stdin_text,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        proc = subprocess.run(argv, input=stdin_text, capture_output=True, text=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 1, str(exc)
     return proc.returncode, proc.stdout
@@ -242,54 +251,58 @@ def _revision_dispatch_state(comments: list[dict[str, object]], head_sha: str) -
 def fetch_project_snapshot(
     forge: Forge, owner: str, project_number: int
 ) -> dict[str, object]:
-    """Query ProjectV2 metadata and items, failing closed on truncation."""
-    payload = forge.read(
-        "api",
-        "graphql",
-        "-f",
-        f"query={PROJECT_ITEMS_QUERY}",
-        "-f",
-        f"owner={owner}",
-        "-F",
-        f"number={project_number}",
-    )
-    if not isinstance(payload, dict) or payload.get("errors"):
-        raise ValueError(f"project #{project_number} GraphQL query failed")
-    user_data = (payload.get("data") or {}).get("user")
-    project = user_data.get("projectV2") if isinstance(user_data, dict) else None
-    if not isinstance(project, dict):
-        raise ValueError(f"project #{project_number} not found for owner {owner}")
-    project_id = project.get("id")
-    status_field = project.get("field")
-    items = project.get("items")
-    if not isinstance(project_id, str) or not isinstance(status_field, dict) or not isinstance(items, dict):
-        raise ValueError(f"project #{project_number} payload is malformed")
-    field_id = status_field.get("id")
-    options = status_field.get("options")
-    if not isinstance(field_id, str) or not isinstance(options, list):
-        raise ValueError(f"project #{project_number} Status field is malformed")
-    option_map = {
-        str(opt.get("name")): str(opt.get("id"))
-        for opt in options
-        if isinstance(opt, dict) and isinstance(opt.get("name"), str) and isinstance(opt.get("id"), str)
-    }
-    page_info = items.get("pageInfo")
-    nodes = items.get("nodes")
-    total_count = items.get("totalCount")
-    if not isinstance(page_info, dict) or not isinstance(nodes, list) or not isinstance(total_count, int):
-        raise ValueError(f"project #{project_number} items connection is malformed")
-    if page_info.get("hasNextPage") is not False:
-        raise ValueError(f"project #{project_number} items readback is truncated (hasNextPage=true)")
-    if total_count > len(nodes):
-        raise ValueError(
-            f"project #{project_number} items readback is truncated ({len(nodes)}/{total_count})"
-        )
-    return {
-        "project_id": project_id,
-        "status_field_id": field_id,
-        "options": option_map,
-        "items": nodes,
-    }
+    """Query ProjectV2 metadata and paginated items (up to 1000), failing closed on truncation."""
+    cursor: str | None = None
+    all_nodes: list[dict[str, object]] = []
+    project_id = field_id = ""
+    option_map: dict[str, str] = {}
+    total_count = 0
+    for _page in range(MAX_PROJECT_PAGES):
+        args = ["api", "graphql", "-f", f"query={PROJECT_ITEMS_QUERY}", "-f", f"owner={owner}", "-F", f"number={project_number}"]
+        if cursor:
+            args.extend(["-f", f"cursor={cursor}"])
+        payload = forge.read(*args)
+        if not isinstance(payload, dict) or payload.get("errors"):
+            raise ValueError(f"project #{project_number} GraphQL query failed")
+        user_data = (payload.get("data") or {}).get("user")
+        project = user_data.get("projectV2") if isinstance(user_data, dict) else None
+        if not isinstance(project, dict):
+            raise ValueError(f"project #{project_number} not found for owner {owner}")
+        pid = project.get("id")
+        status_field = project.get("field")
+        items = project.get("items")
+        if not isinstance(pid, str) or not isinstance(status_field, dict) or not isinstance(items, dict):
+            raise ValueError(f"project #{project_number} payload is malformed")
+        fid = status_field.get("id")
+        options = status_field.get("options")
+        if not isinstance(fid, str) or not isinstance(options, list):
+            raise ValueError(f"project #{project_number} Status field is malformed")
+        project_id = pid
+        field_id = fid
+        option_map = {
+            str(o["name"]): str(o["id"])
+            for o in options
+            if isinstance(o, dict) and isinstance(o.get("name"), str) and isinstance(o.get("id"), str)
+        }
+        page_info = items.get("pageInfo")
+        nodes = items.get("nodes")
+        tc = items.get("totalCount")
+        if not isinstance(page_info, dict) or not isinstance(nodes, list) or not isinstance(tc, int):
+            raise ValueError(f"project #{project_number} items connection is malformed")
+        total_count = tc
+        all_nodes.extend(n for n in nodes if isinstance(n, dict))
+        has_next = page_info.get("hasNextPage")
+        if has_next is False:
+            if total_count > len(all_nodes):
+                raise ValueError(f"project #{project_number} items readback is truncated ({len(all_nodes)}/{total_count})")
+            return {"project_id": project_id, "status_field_id": field_id, "options": option_map, "items": all_nodes}
+        if has_next is not True:
+            raise ValueError(f"project #{project_number} items pagination flag is malformed")
+        end_cursor = page_info.get("endCursor")
+        if not isinstance(end_cursor, str) or not end_cursor or end_cursor == cursor:
+            raise ValueError(f"project #{project_number} items cursor is missing or stalled")
+        cursor = end_cursor
+    raise ValueError(f"project #{project_number} items readback is truncated (hasNextPage=true past {MAX_PROJECT_PAGES * 100})")
 
 
 def discover_in_review_prs(
@@ -338,16 +351,8 @@ def discover_in_review_prs(
             in_review_issues.add(number)
     if in_review_issues:
         open_prs = forge.read(
-            "pr",
-            "list",
-            "--repo",
-            repository,
-            "--state",
-            "open",
-            "--limit",
-            "100",
-            "--json",
-            "number,isDraft,isCrossRepository,closingIssuesReferences",
+            "pr", "list", "--repo", repository, "--state", "open", "--limit", "100",
+            "--json", "number,isDraft,isCrossRepository,closingIssuesReferences",
         )
         if not isinstance(open_prs, list) or len(open_prs) >= 100:
             raise ValueError("open PR readback exceeds its bound while matching In Review issues")
@@ -358,7 +363,7 @@ def discover_in_review_prs(
             if not isinstance(refs, list):
                 continue
             for ref in refs:
-                if isinstance(ref, dict) and ref.get("number") in in_review_issues:
+                if _ref_matches_repo(ref, repository) and ref.get("number") in in_review_issues:
                     num = pr.get("number")
                     if isinstance(num, int) and num > 0:
                         pr_numbers.add(num)
@@ -366,12 +371,7 @@ def discover_in_review_prs(
 
 
 def sync_project_done(
-    forge: Forge,
-    repository: str,
-    owner: str,
-    project_number: int,
-    pr_number: int,
-    closing_issues: list[int],
+    forge: Forge, repository: str, owner: str, project_number: int, pr_number: int, closing_issues: list[int]
 ) -> list[str]:
     """Set Project Status = Done on both the merged PR and linked closing issue(s), verifying readback."""
     snap = fetch_project_snapshot(forge, owner, project_number)
@@ -384,20 +384,14 @@ def sync_project_done(
     for node in snap["items"]:  # type: ignore[union-attr]
         if not isinstance(node, dict):
             continue
-        item_id = node.get("id")
-        content = node.get("content")
+        item_id, content = node.get("id"), node.get("content")
         if not isinstance(item_id, str) or not isinstance(content, dict):
             continue
         content_repo = content.get("repository")
-        name_with_owner = (
-            str(content_repo.get("nameWithOwner") or "").casefold()
-            if isinstance(content_repo, dict)
-            else ""
-        )
-        if name_with_owner != repo_key:
+        full_name = str(content_repo.get("nameWithOwner") or "").casefold() if isinstance(content_repo, dict) else ""
+        if full_name != repo_key:
             continue
-        typename = content.get("__typename")
-        number = content.get("number")
+        typename, number = content.get("__typename"), content.get("number")
         if typename == "PullRequest" and number == pr_number:
             targets.append((item_id, f"PR #{number}"))
         elif typename == "Issue" and number in issue_set:
@@ -406,25 +400,16 @@ def sync_project_done(
         return []
     for item_id, _label in targets:
         forge.read(
-            "api",
-            "graphql",
-            "-f",
-            f"query={UPDATE_PROJECT_STATUS_MUTATION}",
-            "-f",
-            f"projectId={snap['project_id']}",
-            "-f",
-            f"itemId={item_id}",
-            "-f",
-            f"fieldId={snap['status_field_id']}",
-            "-f",
-            f"optionId={done_option}",
+            "api", "graphql", "-f", f"query={UPDATE_PROJECT_STATUS_MUTATION}",
+            "-f", f"projectId={snap['project_id']}", "-f", f"itemId={item_id}",
+            "-f", f"fieldId={snap['status_field_id']}", "-f", f"optionId={done_option}",
         )
     verified = fetch_project_snapshot(forge, owner, project_number)
-    statuses: dict[str, str] = {}
-    for node in verified["items"]:  # type: ignore[union-attr]
-        if isinstance(node, dict) and isinstance(node.get("id"), str):
-            fv = node.get("fieldValueByName")
-            statuses[node["id"]] = str(fv.get("name") or "") if isinstance(fv, dict) else ""
+    statuses = {
+        node["id"]: str((node.get("fieldValueByName") or {}).get("name") or "")
+        for node in verified["items"]  # type: ignore[union-attr]
+        if isinstance(node, dict) and isinstance(node.get("id"), str) and isinstance(node.get("fieldValueByName"), dict)
+    }
     synced: list[str] = []
     for item_id, label in targets:
         if statuses.get(item_id) != "Done":
@@ -434,10 +419,6 @@ def sync_project_done(
 
 
 def _is_owned_pr_dir(child: Path, pr_number: int) -> bool:
-    name = child.name
-    prefixes = (f"pr-{pr_number}", f"wt-{pr_number}", f"Crust-wt-{pr_number}")
-    if any(name == p or name.startswith(p + "-") for p in prefixes):
-        return True
     marker = child / ".crust-in-review-pr"
     if marker.is_file() and not marker.is_symlink():
         try:
@@ -518,45 +499,24 @@ class InReviewProcessor:
     """Orchestrates automated In Review PR processing under strict trust boundaries."""
 
     def __init__(
-        self,
-        repository: str,
-        *,
-        owner: str | None = None,
-        project_number: int = DEFAULT_PROJECT_NUMBER,
-        actor: str | None = None,
-        dry_run: bool = False,
-        no_merge: bool = False,
-        require_lean_review: bool = False,
-        max_revisions: int = DEFAULT_MAX_REVISIONS,
-        no_cleanup: bool = False,
-        worktree_root: Path | None = None,
-        revision_cmd: str | None = None,
-        forge: Forge | None = None,
-        run_fn: RunFn | None = None,
-        gh_bin: str | None = None,
+        self, repository: str, *, owner: str | None = None, project_number: int = DEFAULT_PROJECT_NUMBER,
+        actor: str | None = None, dry_run: bool = False, no_merge: bool = False,
+        require_lean_review: bool = False, max_revisions: int = DEFAULT_MAX_REVISIONS,
+        no_cleanup: bool = False, worktree_root: Path | None = None, revision_cmd: str | None = None,
+        forge: Forge | None = None, run_fn: RunFn | None = None, gh_bin: str | None = None,
         docker_bin: str | None = None,
         remove_volumes_fn: Callable[[str], tuple[list[str], list[str]]] | None = None,
         lean_review_script: Path | None = None,
     ) -> None:
         self.owner_repo_owner, self.repo_name = validate_repo(repository)
-        self.repository = f"{self.owner_repo_owner}/{self.repo_name}"
-        self.owner = owner or self.owner_repo_owner
-        self.project_number = project_number
-        self.actor = actor
-        self.dry_run = dry_run
-        self.no_merge = no_merge
-        self.require_lean_review = require_lean_review
-        self.max_revisions = max_revisions
-        self.no_cleanup = no_cleanup
-        self.worktree_root = worktree_root
-        self.revision_cmd = revision_cmd
-        self.gh_bin = gh_bin or os.environ.get("FACTORY_GH_BIN", "gh")
-        self.docker_bin = docker_bin or os.environ.get("FACTORY_DOCKER_BIN", "docker")
+        self.repository, self.owner = f"{self.owner_repo_owner}/{self.repo_name}", owner or self.owner_repo_owner
+        self.project_number, self.actor, self.dry_run, self.no_merge = project_number, actor, dry_run, no_merge
+        self.require_lean_review, self.max_revisions, self.no_cleanup = require_lean_review, max_revisions, no_cleanup
+        self.worktree_root, self.revision_cmd = worktree_root, revision_cmd
+        self.gh_bin, self.docker_bin = gh_bin or os.environ.get("FACTORY_GH_BIN", "gh"), docker_bin or os.environ.get("FACTORY_DOCKER_BIN", "docker")
         self.forge = forge if forge is not None else Forge(self.repository)
         self.run_fn: RunFn = run_fn if run_fn is not None else _default_run
-        self.remove_volumes_fn = (
-            remove_volumes_fn if remove_volumes_fn is not None else remove_orphaned_volumes
-        )
+        self.remove_volumes_fn = remove_volumes_fn if remove_volumes_fn is not None else remove_orphaned_volumes
         self.lean_review_script = lean_review_script or (ROOT / "scripts" / "pr-lean-review")
 
     def verify_maintainer_authority(self) -> str:
@@ -573,43 +533,24 @@ class InReviewProcessor:
         if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?", actor):
             raise ValueError(f"invalid acting GitHub login: {actor!r}")
         code, perm_out = self.run_fn(
-            [
-                self.gh_bin,
-                "api",
-                f"repos/{self.repository}/collaborators/{actor}/permission",
-                "--jq",
-                ".permission",
-            ],
+            [self.gh_bin, "api", f"repos/{self.repository}/collaborators/{actor}/permission", "--jq", ".permission"],
             timeout=30,
         )
         permission = perm_out.strip().lower()
         if code != 0 or permission not in TRUSTED_PERMISSIONS:
-            raise ValueError(
-                f"actor '{actor}' lacks maintainer write permission on {self.repository} "
-                f"(permission={permission or 'unknown'})"
-            )
+            raise ValueError(f"actor '{actor}' lacks maintainer write permission on {self.repository} (permission={permission or 'unknown'})")
         return actor
 
     def _fetch_pr_view(self, pr_number: int) -> dict[str, object]:
-        data = self.forge.read(
-            "pr", "view", str(pr_number), "--repo", self.repository, "--json", PR_VIEW_FIELDS
-        )
+        data = self.forge.read("pr", "view", str(pr_number), "--repo", self.repository, "--json", PR_VIEW_FIELDS)
         if not isinstance(data, dict):
             raise ValueError(f"PR #{pr_number} metadata readback is malformed")
         return data
 
     def _fetch_pr_threads(self, pr_number: int) -> tuple[dict[str, object], list[dict[str, object]]]:
         payload = self.forge.read(
-            "api",
-            "graphql",
-            "-f",
-            f"query={PR_THREADS_QUERY}",
-            "-f",
-            f"owner={self.owner_repo_owner}",
-            "-f",
-            f"repo={self.repo_name}",
-            "-F",
-            f"number={pr_number}",
+            "api", "graphql", "-f", f"query={PR_THREADS_QUERY}",
+            "-f", f"owner={self.owner_repo_owner}", "-f", f"repo={self.repo_name}", "-F", f"number={pr_number}",
         )
         if not isinstance(payload, dict) or payload.get("errors"):
             raise ValueError(f"PR #{pr_number} reviewThreads GraphQL query failed")
@@ -618,20 +559,11 @@ class InReviewProcessor:
         pr_data = repo_data.get("pullRequest") if isinstance(repo_data, dict) else None
         if not isinstance(pr_data, dict):
             raise ValueError(f"PR #{pr_number} not found in {self.repository}")
-        threads = validated_connection(pr_data.get("reviewThreads"), "review threads")
-        return pr_data, threads
+        return pr_data, validated_connection(pr_data.get("reviewThreads"), "review threads")
 
     def _post_comment(self, pr_number: int, body: str) -> None:
         code, _out = self.run_fn(
-            [
-                self.gh_bin,
-                "api",
-                "--method",
-                "POST",
-                f"repos/{self.repository}/issues/{pr_number}/comments",
-                "-f",
-                f"body={body}",
-            ],
+            [self.gh_bin, "api", "--method", "POST", f"repos/{self.repository}/issues/{pr_number}/comments", "-f", f"body={body}"],
             timeout=30,
         )
         if code != 0:
@@ -643,39 +575,17 @@ class InReviewProcessor:
             argv.append("--require-claude")
         return self.run_fn(argv, timeout=300)
 
-    def _dispatch_revision(
-        self, pr_number: int, head_sha: str, base_sha: str, findings: list[str]
-    ) -> tuple[int, str]:
+    def _dispatch_revision(self, pr_number: int, head_sha: str, base_sha: str, findings: list[str]) -> tuple[int, str]:
         assert self.revision_cmd is not None
         argv = shlex.split(self.revision_cmd)
         if not argv:
             raise ValueError("revision command is empty")
-        payload = json.dumps(
-            {
-                "repository": self.repository,
-                "pr": pr_number,
-                "head_sha": head_sha,
-                "base_sha": base_sha,
-                "untrusted": True,
-                "findings": findings[:24],
-            }
-        )
+        payload = json.dumps({"repository": self.repository, "pr": pr_number, "head_sha": head_sha, "base_sha": base_sha, "untrusted": True, "findings": findings[:24]})
         return self.run_fn(argv, timeout=300, stdin_text=payload)
 
     def _merge_pr(self, pr_number: int, head_sha: str) -> None:
         code, _out = self.run_fn(
-            [
-                self.gh_bin,
-                "pr",
-                "merge",
-                str(pr_number),
-                "--repo",
-                self.repository,
-                "--squash",
-                "--delete-branch",
-                "--match-head-commit",
-                head_sha,
-            ],
+            [self.gh_bin, "pr", "merge", str(pr_number), "--repo", self.repository, "--squash", "--delete-branch", "--match-head-commit", head_sha],
             timeout=60,
         )
         if code != 0:
@@ -686,7 +596,7 @@ class InReviewProcessor:
         pr = self._fetch_pr_view(pr_number)
         if pr.get("state") == "MERGED":
             if not self.dry_run and not FACTORY_DELIVERY_MARKER_RE.search(str(pr.get("body") or "")):
-                closing_issues = _closing_issue_numbers(pr)
+                closing_issues = _closing_issue_numbers(pr, self.repository)
                 try:
                     synced = sync_project_done(
                         self.forge, self.repository, self.owner, self.project_number, pr_number, closing_issues
@@ -819,15 +729,15 @@ class InReviewProcessor:
                     result["action"] = "revision_budget_exhausted"
                     return result
                 if not self.dry_run:
+                    code, _out = self._dispatch_revision(pr_number, head_sha, base_sha, actionable)
+                    if code != 0:
+                        result["action"] = "revision_error"
+                        return result
                     self._post_comment(
                         pr_number,
                         f"<!-- crust-in-review-revision:v1 head={head_sha} -->\n"
                         f"Dispatching bounded review revision attempt {dispatched + 1}/{self.max_revisions}.",
                     )
-                    code, _out = self._dispatch_revision(pr_number, head_sha, base_sha, actionable)
-                    if code != 0:
-                        result["action"] = "revision_error"
-                        return result
                 result["action"] = "revision_dispatched"
                 return result
             result["action"] = "findings_pending"
@@ -836,7 +746,7 @@ class InReviewProcessor:
         if not ci_green:
             result["action"] = "waiting_ci"
             return result
-        if droid_status != "clean" and not fallback_clean:
+        if droid_status == "pending" or (droid_status != "clean" and not fallback_clean):
             result["action"] = "waiting_review"
             return result
         if self.require_lean_review and exact_lean is None:
@@ -861,13 +771,16 @@ class InReviewProcessor:
         )
         live_droid_clean = False
         live_droid_findings = False
+        live_droid_pending = False
         try:
             _lr_id, _lr_state, lr_resolved = completed_review_details(
                 self.forge, live_comments, head_sha, pr_number, "main", base_sha, require_resolved=False
             )
             live_droid_clean = bool(lr_resolved)
             live_droid_findings = not lr_resolved
-        except (ReviewEvidencePending, ReviewEvidenceMissing):
+        except ReviewEvidencePending:
+            live_droid_pending = True
+        except ReviewEvidenceMissing:
             live_droid_clean = False
         live_fallback_clean = has_clean_claude_fallback_review(live_comments, head_sha)
         if (
@@ -882,6 +795,7 @@ class InReviewProcessor:
             or str(live_pr.get("mergeStateStatus") or "").upper() not in ("CLEAN", "HAS_HOOKS")
             or not live_ci_green
             or live_droid_findings
+            or live_droid_pending
             or (not live_droid_clean and not live_fallback_clean)
             or live_data.get("reviewDecision") == "CHANGES_REQUESTED"
             or live_unresolved
@@ -895,7 +809,7 @@ class InReviewProcessor:
         result["action"] = "merged"
         try:
             result["project_synced"] = sync_project_done(
-                self.forge, self.repository, self.owner, self.project_number, pr_number, _closing_issue_numbers(live_pr)
+                self.forge, self.repository, self.owner, self.project_number, pr_number, _closing_issue_numbers(live_pr, self.repository)
             )
         except (ValueError, RuntimeError, KeyError, TypeError, OSError) as exc:
             result["project_synced"] = []
@@ -964,17 +878,10 @@ def main(argv: list[str]) -> int:
 
     repo = f"{owner_default}/{repo_name}"
     processor = InReviewProcessor(
-        repo,
-        owner=args.owner or owner_default,
-        project_number=args.project,
-        actor=args.actor,
-        dry_run=args.dry_run,
-        no_merge=args.no_merge,
-        require_lean_review=args.require_lean_review,
-        max_revisions=args.max_revisions,
-        no_cleanup=args.no_cleanup,
-        worktree_root=args.worktree_root,
-        revision_cmd=args.revision_cmd,
+        repo, owner=args.owner or owner_default, project_number=args.project, actor=args.actor,
+        dry_run=args.dry_run, no_merge=args.no_merge, require_lean_review=args.require_lean_review,
+        max_revisions=args.max_revisions, no_cleanup=args.no_cleanup,
+        worktree_root=args.worktree_root, revision_cmd=args.revision_cmd,
     )
     try:
         if not args.dry_run:
