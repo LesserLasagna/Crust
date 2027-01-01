@@ -301,8 +301,8 @@ impl Canvas {
         }
     }
 
-    /// Expands this canvas to `geom`'s projected dimensions using `expand_fill` when
-    /// `geom.needs_expand` is `true`.
+    /// Expands this canvas to at least `geom`'s projected dimensions using `expand_fill`
+    /// without ever shrinking newer canvas dimensions.
     ///
     /// # Errors
     /// Returns [`CanvasError`] if resizing to the projected dimensions fails.
@@ -311,8 +311,10 @@ impl Canvas {
         geom: PlacementGeometry,
         expand_fill: Color,
     ) -> Result<(), CanvasError> {
-        if geom.needs_expand {
-            self.resize(geom.projected_width, geom.projected_height, expand_fill)?;
+        let target_w = self.width().max(geom.projected_width);
+        let target_h = self.height().max(geom.projected_height);
+        if geom.needs_expand && (target_w > self.width() || target_h > self.height()) {
+            self.resize(target_w, target_h, expand_fill)?;
         }
         Ok(())
     }

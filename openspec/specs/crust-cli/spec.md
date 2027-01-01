@@ -50,7 +50,7 @@ Defines Crust's full-featured CLI (`crust-cli`) providing complete scriptable pa
 #### Scenario: Live HTTP session control and offline headless PNG editing
 - GIVEN either a live `session.json` pointing to `crust-app` or `--file /tmp/work.png` with no display server
 - WHEN `crust-cli draw shape --kind rect` (or matching stroke, shape, text, or `canvas place --commit` commands) runs under the default palette with `--json`
-- THEN live mode calls the corresponding `POST /v1/draw/*` or `POST /v1/canvas/place` endpoint with the Bearer token, headless `--file` mode delegates to the same `crust-core` whole operations, and, for identical starting pixels and inputs accepted by both modes (including live renderer texture limits), both produce byte-identical PNG output and exit `0`
+- THEN live mode calls the corresponding `POST /v1/draw/*` or `POST /v1/canvas/place` endpoint with the Bearer token, headless `--file` mode delegates to the same `crust-core` whole operations, and, for identical starting pixels, no pending live edits, and inputs accepted by both modes (including live renderer texture limits), both produce byte-identical PNG output and exit `0`
 
 #### Scenario: Automatic discovery refuses a session file other users could have written
 - GIVEN a Unix system (the current user is established through `/proc/self` because `unsafe_code` is forbidden, so Linux supports automatic discovery and Unix systems without `/proc` fail closed) where `$XDG_RUNTIME_DIR/crust` is a symbolic link, is writable by group or others, or is not owned by the current user, or where `session.json` is a symbolic link, not a regular file, not owned by the current user, has permissions other than `0600`, or is larger than 64 KiB, or where the current user cannot be established

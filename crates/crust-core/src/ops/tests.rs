@@ -224,6 +224,20 @@ fn place_canvas_expands_composites_clips_and_rejects_invalid_origin() {
 }
 
 #[test]
+fn expand_for_placement_never_crops_canvas_that_grew_after_planning() {
+    let mut canvas = Canvas::new(8, 8, Color::WHITE).unwrap();
+    let geom = compute_placement_geometry(8, 8, 12, 8, Point::new(0, 0)).unwrap();
+    assert!(geom.needs_expand);
+    canvas.resize(16, 8, Color::WHITE).unwrap();
+    canvas.set_pixel(15, 0, Color::RED);
+
+    canvas.expand_for_placement(geom, Color::YELLOW).unwrap();
+    assert_eq!(canvas.width(), 16);
+    assert_eq!(canvas.height(), 8);
+    assert_eq!(canvas.get_pixel(15, 0), Some(Color::RED));
+}
+
+#[test]
 fn font_size_for_scale_uses_glyph_height() {
     assert_eq!(font_size_for_scale(0), 0);
     assert_eq!(font_size_for_scale(1), GLYPH_HEIGHT);
