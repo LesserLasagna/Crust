@@ -5,12 +5,14 @@
 #
 #   scripts/gate [full|check] [-p PKG]...
 #
-# full   fmt taplo typos editorconfig gitleaks clippy repo-checks test doc
-#        deny machete coverage, then shellcheck, actionlint and hadolint when
-#        the tree has files for them (always workspace-wide; rejects -p/--package)
-# check  fmt taplo typos gitleaks clippy repo-checks test (no coverage
-#        instrumentation); optional -p/--package scopes clippy and tests to
-#        selected workspace member(s) for faster iteration in multi-crate workspaces
+# full   fmt taplo typos editorconfig gitleaks clippy wasm-clippy repo-checks
+#        test doc deny machete coverage, then shellcheck, actionlint and
+#        hadolint when the tree has files for them (always workspace-wide;
+#        rejects -p/--package)
+# check  fmt taplo typos gitleaks clippy wasm-clippy repo-checks test (no
+#        coverage instrumentation); optional -p/--package scopes clippy,
+#        wasm-clippy, and tests to selected workspace member(s) for faster
+#        iteration in multi-crate workspaces
 #
 # repo-checks is `cargo xtask check` (crates/xtask): file sizes, duplicate
 # code, the commands and links in the docs, dead or expired feature flags and
@@ -412,6 +414,23 @@ has_lib() {
   fi
 }
 
+wasm_cdylib_packages() {
+  load_workspace_meta || return
+  local all_flag=${1:-}
+  if [ "$all_flag" = --all ] || [ "${#packages[@]}" -eq 0 ]; then
+    printf '%s\n' "$workspace_meta" \
+      | jq -r '.packages[] | select(any(.targets[]?.kind[]?; . == "cdylib")) | .name' \
+      | sort -u
+  else
+    local pkgs_json
+    pkgs_json=$(printf '%s\n' "${packages[@]}" | jq -R . | jq -s .) || return
+    printf '%s\n' "$workspace_meta" \
+      | jq -r --argjson pkgs "$pkgs_json" \
+        '.packages[] | select((.name as $n | $pkgs | index($n)) and any(.targets[]?.kind[]?; . == "cdylib")) | .name' \
+      | sort -u
+  fi
+}
+
 # Purge stale or foreign executables, non-proc-macro shared libraries, and
 # profile data from the locked, active llvm-cov roots while preserving
 # third-party .rlib/.rmeta and resolved external proc-macro .so caches.
@@ -485,12 +504,16 @@ clean_cov_objects() {
 # repeated manifest/lockfile scans in multi-crate workspaces.
 clean_local() {
   load_workspace_meta || return
-  local name clean_args=()
+  local name wasm_all clean_args=()
   while IFS= read -r name; do
     [ -n "$name" ] && clean_args+=(-p "$name")
   done < <(printf '%s\n' "$workspace_meta" | jq -r '.packages[].name')
   if [ "${#clean_args[@]}" -gt 0 ]; then
     cargo clean --locked --offline "${clean_args[@]}" || return
+    wasm_all=$(wasm_cdylib_packages --all) || return
+    if [ -n "$wasm_all" ]; then
+      cargo clean --locked --offline --target wasm32-unknown-unknown "${clean_args[@]}" || return
+    fi
   fi
   cargo llvm-cov clean --workspace || return
   clean_cov_objects
@@ -583,6 +606,24 @@ fi
 step gitleaks gitleaks -- gitleaks "${gitleaks_args[@]}"
 step clippy cargo cargo-clippy -- \
   cargo clippy "${cargo_scope_args[@]}" --all-targets --all-features --locked -- -D warnings
+if [ -n "$failed" ] && [ "${GATE_KEEP_GOING:-0}" != 1 ]; then
+  record wasm-clippy 'not run (an earlier step failed)'
+elif ! command -v cargo >/dev/null 2>&1 || ! command -v cargo-clippy >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+  step wasm-clippy cargo cargo-clippy jq -- true
+elif ! wasm_pkgs_out=$(wasm_cdylib_packages); then
+  step wasm-clippy cargo cargo-clippy jq -- wasm_cdylib_packages
+elif [ -n "$wasm_pkgs_out" ]; then
+  mapfile -t wasm_pkgs <<<"$wasm_pkgs_out"
+  wasm_args=()
+  for pkg in "${wasm_pkgs[@]}"; do
+    wasm_args+=(-p "$pkg")
+  done
+  step wasm-clippy cargo cargo-clippy jq -- \
+    cargo clippy --target wasm32-unknown-unknown "${wasm_args[@]}" \
+      --lib --tests --locked --offline -- -D warnings
+else
+  na wasm-clippy 'no cdylib crate in scope'
+fi
 step repo-checks cargo -- cargo xtask check
 
 if [ "$mode" = check ]; then

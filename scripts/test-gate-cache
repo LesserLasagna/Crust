@@ -673,3 +673,75 @@ grep -q 'ln -sfn /cache/cargo/.package-cache /tmp/cargo-home/.package-cache' "$t
 grep -q 'ln -sfn /cache/cargo/.package-cache-mutate /tmp/cargo-home/.package-cache-mutate' "$top/.devcontainer/compose.yaml" \
   || fail 'compose.yaml fetch entrypoint missing shared cargo .package-cache-mutate lock symlink'
 printf 'PASS: compose.yaml isolates cargo-home read-only and shares Cargo package-cache locks\n'
+
+# scripts/gate runs wasm-clippy for in-scope cdylib crates, skips non-cdylib scopes,
+# cleans wasm32 workspace artifacts in full mode, and fails closed on metadata errors.
+mkdir -p "$tmp/wasm-ws/scripts" "$tmp/wasm-ws/app/src" "$tmp/wasm-ws/core/src"
+cp "$top/scripts/gate" "$tmp/wasm-ws/scripts/gate"
+chmod +x "$tmp/wasm-ws/scripts/gate"
+cat >"$tmp/wasm-ws/Cargo.toml" <<'EOF'
+[workspace]
+members = ["app", "core"]
+default-members = ["app"]
+resolver = "2"
+EOF
+cat >"$tmp/wasm-ws/app/Cargo.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.0.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+EOF
+printf 'pub fn app_ok() {}\n' >"$tmp/wasm-ws/app/src/lib.rs"
+printf 'fn main() {}\n' >"$tmp/wasm-ws/app/src/main.rs"
+cat >"$tmp/wasm-ws/core/Cargo.toml" <<'EOF'
+[package]
+name = "core"
+version = "0.0.0"
+edition = "2021"
+EOF
+printf 'pub fn core_ok() {}\n' >"$tmp/wasm-ws/core/src/lib.rs"
+(cd "$tmp/wasm-ws" && timeout 20 "$real_cargo" generate-lockfile --offline)
+
+run_wasm_gate() {
+  (cd "$tmp/wasm-ws" && PATH="$tmp/bin:$PATH" timeout 30 ./scripts/gate "$@")
+}
+
+: >"$tmp/cargo-args"
+printf 'SF:%s/app/src/lib.rs\nend_of_record\n' "$tmp/wasm-ws" >"$tmp/fixture.lcov"
+run_wasm_gate full >"$tmp/wasm-full.log" 2>&1 || { rm -f "$tmp/fixture.lcov"; fail 'wasm-ws full gate failed'; }
+rm -f "$tmp/fixture.lcov"
+grep -q '^clean --locked --offline --target wasm32-unknown-unknown ' "$tmp/cargo-args" \
+  || fail 'full gate did not clean wasm32-unknown-unknown workspace artifacts'
+grep -q '^clippy --target wasm32-unknown-unknown -p app --lib --tests --locked --offline -- -D warnings ' "$tmp/cargo-args" \
+  || fail 'full gate did not run wasm-clippy for cdylib crate app'
+grep -q 'wasm-clippy   PASS' "$tmp/wasm-full.log" \
+  || fail 'full gate summary did not report wasm-clippy PASS'
+
+: >"$tmp/cargo-args"
+run_wasm_gate check >"$tmp/wasm-check.log" 2>&1 || fail 'wasm-ws check gate failed'
+grep -q '^clippy --target wasm32-unknown-unknown -p app --lib --tests --locked --offline -- -D warnings ' "$tmp/cargo-args" \
+  || fail 'unscoped check did not run wasm-clippy for cdylib crate app'
+
+: >"$tmp/cargo-args"
+run_wasm_gate check -p app >"$tmp/wasm-check-app.log" 2>&1 || fail 'wasm-ws check -p app failed'
+grep -q '^clippy --target wasm32-unknown-unknown -p app --lib --tests --locked --offline -- -D warnings ' "$tmp/cargo-args" \
+  || fail 'check -p app did not run wasm-clippy for cdylib crate app'
+
+: >"$tmp/cargo-args"
+run_wasm_gate check -p core >"$tmp/wasm-check-core.log" 2>&1 || fail 'wasm-ws check -p core failed'
+! grep -q '^clippy --target wasm32-unknown-unknown ' "$tmp/cargo-args" \
+  || fail 'check -p core unexpectedly ran wasm-clippy'
+grep -q 'wasm-clippy   n/a (no cdylib crate in scope)' "$tmp/wasm-check-core.log" \
+  || fail 'check -p core did not record wasm-clippy n/a'
+
+touch "$tmp/fail-metadata"
+status=0
+run_wasm_gate check >"$tmp/wasm-meta-fail.log" 2>&1 || status=$?
+rm -f "$tmp/fail-metadata"
+[ "$status" -eq 1 ] || fail "wasm-ws check succeeded when metadata failed (exit $status)"
+grep -q 'gate: FAILED: wasm-clippy' "$tmp/wasm-meta-fail.log" \
+  || fail 'check metadata failure was not reported as wasm-clippy failure'
+printf 'PASS: scripts/gate runs wasm-clippy for in-scope cdylib crates, cleans wasm32, and fails closed on metadata errors\n'

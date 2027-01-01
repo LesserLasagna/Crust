@@ -35,12 +35,15 @@ share or isolate Docker cache volumes across worktrees.
 
 `just gate` runs, in order: `cargo fmt --check`, `taplo fmt --check`,
 `typos`, `editorconfig-checker`, `gitleaks`, `cargo clippy --workspace
---all-targets --all-features --locked -- -D warnings`, the tests through
-`cargo-nextest` under `cargo-llvm-cov` plus `cargo test --doc`, `cargo doc`
-with `-D warnings`, `cargo deny check bans licenses sources`, `cargo
-machete`, the line-coverage floor (`GATE_COVERAGE_MIN`, default 90), then
-`shellcheck`, `actionlint` and `hadolint` when the tree has files for them.
-The git hooks, CI and you run this same command.
+--all-targets --all-features --locked -- -D warnings`, `wasm-clippy`
+(`cargo clippy --target wasm32-unknown-unknown --lib --tests --locked
+--offline -- -D warnings` for workspace `cdylib` crates), `cargo xtask check`,
+the tests through `cargo-nextest` under `cargo-llvm-cov` plus
+`cargo test --doc`, `cargo doc` with `-D warnings`, `cargo deny check bans
+licenses sources`, `cargo machete`, the line-coverage floor
+(`GATE_COVERAGE_MIN`, default 90), then `shellcheck`, `actionlint` and
+`hadolint` when the tree has files for them. The git hooks, CI and you run
+this same command.
 
 - Report the gate green only when it printed `gate: PASSED, every step ran`.
   `gate: INCOMPLETE` (exit 3) means a step did not run: say "gate
