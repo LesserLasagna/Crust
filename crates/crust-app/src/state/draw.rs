@@ -46,14 +46,13 @@ pub(crate) enum CropSelectionError {
 }
 
 impl PaintAppState {
-    /// Paints a single freehand stamp or line segment, lazily pushing the history snapshot on
-    /// the first segment that touches the canvas.
+    /// Paints a single freehand stroke segment (or single point when `from == to`), lazily
+    /// pushing the history snapshot on the first segment that touches the canvas.
     fn paint_stroke_segment(
         &mut self,
         from: Point,
         to: Point,
         color: Color,
-        stamp_only: bool,
         pending_label: &mut Option<&'static str>,
     ) {
         if !stroke_reaches_canvas(&self.canvas, self.style, from, to) {
@@ -62,18 +61,14 @@ impl PaintAppState {
         if let Some(label) = pending_label.take() {
             self.history.push_labeled(&self.canvas, label);
         }
-        if stamp_only {
-            self.canvas.draw_brush_stamp_styled(from, color, self.style);
-        } else {
-            self.canvas.draw_line(from, to, color, self.style);
-        }
+        self.canvas.draw_line(from, to, color, self.style);
         self.texture_dirty = true;
     }
 
     /// Starts a freehand Pencil or Eraser stroke at `point` with `color`.
     pub(crate) fn begin_freehand_stroke(&mut self, point: Point, color: Color) {
         let mut pending_label = Some(tool_label(self.tool));
-        self.paint_stroke_segment(point, point, color, true, &mut pending_label);
+        self.paint_stroke_segment(point, point, color, &mut pending_label);
         self.drag = Some(DragState::Stroke {
             last_point: point,
             color,
@@ -92,7 +87,7 @@ impl PaintAppState {
             if last_point != point {
                 let from = last_point;
                 last_point = point;
-                self.paint_stroke_segment(from, point, color, false, &mut pending_label);
+                self.paint_stroke_segment(from, point, color, &mut pending_label);
             }
             self.drag = Some(DragState::Stroke {
                 last_point,
