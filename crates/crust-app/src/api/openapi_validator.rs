@@ -9,8 +9,7 @@ const MAX_REF_DEPTH: usize = 16;
 const OPENAPI_HTTP_METHODS: &[&str] = &[
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
 ];
-const PATH_ITEM_METADATA_KEYS: &[&str] =
-    &["$ref", "summary", "description", "servers", "parameters"];
+const PATH_ITEM_METADATA_KEYS: &[&str] = &["summary", "description", "servers", "parameters"];
 
 /// Parsed contract for a single `(METHOD, PATH)` operation from `openapi/crust-api.yaml`.
 #[derive(Debug, Clone)]
@@ -59,7 +58,7 @@ pub(super) fn parse_openapi_spec(yaml: &str) -> Result<OpenApiSpec, String> {
         .get("paths")
         .and_then(Value::as_object)
         .ok_or_else(|| "OpenAPI spec missing object 'paths'".to_owned())?;
-    let global_auth = parse_security_required(root.get("security"), false, "top-level")?;
+    let global_auth = parse_security_required(&root, root.get("security"), false, "top-level")?;
 
     let mut operations = BTreeMap::new();
     for (path, item) in paths {
@@ -72,7 +71,7 @@ pub(super) fn parse_openapi_spec(yaml: &str) -> Result<OpenApiSpec, String> {
                     .as_object()
                     .ok_or_else(|| format!("{key} {path} must map to an object"))?;
                 let ctx = format!("{key} {path}");
-                let contract = extract_operation_contract(op_obj, global_auth, &ctx)?;
+                let contract = extract_operation_contract(&root, op_obj, global_auth, &ctx)?;
                 operations.insert((key.to_ascii_uppercase(), path.clone()), contract);
             } else if !PATH_ITEM_METADATA_KEYS.contains(&key.as_str()) && !key.starts_with("x-") {
                 return Err(format!("unsupported Path Item key '{key}' under '{path}'"));
@@ -82,7 +81,23 @@ pub(super) fn parse_openapi_spec(yaml: &str) -> Result<OpenApiSpec, String> {
     Ok(OpenApiSpec { root, operations })
 }
 
+fn verify_bearer_scheme(root: &Value, ctx: &str) -> Result<(), String> {
+    let scheme = root
+        .pointer("/components/securitySchemes/bearerAuth")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("{ctx}: missing components.securitySchemes.bearerAuth"))?;
+    let ty = scheme.get("type").and_then(Value::as_str);
+    let name = scheme.get("scheme").and_then(Value::as_str);
+    if ty != Some("http") || name != Some("bearer") {
+        return Err(format!(
+            "{ctx}: bearerAuth must define type=http and scheme=bearer (got type={ty:?}, scheme={name:?})"
+        ));
+    }
+    Ok(())
+}
+
 fn parse_security_required(
+    root: &Value,
     security: Option<&Value>,
     default: bool,
     ctx: &str,
@@ -109,6 +124,7 @@ fn parse_security_required(
             if scheme != "bearerAuth" {
                 return Err(format!("{ctx}: unsupported security scheme '{scheme}'"));
             }
+            verify_bearer_scheme(root, ctx)?;
             let scope_arr = scopes
                 .as_array()
                 .ok_or_else(|| format!("{ctx}: security scheme '{scheme}' must map to an array"))?;
@@ -123,6 +139,7 @@ fn parse_security_required(
 }
 
 fn extract_operation_contract(
+    root: &Value,
     op: &Map<String, Value>,
     global_auth: bool,
     ctx: &str,
@@ -132,24 +149,47 @@ fn extract_operation_contract(
         .and_then(|b| b.get("required"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let request_schema = req_body
-        .and_then(|b| b.get("content"))
-        .and_then(|c| c.get("application/json"))
-        .and_then(|m| m.get("schema"))
-        .cloned();
+    let request_schema = if let Some(content_node) = req_body.and_then(|b| b.get("content")) {
+        let content = content_node
+            .as_object()
+            .ok_or_else(|| format!("{ctx}: requestBody.content must be an object"))?;
+        for media_type in content.keys() {
+            if media_type != "application/json" {
+                return Err(format!(
+                    "{ctx}: unsupported requestBody media type '{media_type}'"
+                ));
+            }
+        }
+        content
+            .get("application/json")
+            .and_then(|m| m.get("schema"))
+            .cloned()
+    } else {
+        None
+    };
 
-    let resp_content = op
+    let (response_200_content_type, response_200_schema) = if let Some(content_node) = op
         .get("responses")
         .and_then(|r| r.get("200"))
         .and_then(|r| r.get("content"))
-        .and_then(Value::as_object);
-    let (response_200_content_type, response_200_schema) = resp_content
-        .and_then(|c| c.iter().next())
-        .map_or((None, None), |(ct, media)| {
+    {
+        let content = content_node
+            .as_object()
+            .ok_or_else(|| format!("{ctx}: responses.200.content must be an object"))?;
+        if content.len() > 1 {
+            return Err(format!(
+                "{ctx}: unsupported multiple 200 response media types ({})",
+                content.len()
+            ));
+        }
+        content.iter().next().map_or((None, None), |(ct, media)| {
             (Some(ct.clone()), media.get("schema").cloned())
-        });
+        })
+    } else {
+        (None, None)
+    };
 
-    let auth_required = parse_security_required(op.get("security"), global_auth, ctx)?;
+    let auth_required = parse_security_required(root, op.get("security"), global_auth, ctx)?;
 
     Ok(OperationContract {
         request_schema,
@@ -343,6 +383,7 @@ fn check_known_keywords(obj: &Map<String, Value>, path: &str) -> Result<(), Vali
                 | "minItems"
                 | "maxItems"
                 | "required"
+                | "dependentRequired"
                 | "properties"
                 | "additionalProperties"
         );
@@ -442,6 +483,37 @@ fn is_hex_color(text: &str) -> bool {
     matches!(hex.len(), 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn is_valid_http_uri(text: &str) -> bool {
+    if text.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some(rest) = text
+        .strip_prefix("http://")
+        .or_else(|| text.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some((h, port)) = authority.split_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
 fn validate_string(
     obj: &Map<String, Value>,
     value: &Value,
@@ -484,8 +556,7 @@ fn validate_string(
     if let Some(fmt) = format {
         match fmt {
             "uri" => {
-                let valid = text.starts_with("http://") || text.starts_with("https://");
-                if !valid || text.len() <= 8 {
+                if !is_valid_http_uri(text) {
                     return Err(ValidationError::Value(format!(
                         "{path}: '{text}' is not a valid http(s) URI"
                     )));
@@ -631,6 +702,7 @@ fn validate_object(
             }
         }
     }
+    check_dependent_required(obj, map, path)?;
     for (key, val) in map {
         if let Some(prop_schema) = props.and_then(|p| p.get(key)) {
             validate_inner(root, prop_schema, val, &format!("{path}.{key}"), depth)?;
@@ -638,6 +710,39 @@ fn validate_object(
             return Err(ValidationError::Value(format!(
                 "{path}: unexpected field '{key}'"
             )));
+        }
+    }
+    Ok(())
+}
+
+fn check_dependent_required(
+    obj: &Map<String, Value>,
+    map: &Map<String, Value>,
+    path: &str,
+) -> Result<(), ValidationError> {
+    let Some(dep_node) = obj.get("dependentRequired") else {
+        return Ok(());
+    };
+    let deps_obj = dep_node.as_object().ok_or_else(|| {
+        ValidationError::Schema(format!("{path}: 'dependentRequired' must be an object"))
+    })?;
+    for (trigger, reqs_node) in deps_obj {
+        let reqs = reqs_node.as_array().ok_or_else(|| {
+            ValidationError::Schema(format!(
+                "{path}: dependentRequired.{trigger} must be an array"
+            ))
+        })?;
+        for req in reqs {
+            let name = req.as_str().ok_or_else(|| {
+                ValidationError::Schema(format!(
+                    "{path}: dependentRequired.{trigger} entries must be strings"
+                ))
+            })?;
+            if map.contains_key(trigger) && !map.contains_key(name) {
+                return Err(ValidationError::Value(format!(
+                    "{path}: field '{trigger}' requires '{name}'"
+                )));
+            }
         }
     }
     Ok(())
@@ -881,7 +986,9 @@ impl<'a> YamlParser<'a> {
             let (key, val_text) = split_yaml_mapping(current.text)
                 .ok_or_else(|| format!("expected mapping entry, got '{}'", current.text))?;
             let value = self.parse_mapping_value(val_text, indent)?;
-            map.insert(key.to_owned(), value);
+            if map.insert(key.to_owned(), value).is_some() {
+                return Err(format!("duplicate YAML mapping key '{key}'"));
+            }
         }
         Ok(Value::Object(map))
     }
@@ -906,7 +1013,11 @@ impl<'a> YamlParser<'a> {
                     && next.indent > indent
                     && let Value::Object(extra) = self.parse_mapping(next.indent)?
                 {
-                    map.extend(extra);
+                    for (ek, ev) in extra {
+                        if map.insert(ek.clone(), ev).is_some() {
+                            return Err(format!("duplicate YAML mapping key '{ek}'"));
+                        }
+                    }
                 }
                 items.push(Value::Object(map));
             } else {
@@ -1065,6 +1176,11 @@ mod tests {
     fn spec_parser_handles_security_alternatives_and_path_item_metadata() {
         let yaml = r#"
 openapi: 3.1.0
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
 security:
   - bearerAuth: []
 paths:
@@ -1085,7 +1201,54 @@ paths:
         assert_eq!(spec.operations.len(), 1);
         assert!(!spec.operations[&("GET".to_owned(), "/v1/health".to_owned())].auth_required);
 
-        let bad_scheme = yaml.replace("bearerAuth: []", "apiKey: []");
-        assert!(parse_openapi_spec(&bad_scheme).is_err());
+        assert!(parse_openapi_spec(&yaml.replace("bearerAuth: []", "apiKey: []")).is_err());
+        assert!(parse_openapi_spec(&yaml.replace("scheme: bearer", "scheme: basic")).is_err());
+        assert!(
+            parse_openapi_spec(
+                &yaml.replace("summary: Health check item", "$ref: '#/paths/~1v1~1health'")
+            )
+            .is_err()
+        );
+        let multi_resp = yaml.replace(
+            "schema:\n                type: object",
+            "schema:\n                type: object\n            text/plain:\n              schema:\n                type: string",
+        );
+        assert!(parse_openapi_spec(&multi_resp).is_err());
+        let bad_req = yaml.replace(
+            "responses:",
+            "requestBody:\n        content:\n          text/plain:\n            schema:\n              type: string\n      responses:",
+        );
+        assert!(parse_openapi_spec(&bad_req).is_err());
+    }
+
+    #[test]
+    fn validator_checks_duplicate_keys_dependent_required_and_uri_syntax() {
+        assert!(parse_yaml("minimum: 2\nminimum: 1\n").is_err());
+        assert!(parse_yaml("items:\n  - name: a\n    name: b\n").is_err());
+
+        let root = json!({
+            "type": "object",
+            "dependentRequired": { "width": ["height"], "height": ["width"] },
+            "properties": {
+                "width": { "type": "integer" },
+                "height": { "type": "integer" },
+                "url": { "type": "string", "format": "uri" }
+            }
+        });
+        assert!(validate_value(&root, &root, &json!({}), "$").is_ok());
+        assert!(validate_value(&root, &root, &json!({"width": 4, "height": 4}), "$").is_ok());
+        assert!(validate_value(&root, &root, &json!({"width": 4}), "$").is_err());
+        assert!(validate_value(&root, &root, &json!({"url": "https://not a host"}), "$").is_err());
+        assert!(validate_value(&root, &root, &json!({"url": "https://"}), "$").is_err());
+        assert!(validate_value(&root, &root, &json!({"url": "http://a"}), "$").is_ok());
+        assert!(
+            validate_value(
+                &root,
+                &root,
+                &json!({"url": "https://github.com/LesserLasagna/Crust/releases/latest"}),
+                "$"
+            )
+            .is_ok()
+        );
     }
 }

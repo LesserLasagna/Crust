@@ -1152,6 +1152,9 @@ components:
     SelectionPasteRequest:
       type: object
       additionalProperties: false
+      dependentRequired:
+        width: [height]
+        height: [width]
       properties:
         at:
           $ref: "#/components/schemas/Point"

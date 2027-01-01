@@ -1,4 +1,4 @@
-//! Unit, integration, and `OpenAPI` contract parity tests for `crust-api`.
+//! Unit and integration tests for `crust-api`.
 
 use std::fs;
 use std::io::{Read, Write};

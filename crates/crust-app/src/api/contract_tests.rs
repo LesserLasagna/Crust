@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use super::handlers::{
     OPENAPI_YAML, RouteDispatch, execute_command, resolve_route, update_check_to_response,
 };
+use super::http::HttpResponse;
 use super::openapi_validator::{
     OpenApiSpec, OperationContract, parse_openapi_spec, resolve_schema, validate_value,
 };
@@ -146,6 +147,14 @@ fn read_and_reply(stream: std::net::TcpStream) -> CapturedRequest {
         path,
         auth,
         body,
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -427,6 +436,12 @@ fn verify_method_mismatch(method: &str, path: &str) {
     let wrong = if method == "GET" { "POST" } else { "GET" };
     let err = resolve_route(wrong, path, b"").unwrap_err();
     assert_eq!(err.status, 405, "{wrong} {path} must return 405");
+    assert_eq!(err.code, "method_not_allowed");
+    assert!(
+        err.message.contains(method),
+        "{wrong} {path} must name allowed method {method}, got '{}'",
+        err.message
+    );
 }
 
 fn verify_object_drift(
@@ -468,46 +483,53 @@ fn verify_omission_parity(
     schema: &Value,
     base_map: &Map<String, Value>,
 ) -> Result<(), String> {
-    let mut checked_paste_pair = false;
     for field in base_map.keys() {
-        if path == "/v1/selection/paste" && matches!(field.as_str(), "width" | "height") {
-            if !checked_paste_pair {
-                checked_paste_pair = true;
-                let mut both_omitted = base_map.clone();
-                both_omitted.remove("width");
-                both_omitted.remove("height");
-                let val = Value::Object(both_omitted);
-                let raw = serde_json::to_vec(&val).map_err(|err| err.to_string())?;
-                if validate_value(&spec.root, schema, &val, "$").is_err()
-                    || resolve_route(method, path, &raw).is_err()
-                {
-                    return Err(format!(
-                        "{method} {path} must accept omitting both width and height"
-                    ));
-                }
-            }
-            let mut one_omitted = base_map.clone();
-            one_omitted.remove(field);
-            let raw =
-                serde_json::to_vec(&Value::Object(one_omitted)).map_err(|err| err.to_string())?;
-            if resolve_route(method, path, &raw).is_ok() {
-                return Err(format!(
-                    "{method} {path} must reject partial size ({field})"
-                ));
-            }
-            continue;
-        }
         let mut omitted = base_map.clone();
         omitted.remove(field);
-        let omitted_val = Value::Object(omitted);
-        let yaml_ok = validate_value(&spec.root, schema, &omitted_val, "$").is_ok();
-        let raw = serde_json::to_vec(&omitted_val).map_err(|err| err.to_string())?;
-        let server_ok = resolve_route(method, path, &raw).is_ok();
-        if yaml_ok != server_ok {
-            return Err(format!(
-                "{method} {path} omission parity mismatch for '{field}': yaml_ok={yaml_ok}, server_ok={server_ok}"
-            ));
+        assert_omission_matches(spec, method, path, schema, omitted, field)?;
+    }
+    if let Some(deps) = schema.get("dependentRequired").and_then(Value::as_object) {
+        for (trigger, reqs_node) in deps {
+            if !base_map.contains_key(trigger) {
+                continue;
+            }
+            let Some(reqs) = reqs_node.as_array() else {
+                continue;
+            };
+            let mut omitted = base_map.clone();
+            omitted.remove(trigger);
+            for req in reqs.iter().filter_map(Value::as_str) {
+                omitted.remove(req);
+            }
+            assert_omission_matches(
+                spec,
+                method,
+                path,
+                schema,
+                omitted,
+                &format!("{trigger}+dependents"),
+            )?;
         }
+    }
+    Ok(())
+}
+
+fn assert_omission_matches(
+    spec: &OpenApiSpec,
+    method: &str,
+    path: &str,
+    schema: &Value,
+    omitted: Map<String, Value>,
+    label: &str,
+) -> Result<(), String> {
+    let omitted_val = Value::Object(omitted);
+    let yaml_ok = validate_value(&spec.root, schema, &omitted_val, "$").is_ok();
+    let raw = serde_json::to_vec(&omitted_val).map_err(|err| err.to_string())?;
+    let server_ok = resolve_route(method, path, &raw).is_ok();
+    if yaml_ok != server_ok {
+        return Err(format!(
+            "{method} {path} omission parity mismatch for '{label}': yaml_ok={yaml_ok}, server_ok={server_ok}"
+        ));
     }
     Ok(())
 }
@@ -530,6 +552,14 @@ fn assert_rejected(
     Ok(())
 }
 
+struct DriftTarget<'a> {
+    spec: &'a OpenApiSpec,
+    method: &'a str,
+    path: &'a str,
+    schema: &'a Value,
+    base_map: &'a Map<String, Value>,
+}
+
 fn verify_property_enums_and_bounds(
     spec: &OpenApiSpec,
     method: &str,
@@ -538,6 +568,13 @@ fn verify_property_enums_and_bounds(
     props: &Map<String, Value>,
     base_map: &Map<String, Value>,
 ) -> Result<(), String> {
+    let target = DriftTarget {
+        spec,
+        method,
+        path,
+        schema: parent_schema,
+        base_map,
+    };
     for (name, prop_ref) in props {
         let prop = resolve_schema(&spec.root, prop_ref)?;
         if let Some(values) = prop.get("enum").and_then(Value::as_array) {
@@ -555,23 +592,68 @@ fn verify_property_enums_and_bounds(
             bad.insert(name.clone(), json!("__invalid_enum__"));
             assert_rejected(spec, method, path, parent_schema, &Value::Object(bad), name)?;
         }
-        verify_numeric_bounds(spec, method, path, parent_schema, name, &prop, base_map)?;
+        verify_numeric_bounds(&target, name, &prop)?;
+        verify_array_bounds(&target, name, &prop)?;
     }
     Ok(())
 }
 
-fn verify_numeric_bounds(
-    spec: &OpenApiSpec,
-    method: &str,
-    path: &str,
-    parent_schema: &Value,
-    name: &str,
-    prop: &Value,
-    base_map: &Map<String, Value>,
-) -> Result<(), String> {
-    if !base_map.contains_key(name) {
+fn verify_array_bounds(target: &DriftTarget<'_>, name: &str, prop: &Value) -> Result<(), String> {
+    if prop.get("type").and_then(Value::as_str) != Some("array") {
         return Ok(());
     }
+    let Some(sample_item) = target
+        .base_map
+        .get(name)
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+    else {
+        return Ok(());
+    };
+    let mut lengths = vec![0_usize];
+    if let Some(min) = prop.get("minItems").and_then(Value::as_u64) {
+        let min_len = usize::try_from(min).map_err(|err| err.to_string())?;
+        lengths.push(min_len);
+        if min_len > 1 {
+            lengths.push(min_len - 1);
+        }
+    }
+    if let Some(max) = prop.get("maxItems").and_then(Value::as_u64) {
+        let max_len = usize::try_from(max).map_err(|err| err.to_string())?;
+        lengths.push(max_len);
+        lengths.push(max_len + 1);
+    } else {
+        lengths.push(10_001);
+    }
+    for len in lengths {
+        let mut mutated = target.base_map.clone();
+        mutated.insert(
+            name.to_owned(),
+            Value::Array(vec![sample_item.clone(); len]),
+        );
+        assert_omission_matches(
+            target.spec,
+            target.method,
+            target.path,
+            target.schema,
+            mutated,
+            &format!("{name}[len={len}]"),
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_numeric_bounds(target: &DriftTarget<'_>, name: &str, prop: &Value) -> Result<(), String> {
+    if !target.base_map.contains_key(name) {
+        return Ok(());
+    }
+    let (spec, method, path, parent_schema, base_map) = (
+        target.spec,
+        target.method,
+        target.path,
+        target.schema,
+        target.base_map,
+    );
     let kind = prop.get("type").and_then(Value::as_str);
     let mut ok_vals = Vec::new();
     let mut bad_vals = Vec::new();
@@ -646,12 +728,20 @@ fn verify_response_against_schema(
     path: &str,
     raw_body: &[u8],
 ) -> Result<(), String> {
-    let body_bytes = if raw_body.is_empty() { b"{}" } else { raw_body };
-    match resolve_route(method, path, body_bytes).map_err(|e| e.message)? {
+    match resolve_route(method, path, raw_body).map_err(|e| e.message)? {
         RouteDispatch::OpenApiYaml => {
-            if contract.response_200_content_type.as_deref() != Some("application/yaml") {
-                return Err(format!("{method} {path} expected application/yaml"));
-            }
+            let resp = HttpResponse::ok_yaml(OPENAPI_YAML.as_bytes());
+            check_media_type(method, path, contract, resp.content_type)?;
+            let schema = contract
+                .response_200_schema
+                .as_ref()
+                .ok_or_else(|| format!("{method} {path} missing 200 YAML schema"))?;
+            validate_value(
+                &spec.root,
+                schema,
+                &Value::String(OPENAPI_YAML.to_owned()),
+                &format!("{method} {path} 200"),
+            )?;
         }
         RouteDispatch::UpdatesCheck => {
             let schema = contract
@@ -703,9 +793,25 @@ fn verify_response_against_schema(
                     validate_value(&spec.root, schema, &json, &format!("{method} {path} 200"))?;
                 }
                 "image/png" => {
-                    if contract.response_200_schema.is_none() {
-                        return Err(format!("{method} {path} missing 200 PNG schema"));
+                    let schema = contract
+                        .response_200_schema
+                        .as_ref()
+                        .ok_or_else(|| format!("{method} {path} missing 200 PNG schema"))?;
+                    let resolved = resolve_schema(&spec.root, schema)?;
+                    if resolved.get("type").and_then(Value::as_str) != Some("string")
+                        || resolved.get("format").and_then(Value::as_str) != Some("binary")
+                    {
+                        return Err(format!(
+                            "{method} {path} PNG 200 schema must be string with format binary"
+                        ));
                     }
+                    let body_str = String::from_utf8_lossy(&resp.body).into_owned();
+                    validate_value(
+                        &spec.root,
+                        schema,
+                        &Value::String(body_str),
+                        &format!("{method} {path} 200"),
+                    )?;
                     if !resp.body.starts_with(PNG_MAGIC) {
                         return Err(format!("{method} {path} body lacks PNG magic header"));
                     }
@@ -870,8 +976,8 @@ fn openapi_operations_pass_cli_encoding_yaml_validation_and_server_decoding() {
     );
     assert_eq!(String::from_utf8(cli_yaml).unwrap(), OPENAPI_YAML);
 
-    let dir = temp_dir("contract-parity");
-    let fixtures = write_fixture_pngs(&dir);
+    let dir = TempDirGuard(temp_dir("contract-parity"));
+    let fixtures = write_fixture_pngs(&dir.0);
     let mut samples = meta_and_canvas_samples(&fixtures);
     samples.extend(draw_samples());
     samples.extend(selection_and_view_samples());
@@ -931,7 +1037,6 @@ fn openapi_operations_pass_cli_encoding_yaml_validation_and_server_decoding() {
         covered, yaml_ops,
         "sample table must cover every YAML operation 1:1"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 fn capture_and_assert(
@@ -997,6 +1102,50 @@ fn parity_helpers_catch_schema_omission_bounds_and_media_type_regressions() {
         )
         .is_err()
     );
+
+    let mut paste_schema = spec.root["components"]["schemas"]["SelectionPasteRequest"].clone();
+    paste_schema
+        .as_object_mut()
+        .unwrap()
+        .remove("dependentRequired");
+    assert!(
+        verify_object_drift(
+            &spec,
+            "POST",
+            "/v1/selection/paste",
+            &paste_schema,
+            &json!({"at": {"x": 2, "y": 2}, "width": 3, "height": 3, "alpha": true}),
+        )
+        .is_err()
+    );
+
+    let mut stroke_schema = spec.root["components"]["schemas"]["DrawStrokeRequest"].clone();
+    stroke_schema["properties"]["points"]
+        .as_object_mut()
+        .unwrap()
+        .remove("maxItems");
+    assert!(
+        verify_object_drift(
+            &spec,
+            "POST",
+            "/v1/draw/stroke",
+            &stroke_schema,
+            &json!({"tool": "pencil", "points": [{"x": 1, "y": 1}]}),
+        )
+        .is_err()
+    );
+
+    let mut no_yaml_schema =
+        spec.operations[&("GET".to_owned(), "/openapi.yaml".to_owned())].clone();
+    no_yaml_schema.response_200_schema = None;
+    assert!(
+        verify_response_against_schema(&spec, &no_yaml_schema, "GET", "/openapi.yaml", b"")
+            .is_err()
+    );
+
+    let mut bad_png = spec.operations[&("GET".to_owned(), "/v1/canvas/png".to_owned())].clone();
+    bad_png.response_200_schema = Some(json!({"type": "integer"}));
+    assert!(verify_response_against_schema(&spec, &bad_png, "GET", "/v1/canvas/png", b"").is_err());
 }
 
 #[test]
