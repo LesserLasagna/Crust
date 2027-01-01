@@ -61,89 +61,40 @@ PR_VIEW_FIELDS = (
     "closingIssuesReferences,statusCheckRollup"
 )
 
-PROJECT_ITEMS_QUERY = """
-query($owner: String!, $number: Int!) {
-  user(login: $owner) {
-    projectV2(number: $number) {
-      id
-      field(name: "Status") {
-        ... on ProjectV2SingleSelectField {
-          id
-          options { id name }
-        }
+PROJECT_ITEMS_QUERY = """query($owner: String!, $number: Int!) {
+  user(login: $owner) { projectV2(number: $number) {
+    id field(name: "Status") { ... on ProjectV2SingleSelectField { id options { id name } } }
+    items(first: 100) { totalCount pageInfo { hasNextPage } nodes {
+      id fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
+      content { __typename
+        ... on PullRequest { number state isDraft isCrossRepository repository { nameWithOwner } }
+        ... on Issue { number state repository { nameWithOwner } }
       }
-      items(first: 100) {
-        totalCount
-        pageInfo { hasNextPage }
-        nodes {
-          id
-          fieldValueByName(name: "Status") {
-            ... on ProjectV2ItemFieldSingleSelectValue { name }
-          }
-          content {
-            __typename
-            ... on PullRequest {
-              number
-              state
-              isDraft
-              isCrossRepository
-              repository { nameWithOwner }
-            }
-            ... on Issue {
-              number
-              state
-              repository { nameWithOwner }
-            }
-          }
-        }
-      }
-    }
-  }
-}
-"""
+    }}
+  }}
+}"""
 
-UPDATE_PROJECT_STATUS_MUTATION = """
-mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
-  updateProjectV2ItemFieldValue(
-    input: {
-      projectId: $projectId
-      itemId: $itemId
-      fieldId: $fieldId
-      value: { singleSelectOptionId: $optionId }
-    }
-  ) {
-    projectV2Item { id }
-  }
-}
-"""
+UPDATE_PROJECT_STATUS_MUTATION = """mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
+  updateProjectV2ItemFieldValue(input: {projectId: $projectId, itemId: $itemId, fieldId: $fieldId, value: {singleSelectOptionId: $optionId}}) { projectV2Item { id } }
+}"""
 
-PR_THREADS_QUERY = """
-query($owner: String!, $repo: String!, $number: Int!) {
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $number) {
-      state
-      headRefOid
-      baseRefOid
-      reviewDecision
-      reviewThreads(first: 100) {
-        pageInfo { hasNextPage }
-        nodes {
-          id
-          isResolved
-          path
-          line
-        }
-      }
-    }
-  }
-}
-"""
+PR_THREADS_QUERY = """query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) { pullRequest(number: $number) {
+    state headRefOid baseRefOid reviewDecision
+    reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved path line } }
+  }}
+}"""
 
 REVISION_MARKER_RE = re.compile(
     r"<!--\s*crust-in-review-revision:v1\s+head=([a-f0-9]{40})\s*-->"
 )
 
 RunFn = Callable[..., tuple[int, str]]
+
+
+def _closing_issue_numbers(pr: dict[str, object]) -> list[int]:
+    refs = pr.get("closingIssuesReferences") or []
+    return [int(r["number"]) for r in refs if isinstance(r, dict) and isinstance(r.get("number"), int) and r["number"] > 0]
 
 
 def _default_run(
@@ -722,12 +673,7 @@ class InReviewProcessor:
         pr = self._fetch_pr_view(pr_number)
         if pr.get("state") == "MERGED":
             if not self.dry_run and not FACTORY_DELIVERY_MARKER_RE.search(str(pr.get("body") or "")):
-                closing_refs = pr.get("closingIssuesReferences") or []
-                closing_issues = [
-                    int(ref["number"])
-                    for ref in closing_refs
-                    if isinstance(ref, dict) and isinstance(ref.get("number"), int) and ref["number"] > 0
-                ]
+                closing_issues = _closing_issue_numbers(pr)
                 try:
                     synced = sync_project_done(
                         self.forge, self.repository, self.owner, self.project_number, pr_number, closing_issues
@@ -928,15 +874,9 @@ class InReviewProcessor:
 
         self._merge_pr(pr_number, head_sha)
         result["action"] = "merged"
-        closing_refs = live_pr.get("closingIssuesReferences") or []
-        closing_issues = [
-            int(ref["number"])
-            for ref in closing_refs
-            if isinstance(ref, dict) and isinstance(ref.get("number"), int) and ref["number"] > 0
-        ]
         try:
             result["project_synced"] = sync_project_done(
-                self.forge, self.repository, self.owner, self.project_number, pr_number, closing_issues
+                self.forge, self.repository, self.owner, self.project_number, pr_number, _closing_issue_numbers(live_pr)
             )
         except (ValueError, RuntimeError, KeyError, TypeError, OSError) as exc:
             result["project_synced"] = []
