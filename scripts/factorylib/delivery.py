@@ -987,21 +987,18 @@ class Delivery:
                         raise
                     except (ReviewEvidenceMissing, ReviewEvidencePending):
                         fresh_state, fresh_resolved = None, True
-                    comments_final = c.forge.fetch_issue_comments(pr["number"])
+                    comments_before = c.forge.fetch_issue_comments(pr["number"])
                     final_ids = self._refresh_live_pr_review_state(
                         pr["number"], expected_head=head, expected_base=base_oid,
                         expected_draft=False,
                     )
-                    if not unaddressed_lean_review(comments_final, head, base_oid):
+                    comments_after = c.forge.fetch_issue_comments(pr["number"])
+                    if (not unaddressed_lean_review(comments_before, head, base_oid)
+                            or not unaddressed_lean_review(comments_after, head, base_oid)):
                         return None
-                    comments_after_refresh = c.forge.fetch_issue_comments(pr["number"])
-                    final_ids = self._refresh_live_pr_review_state(
-                        pr["number"], expected_head=head, expected_base=base_oid,
-                        expected_draft=False,
-                    )
-                    if not unaddressed_lean_review(comments_after_refresh, head, base_oid):
-                        return None
-                    fresh_findings = extract_lean_review_findings(comments_after_refresh, head, base_oid)
+                    if comments_after != comments_before:
+                        raise ValueError("PR comments changed during final review admission; retry")
+                    fresh_findings = extract_lean_review_findings(comments_after, head, base_oid)
                     if fresh_state is None:
                         if final_ids:
                             raise ValueError("review threads are unresolved or exceed bounded readback")

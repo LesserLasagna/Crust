@@ -1052,6 +1052,7 @@ def completed_tagged_dependabot_review(forge, comments, head, base_ref):
     # Inspect all trusted summary comments so in-place sticky updates created before rebase stay visible.
     pending_sessions = []
     failed_orders = []
+    unresolved_history = []
     completed_by_key = {}
     for comment in comments:
         user = comment.get("user")
@@ -1099,7 +1100,12 @@ def completed_tagged_dependabot_review(forge, comments, head, base_ref):
                 if run_obj.get("status") != "completed":
                     pending_sessions.append(_session_order_key(run_obj, rid, live_att))
                 else:
-                    failed_orders.append(_session_order_key(run_obj, rid, att))
+                    att_order = _session_order_key(run_obj, rid, att)
+                    failed_orders.append(att_order)
+                    if _jobs_have_succeeded_step(_fetch_attempt_jobs(forge, rid, att), "Run Droid Exec"):
+                        state = _parse_single_state_marker(top_level)
+                        if not state or state.get("head") != head or not valid_findings(state.get("findings"), require_resolved=True):
+                            unresolved_history.append((att_order, "findings", state))
                 continue
             session_order = _session_order_key(run_obj, rid, att)
             if run_obj.get("status") in PENDING_RUN_STATUSES and run_obj.get("conclusion") is None:
@@ -1130,7 +1136,7 @@ def completed_tagged_dependabot_review(forge, comments, head, base_ref):
         return "pending", None
     if any(all(not _is_known_strictly_older(f, rec[0]) for rec in completed_by_key.values()) for f in failed_orders):
         open_findings = [
-            rec for rec in completed_by_key.values()
+            rec for rec in (*completed_by_key.values(), *unresolved_history)
             if rec[1] == "findings"
             and all(not _is_known_strictly_older(rec[0], c[0]) for c in completed_by_key.values() if c[1] == "clean")
         ]

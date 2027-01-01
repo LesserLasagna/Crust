@@ -230,6 +230,14 @@ def evaluate_ci_rollup(
         return False, f"failing checks: {', '.join(failing)}"
     if pending:
         return False, f"pending checks: {', '.join(pending)}"
+    eval_app_ids: dict[str, int | None] = {}
+
+    def _cached_resolve(slug: str) -> int | None:
+        if slug not in eval_app_ids:
+            eval_app_ids[slug] = resolve_app_id(slug) if resolve_app_id is not None else None
+        return eval_app_ids[slug]
+
+    cached_resolver = _cached_resolve if resolve_app_id is not None else None
     missing: list[str] = []
     for req in required_checks:
         if isinstance(req, str):
@@ -249,7 +257,7 @@ def evaluate_ci_rollup(
                 check_runs=check_runs,
                 commit_statuses=commit_statuses,
                 head_sha=head_sha,
-                resolve_app_id=resolve_app_id,
+                resolve_app_id=cached_resolver,
             )
         )
         if not ok:

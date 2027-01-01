@@ -350,6 +350,13 @@ class ProvenanceTests(unittest.TestCase):
             ),
         }
         self.assertEqual(completed_tagged_dependabot_review(forge_newer_fail, [done_finding, trig, failed_comment], HEAD_A, "main")[0], "findings")
+        # Superseded attempt 1 with open security findings + failed attempt 2 still returns findings (Droid 2879af4 #1)
+        sup_fail_att2 = dict(run_obj, run_attempt=2, status="completed", conclusion="failure")
+        forge_att1_sec_att2_fail = FakeForge(api_map={
+            runs_path: {"workflow_runs": [sup_fail_att2], "total_count": 1},
+            "actions/runs/202/attempts/1/jobs?per_page=100": jobs_obj,
+        })
+        self.assertEqual(completed_tagged_dependabot_review(forge_att1_sec_att2_fail, [trig, done_finding], HEAD_A, "main")[0], "findings")
         # Empty runs returns missing even if another PR has a pending run (Opus subset2 F1)
         other_pending = {"id": 303, "run_attempt": 1, "path": ".github/workflows/droid.yml", "head_branch": "main", "status": "in_progress", "conclusion": None, "created_at": "2027-01-01T00:02:00Z"}
         forge_other = FakeForge(api_map={runs_path: {"workflow_runs": [other_pending], "total_count": 1}})
@@ -724,6 +731,19 @@ class InReviewProcessorTests(unittest.TestCase):
         flaky_proc = self._proc(FlakyAppForge(), [])
         self.assertIsNone(flaky_proc._resolve_app_id("github-actions"))
         self.assertEqual(flaky_proc._resolve_app_id("github-actions"), 15368)
+        # Transient app lookup failure on newest failing status does not fall back to older success in same evaluation (Droid 2879af4 #2)
+        eval_calls = {"n": 0}
+
+        def fail_first_resolver(_slug: str) -> int | None:
+            eval_calls["n"] += 1
+            return None if eval_calls["n"] == 1 else 15368
+
+        fail_newest_statuses = [
+            {"id": 3, "created_at": "2027-01-01T00:03:00Z", "context": "gate", "state": "failure", "creator": {"type": "Bot", "login": "github-actions[bot]"}},
+            {"id": 1, "created_at": "2027-01-01T00:01:00Z", "context": "gate", "state": "success", "creator": {"type": "Bot", "login": "github-actions[bot]"}},
+        ]
+        self.assertFalse(evaluate_ci_rollup(status_rollup, req, check_runs=[], commit_statuses=fail_newest_statuses, head_sha=HEAD_A, resolve_app_id=fail_first_resolver)[0])
+        self.assertEqual(eval_calls["n"], 1)
         # End-to-end Dependabot does not trigger review when wrong app reports same-name check
         dep = {"is_bot": True, "login": "app/dependabot"}
         forge = FakeForge(

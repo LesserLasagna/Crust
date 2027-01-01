@@ -313,6 +313,19 @@ class DeliveryReviewLoopTests(unittest.TestCase):
             delivery_v.open_review_revision(pr_view())
         self.assertEqual(ctrl_v.workers, [])
 
+        # Comment drift during final admission confirm read defers revision instead of launching (Droid 2879af4 #3)
+        drift_calls = {"comments": 0}
+        extra_note = {"author_association": "OWNER", "body": "Note", "user": {"login": "LesserLasagna"}, "html_url": "https://example.test/n"}
+
+        def comments_drift(_p):
+            drift_calls["comments"] += 1
+            return [lean_finding] if drift_calls["comments"] <= 3 else [lean_finding, extra_note]
+
+        ctrl_dr, delivery_dr = make_delivery(StubForge(comments_fn=comments_drift), threads_fn=lambda _n: _threads())
+        with self.assertRaisesRegex(ValueError, "comments changed"):
+            delivery_dr.open_review_revision(pr_view())
+        self.assertEqual(ctrl_dr.workers, [])
+
     def routes_merge_review_revision_with_original_source(self):
         class FakeQuality:
             def handoff(self):
