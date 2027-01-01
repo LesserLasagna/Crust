@@ -662,7 +662,7 @@ When `DawnSignalis` is active, `crust-app` SHALL use `0px` frame and modal radii
 - THEN `DawnSignalis` uses `0px` frame/modal radii and L-reticle corner brackets on selected tool tiles, modals, and the canvas border, while all themes draw `0px` two-tone outer/inner resize handles
 
 ### Requirement: Parameterized 7x7 Chrome Glyph Kit Without Hack Fallback
-`pixel_icons.rs` SHALL expose `paint_bitmap_with` and `7×7` `ActionGlyph` bitmaps (`ZoomIn`, `ZoomOut`, `ZoomFit`, `PixelGrid`, `ChevronDown`, `ChevronUp`, `OmniBar`, `ResetColors`, `Plus`, `Minus`, `Clean`, `Modified`, selection/transform). `chrome.rs`/`timeline.rs` SHALL paint them instead of raw Unicode chrome glyphs; the status badge exposes AccessKit `"modified"`/`"clean"` in every theme (`status_bar_summary()` keeps text glyphs); `theme.rs` drops `"Hack"`.
+`pixel_icons.rs` SHALL expose `paint_bitmap_with` (cell size, optional `'*'` accent) and `7×7` `ActionGlyph` bitmaps (`ZoomIn`, `ZoomOut`, `ZoomFit`, `PixelGrid`, `ChevronDown`, `ChevronUp`, `OmniBar`, `ResetColors`, `Plus`, `Minus`, `Clean`, `Modified`, selection/transform). `chrome.rs`/`timeline.rs` SHALL paint them instead of raw Unicode chrome glyphs; status badges expose AccessKit `"modified"`/`"clean"` in every theme (`status_bar_summary()` keeps text glyphs); `theme.rs` drops `"Hack"`.
 
 #### Scenario: Chrome glyphs render as distinct 7x7 bitmaps without Hack fallback
 - GIVEN `PaintApp` applying `theme::apply_theme` and rendering top, bottom, and timeline chrome
