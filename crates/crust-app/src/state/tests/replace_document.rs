@@ -34,7 +34,8 @@ fn seed_all_transients(state: &mut crate::state::PaintAppState) {
     assert!(state.selection_resize_drag.is_some());
 
     // Text entry + active stroke drag + active canvas resize_drag (with changed preview dims).
-    state.set_tool(Tool::Text);
+    // Assign tool directly so set_tool does not commit/clear the floating selection above.
+    state.tool = Tool::Text;
     state.begin_text_entry(Point::new(2, 2), PointerButton::Primary);
     assert!(state.text_entry.is_some());
     state.drag = Some(DragState::Stroke {
@@ -57,6 +58,13 @@ fn seed_all_transients(state: &mut crate::state::PaintAppState) {
         path_text: String::new(),
         error: None,
     };
+
+    assert!(state.selection.is_some());
+    assert!(state.selection_resize_drag.is_some());
+    assert!(state.drag.is_some());
+    assert!(state.resize_drag.is_some());
+    assert!(state.text_entry.is_some());
+    assert!(state.history_flash.is_some());
 }
 
 fn assert_transients_cleared_and_releases_are_noop(

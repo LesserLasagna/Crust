@@ -401,9 +401,7 @@ impl PaintAppState {
         self.startup_canvas_pending_limit_check = false;
         self.history.clear();
         self.active_path = path;
-        self.drag = None;
-        self.resize_drag = None;
-        self.selection_resize_drag = None;
+        self.cancel_drag_previews();
         self.selection = None;
         self.text_entry = None;
         self.history_flash = None;
