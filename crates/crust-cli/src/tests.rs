@@ -1152,22 +1152,3 @@ mod discovery_trust {
         let _ = fs::remove_dir_all(&base);
     }
 }
-
-#[test]
-fn encode_live_request_covers_live_local_and_usage_errors() {
-    let to_args = |slice: &[&str]| slice.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-    let req = crate::encode_live_request(&to_args(&[
-        "canvas", "new", "--width", "8", "--height", "6",
-    ]))
-    .unwrap()
-    .unwrap();
-    assert_eq!(req.method, "POST");
-    assert_eq!(req.path, "/v1/canvas/new");
-    assert_eq!(req.body, Some(json!({"width": 8, "height": 6})));
-
-    for local in [&["--help"][..], &["version"][..], &["openapi"][..]] {
-        assert_eq!(crate::encode_live_request(&to_args(local)).unwrap(), None);
-    }
-
-    assert!(crate::encode_live_request(&to_args(&["canvas", "new", "--width", "0"])).is_err());
-}

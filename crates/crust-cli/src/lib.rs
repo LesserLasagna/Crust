@@ -10,39 +10,7 @@ use serde_json::json;
 
 use cli::{Command, USAGE, parse_args};
 use headless::execute_headless;
-use live::{
-    CliOutput, OPENAPI_YAML, command_to_request, execute_live, execute_update_check,
-    version_metadata_json,
-};
-
-/// Encoded HTTP request produced by `crust-cli` for a live `crust-api` command.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveHttpRequest {
-    /// HTTP method (`"GET"` or `"POST"`).
-    pub method: &'static str,
-    /// Versioned request path (for example `"/v1/canvas/new"`).
-    pub path: &'static str,
-    /// Optional JSON request body.
-    pub body: Option<serde_json::Value>,
-}
-
-/// Parses `args` and returns the HTTP request `crust-cli` sends in live mode.
-///
-/// Returns `Ok(None)` for local-only commands (`--help`, `version`, `openapi`).
-///
-/// # Errors
-///
-/// Returns the CLI usage/validation error message when `args` cannot be parsed.
-pub fn encode_live_request(args: &[String]) -> Result<Option<LiveHttpRequest>, String> {
-    let parsed = parse_args(args).map_err(|err| err.0)?;
-    Ok(
-        command_to_request(&parsed.command).map(|(method, path, body)| LiveHttpRequest {
-            method,
-            path,
-            body,
-        }),
-    )
-}
+use live::{CliOutput, OPENAPI_YAML, execute_live, execute_update_check, version_metadata_json};
 
 /// Runs `crust-cli` with raw argument strings, writing output to `out` and errors to `err`.
 ///

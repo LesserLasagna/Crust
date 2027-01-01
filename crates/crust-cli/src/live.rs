@@ -631,13 +631,7 @@ fn select_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<V
     }
 }
 
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) fn command_to_request(
-    cmd: &Command,
-) -> Option<(&'static str, &'static str, Option<Value>)> {
+fn command_to_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Value>)> {
     match cmd {
         Command::Health => Some(("GET", "/v1/health", None)),
         Command::State => Some(("GET", "/v1/state", None)),

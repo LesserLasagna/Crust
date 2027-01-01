@@ -3,11 +3,13 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crust_core::{Canvas, Color, Point, SelectionRect};
 use serde_json::{Map, Value, json};
@@ -23,13 +25,13 @@ use crate::api::tests::temp_dir;
 use crate::state::{ActiveSelection, PaintAppState, PointerButton};
 use crate::updates::UpdateCheckState;
 
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const CAPTURE_TOKEN: &str = "contract-capture-token";
+
 enum SampleSource {
     Cli(&'static [&'static str]),
     CliOwned(Vec<String>),
-    ServerOnly {
-        method: &'static str,
-        path: &'static str,
-    },
+    ServerOnly,
 }
 
 struct SampleFixtures {
@@ -38,16 +40,150 @@ struct SampleFixtures {
     save: String,
 }
 
+struct CapturedRequest {
+    method: String,
+    path: String,
+    auth: Option<String>,
+    body: Option<Value>,
+}
+
+struct CliCaptureServer;
+
+impl CliCaptureServer {
+    fn capture(args: &[String]) -> CapturedRequest {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_flag = Arc::clone(&done);
+
+        let handle = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if done_flag.load(Ordering::Acquire) {
+                    return None;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => return Some(read_and_reply(stream)),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(err) => panic!("capture accept failed: {err}"),
+                }
+            }
+            None
+        });
+
+        let mut full = vec![
+            "--url".to_owned(),
+            url,
+            "--token".to_owned(),
+            CAPTURE_TOKEN.to_owned(),
+            "--json".to_owned(),
+        ];
+        full.extend_from_slice(args);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = crust_cli::run(&full, &mut out, &mut err);
+        done.store(true, Ordering::Release);
+        let captured = handle.join().unwrap();
+        assert_eq!(
+            code,
+            0,
+            "crust-cli failed for {args:?}: {}",
+            String::from_utf8_lossy(&err)
+        );
+        captured.unwrap_or_else(|| panic!("crust-cli sent no HTTP request for {args:?}"))
+    }
+}
+
+fn read_and_reply(stream: std::net::TcpStream) -> CapturedRequest {
+    let mut writer = stream.try_clone().unwrap();
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line).unwrap();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_owned();
+    let path = parts.next().unwrap_or_default().to_owned();
+
+    let mut content_len = 0_usize;
+    let mut auth = None;
+    loop {
+        let mut header = String::new();
+        let n = reader.read_line(&mut header).unwrap();
+        if n == 0 || header == "\r\n" || header == "\n" {
+            break;
+        }
+        if let Some((name, val)) = header.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_len = val.trim().parse().unwrap_or(0);
+            } else if name.trim().eq_ignore_ascii_case("authorization") {
+                auth = Some(val.trim().to_owned());
+            }
+        }
+    }
+
+    let mut raw_body = vec![0_u8; content_len];
+    if content_len > 0 {
+        reader.read_exact(&mut raw_body).unwrap();
+    }
+    let body = if raw_body.is_empty() {
+        None
+    } else {
+        Some(serde_json::from_slice(&raw_body).unwrap())
+    };
+    writer
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        )
+        .unwrap();
+    let _ = writer.flush();
+    CapturedRequest {
+        method,
+        path,
+        auth,
+        body,
+    }
+}
+
+struct RoundTripCleanup {
+    stop: Arc<AtomicBool>,
+    ui_thread: Option<thread::JoinHandle<()>>,
+    server: Option<ApiServerHandle>,
+    dir: PathBuf,
+}
+
+impl Drop for RoundTripCleanup {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.ui_thread.take() {
+            let _ = handle.join();
+        }
+        drop(self.server.take());
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
 fn owned_args(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| (*s).to_owned()).collect()
 }
 
+fn media_type_base(content_type: &str) -> &str {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+}
+
 fn meta_and_canvas_samples(f: &SampleFixtures) -> Vec<(&'static str, &'static str, SampleSource)> {
-    let srv = |method, path| SampleSource::ServerOnly { method, path };
     let cli = SampleSource::Cli;
     vec![
-        ("GET", "/openapi.yaml", srv("GET", "/openapi.yaml")),
-        ("GET", "/v1/meta", srv("GET", "/v1/meta")),
+        ("GET", "/openapi.yaml", SampleSource::ServerOnly),
+        ("GET", "/v1/meta", SampleSource::ServerOnly),
         ("GET", "/v1/health", cli(&["health"])),
         ("GET", "/v1/updates/check", cli(&["update", "check"])),
         ("GET", "/v1/state", cli(&["state"])),
@@ -299,9 +435,9 @@ fn verify_object_drift(
     path: &str,
     schema: &Value,
     sample: &Value,
-) {
+) -> Result<(), String> {
     let (Some(obj), Some(base_map)) = (schema.as_object(), sample.as_object()) else {
-        return;
+        return Ok(());
     };
 
     if obj.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
@@ -314,20 +450,66 @@ fn verify_object_drift(
             schema,
             &Value::Object(bad),
             "extra field",
-        );
+        )?;
     }
 
-    if let Some(required) = obj.get("required").and_then(Value::as_array) {
-        for field in required.iter().filter_map(Value::as_str) {
-            let mut bad = base_map.clone();
-            bad.remove(field);
-            assert_rejected(spec, method, path, schema, &Value::Object(bad), field);
-        }
-    }
+    verify_omission_parity(spec, method, path, schema, base_map)?;
 
     if let Some(props) = obj.get("properties").and_then(Value::as_object) {
-        verify_property_enums_and_bounds(spec, method, path, schema, props, base_map);
+        verify_property_enums_and_bounds(spec, method, path, schema, props, base_map)?;
     }
+    Ok(())
+}
+
+fn verify_omission_parity(
+    spec: &OpenApiSpec,
+    method: &str,
+    path: &str,
+    schema: &Value,
+    base_map: &Map<String, Value>,
+) -> Result<(), String> {
+    let mut checked_paste_pair = false;
+    for field in base_map.keys() {
+        if path == "/v1/selection/paste" && matches!(field.as_str(), "width" | "height") {
+            if !checked_paste_pair {
+                checked_paste_pair = true;
+                let mut both_omitted = base_map.clone();
+                both_omitted.remove("width");
+                both_omitted.remove("height");
+                let val = Value::Object(both_omitted);
+                let raw = serde_json::to_vec(&val).map_err(|err| err.to_string())?;
+                if validate_value(&spec.root, schema, &val, "$").is_err()
+                    || resolve_route(method, path, &raw).is_err()
+                {
+                    return Err(format!(
+                        "{method} {path} must accept omitting both width and height"
+                    ));
+                }
+            }
+            let mut one_omitted = base_map.clone();
+            one_omitted.remove(field);
+            let raw =
+                serde_json::to_vec(&Value::Object(one_omitted)).map_err(|err| err.to_string())?;
+            if resolve_route(method, path, &raw).is_ok() {
+                return Err(format!(
+                    "{method} {path} must reject partial size ({field})"
+                ));
+            }
+            continue;
+        }
+        let mut omitted = base_map.clone();
+        omitted.remove(field);
+        let omitted_val = Value::Object(omitted);
+        let yaml_ok = validate_value(&spec.root, schema, &omitted_val, "$").is_ok();
+        let raw = serde_json::to_vec(&omitted_val).map_err(|err| err.to_string())?;
+        let server_ok = resolve_route(method, path, &raw).is_ok();
+        if yaml_ok != server_ok {
+            return Err(format!(
+                "{method} {path} omission parity mismatch for '{field}': yaml_ok={yaml_ok}, server_ok={server_ok}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn assert_rejected(
@@ -337,16 +519,15 @@ fn assert_rejected(
     schema: &Value,
     val: &Value,
     label: &str,
-) {
-    assert!(
-        validate_value(&spec.root, schema, val, "$").is_err(),
-        "{method} {path} yaml accepted {label}"
-    );
-    let raw = serde_json::to_vec(val).unwrap();
-    assert!(
-        resolve_route(method, path, &raw).is_err(),
-        "{method} {path} server accepted {label}"
-    );
+) -> Result<(), String> {
+    if validate_value(&spec.root, schema, val, "$").is_ok() {
+        return Err(format!("{method} {path} yaml accepted {label}"));
+    }
+    let raw = serde_json::to_vec(val).map_err(|err| err.to_string())?;
+    if resolve_route(method, path, &raw).is_ok() {
+        return Err(format!("{method} {path} server accepted {label}"));
+    }
+    Ok(())
 }
 
 fn verify_property_enums_and_bounds(
@@ -356,27 +537,27 @@ fn verify_property_enums_and_bounds(
     parent_schema: &Value,
     props: &Map<String, Value>,
     base_map: &Map<String, Value>,
-) {
+) -> Result<(), String> {
     for (name, prop_ref) in props {
-        let prop = resolve_schema(&spec.root, prop_ref).unwrap();
+        let prop = resolve_schema(&spec.root, prop_ref)?;
         if let Some(values) = prop.get("enum").and_then(Value::as_array) {
             for val in values {
                 let mut ok = base_map.clone();
                 ok.insert(name.clone(), val.clone());
                 let ok_val = Value::Object(ok);
-                validate_value(&spec.root, parent_schema, &ok_val, "$").unwrap();
-                let raw = serde_json::to_vec(&ok_val).unwrap();
-                assert!(
-                    resolve_route(method, path, &raw).is_ok(),
-                    "{method} {path} rejected {name}={val}"
-                );
+                validate_value(&spec.root, parent_schema, &ok_val, "$")?;
+                let raw = serde_json::to_vec(&ok_val).map_err(|err| err.to_string())?;
+                resolve_route(method, path, &raw).map_err(|err| {
+                    format!("{method} {path} rejected {name}={val}: {}", err.message)
+                })?;
             }
             let mut bad = base_map.clone();
             bad.insert(name.clone(), json!("__invalid_enum__"));
-            assert_rejected(spec, method, path, parent_schema, &Value::Object(bad), name);
+            assert_rejected(spec, method, path, parent_schema, &Value::Object(bad), name)?;
         }
-        verify_numeric_bounds(spec, method, path, parent_schema, name, prop, base_map);
+        verify_numeric_bounds(spec, method, path, parent_schema, name, &prop, base_map)?;
     }
+    Ok(())
 }
 
 fn verify_numeric_bounds(
@@ -387,26 +568,44 @@ fn verify_numeric_bounds(
     name: &str,
     prop: &Value,
     base_map: &Map<String, Value>,
-) {
+) -> Result<(), String> {
     if !base_map.contains_key(name) {
-        return;
+        return Ok(());
     }
     let kind = prop.get("type").and_then(Value::as_str);
+    let mut ok_vals = Vec::new();
     let mut bad_vals = Vec::new();
     if kind == Some("integer") {
         if let Some(min) = prop.get("minimum").and_then(Value::as_i64) {
+            ok_vals.push(json!(min));
             bad_vals.push(json!(min - 1));
         }
         if let Some(max) = prop.get("maximum").and_then(Value::as_i64) {
+            ok_vals.push(json!(max));
             bad_vals.push(json!(max + 1));
         }
     } else if kind == Some("number") {
         if let Some(min) = prop.get("minimum").and_then(Value::as_f64) {
+            ok_vals.push(json!(min));
             bad_vals.push(json!(min - 1.0));
         }
         if let Some(max) = prop.get("maximum").and_then(Value::as_f64) {
+            ok_vals.push(json!(max));
             bad_vals.push(json!(max + 1.0));
         }
+    }
+    for ok in ok_vals {
+        let mut mutated = base_map.clone();
+        mutated.insert(name.to_owned(), ok.clone());
+        let val = Value::Object(mutated);
+        validate_value(&spec.root, parent_schema, &val, "$")?;
+        let raw = serde_json::to_vec(&val).map_err(|err| err.to_string())?;
+        resolve_route(method, path, &raw).map_err(|err| {
+            format!(
+                "{method} {path} rejected bound {name}={ok}: {}",
+                err.message
+            )
+        })?;
     }
     for bad in bad_vals {
         let mut mutated = base_map.clone();
@@ -418,8 +617,26 @@ fn verify_numeric_bounds(
             parent_schema,
             &Value::Object(mutated),
             &format!("{name}={bad}"),
-        );
+        )?;
     }
+    Ok(())
+}
+
+fn verify_request_presence(
+    method: &str,
+    path: &str,
+    contract: &OperationContract,
+    body_opt: Option<&Value>,
+) -> Result<(), String> {
+    if body_opt.is_some() && contract.request_schema.is_none() {
+        return Err(format!(
+            "{method} {path} emits JSON without a YAML request schema"
+        ));
+    }
+    if body_opt.is_none() && contract.request_required {
+        return Err(format!("{method} {path} requires a request body"));
+    }
+    Ok(())
 }
 
 fn verify_response_against_schema(
@@ -428,17 +645,19 @@ fn verify_response_against_schema(
     method: &str,
     path: &str,
     raw_body: &[u8],
-) {
+) -> Result<(), String> {
     let body_bytes = if raw_body.is_empty() { b"{}" } else { raw_body };
-    match resolve_route(method, path, body_bytes).unwrap() {
+    match resolve_route(method, path, body_bytes).map_err(|e| e.message)? {
         RouteDispatch::OpenApiYaml => {
-            assert_eq!(
-                contract.response_200_content_type.as_deref(),
-                Some("application/yaml")
-            );
+            if contract.response_200_content_type.as_deref() != Some("application/yaml") {
+                return Err(format!("{method} {path} expected application/yaml"));
+            }
         }
         RouteDispatch::UpdatesCheck => {
-            let schema = contract.response_200_schema.as_ref().unwrap();
+            let schema = contract
+                .response_200_schema
+                .as_ref()
+                .ok_or_else(|| format!("{method} {path} missing 200 schema"))?;
             for outcome in [
                 UpdateCheckState::UpToDate {
                     current: "0.1.0".to_owned(),
@@ -458,8 +677,9 @@ fn verify_response_against_schema(
             ] {
                 let resp = update_check_to_response(outcome);
                 assert_eq!(resp.status, 200);
-                let json: Value = serde_json::from_slice(&resp.body).unwrap();
-                validate_value(&spec.root, schema, &json, &format!("{method} {path} 200")).unwrap();
+                check_media_type(method, path, contract, resp.content_type)?;
+                let json: Value = serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
+                validate_value(&spec.root, schema, &json, &format!("{method} {path} 200"))?;
             }
         }
         RouteDispatch::Bridge(cmd) => {
@@ -471,13 +691,46 @@ fn verify_response_against_schema(
                 "{method} {path}: {}",
                 String::from_utf8_lossy(&resp.body)
             );
-            if contract.response_200_content_type.as_deref() == Some("application/json") {
-                let schema = contract.response_200_schema.as_ref().unwrap();
-                let json: Value = serde_json::from_slice(&resp.body).unwrap();
-                validate_value(&spec.root, schema, &json, &format!("{method} {path} 200")).unwrap();
+            let actual_ct = check_media_type(method, path, contract, resp.content_type)?;
+            match actual_ct {
+                "application/json" => {
+                    let schema = contract
+                        .response_200_schema
+                        .as_ref()
+                        .ok_or_else(|| format!("{method} {path} missing 200 JSON schema"))?;
+                    let json: Value =
+                        serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
+                    validate_value(&spec.root, schema, &json, &format!("{method} {path} 200"))?;
+                }
+                "image/png" => {
+                    if contract.response_200_schema.is_none() {
+                        return Err(format!("{method} {path} missing 200 PNG schema"));
+                    }
+                    if !resp.body.starts_with(PNG_MAGIC) {
+                        return Err(format!("{method} {path} body lacks PNG magic header"));
+                    }
+                }
+                other => return Err(format!("{method} {path} unexpected media type '{other}'")),
             }
         }
     }
+    Ok(())
+}
+
+fn check_media_type<'a>(
+    method: &str,
+    path: &str,
+    contract: &OperationContract,
+    content_type: &'a str,
+) -> Result<&'a str, String> {
+    let actual = media_type_base(content_type);
+    if contract.response_200_content_type.as_deref() != Some(actual) {
+        return Err(format!(
+            "{method} {path} media type mismatch: yaml={:?}, server={actual}",
+            contract.response_200_content_type
+        ));
+    }
+    Ok(actual)
 }
 
 fn seeded_state_for_route(path: &str) -> PaintAppState {
@@ -502,6 +755,39 @@ fn seeded_state_for_route(path: &str) -> PaintAppState {
         state.copy_selection();
     }
     state
+}
+
+fn verify_request_drift(
+    spec: &OpenApiSpec,
+    method: &str,
+    path: &str,
+    req_schema: &Value,
+    body_val: &Value,
+    checked_drift: &mut BTreeSet<(String, String)>,
+) -> Result<(), String> {
+    let resolved = resolve_schema(&spec.root, req_schema)?;
+    let key = (method.to_owned(), path.to_owned());
+    if let Some(branches) = resolved.get("oneOf").and_then(Value::as_array) {
+        let matching = branches
+            .iter()
+            .find(|branch| validate_value(&spec.root, branch, body_val, "$").is_ok())
+            .ok_or_else(|| format!("{method} {path} matched no oneOf branch"))?;
+        let branch_schema = resolve_schema(&spec.root, matching)?;
+        verify_object_drift(spec, method, path, &branch_schema, body_val)?;
+        if checked_drift.insert(key) && path == "/v1/view/zoom" {
+            assert_rejected(
+                spec,
+                method,
+                path,
+                req_schema,
+                &json!({"factor": 2.0, "step": "in"}),
+                "both oneOf branches",
+            )?;
+        }
+    } else if checked_drift.insert(key) {
+        verify_object_drift(spec, method, path, &resolved, body_val)?;
+    }
+    Ok(())
 }
 
 fn round_trip_steps(saved_str: &str) -> Vec<(&'static str, &'static str, Vec<&str>)> {
@@ -572,38 +858,6 @@ fn round_trip_steps(saved_str: &str) -> Vec<(&'static str, &'static str, Vec<&st
     steps
 }
 
-fn verify_request_drift(
-    spec: &OpenApiSpec,
-    method: &str,
-    path: &str,
-    req_schema: &Value,
-    body_val: &Value,
-    checked_drift: &mut BTreeSet<(String, String)>,
-) {
-    let resolved = resolve_schema(&spec.root, req_schema).unwrap();
-    let key = (method.to_owned(), path.to_owned());
-    if let Some(branches) = resolved.get("oneOf").and_then(Value::as_array) {
-        let matching = branches
-            .iter()
-            .find(|branch| validate_value(&spec.root, branch, body_val, "$").is_ok())
-            .unwrap_or_else(|| panic!("{method} {path} matched no oneOf branch"));
-        let branch_schema = resolve_schema(&spec.root, matching).unwrap();
-        verify_object_drift(spec, method, path, branch_schema, body_val);
-        if checked_drift.insert(key) && path == "/v1/view/zoom" {
-            assert_rejected(
-                spec,
-                method,
-                path,
-                req_schema,
-                &json!({"factor": 2.0, "step": "in"}),
-                "both oneOf branches",
-            );
-        }
-    } else if checked_drift.insert(key) {
-        verify_object_drift(spec, method, path, resolved, body_val);
-    }
-}
-
 #[test]
 fn openapi_operations_pass_cli_encoding_yaml_validation_and_server_decoding() {
     let spec = parse_openapi_spec(OPENAPI_YAML).unwrap();
@@ -630,58 +884,46 @@ fn openapi_operations_pass_cli_encoding_yaml_validation_and_server_decoding() {
             panic!("sample {expected_method} {expected_path} missing from YAML")
         });
         assert_eq!(contract.auth_required, expected_path.starts_with("/v1/"));
-        covered.insert(key.clone());
+        covered.insert(key);
 
         let (method, path, body_opt) = match source {
-            SampleSource::ServerOnly { method, path } => (method, path, None),
+            SampleSource::ServerOnly => {
+                (expected_method.to_owned(), expected_path.to_owned(), None)
+            }
             SampleSource::Cli(args) => {
-                let encoded = crust_cli::encode_live_request(&owned_args(args))
-                    .unwrap()
-                    .expect("live");
-                assert_eq!(
-                    (encoded.method, encoded.path),
-                    (expected_method, expected_path)
-                );
-                (encoded.method, encoded.path, encoded.body)
+                capture_and_assert(&owned_args(args), expected_method, expected_path)
             }
             SampleSource::CliOwned(args) => {
-                let encoded = crust_cli::encode_live_request(&args)
-                    .unwrap()
-                    .expect("live");
-                assert_eq!(
-                    (encoded.method, encoded.path),
-                    (expected_method, expected_path)
-                );
-                (encoded.method, encoded.path, encoded.body)
+                capture_and_assert(&args, expected_method, expected_path)
             }
         };
 
-        verify_method_mismatch(method, path);
+        verify_method_mismatch(&method, &path);
+        verify_request_presence(&method, &path, contract, body_opt.as_ref()).unwrap();
         let raw_bytes = body_opt
             .as_ref()
             .map_or_else(Vec::new, |v| serde_json::to_vec(v).unwrap());
-        if let Some(req_schema) = &contract.request_schema {
-            if let Some(body_val) = &body_opt {
-                validate_value(
-                    &spec.root,
-                    req_schema,
-                    body_val,
-                    &format!("{method} {path} req"),
-                )
-                .unwrap();
-                verify_request_drift(
-                    &spec,
-                    method,
-                    path,
-                    req_schema,
-                    body_val,
-                    &mut checked_drift,
-                );
-            } else {
-                assert!(!contract.request_required, "{method} {path} requires body");
-            }
+        if let Some(req_schema) = &contract.request_schema
+            && let Some(body_val) = &body_opt
+        {
+            validate_value(
+                &spec.root,
+                req_schema,
+                body_val,
+                &format!("{method} {path} req"),
+            )
+            .unwrap();
+            verify_request_drift(
+                &spec,
+                &method,
+                &path,
+                req_schema,
+                body_val,
+                &mut checked_drift,
+            )
+            .unwrap();
         }
-        verify_response_against_schema(&spec, contract, method, path, &raw_bytes);
+        verify_response_against_schema(&spec, contract, &method, &path, &raw_bytes).unwrap();
     }
 
     let yaml_ops: BTreeSet<(String, String)> = spec.operations.keys().cloned().collect();
@@ -690,6 +932,71 @@ fn openapi_operations_pass_cli_encoding_yaml_validation_and_server_decoding() {
         "sample table must cover every YAML operation 1:1"
     );
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn capture_and_assert(
+    args: &[String],
+    expected_method: &str,
+    expected_path: &str,
+) -> (String, String, Option<Value>) {
+    let req = CliCaptureServer::capture(args);
+    assert_eq!(
+        (req.method.as_str(), req.path.as_str()),
+        (expected_method, expected_path)
+    );
+    assert_eq!(req.auth.as_deref(), Some("Bearer contract-capture-token"));
+    (req.method, req.path, req.body)
+}
+
+#[test]
+fn parity_helpers_catch_schema_omission_bounds_and_media_type_regressions() {
+    let mut spec = parse_openapi_spec(OPENAPI_YAML).unwrap();
+
+    let mut no_req = spec.operations[&("POST".to_owned(), "/v1/canvas/new".to_owned())].clone();
+    no_req.request_schema = None;
+    assert!(
+        verify_request_presence(
+            "POST",
+            "/v1/canvas/new",
+            &no_req,
+            Some(&json!({"width": 8, "height": 6})),
+        )
+        .is_err()
+    );
+
+    let mut bad_meta = spec.operations[&("GET".to_owned(), "/v1/meta".to_owned())].clone();
+    bad_meta.response_200_content_type = Some("text/plain".to_owned());
+    assert!(verify_response_against_schema(&spec, &bad_meta, "GET", "/v1/meta", b"").is_err());
+
+    let canvas_req = spec.root["components"]["schemas"]["CanvasNewRequest"]["required"]
+        .as_array_mut()
+        .unwrap();
+    canvas_req.retain(|v| v != "width");
+    let canvas_schema = spec.root["components"]["schemas"]["CanvasNewRequest"].clone();
+    assert!(
+        verify_object_drift(
+            &spec,
+            "POST",
+            "/v1/canvas/new",
+            &canvas_schema,
+            &json!({"width": 12, "height": 8, "fill": "#FFFFFFFF"}),
+        )
+        .is_err()
+    );
+
+    spec.root["components"]["schemas"]["DrawTextRequest"]["properties"]["scale"]["maximum"] =
+        json!(17);
+    let text_schema = spec.root["components"]["schemas"]["DrawTextRequest"].clone();
+    assert!(
+        verify_object_drift(
+            &spec,
+            "POST",
+            "/v1/draw/text",
+            &text_schema,
+            &json!({"x": 0, "y": 0, "text": "HI", "scale": 1}),
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -706,6 +1013,7 @@ fn real_cli_round_trip_drives_in_process_api_server() {
         repaint_waker: None,
     })
     .unwrap();
+    let token = server.session().token.clone();
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
@@ -720,6 +1028,12 @@ fn real_cli_round_trip_drives_in_process_api_server() {
         bridge.drain(&mut state);
         *final_png_ref.lock().unwrap() = state.canvas.to_png_bytes().unwrap();
     });
+    let mut cleanup = RoundTripCleanup {
+        stop,
+        ui_thread: Some(ui_thread),
+        server: Some(server),
+        dir,
+    };
 
     let (session_str, export_str, saved_str) = (
         session_path.display().to_string(),
@@ -727,7 +1041,7 @@ fn real_cli_round_trip_drives_in_process_api_server() {
         saved_png.display().to_string(),
     );
     for (method, path, cmd_args) in round_trip_steps(&saved_str) {
-        let mut full = vec!["--session", &session_str, "--json"];
+        let mut full = vec!["--session", &session_str, "--token", &token, "--json"];
         full.extend(cmd_args);
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = crust_cli::run(&owned_args(&full), &mut out, &mut err);
@@ -755,6 +1069,8 @@ fn real_cli_round_trip_drives_in_process_api_server() {
     let png_args = owned_args(&[
         "--session",
         &session_str,
+        "--token",
+        &token,
         "canvas",
         "png",
         "--out",
@@ -762,12 +1078,11 @@ fn real_cli_round_trip_drives_in_process_api_server() {
     ]);
     assert_eq!(crust_cli::run(&png_args, &mut out, &mut err), 0);
 
-    stop.store(true, Ordering::Release);
-    ui_thread.join().unwrap();
-    drop(server);
+    cleanup.stop.store(true, Ordering::Release);
+    cleanup.ui_thread.take().unwrap().join().unwrap();
+    drop(cleanup.server.take());
 
     let live_png = final_png.lock().unwrap().clone();
     assert_eq!(fs::read(&export_png).unwrap(), live_png);
     assert_eq!(fs::read(&saved_png).unwrap(), live_png);
-    let _ = fs::remove_dir_all(&dir);
 }
