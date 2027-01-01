@@ -3,7 +3,9 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use crust_core::{Color, ImageTransform, MAX_PNG_DIMENSION, Point};
+use crust_core::{
+    Color, FillMode, ImageTransform, MAX_PNG_DIMENSION, Point, ShapeKind, StrokeTool,
+};
 
 /// Complete usage help text printed by `--help` / `-h`.
 #[expect(
@@ -79,12 +81,6 @@ impl ResizeMode {
         }
     }
 }
-
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) use crust_core::{FillMode, ShapeKind, StrokeTool};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(

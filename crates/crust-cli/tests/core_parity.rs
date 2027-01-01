@@ -51,25 +51,21 @@ fn run_cli_bounded(args: &[&str]) -> Result<(), String> {
     }
 }
 
-fn build_parity_reference(overlay: &Canvas) -> Result<Canvas, String> {
+fn build_parity_reference(overlay: &Canvas, expand_overlay: &Canvas) -> Result<Canvas, String> {
     let (primary, secondary) = (DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR);
     let mut canvas = Canvas::new(32, 24, secondary).map_err(|err| err.to_string())?;
     let diamond = StrokeStyle::new(3, false).with_tip(BrushTip::Diamond);
-    if !canvas.draw_stroke(
+    canvas.draw_stroke(
         &[Point::new(2, 2), Point::new(10, 4), Point::new(10, 12)],
         StrokeTool::Pencil.default_color(primary, secondary),
         diamond,
-    ) {
-        return Err("pencil stroke returned false".to_owned());
-    }
+    );
     let round = StrokeStyle::new(2, false);
-    if !canvas.draw_stroke(
+    canvas.draw_stroke(
         &[Point::new(8, 4), Point::new(12, 4)],
         StrokeTool::Eraser.default_color(primary, secondary),
         round,
-    ) {
-        return Err("eraser stroke returned false".to_owned());
-    }
+    );
     for (kind, start, end, thickness, fill_mode, fg, bg) in [
         (
             ShapeKind::Line,
@@ -131,11 +127,12 @@ fn build_parity_reference(overlay: &Canvas) -> Result<Canvas, String> {
         outline_color: primary,
     };
     let _ = canvas.draw_text_styled(Point::new(16, 12), "HI\nOK", style);
-    let _ = canvas.place_canvas(overlay, Point::new(24, 16), secondary)?;
+    canvas.place_canvas(overlay, Point::new(24, 16), secondary)?;
+    canvas.place_canvas(expand_overlay, Point::new(2, 2), secondary)?;
     Ok(canvas)
 }
 
-fn parity_commands(overlay_arg: &str) -> Vec<Vec<&str>> {
+fn parity_commands<'a>(overlay_arg: &'a str, expand_arg: &'a str) -> Vec<Vec<&'a str>> {
     let mut cmds: Vec<Vec<&str>> = [
         "canvas new --width 32 --height 24",
         "draw stroke --tool pencil --size 3 --tip diamond --points 2,2;10,4;10,12",
@@ -174,6 +171,9 @@ fn parity_commands(overlay_arg: &str) -> Vec<Vec<&str>> {
         "24,16",
         "--commit",
     ]);
+    cmds.push(vec![
+        "canvas", "place", "--path", expand_arg, "--at", "2,2", "--commit",
+    ]);
     cmds
 }
 
@@ -182,14 +182,18 @@ fn headless_matches_core_whole_operations_byte_for_byte() {
     let dir = temp_dir("core").unwrap();
     let target = dir.join("work.png");
     let overlay_path = dir.join("overlay.png");
+    let expand_path = dir.join("expand.png");
 
     let overlay = Canvas::new(12, 10, Color::rgba(255, 0, 128, 128)).unwrap();
     overlay.save_png(&overlay_path).unwrap();
-    let reference = build_parity_reference(&overlay).unwrap();
+    let expand_overlay = Canvas::new(36, 28, Color::rgba(0, 128, 255, 64)).unwrap();
+    expand_overlay.save_png(&expand_path).unwrap();
+    let reference = build_parity_reference(&overlay, &expand_overlay).unwrap();
 
     let file_arg = target.to_string_lossy().into_owned();
     let overlay_arg = overlay_path.to_string_lossy().into_owned();
-    for cmd in parity_commands(&overlay_arg) {
+    let expand_arg = expand_path.to_string_lossy().into_owned();
+    for cmd in parity_commands(&overlay_arg, &expand_arg) {
         let mut argv = vec!["--file", &file_arg, "--json"];
         argv.extend(cmd);
         run_cli_bounded(&argv).unwrap();

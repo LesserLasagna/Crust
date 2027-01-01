@@ -758,7 +758,7 @@ impl PaintAppState {
                 }
             }
             Tool::Line | Tool::Rect | Tool::Ellipse => {
-                if let Some(kind) = self.tool.as_shape_kind() {
+                if let Some(kind) = ShapeKind::from_tool(self.tool) {
                     self.drag = Some(DragState::Shape {
                         kind,
                         start: point,
@@ -1138,12 +1138,11 @@ impl PaintAppState {
             .origin_snapshot
             .unwrap_or_else(|| self.canvas.clone());
         self.history.push_labeled(&snapshot, label);
-        let _ = if floating.composite_alpha {
-            self.canvas
-                .composite_region(floating.offset, &floating.patch)
-        } else {
-            self.canvas.blit_region(floating.offset, &floating.patch)
-        };
+        self.canvas.apply_placement_patch(
+            floating.offset,
+            &floating.patch,
+            floating.composite_alpha,
+        );
         self.canvas.mark_dirty();
         self.texture_dirty = true;
         "Committed selection".clone_into(&mut self.status_message);
@@ -1206,11 +1205,7 @@ impl PaintAppState {
                 .clone()
                 .unwrap_or_else(|| self.canvas.clone());
             let mut next = self.canvas.clone();
-            let _ = if floating.composite_alpha {
-                next.composite_region(floating.offset, &floating.patch)
-            } else {
-                next.blit_region(floating.offset, &floating.patch)
-            };
+            next.apply_placement_patch(floating.offset, &floating.patch, floating.composite_alpha);
             if next.crop(clamped).is_ok() {
                 let w = next.width();
                 let h = next.height();

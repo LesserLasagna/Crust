@@ -151,12 +151,12 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - THEN it returns `Some(color)` in bounds and `None` out of bounds
 
 ### Requirement: Whole-Operation Stroke, Shape, and Placement
-`crust-core` SHALL export `DEFAULT_PRIMARY_COLOR` (`BLACK`), `DEFAULT_SECONDARY_COLOR` (`WHITE`), wire-parseable `StrokeTool`, `ShapeKind`, and `FillMode`, `font_size_for_scale`, `Canvas::stroke_polyline_reaches_canvas`, `Canvas::draw_stroke` (first stamp then segments), `Canvas::draw_shape` (`ShapeParams::resolve`; interior before outline for `Both`), and `Canvas::place_canvas` (validate, expand with fill, composite).
+`crust-core` SHALL export `DEFAULT_PRIMARY_COLOR` (`BLACK`), `DEFAULT_SECONDARY_COLOR` (`WHITE`), wire-parseable `StrokeTool`, `ShapeKind`, and `FillMode`, `font_size_for_scale`, `Canvas::stroke_polyline_reaches_canvas`, `Canvas::draw_stroke`, `Canvas::draw_shape` (`ShapeParams::resolve`; interior before outline for `Both`), `Canvas::expand_for_placement`, `Canvas::apply_placement_patch`, and `Canvas::place_canvas`.
 
 #### Scenario: Polyline stroke stamps first point then segments
 - GIVEN a canvas, a `StrokeStyle` with any `BrushTip`, and a polyline of points
 - WHEN `stroke_polyline_reaches_canvas` and `draw_stroke` are called
-- THEN reach checks match on-canvas segments, empty slices return `false` without mutating, and non-empty slices stamp the first point then draw each consecutive segment
+- THEN reach checks match on-canvas segments, empty slices are a no-op without mutating, and non-empty slices stamp the first point then draw each consecutive segment
 
 #### Scenario: Shape fill modes resolve defaults and draw interior before outline
 - GIVEN `ShapeParams::resolve` with omitted or explicit colors and `FillMode::Outline`, `Filled`, or `Both`
@@ -166,7 +166,7 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 #### Scenario: Direct placement validates geometry, expands, and composites alpha
 - GIVEN a base canvas and a semi-transparent overlay canvas
 - WHEN `place_canvas(overlay, origin, expand_fill)` is called
-- THEN valid out-of-bounds origins expand the canvas using `expand_fill` before alpha-compositing, and invalid off-canvas origins return `Err` without mutating the canvas
+- THEN placement expands each canvas dimension to the maximum of the base and overlay dimensions using `expand_fill` where needed, alpha-composites with clipping at `origin`, and returns `Err` without mutation when the overlay does not intersect the projected canvas
 
 ### Requirement: Non-Mutating Shape Previews
 `Canvas` SHALL provide `preview_shape` and `copy_rgba_with_preview` parameterized by `ShapeKind` to render live `Line`, `Rect`, and `Ellipse` previews without mutating the underlying canvas pixels or `dirty` state.

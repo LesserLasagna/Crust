@@ -131,7 +131,7 @@ fn execute_headless_canvas_place(
     let mut canvas = load_headless_canvas(file)?;
     let overlay = load_headless_canvas(Path::new(path))?;
     let origin = at.unwrap_or_else(|| Point::new(0, 0));
-    let _ = canvas
+    canvas
         .place_canvas(&overlay, origin, DEFAULT_SECONDARY_COLOR)
         .map_err(|msg| RuntimeError(format!("Placed {msg}")))?;
     save_headless_canvas(&mut canvas, file)?;
@@ -226,7 +226,7 @@ fn execute_headless_draw(cmd: &Command, file: &Path) -> Result<CliOutput, Runtim
                     .default_color(DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR)
             });
             let style = StrokeStyle::new(spec.size, false).with_tip(spec.tip);
-            let _ = canvas.draw_stroke(&spec.points, draw_color, style);
+            canvas.draw_stroke(&spec.points, draw_color, style);
             save_headless_canvas(&mut canvas, file)?;
             Ok(mutation_json(&canvas, file, "Applied stroke"))
         }

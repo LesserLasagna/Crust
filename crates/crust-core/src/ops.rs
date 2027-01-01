@@ -1,8 +1,8 @@
 //! Shared whole-operation drawing and placement recipes used by all Crust surfaces.
 
-use crate::canvas::{Canvas, Point};
+use crate::canvas::{Canvas, CanvasError, Point};
 use crate::color::Color;
-use crate::selection::{PlacementGeometry, compute_placement_geometry};
+use crate::selection::{PlacementGeometry, SelectionBuffer, compute_placement_geometry};
 use crate::tools::{StrokeStyle, Tool};
 
 /// Freehand stroke tool vocabulary shared across CLI, HTTP API, MCP, and core.
@@ -251,16 +251,15 @@ impl Canvas {
     }
 
     /// Draws a polyline stroke by stamping the first point and then connecting each consecutive
-    /// pair of points with [`Canvas::draw_line`]. Returns `false` if `points` is empty.
-    pub fn draw_stroke(&mut self, points: &[Point], color: Color, style: StrokeStyle) -> bool {
+    /// pair of points with [`Canvas::draw_line`]. Empty slices are a no-op.
+    pub fn draw_stroke(&mut self, points: &[Point], color: Color, style: StrokeStyle) {
         let Some(&first) = points.first() else {
-            return false;
+            return;
         };
         self.draw_brush_stamp_styled(first, color, style);
         for (from, to) in points.iter().copied().zip(points.iter().copied().skip(1)) {
             self.draw_line(from, to, color, style);
         }
-        true
     }
 
     /// Renders a whole geometric shape with its resolved [`ShapeParams`].
@@ -302,19 +301,50 @@ impl Canvas {
         }
     }
 
+    /// Expands this canvas to `geom`'s projected dimensions using `expand_fill` when
+    /// `geom.needs_expand` is `true`.
+    ///
+    /// # Errors
+    /// Returns [`CanvasError`] if resizing to the projected dimensions fails.
+    pub fn expand_for_placement(
+        &mut self,
+        geom: PlacementGeometry,
+        expand_fill: Color,
+    ) -> Result<(), CanvasError> {
+        if geom.needs_expand {
+            self.resize(geom.projected_width, geom.projected_height, expand_fill)?;
+        }
+        Ok(())
+    }
+
+    /// Applies `patch` at `origin` using Porter-Duff `source-over` alpha compositing when
+    /// `composite_alpha` is `true`, or opaque replacement blitting otherwise.
+    pub fn apply_placement_patch(
+        &mut self,
+        origin: Point,
+        patch: &SelectionBuffer,
+        composite_alpha: bool,
+    ) {
+        let _ = if composite_alpha {
+            self.composite_region(origin, patch)
+        } else {
+            self.blit_region(origin, patch)
+        };
+    }
+
     /// Validates placement geometry, expands the canvas with `expand_fill` if needed, and
     /// alpha-composites `overlay` directly at `origin`.
     ///
     /// # Errors
     /// Returns an error message without mutating `self` if placement geometry is invalid
-    /// (off-canvas origin, overflow, or oversized target dimensions), `overlay` cannot be
-    /// copied into a selection buffer, or canvas expansion fails.
+    /// (does not intersect projected canvas, overflow, or oversized target dimensions), `overlay`
+    /// cannot be copied into a selection buffer, or canvas expansion fails.
     pub fn place_canvas(
         &mut self,
         overlay: &Self,
         origin: Point,
         expand_fill: Color,
-    ) -> Result<PlacementGeometry, String> {
+    ) -> Result<(), String> {
         let geom = compute_placement_geometry(
             self.width(),
             self.height(),
@@ -326,12 +356,10 @@ impl Canvas {
         let region = overlay
             .to_selection_buffer()
             .ok_or_else(|| "source image dimensions exceed bounds".to_owned())?;
-        if geom.needs_expand {
-            self.resize(geom.projected_width, geom.projected_height, expand_fill)
-                .map_err(|err| err.to_string())?;
-        }
-        self.composite_region(origin, &region);
-        Ok(geom)
+        self.expand_for_placement(geom, expand_fill)
+            .map_err(|err| err.to_string())?;
+        self.apply_placement_patch(origin, &region, true);
+        Ok(())
     }
 }
 

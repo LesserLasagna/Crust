@@ -159,14 +159,6 @@ pub enum Tool {
     Text,
 }
 
-impl Tool {
-    /// Returns the corresponding [`crate::ops::ShapeKind`] for shape tools, or `None` otherwise.
-    #[must_use]
-    pub const fn as_shape_kind(self) -> Option<crate::ops::ShapeKind> {
-        crate::ops::ShapeKind::from_tool(self)
-    }
-}
-
 /// Brush stamp shape for freehand rasterization (`Pencil` and `Eraser`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BrushTip {

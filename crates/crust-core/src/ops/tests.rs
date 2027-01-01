@@ -23,7 +23,6 @@ fn ops_enum_wire_and_tool_roundtrips() {
     for kind in ShapeKind::ALL {
         assert_eq!(ShapeKind::from_wire(kind.as_str()), Some(kind));
         assert_eq!(ShapeKind::from_tool(kind.to_tool()), Some(kind));
-        assert_eq!(kind.to_tool().as_shape_kind(), Some(kind));
     }
     assert_eq!(ShapeKind::from_wire("triangle"), None);
     for non_shape in [
@@ -35,7 +34,6 @@ fn ops_enum_wire_and_tool_roundtrips() {
         Tool::Text,
     ] {
         assert_eq!(ShapeKind::from_tool(non_shape), None);
-        assert_eq!(non_shape.as_shape_kind(), None);
     }
 
     for mode in FillMode::ALL {
@@ -114,7 +112,7 @@ fn stroke_polyline_reach_and_draw_stroke_cover_empty_single_and_multi() {
     let style = StrokeStyle::new(3, false).with_tip(BrushTip::Diamond);
 
     assert!(!canvas.stroke_polyline_reaches_canvas(&[], style));
-    assert!(!canvas.draw_stroke(&[], DEFAULT_PRIMARY_COLOR, style));
+    canvas.draw_stroke(&[], DEFAULT_PRIMARY_COLOR, style);
     assert!(!canvas.is_dirty());
 
     assert!(!canvas.stroke_polyline_reaches_canvas(&[Point::new(-20, -20)], style));
@@ -123,7 +121,7 @@ fn stroke_polyline_reach_and_draw_stroke_cover_empty_single_and_multi() {
     );
 
     let single = [Point::new(2, 2)];
-    assert!(canvas.draw_stroke(&single, Color::RED, style));
+    canvas.draw_stroke(&single, Color::RED, style);
     assert_eq!(canvas.get_pixel(2, 2), Some(Color::RED));
     assert_eq!(canvas.get_pixel(3, 3), Some(DEFAULT_SECONDARY_COLOR));
 
@@ -134,7 +132,7 @@ fn stroke_polyline_reach_and_draw_stroke_cover_empty_single_and_multi() {
     expected.draw_line(pts[1], pts[2], Color::BLUE, style);
 
     let mut actual = Canvas::new(16, 16, DEFAULT_SECONDARY_COLOR).unwrap();
-    assert!(actual.draw_stroke(&pts, Color::BLUE, style));
+    actual.draw_stroke(&pts, Color::BLUE, style);
     assert_eq!(actual.as_rgba(), expected.as_rgba());
 }
 
@@ -186,7 +184,7 @@ fn draw_shape_renders_interior_before_outline_for_both_modes() {
 }
 
 #[test]
-fn place_canvas_expands_composites_and_rejects_invalid_origin() {
+fn place_canvas_expands_composites_clips_and_rejects_invalid_origin() {
     let mut base = Canvas::new(8, 8, Color::WHITE).unwrap();
     let overlay = Canvas::new(12, 10, Color::rgba(255, 0, 0, 128)).unwrap();
 
@@ -197,10 +195,8 @@ fn place_canvas_expands_composites_and_rejects_invalid_origin() {
     assert_eq!(base.height(), 8);
     assert_eq!(base.as_rgba(), before.as_slice());
 
-    let geom = base
-        .place_canvas(&overlay, Point::new(2, 2), Color::YELLOW)
+    base.place_canvas(&overlay, Point::new(2, 2), Color::YELLOW)
         .unwrap();
-    assert!(geom.needs_expand);
     assert_eq!(base.width(), 12);
     assert_eq!(base.height(), 10);
     assert_eq!(base.get_pixel(0, 9), Some(Color::YELLOW));
@@ -209,6 +205,22 @@ fn place_canvas_expands_composites_and_rejects_invalid_origin() {
     assert_eq!(blended.r, 255);
     assert!(blended.g < 200 && blended.g > 100);
     assert_eq!(blended.a, 255);
+
+    // Negative origin clips without expanding when overlay dimensions fit within base.
+    let small = Canvas::new(4, 4, Color::rgba(0, 0, 255, 128)).unwrap();
+    let mut clipped = Canvas::new(4, 4, Color::WHITE).unwrap();
+    clipped
+        .place_canvas(&small, Point::new(-2, 1), Color::YELLOW)
+        .unwrap();
+    assert_eq!(clipped.width(), 4);
+    assert_eq!(clipped.height(), 4);
+    assert_eq!(clipped.get_pixel(0, 0), Some(Color::WHITE));
+    assert!(clipped.get_pixel(0, 2).unwrap().b == 255 && clipped.get_pixel(0, 2).unwrap().r < 200);
+
+    // Direct apply_placement_patch honors composite_alpha=false (opaque blit).
+    let patch = small.to_selection_buffer().unwrap();
+    clipped.apply_placement_patch(Point::new(0, 0), &patch, false);
+    assert_eq!(clipped.get_pixel(0, 0), Some(Color::rgba(0, 0, 255, 128)));
 }
 
 #[test]

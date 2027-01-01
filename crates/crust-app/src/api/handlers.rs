@@ -706,7 +706,7 @@ fn exec_draw_stroke(
             .history
             .push_labeled(&state.canvas, crate::state::tool_label(target_tool));
     }
-    let _ = state.canvas.draw_stroke(points, draw_color, style);
+    state.canvas.draw_stroke(points, draw_color, style);
     state.texture_dirty = true;
     mutation_ok(state, "Applied stroke")
 }

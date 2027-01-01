@@ -1173,7 +1173,7 @@ mod session_dir_privacy {
     }
 }
 
-fn build_api_parity_reference(overlay: &Canvas) -> Canvas {
+fn build_api_parity_reference(overlay: &Canvas, expand_overlay: &Canvas) -> Canvas {
     use crust_core::{
         BrushTip, Color, DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR, FillMode, Point,
         ShapeKind, ShapeParams, StrokeStyle, StrokeTool, TextAlign, TextStyle, font_size_for_scale,
@@ -1182,17 +1182,17 @@ fn build_api_parity_reference(overlay: &Canvas) -> Canvas {
     let (primary, secondary) = (DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR);
     let mut canvas = Canvas::new(32, 24, secondary).unwrap();
     let diamond = StrokeStyle::new(3, false).with_tip(BrushTip::Diamond);
-    assert!(canvas.draw_stroke(
+    canvas.draw_stroke(
         &[Point::new(2, 2), Point::new(10, 4), Point::new(10, 12)],
         StrokeTool::Pencil.default_color(primary, secondary),
         diamond,
-    ));
+    );
     let round = StrokeStyle::new(2, false);
-    assert!(canvas.draw_stroke(
+    canvas.draw_stroke(
         &[Point::new(8, 4), Point::new(12, 4)],
         StrokeTool::Eraser.default_color(primary, secondary),
         round,
-    ));
+    );
     for (kind, start, end, thickness, fill_mode, fg, bg) in [
         (
             ShapeKind::Line,
@@ -1254,8 +1254,11 @@ fn build_api_parity_reference(overlay: &Canvas) -> Canvas {
         outline_color: primary,
     };
     let _ = canvas.draw_text_styled(Point::new(16, 12), "HI\nOK", style);
-    let _ = canvas
+    canvas
         .place_canvas(overlay, Point::new(24, 16), secondary)
+        .unwrap();
+    canvas
+        .place_canvas(expand_overlay, Point::new(2, 2), secondary)
         .unwrap();
     canvas
 }
@@ -1264,9 +1267,12 @@ fn build_api_parity_reference(overlay: &Canvas) -> Canvas {
 fn live_api_matches_core_and_headless_byte_for_byte() {
     let dir = temp_dir("core-parity");
     let overlay_path = dir.join("overlay.png");
+    let expand_path = dir.join("expand.png");
     let overlay = Canvas::new(12, 10, crust_core::Color::rgba(255, 0, 128, 128)).unwrap();
     overlay.save_png(&overlay_path).unwrap();
-    let reference = build_api_parity_reference(&overlay);
+    let expand_overlay = Canvas::new(36, 28, crust_core::Color::rgba(0, 128, 255, 64)).unwrap();
+    expand_overlay.save_png(&expand_path).unwrap();
+    let reference = build_api_parity_reference(&overlay, &expand_overlay);
 
     let mut state = PaintAppState::default();
     let requests = [
@@ -1306,6 +1312,10 @@ fn live_api_matches_core_and_headless_byte_for_byte() {
         (
             "/v1/canvas/place",
             json!({"path": overlay_path.to_string_lossy(), "at": {"x": 24, "y": 16}, "commit": true}),
+        ),
+        (
+            "/v1/canvas/place",
+            json!({"path": expand_path.to_string_lossy(), "at": {"x": 2, "y": 2}, "commit": true}),
         ),
     ];
 
