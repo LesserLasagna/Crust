@@ -250,3 +250,4 @@ Before opening a pull request, verify:
 - [docs/qa.md](docs/qa.md) — GUI/PNG/telemetry interactive & headless QA guide
 - [docs/runbooks/operations.md](docs/runbooks/operations.md) — Project `#4` automation settings and CI recovery runbooks
 - [SECURITY.md](SECURITY.md) — Vulnerability reporting policy and security scope
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) — Community behavior standards and enforcement guidelines
