@@ -93,7 +93,7 @@ def _pr_view(
         "baseRefName": base_ref, "baseRefOid": base, "mergeable": mergeable,
         "mergeStateStatus": merge_state, "reviewDecision": None, "isCrossRepository": False,
         "author": author if author is not None else {"__typename": "User", "login": "LesserLasagna"},
-        "body": body, "closingIssuesReferences": closing if closing is not None else [{"number": 10}],
+        "body": body, "closingIssuesReferences": closing if closing is not None else [{"number": 10, "repository": {"owner": {"login": "LesserLasagna"}, "name": "Crust"}}],
         "statusCheckRollup": rollup if rollup is not None else [
             {"__typename": "CheckRun", "name": "gate", "status": "COMPLETED", "conclusion": "SUCCESS"}
         ],
@@ -165,6 +165,7 @@ class InReviewProjectTests(unittest.TestCase):
     def test_discover_in_review_prs_includes_direct_prs_and_closing_issues(self):
         nodes = [
             _proj_item("item_pr", "In Review", "PullRequest", 42),
+            _proj_item("item_merged", "In Review", "PullRequest", 43, state="MERGED"),
             _proj_item("item_fork", "In Review", "PullRequest", 88, cross=True),
             _proj_item("item_issue", "In Review", "Issue", 10),
             _proj_item("item_draft", "In Review", "PullRequest", 99, draft=True),
@@ -176,7 +177,7 @@ class InReviewProjectTests(unittest.TestCase):
             {"number": 77, "isDraft": False, "isCrossRepository": False, "closingIssuesReferences": [{"number": 10, "repository": {"owner": {"login": "Other"}, "name": "Repo"}}]},
         ]
         forge = FakeForge(project_snapshots=[_project_payload(nodes)], open_prs=open_prs)
-        self.assertEqual(discover_in_review_prs(forge, "LesserLasagna/Crust", "LesserLasagna", 4), [42, 55])
+        self.assertEqual(discover_in_review_prs(forge, "LesserLasagna/Crust", "LesserLasagna", 4), [42, 43, 55])
 
     def test_sync_project_done_updates_pr_and_closing_issue_with_readback(self):
         before = [_proj_item("item_pr", "In Review", "PullRequest", 42), _proj_item("item_issue", "In Review", "Issue", 10)]
@@ -248,7 +249,6 @@ class InReviewProcessorTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
     def test_dependabot_conflict_requests_rebase_once_and_enforces_cap(self):
-        # Real `gh pr view --json author` shape for Dependabot.
         dep = {"is_bot": True, "login": "app/dependabot"}
         forge = FakeForge(pr_views=[_pr_view(author=dep, mergeable="CONFLICTING", merge_state="DIRTY")])
         calls: list[list[str]] = []
@@ -466,18 +466,17 @@ class InReviewProcessorTests(unittest.TestCase):
         self.assertTrue(payload["untrusted"])
         self.assertEqual(payload["findings"], ["Fix null handling"])
 
-        # Failed dispatch posts no revision marker
+        # Failed dispatch keeps its fail-closed reservation marker so retries never exceed max_revisions
         fail_calls: list[list[str]] = []
         forge_fail = FakeForge(comments=[[_lean(status="findings", extra="- Fix null handling")]])
         p_fail = InReviewProcessor(
-            "LesserLasagna/Crust",
-            forge=forge_fail,
-            run_fn=lambda argv, timeout=60, stdin_text=None: (fail_calls.append(list(argv)), (1, ""))[1],
+            "LesserLasagna/Crust", forge=forge_fail,
+            run_fn=lambda argv, timeout=60, stdin_text=None: (fail_calls.append(list(argv)), (0, "") if "comments" in " ".join(argv) else (1, ""))[1],
             revision_cmd="r",
         )
         with mock.patch.object(in_review_mod, "completed_review_details", return_value=(1, {}, True)):
             self.assertEqual(p_fail.process_pr(42)["action"], "revision_error")
-        self.assertFalse(any("comments" in " ".join(c) for c in fail_calls))
+        self.assertTrue(any("comments" in " ".join(c) for c in fail_calls))
 
         # Exhausted revision budget persists across heads and ignores untrusted markers
         prior = [
@@ -551,6 +550,15 @@ class InReviewProcessorTests(unittest.TestCase):
             self.assertTrue(foreign.exists())
             self.assertTrue(outside.exists())
             self.assertTrue(any("symlink" in w for w in warnings))
+            # Git worktree unlinks untracked marker before remove and restores on failure
+            git_wt = root / "wt-99"
+            git_wt.mkdir()
+            (git_wt / ".git").write_text("gitdir: x\n", encoding="utf-8")
+            (git_wt / ".crust-in-review-pr").write_text("99\n", encoding="utf-8")
+            rem, warn = cleanup_owned_worktrees(root, pr_number=99, repo_root=root, run_fn=lambda _a, timeout=30: (1, "dirty"))
+            self.assertEqual(rem, [])
+            self.assertTrue((git_wt / ".crust-in-review-pr").is_file())
+            self.assertTrue(any("failed to remove git worktree" in w for w in warn))
 
     def test_cli_requires_pr_or_all(self):
         self.assertEqual(in_review_main([]), 2)

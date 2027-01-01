@@ -892,6 +892,7 @@ class SharedForgeHelpersTests(unittest.TestCase):
 
         conf_comments = [trusted_comment(format_conflict_notice_comment(HEAD_A, BASE_A))]
         self.assertTrue(has_conflict_notice(conf_comments, HEAD_A, BASE_A))
+        self.assertTrue(has_conflict_notice(conf_comments, HEAD_A, BASE_B))
 
         lean_comments = [
             trusted_comment(

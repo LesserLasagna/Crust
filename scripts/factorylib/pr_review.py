@@ -269,12 +269,12 @@ def format_conflict_notice_comment(head_sha: str, base_sha: str) -> str:
     )
 
 
-def has_conflict_notice(comments: list[dict[str, object]], head_sha: str, base_sha: str) -> bool:
+def has_conflict_notice(comments: list[dict[str, object]], head_sha: str, _base_sha: str) -> bool:
     for comment in comments:
         if not is_trusted_marker_author(comment):
             continue
         match = CONFLICT_MARKER_RE.fullmatch(first_line(str(comment.get("body") or "")))
-        if match and match.group(1) == head_sha and match.group(2) == base_sha:
+        if match and match.group(1) == head_sha:
             return True
     return False
 

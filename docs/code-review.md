@@ -168,9 +168,10 @@ just process-in-review 42 --no-merge     # review/triage PR #42 without merging
   `<!-- crust-in-review-conflict:v1 head=<sha> base=<base> -->` notice without
   force-pushing `main`.
 - Never merges with unresolved threads, `CHANGES_REQUESTED`, failing/pending
-  required CI checks, missing trusted Droid or Claude fallback review, or
-  unaddressed lean-review/fallback findings (with optional bounded
-  `--revision-cmd` dispatch framed as untrusted JSON on stdin).
+  required CI checks, missing/pending Droid review or missing clean Claude
+  fallback review, or unaddressed lean-review/fallback findings (bounded
+  `--revision-cmd` dispatch reserves its attempt marker fail-closed before
+  invoking the reviser with untrusted JSON on stdin).
 - Re-checks live PR state immediately before merging with
   `gh pr merge --squash --delete-branch --match-head-commit <head>`, updates
   Project `#4` `Status = Done` on both the PR and linked closing issue(s) with

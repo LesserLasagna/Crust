@@ -97,17 +97,17 @@ def _ref_matches_repo(ref: object, repository: str) -> bool:
     if not isinstance(ref, dict) or not isinstance(ref.get("number"), int) or ref["number"] < 1:
         return False
     repo_obj = ref.get("repository")
-    if isinstance(repo_obj, dict):
-        full_name = repo_obj.get("nameWithOwner")
-        if isinstance(full_name, str) and full_name:
-            return full_name.casefold() == repository.casefold()
-        owner_obj = repo_obj.get("owner")
-        owner_login = owner_obj.get("login") if isinstance(owner_obj, dict) else None
-        name = repo_obj.get("name")
-        if isinstance(owner_login, str) and isinstance(name, str) and owner_login and name:
-            return f"{owner_login}/{name}".casefold() == repository.casefold()
+    if not isinstance(repo_obj, dict):
         return False
-    return True
+    full_name = repo_obj.get("nameWithOwner")
+    if isinstance(full_name, str) and full_name:
+        return full_name.casefold() == repository.casefold()
+    owner_obj = repo_obj.get("owner")
+    owner_login = owner_obj.get("login") if isinstance(owner_obj, dict) else None
+    name = repo_obj.get("name")
+    if isinstance(owner_login, str) and isinstance(name, str) and owner_login and name:
+        return f"{owner_login}/{name}".casefold() == repository.casefold()
+    return False
 
 
 def _closing_issue_numbers(pr: dict[str, object], repository: str) -> list[int]:
@@ -154,42 +154,19 @@ def _parse_rollup_status(rollup: object) -> tuple[dict[str, str], list[str], lis
     if not isinstance(rollup, list):
         raise ValueError("statusCheckRollup readback is malformed")
     states: dict[str, str] = {}
-    def _record_state(name: str, new_state: str) -> None:
-        rank = {"SUCCESS": 0, "PENDING": 1, "FAILURE": 2}
-        prev = states.get(name)
-        if prev is None or rank[new_state] > rank[prev]:
-            states[name] = new_state
-
+    rank = {"SUCCESS": 0, "PENDING": 1, "FAILURE": 2}
     for item in rollup:
         if not isinstance(item, dict):
             continue
-        typename = str(item.get("__typename") or "")
-        if typename == "StatusContext" or ("context" in item and "state" in item):
-            name = str(item.get("context") or "").strip()
-            raw_state = str(item.get("state") or "").upper()
-            if not name:
-                continue
-            if raw_state == "SUCCESS":
-                _record_state(name, "SUCCESS")
-            elif raw_state in ("PENDING", "EXPECTED", ""):
-                _record_state(name, "PENDING")
-            else:
-                _record_state(name, "FAILURE")
+        if item.get("__typename") == "StatusContext" or ("context" in item and "state" in item):
+            name, raw = str(item.get("context") or "").strip(), str(item.get("state") or "").upper()
+            st = "SUCCESS" if raw == "SUCCESS" else ("PENDING" if raw in ("PENDING", "EXPECTED", "") else "FAILURE")
         else:
-            name = str(item.get("name") or "").strip()
-            status = str(item.get("status") or "").upper()
-            conclusion = str(item.get("conclusion") or "").upper()
-            if not name:
-                continue
-            if status != "COMPLETED":
-                _record_state(name, "PENDING")
-            elif conclusion in ("SUCCESS", "NEUTRAL", "SKIPPED"):
-                _record_state(name, "SUCCESS")
-            else:
-                _record_state(name, "FAILURE")
-    failing = sorted(name for name, st in states.items() if st == "FAILURE")
-    pending = sorted(name for name, st in states.items() if st == "PENDING")
-    return states, failing, pending
+            name, status, conc = str(item.get("name") or "").strip(), str(item.get("status") or "").upper(), str(item.get("conclusion") or "").upper()
+            st = "PENDING" if status != "COMPLETED" else ("SUCCESS" if conc in ("SUCCESS", "NEUTRAL", "SKIPPED") else "FAILURE")
+        if name and (name not in states or rank[st] > rank[states[name]]):
+            states[name] = st
+    return states, sorted(n for n, s in states.items() if s == "FAILURE"), sorted(n for n, s in states.items() if s == "PENDING")
 
 
 def evaluate_ci_rollup(rollup: object, required_names: list[str]) -> tuple[bool, str]:
@@ -342,7 +319,7 @@ def discover_in_review_prs(
             continue
         if typename == "PullRequest":
             if (
-                content.get("state") == "OPEN"
+                content.get("state") in ("OPEN", "MERGED")
                 and content.get("isDraft") is False
                 and content.get("isCrossRepository") is False
             ):
@@ -429,67 +406,51 @@ def _is_owned_pr_dir(child: Path, pr_number: int) -> bool:
 
 
 def cleanup_owned_worktrees(
-    worktree_root: Path | None,
-    *,
-    pr_number: int | None = None,
-    repo_root: Path | None = None,
-    run_fn: RunFn | None = None,
+    worktree_root: Path | None, *, pr_number: int | None = None, repo_root: Path | None = None, run_fn: RunFn | None = None
 ) -> tuple[list[str], list[str]]:
     """Safely remove only PR-owned non-symlink directories under worktree_root."""
     if worktree_root is None or pr_number is None or not worktree_root.exists():
         return [], []
     if worktree_root.is_symlink() or not worktree_root.is_dir():
         return [], [f"refused non-directory or symlink worktree_root: {worktree_root}"]
-    runner = run_fn if run_fn is not None else _default_run
-    removed: list[str] = []
-    warnings: list[str] = []
+    runner, removed, warnings = run_fn or _default_run, [], []
     for child in sorted(worktree_root.iterdir()):
         if child.is_symlink():
             warnings.append(f"skipped symlink worktree entry: {child}")
             continue
-        if not child.is_dir():
-            continue
-        if not _is_owned_pr_dir(child, pr_number):
+        if not child.is_dir() or not _is_owned_pr_dir(child, pr_number):
             continue
         try:
-            has_marker = (child / ".crust-in-review-pr").is_file() and not (child / ".crust-in-review-pr").is_symlink()
+            marker = child / ".crust-in-review-pr"
             if (child / ".git").exists() and repo_root is not None:
+                marker_text = marker.read_text(encoding="utf-8")
+                marker.unlink()
                 code, out = runner(["git", "-C", str(repo_root), "worktree", "remove", str(child)], timeout=30)
                 if code != 0:
+                    marker.write_text(marker_text, encoding="utf-8")
                     warnings.append(f"failed to remove git worktree {child}: {out.strip()}")
                     continue
                 removed.append(str(child))
-            elif has_marker:
+            else:
                 shutil.rmtree(child)
                 removed.append(str(child))
-            else:
-                warnings.append(f"skipped unmarked worktree dir: {child}")
         except OSError as exc:
             warnings.append(f"failed to remove {child}: {exc}")
     return removed, warnings
 
 
 def _run_cleanup(
-    *,
-    no_cleanup: bool,
-    worktree_root: Path | None,
-    pr_number: int | None,
-    docker_bin: str,
-    remove_volumes_fn: Callable[[str], tuple[list[str], list[str]]],
-    repo_root: Path | None = None,
-    run_fn: RunFn | None = None,
+    *, no_cleanup: bool, worktree_root: Path | None, pr_number: int | None, docker_bin: str,
+    remove_volumes_fn: Callable[[str], tuple[list[str], list[str]]], repo_root: Path | None = None, run_fn: RunFn | None = None
 ) -> dict[str, object]:
     if no_cleanup:
         return {"worktrees_removed": [], "volumes_removed": [], "warnings": []}
-    wt_removed, warnings = cleanup_owned_worktrees(
-        worktree_root, pr_number=pr_number, repo_root=repo_root, run_fn=run_fn
-    )
+    wt_removed, warnings = cleanup_owned_worktrees(worktree_root, pr_number=pr_number, repo_root=repo_root, run_fn=run_fn)
     vol_removed: list[str] = []
     try:
         removed, failed = remove_volumes_fn(docker_bin)
         vol_removed.extend(removed)
-        for name in failed:
-            warnings.append(f"failed to remove orphaned Docker volume: {name}")
+        warnings.extend(f"failed to remove orphaned Docker volume: {name}" for name in failed)
     except (OSError, ValueError, RuntimeError) as exc:
         warnings.append(f"docker volume cleanup skipped: {exc}")
     return {"worktrees_removed": wt_removed, "volumes_removed": vol_removed, "warnings": warnings}
@@ -720,7 +681,7 @@ class InReviewProcessor:
             result["unresolved_threads"] = len(unresolved)
             result["changes_requested"] = changes_requested
             result["findings_count"] = len(actionable)
-            if self.revision_cmd and actionable and pr.get("isCrossRepository") is not True:
+            if self.revision_cmd and actionable:
                 dispatched, dispatched_head = _revision_dispatch_state(comments, head_sha)
                 if dispatched_head:
                     result["action"] = "revision_pending"
@@ -729,15 +690,16 @@ class InReviewProcessor:
                     result["action"] = "revision_budget_exhausted"
                     return result
                 if not self.dry_run:
-                    code, _out = self._dispatch_revision(pr_number, head_sha, base_sha, actionable)
-                    if code != 0:
-                        result["action"] = "revision_error"
-                        return result
+                    # Reserve attempt before dispatch so crashes/API errors never bypass max_revisions.
                     self._post_comment(
                         pr_number,
                         f"<!-- crust-in-review-revision:v1 head={head_sha} -->\n"
                         f"Dispatching bounded review revision attempt {dispatched + 1}/{self.max_revisions}.",
                     )
+                    code, _out = self._dispatch_revision(pr_number, head_sha, base_sha, actionable)
+                    if code != 0:
+                        result["action"] = "revision_error"
+                        return result
                 result["action"] = "revision_dispatched"
                 return result
             result["action"] = "findings_pending"
@@ -815,36 +777,30 @@ class InReviewProcessor:
             result["project_synced"] = []
             result["project_sync_error"] = str(exc)
         result["cleanup"] = _run_cleanup(
-            no_cleanup=self.no_cleanup,
-            worktree_root=self.worktree_root,
-            pr_number=pr_number,
-            docker_bin=self.docker_bin,
-            remove_volumes_fn=self.remove_volumes_fn,
-            repo_root=ROOT,
-            run_fn=self.run_fn,
+            no_cleanup=self.no_cleanup, worktree_root=self.worktree_root, pr_number=pr_number,
+            docker_bin=self.docker_bin, remove_volumes_fn=self.remove_volumes_fn,
+            repo_root=ROOT, run_fn=self.run_fn,
         )
         return result
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Automate In Review PR processing (lean-review, Dependabot triggers, conflicts, auto-merge)."
-    )
-    parser.add_argument("prs", nargs="*", help="Pull request number(s) to process")
-    parser.add_argument("--all", action="store_true", help="Discover all In Review PRs on the project board")
-    parser.add_argument("--repo", default=default_repo())
-    parser.add_argument("--owner", help="ProjectV2 owner login (defaults to repository owner)")
-    parser.add_argument("--project", type=int, default=DEFAULT_PROJECT_NUMBER)
-    parser.add_argument("--actor", help="Explicit GitHub login to verify write permission")
-    parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--no-merge", action="store_true")
-    parser.add_argument("--require-lean-review", action="store_true")
-    parser.add_argument("--max-revisions", type=int, default=DEFAULT_MAX_REVISIONS)
-    parser.add_argument("--no-cleanup", action="store_true")
-    parser.add_argument("--worktree-root", type=Path)
-    parser.add_argument("--revision-cmd", help="Optional bounded revision command reading JSON on stdin")
-    parser.add_argument("--json", action="store_true", dest="as_json")
-    return parser.parse_args(argv)
+    p = argparse.ArgumentParser(description="Automate In Review PR processing.")
+    p.add_argument("prs", nargs="*", help="PR number(s)")
+    p.add_argument("--all", action="store_true", help="Discover all In Review PRs")
+    p.add_argument("--repo", default=default_repo())
+    p.add_argument("--owner", help="ProjectV2 owner login")
+    p.add_argument("--project", type=int, default=DEFAULT_PROJECT_NUMBER)
+    p.add_argument("--actor", help="Explicit GitHub login to match token")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--no-merge", action="store_true")
+    p.add_argument("--require-lean-review", action="store_true")
+    p.add_argument("--max-revisions", type=int, default=DEFAULT_MAX_REVISIONS)
+    p.add_argument("--no-cleanup", action="store_true")
+    p.add_argument("--worktree-root", type=Path)
+    p.add_argument("--revision-cmd", help="Bounded revision command (JSON stdin)")
+    p.add_argument("--json", action="store_true", dest="as_json")
+    return p.parse_args(argv)
 
 
 def format_results(results: list[dict[str, object]]) -> str:
