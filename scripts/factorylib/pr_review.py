@@ -20,6 +20,15 @@ VERDICT_LINE_RE = re.compile(r"(?i)^verdict\s*:\s*(clean|findings)$")
 FALLBACK_MARKER_LINE_RE = re.compile(
     r"<!--\s*crust-claude-fallback:v1\s+head=([a-f0-9]{40})\s+status=(clean|findings)\s*-->"
 )
+DEPENDABOT_REVIEW_MARKER_RE = re.compile(
+    r"<!--\s*crust-dependabot-review:v1\s+head=([a-f0-9]{40})\s*-->"
+)
+DEPENDABOT_REBASE_MARKER_RE = re.compile(
+    r"<!--\s*crust-dependabot-rebase:v1\s+head=([a-f0-9]{40})\s+base=([a-f0-9]{40})\s*-->"
+)
+CONFLICT_MARKER_RE = re.compile(
+    r"<!--\s*crust-in-review-conflict:v1\s+head=([a-f0-9]{40})\s+base=([a-f0-9]{40})\s*-->"
+)
 FALLBACK_HEAD_RE = re.compile(r"(?m)^##\s+Claude Automated Review \(Fallback\)\s*$")
 FALLBACK_COMMIT_RE = re.compile(r"(?m)^-\s+\*\*Head commit\*\*:\s*`([a-f0-9]{40})`\s*$")
 BLOCKING_SECTION_RE = re.compile(
@@ -30,6 +39,7 @@ CLEAN_BLOCKING_LINE_RE = re.compile(
     r"|no blocking (?:findings|issues)(?:\s+(?:were\s+)?(?:found|identified|detected))?(?:\s+in\s+this\s+(?:diff|pr|change))?)\.?$"
 )
 CONTRAST_RE = re.compile(r"(?i)\b(?:except|however|but|although|aside from|other than)\b")
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 def default_repo() -> str:
@@ -191,3 +201,143 @@ def unaddressed_lean_review(
     if latest_lean is None or latest_lean[1] != "findings":
         return False
     return is_unaddressed(latest_lean[0], latest_addressed)
+
+
+def is_dependabot_author(author: object) -> bool:
+    """Return True only when author is a verified GitHub Bot identity for dependabot."""
+    if not isinstance(author, dict):
+        return False
+    login = str(author.get("login") or "").strip().lower()
+    if author.get("__typename") == "Bot":
+        return login in ("dependabot", "dependabot[bot]")
+    if author.get("type") == "Bot":
+        return login == "dependabot[bot]"
+    return False
+
+
+def format_dependabot_review_comment(head_sha: str) -> str:
+    return (
+        f"<!-- crust-dependabot-review:v1 head={head_sha} -->\n"
+        "@droid review\n\n"
+        "Required CI checks passed for this Dependabot update head."
+    )
+
+
+def has_dependabot_review_trigger(comments: list[dict[str, object]], head_sha: str) -> bool:
+    for comment in comments:
+        if not is_trusted_marker_author(comment):
+            continue
+        match = DEPENDABOT_REVIEW_MARKER_RE.fullmatch(first_line(str(comment.get("body") or "")))
+        if match and match.group(1) == head_sha:
+            return True
+    return False
+
+
+def format_dependabot_rebase_comment(head_sha: str, base_sha: str) -> str:
+    return (
+        f"<!-- crust-dependabot-rebase:v1 head={head_sha} base={base_sha} -->\n"
+        "@dependabot rebase\n\n"
+        "Merge conflicts detected against `main`; requesting a bounded rebase."
+    )
+
+
+def dependabot_rebase_state(
+    comments: list[dict[str, object]], head_sha: str, base_sha: str
+) -> tuple[bool, int]:
+    """Return (already_requested_for_pair, total_trusted_rebase_requests)."""
+    requested_pair = False
+    total = 0
+    for comment in comments:
+        if not is_trusted_marker_author(comment):
+            continue
+        match = DEPENDABOT_REBASE_MARKER_RE.fullmatch(first_line(str(comment.get("body") or "")))
+        if match:
+            total += 1
+            if match.group(1) == head_sha and match.group(2) == base_sha:
+                requested_pair = True
+    return requested_pair, total
+
+
+def format_conflict_notice_comment(head_sha: str, base_sha: str) -> str:
+    return (
+        f"<!-- crust-in-review-conflict:v1 head={head_sha} base={base_sha} -->\n"
+        f"Merge conflicts detected between `{head_sha[:7]}` and `main` (`{base_sha[:7]}`). "
+        "Rebase this branch cleanly without force-pushing `main` and re-run `just gate`."
+    )
+
+
+def has_conflict_notice(comments: list[dict[str, object]], head_sha: str, base_sha: str) -> bool:
+    for comment in comments:
+        if not is_trusted_marker_author(comment):
+            continue
+        match = CONFLICT_MARKER_RE.fullmatch(first_line(str(comment.get("body") or "")))
+        if match and match.group(1) == head_sha and match.group(2) == base_sha:
+            return True
+    return False
+
+
+def _sanitize_untrusted_excerpt(text: str, limit: int) -> str:
+    cleaned = CONTROL_CHARS_RE.sub("", text)
+    collapsed = " ".join(cleaned.split())
+    if len(collapsed) > limit:
+        return collapsed[: max(0, limit - 3)].rstrip() + "..."
+    return collapsed
+
+
+def extract_lean_review_findings(
+    comments: list[dict[str, object]],
+    head_sha: str,
+    base_sha: str,
+    *,
+    max_items: int = 12,
+    max_chars: int = 400,
+) -> list[str]:
+    """Extract bounded untrusted finding excerpts from the latest unaddressed lean-review comment."""
+    _exact_lean, latest_lean, latest_addressed = latest_lean_and_addressed(comments, head_sha, base_sha)
+    if latest_lean is None or latest_lean[1] != "findings":
+        return []
+    if not is_unaddressed(latest_lean[0], latest_addressed):
+        return []
+    raw_body = str(comments[latest_lean[0]].get("body") or "")
+    lines = raw_body.splitlines()
+    if lines and LEAN_MARKER_LINE_RE.fullmatch(lines[0].strip()):
+        lines = lines[1:]
+    # Prefer structured bullet/numbered finding lines; fall back to a bounded single excerpt.
+    candidates: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or VERDICT_LINE_RE.fullmatch(stripped):
+            continue
+        if re.match(r"^(?:[-*+]\s+|\d+[.)]\s+|###+\s+)", stripped):
+            item = _sanitize_untrusted_excerpt(re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+|###+\s+)", "", stripped), max_chars)
+            if item and not re.fullmatch(r"(?i)(?:none|n/?a)\.?", item):
+                candidates.append(item)
+        if len(candidates) >= max_items:
+            break
+    if candidates:
+        return candidates
+    body_text = "\n".join(line for line in lines if not VERDICT_LINE_RE.fullmatch(line.strip()))
+    fallback = _sanitize_untrusted_excerpt(body_text, max_chars)
+    return [fallback or f"Unaddressed Claude lean-review findings on head {head_sha[:7]}"]
+
+
+def has_clean_claude_fallback_review(comments: list[dict[str, object]], head_sha: str) -> bool:
+    """Return True only when the latest trusted Claude fallback review for head_sha is clean."""
+    latest: tuple[bool, str] | None = None
+    for comment in comments:
+        if not is_trusted_fallback_author(comment):
+            continue
+        body = str(comment.get("body") or "")
+        marker = parse_fallback_marker(comment)
+        if marker is not None:
+            if marker[0] != head_sha:
+                continue
+            latest = (marker[1] == "clean" and not has_blocking_fallback_findings(body), body)
+            continue
+        if not FALLBACK_HEAD_RE.search(body):
+            continue
+        commit_match = FALLBACK_COMMIT_RE.search(body)
+        if not commit_match or commit_match.group(1) != head_sha:
+            continue
+        latest = (not has_blocking_fallback_findings(body), body)
+    return latest is not None and latest[0]

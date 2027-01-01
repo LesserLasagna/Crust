@@ -98,6 +98,7 @@ GOVERNED_EXACT = {
     "scripts/factory-intake",
     "scripts/run-droid-pipeline",
     "scripts/check-spec-first",
+    "scripts/process-in-review",
 }
 SPEC_PATH_RE = re.compile(r"^openspec/specs/[^/]+/spec\.md$")
 DELTA_PATH_RE = re.compile(r"^openspec/changes/([^/]+)/specs/[^/]+/spec\.md$")

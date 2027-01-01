@@ -90,7 +90,14 @@ Local entry points retain their existing shapes:
 scripts/feature-pipeline start 10 --slug my-feature --wi WI-010 --scaffold --apply-label
 scripts/run-droid-pipeline 10 --repo LesserLasagna/Crust
 scripts/feature-pipeline advance 10 --to spec --slug my-feature
+scripts/feature-pipeline process-in-review --all --dry-run
 ```
+
+For automated `In Review` processing (`scripts/process-in-review`, also
+`just process-in-review`), including Dependabot `@droid review` /
+`@dependabot rebase` automation, bounded review revision handling, safe
+squash-merge, Project `#4` `Done` readback, and owned worktree/volume
+cleanup, see [Code review](code-review.md#automated-in-review-pr-processing).
 
 The strict stage sequence is `triage -> spec -> implement -> score -> handoff
 -> done`. Conflicting labels and invalid jumps fail before mutation.

@@ -15,7 +15,7 @@ from .forge import (Forge, ReviewEvidenceMissing, ReviewEvidencePending,
                     TRUSTED_REVIEW_BOT_LOGINS, TRUSTED_REVIEW_BOT_REST_LOGINS,
                     completed_review_details, open_review_findings,
                     review_finding_states)
-from .pr_review import unaddressed_lean_review
+from .pr_review import extract_lean_review_findings, unaddressed_lean_review
 from .quality import RevisionNeeded, SECRETS, remove_owned_containers
 from .protection import (approval_requirements, classic_protection_selection,
                          main_classic_rules, required_checks, validated_connection)
@@ -47,6 +47,7 @@ DROID_FINDING_RE = re.compile(r"<!-- droid-finding:v1 (\{.*?\}) -->")
 REVISION_REASONS = {
     "scorers": "Independent scorers require a bounded revision",
     "droid-review": "Droid review findings require a bounded revision",
+    "lean-review": "Claude lean-review findings require a bounded revision",
 }
 
 
@@ -61,8 +62,8 @@ FEATURE_TESTS = "test-pipeline"
 # Changes under these paths are covered by the offline pipeline suite, which `just gate` omits.
 FEATURE_PATHS = ("scripts/factorylib/", "scripts/tests/", "factory/stages/", "factory/scorers/",
                  "factory/runners/", "scripts/factory-", "scripts/feature-pipeline",
-                 "scripts/run-droid-pipeline", "scripts/test-feature-pipeline", "factory/factory.yaml",
-                 "factory/runtime-policy.json", ".github/workflows/feature-pipeline.yml")
+                 "scripts/run-droid-pipeline", "scripts/test-feature-pipeline", "scripts/process-in-review",
+                 "factory/factory.yaml", "factory/runtime-policy.json", ".github/workflows/feature-pipeline.yml")
 
 
 def owned_prs(forge, repository, branch, fields):
@@ -186,14 +187,15 @@ class StaleBaseDuringReviewWait(ValueError):
 
 
 class ReviewRevisionNeeded(ValueError):
-    """Trusted current-head Droid review reported open findings eligible for bounded revision."""
+    """Trusted current-head review reported open findings eligible for bounded revision."""
 
-    def __init__(self, findings, *, deadline=None):
+    def __init__(self, findings, *, source="droid-review", deadline=None):
         items = list(findings)
         if not items:
             raise ValueError("ReviewRevisionNeeded requires at least one finding")
-        super().__init__("trusted current-head Droid review reported open findings")
+        super().__init__(f"trusted current-head {source} reported open findings")
         self.findings = items
+        self.source = source
         self.deadline = deadline
 
 
@@ -738,14 +740,14 @@ class Delivery:
                 original_pr_number = expected_pr_number
             verified_bot_ids = self.ensure_no_blocking_pr_review_state(
                 existing=initial_prs,
-                expected_head=c.state["head"] if source == "droid-review" else None,
+                expected_head=c.state["head"] if source in ("droid-review", "lean-review") else None,
                 promote_pending_draft=(source == "scorers"),
                 refresh_kind="implementation",
                 expected_pr_number=expected_pr_number,
             )
             if c.state["head"] != before_head:
                 return False
-            if source == "droid-review":
+            if source in ("droid-review", "lean-review"):
                 if original_pr_number is None:
                     raise ValueError("PR head changed or is not open; invalidate all delivery evidence")
                 pr_view = self.view(original_pr_number)
@@ -754,7 +756,7 @@ class Delivery:
                         or pr_view.get("isDraft") is not False
                         or pr_view.get("baseRefName") != "main"):
                     raise ValueError("PR target, head, or draft state changed while verifying review state")
-                current_revision = self.open_droid_review_revision(pr_view)
+                current_revision = self.open_review_revision(pr_view, expected_source=source)
                 if current_revision is None:
                     return False
                 revision = current_revision
@@ -779,14 +781,14 @@ class Delivery:
                     pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
                     expected_pr_number=original_pr_number,
                 )
-                if source == "droid-review":
+                if source in ("droid-review", "lean-review"):
                     pr_final = self.view(original_pr_number)
                     if (pr_final.get("state") != "OPEN"
                             or pr_final.get("isDraft") is not False
                             or pr_final.get("baseRefName") != "main"
                             or pr_final.get("headRefOid") != c.state["head"]):
                         raise ValueError("PR target, head, or draft state changed while verifying review state")
-                    final_revision = self.open_droid_review_revision(pr_final)
+                    final_revision = self.open_review_revision(pr_final, expected_source=source)
                     if final_revision is None:
                         restore()
                         return False
@@ -874,8 +876,31 @@ class Delivery:
         base_oid = pr.get("baseRefOid") or ""
         with self._bounded_forge(deadline):
             comments = c.forge.fetch_issue_comments(pr["number"])
-            if unaddressed_lean_review(comments, head, base_oid):
+            lean_open = unaddressed_lean_review(comments, head, base_oid)
+            if lean_open and kind != "implementation":
                 raise ValueError("unaddressed Claude lean-review findings on current head; fix or answer before merging")
+            if lean_open:
+                findings = extract_lean_review_findings(comments, head, base_oid)
+                try:
+                    _run_id, review_state, is_resolved = completed_review_details(
+                        c.forge, comments, head, pr["number"], "main", base_oid, require_resolved=False,
+                    )
+                except (Cancelled, BudgetExhausted):
+                    raise
+                except (ReviewEvidenceMissing, ReviewEvidencePending):
+                    if bot_threads:
+                        raise ValueError("review threads are unresolved or exceed bounded readback") from None
+                else:
+                    if not is_resolved:
+                        self._verify_bot_thread_eligibility(
+                            frozenset(thread["finding_id"] for thread in bot_threads),
+                            review_state,
+                            is_resolved,
+                        )
+                        findings.extend(open_review_findings(review_state))
+                    elif bot_threads:
+                        raise ValueError("review threads are unresolved or exceed bounded readback")
+                return ("revise", ReviewRevisionNeeded(findings, source="lean-review", deadline=deadline))
             try:
                 run_id, review_state, is_resolved = completed_review_details(
                     c.forge, comments, head, pr["number"], "main", base_oid, require_resolved=False,
@@ -897,13 +922,13 @@ class Delivery:
             findings = open_review_findings(review_state)
             if not findings:
                 raise ValueError("trusted current-head code/security review has unresolved findings")
-            return ("revise", ReviewRevisionNeeded(findings, deadline=deadline))
+            return ("revise", ReviewRevisionNeeded(findings, source="droid-review", deadline=deadline))
         return ("clean", run_id)
 
-    def apply_review_revision(self, *, expected_pr_number=None, deadline=None):
+    def apply_review_revision(self, *, source="droid-review", expected_pr_number=None, deadline=None):
         branch = self.c.state["branch"]
         if not self.revise_implementation(
-            None, source="droid-review", expected_pr_number=expected_pr_number, deadline=deadline,
+            None, source=source, expected_pr_number=expected_pr_number, deadline=deadline,
         ):
             return False
         if not self.quality(branch=branch, kind="implementation"):
@@ -912,6 +937,10 @@ class Delivery:
 
     def open_droid_review_revision(self, pr, *, deadline=None):
         """Return ReviewRevisionNeeded when an open implementation PR already has actionable Droid findings."""
+        return self.open_review_revision(pr, expected_source="droid-review", deadline=deadline)
+
+    def open_review_revision(self, pr, *, expected_source=None, deadline=None):
+        """Return ReviewRevisionNeeded for current-head Droid or lean-review findings on an implementation PR."""
         c = self.c
         head = c.state["head"]
         base_oid = pr.get("baseRefOid") or ""
@@ -928,13 +957,41 @@ class Delivery:
                 pending_on_missing=False,
             )
             if outcome and outcome[0] == "revise":
+                rev_source = outcome[1].source
+                if expected_source is not None and rev_source != expected_source:
+                    return None
                 self._refresh_live_pr_review_state(
                     pr["number"], expected_head=head, expected_base=base_oid,
                     expected_draft=False,
                 )
+                comments_after = c.forge.fetch_issue_comments(pr["number"])
+                if rev_source == "lean-review":
+                    if not unaddressed_lean_review(comments_after, head, base_oid):
+                        return None
+                    fresh_findings = extract_lean_review_findings(comments_after, head, base_oid)
+                    try:
+                        _, fresh_state, fresh_resolved = completed_review_details(
+                            c.forge, comments_after, head, pr["number"], "main", base_oid,
+                            require_resolved=False,
+                        )
+                    except (Cancelled, BudgetExhausted):
+                        raise
+                    except (ReviewEvidenceMissing, ReviewEvidencePending):
+                        fresh_state, fresh_resolved = None, True
+                    final_ids = self._refresh_live_pr_review_state(
+                        pr["number"], expected_head=head, expected_base=base_oid,
+                        expected_draft=False,
+                    )
+                    if fresh_state is None:
+                        if final_ids:
+                            raise ValueError("review threads are unresolved or exceed bounded readback")
+                    else:
+                        self._verify_bot_thread_eligibility(final_ids, fresh_state, fresh_resolved)
+                        if not fresh_resolved:
+                            fresh_findings.extend(open_review_findings(fresh_state))
+                    return ReviewRevisionNeeded(fresh_findings, source="lean-review", deadline=deadline)
                 # Re-verify the trusted summary/session after refreshing live PR state so a superseding
                 # clean or pending same-head review arriving during Actions lookups never returns stale findings.
-                comments_after = c.forge.fetch_issue_comments(pr["number"])
                 if unaddressed_lean_review(comments_after, head, base_oid):
                     raise ValueError("unaddressed Claude lean-review findings on current head; fix or answer before merging")
                 try:
@@ -958,7 +1015,7 @@ class Delivery:
                 fresh_findings = open_review_findings(fresh_state)
                 if not fresh_findings:
                     raise ValueError("trusted current-head code/security review has unresolved findings")
-                return ReviewRevisionNeeded(fresh_findings, deadline=deadline)
+                return ReviewRevisionNeeded(fresh_findings, source="droid-review", deadline=deadline)
         return None
 
     def quality(self, branch=None, kind=None):
@@ -1334,7 +1391,7 @@ class Delivery:
                 if kind != "implementation":
                     raise ValueError("trusted current-head code/security review has unresolved findings") from None
                 revised = self.apply_review_revision(
-                    expected_pr_number=pr["number"], deadline=revision.deadline,
+                    source=revision.source, expected_pr_number=pr["number"], deadline=revision.deadline,
                 )
                 wait_deadline = None if revised else revision.deadline
                 continue

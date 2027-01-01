@@ -9,6 +9,18 @@ tooling shipped in this repository.
 
 ## Review the board's In Review items
 
+For the automated path (discovery, Opus `/lean-review`, Dependabot review and
+rebase triggers, conflict notices, pre-merge TOCTOU checks, squash-merge,
+Project `#4` `Done` readback, and owned cleanup), run:
+
+```sh
+just process-in-review --all --dry-run
+just process-in-review --all
+```
+
+The manual checklist below remains the fallback for deep fleet reviews or
+PRs that require operator judgment.
+
 Preconditions: `git remote -v` confirms `origin` is the target repository, and
 `gh auth status` shows the `project` scope.
 

@@ -131,7 +131,50 @@ just check-pr-comments <pr>  # runs scripts/check-pr-comments <pr>
   `scripts/check-pr-comments` exits `0` only when zero unresolved threads, no
   `CHANGES_REQUESTED`, and no unaddressed current-head findings remain.
 - `scripts/factorylib/delivery.py` enforces the same
-  `crust-lean-review:v1` guard before atomic merge.
+  `crust-lean-review:v1` guard before atomic merge, and routes trusted
+  unaddressed `lean-review` `status=findings` comments on `implementation`
+  factory-delivery PRs through the shared bounded `attempts.revision` budget
+  as untrusted review data (metadata PRs and the final pre-merge TOCTOU guard
+  still fail closed without auto-revision).
+
+### Automated `In Review` PR processing
+
+`scripts/process-in-review` (`scripts/feature-pipeline process-in-review` or
+`just process-in-review`) automates the `In Review` stage while preserving
+all trust and merge boundaries:
+
+```sh
+just process-in-review --all --dry-run   # preview actions without mutating
+just process-in-review --all             # process all Project #4 In Review PRs
+just process-in-review 42 --no-merge     # review/triage PR #42 without merging
+```
+
+- Discovers open non-draft same-repository PRs in Project `#4` `In Review`
+  (directly or via linked closing issues), failing closed on pagination
+  truncation.
+- Verifies maintainer repository permission (`admin`, `maintain`, or `write`)
+  before any mutation (unless `--dry-run`).
+- Defers PRs carrying `<!-- crust-factory-delivery:v1 issue=<N> kind=... -->`
+  as `delegated_factory` so the two-PR `delivery.py` contract is never broken.
+- Runs `scripts/pr-lean-review` on heads lacking an exact `(head, base)`
+  review, and passes `--require-claude` when `--require-lean-review` is set.
+- For PRs strictly authored by verified `Bot` login `dependabot[bot]`, posts
+  an idempotent `<!-- crust-dependabot-review:v1 head=<sha> -->` `@droid review`
+  comment once required CI checks pass (never via `pull_request_target`), and
+  posts at most one `<!-- crust-dependabot-rebase:v1 head=<sha> base=<base> -->`
+  `@dependabot rebase` comment per pair (capped at `3`) when conflicting.
+- For non-Dependabot conflicts, posts an idempotent
+  `<!-- crust-in-review-conflict:v1 head=<sha> base=<base> -->` notice without
+  force-pushing `main`.
+- Never merges with unresolved threads, `CHANGES_REQUESTED`, failing/pending
+  required CI checks, missing trusted Droid or Claude fallback review, or
+  unaddressed lean-review/fallback findings (with optional bounded
+  `--revision-cmd` dispatch framed as untrusted JSON on stdin).
+- Re-checks live PR state immediately before merging with
+  `gh pr merge --squash --delete-branch --match-head-commit <head>`, updates
+  Project `#4` `Status = Done` on both the PR and linked closing issue(s) with
+  readback verification, and safely prunes owned non-symlink temp worktrees
+  and unused local per-run Docker cache volumes.
 
 ## Reading Droid comments
 

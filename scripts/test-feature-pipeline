@@ -1237,4 +1237,8 @@ if grep -q 'authorized=true' "$intake_dir/github_output"; then
 fi
 pass "board-intake authorize enforces trusted issue author_association fail-closed"
 
+"$pipeline" process-in-review --help | grep -q 'Automate In Review PR processing' ||
+  fail "feature-pipeline process-in-review --help did not delegate to scripts/process-in-review"
+pass "feature-pipeline process-in-review delegates cleanly"
+
 printf 'test-feature-pipeline: all %d tests passed\n' "$tests_run"

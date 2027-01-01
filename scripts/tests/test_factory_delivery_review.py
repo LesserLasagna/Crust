@@ -180,6 +180,25 @@ class DeliveryReviewLoopTests(unittest.TestCase):
         self.assertNotIn("verified", ctrl.state)
         atomic_mock.assert_not_called()
 
+    def routes_unaddressed_lean_review_findings_on_implementation_pr_only(self):
+        lean_finding = {
+            "author_association": "OWNER",
+            "body": (
+                f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_B} status=findings -->\n"
+                "- Fix missing validation\nVerdict: FINDINGS"
+            ),
+            "user": {"login": "LesserLasagna"},
+            "html_url": "https://example.test/lean",
+        }
+        forge = StubForge(comments_fn=lambda _p: [lean_finding])
+        _ctrl, delivery = make_delivery(forge, threads_fn=lambda _n: _threads())
+        outcome = delivery.evaluate_review_state(pr_view(), [], [], kind="implementation", pending_on_missing=False)
+        self.assertEqual(outcome[0], "revise")
+        self.assertEqual(outcome[1].source, "lean-review")
+        self.assertEqual(outcome[1].findings, ["Fix missing validation"])
+        with self.assertRaisesRegex(ValueError, "unaddressed Claude lean-review findings"):
+            delivery.evaluate_review_state(pr_view(), [], [], kind="metadata", pending_on_missing=False)
+
 
 def load_tests(_loader, _tests, _pattern):
     return unittest.TestSuite(DeliveryReviewLoopTests(name) for name in (
@@ -193,4 +212,5 @@ def load_tests(_loader, _tests, _pattern):
         "rejects_late_maintainer_veto_arriving_during_final_open_droid_review_verification",
         "rejects_late_human_reply_on_bot_resolved_thread_before_merge",
         "rolls_back_revision_attempt_when_deadline_expires_before_worker_launch",
-        "preserves_wait_deadline_when_review_revision_is_noop_in_merge"))
+        "preserves_wait_deadline_when_review_revision_is_noop_in_merge",
+        "routes_unaddressed_lean_review_findings_on_implementation_pr_only"))
