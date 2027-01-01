@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crust_core::{
     BrushTip, Canvas, Color, FillMode, ImageTransform, Point, ResizeMode, SelectionRect, ShapeKind,
-    ShapeParams, TextAlign, TextStyle, Tool, font_size_for_scale,
+    ShapeParams, StrokeStyle, TextAlign, TextStyle, Tool, font_size_for_scale,
 };
 use serde_json::{Value, json};
 
@@ -74,6 +74,11 @@ fn assert_state_parity(http: &PaintAppState, local: &PaintAppState, context: &st
         (http.selection_outline_rect(), &http.status_message),
         (local.selection_outline_rect(), &local.status_message),
         "{context}: selection/status"
+    );
+    assert_eq!(
+        (http.style, http.font_size),
+        (local.style, local.font_size),
+        "{context}: style/font_size"
     );
 }
 
@@ -683,4 +688,51 @@ fn http_crop_transform_and_history_match_local_state_methods() {
     assert!(empty_http.selection.is_some());
     assert!(!empty_http.undo_steps(0));
     assert!(!empty_http.redo_steps(0));
+}
+
+#[test]
+fn empty_redo_preserves_floating_selection_and_single_point_stroke_matches_stamp() {
+    let mut state = PaintAppState::with_canvas(Canvas::new(12, 12, Color::WHITE).unwrap());
+    seed_selection(&mut state, 1, 1, 3, 3);
+    state.lift_selection_if_stationary();
+    let before_rgba = state.canvas.as_rgba().to_vec();
+    let before_undo = state.history.undo_len();
+    assert_eq!(
+        call_api(&mut state, "POST", "/v1/history/redo", &json!({"steps": 1})),
+        422
+    );
+    assert!(
+        state
+            .selection
+            .as_ref()
+            .and_then(|s| s.floating.as_ref())
+            .is_some()
+    );
+    assert_eq!(state.canvas.as_rgba(), before_rgba.as_slice());
+    assert_eq!(state.history.undo_len(), before_undo);
+
+    for tip in [
+        BrushTip::Round,
+        BrushTip::Square,
+        BrushTip::Pixel1px,
+        BrushTip::Diamond,
+        BrushTip::Dither,
+    ] {
+        let mut draw_state = PaintAppState::with_canvas(Canvas::new(12, 12, Color::WHITE).unwrap());
+        draw_state.set_tool(Tool::Pencil);
+        draw_state.set_brush_size(3);
+        draw_state.set_brush_tip(tip);
+        draw_state.set_primary_color(Color::RED);
+        draw_state.begin_stroke(Point::new(5, 5), PointerButton::Primary);
+        draw_state.end_stroke();
+
+        let mut expected = Canvas::new(12, 12, Color::WHITE).unwrap();
+        expected.draw_brush_stamp_styled(
+            Point::new(5, 5),
+            Color::RED,
+            StrokeStyle::new(3, false).with_tip(tip),
+        );
+        assert_eq!(draw_state.canvas.as_rgba(), expected.as_rgba(), "{tip:?}");
+        assert_eq!(draw_state.history.undo_len(), 1, "{tip:?}");
+    }
 }
