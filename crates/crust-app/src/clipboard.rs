@@ -374,11 +374,12 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     use super::{
-        ArboardError, ImageData, WlPasteFailure, buffer_to_image_data, image_data_to_buffer,
-        map_get_image_result, read_bounded_png, run_png_command_with_timeout, run_with_timeout,
+        ArboardError, ImageData, MAX_CLIPBOARD_DIM, WlPasteFailure, buffer_to_image_data,
+        image_data_to_buffer, map_get_image_result, read_bounded_png, run_png_command_with_timeout,
+        run_with_timeout,
     };
     use super::{
-        ImageClipboard, MAX_CLIPBOARD_DIM, MAX_CLIPBOARD_PNG_BYTES, NoopClipboard, SelectionBuffer,
+        ImageClipboard, MAX_CLIPBOARD_PNG_BYTES, NoopClipboard, SelectionBuffer,
         decode_bounded_clipboard_png, encode_clipboard_png, validate_canvas_budget,
     };
     #[cfg(not(target_arch = "wasm32"))]

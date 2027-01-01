@@ -139,3 +139,23 @@ Crust SHALL pin the `rust-devcontainer` `v1.0.0` OCI digest across `.kit-image-d
 - WHEN `-p <pkg>` is passed in `check` mode or in `full` mode
 - THEN `check` mode scopes clippy and tests to `<pkg>`
 - AND `full` mode rejects `-p <pkg>` with exit `2`
+
+### Requirement: WebAssembly library and test compilation check in gate
+`scripts/gate` MUST run `cargo clippy --target wasm32-unknown-unknown --lib --tests --locked --offline -- -D warnings` for in-scope workspace `cdylib` crates in both `full` and `check` modes (recording `n/a` when no `cdylib` crate is in scope and failing closed on metadata errors), and `full`/snapshot `clean_local` MUST also clean workspace crate artifacts for `wasm32-unknown-unknown` when any workspace `cdylib` crate exists.
+
+#### Scenario: Full gate and unscoped check validate wasm32 library and tests
+- GIVEN a workspace containing a `cdylib` crate such as `crust-app`
+- WHEN `scripts/gate full` or unscoped `scripts/gate check` runs
+- THEN `wasm-clippy` runs `cargo clippy --target wasm32-unknown-unknown` with `--lib --tests --locked --offline -- -D warnings` for every workspace `cdylib` crate
+- AND desktop-only test code missing `#[cfg(not(target_arch = "wasm32"))]` fails the gate
+
+#### Scenario: Scoped check mode filters wasm32 validation by package
+- GIVEN a contributor runs `scripts/gate check -p <pkg>`
+- WHEN `<pkg>` has a `cdylib` target, has no `cdylib` target, or workspace metadata fails
+- THEN a `cdylib` package runs `wasm-clippy` scoped to `-p <pkg>`
+- AND a non-`cdylib` package records `n/a (no cdylib crate in scope)`; a metadata failure during package validation fails the gate, while a failure during wasm discovery fails `wasm-clippy` rather than recording `n/a`
+
+#### Scenario: Full gate cleans stale wasm32 workspace artifacts
+- GIVEN a workspace containing at least one `cdylib` crate
+- WHEN `scripts/gate full` or `GATE_SNAPSHOT=1 scripts/gate check` runs `clean_local`
+- THEN `clean_local` also runs `cargo clean --locked --offline --target wasm32-unknown-unknown` for workspace crates

@@ -838,12 +838,14 @@ fn headless_menu_hover_and_open_header_highlight_painted() {
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
 struct TestDroppedFile {
     path: std::path::PathBuf,
     bytes: Vec<u8>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl egui::DroppedFile for TestDroppedFile {
     fn path(&self) -> &std::path::Path {
         &self.path
@@ -854,6 +856,7 @@ impl egui::DroppedFile for TestDroppedFile {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn headless_dropped_png_bytes_loads_into_app() {
     let ctx = egui::Context::default();

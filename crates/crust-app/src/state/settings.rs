@@ -323,6 +323,13 @@ impl PaintAppState {
 
     /// Overrides the preferences persistence backend (used by isolated unit tests).
     #[cfg(test)]
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "on wasm32 PreferencesStorage has no Drop-bearing variant so clippy suggests const; keep non-const for native File(PathBuf) parity"
+        )
+    )]
     pub(crate) fn set_preferences_storage(&mut self, storage: PreferencesStorage) {
         self.preferences_storage = storage;
     }
