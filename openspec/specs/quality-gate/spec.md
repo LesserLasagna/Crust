@@ -153,7 +153,7 @@ Crust SHALL pin the `rust-devcontainer` `v1.0.0` OCI digest across `.kit-image-d
 - GIVEN a contributor runs `scripts/gate check -p <pkg>`
 - WHEN `<pkg>` has a `cdylib` target, has no `cdylib` target, or workspace metadata fails
 - THEN a `cdylib` package runs `wasm-clippy` scoped to `-p <pkg>`
-- AND a non-`cdylib` package records `n/a (no cdylib crate in scope)` while a metadata failure fails `wasm-clippy` closed
+- AND a non-`cdylib` package records `n/a (no cdylib crate in scope)`; a metadata failure during package validation fails the gate, while a failure during wasm discovery fails `wasm-clippy` rather than recording `n/a`
 
 #### Scenario: Full gate cleans stale wasm32 workspace artifacts
 - GIVEN a workspace containing at least one `cdylib` crate

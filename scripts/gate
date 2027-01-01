@@ -331,8 +331,13 @@ step() {
     return
   fi
   printf '\n==> gate: %s\n' "$name"
+  step_na_reason=
   local start=$EPOCHREALTIME status
   if "$@"; then
+    if [ -n "$step_na_reason" ]; then
+      na "$name" "$step_na_reason"
+      return
+    fi
     status=PASS
   else
     status="FAIL (exit $?)"
@@ -604,26 +609,27 @@ if [ "$mode" = full ]; then
   step editorconfig editorconfig-checker -- editorconfig-checker
 fi
 step gitleaks gitleaks -- gitleaks "${gitleaks_args[@]}"
-step clippy cargo cargo-clippy -- \
-  cargo clippy "${cargo_scope_args[@]}" --all-targets --all-features --locked -- -D warnings
-if [ -n "$failed" ] && [ "${GATE_KEEP_GOING:-0}" != 1 ]; then
-  record wasm-clippy 'not run (an earlier step failed)'
-elif ! command -v cargo >/dev/null 2>&1 || ! command -v cargo-clippy >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
-  step wasm-clippy cargo cargo-clippy jq -- true
-elif ! load_workspace_meta || ! wasm_pkgs_out=$(wasm_cdylib_packages); then
-  step wasm-clippy cargo cargo-clippy jq -- false
-elif [ -n "$wasm_pkgs_out" ]; then
+step_na_reason=
+
+wasm_clippy() {
+  load_workspace_meta || return
+  local wasm_pkgs_out wasm_pkgs=() wasm_args=() pkg
+  wasm_pkgs_out=$(wasm_cdylib_packages) || return
+  if [ -z "$wasm_pkgs_out" ]; then
+    step_na_reason='no cdylib crate in scope'
+    return 0
+  fi
   mapfile -t wasm_pkgs <<<"$wasm_pkgs_out"
-  wasm_args=()
   for pkg in "${wasm_pkgs[@]}"; do
     wasm_args+=(-p "$pkg")
   done
-  step wasm-clippy cargo cargo-clippy jq -- \
-    cargo clippy --target wasm32-unknown-unknown "${wasm_args[@]}" \
-      --lib --tests --locked --offline -- -D warnings
-else
-  na wasm-clippy 'no cdylib crate in scope'
-fi
+  cargo clippy --target wasm32-unknown-unknown "${wasm_args[@]}" \
+    --lib --tests --locked --offline -- -D warnings
+}
+
+step clippy cargo cargo-clippy -- \
+  cargo clippy "${cargo_scope_args[@]}" --all-targets --all-features --locked -- -D warnings
+step wasm-clippy cargo cargo-clippy jq -- wasm_clippy
 step repo-checks cargo -- cargo xtask check
 
 if [ "$mode" = check ]; then

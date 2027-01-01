@@ -757,6 +757,14 @@ grep -q 'gate: FAILED: wasm-clippy' "$tmp/wasm-meta-fail.log" \
   || fail 'check metadata failure was not reported as wasm-clippy failure'
 
 status=0
+run_wasm_gate check -p app >"$tmp/wasm-scoped-meta-fail-fast.log" 2>&1 || status=$?
+[ "$status" -eq 1 ] || fail "default wasm-ws check -p app succeeded when metadata failed (exit $status)"
+grep -q 'gate: FAILED: packages' "$tmp/wasm-scoped-meta-fail-fast.log" \
+  || fail 'default scoped metadata failure was not reported as packages failure'
+grep -q 'wasm-clippy   not run (an earlier step failed)' "$tmp/wasm-scoped-meta-fail-fast.log" \
+  || fail 'default scoped metadata failure did not skip wasm-clippy after packages failed'
+
+status=0
 GATE_KEEP_GOING=1 run_wasm_gate check -p app >"$tmp/wasm-scoped-meta-fail.log" 2>&1 || status=$?
 rm -f "$tmp/fail-metadata"
 [ "$status" -eq 1 ] || fail "wasm-ws check -p app succeeded when metadata failed (exit $status)"
