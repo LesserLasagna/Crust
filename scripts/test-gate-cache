@@ -26,6 +26,10 @@ printf '\n' >>"$argv_log"
 case "$1" in
   metadata)
     [ ! -f "$(dirname "$0")/../fail-metadata" ] || exit 1
+    if [ -f "$(dirname "$0")/../fail-metadata-once" ]; then
+      rm -f "$(dirname "$0")/../fail-metadata-once"
+      exit 1
+    fi
     if [ -f "$(dirname "$0")/../inject-ext-proc-macro" ] && [[ " $* " != *" --no-deps "* ]]; then
       "$REAL_CARGO" "$@" | jq '
         .packages += [{
@@ -726,6 +730,11 @@ grep -q '^clippy --target wasm32-unknown-unknown -p app --lib --tests --locked -
   || fail 'unscoped check did not run wasm-clippy for cdylib crate app'
 
 : >"$tmp/cargo-args"
+GATE_SNAPSHOT=1 run_wasm_gate check >"$tmp/wasm-snapshot-check.log" 2>&1 || fail 'wasm-ws snapshot check gate failed'
+grep -q '^clean --locked --offline --target wasm32-unknown-unknown ' "$tmp/cargo-args" \
+  || fail 'snapshot check did not clean wasm32-unknown-unknown workspace artifacts'
+
+: >"$tmp/cargo-args"
 run_wasm_gate check -p app >"$tmp/wasm-check-app.log" 2>&1 || fail 'wasm-ws check -p app failed'
 grep -q '^clippy --target wasm32-unknown-unknown -p app --lib --tests --locked --offline -- -D warnings ' "$tmp/cargo-args" \
   || fail 'check -p app did not run wasm-clippy for cdylib crate app'
@@ -740,8 +749,27 @@ grep -q 'wasm-clippy   n/a (no cdylib crate in scope)' "$tmp/wasm-check-core.log
 touch "$tmp/fail-metadata"
 status=0
 run_wasm_gate check >"$tmp/wasm-meta-fail.log" 2>&1 || status=$?
-rm -f "$tmp/fail-metadata"
 [ "$status" -eq 1 ] || fail "wasm-ws check succeeded when metadata failed (exit $status)"
 grep -q 'gate: FAILED: wasm-clippy' "$tmp/wasm-meta-fail.log" \
   || fail 'check metadata failure was not reported as wasm-clippy failure'
+
+status=0
+GATE_KEEP_GOING=1 run_wasm_gate check -p app >"$tmp/wasm-scoped-meta-fail.log" 2>&1 || status=$?
+rm -f "$tmp/fail-metadata"
+[ "$status" -eq 1 ] || fail "wasm-ws check -p app succeeded when metadata failed (exit $status)"
+grep -qE 'gate: FAILED: .*wasm-clippy' "$tmp/wasm-scoped-meta-fail.log" \
+  || fail 'scoped check metadata failure was not reported as wasm-clippy failure'
+! grep -q 'wasm-clippy   n/a' "$tmp/wasm-scoped-meta-fail.log" \
+  || fail 'scoped check metadata failure silently reported wasm-clippy n/a'
+
+: >"$tmp/cargo-args"
+touch "$tmp/fail-metadata-once"
+status=0
+run_wasm_gate check >"$tmp/wasm-meta-once-fail.log" 2>&1 || status=$?
+rm -f "$tmp/fail-metadata-once"
+[ "$status" -eq 1 ] || fail "wasm-ws check succeeded after transient metadata failure (exit $status)"
+grep -q 'gate: FAILED: wasm-clippy' "$tmp/wasm-meta-once-fail.log" \
+  || fail 'transient metadata failure did not fail wasm-clippy'
+! grep -q '^clippy --target wasm32-unknown-unknown ' "$tmp/cargo-args" \
+  || fail 'transient metadata failure unexpectedly invoked wasm-clippy'
 printf 'PASS: scripts/gate runs wasm-clippy for in-scope cdylib crates, cleans wasm32, and fails closed on metadata errors\n'
