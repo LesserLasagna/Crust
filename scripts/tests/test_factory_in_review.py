@@ -149,6 +149,11 @@ class FakeForge:
                 self.mutations.append(args)
                 return {"data": {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": "ok"}}}}
             return self._take("proj", self.project_snapshots) if "projectV2" in joined else self._take("th", self.threads)
+        if args[:1] == ("api",) and len(args) >= 2:
+            path = args[1]
+            if path in self.api_map:
+                return self.api_map[path]
+            return {}
         raise AssertionError(f"unexpected forge.read: {args}")
 
     def api(self, suffix: str):
@@ -161,6 +166,8 @@ class FakeForge:
             return {"permission": self.permission}
         if "actions/workflows/" in suffix:
             return {"workflow_runs": [], "total_count": 0}
+        if "/status" in base:
+            return {"state": "pending", "statuses": [], "total_count": 0}
         return {}
 
     def read_paginated(self, path: str):
@@ -310,6 +317,16 @@ class ProvenanceTests(unittest.TestCase):
         superseded = dict(run_obj, run_attempt=2)
         forge_sup = FakeForge(api_map={runs_path: {"workflow_runs": [superseded], "total_count": 1}, "actions/runs/202/attempts/1/jobs?per_page=100": jobs_obj})
         self.assertEqual(completed_tagged_dependabot_review(forge_sup, [trig, done], HEAD_A, "main")[0], "missing")
+        # Newer failed run 205 prevents older clean run 202 from winning (Droid b94ab33 #1)
+        failed_newer = {"id": 205, "run_attempt": 1, "path": ".github/workflows/droid.yml", "head_branch": "main", "status": "completed", "conclusion": "failure", "created_at": "2027-01-01T00:05:00Z", "run_started_at": "2027-01-01T00:05:00Z"}
+        failed_comment = {"user": {"login": "github-actions[bot]"}, "body": f"<!-- droid-review-completed:v1 head={HEAD_A} run=205 attempt=1 -->"}
+        forge_newer_fail = FakeForge(api_map={runs_path: {"workflow_runs": [run_obj, failed_newer], "total_count": 2}, "actions/runs/202/attempts/1/jobs?per_page=100": jobs_obj})
+        self.assertEqual(completed_tagged_dependabot_review(forge_newer_fail, [done, trig, failed_comment], HEAD_A, "main")[0], "missing")
+        # Newer superseded attempt (summary says attempt 1, live run is completed attempt 2) blocks older clean run 202
+        sup_newer = {"id": 206, "run_attempt": 2, "path": ".github/workflows/droid.yml", "head_branch": "main", "status": "completed", "conclusion": "success", "created_at": "2027-01-01T00:06:00Z", "run_started_at": "2027-01-01T00:06:00Z"}
+        sup_comment = {"user": {"login": "github-actions[bot]"}, "body": f"<!-- droid-review-completed:v1 head={HEAD_A} run=206 attempt=1 -->"}
+        forge_sup_newer = FakeForge(api_map={runs_path: {"workflow_runs": [run_obj, sup_newer], "total_count": 2}, "actions/runs/202/attempts/1/jobs?per_page=100": jobs_obj})
+        self.assertEqual(completed_tagged_dependabot_review(forge_sup_newer, [done, trig, sup_comment], HEAD_A, "main")[0], "missing")
         # Empty runs returns missing even if another PR has a pending run (Opus subset2 F1)
         other_pending = {"id": 303, "run_attempt": 1, "path": ".github/workflows/droid.yml", "head_branch": "main", "status": "in_progress", "conclusion": None, "created_at": "2027-01-01T00:02:00Z"}
         forge_other = FakeForge(api_map={runs_path: {"workflow_runs": [other_pending], "total_count": 1}})
@@ -539,6 +556,35 @@ class InReviewProcessorTests(unittest.TestCase):
         })
         with self.assertRaises(ReviewEvidenceFailed):
             completed_review_details(op_forge, [], HEAD_A, 42, "main", BASE_A, require_resolved=False)
+        # Earlier authenticated unresolved finding + newer operational failure raises plain ValueError (Droid b94ab33 #2)
+        sec_finding = {"id": "sec1", "severity": "P1", "security": True, "path": "a.py", "line": 1, "title": "Vuln", "body": "Fix", "state": "open"}
+        finding_summary = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                "<!-- droid-review-summary:v1 -->\n"
+                f"<!-- droid-review-state:v1 {json.dumps({'head': HEAD_A, 'securityReviewedHead': HEAD_A, 'securityReviewedBase': BASE_A, 'findings': [sec_finding]})} -->\n"
+                "Security review: 1 open security finding.\n"
+                f"<!-- droid-review-completed:v1 head={HEAD_A} run=300 attempt=1 -->"
+            ),
+        }
+        prior_ok_run = {
+            "id": 300, "run_attempt": 1, "event": "pull_request", "head_sha": HEAD_A,
+            "path": ".github/workflows/droid-review.yml", "status": "completed", "conclusion": "success",
+            "run_started_at": "2027-01-01T00:00:00Z",
+            "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": BASE_A}}],
+        }
+        prior_jobs = {"jobs": [{"status": "completed", "conclusion": "success", "steps": [
+            {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
+            {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
+        ]}]}
+        sec_forge = FakeForge(api_map={
+            "actions/workflows/droid-review.yml/runs": {"workflow_runs": [prior_ok_run, op_run], "total_count": 2},
+            "actions/runs/300": prior_ok_run,
+            "actions/runs/300/attempts/1/jobs?per_page=100": prior_jobs,
+        })
+        with self.assertRaises(ValueError) as sec_ctx:
+            completed_review_details(sec_forge, [finding_summary], HEAD_A, 42, "main", BASE_A, require_resolved=False)
+        self.assertNotIsInstance(sec_ctx.exception, ReviewEvidenceFailed)
 
     def test_late_veto_after_provenance_blocks_merge(self):
         events: list[str] = []
@@ -610,9 +656,22 @@ class InReviewProcessorTests(unittest.TestCase):
         rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "gate", "integration_id": 15368}]}}]
         wrong_runs = [{"id": 1, "name": "gate", "head_sha": HEAD_A, "status": "completed", "conclusion": "success", "app": {"id": 99999}}]
         right_runs = [{"id": 2, "name": "gate", "head_sha": HEAD_A, "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
+        neutral_runs = [{"id": 3, "name": "gate", "head_sha": HEAD_A, "status": "completed", "conclusion": "neutral", "app": {"id": 15368}}]
+        skipped_runs = [{"id": 4, "name": "gate", "head_sha": HEAD_A, "status": "completed", "conclusion": "skipped", "app": {"id": 15368}}]
         req = in_review_mod._extract_required_checks(rules)
         self.assertFalse(evaluate_ci_rollup([{"__typename": "CheckRun", "name": "gate", "status": "COMPLETED", "conclusion": "SUCCESS"}], req, check_runs=wrong_runs, head_sha=HEAD_A)[0])
         self.assertTrue(evaluate_ci_rollup([{"__typename": "CheckRun", "name": "gate", "status": "COMPLETED", "conclusion": "SUCCESS"}], req, check_runs=right_runs, head_sha=HEAD_A)[0])
+        # Passing neutral/skipped conclusions accepted for app-bound check runs (Droid b94ab33 #5)
+        self.assertTrue(evaluate_ci_rollup([{"__typename": "CheckRun", "name": "gate", "status": "COMPLETED", "conclusion": "NEUTRAL"}], req, check_runs=neutral_runs, head_sha=HEAD_A)[0])
+        self.assertTrue(evaluate_ci_rollup([{"__typename": "CheckRun", "name": "gate", "status": "COMPLETED", "conclusion": "SKIPPED"}], req, check_runs=skipped_runs, head_sha=HEAD_A)[0])
+        # App-authored commit status satisfies app-bound requirement while wrong app or User is rejected (Droid b94ab33 #6)
+        good_statuses = [{"context": "gate", "state": "success", "creator": {"type": "Bot", "login": "github-actions[bot]"}}]
+        user_statuses = [{"context": "gate", "state": "success", "creator": {"type": "User", "login": "github-actions[bot]"}}]
+        resolver = lambda slug: 15368 if slug == "github-actions" else 99999
+        status_rollup = [{"__typename": "StatusContext", "context": "gate", "state": "SUCCESS"}]
+        self.assertTrue(evaluate_ci_rollup(status_rollup, req, check_runs=[], commit_statuses=good_statuses, head_sha=HEAD_A, resolve_app_id=resolver)[0])
+        self.assertFalse(evaluate_ci_rollup(status_rollup, req, check_runs=[], commit_statuses=user_statuses, head_sha=HEAD_A, resolve_app_id=resolver)[0])
+        self.assertFalse(evaluate_ci_rollup(status_rollup, req, check_runs=[], commit_statuses=good_statuses, head_sha=HEAD_A, resolve_app_id=lambda _s: 99999)[0])
         # End-to-end Dependabot does not trigger review when wrong app reports same-name check
         dep = {"is_bot": True, "login": "app/dependabot"}
         forge = FakeForge(
@@ -654,6 +713,24 @@ class InReviewProcessorTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "no Done status option"):
                 self._proc(forge, calls).process_pr(42)
         self.assertFalse(any(c[1:3] == ["pr", "merge"] for c in calls))
+        # Second PR in same processor instance still validates live Done option (Droid b94ab33 #11)
+        before = [_proj_item("item_pr", "In Review", "PullRequest", 42), _proj_item("item_issue", "In Review", "Issue", 10)]
+        after = [_proj_item("item_pr", "Done", "PullRequest", 42), _proj_item("item_issue", "Done", "Issue", 10)]
+        forge_batch = FakeForge(
+            pr_views=[_pr_view(), _pr_view(), _pr_view(), _pr_view()],
+            comments=[[_lean()]],
+            project_snapshots=[_project_payload(before), _project_payload(before), _project_payload(after), no_done],
+        )
+        batch_calls: list[list[str]] = []
+        proc = self._proc(forge_batch, batch_calls)
+        with (
+            mock.patch.object(in_review_mod, "completed_review_details", return_value=(1, {}, True)),
+            mock.patch.object(in_review_mod, "remove_orphaned_volumes", return_value=([], [])),
+        ):
+            self.assertEqual(proc.process_pr(42)["action"], "merged")
+            with self.assertRaisesRegex(ValueError, "no Done status option"):
+                proc.process_pr(42)
+        self.assertEqual(len([c for c in batch_calls if c[1:3] == ["pr", "merge"]]), 1)
 
 
 if __name__ == "__main__":

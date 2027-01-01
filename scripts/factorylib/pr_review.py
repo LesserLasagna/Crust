@@ -416,19 +416,34 @@ def extract_lean_review_findings(
     if latest_lean is None or latest_lean[1] != "findings" or not is_unaddressed(latest_lean[0], latest_addressed):
         return []
     lines = _strip_lean_envelope(str(comments[latest_lean[0]].get("body") or ""))
-    candidates: list[str] = []
+    wrapper_re = re.compile(
+        r"^(?:standards|spec|summary|overview|findings|blocking\s+findings|"
+        r"non-blocking(?:\s+findings)?|nits?|notes?|verdict|reviewed|checked|scope|context)\s*:?$",
+        re.I,
+    )
+    structured: list[str] = []
+    preamble: list[str] = []
     current: list[str] = []
     in_item = False
+    is_wrapper = False
     saw_blank_after_prose = False
 
     def _flush() -> None:
-        nonlocal current, in_item, saw_blank_after_prose
+        nonlocal current, in_item, is_wrapper, saw_blank_after_prose
         if current:
-            item = _sanitize_untrusted_excerpt(" ".join(current), LEAN_FINDING_MAX_CHARS)
-            if item and not re.fullmatch(r"(?i)(?:none|n/?a)\.?", item):
-                candidates.append(item)
+            if is_wrapper:
+                payload_lines = current[1:]
+                target = structured
+            else:
+                payload_lines = current
+                target = structured if in_item else preamble
+            if payload_lines:
+                item = _sanitize_untrusted_excerpt(" ".join(payload_lines), LEAN_FINDING_MAX_CHARS)
+                if item and not re.fullmatch(r"(?i)(?:none|n/?a)\.?", item):
+                    target.append(item)
         current = []
         in_item = False
+        is_wrapper = False
         saw_blank_after_prose = False
 
     for line in lines:
@@ -446,23 +461,27 @@ def extract_lean_review_findings(
             continue
         if re.match(r"^(?:[-*+]\s+|\d+[.)]\s+|###+\s+)", stripped):
             _flush()
-            if len(candidates) >= LEAN_FINDING_MAX_ITEMS:
+            if len(structured) >= LEAN_FINDING_MAX_ITEMS:
                 break
+            is_heading = bool(re.match(r"^###+\s+", stripped))
             text = re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+|###+\s+)", "", stripped)
             current = [text]
             in_item = True
+            is_wrapper = is_heading and bool(wrapper_re.fullmatch(text.strip()))
             saw_blank_after_prose = False
         else:
             if saw_blank_after_prose:
                 _flush()
-                if len(candidates) >= LEAN_FINDING_MAX_ITEMS:
+                if len(structured) >= LEAN_FINDING_MAX_ITEMS:
                     break
             current.append(stripped)
             saw_blank_after_prose = False
-    if len(candidates) < LEAN_FINDING_MAX_ITEMS:
+    if len(structured) < LEAN_FINDING_MAX_ITEMS:
         _flush()
-    if candidates:
-        return candidates[:LEAN_FINDING_MAX_ITEMS]
+    if structured:
+        return structured[:LEAN_FINDING_MAX_ITEMS]
+    if preamble:
+        return preamble[:LEAN_FINDING_MAX_ITEMS]
     body_text = "\n".join(line for line in lines if not VERDICT_LINE_RE.fullmatch(line.strip()))
     fallback = _sanitize_untrusted_excerpt(body_text, LEAN_FINDING_MAX_CHARS)
     return [fallback or f"Unaddressed Claude lean-review findings on head {head_sha[:7]}"]

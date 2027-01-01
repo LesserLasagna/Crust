@@ -150,8 +150,9 @@ just process-in-review 42 --no-merge     # review/triage PR #42 without merging
 ```
 
 - Discovers same-repository PRs in Project `#4` `In Review` (including
-  `OPEN` PRs, `MERGED` PRs, and `OPEN`/`CLOSED` issues carrying merged closing
-  PRs for `Done` recovery), failing closed on pagination truncation.
+  `OPEN` PRs, `MERGED` PRs, `OPEN` PRs linked to `OPEN` issues, and historical
+  `MERGED` closing PRs only for `CLOSED` issues so reopened `OPEN` issues are
+  never marked `Done`), failing closed on pagination truncation.
 - Verifies maintainer repository permission (`admin`, `maintain`, or `write`)
   and validates Project `#4` readability before any mutation (unless
   `--dry-run`).
@@ -170,9 +171,11 @@ just process-in-review 42 --no-merge     # review/triage PR #42 without merging
 - For non-Dependabot conflicts, posts one
   `<!-- crust-in-review-conflict:v1 head=<sha> base=<base> -->` notice per
   head without force-pushing `main`.
-- Authenticates Claude fallback approvals against a succeeded
-  `droid-review.yml` run (`Run Claude Code Review Fallback` step) bound to the
-  exact PR, head, and base. Never merges with unresolved threads,
+- Authenticates Claude fallback approvals against the latest matching
+  succeeded `droid-review.yml` run (`Run Claude Code Review Fallback` step)
+  bound to the exact PR, head, exact base or verified `main` ancestor base
+  (via GitHub compare ancestry and workflow-file parity), and matching step
+  timestamp window. Never merges with unresolved threads,
   `CHANGES_REQUESTED`, failing/pending required CI checks, missing/pending
   Droid review without authenticated fallback, or unaddressed findings
   (bounded `--revision-cmd` dispatches Droid and lean-review findings under a

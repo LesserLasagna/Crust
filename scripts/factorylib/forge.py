@@ -309,6 +309,54 @@ def _is_known_strictly_older(left, right):
     return cmp_val is not None and cmp_val < 0
 
 
+def _latest_session_winners(entries, order_of):
+    """Return entries whose session order is known to be at least as new as every other entry."""
+    return [
+        entry for entry in entries
+        if all(_is_known_not_newer(order_of(other), order_of(entry)) for other in entries)
+    ]
+
+
+def fetch_head_check_runs(forge, head_sha):
+    """Fetch bounded exact-head check runs from GitHub REST API; fail closed if truncated."""
+    payload = forge.api(f"commits/{head_sha}/check-runs?per_page={PER_PAGE}")
+    if not isinstance(payload, dict) or not isinstance(payload.get("check_runs"), list):
+        raise ValueError("required CI readback is malformed")
+    runs = payload["check_runs"]
+    total = payload.get("total_count")
+    if len(runs) >= PER_PAGE or (isinstance(total, int) and total > len(runs)):
+        raise ValueError("required CI readback exceeds its bound")
+    return runs
+
+
+def select_latest_check_run(runs, *, context, head_sha, integration_id=None, app_slug=None):
+    """Return the highest-id check run matching context, head SHA, and optional app identity."""
+    matching = [
+        run for run in runs
+        if isinstance(run, dict)
+        and run.get("name") == context
+        and run.get("head_sha") == head_sha
+        and (app_slug is None or (isinstance(run.get("app"), dict) and run["app"].get("slug") == app_slug))
+        and (integration_id is None or (isinstance(run.get("app"), dict) and run["app"].get("id") == integration_id))
+    ]
+    if not matching:
+        return None
+    matching.sort(key=lambda run: run.get("id") if isinstance(run.get("id"), int) else 0, reverse=True)
+    return matching[0]
+
+
+def fetch_head_commit_statuses(forge, head_sha):
+    """Fetch bounded exact-head commit statuses from GitHub REST API; fail closed if truncated."""
+    payload = forge.api(f"commits/{head_sha}/status?per_page={PER_PAGE}")
+    if not isinstance(payload, dict) or not isinstance(payload.get("statuses"), list):
+        raise ValueError("commit status readback is malformed")
+    statuses = payload["statuses"]
+    total = payload.get("total_count")
+    if len(statuses) >= PER_PAGE or (isinstance(total, int) and total > len(statuses)):
+        raise ValueError("commit status readback exceeds its bound")
+    return statuses
+
+
 def _jobs_have_succeeded_droid_steps(jobs):
     return (
         isinstance(jobs, list)
@@ -457,6 +505,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
     pending_sessions = []
     failed_sessions = []
     provenance_failed_orders = []
+    unresolved_completed_orders = []
     skipped_sessions = []
     older_unobserved_runs = []
     superseded_rerun_keys = set()
@@ -720,6 +769,8 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             existing_record = completed_by_key.get(session_key)
             if existing_record is None:
                 completed_by_key[session_key] = (session_order, value, is_resolved)
+                if not is_resolved:
+                    unresolved_completed_orders.append(session_order)
             elif existing_record[1:] != (value, is_resolved):
                 failed_sessions.append(session_order)
                 provenance_failed_orders.append(session_order)
@@ -746,6 +797,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         )
         if auth == "rejected":
             saw_current_head_review = True
+            saw_rejected_provenance = True
             continue
         if auth != "trusted":
             continue
@@ -799,12 +851,17 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         for p in pending_sessions
     ):
         raise ReviewEvidencePending("current-head code/security review run is still in progress")
+    has_unremediated_findings = any(
+        all(not _is_known_strictly_older(u, c[0]) for c in completed_by_key.values() if c[2])
+        for u in unresolved_completed_orders
+    )
     active_failures = [
         f for f in failed_sessions
         if all(not _is_known_strictly_older(f, c[0]) for c in completed_by_key.values())
     ]
     if active_failures:
         if (not saw_rejected_provenance
+                and not has_unremediated_findings
                 and all(f not in provenance_failed_orders for f in active_failures)):
             raise ReviewEvidenceFailed("current-head code/security review failed verification")
         raise ValueError("current-head code/security review failed verification")
@@ -825,15 +882,12 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             ):
                 saw_current_head_review = True
         if saw_current_head_review:
-            if not saw_rejected_provenance:
+            if not saw_rejected_provenance and not has_unremediated_findings:
                 raise ReviewEvidenceFailed("current-head code/security review failed verification")
             raise ValueError("current-head code/security review failed verification")
         raise ReviewEvidenceMissing("no trusted current-head completed code/security review")
     if completed_by_key:
-        winners = [
-            (key, rec) for key, rec in completed_by_key.items()
-            if all(_is_known_not_newer(other[0], rec[0]) for other in completed_by_key.values())
-        ]
+        winners = _latest_session_winners(list(completed_by_key.items()), lambda item: item[1][0])
         if not winners:
             raise ValueError("current-head code/security review failed verification")
         winner_key, winner_rec = winners[0]
@@ -937,10 +991,7 @@ def completed_claude_fallback_review(
         matched.append((_session_order_key(run, run["id"], session_att), run, run["id"], session_att))
     if not matched:
         return False
-    winners = [
-        entry for entry in matched
-        if all(_is_known_not_newer(other[0], entry[0]) for other in matched)
-    ]
+    winners = _latest_session_winners(matched, lambda entry: entry[0])
     if len(winners) != 1:
         return False
     _order, winner, rid, att = winners[0]
@@ -1002,6 +1053,7 @@ def completed_tagged_dependabot_review(forge, comments, head, base_ref):
             matching_runs[rid] = run
     # Inspect all trusted summary comments so in-place sticky updates created before rebase stay visible.
     pending_sessions = []
+    failed_orders = []
     completed_by_key = {}
     for comment in comments:
         user = comment.get("user")
@@ -1023,11 +1075,17 @@ def completed_tagged_dependabot_review(forge, comments, head, base_ref):
             if active_att is not None and (not isinstance(live_att, int) or live_att < active_att):
                 continue
             session_att = live_att if isinstance(live_att, int) else 0
+            session_order = _session_order_key(run_obj, rid, session_att)
             if (
                 (run_obj.get("status") in PENDING_RUN_STATUSES and run_obj.get("conclusion") is None)
                 or (active_att is not None and isinstance(live_att, int) and live_att > active_att and run_obj.get("status") != "completed")
             ):
-                pending_sessions.append(_session_order_key(run_obj, rid, session_att))
+                pending_sessions.append(session_order)
+            elif run_obj.get("status") == "completed" and (
+                run_obj.get("conclusion") != "success"
+                or (active_att is not None and isinstance(live_att, int) and live_att > active_att)
+            ):
+                failed_orders.append(session_order)
         for done in _standalone_markers(
             top_level, r"droid-review-completed:v1 head=([a-f0-9]{40}) run=([0-9]+) attempt=([0-9]+)"
         ):
@@ -1039,15 +1097,21 @@ def completed_tagged_dependabot_review(forge, comments, head, base_ref):
                 continue
             live_att = run_obj.get("run_attempt")
             if isinstance(live_att, int) and att < live_att:
+                order = _session_order_key(run_obj, rid, live_att)
                 if run_obj.get("status") != "completed":
-                    pending_sessions.append(_session_order_key(run_obj, rid, live_att))
+                    pending_sessions.append(order)
+                else:
+                    failed_orders.append(order)
                 continue
+            session_order = _session_order_key(run_obj, rid, att)
             if run_obj.get("status") in PENDING_RUN_STATUSES and run_obj.get("conclusion") is None:
-                pending_sessions.append(_session_order_key(run_obj, rid, att))
+                pending_sessions.append(session_order)
                 continue
             if run_obj.get("status") != "completed" or run_obj.get("conclusion") != "success":
+                failed_orders.append(session_order)
                 continue
             if not _jobs_have_succeeded_step(_fetch_attempt_jobs(forge, rid, att), "Run Droid Exec"):
+                failed_orders.append(session_order)
                 continue
             state = _parse_single_state_marker(top_level)
             if not state or state.get("head") != head or not valid_findings(state.get("findings"), require_resolved=False):
@@ -1055,19 +1119,21 @@ def completed_tagged_dependabot_review(forge, comments, head, base_ref):
             else:
                 verdict = ("clean" if valid_findings(state.get("findings"), require_resolved=True) else "findings", state)
             session_key = (rid, att)
-            session_order = _session_order_key(run_obj, rid, att)
             existing = completed_by_key.get(session_key)
             if existing is None:
                 completed_by_key[session_key] = (session_order, verdict[0], verdict[1])
             elif existing[1:] != verdict:
                 completed_by_key[session_key] = (session_order, "findings", existing[2] or verdict[1])
-    if any(all(not _is_known_not_newer(p, rec[0]) for rec in completed_by_key.values()) for p in pending_sessions):
+    if any(
+        all(not _is_known_not_newer(p, rec[0]) for rec in completed_by_key.values())
+        and all(not _is_known_not_newer(p, f) for f in failed_orders)
+        for p in pending_sessions
+    ):
         return "pending", None
+    if any(all(not _is_known_strictly_older(f, rec[0]) for rec in completed_by_key.values()) for f in failed_orders):
+        return "missing", None
     if completed_by_key:
-        winners = [
-            rec for rec in completed_by_key.values()
-            if all(_is_known_not_newer(other[0], rec[0]) for other in completed_by_key.values())
-        ]
+        winners = _latest_session_winners(list(completed_by_key.values()), lambda rec: rec[0])
         if len(winners) != 1:
             return "missing", None
         return winners[0][1], winners[0][2]

@@ -961,6 +961,18 @@ class SharedForgeHelpersTests(unittest.TestCase):
         findings = extract_lean_review_findings([trusted_comment(body)], HEAD_A, BASE_A)
         self.assertTrue(any("in_review.py:42" in item and "Missing base validation" in item for item in findings))
         self.assertTrue(any("Second bullet issue" in item and "line 99" in item for item in findings))
+        # Introductory prose and wrapper headings must not exhaust the 12-item finding budget (Droid b94ab33 #4)
+        many = "\n".join(f"- Finding #{i}: fix file_{i}.py:{i}" for i in range(1, 13))
+        padded = (
+            f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=findings -->\n"
+            "Intro paragraph one.\n\nIntro paragraph two.\n\n"
+            "### Blocking Findings\n\n"
+            f"{many}\nVerdict: FINDINGS"
+        )
+        many_findings = extract_lean_review_findings([trusted_comment(padded)], HEAD_A, BASE_A)
+        self.assertEqual(len(many_findings), 12)
+        self.assertIn("Finding #12", many_findings[-1])
+        self.assertFalse(any("Intro paragraph" in item for item in many_findings))
 
     def test_forge_fetch_issue_comments_and_pr_diff_raw(self):
         forge_full = Forge("LesserLasagna/Crust", execute=lambda _cmd, timeout=30: (0, json.dumps([{"id": 1}] * 100)))

@@ -13,8 +13,9 @@ import uuid
 from .contract import STAGES
 from .forge import (Forge, ReviewEvidenceMissing, ReviewEvidencePending,
                     TRUSTED_REVIEW_BOT_LOGINS, TRUSTED_REVIEW_BOT_REST_LOGINS,
-                    completed_review_details, open_review_findings,
-                    review_finding_states)
+                    completed_review_details, fetch_head_check_runs,
+                    open_review_findings, review_finding_states,
+                    select_latest_check_run)
 from .pr_review import extract_lean_review_findings, unaddressed_lean_review
 from .quality import RevisionNeeded, SECRETS, remove_owned_containers
 from .protection import (approval_requirements, classic_protection_selection,
@@ -987,13 +988,21 @@ class Delivery:
                     except (ReviewEvidenceMissing, ReviewEvidencePending):
                         fresh_state, fresh_resolved = None, True
                     comments_final = c.forge.fetch_issue_comments(pr["number"])
-                    if not unaddressed_lean_review(comments_final, head, base_oid):
-                        return None
-                    fresh_findings = extract_lean_review_findings(comments_final, head, base_oid)
                     final_ids = self._refresh_live_pr_review_state(
                         pr["number"], expected_head=head, expected_base=base_oid,
                         expected_draft=False,
                     )
+                    if not unaddressed_lean_review(comments_final, head, base_oid):
+                        return None
+                    comments_after_refresh = c.forge.fetch_issue_comments(pr["number"])
+                    if not unaddressed_lean_review(comments_after_refresh, head, base_oid):
+                        return None
+                    if comments_after_refresh != comments_final:
+                        final_ids = self._refresh_live_pr_review_state(
+                            pr["number"], expected_head=head, expected_base=base_oid,
+                            expected_draft=False,
+                        )
+                    fresh_findings = extract_lean_review_findings(comments_after_refresh, head, base_oid)
                     if fresh_state is None:
                         if final_ids:
                             raise ValueError("review threads are unresolved or exceed bounded readback")
@@ -1121,24 +1130,23 @@ class Delivery:
         if any(rule.get("type") == "required_signatures" for rule in rules):
             raise ValueError("required commit signatures cannot be bypassed by unsigned atomic delivery")
         required = required_checks(rules)
-        runs = c.forge.api(f"commits/{head}/check-runs?per_page=100")["check_runs"]
-        if len(runs) >= 100:
-            raise ValueError("required CI readback exceeds its bound")
+        runs = fetch_head_check_runs(c.forge, head)
         changed = [path for path in c.git(
             "diff", "--no-renames", "--name-only", "-z", f"origin/main...{head}").split("\0") if path]
         if any(path.startswith(FEATURE_PATHS) for path in changed):
             # Branch protection need not list the feature suite; handoff still requires it.
             required = [*required, {"context": FEATURE_TESTS, "feature": True}]
         for requirement in required:
-            matching = [run for run in runs if run.get("name") == requirement["context"]
-                        and run.get("head_sha") == head
-                        and run.get("app", {}).get("slug") == "github-actions"
-                        and (not requirement.get("integration_id")
-                             or run["app"].get("id") == requirement["integration_id"])]
-            matching.sort(key=lambda run: run.get("id", 0), reverse=True)
-            if not matching or matching[0].get("status") != "completed":
+            latest = select_latest_check_run(
+                runs,
+                context=requirement["context"],
+                head_sha=head,
+                integration_id=requirement.get("integration_id"),
+                app_slug="github-actions",
+            )
+            if latest is None or latest.get("status") != "completed":
                 raise Pending("required current-head CI is pending")
-            if matching[0].get("conclusion") != "success":
+            if latest.get("conclusion") != "success":
                 kind_name = "feature-specific test-pipeline" if requirement.get("feature") else "current-head CI"
                 raise ValueError(f"required {kind_name} failed or was skipped")
         repository, pr_data, bot_threads, blocking_threads = self.read_pr_threads(pr["number"])

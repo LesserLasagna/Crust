@@ -263,6 +263,13 @@ class DeliveryReviewLoopTests(unittest.TestCase):
             "user": {"login": "LesserLasagna"},
             "html_url": "https://example.test/lean",
         }
+        lean_ack = {
+            "author_association": "OWNER",
+            "body": f"<!-- crust-review-addressed:v1 head={HEAD_A} -->",
+            "user": {"login": "LesserLasagna"},
+            "html_url": "https://example.test/ack",
+        }
+        # Late veto during comments_final read raises ValueError and launches no worker
         calls = {"threads": 0, "comments": 0}
 
         def comments_fn(_p):
@@ -279,6 +286,32 @@ class DeliveryReviewLoopTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requested changes"):
             delivery.open_review_revision(pr_view())
         self.assertEqual(ctrl.workers, [])
+
+        # Late ack arriving during the final live PR refresh returns None without launching a worker (Droid b94ab33 #3)
+        ack_calls = {"comments": 0}
+
+        def comments_late_ack(_p):
+            ack_calls["comments"] += 1
+            return [lean_finding] if ack_calls["comments"] <= 3 else [lean_finding, lean_ack]
+
+        ctrl_ack, delivery_ack = make_delivery(StubForge(comments_fn=comments_late_ack), threads_fn=lambda _n: _threads())
+        self.assertIsNone(delivery_ack.open_review_revision(pr_view()))
+        self.assertEqual(ctrl_ack.workers, [])
+
+        # Late veto even when lean review is already acked still raises ValueError (Opus #2)
+        veto_calls = {"comments": 0}
+
+        def comments_acked(_p):
+            veto_calls["comments"] += 1
+            return [lean_finding] if veto_calls["comments"] <= 2 else [lean_finding, lean_ack]
+
+        def threads_veto(_n):
+            return _threads(decision="CHANGES_REQUESTED" if veto_calls["comments"] >= 3 else None)
+
+        ctrl_v, delivery_v = make_delivery(StubForge(comments_fn=comments_acked), threads_fn=threads_veto)
+        with self.assertRaisesRegex(ValueError, "requested changes"):
+            delivery_v.open_review_revision(pr_view())
+        self.assertEqual(ctrl_v.workers, [])
 
     def routes_merge_review_revision_with_original_source(self):
         class FakeQuality:
