@@ -76,7 +76,8 @@ cargo run --release -p crust-app --bin crust --locked
 - [Operations and CI recovery](docs/runbooks/operations.md).
 - [Review workflow](docs/runbooks/review-workflow.md): batch pull request
   review and architecture review to backlog issues.
-- [Observability](docs/observability.md), [privacy](PRIVACY.md), [security](SECURITY.md), and [code of conduct](CODE_OF_CONDUCT.md).
+- [Observability](docs/observability.md), [privacy](PRIVACY.md),
+  [security](SECURITY.md), and [code of conduct](CODE_OF_CONDUCT.md).
 
 Remote telemetry is opt-in and off by default. Configuration names and safe
 defaults are in [.env.example](.env.example); Crust reads process environment

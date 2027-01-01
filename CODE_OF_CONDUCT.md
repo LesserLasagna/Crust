@@ -59,19 +59,24 @@ appointed representative at an online or offline event.
 ## Enforcement
 
 Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported through GitHub's built-in **Report content** menu on any issue, pull
-request, or comment, or via GitHub Support at:
+reported privately to the project maintainer (`@LesserLasagna`) via the
+project's pseudonymous alias:
 
-- <https://support.github.com/contact/report-abuse>
-
-To keep project maintenance pseudonymous, this repository does not publish a
-personal email address. Repository moderation and enforcement are handled by the
-project maintainer (`@LesserLasagna`) with confidentiality and without
-retaliation.
+- `github@lesserlasagna.com`
 
 All complaints will be reviewed and investigated promptly and fairly. All
 community leaders are obligated to respect the privacy and security of the
-reporter of any incident.
+reporter of any incident, and reports are handled confidentially and without
+retaliation.
+
+Separately, for platform-level abuse or harassment on GitHub—or if a report
+concerns the project maintainer directly—you may escalate to GitHub Support
+through GitHub's **Report content** menu or at:
+
+- <https://support.github.com/contact/report-abuse>
+
+Note that GitHub **Report content** and GitHub Support route to GitHub Trust &
+Safety rather than to the project maintainer on personal-account repositories.
 
 ## Enforcement Guidelines
 
@@ -140,5 +145,7 @@ For answers to common questions about this code of conduct, see the FAQ at
 
 ## Related Policies
 
-- [CONTRIBUTING.md](CONTRIBUTING.md) — development workflow, review rules, and quality gates.
-- [SECURITY.md](SECURITY.md) — vulnerability reporting policy and security scope.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — development workflow, review rules, and
+  quality gates.
+- [SECURITY.md](SECURITY.md) — vulnerability reporting policy and security
+  scope.
