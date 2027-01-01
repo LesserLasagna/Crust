@@ -433,6 +433,14 @@ fn composite_rgba_clipped(
 }
 
 impl Canvas {
+    /// Copies the entire canvas into a detached [`SelectionBuffer`].
+    /// Returns `None` if canvas dimensions or byte size exceed bounds.
+    #[must_use]
+    pub fn to_selection_buffer(&self) -> Option<SelectionBuffer> {
+        let full = SelectionRect::new(0, 0, self.width(), self.height())?;
+        self.copy_region(full)
+    }
+
     /// Copies the pixels inside `rect` into a detached [`SelectionBuffer`].
     /// Returns `None` if `rect` extends beyond the canvas dimensions.
     #[must_use]

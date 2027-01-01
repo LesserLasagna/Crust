@@ -798,7 +798,7 @@ fn render_text_size_drag(
                         .round()
                         .clamp(f64::from(min_scale), f64::from(max_scale))
                         as u32;
-                    format!("{} px", step.saturating_mul(GLYPH_HEIGHT))
+                    format!("{} px", crust_core::font_size_for_scale(step))
                 })
                 .custom_parser(|text| {
                     let stripped = text.trim().trim_end_matches("px").trim();
@@ -816,7 +816,7 @@ fn render_text_size_drag(
         .on_hover_text("Text font size (multiples of 8 px, 8..=128 px)")
         .changed()
     });
-    changed.then(|| scale.saturating_mul(GLYPH_HEIGHT))
+    changed.then(|| crust_core::font_size_for_scale(scale))
 }
 
 fn render_text_size_controls(

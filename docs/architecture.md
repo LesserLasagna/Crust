@@ -60,8 +60,14 @@ adding browser dependencies to the single Rust devcontainer image.
 
 ## Boundaries and contracts
 
-- **Anti-drift seam:** Canvas dimensions, raster tools, transforms, history
-  limits, and PNG decoding live in `crust-core` and are proven via CLI TDD first.
+- **Anti-drift seam:** Canvas dimensions, raster tools, whole-operation
+  recipes and shared wire vocabulary (`crates/crust-core/src/ops.rs`:
+  `StrokeTool`, `ShapeKind`, `FillMode`, `ShapeParams`, `Canvas::draw_stroke`,
+  `Canvas::draw_shape`, `Canvas::place_canvas`, default palette constants, and
+  `font_size_for_scale`), transforms, history limits, and PNG decoding live in
+  `crust-core` and are proven via CLI TDD first. Shape previews
+  (`preview_shape` / `copy_rgba_with_preview`) are typed on `ShapeKind` so
+  non-shape tools cannot reach preview or commit paths.
 - PNG decoding rejects malformed input before replacing the active canvas.
 - UI and telemetry run independently on desktop: outbound requests stay off the
   UI thread and are gated off `wasm32`.

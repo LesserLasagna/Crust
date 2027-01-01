@@ -199,19 +199,8 @@ impl PaintAppState {
         let img_w = imported.width();
         let img_h = imported.height();
         let target = self.preflight_placement(img_w, img_h, at, "Place image")?;
-        let max_x = i32::try_from(img_w.saturating_sub(1))
-            .map_err(|_| "Place image width overflows coordinate bounds".to_owned())?;
-        let max_y = i32::try_from(img_h.saturating_sub(1))
-            .map_err(|_| "Place image height overflows coordinate bounds".to_owned())?;
-        let full = SelectionRect::from_points_clamped(
-            Point::new(0, 0),
-            Point::new(max_x, max_y),
-            img_w,
-            img_h,
-        )
-        .ok_or_else(|| "Place image failed: imported canvas is empty".to_owned())?;
         let patch = imported
-            .copy_region(full)
+            .to_selection_buffer()
             .ok_or_else(|| "Place image failed: unable to copy imported pixels".to_owned())?;
         self.place_floating_patch(
             patch,

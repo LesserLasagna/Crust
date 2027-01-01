@@ -1,6 +1,6 @@
 //! Typed MCP tool schemas and deterministic `crust-cli --json` argv builders.
 
-use crust_core::BrushTip;
+use crust_core::{BrushTip, FillMode, ShapeKind, StrokeTool};
 use serde_json::{Map, Value, json};
 
 struct ToolSpec {
@@ -187,12 +187,19 @@ fn draw_tools() -> Vec<ToolSpec> {
         "Brush tip shape (pixel_1px ignores size and stamps 1x1)",
         &tip_values,
     );
+    let stroke_tools: Vec<&'static str> = StrokeTool::ALL
+        .into_iter()
+        .map(StrokeTool::as_str)
+        .collect();
+    let shape_kinds: Vec<&'static str> =
+        ShapeKind::ALL.into_iter().map(ShapeKind::as_str).collect();
+    let fill_modes: Vec<&'static str> = FillMode::ALL.into_iter().map(FillMode::as_str).collect();
     vec![
         ToolSpec {
             name: "draw_stroke",
             description: "Draw a pencil or eraser stroke across ordered integer points.",
             properties: with_file(object_props(&[
-                ("tool", prop_enum("Stroke tool", &["pencil", "eraser"])),
+                ("tool", prop_enum("Stroke tool", &stroke_tools)),
                 ("color", color.clone()),
                 (
                     "size",
@@ -210,17 +217,11 @@ fn draw_tools() -> Vec<ToolSpec> {
             name: "draw_shape",
             description: "Draw a line, rectangle, or ellipse between two points.",
             properties: with_file(object_props(&[
-                (
-                    "kind",
-                    prop_enum("Shape primitive", &["line", "rect", "ellipse"]),
-                ),
+                ("kind", prop_enum("Shape primitive", &shape_kinds)),
                 ("from", prop_point("Starting pixel corner/endpoint")),
                 ("to", prop_point("Ending pixel corner/endpoint")),
                 ("color", color.clone()),
-                (
-                    "fill_mode",
-                    prop_enum("Fill style", &["outline", "filled", "both"]),
-                ),
+                ("fill_mode", prop_enum("Fill style", &fill_modes)),
                 (
                     "fill_color",
                     prop_str("Interior hex color when fill_mode is both"),

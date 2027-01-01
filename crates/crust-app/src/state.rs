@@ -8,8 +8,8 @@ use crate::preferences::UserPreferences;
 use crate::telemetry::{self, Event};
 use crate::updates::UpdateCheckState;
 use crust_core::{
-    Canvas, Color, DEFAULT_FONT_SIZE, History, Point, ResizeMode, SelectionBuffer, SelectionRect,
-    StrokeStyle, Tool,
+    Canvas, Color, DEFAULT_FONT_SIZE, DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR, History,
+    Point, ResizeMode, SelectionBuffer, SelectionRect, ShapeKind, ShapeParams, StrokeStyle, Tool,
 };
 
 /// Default canvas width in pixels on startup.
@@ -100,8 +100,8 @@ pub(crate) enum DragState {
     },
     /// Deferred shape preview (`Line`, `Rect`, `Ellipse`) committed on release.
     Shape {
-        /// Shape tool being previewed.
-        tool: Tool,
+        /// Shape primitive being previewed.
+        kind: ShapeKind,
         /// Drag origin in canvas coordinates.
         start: Point,
         /// Current pointer endpoint in canvas coordinates.
@@ -562,8 +562,8 @@ impl PaintAppState {
             history: History::default(),
             tool: Tool::Pencil,
             style: StrokeStyle::default(),
-            primary_color: Color::BLACK,
-            secondary_color: Color::WHITE,
+            primary_color: DEFAULT_PRIMARY_COLOR,
+            secondary_color: DEFAULT_SECONDARY_COLOR,
             zoom: DEFAULT_ZOOM,
             active_path: None,
             status_message: "Ready".to_owned(),
@@ -758,13 +758,15 @@ impl PaintAppState {
                 }
             }
             Tool::Line | Tool::Rect | Tool::Ellipse => {
-                self.drag = Some(DragState::Shape {
-                    tool: self.tool,
-                    start: point,
-                    current: point,
-                    color,
-                });
-                self.texture_dirty = true;
+                if let Some(kind) = self.tool.as_shape_kind() {
+                    self.drag = Some(DragState::Shape {
+                        kind,
+                        start: point,
+                        current: point,
+                        color,
+                    });
+                    self.texture_dirty = true;
+                }
             }
             Tool::Select => {
                 self.begin_select_stroke(point, button);
@@ -1000,25 +1002,22 @@ impl PaintAppState {
     pub(crate) fn end_stroke(&mut self) {
         match self.drag.take() {
             Some(DragState::Shape {
-                tool,
+                kind,
                 start,
                 current,
                 color,
             }) => {
-                let end = self.shape_end(tool, start, current);
-                self.history.push_labeled(&self.canvas, tool_label(tool));
+                let end = self.shape_end(kind.to_tool(), start, current);
+                self.history
+                    .push_labeled(&self.canvas, tool_label(kind.to_tool()));
                 let shape_style = StrokeStyle::new(self.style.size, self.style.filled);
-                match tool {
-                    Tool::Line => self.canvas.draw_line(start, end, color, shape_style),
-                    Tool::Rect => self.canvas.draw_rect(start, end, color, shape_style),
-                    Tool::Ellipse => self.canvas.draw_ellipse(start, end, color, shape_style),
-                    Tool::Pencil
-                    | Tool::Eraser
-                    | Tool::Fill
-                    | Tool::Eyedropper
-                    | Tool::Select
-                    | Tool::Text => {}
-                }
+                self.canvas.draw_shape(ShapeParams::single_color(
+                    kind,
+                    start,
+                    end,
+                    color,
+                    shape_style,
+                ));
                 self.texture_dirty = true;
             }
             Some(DragState::SelectMarquee {
@@ -1254,16 +1253,16 @@ impl PaintAppState {
             );
             &self.preview_buf
         } else if let Some(DragState::Shape {
-            tool,
+            kind,
             start,
             current,
             color,
         }) = self.drag
         {
-            let end = self.shape_end(tool, start, current);
+            let end = self.shape_end(kind.to_tool(), start, current);
             self.canvas.copy_rgba_with_preview(
                 &mut self.preview_buf,
-                tool,
+                kind,
                 start,
                 end,
                 color,

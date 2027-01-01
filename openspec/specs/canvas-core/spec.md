@@ -150,11 +150,29 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - WHEN `pick_color(point)` is called inside or outside bounds
 - THEN it returns `Some(color)` in bounds and `None` out of bounds
 
+### Requirement: Whole-Operation Stroke, Shape, and Placement
+`crust-core` SHALL export `DEFAULT_PRIMARY_COLOR` (`BLACK`), `DEFAULT_SECONDARY_COLOR` (`WHITE`), wire-parseable `StrokeTool`, `ShapeKind`, and `FillMode`, `font_size_for_scale`, `Canvas::stroke_polyline_reaches_canvas`, `Canvas::draw_stroke` (first stamp then segments), `Canvas::draw_shape` (`ShapeParams::resolve`; interior before outline for `Both`), and `Canvas::place_canvas` (validate, expand with fill, composite).
+
+#### Scenario: Polyline stroke stamps first point then segments
+- GIVEN a canvas, a `StrokeStyle` with any `BrushTip`, and a polyline of points
+- WHEN `stroke_polyline_reaches_canvas` and `draw_stroke` are called
+- THEN reach checks match on-canvas segments, empty slices return `false` without mutating, and non-empty slices stamp the first point then draw each consecutive segment
+
+#### Scenario: Shape fill modes resolve defaults and draw interior before outline
+- GIVEN `ShapeParams::resolve` with omitted or explicit colors and `FillMode::Outline`, `Filled`, or `Both`
+- WHEN `draw_shape` renders a `Line`, `Rect`, or `Ellipse`
+- THEN `Filled` defaults to the outline color, `Both` defaults its interior to `secondary` and draws interior before outline, and all shapes use round stroke thickness
+
+#### Scenario: Direct placement validates geometry, expands, and composites alpha
+- GIVEN a base canvas and a semi-transparent overlay canvas
+- WHEN `place_canvas(overlay, origin, expand_fill)` is called
+- THEN valid out-of-bounds origins expand the canvas using `expand_fill` before alpha-compositing, and invalid off-canvas origins return `Err` without mutating the canvas
+
 ### Requirement: Non-Mutating Shape Previews
-`Canvas` SHALL provide `preview_shape` and `copy_rgba_with_preview` to render live `Line`, `Rect`, and `Ellipse` previews without mutating the underlying canvas pixels or `dirty` state.
+`Canvas` SHALL provide `preview_shape` and `copy_rgba_with_preview` parameterized by `ShapeKind` to render live `Line`, `Rect`, and `Ellipse` previews without mutating the underlying canvas pixels or `dirty` state.
 
 #### Scenario: Shape preview leaves committed canvas untouched
-- GIVEN a clean canvas and `Tool::Line`, `Tool::Rect`, or `Tool::Ellipse`
+- GIVEN a clean canvas and `ShapeKind::Line`, `ShapeKind::Rect`, or `ShapeKind::Ellipse`
 - WHEN `preview_shape` or `copy_rgba_with_preview` is called
 - THEN the returned output shows the previewed shape while the source canvas pixels and `is_dirty()` remain unchanged
 

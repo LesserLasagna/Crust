@@ -80,66 +80,11 @@ impl ResizeMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "crate enforces rustc unreachable_pub"
 )]
-pub(crate) enum StrokeTool {
-    Pencil,
-    Eraser,
-}
-
-impl StrokeTool {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pencil => "pencil",
-            Self::Eraser => "eraser",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) enum ShapeKind {
-    Line,
-    Rect,
-    Ellipse,
-}
-
-impl ShapeKind {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Line => "line",
-            Self::Rect => "rect",
-            Self::Ellipse => "ellipse",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) enum FillMode {
-    Outline,
-    Filled,
-    Both,
-}
-
-impl FillMode {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Outline => "outline",
-            Self::Filled => "filled",
-            Self::Both => "both",
-        }
-    }
-}
+pub(crate) use crust_core::{FillMode, ShapeKind, StrokeTool};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
@@ -811,15 +756,10 @@ fn parse_draw_stroke(args: &[String]) -> Result<Command, CliUsageError> {
         idx += 1;
         match flag.as_str() {
             "--tool" => {
-                tool = match take_value(args, &mut idx, "--tool")? {
-                    "pencil" => StrokeTool::Pencil,
-                    "eraser" => StrokeTool::Eraser,
-                    other => {
-                        return Err(usage_err(format!(
-                            "--tool must be pencil or eraser, got '{other}'"
-                        )));
-                    }
-                };
+                let raw = take_value(args, &mut idx, "--tool")?;
+                tool = StrokeTool::from_wire(raw).ok_or_else(|| {
+                    usage_err(format!("--tool must be pencil or eraser, got '{raw}'"))
+                })?;
             }
             "--color" => {
                 color = Some(parse_color_hex(
@@ -875,16 +815,12 @@ fn parse_draw_shape(args: &[String]) -> Result<Command, CliUsageError> {
         idx += 1;
         match flag.as_str() {
             "--kind" => {
-                kind = Some(match take_value(args, &mut idx, "--kind")? {
-                    "line" => ShapeKind::Line,
-                    "rect" => ShapeKind::Rect,
-                    "ellipse" => ShapeKind::Ellipse,
-                    other => {
-                        return Err(usage_err(format!(
-                            "--kind must be line, rect, or ellipse, got '{other}'"
-                        )));
-                    }
-                });
+                let raw = take_value(args, &mut idx, "--kind")?;
+                kind = Some(ShapeKind::from_wire(raw).ok_or_else(|| {
+                    usage_err(format!(
+                        "--kind must be line, rect, or ellipse, got '{raw}'"
+                    ))
+                })?);
             }
             "--from" => {
                 from = Some(parse_point_str(
@@ -905,16 +841,12 @@ fn parse_draw_shape(args: &[String]) -> Result<Command, CliUsageError> {
                 )?);
             }
             "--fill-mode" => {
-                fill_mode = match take_value(args, &mut idx, "--fill-mode")? {
-                    "outline" => FillMode::Outline,
-                    "filled" => FillMode::Filled,
-                    "both" => FillMode::Both,
-                    other => {
-                        return Err(usage_err(format!(
-                            "--fill-mode must be outline, filled, or both, got '{other}'"
-                        )));
-                    }
-                };
+                let raw = take_value(args, &mut idx, "--fill-mode")?;
+                fill_mode = FillMode::from_wire(raw).ok_or_else(|| {
+                    usage_err(format!(
+                        "--fill-mode must be outline, filled, or both, got '{raw}'"
+                    ))
+                })?;
             }
             "--fill-color" => {
                 fill_color = Some(parse_color_hex(

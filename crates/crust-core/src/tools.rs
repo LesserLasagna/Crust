@@ -159,6 +159,14 @@ pub enum Tool {
     Text,
 }
 
+impl Tool {
+    /// Returns the corresponding [`crate::ops::ShapeKind`] for shape tools, or `None` otherwise.
+    #[must_use]
+    pub const fn as_shape_kind(self) -> Option<crate::ops::ShapeKind> {
+        crate::ops::ShapeKind::from_tool(self)
+    }
+}
+
 /// Brush stamp shape for freehand rasterization (`Pencil` and `Eraser`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BrushTip {
@@ -1003,64 +1011,40 @@ impl Canvas {
         self.get_pixel(point.x, point.y)
     }
 
-    /// Applies a shape preview (`Line`, `Rect`, `Ellipse`) onto `target`.
-    fn apply_preview_shape(
-        target: &mut Self,
-        tool: Tool,
-        start: Point,
-        end: Point,
-        color: Color,
-        style: StrokeStyle,
-    ) {
-        match tool {
-            Tool::Line => target.draw_line(start, end, color, style),
-            Tool::Rect => target.draw_rect(start, end, color, style),
-            Tool::Ellipse => target.draw_ellipse(start, end, color, style),
-            Tool::Pencil
-            | Tool::Eraser
-            | Tool::Fill
-            | Tool::Eyedropper
-            | Tool::Select
-            | Tool::Text => {}
-        }
-    }
-
     /// Returns a cloned canvas with a live shape preview (`Line`, `Rect`, `Ellipse`)
-    /// drawn without mutating `self` or `self.is_dirty()`. Other tools return a
-    /// plain clone of `self`.
+    /// drawn without mutating `self` or `self.is_dirty()`.
     #[must_use]
     pub fn preview_shape(
         &self,
-        tool: Tool,
+        kind: crate::ops::ShapeKind,
         start: Point,
         end: Point,
         color: Color,
         style: StrokeStyle,
     ) -> Self {
         let mut preview = self.clone();
-        Self::apply_preview_shape(&mut preview, tool, start, end, color, style);
+        preview.draw_shape(crate::ops::ShapeParams::single_color(
+            kind, start, end, color, style,
+        ));
         preview
     }
 
-    /// Writes `self.as_rgba()` into `out`, applying any live shape preview
+    /// Writes `self.as_rgba()` into `out`, applying a live shape preview
     /// (`Line`, `Rect`, `Ellipse`) without mutating `self` and reusing `out`'s buffer.
     pub fn copy_rgba_with_preview(
         &self,
         out: &mut Vec<u8>,
-        tool: Tool,
+        kind: crate::ops::ShapeKind,
         start: Point,
         end: Point,
         color: Color,
         style: StrokeStyle,
     ) {
-        if matches!(tool, Tool::Line | Tool::Rect | Tool::Ellipse) {
-            self.copy_rgba_with_scratch(out, |preview| {
-                Self::apply_preview_shape(preview, tool, start, end, color, style);
-            });
-        } else {
-            out.clear();
-            out.extend_from_slice(self.as_rgba());
-        }
+        self.copy_rgba_with_scratch(out, |preview| {
+            preview.draw_shape(crate::ops::ShapeParams::single_color(
+                kind, start, end, color, style,
+            ));
+        });
     }
 }
 

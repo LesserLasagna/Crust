@@ -1,5 +1,11 @@
 //! RGBA color representation and the classic 16-color Paint palette.
 
+/// Default primary (foreground / outline) drawing color shared across all surfaces.
+pub const DEFAULT_PRIMARY_COLOR: Color = Color::BLACK;
+
+/// Default secondary (background / eraser / expand fill) color shared across all surfaces.
+pub const DEFAULT_SECONDARY_COLOR: Color = Color::WHITE;
+
 /// An 8-bit-per-channel RGBA pixel color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Color {
