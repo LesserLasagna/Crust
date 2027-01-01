@@ -133,7 +133,7 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - THEN every painted pixel satisfies `((x ^ y) & 1) == 0`, odd-parity pixels remain unpainted (including size-1 lines such as `(0, 0) -> (3, 0)` painting only `(0, 0)` and `(2, 0)`), and an isolated odd-parity size-1 `Dither` stamp paints 0 pixels with `stroke_reaches_canvas == false`
 
 #### Scenario: Stroke reach matches dirty state exactly for all five tips
-- GIVEN a canvas and odd/even brush diameters near canvas edges and corners for every `BrushTip`
+- GIVEN a fresh, clean canvas for each comparison and odd/even brush diameters near canvas edges and corners for every `BrushTip`
 - WHEN `Canvas::stroke_reaches_canvas` is compared against `draw_brush_stamp_styled` and `draw_line`
 - THEN `stroke_reaches_canvas` equals `canvas.is_dirty()` in every case including 1 px and corner-clipped `Dither` stamps
 

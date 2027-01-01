@@ -477,7 +477,7 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 #### Scenario: Settings Privacy update notification toggle shares auto_update state
 - GIVEN an open `Settings -> Privacy & Telemetry` tab
 - WHEN the user toggles `"Notify when a new version is available"` and clicks `Save` vs `Cancel` (or another instance changed `auto_update` or `telemetry_opt_in` while the draft edited unrelated fields)
-- THEN `Save` persists `UserPreferences.auto_update` as the single source of truth shared with `Help -> Auto-Update`, `Cancel` discards the edit, unrelated saves preserve concurrent `auto_update`, `skipped_update_version`, and revoked `telemetry_opt_in`, and privacy copy clarifies that desktop checks GitHub Releases only when opted in while `wasm32` checks same-origin `/version.json` only
+- THEN `Save` persists `UserPreferences.auto_update` as the single source of truth shared with `Help -> Auto-Update`, `Cancel` discards the edit, unrelated saves preserve concurrent `auto_update`, `skipped_update_version`, and revoked `telemetry_opt_in`, and privacy copy clarifies that desktop checks GitHub Releases only when opted in or on explicit `Check for Updates...` while `wasm32` checks same-origin `/version.json` only
 
 ### Requirement: Persistent User Preferences with Graceful Fallback
 `crust-app` SHALL serialize `UserPreferences` (canvas/brush/grid/history/timeline/effects/chrome, `interface.theme`, `interface.workspace_layout`, `accessibility` flags, `telemetry_opt_in`, and `auto_update` defaulting to `false`, plus optional sanitized `skipped_update_version`) to desktop JSON or `wasm32` `localStorage` (`crust.preferences.v1`), falling back gracefully on missing, unreadable, or corrupt data and honoring `CRUST_TELEMETRY` overrides.
@@ -662,7 +662,7 @@ When `DawnSignalis` is active, `crust-app` SHALL use `0px` frame and modal radii
 - THEN `DawnSignalis` uses `0px` frame/modal radii and L-reticle corner brackets on selected tool tiles, modals, and the canvas border, while all themes draw `0px` two-tone outer/inner resize handles
 
 ### Requirement: Parameterized 7x7 Chrome Glyph Kit Without Hack Fallback
-`pixel_icons.rs` SHALL expose `paint_bitmap_with` and `7×7` `ActionGlyph` bitmaps (`ZoomIn`, `ZoomOut`, `ZoomFit`, `PixelGrid`, `ChevronDown`, `ChevronUp`, `OmniBar`, `ResetColors`, `Plus`, `Minus`, `Clean`, `Modified`, and selection/transform glyphs). `chrome.rs` and `timeline.rs` SHALL paint them instead of raw Unicode chrome glyphs (`status_bar_summary()` keeps text glyphs), and `theme.rs` SHALL drop the `"Hack"` fallback.
+`pixel_icons.rs` SHALL expose `paint_bitmap_with` and `7×7` `ActionGlyph` bitmaps (`ZoomIn`, `ZoomOut`, `ZoomFit`, `PixelGrid`, `ChevronDown`, `ChevronUp`, `OmniBar`, `ResetColors`, `Plus`, `Minus`, `Clean`, `Modified`, selection/transform). `chrome.rs`/`timeline.rs` SHALL paint them instead of raw Unicode chrome glyphs; the status badge exposes AccessKit `"modified"`/`"clean"` in every theme (`status_bar_summary()` keeps text glyphs); `theme.rs` drops `"Hack"`.
 
 #### Scenario: Chrome glyphs render as distinct 7x7 bitmaps without Hack fallback
 - GIVEN `PaintApp` applying `theme::apply_theme` and rendering top, bottom, and timeline chrome
@@ -701,7 +701,7 @@ When `DawnSignalis` is active, `crust-app` SHALL use `0px` frame and modal radii
 #### Scenario: Contextual options swap dynamically across all 9 tools
 - GIVEN `PaintApp` rendered in either `ContextualSidebar` or `SlimRailTopStrip` mode
 - WHEN the user switches through `Pencil`, `Eraser`, `Line`, `Rect`, `Ellipse`, `Text`, `Select`, `Fill`, and `Eyedropper`
-- THEN the options header reads `02 // <TOOL>` and exposes only the tool-appropriate stamp preview, pip gauge, pixel-dot cards, `Outline`/`Filled` toggle, `Text` size presets (accessible before and during placement), `Select` 6-action grid (`Cut`/`Crop` enabled only with a selection), or `Fill`/`Eyedropper` color telemetry
+- THEN the options header reads `02 // <TOOL>` and exposes only the tool-appropriate stamp preview, pip gauge, pixel-dot cards, brush tip cards (`Pencil`/`Eraser`), `Outline`/`Filled` toggle, `Text` size presets (accessible before and during placement), `Select` 6-action grid (`Cut`/`Crop` enabled only with a selection), or `Fill`/`Eyedropper` color telemetry
 
 #### Scenario: Pixel-dot presets, pip gauge, and stamp preview stay synchronized and DPI-safe
 - GIVEN `Tool::Pencil`, `Tool::Eraser`, or `Tool::Line` active at `1.0`, `0.5`, or `0.25` ppp
