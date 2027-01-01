@@ -249,3 +249,4 @@ Before opening a pull request, verify:
 - [docs/code-review.md](docs/code-review.md) — Automated reviewers, thread etiquette, and workflow trust checks
 - [docs/qa.md](docs/qa.md) — GUI/PNG/telemetry interactive & headless QA guide
 - [docs/runbooks/operations.md](docs/runbooks/operations.md) — Project `#4` automation settings and CI recovery runbooks
+- [SECURITY.md](SECURITY.md) — Vulnerability reporting policy and security scope
