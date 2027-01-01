@@ -204,6 +204,13 @@ class FakeForge:
         return self.rules
 
 
+def _proj_item(item_id: str, status: str, typ: str, number: int, *, repo: str = "LesserLasagna/Crust", state: str = "OPEN", draft: bool = False, cross: bool = False) -> dict[str, object]:
+    content: dict[str, object] = {"__typename": typ, "number": number, "state": state, "repository": {"nameWithOwner": repo}}
+    if typ == "PullRequest":
+        content.update({"isDraft": draft, "isCrossRepository": cross})
+    return {"id": item_id, "fieldValueByName": {"name": status}, "content": content}
+
+
 class InReviewProjectTests(unittest.TestCase):
     def test_fetch_project_snapshot_fails_closed_on_truncation(self):
         forge_next = FakeForge(project_snapshots=[_project_payload([], has_next=True)])
@@ -215,40 +222,11 @@ class InReviewProjectTests(unittest.TestCase):
 
     def test_discover_in_review_prs_includes_direct_prs_and_closing_issues(self):
         nodes = [
-            {
-                "id": "item_pr",
-                "fieldValueByName": {"name": "In Review"},
-                "content": {"__typename": "PullRequest", "number": 42, "state": "OPEN", "isDraft": False,
-                            "isCrossRepository": False,
-                            "repository": {"nameWithOwner": "LesserLasagna/Crust"}},
-            },
-            {
-                "id": "item_fork",
-                "fieldValueByName": {"name": "In Review"},
-                "content": {"__typename": "PullRequest", "number": 88, "state": "OPEN", "isDraft": False,
-                            "isCrossRepository": True,
-                            "repository": {"nameWithOwner": "LesserLasagna/Crust"}},
-            },
-            {
-                "id": "item_issue",
-                "fieldValueByName": {"name": "In Review"},
-                "content": {"__typename": "Issue", "number": 10, "state": "OPEN",
-                            "repository": {"nameWithOwner": "LesserLasagna/Crust"}},
-            },
-            {
-                "id": "item_draft",
-                "fieldValueByName": {"name": "In Review"},
-                "content": {"__typename": "PullRequest", "number": 99, "state": "OPEN", "isDraft": True,
-                            "isCrossRepository": False,
-                            "repository": {"nameWithOwner": "LesserLasagna/Crust"}},
-            },
-            {
-                "id": "item_other_repo",
-                "fieldValueByName": {"name": "In Review"},
-                "content": {"__typename": "PullRequest", "number": 77, "state": "OPEN", "isDraft": False,
-                            "isCrossRepository": False,
-                            "repository": {"nameWithOwner": "Other/Repo"}},
-            },
+            _proj_item("item_pr", "In Review", "PullRequest", 42),
+            _proj_item("item_fork", "In Review", "PullRequest", 88, cross=True),
+            _proj_item("item_issue", "In Review", "Issue", 10),
+            _proj_item("item_draft", "In Review", "PullRequest", 99, draft=True),
+            _proj_item("item_other", "In Review", "PullRequest", 77, repo="Other/Repo"),
         ]
         open_prs = [
             {"number": 55, "isDraft": False, "isCrossRepository": False, "closingIssuesReferences": [{"number": 10}]},
@@ -258,28 +236,11 @@ class InReviewProjectTests(unittest.TestCase):
         self.assertEqual(discover_in_review_prs(forge, "LesserLasagna/Crust", "LesserLasagna", 4), [42, 55])
 
     def test_sync_project_done_updates_pr_and_closing_issue_with_readback(self):
-        before = [
-            {"id": "item_pr", "fieldValueByName": {"name": "In Review"},
-             "content": {"__typename": "PullRequest", "number": 42,
-                         "repository": {"nameWithOwner": "LesserLasagna/Crust"}}},
-            {"id": "item_issue", "fieldValueByName": {"name": "In Review"},
-             "content": {"__typename": "Issue", "number": 10,
-                         "repository": {"nameWithOwner": "LesserLasagna/Crust"}}},
-        ]
-        after = [
-            {"id": "item_pr", "fieldValueByName": {"name": "Done"},
-             "content": {"__typename": "PullRequest", "number": 42,
-                         "repository": {"nameWithOwner": "LesserLasagna/Crust"}}},
-            {"id": "item_issue", "fieldValueByName": {"name": "Done"},
-             "content": {"__typename": "Issue", "number": 10,
-                         "repository": {"nameWithOwner": "LesserLasagna/Crust"}}},
-        ]
+        before = [_proj_item("item_pr", "In Review", "PullRequest", 42), _proj_item("item_issue", "In Review", "Issue", 10)]
+        after = [_proj_item("item_pr", "Done", "PullRequest", 42), _proj_item("item_issue", "Done", "Issue", 10)]
         forge = FakeForge(project_snapshots=[_project_payload(before), _project_payload(after)])
-        synced = sync_project_done(forge, "LesserLasagna/Crust", "LesserLasagna", 4, 42, [10])
-        self.assertEqual(synced, ["PR #42", "Issue #10"])
+        self.assertEqual(sync_project_done(forge, "LesserLasagna/Crust", "LesserLasagna", 4, 42, [10]), ["PR #42", "Issue #10"])
         self.assertEqual(len(forge.mutations), 2)
-
-        # Readback mismatch fails closed
         forge_bad = FakeForge(project_snapshots=[_project_payload(before), _project_payload(before)])
         with self.assertRaisesRegex(ValueError, "readback failed"):
             sync_project_done(forge_bad, "LesserLasagna/Crust", "LesserLasagna", 4, 42, [10])
@@ -418,22 +379,8 @@ class InReviewProcessorTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
     def test_merges_clean_pr_syncs_done_and_cleans_up(self):
-        before = [
-            {"id": "item_pr", "fieldValueByName": {"name": "In Review"},
-             "content": {"__typename": "PullRequest", "number": 42,
-                         "repository": {"nameWithOwner": "LesserLasagna/Crust"}}},
-            {"id": "item_issue", "fieldValueByName": {"name": "In Review"},
-             "content": {"__typename": "Issue", "number": 10,
-                         "repository": {"nameWithOwner": "LesserLasagna/Crust"}}},
-        ]
-        after = [
-            {"id": "item_pr", "fieldValueByName": {"name": "Done"},
-             "content": {"__typename": "PullRequest", "number": 42,
-                         "repository": {"nameWithOwner": "LesserLasagna/Crust"}}},
-            {"id": "item_issue", "fieldValueByName": {"name": "Done"},
-             "content": {"__typename": "Issue", "number": 10,
-                         "repository": {"nameWithOwner": "LesserLasagna/Crust"}}},
-        ]
+        before = [_proj_item("item_pr", "In Review", "PullRequest", 42), _proj_item("item_issue", "In Review", "Issue", 10)]
+        after = [_proj_item("item_pr", "Done", "PullRequest", 42), _proj_item("item_issue", "Done", "Issue", 10)]
         forge = FakeForge(
             pr_views=[_pr_view(), _pr_view()],
             comments=[[_lean(), _fallback_clean()]],
@@ -444,6 +391,7 @@ class InReviewProcessorTests(unittest.TestCase):
             wt_root = Path(tmp)
             owned = wt_root / "wt-42"
             owned.mkdir()
+            (owned / ".crust-in-review-pr").write_text("42\n", encoding="utf-8")
             foreign = wt_root / "wt-43"
             foreign.mkdir()
             with mock.patch.object(in_review_mod, "completed_review_details", side_effect=ReviewEvidenceMissing("missing")):
@@ -490,17 +438,20 @@ class InReviewProcessorTests(unittest.TestCase):
         self.assertEqual(res_c["action"], "toctou_drift")
         self.assertEqual(calls_c, [])
 
+        # Late Droid findings with clean Claude fallback still abort merge
+        forge_late = FakeForge(pr_views=[_pr_view(), _pr_view()], comments=[[_lean(), _fallback_clean()]])
+        calls_l: list[list[str]] = []
+        with mock.patch.object(
+            in_review_mod,
+            "completed_review_details",
+            side_effect=[ReviewEvidencePending("p"), (1, {}, False)],
+        ):
+            self.assertEqual(self._make_processor(forge_late, calls_l).process_pr(42)["action"], "toctou_drift")
+        self.assertEqual(calls_l, [])
+
     def test_post_merge_sync_error_reports_merged_and_is_retryable(self):
-        before = [
-            {"id": "item_pr", "fieldValueByName": {"name": "In Review"},
-             "content": {"__typename": "PullRequest", "number": 42,
-                         "repository": {"nameWithOwner": "LesserLasagna/Crust"}}},
-        ]
-        after = [
-            {"id": "item_pr", "fieldValueByName": {"name": "Done"},
-             "content": {"__typename": "PullRequest", "number": 42,
-                         "repository": {"nameWithOwner": "LesserLasagna/Crust"}}},
-        ]
+        before = [_proj_item("item_pr", "In Review", "PullRequest", 42)]
+        after = [_proj_item("item_pr", "Done", "PullRequest", 42)]
         forge = FakeForge(
             pr_views=[_pr_view(), _pr_view()],
             comments=[[_lean(), _fallback_clean()]],
@@ -584,21 +535,17 @@ class InReviewProcessorTests(unittest.TestCase):
         with mock.patch.object(in_review_mod, "completed_review_details", return_value=(1, {}, True)):
             self.assertEqual(proc3.process_pr(42)["action"], "revision_budget_exhausted")
 
-        # Untrusted revision markers do not exhaust budget
-        untrusted_prior = [
-            _trusted(f"<!-- crust-in-review-revision:v1 head={HEAD_A} -->\nFake {i}", assoc="NONE")
-            for i in range(5)
-        ]
-        forge4 = FakeForge(comments=[untrusted_prior + [_lean(status="findings", extra="- Fix null handling")]])
-        proc4 = InReviewProcessor(
-            "LesserLasagna/Crust",
-            forge=forge4,
-            run_fn=rev_run,
-            revision_cmd="fake-reviser --apply",
-            max_revisions=2,
-        )
+        # Untrusted markers do not exhaust budget; trusted same-head marker yields revision_pending
+        untrusted = [_trusted(f"<!-- crust-in-review-revision:v1 head={HEAD_A} -->", assoc="NONE") for _ in range(3)]
+        forge4 = FakeForge(comments=[untrusted + [_lean(status="findings", extra="- Fix null handling")]])
         with mock.patch.object(in_review_mod, "completed_review_details", return_value=(1, {}, True)):
-            self.assertEqual(proc4.process_pr(42)["action"], "revision_dispatched")
+            p4 = InReviewProcessor("LesserLasagna/Crust", forge=forge4, run_fn=rev_run, revision_cmd="r", max_revisions=2)
+            self.assertEqual(p4.process_pr(42)["action"], "revision_dispatched")
+        same_head = [_trusted(f"<!-- crust-in-review-revision:v1 head={HEAD_A} -->")]
+        forge5 = FakeForge(comments=[same_head + [_lean(status="findings", extra="- Fix null handling")]])
+        with mock.patch.object(in_review_mod, "completed_review_details", return_value=(1, {}, True)):
+            p5 = InReviewProcessor("LesserLasagna/Crust", forge=forge5, run_fn=rev_run, revision_cmd="r", max_revisions=2)
+            self.assertEqual(p5.process_pr(42)["action"], "revision_pending")
 
     def test_blocking_fallback_and_ci_rollup_gate_merge(self):
         ok, detail = evaluate_ci_rollup(
@@ -612,6 +559,11 @@ class InReviewProcessorTests(unittest.TestCase):
             ["gate"],
         )
         self.assertTrue(ok_status)
+        self.assertFalse(evaluate_ci_rollup([], [])[0])
+        self.assertFalse(evaluate_ci_rollup([
+            {"__typename": "CheckRun", "name": "gate", "status": "COMPLETED", "conclusion": "FAILURE"},
+            {"__typename": "CheckRun", "name": "gate", "status": "COMPLETED", "conclusion": "SUCCESS"},
+        ], ["gate"])[0])
 
         forge = FakeForge(comments=[[_lean(), _fallback_findings()]])
         calls: list[list[str]] = []
@@ -628,10 +580,14 @@ class InReviewProcessorTests(unittest.TestCase):
             link.symlink_to(outside)
             owned = root / "wt-42"
             owned.mkdir()
+            (owned / ".crust-in-review-pr").write_text("42\n", encoding="utf-8")
+            unmarked = root / "pr-42"
+            unmarked.mkdir()
             foreign = root / "other-project"
             foreign.mkdir()
             removed, warnings = cleanup_owned_worktrees(root, pr_number=42)
             self.assertEqual(removed, [str(owned)])
+            self.assertTrue(unmarked.exists())
             self.assertTrue(foreign.exists())
             self.assertTrue(outside.exists())
             self.assertTrue(any("symlink" in w for w in warnings))

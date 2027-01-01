@@ -145,6 +145,12 @@ def _parse_rollup_status(rollup: object) -> tuple[dict[str, str], list[str], lis
     if not isinstance(rollup, list):
         raise ValueError("statusCheckRollup readback is malformed")
     states: dict[str, str] = {}
+    def _record_state(name: str, new_state: str) -> None:
+        rank = {"SUCCESS": 0, "PENDING": 1, "FAILURE": 2}
+        prev = states.get(name)
+        if prev is None or rank[new_state] > rank[prev]:
+            states[name] = new_state
+
     for item in rollup:
         if not isinstance(item, dict):
             continue
@@ -155,11 +161,11 @@ def _parse_rollup_status(rollup: object) -> tuple[dict[str, str], list[str], lis
             if not name:
                 continue
             if raw_state == "SUCCESS":
-                states[name] = "SUCCESS"
+                _record_state(name, "SUCCESS")
             elif raw_state in ("PENDING", "EXPECTED", ""):
-                states[name] = "PENDING"
+                _record_state(name, "PENDING")
             else:
-                states[name] = "FAILURE"
+                _record_state(name, "FAILURE")
         else:
             name = str(item.get("name") or "").strip()
             status = str(item.get("status") or "").upper()
@@ -167,11 +173,11 @@ def _parse_rollup_status(rollup: object) -> tuple[dict[str, str], list[str], lis
             if not name:
                 continue
             if status != "COMPLETED":
-                states[name] = "PENDING"
+                _record_state(name, "PENDING")
             elif conclusion in ("SUCCESS", "NEUTRAL", "SKIPPED"):
-                states[name] = "SUCCESS"
+                _record_state(name, "SUCCESS")
             else:
-                states[name] = "FAILURE"
+                _record_state(name, "FAILURE")
     failing = sorted(name for name, st in states.items() if st == "FAILURE")
     pending = sorted(name for name, st in states.items() if st == "PENDING")
     return states, failing, pending
@@ -186,6 +192,8 @@ def evaluate_ci_rollup(rollup: object, required_names: list[str]) -> tuple[bool,
     missing = [name for name in required_names if states.get(name) != "SUCCESS"]
     if missing:
         return False, f"missing required checks: {', '.join(missing)}"
+    if not required_names and not states:
+        return False, "no CI checks reported"
     return True, "green"
 
 
@@ -214,17 +222,21 @@ def has_unaddressed_fallback_findings(comments: list[dict[str, object]], head_sh
     return is_unaddressed(latest_fallback[0], latest_addressed_idx)
 
 
-def _count_revision_dispatches(comments: list[dict[str, object]]) -> int:
-    """Count trusted revision dispatch markers on the PR across all heads so pushing never resets budget."""
-    count = 0
+def _revision_dispatch_state(comments: list[dict[str, object]], head_sha: str) -> tuple[int, bool]:
+    """Return (total_trusted_dispatches, already_dispatched_for_head)."""
+    total = 0
+    for_head = False
     for comment in comments:
         if not is_trusted_marker_author(comment):
             continue
         body = str(comment.get("body") or "").lstrip()
         first = body.splitlines()[0].strip() if body else ""
-        if REVISION_MARKER_RE.fullmatch(first):
-            count += 1
-    return count
+        match = REVISION_MARKER_RE.fullmatch(first)
+        if match:
+            total += 1
+            if match.group(1) == head_sha:
+                for_head = True
+    return total, for_head
 
 
 def fetch_project_snapshot(
@@ -459,17 +471,18 @@ def cleanup_owned_worktrees(
         if not _is_owned_pr_dir(child, pr_number):
             continue
         try:
+            has_marker = (child / ".crust-in-review-pr").is_file() and not (child / ".crust-in-review-pr").is_symlink()
             if (child / ".git").exists() and repo_root is not None:
                 code, out = runner(["git", "-C", str(repo_root), "worktree", "remove", str(child)], timeout=30)
                 if code != 0:
                     warnings.append(f"failed to remove git worktree {child}: {out.strip()}")
                     continue
                 removed.append(str(child))
-            elif (child / ".crust-in-review-pr").is_file() or not (child / ".git").exists():
+            elif has_marker:
                 shutil.rmtree(child)
                 removed.append(str(child))
             else:
-                warnings.append(f"skipped git worktree without repo_root: {child}")
+                warnings.append(f"skipped unmarked worktree dir: {child}")
         except OSError as exc:
             warnings.append(f"failed to remove {child}: {exc}")
     return removed, warnings
@@ -798,7 +811,10 @@ class InReviewProcessor:
             result["changes_requested"] = changes_requested
             result["findings_count"] = len(actionable)
             if self.revision_cmd and actionable and pr.get("isCrossRepository") is not True:
-                dispatched = _count_revision_dispatches(comments)
+                dispatched, dispatched_head = _revision_dispatch_state(comments, head_sha)
+                if dispatched_head:
+                    result["action"] = "revision_pending"
+                    return result
                 if dispatched >= self.max_revisions:
                     result["action"] = "revision_budget_exhausted"
                     return result
@@ -844,11 +860,13 @@ class InReviewProcessor:
             live_pr.get("statusCheckRollup"), required_names
         )
         live_droid_clean = False
+        live_droid_findings = False
         try:
             _lr_id, _lr_state, lr_resolved = completed_review_details(
                 self.forge, live_comments, head_sha, pr_number, "main", base_sha, require_resolved=False
             )
             live_droid_clean = bool(lr_resolved)
+            live_droid_findings = not lr_resolved
         except (ReviewEvidencePending, ReviewEvidenceMissing):
             live_droid_clean = False
         live_fallback_clean = has_clean_claude_fallback_review(live_comments, head_sha)
@@ -863,6 +881,7 @@ class InReviewProcessor:
             or str(live_pr.get("mergeable") or "").upper() != "MERGEABLE"
             or str(live_pr.get("mergeStateStatus") or "").upper() not in ("CLEAN", "HAS_HOOKS")
             or not live_ci_green
+            or live_droid_findings
             or (not live_droid_clean and not live_fallback_clean)
             or live_data.get("reviewDecision") == "CHANGES_REQUESTED"
             or live_unresolved

@@ -196,7 +196,7 @@ Behavioral work items SHALL follow the 7-step order by default: Spec-first, Core
 `scripts/process-in-review` (`feature-pipeline process-in-review`, `just process-in-review`) SHALL discover open same-repo `In Review` PRs on Project `#4` (failing closed on truncation), verify maintainer access, run Opus `/lean-review` (optional unless `--require-lean-review`), defer `crust-factory-delivery:v1` PRs, re-check CI/review/comments/TOCTOU before `--match-head-commit` squash-merge, sync Project `#4` `Done` with readback, and prune PR-owned worktrees and orphaned Docker volumes.
 
 #### Scenario: Clean In Review PR is merged, synced to Done, and cleaned up
-- GIVEN an open non-draft PR targeting `main` in Project `#4` `In Review` without a `crust-factory-delivery:v1` marker, with green required CI, completed Droid or Claude fallback review, `check-pr-comments --require-lean-review` passing, zero unresolved threads, and clean mergeability
+- GIVEN an open non-draft PR targeting `main` in Project `#4` `In Review` without a `crust-factory-delivery:v1` marker, with green required CI, completed Droid or Claude fallback review, `check-pr-comments` passing (plus `--require-lean-review` when set), zero unresolved threads, and clean mergeability
 - WHEN `scripts/process-in-review --all` runs under a maintainer actor
 - THEN it re-checks live PR state, runs `gh pr merge --squash --delete-branch --match-head-commit <head>`, updates Project `#4` `Status = Done` on both the PR and linked closing issue(s) with readback verification, and prunes owned temp worktrees and unused local per-run Docker cache volumes
 
