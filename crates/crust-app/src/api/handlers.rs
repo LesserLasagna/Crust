@@ -14,41 +14,27 @@ use crate::updates::{AppMetadata, UpdateCheckState, running_version};
 /// Embedded `OpenAPI` 3.1 specification served on `GET /openapi.yaml`.
 pub(super) const OPENAPI_YAML: &str = include_str!("../../../../openapi/crust-api.yaml");
 
-/// Complete list of `(METHOD, PATH)` pairs specified by `openapi/crust-api.yaml`.
-#[cfg(test)]
-pub(super) const OPENAPI_ROUTES: &[(&str, &str)] = &[
-    ("GET", "/openapi.yaml"),
-    ("GET", "/v1/health"),
-    ("GET", "/v1/meta"),
-    ("GET", "/v1/updates/check"),
-    ("GET", "/v1/state"),
-    ("GET", "/v1/canvas/png"),
-    ("POST", "/v1/canvas/new"),
-    ("POST", "/v1/canvas/open"),
-    ("POST", "/v1/canvas/place"),
-    ("POST", "/v1/canvas/save"),
-    ("POST", "/v1/canvas/resize"),
-    ("POST", "/v1/canvas/clear"),
-    ("POST", "/v1/draw/stroke"),
-    ("POST", "/v1/draw/shape"),
-    ("POST", "/v1/draw/fill"),
-    ("POST", "/v1/draw/text"),
-    ("POST", "/v1/draw/eyedropper"),
-    ("POST", "/v1/selection/set"),
-    ("POST", "/v1/selection/move"),
-    ("POST", "/v1/selection/commit"),
-    ("POST", "/v1/selection/cancel"),
-    ("POST", "/v1/selection/cut"),
-    ("POST", "/v1/selection/copy"),
-    ("POST", "/v1/selection/paste"),
-    ("POST", "/v1/selection/resize"),
-    ("POST", "/v1/selection/delete"),
-    ("POST", "/v1/selection/crop"),
-    ("POST", "/v1/transform"),
-    ("POST", "/v1/history/undo"),
-    ("POST", "/v1/history/redo"),
-    ("POST", "/v1/view/zoom"),
-];
+/// Dispatch target resolved for an incoming HTTP request.
+#[derive(Debug)]
+pub(super) enum RouteDispatch {
+    OpenApiYaml,
+    UpdatesCheck,
+    Bridge(ApiCommand),
+}
+
+/// Resolves every `OpenAPI` route through a single dispatcher used by both the HTTP server
+/// and the contract parity test suite.
+pub(super) fn resolve_route(
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<RouteDispatch, ApiError> {
+    match (method, path) {
+        ("GET", "/openapi.yaml") => Ok(RouteDispatch::OpenApiYaml),
+        ("GET", "/v1/updates/check") => Ok(RouteDispatch::UpdatesCheck),
+        _ => parse_route(method, path, body).map(RouteDispatch::Bridge),
+    }
+}
 
 pub(super) fn parse_route(method: &str, path: &str, body: &[u8]) -> Result<ApiCommand, ApiError> {
     match (method, path) {
@@ -162,25 +148,7 @@ const fn tool_name(tool: Tool) -> &'static str {
 }
 
 pub(super) fn state_to_json(state: &PaintAppState) -> Value {
-    let selection = state.selection.as_ref().map(|active| {
-        let (x, y, width, height) = active.floating.as_ref().map_or_else(
-            || {
-                (
-                    i64::from(active.bounds.x),
-                    i64::from(active.bounds.y),
-                    active.bounds.width,
-                    active.bounds.height,
-                )
-            },
-            |floating| {
-                (
-                    i64::from(floating.offset.x),
-                    i64::from(floating.offset.y),
-                    floating.patch.width(),
-                    floating.patch.height(),
-                )
-            },
-        );
+    let selection = state.active_selection_rect().map(|(x, y, width, height)| {
         json!({
             "x": x,
             "y": y,

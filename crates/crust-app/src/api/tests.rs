@@ -1,6 +1,5 @@
 //! Unit, integration, and `OpenAPI` contract parity tests for `crust-api`.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -14,7 +13,7 @@ use crust_core::Canvas;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::handlers::{OPENAPI_ROUTES, OPENAPI_YAML, execute_command, parse_route};
+use super::handlers::{execute_command, parse_route};
 use super::{ApiConfig, ApiServerHandle};
 use crate::app::PaintApp;
 use crate::state::PaintAppState;
@@ -25,7 +24,7 @@ struct RawHttpResponse {
     body: Vec<u8>,
 }
 
-fn temp_dir(label: &str) -> PathBuf {
+pub(super) fn temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("crust-api-test-{label}-{}", Uuid::new_v4()));
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -619,49 +618,6 @@ fn paint_app_live_render_ui_integrates_api_requests() {
     drop(app);
     assert!(!session_path.exists());
     let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn openapi_spec_contract_parity_covers_all_routes() {
-    let mut in_paths = false;
-    let mut current_path: Option<String> = None;
-    let mut spec_routes = BTreeSet::new();
-
-    for line in OPENAPI_YAML.lines() {
-        if line == "paths:" {
-            in_paths = true;
-            continue;
-        }
-        if in_paths && !line.is_empty() && !line.starts_with(' ') {
-            break;
-        }
-        if !in_paths {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("  /")
-            && let Some(path) = rest.strip_suffix(':')
-        {
-            current_path = Some(format!("/{path}"));
-            continue;
-        }
-        if let Some(ref path) = current_path
-            && let Some(rest) = line.strip_prefix("    ")
-            && !rest.starts_with(' ')
-            && let Some(method) = rest.strip_suffix(':')
-        {
-            spec_routes.insert((method.to_ascii_uppercase(), path.clone()));
-        }
-    }
-
-    let impl_routes: BTreeSet<(String, String)> = OPENAPI_ROUTES
-        .iter()
-        .map(|(m, p)| ((*m).to_owned(), (*p).to_owned()))
-        .collect();
-
-    assert_eq!(
-        spec_routes, impl_routes,
-        "OPENAPI_ROUTES must stay 1:1 with openapi/crust-api.yaml"
-    );
 }
 
 #[test]

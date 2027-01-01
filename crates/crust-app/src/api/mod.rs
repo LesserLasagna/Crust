@@ -1,9 +1,13 @@
 //! Embedded loopback `OpenAPI` 3.1 HTTP/JSON server (`crust-api`) for desktop `crust-app`.
 
 #[cfg(test)]
+mod contract_tests;
+#[cfg(test)]
 mod delegation_tests;
 mod handlers;
 mod http;
+#[cfg(test)]
+mod openapi_validator;
 mod schema;
 #[cfg(test)]
 mod tests;
@@ -22,7 +26,9 @@ use uuid::Uuid;
 
 use crate::state::PaintAppState;
 use crate::updates;
-use handlers::{OPENAPI_YAML, execute_command, parse_route, update_check_to_response};
+use handlers::{
+    OPENAPI_YAML, RouteDispatch, execute_command, resolve_route, update_check_to_response,
+};
 use http::{ApiError, HttpResponse, is_authorized, read_request, write_response};
 use schema::ApiCommand;
 
@@ -280,35 +286,25 @@ fn dispatch_request(
     req: &http::HttpRequest,
     ctx: &ServerContext,
 ) -> HttpResponse {
-    if path == "/openapi.yaml" {
-        return if method == "GET" {
-            HttpResponse::ok_yaml(OPENAPI_YAML.as_bytes())
-        } else {
-            ApiError::method_not_allowed("GET").into_response()
-        };
-    }
-
     if path.starts_with("/v1/") && !is_authorized(req.authorization.as_deref(), &ctx.token) {
         return ApiError::unauthorized("Missing or invalid Bearer token").into_response();
     }
 
-    if path == "/v1/updates/check" {
-        if ctx.shutdown.load(Ordering::Acquire) {
-            return ApiError::service_unavailable(
-                "bridge_closed",
-                "Crust UI bridge is shutting down",
-            )
-            .into_response();
+    let command = match resolve_route(method, path, &req.body) {
+        Ok(RouteDispatch::OpenApiYaml) => {
+            return HttpResponse::ok_yaml(OPENAPI_YAML.as_bytes());
         }
-        return if method == "GET" {
-            update_check_to_response(updates::check_for_updates_blocking())
-        } else {
-            ApiError::method_not_allowed("GET").into_response()
-        };
-    }
-
-    let command = match parse_route(method, path, &req.body) {
-        Ok(cmd) => cmd,
+        Ok(RouteDispatch::UpdatesCheck) => {
+            if ctx.shutdown.load(Ordering::Acquire) {
+                return ApiError::service_unavailable(
+                    "bridge_closed",
+                    "Crust UI bridge is shutting down",
+                )
+                .into_response();
+            }
+            return update_check_to_response(updates::check_for_updates_blocking());
+        }
+        Ok(RouteDispatch::Bridge(cmd)) => cmd,
         Err(err) => return err.into_response(),
     };
 
