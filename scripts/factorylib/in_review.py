@@ -15,6 +15,7 @@ from typing import Callable
 
 from .forge import (
     Forge,
+    ReviewEvidenceFailed,
     ReviewEvidenceMissing,
     ReviewEvidencePending,
     completed_claude_fallback_review,
@@ -111,10 +112,11 @@ def _closing_issue_numbers(pr: dict[str, object], repository: str) -> list[int]:
     return [int(r["number"]) for r in refs if _ref_matches_repo(r, repository)]
 
 
-def _extract_required_check_names(rules: object) -> list[str]:
+def _extract_required_checks(rules: object) -> list[dict[str, object]]:
     if not isinstance(rules, list):
         raise ValueError("branch rules readback is malformed")
-    names: list[str] = []
+    reqs: list[dict[str, object]] = []
+    seen: set[tuple[str, int | None]] = set()
     for rule in rules:
         if not isinstance(rule, dict):
             raise ValueError("branch rule entry is malformed")
@@ -127,9 +129,36 @@ def _extract_required_check_names(rules: object) -> list[str]:
             if not isinstance(entry, dict) or not isinstance(entry.get("context"), str):
                 raise ValueError("required_status_checks entry is malformed")
             ctx = entry["context"].strip()
-            if ctx and ctx not in names:
-                names.append(ctx)
-    return names
+            integ = entry.get("integration_id")
+            if integ is not None and (not isinstance(integ, int) or isinstance(integ, bool)):
+                raise ValueError("required_status_checks integration_id is malformed")
+            key = (ctx, integ)
+            if ctx and key not in seen:
+                seen.add(key)
+                reqs.append({"context": ctx, "integration_id": integ})
+    return reqs
+
+
+def _item_integration_id(item: dict[str, object]) -> int | None:
+    integ = item.get("integration_id")
+    if isinstance(integ, int) and not isinstance(integ, bool):
+        return integ
+    app = item.get("app")
+    if isinstance(app, dict):
+        app_id = app.get("id")
+        if isinstance(app_id, int) and not isinstance(app_id, bool):
+            return app_id
+    return None
+
+
+def _rollup_item_state(item: dict[str, object]) -> tuple[str, str]:
+    if item.get("__typename") == "StatusContext" or ("context" in item and "state" in item):
+        name, raw = str(item.get("context") or "").strip(), str(item.get("state") or "").upper()
+        st = "SUCCESS" if raw == "SUCCESS" else ("PENDING" if raw in ("PENDING", "EXPECTED", "") else "FAILURE")
+    else:
+        name, status, conc = str(item.get("name") or "").strip(), str(item.get("status") or "").upper(), str(item.get("conclusion") or "").upper()
+        st = "PENDING" if status != "COMPLETED" else ("SUCCESS" if conc in ("SUCCESS", "NEUTRAL", "SKIPPED") else "FAILURE")
+    return name, st
 
 
 def _parse_rollup_status(rollup: object) -> tuple[dict[str, str], list[str], list[str]]:
@@ -142,27 +171,74 @@ def _parse_rollup_status(rollup: object) -> tuple[dict[str, str], list[str], lis
     for item in rollup:
         if not isinstance(item, dict):
             continue
-        if item.get("__typename") == "StatusContext" or ("context" in item and "state" in item):
-            name, raw = str(item.get("context") or "").strip(), str(item.get("state") or "").upper()
-            st = "SUCCESS" if raw == "SUCCESS" else ("PENDING" if raw in ("PENDING", "EXPECTED", "") else "FAILURE")
-        else:
-            name, status, conc = str(item.get("name") or "").strip(), str(item.get("status") or "").upper(), str(item.get("conclusion") or "").upper()
-            st = "PENDING" if status != "COMPLETED" else ("SUCCESS" if conc in ("SUCCESS", "NEUTRAL", "SKIPPED") else "FAILURE")
+        name, st = _rollup_item_state(item)
         if name and (name not in states or rank[st] > rank[states[name]]):
             states[name] = st
     return states, sorted(n for n, s in states.items() if s == "FAILURE"), sorted(n for n, s in states.items() if s == "PENDING")
 
 
-def evaluate_ci_rollup(rollup: object, required_names: list[str]) -> tuple[bool, str]:
+def _source_bound_check_ok(
+    ctx: str, integration_id: int, rollup: object, check_runs: list[dict[str, object]] | None, head_sha: str | None
+) -> bool:
+    if check_runs is not None:
+        matching = [
+            r for r in check_runs
+            if isinstance(r, dict)
+            and r.get("name") == ctx
+            and (not head_sha or r.get("head_sha") == head_sha)
+            and isinstance(r.get("app"), dict)
+            and r["app"].get("id") == integration_id
+        ]
+        if not matching:
+            return False
+        matching.sort(key=lambda r: r.get("id") if isinstance(r.get("id"), int) else 0, reverse=True)
+        latest = matching[0]
+        return latest.get("status") == "completed" and latest.get("conclusion") == "success"
+    if not isinstance(rollup, list):
+        return False
+    rank = {"SUCCESS": 0, "PENDING": 1, "FAILURE": 2}
+    worst: str | None = None
+    for item in rollup:
+        if not isinstance(item, dict) or _item_integration_id(item) != integration_id:
+            continue
+        name, st = _rollup_item_state(item)
+        if name == ctx and (worst is None or rank[st] > rank[worst]):
+            worst = st
+    return worst == "SUCCESS"
+
+
+def evaluate_ci_rollup(
+    rollup: object,
+    required_checks: list[str | dict[str, object]],
+    *,
+    check_runs: list[dict[str, object]] | None = None,
+    head_sha: str | None = None,
+) -> tuple[bool, str]:
     states, failing, pending = _parse_rollup_status(rollup)
     if failing:
         return False, f"failing checks: {', '.join(failing)}"
     if pending:
         return False, f"pending checks: {', '.join(pending)}"
-    missing = [name for name in required_names if states.get(name) != "SUCCESS"]
+    missing: list[str] = []
+    for req in required_checks:
+        if isinstance(req, str):
+            ctx, integ = req.strip(), None
+        else:
+            ctx = str(req.get("context") or "").strip()
+            raw_integ = req.get("integration_id")
+            integ = raw_integ if isinstance(raw_integ, int) and not isinstance(raw_integ, bool) else None
+        if not ctx:
+            continue
+        ok = (
+            states.get(ctx) == "SUCCESS"
+            if integ is None
+            else _source_bound_check_ok(ctx, integ, rollup, check_runs, head_sha)
+        )
+        if not ok:
+            missing.append(ctx)
     if missing:
         return False, f"missing required checks: {', '.join(missing)}"
-    if not required_names and not states:
+    if not required_checks and not states:
         return False, "no CI checks reported"
     return True, "green"
 
@@ -223,6 +299,13 @@ def fetch_project_snapshot(forge: Forge, owner: str, project_number: int) -> dic
     raise ValueError(f"project #{project_number} items readback is truncated (hasNextPage=true past {MAX_PROJECT_PAGES * 100})")
 
 
+def validate_project_done_option(snap: dict[str, object], project_number: int) -> str:
+    done_option = snap["options"].get("Done")  # type: ignore[union-attr]
+    if not isinstance(done_option, str) or not done_option:
+        raise ValueError(f"project #{project_number} has no Done status option")
+    return done_option
+
+
 def discover_in_review_prs(forge: Forge, repository: str, owner: str, project_number: int) -> list[int]:
     """Return sorted same-repo PR numbers for OPEN/MERGED PRs or issues still in 'In Review'."""
     snap = fetch_project_snapshot(forge, owner, project_number)
@@ -251,14 +334,15 @@ def discover_in_review_prs(forge: Forge, repository: str, owner: str, project_nu
         elif typ == "Issue":
             if content.get("state") == "OPEN":
                 open_issues.add(num)
-            closed_by = (content.get("closedByPullRequestsReferences") or {}).get("nodes") or []
-            for ref in closed_by:
-                if (
-                    _ref_matches_repo(ref, repository)
-                    and ref.get("state") == "MERGED"
-                    and ref.get("isCrossRepository") is False
-                ):
-                    pr_numbers.add(int(ref["number"]))
+            elif content.get("state") == "CLOSED":
+                closed_by = (content.get("closedByPullRequestsReferences") or {}).get("nodes") or []
+                for ref in closed_by:
+                    if (
+                        _ref_matches_repo(ref, repository)
+                        and ref.get("state") == "MERGED"
+                        and ref.get("isCrossRepository") is False
+                    ):
+                        pr_numbers.add(int(ref["number"]))
     if open_issues:
         open_prs = forge.read(
             "pr", "list", "--repo", repository, "--state", "open", "--limit", "100",
@@ -278,13 +362,12 @@ def discover_in_review_prs(forge: Forge, repository: str, owner: str, project_nu
 
 
 def sync_project_done(
-    forge: Forge, repository: str, owner: str, project_number: int, pr_number: int, closing_issues: list[int]
+    forge: Forge, repository: str, owner: str, project_number: int, pr_number: int, closing_issues: list[int],
+    *, require_closed_issues: bool = False,
 ) -> list[str]:
     """Set Project Status = Done on PR and linked closing issue(s), skipping items already Done."""
     snap = fetch_project_snapshot(forge, owner, project_number)
-    done_option = snap["options"].get("Done")  # type: ignore[union-attr]
-    if not isinstance(done_option, str) or not done_option:
-        raise ValueError(f"project #{project_number} has no Done status option")
+    done_option = validate_project_done_option(snap, project_number)
     repo_key = repository.casefold()
     issue_set = {num for num in closing_issues if isinstance(num, int) and num > 0}
     targets: list[tuple[str, str, str]] = []
@@ -304,6 +387,8 @@ def sync_project_done(
         if typ == "PullRequest" and num == pr_number:
             targets.append((item_id, f"PR #{num}", status_now))
         elif typ == "Issue" and num in issue_set:
+            if require_closed_issues and content.get("state") != "CLOSED":
+                continue
             targets.append((item_id, f"Issue #{num}", status_now))
     if not targets:
         return []
@@ -358,14 +443,15 @@ def cleanup_owned_worktrees(
         try:
             marker = child / ".crust-in-review-pr"
             if (child / ".git").exists():
+                resolved_child = child.resolve()
                 marker_text = marker.read_text(encoding="utf-8")
                 marker.unlink()
-                code, out = runner(["git", "-C", str(ROOT), "worktree", "remove", str(child)], timeout=30)
+                code, out = runner(["git", "-C", str(ROOT), "worktree", "remove", str(resolved_child)], timeout=30)
                 if code != 0:
                     marker.write_text(marker_text, encoding="utf-8")
                     warnings.append(f"failed to remove git worktree {child}: {out.strip()}")
                     continue
-                removed.append(str(child))
+                removed.append(str(resolved_child))
             else:
                 shutil.rmtree(child)
                 removed.append(str(child))
@@ -407,6 +493,8 @@ class InReviewProcessor:
         self.worktree_root, self.revision_cmd = worktree_root, revision_cmd
         self.forge = forge if forge is not None else Forge(self.repository)
         self.run_fn: RunFn = run_fn if run_fn is not None else _run_cmd
+        self._ancestor_cache: dict[tuple[str, str], bool] = {}
+        self._done_option_validated = False
 
     def verify_maintainer_authority(self) -> str:
         code, output = self.run_fn([self.forge.binary, "api", "user", "--jq", ".login"], timeout=30)
@@ -450,23 +538,63 @@ class InReviewProcessor:
         if code != 0:
             raise ValueError(f"failed to squash-merge PR #{pr_number} @ {head_sha[:7]}")
 
+    def _is_trusted_base_ancestor(self, candidate_base: str, current_base: str) -> bool:
+        if not SHA_RE.fullmatch(candidate_base) or not SHA_RE.fullmatch(current_base):
+            return False
+        key = (candidate_base, current_base)
+        if key in self._ancestor_cache:
+            return self._ancestor_cache[key]
+        trusted = False
+        try:
+            data = self.forge.api(f"compare/{candidate_base}...{current_base}")
+            merge_base = data.get("merge_base_commit") if isinstance(data, dict) else None
+            trusted = (
+                isinstance(data, dict)
+                and data.get("status") in ("ahead", "identical")
+                and data.get("behind_by") == 0
+                and isinstance(merge_base, dict)
+                and merge_base.get("sha") == candidate_base
+            )
+        except (ValueError, RuntimeError, KeyError, TypeError, OSError):
+            trusted = False
+        self._ancestor_cache[key] = trusted
+        return trusted
+
+    def _fetch_head_check_runs(
+        self, head_sha: str, required_checks: list[dict[str, object]]
+    ) -> list[dict[str, object]] | None:
+        if not any(isinstance(r.get("integration_id"), int) for r in required_checks):
+            return None
+        payload = self.forge.api(f"commits/{head_sha}/check-runs?per_page=100")
+        if not isinstance(payload, dict) or not isinstance(payload.get("check_runs"), list):
+            raise ValueError("head check-runs readback is malformed")
+        runs = payload["check_runs"]
+        total = payload.get("total_count")
+        if len(runs) >= 100 or (isinstance(total, int) and total > len(runs)):
+            raise ValueError("head check-runs readback exceeds its bound")
+        return runs
+
     def _evaluate_review_evidence(self, pr_number: int, head_sha: str, base_sha: str, comments: list[dict[str, object]], *, is_dependabot: bool) -> tuple[str, object, bool]:
         """Return (droid_status, droid_state, fallback_clean) using authenticated workflow provenance."""
         droid_state = None
         droid_status = "missing"
         try:
             _rid, droid_state, resolved = completed_review_details(
-                self.forge, comments, head_sha, pr_number, "main", base_sha, require_resolved=False
+                self.forge, comments, head_sha, pr_number, "main", base_sha,
+                require_resolved=False, is_trusted_ancestor=self._is_trusted_base_ancestor,
             )
             droid_status = "clean" if resolved else "findings"
         except ReviewEvidencePending:
             droid_status = "pending"
         except ReviewEvidenceMissing:
             droid_status = "missing"
+        except ReviewEvidenceFailed:
+            droid_status = "failed"
         if is_dependabot and droid_status == "missing":
             droid_status, droid_state = completed_tagged_dependabot_review(self.forge, comments, head_sha, "main")
         fallback_clean = completed_claude_fallback_review(
-            self.forge, comments, head_sha, pr_number, "main", base_sha
+            self.forge, comments, head_sha, pr_number, "main", base_sha,
+            is_trusted_ancestor=self._is_trusted_base_ancestor,
         )
         return droid_status, droid_state, fallback_clean
 
@@ -481,7 +609,8 @@ class InReviewProcessor:
             if not self.dry_run and not FACTORY_DELIVERY_MARKER_RE.search(str(pr.get("body") or "")):
                 try:
                     synced = sync_project_done(
-                        self.forge, self.repository, self.owner, self.project_number, pr_number, _closing_issue_numbers(pr, self.repository)
+                        self.forge, self.repository, self.owner, self.project_number, pr_number,
+                        _closing_issue_numbers(pr, self.repository), require_closed_issues=True,
                     )
                     if synced:
                         result["action"], result["project_synced"] = "merged_synced", synced
@@ -548,8 +677,11 @@ class InReviewProcessor:
                 comments = self.forge.fetch_issue_comments(pr_number)
                 exact_lean = latest_lean_and_addressed(comments, head_sha, base_sha)[0]
 
-        required_names = _extract_required_check_names(self.forge.main_rules())
-        ci_green, ci_detail = evaluate_ci_rollup(pr.get("statusCheckRollup"), required_names)
+        required_checks = _extract_required_checks(self.forge.main_rules())
+        head_check_runs = self._fetch_head_check_runs(head_sha, required_checks)
+        ci_green, ci_detail = evaluate_ci_rollup(
+            pr.get("statusCheckRollup"), required_checks, check_runs=head_check_runs, head_sha=head_sha
+        )
         result["ci"] = ci_detail
         droid_status, droid_state, fallback_clean = self._evaluate_review_evidence(
             pr_number, head_sha, base_sha, comments, is_dependabot=is_dependabot
@@ -559,7 +691,10 @@ class InReviewProcessor:
         if is_dependabot and ci_green and droid_status == "missing" and not fallback_clean:
             fresh_pr = self._fetch_pr_view(pr_number)
             fresh_comments = self.forge.fetch_issue_comments(pr_number)
-            fresh_ci, _ = evaluate_ci_rollup(fresh_pr.get("statusCheckRollup"), required_names)
+            fresh_runs = self._fetch_head_check_runs(head_sha, required_checks)
+            fresh_ci, _ = evaluate_ci_rollup(
+                fresh_pr.get("statusCheckRollup"), required_checks, check_runs=fresh_runs, head_sha=head_sha
+            )
             if (
                 fresh_pr.get("state") != "OPEN"
                 or fresh_pr.get("headRefOid") != head_sha
@@ -635,6 +770,8 @@ class InReviewProcessor:
         if not ci_green:
             result["action"] = "waiting_ci"
             return result
+        if droid_status == "failed" and not fallback_clean:
+            raise ValueError("current-head Droid review failed operationally without a clean Claude fallback")
         if droid_status == "pending" or (droid_status != "clean" and not fallback_clean):
             result["action"] = "waiting_review"
             return result
@@ -648,16 +785,20 @@ class InReviewProcessor:
             result["action"] = "ready_to_merge"
             return result
 
-        # Pre-merge live TOCTOU re-check across PR view, later thread readback, and comments.
+        # Pre-merge live TOCTOU re-check: verify provenance first, then re-read threads/decision last
+        # so late reviewer vetoes arriving during comment or Actions lookups still block merging.
         live_pr = self._fetch_pr_view(pr_number)
-        live_data, live_threads = fetch_pr_threads(self.forge, pr_number)
         live_comments = self.forge.fetch_issue_comments(pr_number)
-        live_unresolved = [t for t in live_threads if isinstance(t, dict) and t.get("isResolved") is not True]
-        live_ci_green, _ = evaluate_ci_rollup(live_pr.get("statusCheckRollup"), required_names)
+        live_runs = self._fetch_head_check_runs(head_sha, required_checks)
+        live_ci_green, _ = evaluate_ci_rollup(
+            live_pr.get("statusCheckRollup"), required_checks, check_runs=live_runs, head_sha=head_sha
+        )
         live_droid, _live_state, live_fallback = self._evaluate_review_evidence(
             pr_number, head_sha, base_sha, live_comments, is_dependabot=is_dependabot
         )
         live_exact_lean = latest_lean_and_addressed(live_comments, head_sha, base_sha)[0]
+        live_data, live_threads = fetch_pr_threads(self.forge, pr_number)
+        live_unresolved = [t for t in live_threads if isinstance(t, dict) and t.get("isResolved") is not True]
         if (
             live_pr.get("state") != "OPEN" or live_data.get("state") != "OPEN"
             or live_pr.get("isDraft") is not False or live_data.get("isDraft") is not False
@@ -679,6 +820,12 @@ class InReviewProcessor:
         ):
             result["action"] = "toctou_drift"
             return result
+
+        if not self._done_option_validated:
+            validate_project_done_option(
+                fetch_project_snapshot(self.forge, self.owner, self.project_number), self.project_number
+            )
+            self._done_option_validated = True
 
         self._merge_pr(pr_number, head_sha)
         result["action"] = "merged"
@@ -753,7 +900,9 @@ def main(argv: list[str]) -> int:
     try:
         if not args.dry_run:
             processor.verify_maintainer_authority()
-            fetch_project_snapshot(processor.forge, processor.owner, processor.project_number)
+            snap = fetch_project_snapshot(processor.forge, processor.owner, processor.project_number)
+            validate_project_done_option(snap, processor.project_number)
+            processor._done_option_validated = True
         if args.all:
             discovered = discover_in_review_prs(processor.forge, processor.repository, processor.owner, processor.project_number)
             pr_numbers = sorted(set(pr_numbers) | set(discovered))

@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from factorylib.forge import Forge  # noqa: E402
 from factorylib.pr_review import (  # noqa: E402
     default_repo,
-    fetch_pr_threads as shared_fetch_pr_threads,
+    fetch_pr_threads,
     is_unaddressed,
     latest_fallback_review,
     latest_lean_and_addressed,
@@ -96,10 +96,6 @@ def evaluate_pr_comments(
         "unaddressed_comments": unaddressed_comments,
         "ok": ok,
     }
-
-
-def fetch_pr_threads(forge: Forge, pr_number: int) -> tuple[dict[str, object], list[dict[str, object]]]:
-    return shared_fetch_pr_threads(forge, pr_number)
 
 
 def format_report(result: dict[str, object]) -> str:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -15,9 +16,11 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import factorylib.in_review as in_review_mod  # noqa: E402
 from factorylib.forge import (  # noqa: E402
+    ReviewEvidenceFailed,
     ReviewEvidenceMissing,
     ReviewEvidencePending,
     completed_claude_fallback_review,
+    completed_review_details,
     completed_tagged_dependabot_review,
 )
 from factorylib.in_review import (  # noqa: E402
@@ -49,14 +52,28 @@ def _lean(head: str = HEAD_A, base: str = BASE_A, status: str = "clean", extra: 
     return _trusted(f"{body}\n{extra}" if extra else body)
 
 
-def _fallback(head: str = HEAD_A, status: str = "clean") -> dict[str, object]:
+def _fallback(
+    head: str = HEAD_A,
+    status: str = "clean",
+    *,
+    created_at: str = "2027-01-01T00:05:00Z",
+    updated_at: str | None = None,
+) -> dict[str, object]:
     verdict = "CLEAN" if status == "clean" else "FINDINGS"
     blocking = "None." if status == "clean" else "- Bug found"
     body = (
         f"<!-- crust-claude-fallback:v1 head={head} status={status} -->\n"
         f"### Standards\nOK.\n### Spec\nOK.\n### Blocking Findings\n{blocking}\nVerdict: {verdict}"
     )
-    return {"author_association": "NONE", "user": {"login": "github-actions[bot]"}, "body": body}
+    comment: dict[str, object] = {
+        "author_association": "NONE",
+        "user": {"login": "github-actions[bot]"},
+        "body": body,
+        "created_at": created_at,
+    }
+    if updated_at is not None:
+        comment["updated_at"] = updated_at
+    return comment
 
 
 def _proj_item(item_id: str, status: str, typ: str, number: int, *, repo: str = REPO, state: str = "OPEN", draft: bool = False, cross: bool = False, closed_by=()) -> dict[str, object]:
@@ -199,35 +216,96 @@ class InReviewProjectTests(unittest.TestCase):
 
 class ProvenanceTests(unittest.TestCase):
     def test_fallback_review_requires_trusted_workflow_run(self):
-        comments = [_fallback()]
+        comments = [_fallback(created_at="2027-01-01T00:05:10Z")]
         runs_path = "actions/workflows/droid-review.yml/runs"
         good_run = {
             "id": 101, "run_attempt": 1, "event": "pull_request", "head_sha": HEAD_A,
-            "path": ".github/workflows/droid-review.yml", "conclusion": "success",
+            "path": ".github/workflows/droid-review.yml", "status": "completed", "conclusion": "success",
+            "run_started_at": "2027-01-01T00:04:00Z",
             "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": BASE_A}}],
         }
-        good_jobs = {"jobs": [{"status": "completed", "conclusion": "success", "steps": [{"name": "Run Claude Code Review Fallback", "status": "completed", "conclusion": "success"}]}]}
+        good_jobs = {
+            "jobs": [{
+                "status": "completed", "conclusion": "success",
+                "steps": [{
+                    "name": "Run Claude Code Review Fallback", "status": "completed", "conclusion": "success",
+                    "started_at": "2027-01-01T00:05:00Z", "completed_at": "2027-01-01T00:05:20Z",
+                }],
+            }]
+        }
         # Unauthenticated comment without matching workflow run is rejected (Droid #1)
         self.assertFalse(completed_claude_fallback_review(FakeForge(api_map={runs_path: {"workflow_runs": [], "total_count": 0}}), comments, HEAD_A, 42, "main", BASE_A))
-        # Authenticated run + succeeded fallback step passes using real envelope
-        forge = FakeForge(api_map={runs_path: {"workflow_runs": [good_run], "total_count": 1}, "actions/runs/101/attempts/1/jobs?per_page=100": good_jobs})
+        # Authenticated run + succeeded fallback step in matching window passes
+        forge = FakeForge(api_map={
+            runs_path: {"workflow_runs": [good_run], "total_count": 1},
+            "actions/runs/101": good_run,
+            "actions/runs/101/attempts/1/jobs?per_page=100": good_jobs,
+        })
         self.assertTrue(completed_claude_fallback_review(forge, comments, HEAD_A, 42, "main", BASE_A))
+        # Older clean comment cannot bind to a newer fallback run on advanced base (Droid #2)
+        newer_run = {
+            "id": 102, "run_attempt": 1, "event": "pull_request", "head_sha": HEAD_A,
+            "path": ".github/workflows/droid-review.yml", "status": "completed", "conclusion": "success",
+            "run_started_at": "2027-01-01T00:10:00Z",
+            "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": BASE_B}}],
+        }
+        newer_jobs = {
+            "jobs": [{
+                "status": "completed", "conclusion": "success",
+                "steps": [{
+                    "name": "Run Claude Code Review Fallback", "status": "completed", "conclusion": "success",
+                    "started_at": "2027-01-01T00:11:00Z", "completed_at": "2027-01-01T00:11:20Z",
+                }],
+            }]
+        }
+        forge_stale = FakeForge(api_map={
+            runs_path: {"workflow_runs": [good_run, newer_run], "total_count": 2},
+            "actions/runs/102": newer_run,
+            "actions/runs/102/attempts/1/jobs?per_page=100": newer_jobs,
+        })
+        self.assertFalse(completed_claude_fallback_review(forge_stale, comments, HEAD_A, 42, "main", BASE_B))
+        # Verified ancestor base accepts matching fallback run when main advanced (Droid #7)
+        forge_ancestor = FakeForge(api_map={
+            runs_path: {"workflow_runs": [good_run], "total_count": 1},
+            "actions/runs/101": good_run,
+            "actions/runs/101/attempts/1/jobs?per_page=100": good_jobs,
+            f"compare/{BASE_A}...{BASE_B}": {"status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": BASE_A}},
+        })
+        self.assertTrue(
+            completed_claude_fallback_review(
+                forge_ancestor, comments, HEAD_A, 42, "main", BASE_B,
+                is_trusted_ancestor=lambda a, b: a == BASE_A and b == BASE_B,
+            )
+        )
+        # Edited fallback comment fails closed
+        edited = [_fallback(created_at="2027-01-01T00:05:10Z", updated_at="2027-01-01T00:06:00Z")]
+        self.assertFalse(completed_claude_fallback_review(forge, edited, HEAD_A, 42, "main", BASE_A))
 
     def test_tagged_dependabot_review_authenticates_droid_yml_run(self):
         trig = _trusted(format_dependabot_review_comment(HEAD_A))
         trig["created_at"] = "2027-01-01T00:00:00Z"
         done = {
             "user": {"login": "github-actions[bot]"},
+            "created_at": "2026-12-31T23:00:00Z",
             "body": (
                 f"<!-- droid-review-state:v1 {{\"head\":\"{HEAD_A}\",\"findings\":[]}} -->\n"
                 f"<!-- droid-review-completed:v1 head={HEAD_A} run=202 attempt=1 -->"
             ),
         }
         runs_path = "actions/workflows/droid.yml/runs"
-        run_obj = {"id": 202, "run_attempt": 1, "path": ".github/workflows/droid.yml", "head_branch": "main", "status": "completed", "conclusion": "success", "created_at": "2027-01-01T00:01:00Z"}
+        run_obj = {"id": 202, "run_attempt": 1, "path": ".github/workflows/droid.yml", "head_branch": "main", "status": "completed", "conclusion": "success", "created_at": "2027-01-01T00:01:00Z", "run_started_at": "2027-01-01T00:01:00Z"}
         jobs_obj = {"jobs": [{"status": "completed", "conclusion": "success", "steps": [{"name": "Run Droid Exec", "status": "completed", "conclusion": "success"}]}]}
         forge = FakeForge(api_map={runs_path: {"workflow_runs": [run_obj], "total_count": 1}, "actions/runs/202/attempts/1/jobs?per_page=100": jobs_obj})
-        self.assertEqual(completed_tagged_dependabot_review(forge, [trig, done], HEAD_A, "main"), ("clean", {"head": HEAD_A, "findings": []}))
+        # Sticky comment created BEFORE trigger is still visible (Droid #1)
+        self.assertEqual(completed_tagged_dependabot_review(forge, [done, trig], HEAD_A, "main"), ("clean", {"head": HEAD_A, "findings": []}))
+        # Active marker carrying attempt=1 supersedes older completion and returns pending (Droid #3)
+        active_run = {"id": 205, "run_attempt": 1, "path": ".github/workflows/droid.yml", "head_branch": "main", "status": "in_progress", "conclusion": None, "created_at": "2027-01-01T00:05:00Z", "run_started_at": "2027-01-01T00:05:00Z"}
+        active_comment = {
+            "user": {"login": "github-actions[bot]"},
+            "body": f"<!-- droid-review-active:v1 head={HEAD_A} run=205 attempt=1 -->",
+        }
+        forge_active = FakeForge(api_map={runs_path: {"workflow_runs": [run_obj, active_run], "total_count": 2}, "actions/runs/202/attempts/1/jobs?per_page=100": jobs_obj})
+        self.assertEqual(completed_tagged_dependabot_review(forge_active, [done, trig, active_comment], HEAD_A, "main"), ("pending", None))
         # Superseded attempt returns missing (Droid #7)
         superseded = dict(run_obj, run_attempt=2)
         forge_sup = FakeForge(api_map={runs_path: {"workflow_runs": [superseded], "total_count": 1}, "actions/runs/202/attempts/1/jobs?per_page=100": jobs_obj})
@@ -301,7 +379,11 @@ class InReviewProcessorTests(unittest.TestCase):
     def test_merges_clean_pr_and_blocks_retarget_or_missing_required_lean(self):
         before = [_proj_item("item_pr", "In Review", "PullRequest", 42), _proj_item("item_issue", "In Review", "Issue", 10)]
         after = [_proj_item("item_pr", "Done", "PullRequest", 42), _proj_item("item_issue", "Done", "Issue", 10)]
-        forge = FakeForge(pr_views=[_pr_view(), _pr_view()], comments=[[_lean(), _fallback()]], project_snapshots=[_project_payload(before), _project_payload(after)])
+        forge = FakeForge(
+            pr_views=[_pr_view(), _pr_view()],
+            comments=[[_lean(), _fallback()]],
+            project_snapshots=[_project_payload(before), _project_payload(before), _project_payload(after)],
+        )
         calls: list[list[str]] = []
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(in_review_mod, "completed_review_details", return_value=(1, {}, True)), mock.patch.object(in_review_mod, "completed_claude_fallback_review", return_value=False), mock.patch.object(in_review_mod, "remove_orphaned_volumes", return_value=([], [])):
             wt_root = Path(tmp)
@@ -415,6 +497,163 @@ class InReviewProcessorTests(unittest.TestCase):
         self.assertEqual(self._proc(FakeForge(pr_views=[_pr_view(mergeable="CONFLICTING", merge_state="DIRTY")], comments=[[_trusted(format_conflict_notice_comment(HEAD_A, BASE_A))]]), []).process_pr(42)["action"], "conflict_pending")
         self.assertFalse(evaluate_ci_rollup([], [])[0])
         self.assertFalse(evaluate_ci_rollup([{"__typename": "CheckRun", "name": "gate", "status": "COMPLETED", "conclusion": "FAILURE"}, {"__typename": "CheckRun", "name": "gate", "status": "COMPLETED", "conclusion": "SUCCESS"}], ["gate"])[0])
+
+    def test_operational_droid_failure_allows_clean_fallback_and_blocks_without_it(self):
+        before = [_proj_item("item_pr", "In Review", "PullRequest", 42), _proj_item("item_issue", "In Review", "Issue", 10)]
+        after = [_proj_item("item_pr", "Done", "PullRequest", 42), _proj_item("item_issue", "Done", "Issue", 10)]
+        forge_ok = FakeForge(
+            pr_views=[_pr_view(), _pr_view()],
+            comments=[[_lean(), _fallback()]],
+            project_snapshots=[_project_payload(before), _project_payload(before), _project_payload(after)],
+        )
+        calls: list[list[str]] = []
+        with (
+            mock.patch.object(in_review_mod, "completed_review_details", side_effect=ReviewEvidenceFailed("droid crashed")),
+            mock.patch.object(in_review_mod, "completed_claude_fallback_review", return_value=True),
+            mock.patch.object(in_review_mod, "remove_orphaned_volumes", return_value=([], [])),
+        ):
+            self.assertEqual(self._proc(forge_ok, calls).process_pr(42)["action"], "merged")
+        # Without a clean fallback, operational failure raises explicitly (not waiting_review)
+        with (
+            mock.patch.object(in_review_mod, "completed_review_details", side_effect=ReviewEvidenceFailed("droid crashed")),
+            mock.patch.object(in_review_mod, "completed_claude_fallback_review", return_value=False),
+        ):
+            with self.assertRaisesRegex(ValueError, "failed operationally"):
+                self._proc(FakeForge(comments=[[_lean()]]), []).process_pr(42)
+        # Plain ValueError provenance error still escapes even if fallback is clean
+        with (
+            mock.patch.object(in_review_mod, "completed_review_details", side_effect=ValueError("bad provenance")),
+            mock.patch.object(in_review_mod, "completed_claude_fallback_review", return_value=True),
+        ):
+            with self.assertRaisesRegex(ValueError, "bad provenance"):
+                self._proc(FakeForge(comments=[[_lean(), _fallback()]]), []).process_pr(42)
+        # completed_review_details raises ReviewEvidenceFailed on operational workflow failure
+        op_run = {
+            "id": 301, "run_attempt": 1, "event": "pull_request", "head_sha": HEAD_A,
+            "path": ".github/workflows/droid-review.yml", "status": "completed", "conclusion": "failure",
+            "run_started_at": "2027-01-01T00:01:00Z",
+            "pull_requests": [{"number": 42, "base": {"ref": "main", "sha": BASE_A}}],
+        }
+        op_forge = FakeForge(api_map={
+            "actions/workflows/droid-review.yml/runs": {"workflow_runs": [op_run], "total_count": 1},
+        })
+        with self.assertRaises(ReviewEvidenceFailed):
+            completed_review_details(op_forge, [], HEAD_A, 42, "main", BASE_A, require_resolved=False)
+
+    def test_late_veto_after_provenance_blocks_merge(self):
+        events: list[str] = []
+
+        class OrderedForge(FakeForge):
+            def fetch_issue_comments(self, _pr: int):
+                events.append("comments")
+                return super().fetch_issue_comments(_pr)
+
+        def fake_eval(*_a, **_k):
+            events.append("provenance")
+            return ("clean", {}, True)
+
+        def fake_threads(forge, pr_number):
+            events.append("threads")
+            return in_review_mod.fetch_pr_threads.__wrapped__(forge, pr_number) if hasattr(in_review_mod.fetch_pr_threads, "__wrapped__") else ({
+                "state": "OPEN", "isDraft": False, "baseRefName": "main",
+                "headRefOid": HEAD_A, "baseRefOid": BASE_A,
+                "reviewDecision": "CHANGES_REQUESTED" if events.count("threads") >= 2 else None,
+            }, [])
+
+        forge = OrderedForge(pr_views=[_pr_view(), _pr_view()], comments=[[_lean()]])
+        with (
+            mock.patch.object(in_review_mod.InReviewProcessor, "_evaluate_review_evidence", side_effect=fake_eval),
+            mock.patch.object(in_review_mod, "fetch_pr_threads", side_effect=fake_threads),
+        ):
+            res = self._proc(forge, []).process_pr(42)
+        self.assertEqual(res["action"], "toctou_drift")
+        self.assertEqual(events[-2:], ["provenance", "threads"])
+
+    def test_reopened_issue_skips_historical_merged_pr_and_closeout(self):
+        closed_by = [{"number": 44, "state": "MERGED", "isCrossRepository": False, "repository": {"nameWithOwner": REPO}}]
+        nodes = [_proj_item("item_reopened", "In Review", "Issue", 12, state="OPEN", closed_by=closed_by)]
+        self.assertEqual(
+            discover_in_review_prs(FakeForge(project_snapshots=[_project_payload(nodes)]), REPO, "LesserLasagna", 4),
+            [],
+        )
+        before = [_proj_item("item_pr", "In Review", "PullRequest", 44, state="MERGED"), _proj_item("item_reopened", "In Review", "Issue", 12, state="OPEN")]
+        after = [_proj_item("item_pr", "Done", "PullRequest", 44, state="MERGED"), _proj_item("item_reopened", "In Review", "Issue", 12, state="OPEN")]
+        forge = FakeForge(project_snapshots=[_project_payload(before), _project_payload(after)])
+        self.assertEqual(sync_project_done(forge, REPO, "LesserLasagna", 4, 44, [12], require_closed_issues=True), ["PR #44"])
+        self.assertEqual(len(forge.mutations), 1)
+
+    def test_cleanup_owned_worktrees_passes_resolved_path_from_other_cwd(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            other_cwd = base / "a" / "b"
+            wt_root = base / "wts"
+            git_wt = wt_root / "wt-77"
+            other_cwd.mkdir(parents=True)
+            git_wt.mkdir(parents=True)
+            (git_wt / ".git").write_text("gitdir: x\n", encoding="utf-8")
+            (git_wt / ".crust-in-review-pr").write_text("77\n", encoding="utf-8")
+            seen_argv: list[list[str]] = []
+            prev = Path.cwd()
+            try:
+                os.chdir(other_cwd)
+                rem, warn = cleanup_owned_worktrees(
+                    Path("../../wts"), pr_number=77,
+                    run_fn=lambda argv, timeout=30: (seen_argv.append(list(argv)), (0, ""))[1],
+                )
+            finally:
+                os.chdir(prev)
+            self.assertEqual(warn, [])
+            self.assertEqual(rem, [str(git_wt.resolve())])
+            self.assertEqual(seen_argv[0][-1], str(git_wt.resolve()))
+
+    def test_source_bound_required_checks_reject_wrong_integration_id(self):
+        rules = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "gate", "integration_id": 15368}]}}]
+        wrong_runs = [{"id": 1, "name": "gate", "head_sha": HEAD_A, "status": "completed", "conclusion": "success", "app": {"id": 99999}}]
+        right_runs = [{"id": 2, "name": "gate", "head_sha": HEAD_A, "status": "completed", "conclusion": "success", "app": {"id": 15368}}]
+        req = in_review_mod._extract_required_checks(rules)
+        self.assertFalse(evaluate_ci_rollup([{"__typename": "CheckRun", "name": "gate", "status": "COMPLETED", "conclusion": "SUCCESS"}], req, check_runs=wrong_runs, head_sha=HEAD_A)[0])
+        self.assertTrue(evaluate_ci_rollup([{"__typename": "CheckRun", "name": "gate", "status": "COMPLETED", "conclusion": "SUCCESS"}], req, check_runs=right_runs, head_sha=HEAD_A)[0])
+        # End-to-end Dependabot does not trigger review when wrong app reports same-name check
+        dep = {"is_bot": True, "login": "app/dependabot"}
+        forge = FakeForge(
+            pr_views=[_pr_view(author=dep)],
+            comments=[[_lean()]],
+            rules=rules,
+            api_map={f"commits/{HEAD_A}/check-runs": {"check_runs": wrong_runs, "total_count": 1}},
+        )
+        with mock.patch.object(in_review_mod, "completed_review_details", side_effect=ReviewEvidenceMissing("m")):
+            self.assertEqual(self._proc(forge, []).process_pr(42)["action"], "waiting_ci")
+
+    def test_ancestor_helper_verifies_compare_api_and_caches(self):
+        forge = FakeForge(api_map={
+            f"compare/{BASE_A}...{BASE_B}": {"status": "ahead", "behind_by": 0, "merge_base_commit": {"sha": BASE_A}},
+            f"compare/{BASE_B}...{BASE_A}": {"status": "diverged", "behind_by": 2, "merge_base_commit": {"sha": HEAD_A}},
+        })
+        proc = self._proc(forge, [])
+        self.assertTrue(proc._is_trusted_base_ancestor(BASE_A, BASE_B))
+        self.assertFalse(proc._is_trusted_base_ancestor(BASE_B, BASE_A))
+
+    def test_missing_done_option_blocks_before_merge(self):
+        no_done = {"data": {"user": {"projectV2": {
+            "id": "PVT_1",
+            "field": {"id": "PVTSSF_1", "options": [{"id": "opt_review", "name": "In Review"}]},
+            "items": {"totalCount": 0, "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []},
+        }}}}
+        # Via main()
+        with (
+            mock.patch.object(in_review_mod.InReviewProcessor, "verify_maintainer_authority", return_value="LesserLasagna"),
+            mock.patch.object(in_review_mod, "fetch_project_snapshot", return_value=in_review_mod.fetch_project_snapshot(FakeForge(project_snapshots=[no_done]), "LesserLasagna", 4)),
+            mock.patch.object(in_review_mod.InReviewProcessor, "process_pr") as proc_mock,
+        ):
+            self.assertEqual(in_review_main(["42"]), 1)
+            proc_mock.assert_not_called()
+        # Via process_pr directly
+        calls: list[list[str]] = []
+        forge = FakeForge(pr_views=[_pr_view(), _pr_view()], comments=[[_lean()]], project_snapshots=[no_done])
+        with mock.patch.object(in_review_mod, "completed_review_details", return_value=(1, {}, True)):
+            with self.assertRaisesRegex(ValueError, "no Done status option"):
+                self._proc(forge, calls).process_pr(42)
+        self.assertFalse(any(c[1:3] == ["pr", "merge"] for c in calls))
 
 
 if __name__ == "__main__":

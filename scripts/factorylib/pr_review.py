@@ -417,20 +417,52 @@ def extract_lean_review_findings(
         return []
     lines = _strip_lean_envelope(str(comments[latest_lean[0]].get("body") or ""))
     candidates: list[str] = []
-    for line in lines:
-        stripped = line.strip()
-        if not stripped or VERDICT_LINE_RE.fullmatch(stripped):
-            continue
-        if re.match(r"^(?:[-*+]\s+|\d+[.)]\s+|###+\s+)", stripped):
-            item = _sanitize_untrusted_excerpt(
-                re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+|###+\s+)", "", stripped), LEAN_FINDING_MAX_CHARS
-            )
+    current: list[str] = []
+    in_item = False
+    saw_blank_after_prose = False
+
+    def _flush() -> None:
+        nonlocal current, in_item, saw_blank_after_prose
+        if current:
+            item = _sanitize_untrusted_excerpt(" ".join(current), LEAN_FINDING_MAX_CHARS)
             if item and not re.fullmatch(r"(?i)(?:none|n/?a)\.?", item):
                 candidates.append(item)
-        if len(candidates) >= LEAN_FINDING_MAX_ITEMS:
-            break
+        current = []
+        in_item = False
+        saw_blank_after_prose = False
+
+    for line in lines:
+        stripped = line.strip()
+        if VERDICT_LINE_RE.fullmatch(stripped):
+            continue
+        if not stripped:
+            if current and not in_item:
+                _flush()
+            elif current and len(current) > 1:
+                if saw_blank_after_prose:
+                    _flush()
+                else:
+                    saw_blank_after_prose = True
+            continue
+        if re.match(r"^(?:[-*+]\s+|\d+[.)]\s+|###+\s+)", stripped):
+            _flush()
+            if len(candidates) >= LEAN_FINDING_MAX_ITEMS:
+                break
+            text = re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+|###+\s+)", "", stripped)
+            current = [text]
+            in_item = True
+            saw_blank_after_prose = False
+        else:
+            if saw_blank_after_prose:
+                _flush()
+                if len(candidates) >= LEAN_FINDING_MAX_ITEMS:
+                    break
+            current.append(stripped)
+            saw_blank_after_prose = False
+    if len(candidates) < LEAN_FINDING_MAX_ITEMS:
+        _flush()
     if candidates:
-        return candidates
+        return candidates[:LEAN_FINDING_MAX_ITEMS]
     body_text = "\n".join(line for line in lines if not VERDICT_LINE_RE.fullmatch(line.strip()))
     fallback = _sanitize_untrusted_excerpt(body_text, LEAN_FINDING_MAX_CHARS)
     return [fallback or f"Unaddressed Claude lean-review findings on head {head_sha[:7]}"]

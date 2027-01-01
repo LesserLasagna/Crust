@@ -2,7 +2,7 @@
 
 import base64
 import contextlib
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 import re
@@ -253,6 +253,10 @@ class ReviewEvidencePending(ValueError):
     """Raised when a matching current-head review summary exists for an unfinished Actions run."""
 
 
+class ReviewEvidenceFailed(ValueError):
+    """Raised when a trusted current-head review run failed or was skipped operationally."""
+
+
 PENDING_RUN_STATUSES = frozenset({"queued", "in_progress", "pending", "waiting", "requested"})
 REVIEW_WORKFLOW_PATH = ".github/workflows/droid-review.yml"
 REVIEW_WORKFLOW_NAME = REVIEW_WORKFLOW_PATH.rsplit("/", 1)[-1]
@@ -260,19 +264,21 @@ _REQUIRED_DROID_STEPS = frozenset({"Run Droid Auto Review", "Verify the pinned r
 _ISO_UTC_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z$")
 
 
+def _parse_iso_utc(raw):
+    match = _ISO_UTC_RE.fullmatch(raw) if isinstance(raw, str) else None
+    if not match:
+        return None
+    frac = (match.group(2) or "")[:6].ljust(6, "0")
+    try:
+        return datetime.fromisoformat(f"{match.group(1)}.{frac}+00:00")
+    except ValueError:
+        return None
+
+
 def _session_order_key(run, run_id, attempt_num):
     """Order review sessions chronologically by ISO UTC start time before (run_id, attempt)."""
-    started = run.get("run_started_at") if isinstance(run, dict) else None
-    stamp = None
-    match = _ISO_UTC_RE.fullmatch(started) if isinstance(started, str) else None
-    if match:
-        frac = (match.group(2) or "")[:6].ljust(6, "0")
-        try:
-            dt = datetime.fromisoformat(f"{match.group(1)}.{frac}+00:00")
-        except ValueError:
-            stamp = None
-        else:
-            stamp = (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, dt.microsecond)
+    dt = _parse_iso_utc(run.get("run_started_at") if isinstance(run, dict) else None)
+    stamp = (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, dt.microsecond) if dt is not None else None
     return (stamp, run_id, attempt_num)
 
 
@@ -447,8 +453,10 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
     any_security = r"security review:\s*(?:no findings\.|[1-9][0-9]*\s+(?:open\s+|security\s+)?findings?\b)"
     security_pattern = clean_security if require_resolved else any_security
     saw_current_head_review = False
+    saw_rejected_provenance = False
     pending_sessions = []
     failed_sessions = []
+    provenance_failed_orders = []
     skipped_sessions = []
     older_unobserved_runs = []
     superseded_rerun_keys = set()
@@ -507,6 +515,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             )
             if auth == "rejected":
                 saw_current_head_review = True
+                saw_rejected_provenance = True
                 continue
             if auth != "trusted":
                 continue
@@ -540,6 +549,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 )
                 if auth == "rejected":
                     saw_current_head_review = True
+                    saw_rejected_provenance = True
                     continue
                 if auth != "trusted":
                     continue
@@ -554,7 +564,9 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                     )
                     continue
                 observed_completed_sessions.add((dup_run_id, dup_attempt))
-                failed_sessions.append(_session_order_key(dup_run, dup_run_id, dup_attempt))
+                dup_order = _session_order_key(dup_run, dup_run_id, dup_attempt)
+                failed_sessions.append(dup_order)
+                provenance_failed_orders.append(dup_order)
             continue
         marker = matching_completed[0]
         # Inspect only visible top-level summary text outside HTML comments, collapsed
@@ -576,6 +588,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             )
             if auth == "rejected":
                 saw_current_head_review = True
+                saw_rejected_provenance = True
                 continue
             if auth != "trusted":
                 continue
@@ -635,6 +648,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 effective_workflow_ref = reviewed_base
             elif ancestor_status == "rejected":
                 saw_current_head_review = True
+                saw_rejected_provenance = True
                 continue
         if target_base_sha is None:
             auth = _authenticate_run_base(
@@ -644,6 +658,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             )
             if auth == "rejected":
                 saw_current_head_review = True
+                saw_rejected_provenance = True
                 continue
             if auth != "trusted":
                 continue
@@ -675,6 +690,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             )
             if not payload_valid:
                 failed_sessions.append(session_order)
+                provenance_failed_orders.append(session_order)
                 continue
             jobs = _fetch_attempt_jobs(forge, run_id, attempt_num)
             # Re-read the run after fetching attempt-scoped jobs so a rerun starting mid-verification
@@ -684,10 +700,12 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                     forge, run_after, head, pr_number, base_ref, target_base_sha,
                     workflow_ref=effective_workflow_ref, workflow_match_cache=workflow_match_cache):
                 failed_sessions.append(session_order)
+                provenance_failed_orders.append(session_order)
                 continue
             live_attempt_after = run_after.get("run_attempt")
             if not isinstance(live_attempt_after, int) or live_attempt_after < attempt_num:
                 failed_sessions.append(session_order)
+                provenance_failed_orders.append(session_order)
                 continue
             if live_attempt_after > attempt_num:
                 _record_live_session(run_after, run_id, live_attempt_after, mark_failed_as_reviewed=False, superseding=True)
@@ -704,6 +722,7 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
                 completed_by_key[session_key] = (session_order, value, is_resolved)
             elif existing_record[1:] != (value, is_resolved):
                 failed_sessions.append(session_order)
+                provenance_failed_orders.append(session_order)
         else:
             failed_sessions.append(session_order)
     # Discover newer matching workflow runs that may be queued or running before the action
@@ -780,7 +799,14 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
         for p in pending_sessions
     ):
         raise ReviewEvidencePending("current-head code/security review run is still in progress")
-    if any(all(not _is_known_strictly_older(f, c[0]) for c in completed_by_key.values()) for f in failed_sessions):
+    active_failures = [
+        f for f in failed_sessions
+        if all(not _is_known_strictly_older(f, c[0]) for c in completed_by_key.values())
+    ]
+    if active_failures:
+        if (not saw_rejected_provenance
+                and all(f not in provenance_failed_orders for f in active_failures)):
+            raise ReviewEvidenceFailed("current-head code/security review failed verification")
         raise ValueError("current-head code/security review failed verification")
     blocking_skips = [
         s for s in skipped_sessions
@@ -799,6 +825,8 @@ def completed_review_details(forge, comments, head, pr_number, base_ref, base_sh
             ):
                 saw_current_head_review = True
         if saw_current_head_review:
+            if not saw_rejected_provenance:
+                raise ReviewEvidenceFailed("current-head code/security review failed verification")
             raise ValueError("current-head code/security review failed verification")
         raise ReviewEvidenceMissing("no trusted current-head completed code/security review")
     if completed_by_key:
@@ -828,22 +856,25 @@ TAGGED_REVIEW_WORKFLOW_PATH = ".github/workflows/droid.yml"
 TAGGED_REVIEW_WORKFLOW_NAME = "droid.yml"
 
 
-def _jobs_have_succeeded_step(jobs, step_name):
+def _find_succeeded_step(jobs, step_name):
     if not isinstance(jobs, list) or not jobs:
-        return False
-    return any(
-        isinstance(job, dict)
-        and job.get("status") == "completed"
-        and job.get("conclusion") == "success"
-        and any(
-            isinstance(step, dict)
-            and step.get("name") == step_name
-            and step.get("status") == "completed"
-            and step.get("conclusion") == "success"
-            for step in (job.get("steps") or [])
-        )
-        for job in jobs
-    )
+        return None
+    for job in jobs:
+        if not (isinstance(job, dict) and job.get("status") == "completed" and job.get("conclusion") == "success"):
+            continue
+        for step in (job.get("steps") or []):
+            if (
+                isinstance(step, dict)
+                and step.get("name") == step_name
+                and step.get("status") == "completed"
+                and step.get("conclusion") == "success"
+            ):
+                return step
+    return None
+
+
+def _jobs_have_succeeded_step(jobs, step_name):
+    return _find_succeeded_step(jobs, step_name) is not None
 
 
 def _read_workflow_runs(forge, workflow_name, query=""):
@@ -868,43 +899,90 @@ def _read_workflow_runs(forge, workflow_name, query=""):
     raise ValueError("workflow runs readback exceeds its bound")
 
 
-def completed_claude_fallback_review(forge, comments, head, pr_number, base_ref, base_sha):
-    """Return True only when a clean fallback comment is backed by a trusted droid-review.yml run."""
+def completed_claude_fallback_review(
+    forge, comments, head, pr_number, base_ref, base_sha, *, is_trusted_ancestor=None
+):
+    """Return True only when a clean fallback comment binds to the latest trusted droid-review.yml run."""
     from .pr_review import latest_fallback_review
 
     latest = latest_fallback_review(comments, head)
     if latest is None or latest[1]:
         return False
-    runs = _read_workflow_runs(forge, REVIEW_WORKFLOW_NAME, f"head_sha={head}&event=pull_request&status=completed")
+    comment = comments[latest[0]]
+    created_ts = _parse_iso_utc(comment.get("created_at"))
+    if created_ts is None:
+        return False
+    updated_raw = comment.get("updated_at")
+    if updated_raw:
+        updated_ts = _parse_iso_utc(updated_raw)
+        if updated_ts is None or updated_ts != created_ts:
+            return False
+    runs = _read_workflow_runs(forge, REVIEW_WORKFLOW_NAME, f"head_sha={head}&event=pull_request")
     cache = {}
+    matched = []
     for run in runs:
-        if not isinstance(run, dict) or run.get("conclusion") != "success":
+        if not isinstance(run, dict) or not isinstance(run.get("id"), int):
             continue
-        if not _matches_trusted_review_run(
+        auth = _authenticate_run_base(
             forge, run, head, pr_number, base_ref, base_sha,
+            workflow_ref="main", is_trusted_ancestor=is_trusted_ancestor,
             workflow_match_cache=cache,
-        ):
+        )
+        if auth == "rejected":
+            return False
+        if auth != "trusted":
             continue
-        jobs = _fetch_attempt_jobs(forge, run.get("id"), run.get("run_attempt", 1))
-        if _jobs_have_succeeded_step(jobs, "Run Claude Code Review Fallback"):
-            return True
-    return False
+        att = run.get("run_attempt")
+        session_att = att if isinstance(att, int) else 0
+        matched.append((_session_order_key(run, run["id"], session_att), run, run["id"], session_att))
+    if not matched:
+        return False
+    winners = [
+        entry for entry in matched
+        if all(_is_known_not_newer(other[0], entry[0]) for other in matched)
+    ]
+    if len(winners) != 1:
+        return False
+    _order, winner, rid, att = winners[0]
+    if winner.get("status") != "completed" or winner.get("conclusion") != "success":
+        return False
+    step = _find_succeeded_step(_fetch_attempt_jobs(forge, rid, att), "Run Claude Code Review Fallback")
+    if step is None:
+        return False
+    run_after = forge.api(f"actions/runs/{rid}")
+    if (
+        not isinstance(run_after, dict)
+        or run_after.get("run_attempt") != att
+        or run_after.get("status") != "completed"
+        or run_after.get("conclusion") != "success"
+        or _authenticate_run_base(
+            forge, run_after, head, pr_number, base_ref, base_sha,
+            workflow_ref="main", is_trusted_ancestor=is_trusted_ancestor,
+            workflow_match_cache=cache,
+        ) != "trusted"
+    ):
+        return False
+    step_start = _parse_iso_utc(step.get("started_at"))
+    step_end = _parse_iso_utc(step.get("completed_at"))
+    if step_start is None or step_end is None:
+        return False
+    start_floor = step_start.replace(microsecond=0)
+    end_ceil = step_end if step_end.microsecond == 0 else (step_end.replace(microsecond=0) + timedelta(seconds=1))
+    return start_floor <= created_ts <= end_ceil
 
 
 def completed_tagged_dependabot_review(forge, comments, head, base_ref):
     """Return (status, state) for Dependabot @droid review backed by default-branch droid.yml runs."""
     from .pr_review import DEPENDABOT_REVIEW_MARKER_RE, first_line, is_trusted_marker_author
 
-    trigger_idx = None
-    trigger_created = ""
-    for idx, comment in enumerate(comments):
+    trigger_created = None
+    for comment in comments:
         if not is_trusted_marker_author(comment):
             continue
         match = DEPENDABOT_REVIEW_MARKER_RE.fullmatch(first_line(str(comment.get("body") or "")))
         if match and match.group(1) == head:
-            trigger_idx = idx
             trigger_created = str(comment.get("created_at") or "")
-    if trigger_idx is None:
+    if trigger_created is None:
         return "missing", None
     query = "event=issue_comment"
     if trigger_created:
@@ -922,19 +1000,34 @@ def completed_tagged_dependabot_review(forge, comments, head, base_ref):
         rid = run.get("id")
         if isinstance(rid, int):
             matching_runs[rid] = run
-    # Evaluate only markers posted for this PR/head after the trigger, keeping latest session state.
-    for comment in reversed(comments[trigger_idx + 1:]):
+    # Inspect all trusted summary comments so in-place sticky updates created before rebase stay visible.
+    pending_sessions = []
+    completed_by_key = {}
+    for comment in comments:
         user = comment.get("user")
         login = str(user.get("login") or "") if isinstance(user, dict) else ""
         if login not in TRUSTED_REVIEW_BOT_REST_LOGINS:
             continue
         top_level = _strip_embedded_summary_blocks(str(comment.get("body") or ""))
-        for active in _standalone_markers(top_level, r"droid-review-active:v1 head=([a-f0-9]{40}) run=([0-9]+)"):
+        for active in _standalone_markers(
+            top_level, r"droid-review-active:v1 head=([a-f0-9]{40}) run=([0-9]+)(?: attempt=([0-9]+))?"
+        ):
             if active.group(1) != head:
                 continue
-            run_obj = matching_runs.get(int(active.group(2)))
-            if run_obj and run_obj.get("status") in ("queued", "in_progress", "waiting", "requested", "pending"):
-                return "pending", None
+            rid = int(active.group(2))
+            active_att = int(active.group(3)) if active.group(3) is not None else None
+            run_obj = matching_runs.get(rid)
+            if not run_obj:
+                continue
+            live_att = run_obj.get("run_attempt")
+            if active_att is not None and (not isinstance(live_att, int) or live_att < active_att):
+                continue
+            session_att = live_att if isinstance(live_att, int) else 0
+            if (
+                (run_obj.get("status") in PENDING_RUN_STATUSES and run_obj.get("conclusion") is None)
+                or (active_att is not None and isinstance(live_att, int) and live_att > active_att and run_obj.get("status") != "completed")
+            ):
+                pending_sessions.append(_session_order_key(run_obj, rid, session_att))
         for done in _standalone_markers(
             top_level, r"droid-review-completed:v1 head=([a-f0-9]{40}) run=([0-9]+) attempt=([0-9]+)"
         ):
@@ -944,15 +1037,38 @@ def completed_tagged_dependabot_review(forge, comments, head, base_ref):
             run_obj = matching_runs.get(rid)
             if not run_obj:
                 continue
-            latest_att = run_obj.get("run_attempt")
-            if isinstance(latest_att, int) and att < latest_att:
-                return "pending" if run_obj.get("status") != "completed" else "missing", None
+            live_att = run_obj.get("run_attempt")
+            if isinstance(live_att, int) and att < live_att:
+                if run_obj.get("status") != "completed":
+                    pending_sessions.append(_session_order_key(run_obj, rid, live_att))
+                continue
+            if run_obj.get("status") in PENDING_RUN_STATUSES and run_obj.get("conclusion") is None:
+                pending_sessions.append(_session_order_key(run_obj, rid, att))
+                continue
             if run_obj.get("status") != "completed" or run_obj.get("conclusion") != "success":
-                return "pending" if run_obj.get("status") != "completed" else "missing", None
+                continue
             if not _jobs_have_succeeded_step(_fetch_attempt_jobs(forge, rid, att), "Run Droid Exec"):
                 continue
             state = _parse_single_state_marker(top_level)
             if not state or state.get("head") != head or not valid_findings(state.get("findings"), require_resolved=False):
-                return "findings", state
-            return ("clean" if valid_findings(state.get("findings"), require_resolved=True) else "findings"), state
+                verdict = ("findings", state)
+            else:
+                verdict = ("clean" if valid_findings(state.get("findings"), require_resolved=True) else "findings", state)
+            session_key = (rid, att)
+            session_order = _session_order_key(run_obj, rid, att)
+            existing = completed_by_key.get(session_key)
+            if existing is None:
+                completed_by_key[session_key] = (session_order, verdict[0], verdict[1])
+            elif existing[1:] != verdict:
+                completed_by_key[session_key] = (session_order, "findings", existing[2] or verdict[1])
+    if any(all(not _is_known_not_newer(p, rec[0]) for rec in completed_by_key.values()) for p in pending_sessions):
+        return "pending", None
+    if completed_by_key:
+        winners = [
+            rec for rec in completed_by_key.values()
+            if all(_is_known_not_newer(other[0], rec[0]) for other in completed_by_key.values())
+        ]
+        if len(winners) != 1:
+            return "missing", None
+        return winners[0][1], winners[0][2]
     return "missing", None

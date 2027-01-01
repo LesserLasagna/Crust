@@ -945,6 +945,23 @@ class SharedForgeHelpersTests(unittest.TestCase):
         }
         self.assertEqual(latest_fallback_review([fb_clean], HEAD_A)[1], False)
 
+    def test_extract_lean_review_findings_preserves_mixed_heading_and_prose(self):
+        from factorylib.pr_review import extract_lean_review_findings
+
+        body = (
+            f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=findings -->\n"
+            "### Blocking Findings\n\n"
+            "### Missing base validation\n"
+            "scripts/factorylib/in_review.py:42 fails when baseRefOid is empty.\n"
+            "Return ValueError before merging.\n\n"
+            "- Second bullet issue\n"
+            "With follow-up detail at line 99.\n"
+            "Verdict: FINDINGS"
+        )
+        findings = extract_lean_review_findings([trusted_comment(body)], HEAD_A, BASE_A)
+        self.assertTrue(any("in_review.py:42" in item and "Missing base validation" in item for item in findings))
+        self.assertTrue(any("Second bullet issue" in item and "line 99" in item for item in findings))
+
     def test_forge_fetch_issue_comments_and_pr_diff_raw(self):
         forge_full = Forge("LesserLasagna/Crust", execute=lambda _cmd, timeout=30: (0, json.dumps([{"id": 1}] * 100)))
         with self.assertRaises(ValueError):

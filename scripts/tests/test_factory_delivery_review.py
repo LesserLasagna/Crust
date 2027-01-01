@@ -256,6 +256,30 @@ class DeliveryReviewLoopTests(unittest.TestCase):
         self.assertEqual(ctrl_ok.state["attempts"]["revision"], 1)
         self.assertEqual(len(ctrl_ok.workers), 1)
 
+    def rejects_late_maintainer_veto_during_lean_review_comments_final(self):
+        lean_finding = {
+            "author_association": "OWNER",
+            "body": f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_B} status=findings -->\n- Fix lean\nVerdict: FINDINGS",
+            "user": {"login": "LesserLasagna"},
+            "html_url": "https://example.test/lean",
+        }
+        calls = {"threads": 0, "comments": 0}
+
+        def comments_fn(_p):
+            calls["comments"] += 1
+            return [lean_finding]
+
+        def threads_fn(_n):
+            calls["threads"] += 1
+            decision = "CHANGES_REQUESTED" if calls["comments"] >= 3 else None
+            return _threads(decision=decision)
+
+        forge = StubForge(comments_fn=comments_fn)
+        ctrl, delivery = make_delivery(forge, threads_fn=threads_fn)
+        with self.assertRaisesRegex(ValueError, "requested changes"):
+            delivery.open_review_revision(pr_view())
+        self.assertEqual(ctrl.workers, [])
+
     def routes_merge_review_revision_with_original_source(self):
         class FakeQuality:
             def handoff(self):
@@ -297,4 +321,5 @@ def load_tests(_loader, _tests, _pattern):
         "preserves_wait_deadline_when_review_revision_is_noop_in_merge",
         "routes_unaddressed_lean_review_findings_on_implementation_pr_only",
         "handles_source_drift_mixed_budget_and_late_lean_ack",
+        "rejects_late_maintainer_veto_during_lean_review_comments_final",
         "routes_merge_review_revision_with_original_source"))

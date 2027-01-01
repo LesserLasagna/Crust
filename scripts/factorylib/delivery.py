@@ -986,14 +986,14 @@ class Delivery:
                         raise
                     except (ReviewEvidenceMissing, ReviewEvidencePending):
                         fresh_state, fresh_resolved = None, True
-                    final_ids = self._refresh_live_pr_review_state(
-                        pr["number"], expected_head=head, expected_base=base_oid,
-                        expected_draft=False,
-                    )
                     comments_final = c.forge.fetch_issue_comments(pr["number"])
                     if not unaddressed_lean_review(comments_final, head, base_oid):
                         return None
                     fresh_findings = extract_lean_review_findings(comments_final, head, base_oid)
+                    final_ids = self._refresh_live_pr_review_state(
+                        pr["number"], expected_head=head, expected_base=base_oid,
+                        expected_draft=False,
+                    )
                     if fresh_state is None:
                         if final_ids:
                             raise ValueError("review threads are unresolved or exceed bounded readback")
