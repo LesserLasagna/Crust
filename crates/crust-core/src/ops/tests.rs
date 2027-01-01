@@ -238,6 +238,23 @@ fn expand_for_placement_never_crops_canvas_that_grew_after_planning() {
 }
 
 #[test]
+fn expand_for_placement_expands_canvas_that_shrank_after_planning() {
+    let mut canvas = Canvas::new(12, 8, Color::WHITE).unwrap();
+    let overlay = Canvas::new(10, 8, Color::BLUE).unwrap();
+    let geom = compute_placement_geometry(12, 8, 10, 8, Point::new(0, 0)).unwrap();
+    assert!(!geom.needs_expand);
+    canvas.resize(8, 8, Color::WHITE).unwrap();
+
+    canvas.expand_for_placement(geom, Color::YELLOW).unwrap();
+    assert_eq!(canvas.width(), 12);
+    assert_eq!(canvas.height(), 8);
+    let patch = overlay.to_selection_buffer().unwrap();
+    canvas.apply_placement_patch(Point::new(0, 0), &patch, true);
+    assert_eq!(canvas.get_pixel(8, 0), Some(Color::BLUE));
+    assert_eq!(canvas.get_pixel(9, 0), Some(Color::BLUE));
+}
+
+#[test]
 fn font_size_for_scale_uses_glyph_height() {
     assert_eq!(font_size_for_scale(0), 0);
     assert_eq!(font_size_for_scale(1), GLYPH_HEIGHT);

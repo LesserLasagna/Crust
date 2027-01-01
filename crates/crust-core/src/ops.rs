@@ -313,7 +313,7 @@ impl Canvas {
     ) -> Result<(), CanvasError> {
         let target_w = self.width().max(geom.projected_width);
         let target_h = self.height().max(geom.projected_height);
-        if geom.needs_expand && (target_w > self.width() || target_h > self.height()) {
+        if target_w > self.width() || target_h > self.height() {
             self.resize(target_w, target_h, expand_fill)?;
         }
         Ok(())
