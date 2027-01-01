@@ -208,10 +208,13 @@ def is_dependabot_author(author: object) -> bool:
     if not isinstance(author, dict):
         return False
     login = str(author.get("login") or "").strip().lower()
+    # Real `gh pr view --json author` shape: {"is_bot": true, "login": "app/dependabot"}.
+    if author.get("is_bot") is True:
+        return login in ("app/dependabot", "dependabot", "dependabot[bot]")
     if author.get("__typename") == "Bot":
-        return login in ("dependabot", "dependabot[bot]")
+        return login in ("dependabot", "dependabot[bot]", "app/dependabot")
     if author.get("type") == "Bot":
-        return login == "dependabot[bot]"
+        return login in ("dependabot[bot]", "app/dependabot")
     return False
 
 

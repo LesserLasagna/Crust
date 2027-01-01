@@ -198,6 +198,37 @@ class DeliveryReviewLoopTests(unittest.TestCase):
         self.assertEqual(outcome[1].findings, ["Fix missing validation"])
         with self.assertRaisesRegex(ValueError, "unaddressed Claude lean-review findings"):
             delivery.evaluate_review_state(pr_view(), [], [], kind="metadata", pending_on_missing=False)
+        with self.assertRaisesRegex(ValueError, "unaddressed Claude lean-review findings"):
+            delivery.open_droid_review_revision(pr_view())
+        rev = delivery.open_review_revision(pr_view())
+        self.assertIsNotNone(rev)
+        self.assertEqual(rev.source, "lean-review")
+        self.assertEqual(rev.findings, ["Fix missing validation"])
+
+    def routes_merge_review_revision_with_original_source(self):
+        class FakeQuality:
+            def handoff(self):
+                pass
+
+        seen_sources = []
+        ctrl, delivery = make_delivery(StubForge())
+        ctrl.quality = FakeQuality
+
+        def fake_wait(_num, *, kind=None, deadline=None):
+            if not seen_sources:
+                raise ReviewRevisionNeeded(["Fix validation"], source="lean-review", deadline=55.0)
+            raise ValueError("stop")
+
+        def fake_apply(*, source="droid-review", expected_pr_number=None, deadline=None):
+            seen_sources.append((source, expected_pr_number, deadline))
+            return True
+
+        with (mock.patch.object(delivery, "refresh", return_value=False),
+              mock.patch.object(delivery, "wait", side_effect=fake_wait),
+              mock.patch.object(delivery, "apply_review_revision", side_effect=fake_apply)):
+            with self.assertRaisesRegex(ValueError, "stop"):
+                delivery.merge("feat/issue-42-demo", {"number": 42, "state": "OPEN"}, "delivery_pr", "implementation")
+        self.assertEqual(seen_sources, [("lean-review", 42, 55.0)])
 
 
 def load_tests(_loader, _tests, _pattern):
@@ -213,4 +244,5 @@ def load_tests(_loader, _tests, _pattern):
         "rejects_late_human_reply_on_bot_resolved_thread_before_merge",
         "rolls_back_revision_attempt_when_deadline_expires_before_worker_launch",
         "preserves_wait_deadline_when_review_revision_is_noop_in_merge",
-        "routes_unaddressed_lean_review_findings_on_implementation_pr_only"))
+        "routes_unaddressed_lean_review_findings_on_implementation_pr_only",
+        "routes_merge_review_revision_with_original_source"))

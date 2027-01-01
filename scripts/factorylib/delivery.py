@@ -959,6 +959,10 @@ class Delivery:
             if outcome and outcome[0] == "revise":
                 rev_source = outcome[1].source
                 if expected_source is not None and rev_source != expected_source:
+                    if expected_source == "droid-review" and rev_source == "lean-review":
+                        raise ValueError(
+                            "unaddressed Claude lean-review findings on current head; fix or answer before merging"
+                        )
                     return None
                 self._refresh_live_pr_review_state(
                     pr["number"], expected_head=head, expected_base=base_oid,
@@ -1599,9 +1603,11 @@ class Delivery:
             if existing and existing[0].get("state") == "OPEN" and not existing[0].get("isDraft"):
                 pr_view = self.view(existing[0]["number"])
                 if pr_view.get("headRefOid") == c.state["head"]:
-                    review_revision = self.open_droid_review_revision(pr_view)
+                    review_revision = self.open_review_revision(pr_view)
             if review_revision is not None and self.apply_review_revision(
-                expected_pr_number=existing[0]["number"], deadline=review_revision.deadline,
+                source=review_revision.source,
+                expected_pr_number=existing[0]["number"],
+                deadline=review_revision.deadline,
             ):
                 pass
             elif not self.quality(branch=branch, kind="implementation"):

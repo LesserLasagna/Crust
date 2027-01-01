@@ -35,6 +35,7 @@ from .pr_review import (
     has_blocking_fallback_findings,
     is_dependabot_author,
     is_trusted_fallback_author,
+    is_trusted_marker_author,
     is_unaddressed,
     latest_lean_and_addressed,
     normalize_pr,
@@ -85,6 +86,7 @@ query($owner: String!, $number: Int!) {
               number
               state
               isDraft
+              isCrossRepository
               repository { nameWithOwner }
             }
             ... on Issue {
@@ -261,13 +263,15 @@ def has_unaddressed_fallback_findings(comments: list[dict[str, object]], head_sh
     return is_unaddressed(latest_fallback[0], latest_addressed_idx)
 
 
-def _count_revision_dispatches(comments: list[dict[str, object]], head_sha: str) -> int:
+def _count_revision_dispatches(comments: list[dict[str, object]]) -> int:
+    """Count trusted revision dispatch markers on the PR across all heads so pushing never resets budget."""
     count = 0
     for comment in comments:
+        if not is_trusted_marker_author(comment):
+            continue
         body = str(comment.get("body") or "").lstrip()
         first = body.splitlines()[0].strip() if body else ""
-        match = REVISION_MARKER_RE.fullmatch(first)
-        if match and match.group(1) == head_sha:
+        if REVISION_MARKER_RE.fullmatch(first):
             count += 1
     return count
 
@@ -361,7 +365,11 @@ def discover_in_review_prs(
         if not isinstance(number, int) or number < 1:
             continue
         if typename == "PullRequest":
-            if content.get("state") == "OPEN" and content.get("isDraft") is False:
+            if (
+                content.get("state") == "OPEN"
+                and content.get("isDraft") is False
+                and content.get("isCrossRepository") is False
+            ):
                 pr_numbers.add(number)
         elif typename == "Issue" and content.get("state") == "OPEN":
             in_review_issues.add(number)
@@ -462,12 +470,33 @@ def sync_project_done(
     return synced
 
 
-def cleanup_owned_worktrees(worktree_root: Path | None) -> tuple[list[str], list[str]]:
-    """Safely remove non-symlink temporary directories under worktree_root."""
-    if worktree_root is None or not worktree_root.exists():
+def _is_owned_pr_dir(child: Path, pr_number: int) -> bool:
+    name = child.name
+    prefixes = (f"pr-{pr_number}", f"wt-{pr_number}", f"Crust-wt-{pr_number}")
+    if any(name == p or name.startswith(p + "-") for p in prefixes):
+        return True
+    marker = child / ".crust-in-review-pr"
+    if marker.is_file() and not marker.is_symlink():
+        try:
+            return marker.read_text(encoding="utf-8").strip() == str(pr_number)
+        except OSError:
+            return False
+    return False
+
+
+def cleanup_owned_worktrees(
+    worktree_root: Path | None,
+    *,
+    pr_number: int | None = None,
+    repo_root: Path | None = None,
+    run_fn: RunFn | None = None,
+) -> tuple[list[str], list[str]]:
+    """Safely remove only PR-owned non-symlink directories under worktree_root."""
+    if worktree_root is None or pr_number is None or not worktree_root.exists():
         return [], []
     if worktree_root.is_symlink() or not worktree_root.is_dir():
         return [], [f"refused non-directory or symlink worktree_root: {worktree_root}"]
+    runner = run_fn if run_fn is not None else _default_run
     removed: list[str] = []
     warnings: list[str] = []
     for child in sorted(worktree_root.iterdir()):
@@ -476,9 +505,20 @@ def cleanup_owned_worktrees(worktree_root: Path | None) -> tuple[list[str], list
             continue
         if not child.is_dir():
             continue
+        if not _is_owned_pr_dir(child, pr_number):
+            continue
         try:
-            shutil.rmtree(child)
-            removed.append(str(child))
+            if (child / ".git").exists() and repo_root is not None:
+                code, out = runner(["git", "-C", str(repo_root), "worktree", "remove", str(child)], timeout=30)
+                if code != 0:
+                    warnings.append(f"failed to remove git worktree {child}: {out.strip()}")
+                    continue
+                removed.append(str(child))
+            elif (child / ".crust-in-review-pr").is_file() or not (child / ".git").exists():
+                shutil.rmtree(child)
+                removed.append(str(child))
+            else:
+                warnings.append(f"skipped git worktree without repo_root: {child}")
         except OSError as exc:
             warnings.append(f"failed to remove {child}: {exc}")
     return removed, warnings
@@ -488,12 +528,17 @@ def _run_cleanup(
     *,
     no_cleanup: bool,
     worktree_root: Path | None,
+    pr_number: int | None,
     docker_bin: str,
     remove_volumes_fn: Callable[[str], tuple[list[str], list[str]]],
+    repo_root: Path | None = None,
+    run_fn: RunFn | None = None,
 ) -> dict[str, object]:
     if no_cleanup:
         return {"worktrees_removed": [], "volumes_removed": [], "warnings": []}
-    wt_removed, warnings = cleanup_owned_worktrees(worktree_root)
+    wt_removed, warnings = cleanup_owned_worktrees(
+        worktree_root, pr_number=pr_number, repo_root=repo_root, run_fn=run_fn
+    )
     vol_removed: list[str] = []
     try:
         removed, failed = remove_volumes_fn(docker_bin)
@@ -551,13 +596,16 @@ class InReviewProcessor:
         self.lean_review_script = lean_review_script or (ROOT / "scripts" / "pr-lean-review")
 
     def verify_maintainer_authority(self) -> str:
-        """Confirm the acting GitHub login holds admin, maintain, or write permission."""
-        actor = self.actor
-        if not actor:
-            code, output = self.run_fn([self.gh_bin, "api", "user", "--jq", ".login"], timeout=30)
-            actor = output.strip()
-            if code != 0 or not actor:
-                raise ValueError("cannot resolve acting GitHub login; refusing to mutate")
+        """Confirm the acting token login matches --actor (if given) and holds write permission."""
+        code, output = self.run_fn([self.gh_bin, "api", "user", "--jq", ".login"], timeout=30)
+        resolved = output.strip()
+        if code != 0 or not resolved:
+            raise ValueError("cannot resolve acting GitHub login; refusing to mutate")
+        if self.actor and resolved != self.actor:
+            raise ValueError(
+                f"acting token login '{resolved}' does not match requested --actor '{self.actor}'"
+            )
+        actor = resolved
         if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?", actor):
             raise ValueError(f"invalid acting GitHub login: {actor!r}")
         code, perm_out = self.run_fn(
@@ -601,7 +649,9 @@ class InReviewProcessor:
         )
         if not isinstance(payload, dict) or payload.get("errors"):
             raise ValueError(f"PR #{pr_number} reviewThreads GraphQL query failed")
-        pr_data = payload["data"]["repository"]["pullRequest"]
+        data = payload.get("data")
+        repo_data = data.get("repository") if isinstance(data, dict) else None
+        pr_data = repo_data.get("pullRequest") if isinstance(repo_data, dict) else None
         if not isinstance(pr_data, dict):
             raise ValueError(f"PR #{pr_number} not found in {self.repository}")
         threads = validated_connection(pr_data.get("reviewThreads"), "review threads")
@@ -670,6 +720,28 @@ class InReviewProcessor:
     def process_pr(self, pr_number: int) -> dict[str, object]:
         result: dict[str, object] = {"pr": pr_number, "repository": self.repository, "action": "unknown"}
         pr = self._fetch_pr_view(pr_number)
+        if pr.get("state") == "MERGED":
+            if not self.dry_run and not FACTORY_DELIVERY_MARKER_RE.search(str(pr.get("body") or "")):
+                closing_refs = pr.get("closingIssuesReferences") or []
+                closing_issues = [
+                    int(ref["number"])
+                    for ref in closing_refs
+                    if isinstance(ref, dict) and isinstance(ref.get("number"), int) and ref["number"] > 0
+                ]
+                try:
+                    synced = sync_project_done(
+                        self.forge, self.repository, self.owner, self.project_number, pr_number, closing_issues
+                    )
+                    if synced:
+                        result["action"] = "merged_synced"
+                        result["project_synced"] = synced
+                        return result
+                except (ValueError, RuntimeError, KeyError, TypeError, OSError) as exc:
+                    result["action"] = "error"
+                    result["project_sync_error"] = str(exc)
+                    return result
+            result["action"] = "skipped_closed"
+            return result
         if pr.get("state") != "OPEN":
             result["action"] = "skipped_closed"
             return result
@@ -678,6 +750,9 @@ class InReviewProcessor:
             return result
         if pr.get("baseRefName") != "main":
             result["action"] = "skipped_base"
+            return result
+        if pr.get("isCrossRepository") is not False:
+            result["action"] = "skipped_cross_repo"
             return result
         head_sha = str(pr.get("headRefOid") or "")
         base_sha = str(pr.get("baseRefOid") or "")
@@ -777,7 +852,7 @@ class InReviewProcessor:
             result["changes_requested"] = changes_requested
             result["findings_count"] = len(actionable)
             if self.revision_cmd and actionable and pr.get("isCrossRepository") is not True:
-                dispatched = _count_revision_dispatches(comments, head_sha)
+                dispatched = _count_revision_dispatches(comments)
                 if dispatched >= self.max_revisions:
                     result["action"] = "revision_budget_exhausted"
                     return result
@@ -814,19 +889,35 @@ class InReviewProcessor:
             result["action"] = "ready_to_merge"
             return result
 
-        # Pre-merge live TOCTOU re-check on PR state, threads, and comments.
+        # Pre-merge live TOCTOU re-check on PR state, marker, CI, review, threads, and comments.
         live_pr = self._fetch_pr_view(pr_number)
         live_data, live_threads = self._fetch_pr_threads(pr_number)
         live_comments = self.forge.fetch_issue_comments(pr_number)
         live_unresolved = [t for t in live_threads if isinstance(t, dict) and t.get("isResolved") is not True]
+        live_ci_green, _live_ci_detail = evaluate_ci_rollup(
+            live_pr.get("statusCheckRollup"), required_names
+        )
+        live_droid_clean = False
+        try:
+            _lr_id, _lr_state, lr_resolved = completed_review_details(
+                self.forge, live_comments, head_sha, pr_number, "main", base_sha, require_resolved=False
+            )
+            live_droid_clean = bool(lr_resolved)
+        except (ReviewEvidencePending, ReviewEvidenceMissing):
+            live_droid_clean = False
+        live_fallback_clean = has_clean_claude_fallback_review(live_comments, head_sha)
         if (
             live_pr.get("state") != "OPEN"
             or live_pr.get("isDraft") is not False
+            or live_pr.get("isCrossRepository") is not False
             or live_pr.get("baseRefName") != "main"
             or live_pr.get("headRefOid") != head_sha
             or live_pr.get("baseRefOid") != base_sha
+            or FACTORY_DELIVERY_MARKER_RE.search(str(live_pr.get("body") or ""))
             or str(live_pr.get("mergeable") or "").upper() != "MERGEABLE"
             or str(live_pr.get("mergeStateStatus") or "").upper() not in ("CLEAN", "HAS_HOOKS")
+            or not live_ci_green
+            or (not live_droid_clean and not live_fallback_clean)
             or live_data.get("reviewDecision") == "CHANGES_REQUESTED"
             or live_unresolved
             or unaddressed_lean_review(live_comments, head_sha, base_sha)
@@ -836,22 +927,29 @@ class InReviewProcessor:
             return result
 
         self._merge_pr(pr_number, head_sha)
+        result["action"] = "merged"
         closing_refs = live_pr.get("closingIssuesReferences") or []
         closing_issues = [
             int(ref["number"])
             for ref in closing_refs
             if isinstance(ref, dict) and isinstance(ref.get("number"), int) and ref["number"] > 0
         ]
-        result["project_synced"] = sync_project_done(
-            self.forge, self.repository, self.owner, self.project_number, pr_number, closing_issues
-        )
+        try:
+            result["project_synced"] = sync_project_done(
+                self.forge, self.repository, self.owner, self.project_number, pr_number, closing_issues
+            )
+        except (ValueError, RuntimeError, KeyError, TypeError, OSError) as exc:
+            result["project_synced"] = []
+            result["project_sync_error"] = str(exc)
         result["cleanup"] = _run_cleanup(
             no_cleanup=self.no_cleanup,
             worktree_root=self.worktree_root,
+            pr_number=pr_number,
             docker_bin=self.docker_bin,
             remove_volumes_fn=self.remove_volumes_fn,
+            repo_root=ROOT,
+            run_fn=self.run_fn,
         )
-        result["action"] = "merged"
         return result
 
 
@@ -927,8 +1025,13 @@ def main(argv: list[str]) -> int:
                 processor.forge, processor.repository, processor.owner, processor.project_number
             )
             pr_numbers = sorted(set(pr_numbers) | set(discovered))
-        results = [processor.process_pr(pr) for pr in pr_numbers]
-    except (ValueError, RuntimeError, KeyError, OSError) as exc:
+        results: list[dict[str, object]] = []
+        for pr in pr_numbers:
+            try:
+                results.append(processor.process_pr(pr))
+            except (ValueError, RuntimeError, KeyError, TypeError, OSError) as exc:
+                results.append({"pr": pr, "repository": repo, "action": "error", "reason": str(exc)})
+    except (ValueError, RuntimeError, KeyError, TypeError, OSError) as exc:
         print(f"process-in-review: {exc}", file=sys.stderr)
         return 1
 
@@ -936,5 +1039,8 @@ def main(argv: list[str]) -> int:
         print(json.dumps({"repository": repo, "results": results}, indent=2))
     else:
         print(format_results(results))
-    error_actions = {"lean_review_error", "revision_error", "conflict_blocked"}
-    return 1 if any(r.get("action") in error_actions for r in results) else 0
+    error_actions = {"lean_review_error", "revision_error", "conflict_blocked", "error"}
+    has_error = any(
+        r.get("action") in error_actions or bool(r.get("project_sync_error")) for r in results
+    )
+    return 1 if has_error else 0

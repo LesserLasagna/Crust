@@ -157,7 +157,8 @@ just process-in-review 42 --no-merge     # review/triage PR #42 without merging
 - Defers PRs carrying `<!-- crust-factory-delivery:v1 issue=<N> kind=... -->`
   as `delegated_factory` so the two-PR `delivery.py` contract is never broken.
 - Runs `scripts/pr-lean-review` on heads lacking an exact `(head, base)`
-  review, and passes `--require-claude` when `--require-lean-review` is set.
+  review (skipping gracefully when local `claude` is absent unless
+  `--require-lean-review` is set, which passes `--require-claude`).
 - For PRs strictly authored by verified `Bot` login `dependabot[bot]`, posts
   an idempotent `<!-- crust-dependabot-review:v1 head=<sha> -->` `@droid review`
   comment once required CI checks pass (never via `pull_request_target`), and

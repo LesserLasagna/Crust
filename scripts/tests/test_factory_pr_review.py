@@ -869,6 +869,8 @@ class SharedForgeHelpersTests(unittest.TestCase):
             is_dependabot_author,
         )
 
+        self.assertTrue(is_dependabot_author({"is_bot": True, "login": "app/dependabot"}))
+        self.assertFalse(is_dependabot_author({"is_bot": False, "login": "app/dependabot"}))
         self.assertTrue(is_dependabot_author({"__typename": "Bot", "login": "dependabot"}))
         self.assertTrue(is_dependabot_author({"__typename": "Bot", "login": "dependabot[bot]"}))
         self.assertTrue(is_dependabot_author({"type": "Bot", "login": "dependabot[bot]"}))
