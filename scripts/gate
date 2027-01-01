@@ -610,7 +610,7 @@ if [ -n "$failed" ] && [ "${GATE_KEEP_GOING:-0}" != 1 ]; then
   record wasm-clippy 'not run (an earlier step failed)'
 elif ! command -v cargo >/dev/null 2>&1 || ! command -v cargo-clippy >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
   step wasm-clippy cargo cargo-clippy jq -- true
-elif ! wasm_pkgs_out=$(wasm_cdylib_packages); then
+elif ! load_workspace_meta || ! wasm_pkgs_out=$(wasm_cdylib_packages); then
   step wasm-clippy cargo cargo-clippy jq -- false
 elif [ -n "$wasm_pkgs_out" ]; then
   mapfile -t wasm_pkgs <<<"$wasm_pkgs_out"

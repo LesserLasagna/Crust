@@ -728,6 +728,9 @@ grep -q 'wasm-clippy   PASS' "$tmp/wasm-full.log" \
 run_wasm_gate check >"$tmp/wasm-check.log" 2>&1 || fail 'wasm-ws check gate failed'
 grep -q '^clippy --target wasm32-unknown-unknown -p app --lib --tests --locked --offline -- -D warnings ' "$tmp/cargo-args" \
   || fail 'unscoped check did not run wasm-clippy for cdylib crate app'
+meta_calls=$(grep -c '^metadata ' "$tmp/cargo-args")
+[ "$meta_calls" -eq 1 ] \
+  || fail "unscoped check called cargo metadata $meta_calls times instead of reusing workspace_meta"
 
 : >"$tmp/cargo-args"
 GATE_SNAPSHOT=1 run_wasm_gate check >"$tmp/wasm-snapshot-check.log" 2>&1 || fail 'wasm-ws snapshot check gate failed'
