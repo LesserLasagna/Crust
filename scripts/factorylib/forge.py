@@ -346,15 +346,13 @@ def select_latest_check_run(runs, *, context, head_sha, integration_id=None, app
 
 
 def fetch_head_commit_statuses(forge, head_sha):
-    """Fetch bounded exact-head commit statuses from GitHub REST API; fail closed if truncated."""
-    payload = forge.api(f"commits/{head_sha}/status?per_page={PER_PAGE}")
-    if not isinstance(payload, dict) or not isinstance(payload.get("statuses"), list):
+    """Fetch bounded exact-head author-bearing commit statuses from GitHub REST API."""
+    payload = forge.api(f"commits/{head_sha}/statuses?per_page={PER_PAGE}")
+    if not isinstance(payload, list):
         raise ValueError("commit status readback is malformed")
-    statuses = payload["statuses"]
-    total = payload.get("total_count")
-    if len(statuses) >= PER_PAGE or (isinstance(total, int) and total > len(statuses)):
+    if len(payload) >= PER_PAGE:
         raise ValueError("commit status readback exceeds its bound")
-    return statuses
+    return payload
 
 
 def _jobs_have_succeeded_droid_steps(jobs):
@@ -1085,7 +1083,8 @@ def completed_tagged_dependabot_review(forge, comments, head, base_ref):
                 run_obj.get("conclusion") != "success"
                 or (active_att is not None and isinstance(live_att, int) and live_att > active_att)
             ):
-                failed_orders.append(session_order)
+                superseded_att = active_att if (active_att is not None and isinstance(live_att, int) and live_att > active_att) else session_att
+                failed_orders.append(_session_order_key(run_obj, rid, superseded_att))
         for done in _standalone_markers(
             top_level, r"droid-review-completed:v1 head=([a-f0-9]{40}) run=([0-9]+) attempt=([0-9]+)"
         ):
@@ -1097,11 +1096,10 @@ def completed_tagged_dependabot_review(forge, comments, head, base_ref):
                 continue
             live_att = run_obj.get("run_attempt")
             if isinstance(live_att, int) and att < live_att:
-                order = _session_order_key(run_obj, rid, live_att)
                 if run_obj.get("status") != "completed":
-                    pending_sessions.append(order)
+                    pending_sessions.append(_session_order_key(run_obj, rid, live_att))
                 else:
-                    failed_orders.append(order)
+                    failed_orders.append(_session_order_key(run_obj, rid, att))
                 continue
             session_order = _session_order_key(run_obj, rid, att)
             if run_obj.get("status") in PENDING_RUN_STATUSES and run_obj.get("conclusion") is None:
@@ -1131,6 +1129,15 @@ def completed_tagged_dependabot_review(forge, comments, head, base_ref):
     ):
         return "pending", None
     if any(all(not _is_known_strictly_older(f, rec[0]) for rec in completed_by_key.values()) for f in failed_orders):
+        open_findings = [
+            rec for rec in completed_by_key.values()
+            if rec[1] == "findings"
+            and all(not _is_known_strictly_older(rec[0], c[0]) for c in completed_by_key.values() if c[1] == "clean")
+        ]
+        if open_findings:
+            latest_open = _latest_session_winners(open_findings, lambda rec: rec[0])
+            target = latest_open[0] if latest_open else open_findings[-1]
+            return "findings", target[2]
         return "missing", None
     if completed_by_key:
         winners = _latest_session_winners(list(completed_by_key.values()), lambda rec: rec[0])

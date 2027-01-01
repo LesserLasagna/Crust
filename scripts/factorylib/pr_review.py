@@ -478,10 +478,9 @@ def extract_lean_review_findings(
             saw_blank_after_prose = False
     if len(structured) < LEAN_FINDING_MAX_ITEMS:
         _flush()
-    if structured:
-        return structured[:LEAN_FINDING_MAX_ITEMS]
-    if preamble:
-        return preamble[:LEAN_FINDING_MAX_ITEMS]
+    if structured or preamble:
+        combined = structured + preamble
+        return combined[:LEAN_FINDING_MAX_ITEMS]
     body_text = "\n".join(line for line in lines if not VERDICT_LINE_RE.fullmatch(line.strip()))
     fallback = _sanitize_untrusted_excerpt(body_text, LEAN_FINDING_MAX_CHARS)
     return [fallback or f"Unaddressed Claude lean-review findings on head {head_sha[:7]}"]

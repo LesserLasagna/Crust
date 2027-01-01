@@ -166,8 +166,8 @@ class FakeForge:
             return {"permission": self.permission}
         if "actions/workflows/" in suffix:
             return {"workflow_runs": [], "total_count": 0}
-        if "/status" in base:
-            return {"state": "pending", "statuses": [], "total_count": 0}
+        if "/statuses" in base:
+            return []
         return {}
 
     def read_paginated(self, path: str):
@@ -327,6 +327,29 @@ class ProvenanceTests(unittest.TestCase):
         sup_comment = {"user": {"login": "github-actions[bot]"}, "body": f"<!-- droid-review-completed:v1 head={HEAD_A} run=206 attempt=1 -->"}
         forge_sup_newer = FakeForge(api_map={runs_path: {"workflow_runs": [run_obj, sup_newer], "total_count": 2}, "actions/runs/202/attempts/1/jobs?per_page=100": jobs_obj})
         self.assertEqual(completed_tagged_dependabot_review(forge_sup_newer, [done, trig, sup_comment], HEAD_A, "main")[0], "missing")
+        # Clean rerun attempt 2 of the SAME run is not blocked by stale attempt 1 marker (Opus F2)
+        sup_att2_done = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                f"<!-- droid-review-state:v1 {{\"head\":\"{HEAD_A}\",\"findings\":[]}} -->\n"
+                f"<!-- droid-review-completed:v1 head={HEAD_A} run=206 attempt=2 -->"
+            ),
+        }
+        forge_rerun_ok = FakeForge(api_map={
+            runs_path: {"workflow_runs": [sup_newer], "total_count": 1},
+            "actions/runs/206/attempts/2/jobs?per_page=100": jobs_obj,
+        })
+        self.assertEqual(completed_tagged_dependabot_review(forge_rerun_ok, [trig, sup_comment, sup_att2_done], HEAD_A, "main")[0], "clean")
+        # Failed newer tagged review preserves earlier authenticated open findings (Droid 42caabf #1)
+        dep_finding_open = {"id": "f1", "sev": "P1", "path": "a.py", "line": 1, "title": "Vuln", "body": "Fix", "state": "open"}
+        done_finding = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                f"<!-- droid-review-state:v1 {json.dumps({'head': HEAD_A, 'findings': [dep_finding_open]})} -->\n"
+                f"<!-- droid-review-completed:v1 head={HEAD_A} run=202 attempt=1 -->"
+            ),
+        }
+        self.assertEqual(completed_tagged_dependabot_review(forge_newer_fail, [done_finding, trig, failed_comment], HEAD_A, "main")[0], "findings")
         # Empty runs returns missing even if another PR has a pending run (Opus subset2 F1)
         other_pending = {"id": 303, "run_attempt": 1, "path": ".github/workflows/droid.yml", "head_branch": "main", "status": "in_progress", "conclusion": None, "created_at": "2027-01-01T00:02:00Z"}
         forge_other = FakeForge(api_map={runs_path: {"workflow_runs": [other_pending], "total_count": 1}})
@@ -556,14 +579,14 @@ class InReviewProcessorTests(unittest.TestCase):
         })
         with self.assertRaises(ReviewEvidenceFailed):
             completed_review_details(op_forge, [], HEAD_A, 42, "main", BASE_A, require_resolved=False)
-        # Earlier authenticated unresolved finding + newer operational failure raises plain ValueError (Droid b94ab33 #2)
-        sec_finding = {"id": "sec1", "severity": "P1", "security": True, "path": "a.py", "line": 1, "title": "Vuln", "body": "Fix", "state": "open"}
+        # Earlier authenticated unresolved finding + newer operational failure raises plain ValueError (Droid b94ab33 #2 / 42caabf #5)
+        sec_finding = {"id": "sec1", "sev": "P1", "security": True, "path": "a.py", "line": 1, "title": "Vuln", "body": "Fix", "state": "open"}
         finding_summary = {
             "user": {"login": "github-actions[bot]"},
             "body": (
                 "<!-- droid-review-summary:v1 -->\n"
                 f"<!-- droid-review-state:v1 {json.dumps({'head': HEAD_A, 'securityReviewedHead': HEAD_A, 'securityReviewedBase': BASE_A, 'findings': [sec_finding]})} -->\n"
-                "Security review: 1 open security finding.\n"
+                "Security review: 1 open finding.\n"
                 f"<!-- droid-review-completed:v1 head={HEAD_A} run=300 attempt=1 -->"
             ),
         }
@@ -577,6 +600,15 @@ class InReviewProcessorTests(unittest.TestCase):
             {"name": "Verify the pinned review environment", "status": "completed", "conclusion": "success"},
             {"name": "Run Droid Auto Review", "status": "completed", "conclusion": "success"},
         ]}]}
+        prior_only_forge = FakeForge(api_map={
+            "actions/workflows/droid-review.yml/runs": {"workflow_runs": [prior_ok_run], "total_count": 1},
+            "actions/runs/300": prior_ok_run,
+            "actions/runs/300/attempts/1/jobs?per_page=100": prior_jobs,
+        })
+        prior_rid, _prior_state, prior_resolved = completed_review_details(
+            prior_only_forge, [finding_summary], HEAD_A, 42, "main", BASE_A, require_resolved=False
+        )
+        self.assertEqual((prior_rid, prior_resolved), (300, False))
         sec_forge = FakeForge(api_map={
             "actions/workflows/droid-review.yml/runs": {"workflow_runs": [prior_ok_run, op_run], "total_count": 2},
             "actions/runs/300": prior_ok_run,
@@ -664,14 +696,34 @@ class InReviewProcessorTests(unittest.TestCase):
         # Passing neutral/skipped conclusions accepted for app-bound check runs (Droid b94ab33 #5)
         self.assertTrue(evaluate_ci_rollup([{"__typename": "CheckRun", "name": "gate", "status": "COMPLETED", "conclusion": "NEUTRAL"}], req, check_runs=neutral_runs, head_sha=HEAD_A)[0])
         self.assertTrue(evaluate_ci_rollup([{"__typename": "CheckRun", "name": "gate", "status": "COMPLETED", "conclusion": "SKIPPED"}], req, check_runs=skipped_runs, head_sha=HEAD_A)[0])
-        # App-authored commit status satisfies app-bound requirement while wrong app or User is rejected (Droid b94ab33 #6)
-        good_statuses = [{"context": "gate", "state": "success", "creator": {"type": "Bot", "login": "github-actions[bot]"}}]
-        user_statuses = [{"context": "gate", "state": "success", "creator": {"type": "User", "login": "github-actions[bot]"}}]
+        # App-authored commit status satisfies app-bound requirement while wrong app or User is rejected (Droid b94ab33 #6 / 42caabf #2)
+        good_statuses = [{"id": 2, "created_at": "2027-01-01T00:02:00Z", "context": "gate", "state": "success", "creator": {"type": "Bot", "login": "github-actions[bot]"}}]
+        stale_ok_then_fail = [
+            {"id": 1, "created_at": "2027-01-01T00:01:00Z", "context": "gate", "state": "success", "creator": {"type": "Bot", "login": "github-actions[bot]"}},
+            {"id": 3, "created_at": "2027-01-01T00:03:00Z", "context": "gate", "state": "failure", "creator": {"type": "Bot", "login": "github-actions[bot]"}},
+        ]
+        user_statuses = [{"id": 2, "created_at": "2027-01-01T00:02:00Z", "context": "gate", "state": "success", "creator": {"type": "User", "login": "github-actions[bot]"}}]
         resolver = lambda slug: 15368 if slug == "github-actions" else 99999
         status_rollup = [{"__typename": "StatusContext", "context": "gate", "state": "SUCCESS"}]
         self.assertTrue(evaluate_ci_rollup(status_rollup, req, check_runs=[], commit_statuses=good_statuses, head_sha=HEAD_A, resolve_app_id=resolver)[0])
+        self.assertFalse(evaluate_ci_rollup(status_rollup, req, check_runs=[], commit_statuses=stale_ok_then_fail, head_sha=HEAD_A, resolve_app_id=resolver)[0])
+        # Passing check run must not mask fresher failing/pending commit status (Droid 42caabf #6)
+        self.assertFalse(evaluate_ci_rollup(status_rollup, req, check_runs=right_runs, commit_statuses=stale_ok_then_fail, head_sha=HEAD_A, resolve_app_id=resolver)[0])
         self.assertFalse(evaluate_ci_rollup(status_rollup, req, check_runs=[], commit_statuses=user_statuses, head_sha=HEAD_A, resolve_app_id=resolver)[0])
         self.assertFalse(evaluate_ci_rollup(status_rollup, req, check_runs=[], commit_statuses=good_statuses, head_sha=HEAD_A, resolve_app_id=lambda _s: 99999)[0])
+        # Transient app lookup failure is not cached across retries (Droid 42caabf #7)
+        app_calls = {"n": 0}
+        class FlakyAppForge(FakeForge):
+            def read(self, *args: str):
+                if args[:2] == ("api", "apps/github-actions"):
+                    app_calls["n"] += 1
+                    if app_calls["n"] == 1:
+                        raise ValueError("transient")
+                    return {"slug": "github-actions", "id": 15368}
+                return super().read(*args)
+        flaky_proc = self._proc(FlakyAppForge(), [])
+        self.assertIsNone(flaky_proc._resolve_app_id("github-actions"))
+        self.assertEqual(flaky_proc._resolve_app_id("github-actions"), 15368)
         # End-to-end Dependabot does not trigger review when wrong app reports same-name check
         dep = {"is_bot": True, "login": "app/dependabot"}
         forge = FakeForge(

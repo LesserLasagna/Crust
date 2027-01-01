@@ -995,13 +995,12 @@ class Delivery:
                     if not unaddressed_lean_review(comments_final, head, base_oid):
                         return None
                     comments_after_refresh = c.forge.fetch_issue_comments(pr["number"])
+                    final_ids = self._refresh_live_pr_review_state(
+                        pr["number"], expected_head=head, expected_base=base_oid,
+                        expected_draft=False,
+                    )
                     if not unaddressed_lean_review(comments_after_refresh, head, base_oid):
                         return None
-                    if comments_after_refresh != comments_final:
-                        final_ids = self._refresh_live_pr_review_state(
-                            pr["number"], expected_head=head, expected_base=base_oid,
-                            expected_draft=False,
-                        )
                     fresh_findings = extract_lean_review_findings(comments_after_refresh, head, base_oid)
                     if fresh_state is None:
                         if final_ids:

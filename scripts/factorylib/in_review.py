@@ -171,6 +171,12 @@ def _parse_rollup_status(rollup: object) -> tuple[dict[str, str], list[str], lis
 _BOT_LOGIN_RE = re.compile(r"^([A-Za-z0-9-]+)\[bot\]$")
 
 
+def _status_order_key(status: dict[str, object], index: int) -> tuple[str, int, int]:
+    stamp = str(status.get("created_at") or status.get("updated_at") or "")
+    status_id = status.get("id") if isinstance(status.get("id"), int) else 0
+    return (stamp, status_id, -index)
+
+
 def _source_bound_check_ok(
     ctx: str,
     integration_id: int,
@@ -180,21 +186,19 @@ def _source_bound_check_ok(
     head_sha: str | None,
     resolve_app_id: Callable[[str], int | None] | None,
 ) -> bool:
+    saw_source = False
     if check_runs is not None and head_sha:
-        latest = select_latest_check_run(
+        latest_run = select_latest_check_run(
             check_runs, context=ctx, head_sha=head_sha, integration_id=integration_id
         )
-        if latest is not None:
-            return latest.get("status") == "completed" and latest.get("conclusion") in (
-                "success",
-                "neutral",
-                "skipped",
-            )
+        if latest_run is not None:
+            saw_source = True
+            if _rollup_item_state(latest_run)[1] != "SUCCESS":
+                return False
     if commit_statuses is not None and resolve_app_id is not None:
-        for status in commit_statuses:
+        matching_statuses: list[tuple[tuple[str, int, int], dict[str, object]]] = []
+        for idx, status in enumerate(commit_statuses):
             if not isinstance(status, dict) or status.get("context") != ctx:
-                continue
-            if str(status.get("state") or "").lower() != "success":
                 continue
             creator = status.get("creator")
             if not isinstance(creator, dict) or creator.get("type") != "Bot":
@@ -203,8 +207,13 @@ def _source_bound_check_ok(
             if not login_match:
                 continue
             if resolve_app_id(login_match.group(1)) == integration_id:
-                return True
-    return False
+                matching_statuses.append((_status_order_key(status, idx), status))
+        if matching_statuses:
+            saw_source = True
+            matching_statuses.sort(key=lambda pair: pair[0], reverse=True)
+            if str(matching_statuses[0][1].get("state") or "").lower() != "success":
+                return False
+    return saw_source
 
 
 def evaluate_ci_rollup(
@@ -584,7 +593,8 @@ class InReviewProcessor:
                 resolved = data["id"]
         except (ValueError, RuntimeError, KeyError, TypeError, OSError):
             resolved = None
-        self._app_id_cache[slug] = resolved
+        if resolved is not None:
+            self._app_id_cache[slug] = resolved
         return resolved
 
     def _fetch_source_bound_ci(

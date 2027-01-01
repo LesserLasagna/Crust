@@ -973,6 +973,16 @@ class SharedForgeHelpersTests(unittest.TestCase):
         self.assertEqual(len(many_findings), 12)
         self.assertIn("Finding #12", many_findings[-1])
         self.assertFalse(any("Intro paragraph" in item for item in many_findings))
+        # Actionable prose is preserved after structured findings when budget remains (Droid 42caabf #4)
+        mixed_short = (
+            f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=findings -->\n"
+            "Standalone bug in scripts/a.py:9 drops errors.\n\n"
+            "- Bullet bug in scripts/b.py:4.\nVerdict: FINDINGS"
+        )
+        short_findings = extract_lean_review_findings([trusted_comment(mixed_short)], HEAD_A, BASE_A)
+        self.assertEqual(len(short_findings), 2)
+        self.assertIn("scripts/b.py:4", short_findings[0])
+        self.assertIn("scripts/a.py:9", short_findings[1])
 
     def test_forge_fetch_issue_comments_and_pr_diff_raw(self):
         forge_full = Forge("LesserLasagna/Crust", execute=lambda _cmd, timeout=30: (0, json.dumps([{"id": 1}] * 100)))
