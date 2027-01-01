@@ -1337,3 +1337,87 @@ fn live_api_matches_core_and_headless_byte_for_byte() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn http_canvas_new_and_open_clear_active_drags_and_make_releases_noop() {
+    use crust_core::{Color, Point, SelectionRect, Tool};
+
+    use crate::state::{
+        ActiveSelection, CanvasResizeDrag, PointerButton, ResizeHandle, SelectionResizeHandle,
+        WebFileIntent,
+    };
+
+    let seed = |state: &mut PaintAppState| {
+        state.set_tool(Tool::Pencil);
+        state.begin_stroke(Point::new(0, 0), PointerButton::Primary);
+        state.end_stroke();
+        state.begin_stroke(Point::new(1, 1), PointerButton::Primary);
+        state.end_stroke();
+        assert!(state.undo());
+        assert!(state.history_flash.is_some());
+        state.selection = Some(ActiveSelection {
+            bounds: SelectionRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            floating: None,
+        });
+        state.begin_selection_resize(SelectionResizeHandle::SouthEast);
+        state.update_selection_resize(4.0, 4.0, false);
+        state.resize_drag = Some(CanvasResizeDrag {
+            handle: ResizeHandle::BottomRight,
+            preview_width: 30,
+            preview_height: 24,
+        });
+        state.startup_canvas_pending_limit_check = true;
+    };
+
+    let assert_replaced = |state: &mut PaintAppState, expected_gen: u64, w: u32, h: u32| {
+        assert_eq!(state.document_generation, expected_gen);
+        assert!(state.resize_drag.is_none());
+        assert!(state.selection_resize_drag.is_none());
+        assert!(state.history_flash.is_none());
+        assert!(!state.startup_canvas_pending_limit_check);
+        assert_eq!(
+            state.take_web_intent(),
+            Some(WebFileIntent::ClearRetainedHandle)
+        );
+        state.commit_canvas_resize();
+        state.commit_selection_resize();
+        assert_eq!((state.canvas.width(), state.canvas.height()), (w, h));
+    };
+
+    let mut state = PaintAppState::with_canvas(Canvas::new(8, 8, Color::WHITE).unwrap());
+    seed(&mut state);
+    let gen0 = state.document_generation;
+    let new_body = serde_json::to_vec(&json!({"width": 11, "height": 7})).unwrap();
+    let new_resp = execute_command(
+        &mut state,
+        parse_route("POST", "/v1/canvas/new", &new_body).unwrap(),
+    );
+    assert_eq!(new_resp.status, 200);
+    assert_replaced(&mut state, gen0 + 1, 11, 7);
+
+    let dir = temp_dir("replace-doc");
+    let png_path = dir.join("opened.png");
+    fs::write(
+        &png_path,
+        Canvas::new(9, 6, Color::BLUE)
+            .unwrap()
+            .to_png_bytes()
+            .unwrap(),
+    )
+    .unwrap();
+    seed(&mut state);
+    let gen1 = state.document_generation;
+    let open_body = serde_json::to_vec(&json!({"path": png_path.to_string_lossy()})).unwrap();
+    let open_resp = execute_command(
+        &mut state,
+        parse_route("POST", "/v1/canvas/open", &open_body).unwrap(),
+    );
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(open_resp.status, 200);
+    assert_replaced(&mut state, gen1 + 1, 9, 6);
+}

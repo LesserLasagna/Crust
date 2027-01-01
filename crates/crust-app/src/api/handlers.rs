@@ -13,7 +13,7 @@ use super::http::{ApiError, HttpResponse};
 use super::schema::{
     self, ApiCommand, EyedropperSlot, ResizeMode, TransformTarget, ZoomAction, ZoomStep,
 };
-use crate::state::{ActiveModal, ActiveSelection, PaintAppState};
+use crate::state::{ActiveSelection, PaintAppState};
 use crate::updates::{AppMetadata, UpdateCheckState, running_version};
 
 /// Embedded `OpenAPI` 3.1 specification served on `GET /openapi.yaml`.
@@ -527,17 +527,7 @@ fn exec_canvas_new(
 ) -> Result<HttpResponse, ApiError> {
     let canvas = Canvas::new(width, height, fill.unwrap_or(Color::WHITE))
         .map_err(|err| ApiError::unprocessable("invalid_dimensions", err.to_string()))?;
-    state.canvas = canvas;
-    state.document_generation = state.document_generation.wrapping_add(1);
-    state.startup_canvas_pending_limit_check = false;
-    state.history.clear();
-    state.active_path = None;
-    state.drag = None;
-    state.selection = None;
-    state.text_entry = None;
-    state.modal = ActiveModal::None;
-    state.texture_dirty = true;
-    state.status_message = format!("Created {width}x{height} canvas");
+    state.replace_document(canvas, None);
     Ok(mutation_ok(state, state.status_message.clone()))
 }
 
@@ -552,19 +542,7 @@ fn exec_canvas_open(state: &mut PaintAppState, path: &str) -> Result<HttpRespons
         }
         Err(err) => return Err(ApiError::unprocessable("open_failed", err.to_string())),
     };
-    let w = loaded.width();
-    let h = loaded.height();
-    state.canvas = loaded;
-    state.document_generation = state.document_generation.wrapping_add(1);
-    state.startup_canvas_pending_limit_check = false;
-    state.history.clear();
-    state.active_path = Some(PathBuf::from(path));
-    state.drag = None;
-    state.selection = None;
-    state.text_entry = None;
-    state.modal = ActiveModal::None;
-    state.texture_dirty = true;
-    state.status_message = format!("Opened {path} ({w}x{h})");
+    state.replace_document(loaded, Some(PathBuf::from(path)));
     Ok(mutation_ok(state, state.status_message.clone()))
 }
 

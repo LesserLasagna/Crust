@@ -1338,19 +1338,7 @@ impl PaintAppState {
         };
 
         match Canvas::new(w, h, self.preferences.default_background_color) {
-            Ok(new_canvas) => {
-                self.canvas = new_canvas;
-                self.document_generation = self.document_generation.wrapping_add(1);
-                self.history.clear();
-                self.active_path = None;
-                self.drag = None;
-                self.selection = None;
-                self.text_entry = None;
-                self.texture_dirty = true;
-                self.modal = ActiveModal::None;
-                self.pending_web_intent = Some(WebFileIntent::ClearRetainedHandle);
-                self.status_message = format!("Created {w}x{h} canvas");
-            }
+            Ok(new_canvas) => self.replace_document(new_canvas, None),
             Err(err) => {
                 *error = Some(err.to_string());
             }

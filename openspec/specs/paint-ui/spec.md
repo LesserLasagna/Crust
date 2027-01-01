@@ -275,6 +275,14 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 - WHEN it is confirmed
 - THEN the entry closes without pushing history or dirtying the canvas
 
+### Requirement: Unified Document Replacement Lifecycle
+`PaintAppState::replace_document` SHALL own replacing the active canvas for New Canvas, Open (path/bytes), and HTTP `canvas/new`/`canvas/open`, bumping `document_generation`, clearing `history`, `startup_canvas_pending_limit_check`, `pending_after_save`, `pending_dropped_file`, `modal`, and transients (`drag`, `resize_drag`, `selection_resize_drag`, `selection`, `text_entry`, `history_flash`), marking `texture_dirty`, and queueing `WebFileIntent::ClearRetainedHandle`.
+
+#### Scenario: Document replacement discards active resize and selection drags
+- GIVEN a canvas with active `resize_drag`, `selection_resize_drag`, `drag`, `selection`, `text_entry`, `history_flash`, `startup_canvas_pending_limit_check`, `pending_after_save`, `pending_dropped_file`, undo history, and an open modal across Desktop GUI, `wasm32`, or the loopback HTTP bridge (CLI has no interactive state)
+- WHEN New Canvas, Open from path, Open from bytes, HTTP `canvas/new`, or HTTP `canvas/open` succeeds
+- THEN `document_generation` increments once, every transient interaction and deferred continuation is cleared, `texture_dirty` is `true`, `WebFileIntent::ClearRetainedHandle` is queued, status matches the action, and subsequent `commit_canvas_resize` / `commit_selection_resize` calls are no-ops
+
 ### Requirement: Top Bar Clickable Save Status Indicator
 `crust-app` SHALL render a clickable saved/unsaved pixel icon immediately right of the truncated document title (`Save (unsaved)` when dirty, `Saved` when clean) that invokes `save()` when no modal is open, while newly opened modals ignore `Enter` on their opening frame.
 
