@@ -1054,98 +1054,144 @@ fn capture_and_assert(
 }
 
 #[test]
-fn parity_helpers_catch_schema_omission_bounds_and_media_type_regressions() {
+fn parity_helpers_catch_request_drift_regressions_with_positive_controls() {
     let mut spec = parse_openapi_spec(OPENAPI_YAML).unwrap();
 
-    let mut no_req = spec.operations[&("POST".to_owned(), "/v1/canvas/new".to_owned())].clone();
-    no_req.request_schema = None;
+    let canvas_sample = json!({"width": 12, "height": 8, "fill": "#FFFFFFFF"});
+    let orig_canvas = spec.root["components"]["schemas"]["CanvasNewRequest"].clone();
     assert!(
-        verify_request_presence(
+        verify_object_drift(
+            &spec,
             "POST",
             "/v1/canvas/new",
-            &no_req,
-            Some(&json!({"width": 8, "height": 6})),
+            &orig_canvas,
+            &canvas_sample
         )
-        .is_err()
+        .is_ok()
     );
-
-    let mut bad_meta = spec.operations[&("GET".to_owned(), "/v1/meta".to_owned())].clone();
-    bad_meta.response_200_content_type = Some("text/plain".to_owned());
-    assert!(verify_response_against_schema(&spec, &bad_meta, "GET", "/v1/meta", b"").is_err());
-
     let canvas_req = spec.root["components"]["schemas"]["CanvasNewRequest"]["required"]
         .as_array_mut()
         .unwrap();
     canvas_req.retain(|v| v != "width");
     let canvas_schema = spec.root["components"]["schemas"]["CanvasNewRequest"].clone();
+    let err = verify_object_drift(
+        &spec,
+        "POST",
+        "/v1/canvas/new",
+        &canvas_schema,
+        &canvas_sample,
+    )
+    .unwrap_err();
     assert!(
-        verify_object_drift(
-            &spec,
-            "POST",
-            "/v1/canvas/new",
-            &canvas_schema,
-            &json!({"width": 12, "height": 8, "fill": "#FFFFFFFF"}),
-        )
-        .is_err()
+        err.contains("omission parity mismatch for 'width'"),
+        "got: {err}"
     );
 
+    let text_sample = json!({"x": 0, "y": 0, "text": "HI", "scale": 1});
+    let orig_text = spec.root["components"]["schemas"]["DrawTextRequest"].clone();
+    assert!(verify_object_drift(&spec, "POST", "/v1/draw/text", &orig_text, &text_sample).is_ok());
     spec.root["components"]["schemas"]["DrawTextRequest"]["properties"]["scale"]["maximum"] =
         json!(17);
     let text_schema = spec.root["components"]["schemas"]["DrawTextRequest"].clone();
-    assert!(
-        verify_object_drift(
-            &spec,
-            "POST",
-            "/v1/draw/text",
-            &text_schema,
-            &json!({"x": 0, "y": 0, "text": "HI", "scale": 1}),
-        )
-        .is_err()
-    );
+    let err = verify_object_drift(&spec, "POST", "/v1/draw/text", &text_schema, &text_sample)
+        .unwrap_err();
+    assert!(err.contains("rejected bound scale=17"), "got: {err}");
 
-    let mut paste_schema = spec.root["components"]["schemas"]["SelectionPasteRequest"].clone();
-    paste_schema
-        .as_object_mut()
-        .unwrap()
-        .remove("dependentRequired");
+    let paste_sample = json!({"at": {"x": 2, "y": 2}, "width": 3, "height": 3, "alpha": true});
+    let orig_paste = spec.root["components"]["schemas"]["SelectionPasteRequest"].clone();
     assert!(
         verify_object_drift(
             &spec,
             "POST",
             "/v1/selection/paste",
-            &paste_schema,
-            &json!({"at": {"x": 2, "y": 2}, "width": 3, "height": 3, "alpha": true}),
+            &orig_paste,
+            &paste_sample
         )
-        .is_err()
+        .is_ok()
     );
-
-    let mut stroke_schema = spec.root["components"]["schemas"]["DrawStrokeRequest"].clone();
-    stroke_schema["properties"]["points"]
+    let mut paste_schema = orig_paste;
+    paste_schema
         .as_object_mut()
         .unwrap()
-        .remove("maxItems");
+        .remove("dependentRequired");
+    let err = verify_object_drift(
+        &spec,
+        "POST",
+        "/v1/selection/paste",
+        &paste_schema,
+        &paste_sample,
+    )
+    .unwrap_err();
+    assert!(err.contains("omission parity mismatch"), "got: {err}");
+
+    let stroke_sample = json!({"tool": "pencil", "points": [{"x": 1, "y": 1}]});
+    let orig_stroke = spec.root["components"]["schemas"]["DrawStrokeRequest"].clone();
     assert!(
         verify_object_drift(
             &spec,
             "POST",
             "/v1/draw/stroke",
-            &stroke_schema,
-            &json!({"tool": "pencil", "points": [{"x": 1, "y": 1}]}),
+            &orig_stroke,
+            &stroke_sample
         )
-        .is_err()
+        .is_ok()
     );
+    let mut stroke_schema = orig_stroke;
+    stroke_schema["properties"]["points"]
+        .as_object_mut()
+        .unwrap()
+        .remove("maxItems");
+    let err = verify_object_drift(
+        &spec,
+        "POST",
+        "/v1/draw/stroke",
+        &stroke_schema,
+        &stroke_sample,
+    )
+    .unwrap_err();
+    assert!(err.contains("points[len=10001]"), "got: {err}");
+}
 
-    let mut no_yaml_schema =
-        spec.operations[&("GET".to_owned(), "/openapi.yaml".to_owned())].clone();
-    no_yaml_schema.response_200_schema = None;
+#[test]
+fn parity_helpers_catch_presence_and_response_regressions_with_positive_controls() {
+    let spec = parse_openapi_spec(OPENAPI_YAML).unwrap();
+
+    let canvas_sample = json!({"width": 12, "height": 8, "fill": "#FFFFFFFF"});
+    let canvas_op = spec.operations[&("POST".to_owned(), "/v1/canvas/new".to_owned())].clone();
     assert!(
-        verify_response_against_schema(&spec, &no_yaml_schema, "GET", "/openapi.yaml", b"")
-            .is_err()
+        verify_request_presence("POST", "/v1/canvas/new", &canvas_op, Some(&canvas_sample)).is_ok()
     );
+    let mut no_req = canvas_op;
+    no_req.request_schema = None;
+    let err = verify_request_presence("POST", "/v1/canvas/new", &no_req, Some(&canvas_sample))
+        .unwrap_err();
+    assert!(err.contains("without a YAML request schema"), "got: {err}");
 
-    let mut bad_png = spec.operations[&("GET".to_owned(), "/v1/canvas/png".to_owned())].clone();
+    let meta_op = spec.operations[&("GET".to_owned(), "/v1/meta".to_owned())].clone();
+    assert!(verify_response_against_schema(&spec, &meta_op, "GET", "/v1/meta", b"").is_ok());
+    let mut bad_meta = meta_op;
+    bad_meta.response_200_content_type = Some("text/plain".to_owned());
+    let err = verify_response_against_schema(&spec, &bad_meta, "GET", "/v1/meta", b"").unwrap_err();
+    assert!(err.contains("media type mismatch"), "got: {err}");
+
+    let yaml_op = spec.operations[&("GET".to_owned(), "/openapi.yaml".to_owned())].clone();
+    assert!(verify_response_against_schema(&spec, &yaml_op, "GET", "/openapi.yaml", b"").is_ok());
+    let mut no_yaml_schema = yaml_op;
+    no_yaml_schema.response_200_schema = None;
+    let err = verify_response_against_schema(&spec, &no_yaml_schema, "GET", "/openapi.yaml", b"")
+        .unwrap_err();
+    assert!(err.contains("missing 200 YAML schema"), "got: {err}");
+
+    let png_op = spec.operations[&("GET".to_owned(), "/v1/canvas/png".to_owned())].clone();
+    assert!(verify_response_against_schema(&spec, &png_op, "GET", "/v1/canvas/png", b"").is_ok());
+    let mut bad_png = png_op;
     bad_png.response_200_schema = Some(json!({"type": "integer"}));
-    assert!(verify_response_against_schema(&spec, &bad_png, "GET", "/v1/canvas/png", b"").is_err());
+    let err =
+        verify_response_against_schema(&spec, &bad_png, "GET", "/v1/canvas/png", b"").unwrap_err();
+    assert!(
+        err.contains("PNG 200 schema must be string with format binary"),
+        "got: {err}"
+    );
 }
 
 #[test]
