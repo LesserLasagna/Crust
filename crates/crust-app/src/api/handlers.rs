@@ -3,16 +3,12 @@
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use crust_core::{Color, FillMode, ImageTransform, IoError, Point, ShapeKind, StrokeTool, Tool};
+use crust_core::{Color, ImageTransform, IoError, Point, ResizeMode, StrokeTool, Tool};
 use serde_json::{Value, json};
 
 use super::http::{ApiError, HttpResponse};
-use super::schema::{
-    self, ApiCommand, EyedropperSlot, ResizeMode, TransformTarget, ZoomAction, ZoomStep,
-};
-use crate::state::{
-    CropSelectionError, PaintAppState, PlaceImageError, ShapeDrawParams, TextDrawParams,
-};
+use super::schema::{self, ApiCommand, EyedropperSlot, TransformTarget, ZoomAction, ZoomStep};
+use crate::state::{CropSelectionError, PaintAppState, PlaceImageError, TextDrawParams};
 use crate::updates::{AppMetadata, UpdateCheckState, running_version};
 
 /// Embedded `OpenAPI` 3.1 specification served on `GET /openapi.yaml`.
@@ -314,7 +310,7 @@ fn execute_command_inner(
         } => exec_canvas_resize(state, width, height, mode, fill),
         ApiCommand::CanvasClear { fill } => Ok(exec_canvas_clear(state, fill)),
         ApiCommand::DrawStroke { .. }
-        | ApiCommand::DrawShape { .. }
+        | ApiCommand::DrawShape(..)
         | ApiCommand::DrawFill { .. }
         | ApiCommand::DrawText { .. }
         | ApiCommand::DrawEyedropper { .. } => exec_draw_command(state, cmd),
@@ -352,17 +348,10 @@ fn exec_draw_command(state: &mut PaintAppState, cmd: ApiCommand) -> Result<HttpR
             tip,
             points,
         } => Ok(exec_draw_stroke(state, tool, color, size, tip, &points)),
-        ApiCommand::DrawShape {
-            kind,
-            from,
-            to,
-            color,
-            fill_mode,
-            fill_color,
-            thickness,
-        } => Ok(exec_draw_shape(
-            state, kind, from, to, color, fill_mode, fill_color, thickness,
-        )),
+        ApiCommand::DrawShape(params) => {
+            state.apply_shape(params);
+            Ok(mutation_ok(state, "Applied shape"))
+        }
         ApiCommand::DrawFill { x, y, color } => exec_draw_fill(state, x, y, color),
         ApiCommand::DrawText {
             x,
@@ -602,32 +591,6 @@ fn exec_draw_stroke(
 ) -> HttpResponse {
     state.apply_stroke(tool, color, size, tip, points);
     mutation_ok(state, "Applied stroke")
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "maps DrawShapeRequest fields directly without extra wrapper boilerplate"
-)]
-fn exec_draw_shape(
-    state: &mut PaintAppState,
-    kind: ShapeKind,
-    from: Point,
-    to: Point,
-    color: Option<Color>,
-    fill_mode: FillMode,
-    fill_color: Option<Color>,
-    thickness: u16,
-) -> HttpResponse {
-    state.apply_shape(ShapeDrawParams {
-        kind,
-        from,
-        to,
-        color,
-        fill_mode,
-        fill_color,
-        thickness,
-    });
-    mutation_ok(state, "Applied shape")
 }
 
 fn exec_draw_fill(

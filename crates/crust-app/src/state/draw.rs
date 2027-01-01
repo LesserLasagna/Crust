@@ -1,18 +1,15 @@
 //! Shared drawing, fill, eyedropper, and selection-command helpers on [`PaintAppState`].
 
-use crust_core::{Color, Point, ShapeParams};
+use crust_core::{Color, Point, SelectionRect, ShapeParams};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crust_core::{BrushTip, FillMode, SelectionRect, ShapeKind, StrokeStyle, StrokeTool, Tool};
+use crust_core::{BrushTip, FillMode, ShapeKind, StrokeTool, Tool};
 
-use super::{PaintAppState, tool_label};
-
-#[cfg(not(target_arch = "wasm32"))]
-use super::ActiveSelection;
+use super::{ActiveSelection, DragState, PaintAppState, stroke_reaches_canvas, tool_label};
 
 /// Parameters for one-shot desktop API shape drawing.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
@@ -49,6 +46,72 @@ pub(crate) enum CropSelectionError {
 }
 
 impl PaintAppState {
+    /// Paints a single freehand stamp or line segment, lazily pushing the history snapshot on
+    /// the first segment that touches the canvas.
+    fn paint_stroke_segment(
+        &mut self,
+        from: Point,
+        to: Point,
+        color: Color,
+        stamp_only: bool,
+        pending_label: &mut Option<&'static str>,
+    ) {
+        if !stroke_reaches_canvas(&self.canvas, self.style, from, to) {
+            return;
+        }
+        if let Some(label) = pending_label.take() {
+            self.history.push_labeled(&self.canvas, label);
+        }
+        if stamp_only {
+            self.canvas.draw_brush_stamp_styled(from, color, self.style);
+        } else {
+            self.canvas.draw_line(from, to, color, self.style);
+        }
+        self.texture_dirty = true;
+    }
+
+    /// Starts a freehand Pencil or Eraser stroke at `point` with `color`.
+    pub(crate) fn begin_freehand_stroke(&mut self, point: Point, color: Color) {
+        let mut pending_label = Some(tool_label(self.tool));
+        self.paint_stroke_segment(point, point, color, true, &mut pending_label);
+        self.drag = Some(DragState::Stroke {
+            last_point: point,
+            color,
+            pending_label,
+        });
+    }
+
+    /// Extends an active freehand stroke drag to `point`.
+    pub(crate) fn continue_freehand_stroke(&mut self, point: Point) {
+        if let Some(DragState::Stroke {
+            mut last_point,
+            color,
+            mut pending_label,
+        }) = self.drag.take()
+        {
+            if last_point != point {
+                let from = last_point;
+                last_point = point;
+                self.paint_stroke_segment(from, point, color, false, &mut pending_label);
+            }
+            self.drag = Some(DragState::Stroke {
+                last_point,
+                color,
+                pending_label,
+            });
+        }
+    }
+
+    /// Replaces the active selection with stationary `bounds` (or clears it when `None`)
+    /// and marks the viewport texture dirty.
+    pub(crate) fn install_selection(&mut self, bounds: Option<SelectionRect>) {
+        self.selection = bounds.map(|bounds| ActiveSelection {
+            bounds,
+            floating: None,
+        });
+        self.texture_dirty = true;
+    }
+
     /// Pushes a history snapshot labeled for `params.kind`, draws the shape, and marks texture dirty.
     pub(crate) fn commit_shape(&mut self, params: ShapeParams) {
         self.history
@@ -57,11 +120,8 @@ impl PaintAppState {
         self.texture_dirty = true;
     }
 
-    /// Applies flood fill at `point` with `color`, returning `false` when `point` is out of bounds.
-    pub(crate) fn flood_fill_at(&mut self, point: Point, color: Color) -> bool {
-        if !self.canvas.in_bounds(point.x, point.y) {
-            return false;
-        }
+    /// Applies flood fill at `point` with `color` when `point` is in bounds and differs from `color`.
+    pub(crate) fn flood_fill_at(&mut self, point: Point, color: Color) {
         if self
             .canvas
             .get_pixel(point.x, point.y)
@@ -71,7 +131,6 @@ impl PaintAppState {
             let _ = self.canvas.flood_fill(point, color);
             self.texture_dirty = true;
         }
-        true
     }
 
     /// Samples the pixel color at `point` into the primary or secondary slot and updates status.
@@ -86,7 +145,10 @@ impl PaintAppState {
         Some(picked)
     }
 
-    /// Applies a one-shot polyline stroke with the requested tool, color, brush size, and tip.
+    /// Applies a one-shot polyline stroke through the shared freehand stroke lifecycle.
+    ///
+    /// Ends any active pointer drag (including same-tool drags) before painting so later pointer
+    /// events cannot merge into the remote undo entry.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn apply_stroke(
         &mut self,
@@ -96,20 +158,21 @@ impl PaintAppState {
         tip: BrushTip,
         points: &[Point],
     ) {
-        let target_tool = tool.to_tool();
-        self.set_tool(target_tool);
+        self.set_tool(tool.to_tool());
+        self.cancel_stroke();
+        self.drag = None;
         self.set_brush_size(size);
         self.set_brush_tip(tip);
+        let Some((&first, rest)) = points.split_first() else {
+            return;
+        };
         let draw_color =
             color.unwrap_or_else(|| tool.default_color(self.primary_color, self.secondary_color));
-        let style = StrokeStyle::new(size, false).with_tip(tip);
-        // Like a pointer stroke, one that cannot touch the canvas records no history.
-        if self.canvas.stroke_polyline_reaches_canvas(points, style) {
-            self.history
-                .push_labeled(&self.canvas, tool_label(target_tool));
+        self.begin_freehand_stroke(first, draw_color);
+        for &pt in rest {
+            self.continue_stroke(pt);
         }
-        self.canvas.draw_stroke(points, draw_color, style);
-        self.texture_dirty = true;
+        self.end_stroke();
     }
 
     /// Selects the shape's tool, updates brush size, resolves colors, and commits the shape.
@@ -146,7 +209,7 @@ impl PaintAppState {
         }
         self.set_tool(Tool::Fill);
         let fill_color = color.unwrap_or(self.primary_color);
-        let _ = self.flood_fill_at(point, fill_color);
+        self.flood_fill_at(point, fill_color);
         Ok(())
     }
 
@@ -161,7 +224,8 @@ impl PaintAppState {
     }
 
     /// Sets the active selection to the clamped intersection of `(x, y, width, height)` with the
-    /// canvas, committing any pending text or floating selection first.
+    /// canvas, transitioning through `set_tool(Tool::Select)` and committing any pending text or
+    /// floating selection first.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_selection_rect(
         &mut self,
@@ -184,15 +248,13 @@ impl PaintAppState {
         )
         .ok_or("Selection rectangle does not intersect the canvas")?;
 
+        self.set_tool(Tool::Select);
+        // When already in Tool::Select, set_tool does not commit a floating selection
+        // or clear an active drag, so enforce the same boundary explicitly.
         self.confirm_text_entry();
         self.cancel_stroke();
         self.commit_floating_selection();
-        self.tool = Tool::Select;
-        self.selection = Some(ActiveSelection {
-            bounds,
-            floating: None,
-        });
-        self.texture_dirty = true;
+        self.install_selection(Some(bounds));
         Ok(())
     }
 

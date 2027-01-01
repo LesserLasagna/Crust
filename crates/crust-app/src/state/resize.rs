@@ -279,13 +279,7 @@ impl PaintAppState {
                 return;
             };
             match parse_bounded_dimensions(width_text, height_text) {
-                Ok((w, h)) => {
-                    if let Err(err) = Canvas::validate_dimensions(w, h) {
-                        *error = Some(err.to_string());
-                        return;
-                    }
-                    (w, h, *mode)
-                }
+                Ok((w, h)) => (w, h, *mode),
                 Err(msg) => {
                     *error = Some(msg);
                     return;

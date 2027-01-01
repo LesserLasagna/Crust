@@ -722,22 +722,10 @@ impl PaintAppState {
         let color = self.stroke_color(button);
         match self.tool {
             Tool::Pencil | Tool::Eraser => {
-                let label = tool_label(self.tool);
-                let reaches = stroke_reaches_canvas(&self.canvas, self.style, point, point);
-                if reaches {
-                    self.history.push_labeled(&self.canvas, label);
-                    self.canvas
-                        .draw_brush_stamp_styled(point, color, self.style);
-                    self.texture_dirty = true;
-                }
-                self.drag = Some(DragState::Stroke {
-                    last_point: point,
-                    color,
-                    pending_label: (!reaches).then_some(label),
-                });
+                self.begin_freehand_stroke(point, color);
             }
             Tool::Fill => {
-                let _ = self.flood_fill_at(point, color);
+                self.flood_fill_at(point, color);
             }
             Tool::Eyedropper => {
                 let _ = self.pick_color_at(point, button == PointerButton::Primary);
@@ -932,23 +920,11 @@ impl PaintAppState {
 
     /// Continues an active drag interaction to `point`.
     pub(crate) fn continue_stroke(&mut self, point: Point) {
+        if matches!(self.drag, Some(DragState::Stroke { .. })) {
+            self.continue_freehand_stroke(point);
+            return;
+        }
         match &mut self.drag {
-            Some(DragState::Stroke {
-                last_point,
-                color,
-                pending_label,
-            }) => {
-                if *last_point != point {
-                    let from = std::mem::replace(last_point, point);
-                    if stroke_reaches_canvas(&self.canvas, self.style, from, point) {
-                        if let Some(label) = pending_label.take() {
-                            self.history.push_labeled(&self.canvas, label);
-                        }
-                        self.canvas.draw_line(from, point, *color, self.style);
-                        self.texture_dirty = true;
-                    }
-                }
-            }
             Some(DragState::Shape { current, .. } | DragState::SelectMarquee { current, .. })
                 if *current != point =>
             {
@@ -978,7 +954,12 @@ impl PaintAppState {
                     self.texture_dirty = true;
                 }
             }
-            Some(DragState::Shape { .. } | DragState::SelectMarquee { .. }) | None => {}
+            Some(
+                DragState::Stroke { .. }
+                | DragState::Shape { .. }
+                | DragState::SelectMarquee { .. },
+            )
+            | None => {}
         }
     }
 
@@ -1007,21 +988,17 @@ impl PaintAppState {
                 current,
                 had_selection,
             }) => {
-                if had_selection && start == current {
-                    self.selection = None;
-                } else {
-                    self.selection = SelectionRect::from_points_clamped(
-                        start,
-                        current,
-                        self.canvas.width(),
-                        self.canvas.height(),
-                    )
-                    .map(|bounds| ActiveSelection {
-                        bounds,
-                        floating: None,
-                    });
-                }
-                self.texture_dirty = true;
+                let bounds = (!(had_selection && start == current))
+                    .then(|| {
+                        SelectionRect::from_points_clamped(
+                            start,
+                            current,
+                            self.canvas.width(),
+                            self.canvas.height(),
+                        )
+                    })
+                    .flatten();
+                self.install_selection(bounds);
             }
             Some(DragState::MoveText {
                 last_point,

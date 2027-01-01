@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crust_core::{
     BrushTip, Canvas, Color, FillMode, ImageTransform, Point, ResizeMode, SelectionRect, ShapeKind,
-    ShapeParams, StrokeTool, TextAlign, TextStyle, Tool, font_size_for_scale,
+    ShapeParams, TextAlign, TextStyle, Tool, font_size_for_scale,
 };
 use serde_json::{Value, json};
 
@@ -336,7 +336,9 @@ fn http_fill_shape_and_stroke_match_local_state_methods() {
         200
     );
     local.set_tool(Tool::Fill);
-    assert!(local.flood_fill_at(Point::new(0, 0), Color::GREEN));
+    local.flood_fill_at(Point::new(0, 0), Color::GREEN);
+    assert_eq!(http.canvas.get_pixel(0, 0), Some(Color::GREEN));
+    assert_eq!(http.history.undo_len(), 1);
     assert_state_parity(&http, &local, "fill valid");
 
     assert_eq!(
@@ -369,6 +371,8 @@ fn http_fill_shape_and_stroke_match_local_state_methods() {
     ));
     assert_state_parity(&http, &local, "draw shape");
 
+    http.set_primary_color(Color::BLUE);
+    local.set_primary_color(Color::BLUE);
     assert_eq!(
         call_api(
             &mut http,
@@ -376,7 +380,6 @@ fn http_fill_shape_and_stroke_match_local_state_methods() {
             "/v1/draw/stroke",
             &json!({
                 "tool": "pencil",
-                "color": "#0000FFFF",
                 "size": 1,
                 "tip": "round",
                 "points": [{"x": 2, "y": 2}, {"x": 4, "y": 2}]
@@ -384,14 +387,87 @@ fn http_fill_shape_and_stroke_match_local_state_methods() {
         ),
         200
     );
-    local.apply_stroke(
-        StrokeTool::Pencil,
-        Some(Color::BLUE),
-        1,
-        BrushTip::Round,
-        &[Point::new(2, 2), Point::new(4, 2)],
+    local.set_tool(Tool::Pencil);
+    local.set_brush_size(1);
+    local.set_brush_tip(BrushTip::Round);
+    local.begin_stroke(Point::new(2, 2), PointerButton::Primary);
+    local.continue_stroke(Point::new(4, 2));
+    local.end_stroke();
+    assert_state_parity(&http, &local, "draw stroke via GUI pointer");
+}
+
+#[test]
+fn http_stroke_isolates_in_progress_same_tool_pointer_drag() {
+    let mut state = PaintAppState::with_canvas(Canvas::new(12, 12, Color::WHITE).unwrap());
+    state.set_tool(Tool::Pencil);
+    state.set_primary_color(Color::RED);
+    state.begin_stroke(Point::new(0, 0), PointerButton::Primary);
+    state.continue_stroke(Point::new(1, 0));
+    assert_eq!(state.history.undo_len(), 1);
+    assert!(state.drag.is_some());
+
+    assert_eq!(
+        call_api(
+            &mut state,
+            "POST",
+            "/v1/draw/stroke",
+            &json!({
+                "tool": "pencil",
+                "color": "#0000FFFF",
+                "size": 1,
+                "tip": "round",
+                "points": [{"x": 4, "y": 4}, {"x": 5, "y": 4}]
+            })
+        ),
+        200
     );
-    assert_state_parity(&http, &local, "draw stroke");
+    assert_eq!(state.history.undo_len(), 2);
+    assert!(state.drag.is_none());
+
+    // Stale pointer continuation after the remote stroke must be a no-op.
+    state.continue_stroke(Point::new(2, 0));
+    assert_eq!(state.canvas.get_pixel(2, 0), Some(Color::WHITE));
+
+    state.begin_stroke(Point::new(7, 7), PointerButton::Primary);
+    state.end_stroke();
+    assert_eq!(state.history.undo_len(), 3);
+
+    assert!(state.undo());
+    assert_eq!(state.canvas.get_pixel(7, 7), Some(Color::WHITE));
+    assert_eq!(state.canvas.get_pixel(4, 4), Some(Color::BLUE));
+    assert!(state.undo());
+    assert_eq!(state.canvas.get_pixel(4, 4), Some(Color::WHITE));
+    assert_eq!(state.canvas.get_pixel(0, 0), Some(Color::RED));
+    assert!(state.undo());
+    assert_eq!(state.canvas.get_pixel(0, 0), Some(Color::WHITE));
+    assert_eq!(state.history.undo_len(), 0);
+}
+
+#[test]
+fn http_marquee_selection_matches_gui_tool_and_telemetry() {
+    let (mut http, mut local) = paired_states(12, 10, Color::WHITE);
+    http.set_tool(Tool::Pencil);
+    local.set_tool(Tool::Pencil);
+
+    let (status, http_events) = capture_test_events(|| {
+        call_api(
+            &mut http,
+            "POST",
+            "/v1/selection/set",
+            &json!({"x": 0, "y": 0, "width": 6, "height": 5}),
+        )
+    });
+    let ((), local_events) = capture_test_events(|| {
+        local.set_tool(Tool::Select);
+        local.begin_stroke(Point::new(0, 0), PointerButton::Primary);
+        local.continue_stroke(Point::new(5, 4));
+        local.end_stroke();
+    });
+    assert_eq!(status, 200);
+    assert_eq!(http_events, vec![(Event::Tool, true)]);
+    assert_eq!(local_events, http_events);
+    assert_eq!(http.status_message, "Tool: Select");
+    assert_state_parity(&http, &local, "selection set from pencil matches GUI");
 }
 
 #[test]
@@ -415,7 +491,9 @@ fn http_text_and_eyedropper_match_local_state_methods() {
     );
     local.set_tool(Tool::Text);
     local.set_font_size(font_size_for_scale(1));
-    assert!(local.rasterize_text(Point::new(0, 0), "HI", text_style));
+    local.rasterize_text(Point::new(0, 0), "HI", text_style);
+    assert_eq!(http.status_message, "Placed text");
+    assert_eq!(http.history.undo_len(), 1);
     assert_state_parity(&http, &local, "draw text visible");
 
     assert_eq!(
@@ -427,7 +505,9 @@ fn http_text_and_eyedropper_match_local_state_methods() {
         ),
         200
     );
-    assert!(!local.rasterize_text(Point::new(100, 100), "HI", text_style));
+    local.rasterize_text(Point::new(100, 100), "HI", text_style);
+    assert_eq!(http.status_message, "No text placed");
+    assert_eq!(http.history.undo_len(), 1);
     assert_state_parity(&http, &local, "draw text noop");
 
     assert_eq!(
@@ -601,4 +681,6 @@ fn http_crop_transform_and_history_match_local_state_methods() {
         422
     );
     assert!(empty_http.selection.is_some());
+    assert!(!empty_http.undo_steps(0));
+    assert!(!empty_http.redo_steps(0));
 }

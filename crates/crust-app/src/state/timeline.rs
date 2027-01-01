@@ -121,10 +121,10 @@ impl PaintAppState {
         true
     }
 
-    /// Undoes up to `steps` edits, returning `false` without mutating state when undo is empty.
+    /// Undoes up to `steps` edits, returning `false` without mutating state when `steps == 0` or undo is empty.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn undo_steps(&mut self, steps: usize) -> bool {
-        if !self.history.can_undo() {
+        if steps == 0 || !self.history.can_undo() {
             return false;
         }
         for _ in 0..steps {
@@ -135,13 +135,13 @@ impl PaintAppState {
         true
     }
 
-    /// Redoes up to `steps` edits, returning `false` without mutating state when redo is empty.
+    /// Redoes up to `steps` edits, returning `false` without mutating state when `steps == 0` or redo is empty.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn redo_steps(&mut self, steps: usize) -> bool {
-        if !self.history.can_redo() {
+        if steps == 0 || !self.redo() {
             return false;
         }
-        for _ in 0..steps {
+        for _ in 1..steps {
             if !self.redo() {
                 break;
             }

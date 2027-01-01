@@ -167,17 +167,15 @@ impl PaintAppState {
     }
 
     /// Rasterizes `text` at `origin` with `style` as a single undoable edit when it modifies pixels.
-    pub(crate) fn rasterize_text(&mut self, origin: Point, text: &str, style: TextStyle) -> bool {
+    pub(crate) fn rasterize_text(&mut self, origin: Point, text: &str, style: TextStyle) {
         let mut next = self.canvas.clone();
         if next.draw_text_styled(origin, text, style) && next.as_rgba() != self.canvas.as_rgba() {
             self.history.push_labeled(&self.canvas, "Text");
             self.canvas = next;
             self.texture_dirty = true;
             "Placed text".clone_into(&mut self.status_message);
-            true
         } else {
             "No text placed".clone_into(&mut self.status_message);
-            false
         }
     }
 
@@ -193,7 +191,7 @@ impl PaintAppState {
             outline_width: params.outline_width,
             outline_color: params.outline_color.unwrap_or(DEFAULT_PRIMARY_COLOR),
         };
-        let _ = self.rasterize_text(params.origin, params.text, style);
+        self.rasterize_text(params.origin, params.text, style);
     }
 
     /// Rasterizes the open text entry as a single undoable edit. Text that writes no pixel
@@ -207,7 +205,7 @@ impl PaintAppState {
         }
         self.texture_dirty = true;
         let style = self.text_entry_style(&entry);
-        let _ = self.rasterize_text(entry.origin, &entry.text, style);
+        self.rasterize_text(entry.origin, &entry.text, style);
     }
 
     /// Discards the open text entry without mutating the canvas or history.
