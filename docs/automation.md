@@ -128,9 +128,24 @@ During ordinary `score` retries, if independent scorers return `revise`, the
 controller checks any existing PR for blocking review state (formal
 `CHANGES_REQUESTED`, human-participated or truncated threads, or unverified bot
 threads) before charging the shared `attempts.revision` budget (capped by
-`factory/runtime-policy.json`), re-checks live PR state after publishing the
-checkpoint, advances to `implement`, runs a bounded worker revision, commits,
-re-runs the full gate, and returns to `score`.
+`factory/runtime-policy.json`), pushes the checkpoint if needed, re-checks live
+PR state after publishing the checkpoint (binding any pre-push verified bot
+finding IDs strictly to the exact pushed head when review evidence is absent),
+advances to `implement`, runs a bounded worker revision, commits, re-runs the
+full gate, and returns to `score`. On a resumed `implement` stage, the
+controller re-runs the same live review-state check after `intake` and before
+launching the worker.
+
+When a draft PR targeting `main` carries only bot-authored findings with no
+blocking state and no review evidence on its draft head, the controller may
+safely mark it ready and wait within `external_wait_seconds` for fresh
+exact-head review evidence before launching a subsequent scorer revision worker.
+When `main` advances during that wait (or before adoption of a ready PR with
+stale-base verified bot threads), the controller refreshes the PR through
+bounded `main_refresh` attempts (reusing an unpublished local checkpoint that
+already integrates current `origin/main` instead of charging a duplicate
+attempt) and awaits fresh review evidence before re-scoring or launching a
+worker.
 
 During handoff resume, main refresh, and partial score-to-handoff recovery, if
 independent scorers return `revise` — or a trusted completed current-head Droid
