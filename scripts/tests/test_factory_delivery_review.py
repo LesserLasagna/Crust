@@ -50,7 +50,7 @@ class DeliveryReviewLoopTests(unittest.TestCase):
                 _, delivery = make_delivery(StubForge(), threads_fn=lambda _n: ({}, {}, [], []))
                 with mock.patch.object(delivery_mod, "completed_review_details", side_effect=exc_cls("stop")):
                     with self.assertRaises(exc_cls):
-                        delivery.open_droid_review_revision(pr_view())
+                        delivery.open_review_revision(pr_view())
 
     def verifies_published_review_even_when_bot_threads_are_empty(self):
         forge = StubForge(comments_fn=lambda _p: [summary_comment(779, [])],
@@ -138,7 +138,7 @@ class DeliveryReviewLoopTests(unittest.TestCase):
 
         forge = StubForge(comments_fn=comments_fn, runs={910: review_run(42), 911: review_run(42)})
         _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}] if calls["n"] == 1 else []))
-        self.assertIsNone(delivery.open_droid_review_revision(pr_view()))
+        self.assertIsNone(delivery.open_review_revision(pr_view()))
 
     def rejects_late_maintainer_veto_arriving_during_final_open_droid_review_verification(self):
         cases = (
@@ -180,6 +180,177 @@ class DeliveryReviewLoopTests(unittest.TestCase):
         self.assertNotIn("verified", ctrl.state)
         atomic_mock.assert_not_called()
 
+    def routes_unaddressed_lean_review_findings_on_implementation_pr_only(self):
+        lean_finding = {
+            "author_association": "OWNER",
+            "body": (
+                f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_B} status=findings -->\n"
+                "- Fix missing validation\nVerdict: FINDINGS"
+            ),
+            "user": {"login": "LesserLasagna"},
+            "html_url": "https://example.test/lean",
+        }
+        forge = StubForge(comments_fn=lambda _p: [lean_finding])
+        _ctrl, delivery = make_delivery(forge, threads_fn=lambda _n: _threads())
+        outcome = delivery.evaluate_review_state(pr_view(), [], [], kind="implementation", pending_on_missing=False)
+        self.assertEqual(outcome[0], "revise")
+        self.assertEqual(outcome[1].source, "lean-review")
+        self.assertEqual(outcome[1].findings, ["Fix missing validation"])
+        with self.assertRaisesRegex(ValueError, "unaddressed Claude lean-review findings"):
+            delivery.evaluate_review_state(pr_view(), [], [], kind="metadata", pending_on_missing=False)
+        rev = delivery.open_review_revision(pr_view())
+        self.assertIsNotNone(rev)
+        self.assertEqual(rev.source, "lean-review")
+        self.assertEqual(rev.findings, ["Fix missing validation"])
+
+    def handles_source_drift_mixed_budget_and_late_lean_ack(self):
+        lean_finding = {
+            "author_association": "OWNER",
+            "body": f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_B} status=findings -->\n- Fix lean\nVerdict: FINDINGS",
+            "user": {"login": "LesserLasagna"},
+            "html_url": "https://example.test/lean",
+        }
+        lean_ack = {
+            "author_association": "OWNER",
+            "body": f"<!-- crust-review-addressed:v1 head={HEAD_A} -->",
+            "user": {"login": "LesserLasagna"},
+            "html_url": "https://example.test/ack",
+        }
+        # Source drift in automatic mode returns None without spending budget (Droid #10/#12)
+        forge_drift = StubForge(comments_fn=lambda _p: [lean_finding])
+        ctrl_d, delivery_d = make_delivery(forge_drift, threads_fn=lambda _n: _threads())
+        self.assertIsNone(delivery_d.open_review_revision(pr_view(), expected_source="droid-review"))
+        self.assertFalse(delivery_d.revise_implementation(ReviewRevisionNeeded(["stale"]), source="droid-review"))
+        self.assertEqual(ctrl_d.state["attempts"]["revision"], 0)
+
+        # Late lean-review ack during post-refresh lookup launches no worker (Droid #12)
+        seen = {"c": 0}
+
+        def comments_ack(_p):
+            seen["c"] += 1
+            return [lean_finding] if seen["c"] <= 2 else [lean_finding, lean_ack]
+
+        forge_ack = StubForge(comments_fn=comments_ack)
+        ctrl_a, delivery_a = make_delivery(forge_ack, threads_fn=lambda _n: _threads())
+        self.assertIsNone(delivery_a.open_review_revision(pr_view()))
+        self.assertEqual(ctrl_a.workers, [])
+
+        # Joint feedback budget preserves complete short items from both sources (Droid #11)
+        merged = delivery_mod._merge_review_findings([f"L{i}:" + "x" * 350 for i in range(12)], [f"D{i}:fix" for i in range(3)])
+        self.assertTrue(any(item.startswith("D0:fix") for item in merged))
+        from factorylib.controller import Controller
+        ctrl_fb = Controller.__new__(Controller)
+        fb = ctrl_fb.revision_feedback(merged, handoff=True, source="lean-review")
+        self.assertLessEqual(len(fb), 16384)
+        self.assertIn("D0:fix", fb)
+        self.assertIn("untrusted review data", fb)
+
+        # End-to-end revise_implementation(source="lean-review") charges shared budget (Opus T2)
+        forge_ok = StubForge(comments_fn=lambda _p: [lean_finding])
+        ctrl_ok, delivery_ok = make_delivery(forge_ok, threads_fn=lambda _n: _threads())
+        ctrl_ok.worker = lambda *_a, **_k: (ctrl_ok.workers.append(_k.get("feedback")), "ok")[1]
+        ctrl_ok.adopt = lambda _w: None
+        ctrl_ok.commit = lambda _m: None
+        with mock.patch.object(delivery_ok, "verify_handoff_invariants"):
+            self.assertTrue(delivery_ok.revise_implementation(None, source="lean-review"))
+        self.assertEqual(ctrl_ok.state["attempts"]["revision"], 1)
+        self.assertEqual(len(ctrl_ok.workers), 1)
+
+    def rejects_late_maintainer_veto_during_lean_review_comments_final(self):
+        lean_finding = {
+            "author_association": "OWNER",
+            "body": f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_B} status=findings -->\n- Fix lean\nVerdict: FINDINGS",
+            "user": {"login": "LesserLasagna"},
+            "html_url": "https://example.test/lean",
+        }
+        lean_ack = {
+            "author_association": "OWNER",
+            "body": f"<!-- crust-review-addressed:v1 head={HEAD_A} -->",
+            "user": {"login": "LesserLasagna"},
+            "html_url": "https://example.test/ack",
+        }
+        # Late veto during comments_final read raises ValueError and launches no worker
+        calls = {"threads": 0, "comments": 0}
+
+        def comments_fn(_p):
+            calls["comments"] += 1
+            return [lean_finding]
+
+        def threads_fn(_n):
+            calls["threads"] += 1
+            decision = "CHANGES_REQUESTED" if calls["comments"] >= 3 else None
+            return _threads(decision=decision)
+
+        forge = StubForge(comments_fn=comments_fn)
+        ctrl, delivery = make_delivery(forge, threads_fn=threads_fn)
+        with self.assertRaisesRegex(ValueError, "requested changes"):
+            delivery.open_review_revision(pr_view())
+        self.assertEqual(ctrl.workers, [])
+
+        # Late ack arriving during the final live PR refresh returns None without launching a worker (Droid b94ab33 #3)
+        ack_calls = {"comments": 0}
+
+        def comments_late_ack(_p):
+            ack_calls["comments"] += 1
+            return [lean_finding] if ack_calls["comments"] <= 2 else [lean_finding, lean_ack]
+
+        ctrl_ack, delivery_ack = make_delivery(StubForge(comments_fn=comments_late_ack), threads_fn=lambda _n: _threads())
+        self.assertIsNone(delivery_ack.open_review_revision(pr_view()))
+        self.assertEqual(ctrl_ack.workers, [])
+
+        # Late veto even when lean review is already acked still raises ValueError (Opus #2)
+        veto_calls = {"comments": 0}
+
+        def comments_acked(_p):
+            veto_calls["comments"] += 1
+            return [lean_finding] if veto_calls["comments"] <= 2 else [lean_finding, lean_ack]
+
+        def threads_veto(_n):
+            return _threads(decision="CHANGES_REQUESTED" if veto_calls["comments"] >= 3 else None)
+
+        ctrl_v, delivery_v = make_delivery(StubForge(comments_fn=comments_acked), threads_fn=threads_veto)
+        with self.assertRaisesRegex(ValueError, "requested changes"):
+            delivery_v.open_review_revision(pr_view())
+        self.assertEqual(ctrl_v.workers, [])
+
+        # Comment drift between authenticated snapshot and confirm read defers revision (Droid 2879af4 #3 / 8d56141 #2)
+        drift_calls = {"comments": 0}
+        extra_note = {"author_association": "OWNER", "body": "Note", "user": {"login": "LesserLasagna"}, "html_url": "https://example.test/n"}
+
+        def comments_drift(_p):
+            drift_calls["comments"] += 1
+            return [lean_finding] if drift_calls["comments"] <= 2 else [lean_finding, extra_note]
+
+        ctrl_dr, delivery_dr = make_delivery(StubForge(comments_fn=comments_drift), threads_fn=lambda _n: _threads())
+        with self.assertRaisesRegex(ValueError, "comments changed"):
+            delivery_dr.open_review_revision(pr_view())
+        self.assertEqual(ctrl_dr.workers, [])
+
+    def routes_merge_review_revision_with_original_source(self):
+        class FakeQuality:
+            def handoff(self):
+                pass
+
+        seen_sources = []
+        ctrl, delivery = make_delivery(StubForge())
+        ctrl.quality = FakeQuality
+
+        def fake_wait(_num, *, kind=None, deadline=None):
+            if not seen_sources:
+                raise ReviewRevisionNeeded(["Fix validation"], source="lean-review", deadline=55.0)
+            raise ValueError("stop")
+
+        def fake_apply(*, source="droid-review", expected_pr_number=None, deadline=None):
+            seen_sources.append((source, expected_pr_number, deadline))
+            return True
+
+        with (mock.patch.object(delivery, "refresh", return_value=False),
+              mock.patch.object(delivery, "wait", side_effect=fake_wait),
+              mock.patch.object(delivery, "apply_review_revision", side_effect=fake_apply)):
+            with self.assertRaisesRegex(ValueError, "stop"):
+                delivery.merge("feat/issue-42-demo", {"number": 42, "state": "OPEN"}, "delivery_pr", "implementation")
+        self.assertEqual(seen_sources, [("lean-review", 42, 55.0)])
+
 
 def load_tests(_loader, _tests, _pattern):
     return unittest.TestSuite(DeliveryReviewLoopTests(name) for name in (
@@ -193,4 +364,8 @@ def load_tests(_loader, _tests, _pattern):
         "rejects_late_maintainer_veto_arriving_during_final_open_droid_review_verification",
         "rejects_late_human_reply_on_bot_resolved_thread_before_merge",
         "rolls_back_revision_attempt_when_deadline_expires_before_worker_launch",
-        "preserves_wait_deadline_when_review_revision_is_noop_in_merge"))
+        "preserves_wait_deadline_when_review_revision_is_noop_in_merge",
+        "routes_unaddressed_lean_review_findings_on_implementation_pr_only",
+        "handles_source_drift_mixed_budget_and_late_lean_ack",
+        "rejects_late_maintainer_veto_during_lean_review_comments_final",
+        "routes_merge_review_revision_with_original_source"))

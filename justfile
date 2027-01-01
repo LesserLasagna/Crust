@@ -99,6 +99,11 @@ lean-review pr *args:
 check-pr-comments pr *args:
     scripts/check-pr-comments "$@"
 
+# Automate In Review PR processing (lean-review, Dependabot triggers, conflicts, auto-merge).
+[positional-arguments]
+process-in-review *args:
+    scripts/process-in-review "$@"
+
 # Run the offline PostHog provisioning tests.
 test-posthog:
     scripts/test-posthog-provision

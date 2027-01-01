@@ -155,6 +155,11 @@ Run [Crust factory](factory/factory.yaml) work items serially from end to end:
   Before merging, run `scripts/check-pr-comments <pr>`
   (`just check-pr-comments <pr>`) to mechanically confirm zero unresolved
   threads, no `CHANGES_REQUESTED`, and no unaddressed review findings.
+  To automate the full `In Review` lifecycle (discovery on Project `#4`,
+  Opus `/lean-review`, Dependabot `@droid review` / `@dependabot rebase`,
+  conflict flagging, `--match-head-commit` squash-merge, Project `#4` `Done`
+  sync, and safe worktree/volume cleanup), run `scripts/process-in-review`
+  (`scripts/feature-pipeline process-in-review` or `just process-in-review`).
 - **Full handoff checklist**: follow [handoff](factory/stages/handoff.md) and
   [Code review](docs/code-review.md) for `WI-NNN` uniqueness, OpenSpec
   validation, merge, and board closeout.

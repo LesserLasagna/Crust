@@ -191,3 +191,34 @@ Behavioral work items SHALL follow the 7-step order by default: Spec-first, Core
 - GIVEN the updated `docs/automation.md` file
 - WHEN `cargo xtask check`, `typos`, `editorconfig-checker`, and `scripts/in-container just gate` run
 - THEN every referenced repository path, relative link, and command passes with zero findings and the full gate prints `gate: PASSED, every step ran`
+
+### Requirement: Automated In Review Pull Request Processing
+`scripts/process-in-review` (`feature-pipeline process-in-review`, `just process-in-review`) SHALL discover same-repo `In Review` PRs (incl. `MERGED` recovery) on Project `#4` (fail-closed on truncation), verify maintainer access, run optional Opus `/lean-review`, defer `crust-factory-delivery:v1` PRs, re-check CI/provenance/comments/TOCTOU before `--match-head-commit` squash-merge, sync `Done` with readback, and prune marked worktrees and orphaned Docker volumes.
+
+#### Scenario: Clean In Review PR is merged, synced to Done, and cleaned up
+- GIVEN an open non-draft PR targeting `main` in Project `#4` `In Review` without a `crust-factory-delivery:v1` marker, with green required CI, completed Droid or Claude fallback review, `check-pr-comments` passing (plus `--require-lean-review` when set), zero unresolved threads, and clean mergeability
+- WHEN `scripts/process-in-review --all` runs under a maintainer actor
+- THEN it re-checks live PR state, runs `gh pr merge --squash --delete-branch --match-head-commit <head>`, updates Project `#4` `Status = Done` on both the PR and linked closing issue(s) with readback verification, and prunes owned temp worktrees and unused local per-run Docker cache volumes
+
+#### Scenario: Factory-delivery PR is not prematurely squash-merged
+- GIVEN an open `In Review` PR whose body carries `<!-- crust-factory-delivery:v1 issue=<N> kind=implementation -->`
+- WHEN `scripts/process-in-review` inspects the PR
+- THEN it returns `delegated_factory` without calling `gh pr merge` so the two-PR `delivery.py` contract remains intact
+
+#### Scenario: Truncated project readback or non-maintainer actor fails closed
+- GIVEN a Project `#4` query where `hasNextPage` is true or `totalCount > len(items)`, or an acting user lacking `admin`/`maintain`/`write` repository permission
+- WHEN `scripts/process-in-review` runs without `--dry-run`
+- THEN it fails closed with a non-zero exit code without commenting, merging, or mutating Project `#4`
+
+### Requirement: Dependabot Review Trigger and Conflict Rebase Automation
+For PRs strictly authored by `dependabot[bot]` (verified Bot identity), `scripts/process-in-review` SHALL post an authenticated idempotent `@droid review` comment once required CI checks pass on the current head (never via `pull_request_target`) and a bounded idempotent `@dependabot rebase` comment on `CONFLICTING`/`DIRTY` PRs; for non-Dependabot conflicts it SHALL post an idempotent conflict notice without force-pushing.
+
+#### Scenario: Dependabot PR with green CI triggers Droid review once per head
+- GIVEN an open PR authored by a verified `Bot` login `dependabot[bot]` with green required CI on `headRefOid` and no completed/pending Droid review, clean Claude fallback, or prior `crust-dependabot-review:v1` marker for that head
+- WHEN `scripts/process-in-review` runs
+- THEN it posts a comment headed by `<!-- crust-dependabot-review:v1 head=<head> -->` containing `@droid review`, and re-running on the same head waits without posting a duplicate
+
+#### Scenario: Conflicting Dependabot and non-Dependabot PRs are handled safely
+- GIVEN an open PR with `mergeable == "CONFLICTING"` or `mergeStateStatus == "DIRTY"`
+- WHEN `scripts/process-in-review` runs
+- THEN a verified `dependabot[bot]` PR receives at most one `<!-- crust-dependabot-rebase:v1 head=<head> base=<base> -->` `@dependabot rebase` comment per pair (capped at 3), while a non-Dependabot PR receives an idempotent `<!-- crust-in-review-conflict:v1 head=<head> base=<base> -->` notice with no force-push

@@ -143,6 +143,19 @@ In `In Review` with an open PR and local `claude`, `scripts/pr-lean-review` SHAL
 - WHEN `scripts/check-pr-comments <pr>` runs (or `delivery.py` evaluates `Delivery.checks`)
 - THEN `scripts/check-pr-comments` lists every blocker and exits `1`, and `delivery.py` refuses merge
 
+### Requirement: Bounded Lean Review Revision Loop
+On `implementation` factory-delivery PRs, trusted unaddressed `crust-lean-review:v1` `status=findings` comments SHALL be routed as bounded untrusted review data through the shared revision budget (`attempts.revision`) alongside `droid-review`, while metadata/non-implementation PRs and the final pre-merge TOCTOU guard MUST continue to fail closed without auto-revision.
+
+#### Scenario: Implementation PR routes lean-review findings through bounded revision
+- GIVEN an open `implementation` factory-delivery PR with a trusted unaddressed `crust-lean-review:v1` `status=findings` comment on `(head, base)` and remaining revision budget
+- WHEN `Delivery.evaluate_review_state` runs
+- THEN it returns `("revise", ReviewRevisionNeeded(..., source="lean-review"))` with bounded sanitized findings framed as untrusted data and consumes the shared `attempts.revision` budget
+
+#### Scenario: Metadata PR and final pre-merge TOCTOU guard still fail closed
+- GIVEN a `metadata` delivery PR or a late `crust-lean-review:v1` `status=findings` comment appearing right before merge in `Delivery.merge`
+- WHEN review evaluation or final pre-merge verification runs
+- THEN `delivery.py` raises `ValueError` without launching auto-revision or persisting `verified`
+
 ## Cross-Spec Impact
 
 The quality-gate capability continues to validate workflow trust rules.

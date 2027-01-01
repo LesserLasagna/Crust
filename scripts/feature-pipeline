@@ -30,6 +30,7 @@ Commands:
   audit-labels [<issue> | --all] [--state open|all] [--repo OWNER/NAME]
   authorize --actor LOGIN [--repo OWNER/NAME]
   audit-project [--owner LOGIN] [--project N]
+  process-in-review [PR ...] [--all] [OPTIONS]
 EOF
 }
 
@@ -1301,6 +1302,7 @@ main() {
     audit-labels) cmd_audit_labels "$@" ;;
     authorize) cmd_authorize "$@" ;;
     audit-project) cmd_audit_project "$@" ;;
+    process-in-review) exec "$top/scripts/process-in-review" "$@" ;;
     -h | --help) usage ;;
     *)
       usage >&2

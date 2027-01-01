@@ -131,7 +131,63 @@ just check-pr-comments <pr>  # runs scripts/check-pr-comments <pr>
   `scripts/check-pr-comments` exits `0` only when zero unresolved threads, no
   `CHANGES_REQUESTED`, and no unaddressed current-head findings remain.
 - `scripts/factorylib/delivery.py` enforces the same
-  `crust-lean-review:v1` guard before atomic merge.
+  `crust-lean-review:v1` guard before atomic merge, and routes trusted
+  unaddressed `lean-review` `status=findings` comments on `implementation`
+  factory-delivery PRs through the shared bounded `attempts.revision` budget
+  as untrusted review data (metadata PRs and the final pre-merge TOCTOU guard
+  still fail closed without auto-revision).
+
+### Automated `In Review` PR processing
+
+`scripts/process-in-review` (`scripts/feature-pipeline process-in-review` or
+`just process-in-review`) automates the `In Review` stage while preserving
+all trust and merge boundaries:
+
+```sh
+just process-in-review --all --dry-run   # preview actions without mutating
+just process-in-review --all             # process all Project #4 In Review PRs
+just process-in-review 42 --no-merge     # review/triage PR #42 without merging
+```
+
+- Discovers same-repository PRs in Project `#4` `In Review` (including
+  `OPEN` PRs, `MERGED` PRs, `OPEN` PRs linked to `OPEN` issues, and historical
+  `MERGED` closing PRs only for `CLOSED` issues so reopened `OPEN` issues are
+  never marked `Done`), failing closed on pagination truncation.
+- Verifies maintainer repository permission (`admin`, `maintain`, or `write`)
+  and validates Project `#4` readability before any mutation (unless
+  `--dry-run`).
+- Defers PRs carrying `<!-- crust-factory-delivery:v1 issue=<N> kind=... -->`
+  as `delegated_factory` so the two-PR `delivery.py` contract is never broken.
+- Runs `scripts/pr-lean-review` on heads lacking an exact `(head, base)`
+  review (skipping gracefully when local `claude` is absent unless
+  `--require-lean-review` is set, which passes `--require-claude`).
+- For PRs strictly authored by verified `Bot` login `app/dependabot` /
+  `dependabot[bot]`, revalidates green CI and posts an idempotent
+  `<!-- crust-dependabot-review:v1 head=<sha> -->` `@droid review` comment
+  (never via `pull_request_target`), authenticates triggered completions
+  against default-branch `droid.yml`, and posts at most one
+  `<!-- crust-dependabot-rebase:v1 head=<sha> base=<base> -->`
+  `@dependabot rebase` comment per pair (capped at `3`) when conflicting.
+- For non-Dependabot conflicts, posts one
+  `<!-- crust-in-review-conflict:v1 head=<sha> base=<base> -->` notice per
+  head without force-pushing `main`.
+- Authenticates Claude fallback approvals against the latest matching
+  succeeded `droid-review.yml` run (`Run Claude Code Review Fallback` step)
+  bound to the exact PR, head, exact base or verified `main` ancestor base
+  (via GitHub compare ancestry and workflow-file parity), and matching step
+  timestamp window. Never merges with unresolved threads,
+  `CHANGES_REQUESTED`, failing/pending required CI checks, missing/pending
+  Droid review without authenticated fallback, or unaddressed findings
+  (bounded `--revision-cmd` dispatches Droid and lean-review findings under a
+  per-PR lock, reserving its attempt marker fail-closed before invoking the
+  reviser with untrusted JSON on stdin).
+- Re-checks live PR metadata, later thread readback (`state`/`head`/`base`),
+  CI, authenticated review provenance, and comments immediately before
+  `gh pr merge --squash --delete-branch --match-head-commit <head>`, updates
+  Project `#4` `Status = Done` on both the PR and linked closing issue(s) with
+  readback verification, and prunes `.crust-in-review-pr`-marked temp worktrees
+  (when `--worktree-root` is passed) plus unused local per-run Docker cache
+  volumes.
 
 ## Reading Droid comments
 

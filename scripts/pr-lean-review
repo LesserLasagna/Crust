@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
-import hashlib
 import json
 import os
 import re
@@ -13,24 +11,25 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from factorylib.forge import Forge  # noqa: E402
 from factorylib.pr_review import (  # noqa: E402
+    LOCK_WAIT_SECONDS,
     classify_verdict,
     default_repo,
     latest_lean_and_addressed,
     normalize_pr,
+    post_pr_comment,
+    pr_lock,
     validate_repo,
 )
 from factorylib.quality import SECRETS  # noqa: E402
 
 DEFAULT_MODEL = "opus"
 DEFAULT_TIMEOUT = 600
-LOCK_WAIT_SECONDS = 30.0
 MAX_DIFF_CHARS = 120_000
 MARKER_PREFIX = "<!-- crust-lean-review:v1 "
 
@@ -121,41 +120,10 @@ def has_review_for_comparison(comments: list[dict[str, object]], head_sha: str, 
     return latest_lean_and_addressed(comments, head_sha, base_sha)[0] is not None
 
 
-def _private_lock_dir() -> Path:
-    uid = os.getuid()
-    xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg:
-        xdg_path = Path(xdg)
-        if xdg_path.is_dir() and not xdg_path.is_symlink() and xdg_path.stat().st_uid == uid:
-            lock_dir = xdg_path / "crust-lean-review"
-        else:
-            lock_dir = Path(tempfile.gettempdir()) / f"crust-lean-review-{uid}"
-    else:
-        lock_dir = Path(tempfile.gettempdir()) / f"crust-lean-review-{uid}"
-    lock_dir.mkdir(mode=0o700, exist_ok=True)
-    if lock_dir.is_symlink() or not lock_dir.is_dir() or lock_dir.stat().st_uid != uid:
-        raise RuntimeError("unsafe lean-review lock directory")
-    return lock_dir
-
-
 @contextmanager
 def review_lock(repo: str, pr_number: int, head_sha: str, base_sha: str):
-    digest = hashlib.sha256(f"{repo.lower()}#{pr_number}#{base_sha}#{head_sha}".encode()).hexdigest()[:24]
-    lock_path = _private_lock_dir() / f"{digest}.lock"
-    deadline = time.monotonic() + LOCK_WAIT_SECONDS
-    with lock_path.open("a+", encoding="utf-8") as handle:
-        while True:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("timed out waiting for lean-review lock; retry") from None
-                time.sleep(0.1)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    with pr_lock("crust-lean-review", repo, f"{pr_number}#{base_sha}#{head_sha}", timeout=LOCK_WAIT_SECONDS):
+        yield
 
 
 def run_claude(claude_bin: str, *, model: str, prompt: str, timeout: int) -> str:
@@ -195,13 +163,12 @@ def run_claude(claude_bin: str, *, model: str, prompt: str, timeout: int) -> str
 
 
 def post_comment(gh_bin: str, repo: str, pr_number: int, body: str) -> None:
-    subprocess.run(
-        [gh_bin, "pr", "comment", str(pr_number), "--repo", repo, "--body-file", "-"],
-        input=body,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=30,
+    post_pr_comment(
+        gh_bin, repo, pr_number, body,
+        run_fn=lambda argv, timeout=30, stdin_text=None: (
+            subprocess.run(argv, input=stdin_text, check=True, capture_output=True, text=True, timeout=timeout).returncode,
+            "",
+        ),
     )
 
 

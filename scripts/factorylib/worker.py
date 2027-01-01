@@ -41,7 +41,7 @@ CONTROLS = {
     "scripts/factory-evidence", "scripts/factory-contract",
     "scripts/factory-readiness", "scripts/factory-intake", "scripts/openspec",
     "scripts/factory-controller", "scripts/factory-quality",
-    "scripts/factory-delivery", ".cargo/config.toml", ".cargo/config", "clippy.toml",
+    "scripts/factory-delivery", "scripts/process-in-review", ".cargo/config.toml", ".cargo/config", "clippy.toml",
     ".gitleaks.toml", "rustfmt.toml", "taplo.toml", "_typos.toml", ".editorconfig",
     ".editorconfig-checker.json", ".hadolint.yaml", ".gitignore", ".env", ".copier-answers.yml",
 }

@@ -296,8 +296,10 @@ class CheckPrCommentsTests(unittest.TestCase):
         self.mod = load_script("check_pr_comments", CHECK_SCRIPT)
 
     def test_query_requests_only_first_thread_comment(self):
-        self.assertIn("comments(first: 1)", self.mod.PR_THREADS_QUERY)
-        self.assertNotIn("comments(first: 10)", self.mod.PR_THREADS_QUERY)
+        from factorylib.pr_review import PR_THREADS_GRAPHQL_QUERY
+
+        self.assertIn("comments(first: 1)", PR_THREADS_GRAPHQL_QUERY)
+        self.assertNotIn("comments(first: 10)", PR_THREADS_GRAPHQL_QUERY)
 
     def test_clean_pr_and_superseded_head_findings_pass(self):
         threads = [{"id": "t1", "isResolved": True, "isOutdated": False, "path": "a.rs", "line": 1, "comments": {"nodes": []}}]
@@ -745,9 +747,9 @@ class CheckPrCommentsTests(unittest.TestCase):
         ]
         for pr_obj in bad_payloads:
             payload = json.dumps({"data": {"repository": {"pullRequest": {"state": "OPEN", "headRefOid": HEAD_A, **pr_obj}}}})
-            with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, payload, "")):
-                with self.assertRaises(ValueError):
-                    self.mod.fetch_pr_threads("gh", "LesserLasagna", "Crust", 42)
+            forge = Forge("LesserLasagna/Crust", execute=lambda _cmd, timeout=30, p=payload: (0, p))
+            with self.assertRaises(ValueError):
+                self.mod.fetch_pr_threads(forge, 42)
 
 
 class DeliveryLeanReviewGuardTests(unittest.TestCase):
@@ -856,6 +858,132 @@ class DeliveryLeanReviewGuardTests(unittest.TestCase):
 
 
 class SharedForgeHelpersTests(unittest.TestCase):
+    def test_pr_review_dependabot_and_lean_finding_helpers(self):
+        from factorylib.pr_review import (
+            dependabot_rebase_state,
+            extract_lean_review_findings,
+            format_conflict_notice_comment,
+            format_dependabot_rebase_comment,
+            format_dependabot_review_comment,
+            has_conflict_notice,
+            has_dependabot_review_trigger,
+            is_dependabot_author,
+            latest_fallback_review,
+        )
+
+        self.assertTrue(is_dependabot_author({"is_bot": True, "login": "app/dependabot"}))
+        self.assertFalse(is_dependabot_author({"is_bot": False, "login": "app/dependabot"}))
+        self.assertTrue(is_dependabot_author({"__typename": "Bot", "login": "dependabot"}))
+        self.assertTrue(is_dependabot_author({"__typename": "Bot", "login": "dependabot[bot]"}))
+        self.assertTrue(is_dependabot_author({"type": "Bot", "login": "dependabot[bot]"}))
+        self.assertFalse(is_dependabot_author({"__typename": "User", "login": "dependabot[bot]"}))
+        self.assertFalse(is_dependabot_author({"__typename": "Bot", "login": "other[bot]"}))
+
+        rev_comments = [trusted_comment(format_dependabot_review_comment(HEAD_A))]
+        self.assertTrue(has_dependabot_review_trigger(rev_comments, HEAD_A))
+        self.assertFalse(has_dependabot_review_trigger(
+            [trusted_comment(format_dependabot_review_comment(HEAD_A), assoc="NONE")], HEAD_A
+        ))
+
+        reb_comments = [
+            trusted_comment(format_dependabot_rebase_comment(HEAD_A, BASE_A)),
+            trusted_comment(format_dependabot_rebase_comment(HEAD_A, BASE_B)),
+        ]
+        self.assertEqual(dependabot_rebase_state(reb_comments, HEAD_A, BASE_A), (True, 2))
+        self.assertEqual(dependabot_rebase_state(reb_comments, HEAD_A, "f" * 40), (False, 2))
+
+        conf_comments = [trusted_comment(format_conflict_notice_comment(HEAD_A, BASE_A))]
+        self.assertTrue(has_conflict_notice(conf_comments, HEAD_A))
+        self.assertFalse(has_conflict_notice(conf_comments, BASE_B))
+
+        lean_comments = [
+            trusted_comment(
+                f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=findings -->\n"
+                "## Lean Review (`opus`)\n\n"
+                f"- **Head commit**: `{HEAD_A}`\n"
+                f"- **Base commit**: `{BASE_A}`\n"
+                "- **Status**: `findings`\n\n"
+                "- **F1**: Fix boundary check\x07\n"
+                "- **F2**: Add regression test\n"
+                "Verdict: FINDINGS"
+            )
+        ]
+        findings = extract_lean_review_findings(lean_comments, HEAD_A, BASE_A)
+        self.assertEqual(findings, ["**F1**: Fix boundary check", "**F2**: Add regression test"])
+        # Prose-only findings after real pr-lean-review envelope must be preserved (Droid #3)
+        prose_comments = [
+            trusted_comment(
+                f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=findings -->\n"
+                "## Lean Review (`opus`)\n\n"
+                f"- **Head commit**: `{HEAD_A}`\n"
+                f"- **Base commit**: `{BASE_A}`\n"
+                "- **Status**: `findings`\n\n"
+                "Null check missing in parser.py line 42 before indexing.\n"
+                "Verdict: FINDINGS"
+            )
+        ]
+        self.assertEqual(
+            extract_lean_review_findings(prose_comments, HEAD_A, BASE_A),
+            ["Null check missing in parser.py line 42 before indexing."],
+        )
+        self.assertEqual(
+            extract_lean_review_findings(
+                lean_comments + [trusted_comment(f"<!-- crust-review-addressed:v1 head={HEAD_A} -->")],
+                HEAD_A,
+                BASE_A,
+            ),
+            [],
+        )
+
+        fb_clean = {
+            "author_association": "NONE",
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                f"<!-- crust-claude-fallback:v1 head={HEAD_A} status=clean -->\n"
+                "### Standards\nOK.\n### Spec\nOK.\n### Blocking Findings\nNone.\nVerdict: CLEAN"
+            ),
+        }
+        self.assertEqual(latest_fallback_review([fb_clean], HEAD_A)[1], False)
+
+    def test_extract_lean_review_findings_preserves_mixed_heading_and_prose(self):
+        from factorylib.pr_review import extract_lean_review_findings
+
+        body = (
+            f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=findings -->\n"
+            "### Blocking Findings\n\n"
+            "### Missing base validation\n"
+            "scripts/factorylib/in_review.py:42 fails when baseRefOid is empty.\n"
+            "Return ValueError before merging.\n\n"
+            "- Second bullet issue\n"
+            "With follow-up detail at line 99.\n"
+            "Verdict: FINDINGS"
+        )
+        findings = extract_lean_review_findings([trusted_comment(body)], HEAD_A, BASE_A)
+        self.assertTrue(any("in_review.py:42" in item and "Missing base validation" in item for item in findings))
+        self.assertTrue(any("Second bullet issue" in item and "line 99" in item for item in findings))
+        # Introductory prose and wrapper headings must not exhaust the 12-item finding budget (Droid b94ab33 #4)
+        many = "\n".join(f"- Finding #{i}: fix file_{i}.py:{i}" for i in range(1, 13))
+        padded = (
+            f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=findings -->\n"
+            "Intro paragraph one.\n\nIntro paragraph two.\n\n"
+            "### Blocking Findings\n\n"
+            f"{many}\nVerdict: FINDINGS"
+        )
+        many_findings = extract_lean_review_findings([trusted_comment(padded)], HEAD_A, BASE_A)
+        self.assertEqual(len(many_findings), 12)
+        self.assertIn("Finding #12", many_findings[-1])
+        self.assertFalse(any("Intro paragraph" in item for item in many_findings))
+        # Actionable prose is preserved after structured findings when budget remains (Droid 42caabf #4)
+        mixed_short = (
+            f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=findings -->\n"
+            "Standalone bug in scripts/a.py:9 drops errors.\n\n"
+            "- Bullet bug in scripts/b.py:4.\nVerdict: FINDINGS"
+        )
+        short_findings = extract_lean_review_findings([trusted_comment(mixed_short)], HEAD_A, BASE_A)
+        self.assertEqual(len(short_findings), 2)
+        self.assertIn("scripts/b.py:4", short_findings[0])
+        self.assertIn("scripts/a.py:9", short_findings[1])
+
     def test_forge_fetch_issue_comments_and_pr_diff_raw(self):
         forge_full = Forge("LesserLasagna/Crust", execute=lambda _cmd, timeout=30: (0, json.dumps([{"id": 1}] * 100)))
         with self.assertRaises(ValueError):
