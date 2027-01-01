@@ -799,6 +799,31 @@ impl PaintAppState {
         )
     }
 
+    /// Returns the committed/floating active selection rectangle `(x, y, width, height)`,
+    /// ignoring in-progress resize or marquee drag previews.
+    #[must_use]
+    pub(crate) fn active_selection_rect(&self) -> Option<(i64, i64, u32, u32)> {
+        let active = self.selection.as_ref()?;
+        Some(active.floating.as_ref().map_or_else(
+            || {
+                (
+                    i64::from(active.bounds.x),
+                    i64::from(active.bounds.y),
+                    active.bounds.width,
+                    active.bounds.height,
+                )
+            },
+            |floating| {
+                (
+                    i64::from(floating.offset.x),
+                    i64::from(floating.offset.y),
+                    floating.patch.width(),
+                    floating.patch.height(),
+                )
+            },
+        ))
+    }
+
     /// Returns the selection outline rectangle `(x, y, width, height)` in canvas coordinates
     /// for rendering the dashed overlay during marquee drag or active selection.
     #[must_use]
@@ -825,25 +850,7 @@ impl PaintAppState {
                 rect.height,
             ));
         }
-        let active = self.selection.as_ref()?;
-        Some(active.floating.as_ref().map_or_else(
-            || {
-                (
-                    i64::from(active.bounds.x),
-                    i64::from(active.bounds.y),
-                    active.bounds.width,
-                    active.bounds.height,
-                )
-            },
-            |floating| {
-                (
-                    i64::from(floating.offset.x),
-                    i64::from(floating.offset.y),
-                    floating.patch.width(),
-                    floating.patch.height(),
-                )
-            },
-        ))
+        self.active_selection_rect()
     }
 
     /// Lifts a stationary active selection into a [`FloatingSelection`] on first move or

@@ -647,6 +647,7 @@ name = "crust-app"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "crust-cli",
  "crust-core",
  "eframe",
  "egui",
