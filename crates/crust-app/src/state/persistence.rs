@@ -396,17 +396,17 @@ impl PaintAppState {
             || format!("Created {w}x{h} canvas"),
             |p| format!("Opened {} ({w}x{h})", p.display()),
         );
-        self.canvas = canvas;
-        self.document_generation = self.document_generation.wrapping_add(1);
-        self.startup_canvas_pending_limit_check = false;
-        self.history.clear();
-        self.active_path = path;
         self.cancel_drag_previews();
         self.selection = None;
         self.text_entry = None;
         self.history_flash = None;
         self.pending_after_save = None;
         self.pending_dropped_file = None;
+        self.canvas = canvas;
+        self.document_generation = self.document_generation.wrapping_add(1);
+        self.startup_canvas_pending_limit_check = false;
+        self.history.clear();
+        self.active_path = path;
         self.texture_dirty = true;
         self.modal = ActiveModal::None;
         self.pending_web_intent = Some(WebFileIntent::ClearRetainedHandle);
