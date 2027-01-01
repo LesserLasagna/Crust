@@ -50,7 +50,7 @@ class DeliveryReviewLoopTests(unittest.TestCase):
                 _, delivery = make_delivery(StubForge(), threads_fn=lambda _n: ({}, {}, [], []))
                 with mock.patch.object(delivery_mod, "completed_review_details", side_effect=exc_cls("stop")):
                     with self.assertRaises(exc_cls):
-                        delivery.open_droid_review_revision(pr_view())
+                        delivery.open_review_revision(pr_view())
 
     def verifies_published_review_even_when_bot_threads_are_empty(self):
         forge = StubForge(comments_fn=lambda _p: [summary_comment(779, [])],
@@ -138,7 +138,7 @@ class DeliveryReviewLoopTests(unittest.TestCase):
 
         forge = StubForge(comments_fn=comments_fn, runs={910: review_run(42), 911: review_run(42)})
         _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}] if calls["n"] == 1 else []))
-        self.assertIsNone(delivery.open_droid_review_revision(pr_view()))
+        self.assertIsNone(delivery.open_review_revision(pr_view()))
 
     def rejects_late_maintainer_veto_arriving_during_final_open_droid_review_verification(self):
         cases = (
@@ -198,8 +198,6 @@ class DeliveryReviewLoopTests(unittest.TestCase):
         self.assertEqual(outcome[1].findings, ["Fix missing validation"])
         with self.assertRaisesRegex(ValueError, "unaddressed Claude lean-review findings"):
             delivery.evaluate_review_state(pr_view(), [], [], kind="metadata", pending_on_missing=False)
-        with self.assertRaisesRegex(ValueError, "unaddressed Claude lean-review findings"):
-            delivery.open_droid_review_revision(pr_view())
         rev = delivery.open_review_revision(pr_view())
         self.assertIsNotNone(rev)
         self.assertEqual(rev.source, "lean-review")
@@ -218,10 +216,10 @@ class DeliveryReviewLoopTests(unittest.TestCase):
             "user": {"login": "LesserLasagna"},
             "html_url": "https://example.test/ack",
         }
-        # Source drift in automatic mode returns None without spending budget (Droid #10)
+        # Source drift in automatic mode returns None without spending budget (Droid #10/#12)
         forge_drift = StubForge(comments_fn=lambda _p: [lean_finding])
         ctrl_d, delivery_d = make_delivery(forge_drift, threads_fn=lambda _n: _threads())
-        self.assertIsNone(delivery_d.open_review_revision(pr_view(), expected_source="droid-review", fail_on_source_drift=False))
+        self.assertIsNone(delivery_d.open_review_revision(pr_view(), expected_source="droid-review"))
         self.assertFalse(delivery_d.revise_implementation(ReviewRevisionNeeded(["stale"]), source="droid-review"))
         self.assertEqual(ctrl_d.state["attempts"]["revision"], 0)
 

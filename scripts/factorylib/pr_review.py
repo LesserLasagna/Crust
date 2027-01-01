@@ -468,9 +468,3 @@ def has_unaddressed_fallback_findings(comments: list[dict[str, object]], head_sh
         return False
     _exact, _latest_lean, latest_addressed_idx = latest_lean_and_addressed(comments, head_sha, "")
     return is_unaddressed(latest[0], latest_addressed_idx)
-
-
-def has_clean_claude_fallback_review(comments: list[dict[str, object]], head_sha: str) -> bool:
-    """Return True only when the latest trusted Claude fallback review for head_sha is clean."""
-    latest = latest_fallback_review(comments, head_sha)
-    return latest is not None and not latest[1]

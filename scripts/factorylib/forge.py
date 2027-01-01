@@ -846,24 +846,43 @@ def _jobs_have_succeeded_step(jobs, step_name):
     )
 
 
-def completed_claude_fallback_review(forge, comments, head, pr_number, base_ref, base_sha, *, workflow_ref="main"):
+def _read_workflow_runs(forge, workflow_name, query=""):
+    """Enumerate GitHub Actions workflow runs envelope within bounded pages; fail closed if truncated."""
+    items = []
+    sep = f"{query}&" if query else ""
+    for page in range(1, MAX_PAGES + 1):
+        payload = forge.api(
+            f"actions/workflows/{workflow_name}/runs?{sep}per_page={PER_PAGE}&page={page}"
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("workflow_runs"), list):
+            raise ValueError("workflow runs readback is malformed")
+        batch = payload["workflow_runs"]
+        items.extend(batch)
+        total = payload.get("total_count")
+        if len(batch) < PER_PAGE:
+            if isinstance(total, int) and total > len(items):
+                raise ValueError("workflow runs readback is truncated")
+            return items
+        if isinstance(total, int) and len(items) >= total:
+            return items
+    raise ValueError("workflow runs readback exceeds its bound")
+
+
+def completed_claude_fallback_review(forge, comments, head, pr_number, base_ref, base_sha):
     """Return True only when a clean fallback comment is backed by a trusted droid-review.yml run."""
     from .pr_review import latest_fallback_review
 
     latest = latest_fallback_review(comments, head)
     if latest is None or latest[1]:
         return False
-    runs = forge.read_paginated(
-        f"repos/{forge.repository}/actions/workflows/{REVIEW_WORKFLOW_NAME}/runs"
-        f"?head_sha={head}&event=pull_request&status=completed"
-    )
+    runs = _read_workflow_runs(forge, REVIEW_WORKFLOW_NAME, f"head_sha={head}&event=pull_request&status=completed")
     cache = {}
     for run in runs:
         if not isinstance(run, dict) or run.get("conclusion") != "success":
             continue
         if not _matches_trusted_review_run(
             forge, run, head, pr_number, base_ref, base_sha,
-            workflow_match_cache=cache, workflow_ref=workflow_ref,
+            workflow_match_cache=cache,
         ):
             continue
         jobs = _fetch_attempt_jobs(forge, run.get("id"), run.get("run_attempt", 1))
@@ -873,7 +892,7 @@ def completed_claude_fallback_review(forge, comments, head, pr_number, base_ref,
 
 
 def completed_tagged_dependabot_review(forge, comments, head, base_ref):
-    """Verify Dependabot @droid review provenance against default-branch droid.yml runs."""
+    """Return (status, state) for Dependabot @droid review backed by default-branch droid.yml runs."""
     from .pr_review import DEPENDABOT_REVIEW_MARKER_RE, first_line, is_trusted_marker_author
 
     trigger_idx = None
@@ -886,13 +905,12 @@ def completed_tagged_dependabot_review(forge, comments, head, base_ref):
             trigger_idx = idx
             trigger_created = str(comment.get("created_at") or "")
     if trigger_idx is None:
-        return "missing"
-    runs = forge.read_paginated(
-        f"repos/{forge.repository}/actions/workflows/{TAGGED_REVIEW_WORKFLOW_NAME}/runs"
-        "?event=issue_comment&per_page=100"
-    )
+        return "missing", None
+    query = "event=issue_comment"
+    if trigger_created:
+        query = f"{query}&created=>={trigger_created}"
+    runs = _read_workflow_runs(forge, TAGGED_REVIEW_WORKFLOW_NAME, query)
     matching_runs = {}
-    has_pending_run = False
     for run in runs:
         if not isinstance(run, dict):
             continue
@@ -904,8 +922,7 @@ def completed_tagged_dependabot_review(forge, comments, head, base_ref):
         rid = run.get("id")
         if isinstance(rid, int):
             matching_runs[rid] = run
-        if run.get("status") in ("queued", "in_progress", "waiting", "requested", "pending"):
-            has_pending_run = True
+    # Evaluate only markers posted for this PR/head after the trigger, keeping latest session state.
     for comment in reversed(comments[trigger_idx + 1:]):
         user = comment.get("user")
         login = str(user.get("login") or "") if isinstance(user, dict) else ""
@@ -917,7 +934,7 @@ def completed_tagged_dependabot_review(forge, comments, head, base_ref):
                 continue
             run_obj = matching_runs.get(int(active.group(2)))
             if run_obj and run_obj.get("status") in ("queued", "in_progress", "waiting", "requested", "pending"):
-                return "pending"
+                return "pending", None
         for done in _standalone_markers(
             top_level, r"droid-review-completed:v1 head=([a-f0-9]{40}) run=([0-9]+) attempt=([0-9]+)"
         ):
@@ -925,12 +942,17 @@ def completed_tagged_dependabot_review(forge, comments, head, base_ref):
                 continue
             rid, att = int(done.group(2)), int(done.group(3))
             run_obj = matching_runs.get(rid)
-            if not run_obj or run_obj.get("status") != "completed" or run_obj.get("conclusion") != "success":
+            if not run_obj:
                 continue
+            latest_att = run_obj.get("run_attempt")
+            if isinstance(latest_att, int) and att < latest_att:
+                return "pending" if run_obj.get("status") != "completed" else "missing", None
+            if run_obj.get("status") != "completed" or run_obj.get("conclusion") != "success":
+                return "pending" if run_obj.get("status") != "completed" else "missing", None
             if not _jobs_have_succeeded_step(_fetch_attempt_jobs(forge, rid, att), "Run Droid Exec"):
                 continue
             state = _parse_single_state_marker(top_level)
             if not state or state.get("head") != head or not valid_findings(state.get("findings"), require_resolved=False):
-                return "findings"
-            return "clean" if valid_findings(state.get("findings"), require_resolved=True) else "findings"
-    return "pending" if has_pending_run else "missing"
+                return "findings", state
+            return ("clean" if valid_findings(state.get("findings"), require_resolved=True) else "findings"), state
+    return "missing", None

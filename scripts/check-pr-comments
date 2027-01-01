@@ -14,7 +14,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from factorylib.forge import Forge  # noqa: E402
 from factorylib.pr_review import (  # noqa: E402
-    PR_THREADS_GRAPHQL_QUERY as PR_THREADS_QUERY,
     default_repo,
     fetch_pr_threads as shared_fetch_pr_threads,
     is_unaddressed,
@@ -99,13 +98,7 @@ def evaluate_pr_comments(
     }
 
 
-def fetch_pr_threads(gh_bin: str, owner: str, repo: str, pr_number: int) -> tuple[dict[str, object], list[dict[str, object]]]:
-    def _exec(argv, timeout=30):
-        proc = subprocess.run(argv, check=True, capture_output=True, text=True, timeout=timeout)
-        return proc.returncode, proc.stdout
-
-    forge = Forge(f"{owner}/{repo}", execute=_exec)
-    forge.binary = gh_bin
+def fetch_pr_threads(forge: Forge, pr_number: int) -> tuple[dict[str, object], list[dict[str, object]]]:
     return shared_fetch_pr_threads(forge, pr_number)
 
 
@@ -151,10 +144,9 @@ def main(argv: list[str]) -> int:
         return 2
 
     full_repo = f"{owner}/{name}"
-    gh_bin = os.environ.get("FACTORY_GH_BIN", "gh")
     forge = Forge(full_repo)
     try:
-        pr_data, _threads = fetch_pr_threads(gh_bin, owner, name, pr_number)
+        pr_data, _threads = fetch_pr_threads(forge, pr_number)
         if pr_data.get("state") != "OPEN":
             raise ValueError(f"PR #{pr_number} is not OPEN (state={pr_data.get('state')})")
         head_sha = str(pr_data.get("headRefOid") or "").strip()
@@ -166,7 +158,7 @@ def main(argv: list[str]) -> int:
         if args.head_sha and head_sha != args.head_sha:
             raise ValueError(f"PR head {head_sha} does not match expected {args.head_sha}")
         issue_comments = forge.fetch_issue_comments(pr_number)
-        after_data, after_threads = fetch_pr_threads(gh_bin, owner, name, pr_number)
+        after_data, after_threads = fetch_pr_threads(forge, pr_number)
         after_head = str(after_data.get("headRefOid") or "").strip()
         after_base = str(after_data.get("baseRefOid") or "").strip()
         if after_data.get("state") != "OPEN" or after_head != head_sha or after_base != base_sha:

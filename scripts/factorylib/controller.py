@@ -679,7 +679,7 @@ class Controller:
             if len(item) > per_item:
                 item = item[: max(0, per_item - 3)].rstrip() + "..." if per_item > 3 else item[:per_item]
             formatted.append(f"- {item}")
-        return header + "\n" + "\n".join(formatted)
+        return (header + "\n" + "\n".join(formatted))[:16384]
 
     def score_partial_handoff(self, issue):
         if not re.fullmatch(r"WI-[0-9]+", self.state["work_item"]):

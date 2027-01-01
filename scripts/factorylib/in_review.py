@@ -43,7 +43,7 @@ from .pr_review import (
     unaddressed_lean_review,
     validate_repo,
 )
-from .process import run as process_run
+from .process import install_termination_handlers, run as process_run
 from .quality import remove_orphaned_volumes
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -69,7 +69,7 @@ PROJECT_ITEMS_QUERY = """query($owner: String!, $number: Int!, $cursor: String) 
       content { __typename
         ... on PullRequest { number state isDraft isCrossRepository repository { nameWithOwner } }
         ... on Issue { number state repository { nameWithOwner }
-          closedByPullRequestsReferences(first: 10) { nodes { number state isCrossRepository repository { nameWithOwner } } }
+          closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { number state isCrossRepository repository { nameWithOwner } } }
         }
       }
     }}
@@ -464,7 +464,7 @@ class InReviewProcessor:
         except ReviewEvidenceMissing:
             droid_status = "missing"
         if is_dependabot and droid_status == "missing":
-            droid_status = completed_tagged_dependabot_review(self.forge, comments, head_sha, "main")
+            droid_status, droid_state = completed_tagged_dependabot_review(self.forge, comments, head_sha, "main")
         fallback_clean = completed_claude_fallback_review(
             self.forge, comments, head_sha, pr_number, "main", base_sha
         )
@@ -592,9 +592,27 @@ class InReviewProcessor:
             if self.revision_cmd and actionable:
                 live_rev_pr = self._fetch_pr_view(pr_number)
                 live_rev_comments = self.forge.fetch_issue_comments(pr_number)
-                if live_rev_pr.get("state") != "OPEN" or live_rev_pr.get("headRefOid") != head_sha:
+                if (
+                    live_rev_pr.get("state") != "OPEN"
+                    or live_rev_pr.get("baseRefName") != "main"
+                    or live_rev_pr.get("headRefOid") != head_sha
+                    or live_rev_pr.get("baseRefOid") != base_sha
+                ):
                     result["action"] = "toctou_drift"
                     return result
+                live_rev_droid, live_rev_state, _ = self._evaluate_review_evidence(
+                    pr_number, head_sha, base_sha, live_rev_comments, is_dependabot=is_dependabot
+                )
+                live_rev_lean = unaddressed_lean_review(live_rev_comments, head_sha, base_sha)
+                live_actionable: list[str] = []
+                if live_rev_droid == "findings" and live_rev_state is not None:
+                    live_actionable.extend(open_review_findings(live_rev_state))
+                if live_rev_lean:
+                    live_actionable.extend(extract_lean_review_findings(live_rev_comments, head_sha, base_sha))
+                if not live_actionable:
+                    result["action"] = "toctou_drift"
+                    return result
+                actionable = live_actionable
                 dispatched, dispatched_head = _revision_dispatch_state(live_rev_comments, head_sha)
                 if dispatched_head:
                     result["action"] = "revision_pending"
@@ -708,6 +726,7 @@ def format_results(results: list[dict[str, object]]) -> str:
 
 
 def main(argv: list[str]) -> int:
+    install_termination_handlers()
     try:
         args = parse_args(argv)
         owner_default, repo_name = validate_repo(args.repo)

@@ -137,8 +137,13 @@ class FakeForge:
     def api(self, suffix: str):
         if suffix in self.api_map:
             return self.api_map[suffix]
+        base = suffix.split("?", 1)[0]
+        if base in self.api_map:
+            return self.api_map[base]
         if "collaborators/" in suffix:
             return {"permission": self.permission}
+        if "actions/workflows/" in suffix:
+            return {"workflow_runs": [], "total_count": 0}
         return {}
 
     def read_paginated(self, path: str):
@@ -195,7 +200,7 @@ class InReviewProjectTests(unittest.TestCase):
 class ProvenanceTests(unittest.TestCase):
     def test_fallback_review_requires_trusted_workflow_run(self):
         comments = [_fallback()]
-        runs_path = f"repos/{REPO}/actions/workflows/droid-review.yml/runs?head_sha={HEAD_A}&event=pull_request&status=completed"
+        runs_path = "actions/workflows/droid-review.yml/runs"
         good_run = {
             "id": 101, "run_attempt": 1, "event": "pull_request", "head_sha": HEAD_A,
             "path": ".github/workflows/droid-review.yml", "conclusion": "success",
@@ -203,9 +208,9 @@ class ProvenanceTests(unittest.TestCase):
         }
         good_jobs = {"jobs": [{"status": "completed", "conclusion": "success", "steps": [{"name": "Run Claude Code Review Fallback", "status": "completed", "conclusion": "success"}]}]}
         # Unauthenticated comment without matching workflow run is rejected (Droid #1)
-        self.assertFalse(completed_claude_fallback_review(FakeForge(), comments, HEAD_A, 42, "main", BASE_A))
-        # Authenticated run + succeeded fallback step passes
-        forge = FakeForge(api_map={runs_path: [good_run], "actions/runs/101/attempts/1/jobs?per_page=100": good_jobs})
+        self.assertFalse(completed_claude_fallback_review(FakeForge(api_map={runs_path: {"workflow_runs": [], "total_count": 0}}), comments, HEAD_A, 42, "main", BASE_A))
+        # Authenticated run + succeeded fallback step passes using real envelope
+        forge = FakeForge(api_map={runs_path: {"workflow_runs": [good_run], "total_count": 1}, "actions/runs/101/attempts/1/jobs?per_page=100": good_jobs})
         self.assertTrue(completed_claude_fallback_review(forge, comments, HEAD_A, 42, "main", BASE_A))
 
     def test_tagged_dependabot_review_authenticates_droid_yml_run(self):
@@ -218,12 +223,38 @@ class ProvenanceTests(unittest.TestCase):
                 f"<!-- droid-review-completed:v1 head={HEAD_A} run=202 attempt=1 -->"
             ),
         }
-        runs_path = f"repos/{REPO}/actions/workflows/droid.yml/runs?event=issue_comment&per_page=100"
-        run_obj = {"id": 202, "path": ".github/workflows/droid.yml", "head_branch": "main", "status": "completed", "conclusion": "success", "created_at": "2027-01-01T00:01:00Z"}
+        runs_path = "actions/workflows/droid.yml/runs"
+        run_obj = {"id": 202, "run_attempt": 1, "path": ".github/workflows/droid.yml", "head_branch": "main", "status": "completed", "conclusion": "success", "created_at": "2027-01-01T00:01:00Z"}
         jobs_obj = {"jobs": [{"status": "completed", "conclusion": "success", "steps": [{"name": "Run Droid Exec", "status": "completed", "conclusion": "success"}]}]}
-        forge = FakeForge(api_map={runs_path: [run_obj], "actions/runs/202/attempts/1/jobs?per_page=100": jobs_obj})
-        self.assertEqual(completed_tagged_dependabot_review(forge, [trig, done], HEAD_A, "main"), "clean")
-        self.assertEqual(completed_tagged_dependabot_review(FakeForge(), [trig, done], HEAD_A, "main"), "missing")
+        forge = FakeForge(api_map={runs_path: {"workflow_runs": [run_obj], "total_count": 1}, "actions/runs/202/attempts/1/jobs?per_page=100": jobs_obj})
+        self.assertEqual(completed_tagged_dependabot_review(forge, [trig, done], HEAD_A, "main"), ("clean", {"head": HEAD_A, "findings": []}))
+        # Superseded attempt returns missing (Droid #7)
+        superseded = dict(run_obj, run_attempt=2)
+        forge_sup = FakeForge(api_map={runs_path: {"workflow_runs": [superseded], "total_count": 1}, "actions/runs/202/attempts/1/jobs?per_page=100": jobs_obj})
+        self.assertEqual(completed_tagged_dependabot_review(forge_sup, [trig, done], HEAD_A, "main")[0], "missing")
+        # Empty runs returns missing even if another PR has a pending run (Opus subset2 F1)
+        other_pending = {"id": 303, "run_attempt": 1, "path": ".github/workflows/droid.yml", "head_branch": "main", "status": "in_progress", "conclusion": None, "created_at": "2027-01-01T00:02:00Z"}
+        forge_other = FakeForge(api_map={runs_path: {"workflow_runs": [other_pending], "total_count": 1}})
+        self.assertEqual(completed_tagged_dependabot_review(forge_other, [trig], HEAD_A, "main")[0], "missing")
+        # Tagged Dependabot findings preserve state so bounded reviser receives them (Droid #8)
+        dep_finding = {"id": "f1", "severity": "P2", "path": "a.py", "line": 1, "title": "Bump fix", "body": "Fix", "state": "open"}
+        done_open = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                f"<!-- droid-review-state:v1 {json.dumps({'head': HEAD_A, 'findings': [dep_finding]})} -->\n"
+                f"<!-- droid-review-completed:v1 head={HEAD_A} run=202 attempt=1 -->"
+            ),
+        }
+        dep_forge = FakeForge(
+            pr_views=[_pr_view(author={"is_bot": True, "login": "app/dependabot"})],
+            comments=[[_lean(), trig, done_open]],
+            api_map={runs_path: {"workflow_runs": [run_obj], "total_count": 1}, "actions/runs/202/attempts/1/jobs?per_page=100": jobs_obj},
+        )
+        got = []
+        with mock.patch.object(in_review_mod, "completed_review_details", side_effect=ReviewEvidenceMissing("m")):
+            res = InReviewProcessor(REPO, forge=dep_forge, run_fn=lambda argv, timeout=60, stdin_text=None: (got.append(stdin_text) if argv[0] == "rev" else None, (0, ""))[1], revision_cmd="rev").process_pr(42)
+        self.assertEqual(res["action"], "revision_dispatched")
+        self.assertIn("Bump fix", json.loads(got[0] or "{}")["findings"][0])
 
 
 class InReviewProcessorTests(unittest.TestCase):
@@ -309,6 +340,14 @@ class InReviewProcessorTests(unittest.TestCase):
             res = InReviewProcessor(REPO, forge=forge, run_fn=rev_run, revision_cmd="rev", max_revisions=2).process_pr(42)
         self.assertEqual(res["action"], "revision_dispatched")
         self.assertTrue(json.loads(captured[0] or "{}")["untrusted"])
+        # Late addressed marker or base retarget before revision dispatch aborts (Droid #3)
+        ack = _trusted(f"<!-- crust-review-addressed:v1 head={HEAD_A} -->")
+        f_ack = FakeForge(pr_views=[_pr_view(), _pr_view()], comments=[[_lean(status="findings", extra="- Fix")], [_lean(status="findings", extra="- Fix"), ack]])
+        with mock.patch.object(in_review_mod, "completed_review_details", return_value=(1, {}, True)):
+            self.assertEqual(InReviewProcessor(REPO, forge=f_ack, run_fn=rev_run, revision_cmd="rev").process_pr(42)["action"], "toctou_drift")
+        f_rt = FakeForge(pr_views=[_pr_view(), _pr_view(base=BASE_B)], comments=[[_lean(status="findings", extra="- Fix")]])
+        with mock.patch.object(in_review_mod, "completed_review_details", return_value=(1, {}, True)):
+            self.assertEqual(InReviewProcessor(REPO, forge=f_rt, run_fn=rev_run, revision_cmd="rev").process_pr(42)["action"], "toctou_drift")
         # Same-head marker yields revision_pending; 2 trusted across heads yields revision_budget_exhausted
         with mock.patch.object(in_review_mod, "completed_review_details", return_value=(1, {}, True)):
             self.assertEqual(InReviewProcessor(REPO, forge=FakeForge(comments=[[_trusted(f"<!-- crust-in-review-revision:v1 head={HEAD_A} -->"), _lean(status="findings", extra="- Fix")]]), run_fn=rev_run, revision_cmd="rev", max_revisions=2).process_pr(42)["action"], "revision_pending")
@@ -351,15 +390,16 @@ class InReviewProcessorTests(unittest.TestCase):
 
         def worker():
             proc = InReviewProcessor(REPO, forge=SharedForge(), run_fn=run_fn, revision_cmd="rev", max_revisions=1)
-            with mock.patch.object(in_review_mod, "completed_review_details", return_value=(1, {}, True)):
-                results.append(str(proc.process_pr(42)["action"]))
+            results.append(str(proc.process_pr(42)["action"]))
 
-        t1 = threading.Thread(target=worker)
-        t2 = threading.Thread(target=worker)
-        t1.start()
-        t2.start()
-        t1.join(timeout=5)
-        t2.join(timeout=5)
+        # Patch outside threads so teardown cannot race across contenders (Droid #4)
+        with mock.patch.object(in_review_mod, "completed_review_details", return_value=(1, {}, True)):
+            t1 = threading.Thread(target=worker)
+            t2 = threading.Thread(target=worker)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
         self.assertEqual(dispatches, 1)
         self.assertEqual(sorted(results), ["revision_dispatched", "revision_pending"])
 

@@ -296,8 +296,10 @@ class CheckPrCommentsTests(unittest.TestCase):
         self.mod = load_script("check_pr_comments", CHECK_SCRIPT)
 
     def test_query_requests_only_first_thread_comment(self):
-        self.assertIn("comments(first: 1)", self.mod.PR_THREADS_QUERY)
-        self.assertNotIn("comments(first: 10)", self.mod.PR_THREADS_QUERY)
+        from factorylib.pr_review import PR_THREADS_GRAPHQL_QUERY
+
+        self.assertIn("comments(first: 1)", PR_THREADS_GRAPHQL_QUERY)
+        self.assertNotIn("comments(first: 10)", PR_THREADS_GRAPHQL_QUERY)
 
     def test_clean_pr_and_superseded_head_findings_pass(self):
         threads = [{"id": "t1", "isResolved": True, "isOutdated": False, "path": "a.rs", "line": 1, "comments": {"nodes": []}}]
@@ -745,9 +747,9 @@ class CheckPrCommentsTests(unittest.TestCase):
         ]
         for pr_obj in bad_payloads:
             payload = json.dumps({"data": {"repository": {"pullRequest": {"state": "OPEN", "headRefOid": HEAD_A, **pr_obj}}}})
-            with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, payload, "")):
-                with self.assertRaises(ValueError):
-                    self.mod.fetch_pr_threads("gh", "LesserLasagna", "Crust", 42)
+            forge = Forge("LesserLasagna/Crust", execute=lambda _cmd, timeout=30, p=payload: (0, p))
+            with self.assertRaises(ValueError):
+                self.mod.fetch_pr_threads(forge, 42)
 
 
 class DeliveryLeanReviewGuardTests(unittest.TestCase):
@@ -863,10 +865,10 @@ class SharedForgeHelpersTests(unittest.TestCase):
             format_conflict_notice_comment,
             format_dependabot_rebase_comment,
             format_dependabot_review_comment,
-            has_clean_claude_fallback_review,
             has_conflict_notice,
             has_dependabot_review_trigger,
             is_dependabot_author,
+            latest_fallback_review,
         )
 
         self.assertTrue(is_dependabot_author({"is_bot": True, "login": "app/dependabot"}))
@@ -941,7 +943,7 @@ class SharedForgeHelpersTests(unittest.TestCase):
                 "### Standards\nOK.\n### Spec\nOK.\n### Blocking Findings\nNone.\nVerdict: CLEAN"
             ),
         }
-        self.assertTrue(has_clean_claude_fallback_review([fb_clean], HEAD_A))
+        self.assertEqual(latest_fallback_review([fb_clean], HEAD_A)[1], False)
 
     def test_forge_fetch_issue_comments_and_pr_diff_raw(self):
         forge_full = Forge("LesserLasagna/Crust", execute=lambda _cmd, timeout=30: (0, json.dumps([{"id": 1}] * 100)))

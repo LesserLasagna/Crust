@@ -2230,7 +2230,7 @@ os.execv(real,[real,*args])
         delivery = Delivery(StubCtrl(), {"number": 1, "title": "demo", "body": ""})
         delivery.read_pr_threads = lambda _n: ({}, {"reviewDecision": "CHANGES_REQUESTED"}, [], [])
         with self.assertRaisesRegex(ValueError, "PR has requested changes"):
-            delivery.open_droid_review_revision({
+            delivery.open_review_revision({
                 "number": 1, "state": "OPEN", "isDraft": False, "baseRefName": "main",
                 "headRefOid": "a" * 40, "baseRefOid": "b" * 40})
 

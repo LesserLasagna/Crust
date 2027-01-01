@@ -17,6 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from factorylib.forge import Forge  # noqa: E402
 from factorylib.pr_review import (  # noqa: E402
+    LOCK_WAIT_SECONDS,
     classify_verdict,
     default_repo,
     latest_lean_and_addressed,
@@ -29,7 +30,6 @@ from factorylib.quality import SECRETS  # noqa: E402
 
 DEFAULT_MODEL = "opus"
 DEFAULT_TIMEOUT = 600
-LOCK_WAIT_SECONDS = 30.0
 MAX_DIFF_CHARS = 120_000
 MARKER_PREFIX = "<!-- crust-lean-review:v1 "
 

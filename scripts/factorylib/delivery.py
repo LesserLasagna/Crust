@@ -51,8 +51,9 @@ REVISION_REASONS = {
 }
 
 
-def _merge_review_findings(lean_findings, droid_findings, *, max_total=16):
-    """Balance lean-review and Droid findings jointly so neither source crowds out the other."""
+def _merge_review_findings(lean_findings, droid_findings):
+    """Balance lean-review and Droid findings jointly (cap 16) so neither crowds out the other."""
+    max_total = 16
     lean = list(lean_findings)
     droid = list(droid_findings)
     if not droid:
@@ -768,9 +769,7 @@ class Delivery:
                         or pr_view.get("isDraft") is not False
                         or pr_view.get("baseRefName") != "main"):
                     raise ValueError("PR target, head, or draft state changed while verifying review state")
-                current_revision = self.open_review_revision(
-                    pr_view, expected_source=source, fail_on_source_drift=False,
-                )
+                current_revision = self.open_review_revision(pr_view, expected_source=source)
                 if current_revision is None:
                     return False
                 revision = current_revision
@@ -802,9 +801,7 @@ class Delivery:
                             or pr_final.get("baseRefName") != "main"
                             or pr_final.get("headRefOid") != c.state["head"]):
                         raise ValueError("PR target, head, or draft state changed while verifying review state")
-                    final_revision = self.open_review_revision(
-                        pr_final, expected_source=source, fail_on_source_drift=False,
-                    )
+                    final_revision = self.open_review_revision(pr_final, expected_source=source)
                     if final_revision is None:
                         restore()
                         return False
@@ -951,11 +948,7 @@ class Delivery:
             self.push(branch, kind="implementation")
         return True
 
-    def open_droid_review_revision(self, pr, *, deadline=None):
-        """Return ReviewRevisionNeeded when an open implementation PR already has actionable Droid findings."""
-        return self.open_review_revision(pr, expected_source="droid-review", deadline=deadline, fail_on_source_drift=True)
-
-    def open_review_revision(self, pr, *, expected_source=None, deadline=None, fail_on_source_drift=False):
+    def open_review_revision(self, pr, *, expected_source=None, deadline=None):
         """Return ReviewRevisionNeeded for current-head Droid or lean-review findings on an implementation PR."""
         c = self.c
         head = c.state["head"]
@@ -975,10 +968,6 @@ class Delivery:
             if outcome and outcome[0] == "revise":
                 rev_source = outcome[1].source
                 if expected_source is not None and rev_source != expected_source:
-                    if fail_on_source_drift and expected_source == "droid-review" and rev_source == "lean-review":
-                        raise ValueError(
-                            "unaddressed Claude lean-review findings on current head; fix or answer before merging"
-                        )
                     return None
                 self._refresh_live_pr_review_state(
                     pr["number"], expected_head=head, expected_base=base_oid,
@@ -988,7 +977,6 @@ class Delivery:
                 if rev_source == "lean-review":
                     if not unaddressed_lean_review(comments_after, head, base_oid):
                         return None
-                    fresh_findings = extract_lean_review_findings(comments_after, head, base_oid)
                     try:
                         _, fresh_state, fresh_resolved = completed_review_details(
                             c.forge, comments_after, head, pr["number"], "main", base_oid,
