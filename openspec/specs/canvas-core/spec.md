@@ -117,7 +117,7 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 #### Scenario: Stroke reach matches exact circular brush stamp geometry
 - GIVEN a canvas and a large round brush whose bounding box clips a corner without painting any pixel (such as diameter `20` at `(-8, -8)` on `16x16`)
 - WHEN `Canvas::stroke_reaches_canvas` is called compared with `draw_brush_stamp` and `draw_line`
-- THEN it returns `false` when no circular stamp pixel lands on the canvas and `true` when at least one pixel would be painted (such as `(-7, -7)`)
+- THEN it returns `false` when no active brush stamp pixel lands on the canvas and `true` when at least one pixel would be painted (such as `(-7, -7)`)
 
 ### Requirement: Brush Tip Shapes and Stamp Geometry
 `crust-core` SHALL export `BrushTip` (`Round`, `Square`, `Pixel1px`, `Diamond`, `Dither`, default `Round`) with wire helpers, extend `StrokeStyle` with `tip`, `with_tip`, and `effective_stamp_size`, and share `for_each_brush_stamp_pixel` with `draw_brush_stamp_styled`. `Dither` SHALL enforce `(((x ^ y) & 1) == 0)`. Per-stamp `stamp_touches_canvas` SHALL be exact in `O(1)`, and `stroke_reaches_canvas` SHALL use phase-preserving clipped-segment traversal.

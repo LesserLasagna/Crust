@@ -89,4 +89,4 @@ Defines Crust's embedded loopback OpenAPI 3.1 HTTP/JSON server (`crust-api`) ena
 #### Scenario: Invalid tip value is rejected without mutating state
 - GIVEN an authenticated `crust-api` session with a clean canvas
 - WHEN `POST /v1/draw/stroke` is sent with `"tip": "star"`
-- THEN the request fails with a validation error (`422` / `400`) and leaves the canvas, history, and `brush_tip` unchanged
+- THEN the request fails with a validation error (`422`) and leaves the canvas, history, and `brush_tip` unchanged

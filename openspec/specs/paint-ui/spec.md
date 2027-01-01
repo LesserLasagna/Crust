@@ -13,7 +13,7 @@ Defines Crust's minimal desktop and browser Paint interface built on pure-Rust `
 
 ## Surface Parity
 
-- Desktop/Web GUI: `crust-app` implements Crust's interactive layout, tools, selection, canvas transforms, undo/redo history, zoom, modals (including `Settings...` via `Edit -> Settings...` and `Ctrl+,` with persistent `UserPreferences`), the Omni Bar command palette (`Ctrl+K` / `Ctrl+Shift+P` / `View -> Command Palette...`), the miniature history timeline strip with undo/redo change highlight (`View -> History Timeline`), shortcuts, Forge-over-Nocturne theme, menu hover/open highlights, pixel grid overlay, PNG Open/Save/Save As flows, OS image clipboard Copy/Cut/Paste, versioned window and browser tab titles (`<document>[*] - Crust v<release_version>` via native viewport commands on Desktop and the `web.rs` `set_document_title` adapter plus staged HTML `<title>` on WebAssembly), and the `Help` menu (`About Crust`, `Check for Updates...`, and `Wiki / Documentation`) across native desktop (`x11`/`wayland`) and browser WebAssembly (`wasm32-unknown-unknown` via `eframe::WebRunner`). Desktop uses local filesystem paths (`OpenPath` / `SaveAsPath`), a local user preferences JSON file (`$XDG_CONFIG_HOME/crust/preferences.json` / `~/.config/crust/preferences.json` / `%APPDATA%/crust/preferences.json`), synchronous `ArboardClipboard` / bounded `wl-paste` image clipboard access, and on-demand GitHub Release checks only on explicit `Check for Updates...` click; WebAssembly transposes Open (`showOpenFilePicker` / `<input type="file" accept="image/png">` fallback + canvas PNG drag-and-drop), Save (`showSaveFilePicker` retained `FileSystemFileHandle` in-place write or `<a download>` Blob fallback), Save As, top-bar clickable Save status indicator, `ConfirmUnsaved`, filename-only title/status display, `beforeunload` dirty guard, persistent preferences via browser `localStorage` (`crust.preferences.v1`) with graceful fallback, and OS image clipboard integration (`paste` events, `navigator.clipboard.read()`, and `navigator.clipboard.write()` with client-side bounded PNG decode/encode and graceful in-app clipboard fallback) without OS path assumptions, executing 100% client-side over HTTPS with zero server storage, zero `wasm32` telemetry/analytics beacons, and zero background or `wasm32` update-check network calls (`connect-src 'self'` preserved; `Check for Updates...` informs the user that web builds update automatically on reload with a Releases link) to uphold the same zero-knowledge document privacy as local desktop editing. Remaining desktop-only exception on `wasm32`: `File -> Quit` window closing is omitted.
+- Desktop/Web GUI: `crust-app` implements Crust's interactive layout, tools, selection, canvas transforms, undo/redo history, zoom, modals (including `Settings...` via `Edit -> Settings...` and `Ctrl+,` with persistent `UserPreferences`), the Omni Bar command palette (`Ctrl+K` / `Ctrl+Shift+P` / `View -> Command Palette...`), the miniature history timeline strip with undo/redo change highlight (`View -> History Timeline`), shortcuts, theme selection (`DawnSignalis` default, `NocturneForge`, `A11yDark`, `A11yLight`), menu hover/open highlights, pixel grid overlay, PNG Open/Save/Save As flows, OS image clipboard Copy/Cut/Paste, versioned window and browser tab titles (`<document>[*] - Crust v<release_version>` via native viewport commands on Desktop and the `web.rs` `set_document_title` adapter plus staged HTML `<title>` on WebAssembly), and the `Help` menu (`About Crust`, `Check for Updates...`, `Auto-Update`, and `Wiki / Documentation`) across native desktop (`x11`/`wayland`) and browser WebAssembly (`wasm32-unknown-unknown` via `eframe::WebRunner`). Desktop uses local filesystem paths (`OpenPath` / `SaveAsPath`), a local user preferences JSON file (`$XDG_CONFIG_HOME/crust/preferences.json` / `~/.config/crust/preferences.json` / `%APPDATA%/crust/preferences.json`), synchronous `ArboardClipboard` / bounded `wl-paste` image clipboard access, and GitHub Release checks on explicit `Check for Updates...` click or when `auto_update` is enabled; WebAssembly transposes Open (`showOpenFilePicker` / `<input type="file" accept="image/png">` fallback + canvas PNG drag-and-drop), Save (`showSaveFilePicker` retained `FileSystemFileHandle` in-place write or `<a download>` Blob fallback), Save As, top-bar clickable Save status indicator, `ConfirmUnsaved`, filename-only title/status display, `beforeunload` dirty guard, persistent preferences via browser `localStorage` (`crust.preferences.v1`) with graceful fallback, and OS image clipboard integration (`paste` events, `navigator.clipboard.read()`, and `navigator.clipboard.write()` with client-side bounded PNG decode/encode and graceful in-app clipboard fallback) without OS path assumptions, executing 100% client-side over HTTPS with zero server storage, zero `wasm32` telemetry/analytics beacons, and strictly same-origin `/version.json` update checks on startup and `300s`-cooldown focus return (plus explicit `Check for Updates...`, preserving `connect-src 'self'` with zero third-party requests) independently of `auto_update` to uphold zero-knowledge document privacy. Remaining desktop-only exception on `wasm32`: `File -> Quit` window closing is omitted.
 - CLI/OpenAPI/MCP: document operations (canvas, draw, selection, transform, history, zoom, PNG file Open/Save, and state) alongside version/metadata inspection (`crust-cli --version`, `crust-cli version`, `GET /v1/meta`, `crust_get_meta`, MCP `initialize` `serverInfo.version`) and explicit on-demand update checking (`crust-cli update check --json`, `GET /v1/updates/check`, `crust_check_updates`) are mirrored cleanly by `crust-cli`, `openapi/crust-api.yaml`, and `crust-mcp` (`wasm32` web builds run in the browser without a local TCP server).
 - `gui-only:` theme styling, menu hover/open highlights, chrome layout, the text overlay window, the interactive `Settings...` modal and local user preferences store, the Omni Bar command palette (a keyboard launcher over commands whose document effects are already mirrored by CLI/OpenAPI/MCP), the miniature history timeline and its change highlight (a visual browser over the same undo/redo states that `history undo` / `history redo` already reach through CLI/OpenAPI/MCP, whose `undo_depth` / `redo_depth` state fields are unchanged), browser `<canvas>` WebAssembly mounting (`start_crust` / `web/index.html`), native window / browser `<title>` rendering, browser picker / download / `beforeunload` UX, and the pixel grid overlay only affect interactive viewport rendering and local UI ergonomics and have no CLI/OpenAPI/MCP counterpart.
 
@@ -410,12 +410,12 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - WHEN the user selects `Help -> Wiki / Documentation`
 - THEN `crust-app` opens `https://github.com/LesserLasagna/Crust/wiki` in a new browser tab without mutating canvas pixels or history
 
-#### Scenario: Desktop update check runs only on explicit click and preserves zero startup calls
+#### Scenario: Desktop update check with auto_update disabled makes zero startup calls
 - GIVEN `PaintApp` constructed cleanly on desktop with `auto_update == false` (default)
 - WHEN startup completes vs `Help -> Check for Updates...` receives a `releases/latest` JSON payload or transport error
 - THEN zero network connections occur on startup, `Checking` transitions non-blockingly into `UpToDate`, `UpdateAvailable` (matching SemVer `major.minor.patch[-prerelease]`), or `Error` (never blocking canvas editing on cancel/close), and untrusted `html_url` values fall back to the canonical repository releases URL
 
-#### Scenario: WebAssembly update check honors strict zero-network privacy
+#### Scenario: WebAssembly update check uses strictly same-origin version.json
 - GIVEN `crust-app` compiled for `wasm32-unknown-unknown`
 - WHEN the user selects `Help -> Check for Updates...`
 - THEN only a same-origin `/version.json` request (`mode: "same-origin"`, `redirect: "error"`, `connect-src 'self'`, zero third-party requests) is issued, preserving any deferred document action (`pending_after_save` / `pending_dropped_file`) on open and close, and transitioning to `UpdateAvailable` (`Reload to Update`), `UpToDate`, or `WebManaged`
@@ -633,17 +633,17 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - THEN `sync_texture` uploads the valid texture and clears the error state
 
 ### Requirement: Sidebar Palette Grid Fit, Slider Rail Contrast, Chip Selection, and Crisp Timeline Thumbnails
-`crust-app` SHALL fit all 16 `PALETTE_16` swatches in an 8×2 grid inside the 176pt sidebar, render the `STROKE` slider rail with `VIEWPORT` fill against `PANEL`, render `compact_labeled_chip_button` with `TileMode::Selected` when `enabled` and `selected == Some(true)` (including `Timeline`), and render timeline thumbnails with `TextureOptions::NEAREST` over a checkerboard backing while keeping tool `B` named `Pencil`.
+`crust-app` SHALL fit all 16 `PALETTE_16` swatches inside the 176pt sidebar (`8×2`, or `4×4` when large targets are enabled), render the contextual `02 // <TOOL>` pip gauge rail with `palette.viewport` fill against `palette.panel`, render `compact_labeled_chip_button` with `TileMode::Selected` when `enabled` and `selected == Some(true)` (including `Timeline`), and render timeline thumbnails with `TextureOptions::NEAREST` over a checkerboard backing while keeping tool `B` named `Pencil`.
 
-#### Scenario: All 16 palette swatches fit inside the sidebar and stroke slider rail contrasts with PANEL
+#### Scenario: All 16 palette swatches fit inside the sidebar and pip gauge rail contrasts with PANEL
 - GIVEN `PaintApp` rendered on Desktop or `wasm32` at default sidebar width (`176pt`)
-- WHEN the left sidebar renders the `STROKE` and `COLORS` sections
-- THEN all 16 `PALETTE_16` swatches lie within the sidebar's horizontal bounds in an 8×2 grid, the stroke slider track uses a darker fill than `PANEL`, and the section header reads `STROKE` while tool `B` remains `Pencil` in tooltips and the status bar
+- WHEN the left sidebar renders the contextual `02 // PENCIL` and `03 // COLORS` sections
+- THEN all 16 `PALETTE_16` swatches lie within the sidebar's horizontal bounds (`8×2`, or `4×4` with large targets), the pip gauge rail uses a darker fill than `palette.panel`, and the section header reads `02 // PENCIL` while tool `B` remains `Pencil` in tooltips and the status bar
 
 #### Scenario: Timeline toggle chip shows active styling and thumbnails use NEAREST over checkerboard
 - GIVEN `PaintApp` with `show_history_timeline == true` and a canvas with transparent pixels
 - WHEN the status bar and history timeline render
-- THEN the `Timeline ▾` chip renders with `ACCENT_CORAL` selected fill, timeline thumbnail textures use `TextureOptions::NEAREST`, and a checkerboard quad is painted behind each fitted thumbnail
+- THEN the `Timeline` chip (with bitmap `ActionGlyph::ChevronDown`) renders with `palette.accent_coral` selected fill, timeline thumbnail textures use `TextureOptions::NEAREST`, and a checkerboard quad is painted behind each fitted thumbnail
 
 ### Requirement: Dual Theme Selection with Dawn Signalis Default
 `crust-app` SHALL support `UiTheme::DawnSignalis` (default) and `UiTheme::NocturneForge` in `UserPreferences` (`interface.theme`, defaulting omitted v1 JSON to `DawnSignalis`) with a `Settings -> Interface` selector that previews live and reverts on `Cancel`/`Escape`. `DawnSignalis` SHALL use exact `v1.1` WCAG AA tokens (`#161925`, `#1F2436`, `#0D101A`, `#2C324B`, `#E8ECF5`, `#9EA6BE`, `#687296`, `#323952`, `#A7A1DB`, `#FC6183`, `#FEE484`, `#7CABCC`, `#E1E49E`, `#FFA44E`, `#FF667A`).
@@ -654,15 +654,15 @@ Toggling or drawing the pixel grid MUST NOT change `Canvas` pixels, `display_rgb
 - THEN omitted JSON defaults to `UiTheme::DawnSignalis`, switching updates the live `egui::Context` visuals immediately, `Cancel`/`Escape` restores `DawnSignalis`, and `Save` persists `NocturneForge`
 
 ### Requirement: Sharp Pixel Geometry, Corner Brackets, and Two-Tone Handles
-When `DawnSignalis` is active, `crust-app` SHALL use `0px` frame and modal radii (`radius_frame = 0`, `radius_modal = 0`) and draw `paint_corner_brackets` L-reticles on selected tool tiles, modal windows, and the canvas viewport frame. Across both themes, `crust-app` SHALL render canvas and selection resize handles as `0px` two-tone high-contrast squares.
+When `DawnSignalis` is active, `crust-app` SHALL use `0px` frame and modal radii (`radius_frame = 0`, `radius_modal = 0`) and draw `paint_corner_brackets` L-reticles on selected tool tiles, modal windows, and the canvas viewport frame. Across all themes, `crust-app` SHALL render canvas and selection resize handles as `0px` two-tone high-contrast squares.
 
 #### Scenario: Dawn Signalis applies zero radii, corner brackets, and two-tone square handles
 - GIVEN `UiTheme::DawnSignalis` or `UiTheme::NocturneForge` active in `PaintApp`
 - WHEN chrome, modals, the viewport, and canvas or selection resize handles render
-- THEN `DawnSignalis` uses `0px` frame/modal radii and L-reticle corner brackets on selected tool tiles, modals, and the canvas border, while both themes draw `0px` two-tone outer/inner resize handles
+- THEN `DawnSignalis` uses `0px` frame/modal radii and L-reticle corner brackets on selected tool tiles, modals, and the canvas border, while all themes draw `0px` two-tone outer/inner resize handles
 
 ### Requirement: Parameterized 7x7 Chrome Glyph Kit Without Hack Fallback
-`pixel_icons.rs` SHALL expose `paint_bitmap_with` (cell size and optional `'*'` accent color) and `7×7` `ActionGlyph` bitmaps (`ZoomIn`, `ZoomOut`, `ZoomFit`, `PixelGrid`, `ChevronDown`, `ChevronUp`, `OmniBar`, `ResetColors`, `Plus`, `Minus`, `Clean`, `Modified`, and selection/transform glyphs). `chrome.rs` and `timeline.rs` SHALL paint these bitmaps instead of raw Unicode chrome glyphs (status AccessKit labels use `"modified"`/`"clean"`), and `theme.rs` SHALL drop the `"Hack"` font fallback.
+`pixel_icons.rs` SHALL expose `paint_bitmap_with` and `7×7` `ActionGlyph` bitmaps (`ZoomIn`, `ZoomOut`, `ZoomFit`, `PixelGrid`, `ChevronDown`, `ChevronUp`, `OmniBar`, `ResetColors`, `Plus`, `Minus`, `Clean`, `Modified`, and selection/transform glyphs). `chrome.rs` and `timeline.rs` SHALL paint them instead of raw Unicode chrome glyphs (`status_bar_summary()` keeps text glyphs), and `theme.rs` SHALL drop the `"Hack"` fallback.
 
 #### Scenario: Chrome glyphs render as distinct 7x7 bitmaps without Hack fallback
 - GIVEN `PaintApp` applying `theme::apply_theme` and rendering top, bottom, and timeline chrome
@@ -678,12 +678,12 @@ When `DawnSignalis` is active, `crust-app` SHALL use `0px` frame and modal radii
 - THEN resting triggers emit no frame stroke or panel fill, hovered/open triggers highlight with `surface_hover` and `accent_lavender`, and command items align `steel` monospace shortcut hints to the right edge while preserving command accessible labels
 
 ### Requirement: Help Auto-Update Toggle and Verified In-App Update Flow
-`crust-app` SHALL persist `auto_update` (default `false`) in `UserPreferences` and expose `Help -> Auto-Update`, perform zero startup network requests when `false`, provide verified `Update Now` on desktop (`github.com/LesserLasagna/Crust/releases` HTTPS-only, `SHA256SUMS` check before extraction, read-only fallback, atomic replace), provide same-origin `/version.json` `Reload to Update` on `wasm32`, and guard restarts/reloads with `ConfirmUnsaved`.
+`crust-app` SHALL persist `auto_update` (default `false`) and expose `Help -> Auto-Update`. Desktop SHALL skip startup checks when `false` and offer verified `Update Now` (HTTPS, `SHA256SUMS`, read-only fallback, atomic replace). `wasm32` checks same-origin `/version.json` on startup and `300s`-cooldown focus return regardless of `auto_update` (zero third-party calls). `ConfirmUnsaved` guards restarts and reloads.
 
-#### Scenario: Auto-Update toggle persists with default false and controls startup checks
+#### Scenario: Auto-Update toggle persists with default false and gates desktop startup checks
 - GIVEN fresh `UserPreferences` on desktop or `wasm32`
 - WHEN `Help -> Auto-Update` is inspected and toggled on or off
-- THEN `auto_update` defaults to `false` (zero startup network calls), toggling persists `"updates": { "auto_update": true }` across JSON/`localStorage` round-trips without clobbering revoked telemetry consent, and invalid values fall back to `false`
+- THEN `auto_update` defaults to `false` (zero startup network calls on desktop; `wasm32` still checks only same-origin `/version.json` with zero third-party calls), toggling persists `"updates": { "auto_update": true }` across JSON/`localStorage` round-trips without clobbering revoked telemetry consent, and invalid values fall back to `false`
 
 #### Scenario: Desktop Update Now verifies SHA-256, handles read-only installs, and guards dirty restart
 - GIVEN a newer desktop release on `github.com/LesserLasagna/Crust/releases`
@@ -709,7 +709,7 @@ When `DawnSignalis` is active, `crust-app` SHALL use `0px` frame and modal radii
 - THEN `style.size` updates immediately, the live 1:1 checkerboard stamp preview reflects the size and active color (showing a `spark` overflow tick when larger than the preview interior), and all bitmap cells stay strictly inside their tile bounds
 
 ### Requirement: Clean Color Controls Row with Reset and Hex Readout
-`crust-app` SHALL render `03 // COLORS` with an overlapping FG/BG stack (click swaps), color picker, `Swap` icon button, `Reset B/W` icon button (`ActionGlyph::ResetColors` calling `reset_colors()` to set FG `#000000` and BG `#FFFFFF`), a framed `#RRGGBB` hex readout chip (`palette.viewport` fill, `palette.border_subtle` stroke), and the full 16-color `8×2` palette.
+`crust-app` SHALL render `03 // COLORS` with an overlapping FG/BG stack (click swaps), color picker, `Swap` icon button, `Reset B/W` icon button (`ActionGlyph::ResetColors` calling `reset_colors()` to set FG `#000000` and BG `#FFFFFF`), a framed `#RRGGBB` hex readout chip (`palette.viewport` fill, `palette.border_subtle` stroke), and the full 16-color palette (`8×2`, or `4×4` when large targets are enabled).
 
 #### Scenario: Reset B/W restores black foreground and white background and syncs open text color
 - GIVEN modified FG/BG colors and an optional open `Place Text` entry
@@ -741,15 +741,15 @@ When `DawnSignalis` is active, `crust-app` SHALL use `0px` frame and modal radii
 - THEN enabling updates the live context immediately to `A11y Dark (AAA)` with `FontFamily::Proportional` `>= 12.0` pt labels and `>= 28×28` pt controls (`4×4` `PALETTE_16` inside `176.0` pt sidebar and `28×28` in `SlimRailTopStrip`), `Cancel`/`Escape` reverts theme and flags cleanly, and `Save` persists them
 
 ### Requirement: Static 2px Outer Focus Rings, Reduced Flash, and Color-Blind Safe AccessKit Labels
-When `strong_focus_rings` or `reduced_flash` is active, `crust-app` SHALL draw static `2.0`-pt outer focus rings (`palette.spark`, `StrokeKind::Outside`) on focused custom controls (including the current timeline tile, palette swatch, FG/BG stack, pip gauge, menu triggers/items, and modal buttons), set `text_cursor.blink = false`, suppress and clear `history_flash`, pair Icon + Shape + Word on status indicators, and expose widget-level AccessKit names verified via `egui_kittest`.
+When `strong_focus_and_reduced_flash` is active, `crust-app` SHALL draw static `2.0`-pt outer focus rings (`palette.spark`, `StrokeKind::Outside`) on focused custom controls (including the current timeline tile, palette swatch, FG/BG stack, pip gauge, menu triggers/items, and modal buttons), set `text_cursor.blink = false`, suppress and clear `history_flash`, pair Icon + Shape + Word on status indicators, and expose widget-level AccessKit names verified via `egui_kittest`.
 
 #### Scenario: Focus rings, reduced flash, and named AccessKit color labels behave deterministically
-- GIVEN `AccessibilityConfig` with `strong_focus_rings` and `reduced_flash` enabled in `PaintApp`
+- GIVEN `AccessibilityConfig` with `strong_focus_and_reduced_flash` enabled in `PaintApp`
 - WHEN custom controls receive keyboard focus, history steps via undo/redo, and AccessKit nodes are inspected
 - THEN focused controls (including the current timeline tile) paint a static `2.0`-pt outer `palette.spark` stroke, `text_cursor.blink` is `false`, `history_flash` is suppressed, `PALETTE_16` swatches expose `<Color Name> (#RRGGBB)` labels, the FG/BG stack has an accessible label, and status indicators pair icon, shape, and word
 
 ### Requirement: Brush Tip Shape Selector and Live Preview
-`crust-app` SHALL display five brush tip selector cards (`RND`, `SQR`, `1PX`, `DMD`, `DTH`) in `02 // BRUSH` across both `ContextualSidebar` and `SlimRailTopStrip` on desktop and `wasm32`, render the 1:1 stamp preview via `crust_core::for_each_brush_stamp_pixel`, preserve stored `size` when `Pixel1px` is active, keep `Rect`/`Ellipse` outlines circular, and maintain WCAG AAA contrast.
+`crust-app` SHALL display five brush tip selector cards (`RND`, `SQR`, `1PX`, `DMD`, `DTH`) in `02 // PENCIL` / `02 // ERASER` options across both `ContextualSidebar` and `SlimRailTopStrip` on desktop and `wasm32`, render the 1:1 stamp preview via `crust_core::for_each_brush_stamp_pixel`, preserve stored `size` when `Pixel1px` is active, keep `Rect`/`Ellipse` outlines circular, and maintain WCAG AAA contrast.
 
 #### Scenario: Selecting brush tip updates preview and stroke without altering stored size in 1PX mode
 - GIVEN `PaintApp` with `Tool::Pencil` and brush size `5` on desktop or `wasm32`
