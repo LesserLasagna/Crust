@@ -102,12 +102,12 @@ Defines Crust's headless RGBA8 pixel canvas, color palette, raster drawing tools
 - THEN it returns `Ok(())` and leaves `is_dirty()` unchanged
 
 ### Requirement: Smooth Brush, Eraser, and Line Rasterization
-`Canvas` SHALL rasterize brush stamps of effective diameter `style.effective_stamp_size()` using the active `BrushTip` (`Round`, `Square`, `Pixel1px`, `Diamond`, `Dither`) along integer Bresenham segments with bounds clipping so fast pointer drags leave no gaps and extreme coordinates remain bounded.
+`Canvas` SHALL rasterize brush stamps of effective diameter `style.effective_stamp_size()` using the active `BrushTip` (`Round`, `Square`, `Pixel1px`, `Diamond`, `Dither`) along integer Bresenham segments with bounds clipping so fast pointer drags leave no gaps in the stamp-center sequence (before `Dither` parity masking) and extreme coordinates remain bounded.
 
 #### Scenario: Continuous stroke along line segment
 - GIVEN a canvas and a `StrokeStyle` with `size >= 1`
 - WHEN `draw_line` renders between two points
-- THEN every integer step on the segment receives the active brush stamp without gaps in any direction
+- THEN every integer step on the segment receives the active brush stamp without gaps in any direction for non-`Dither` tips (while `Dither` masks stamps to even parity `((x ^ y) & 1) == 0`)
 
 #### Scenario: Extreme off-canvas coordinates terminate cleanly
 - GIVEN coordinates at `i32::MIN` and `i32::MAX`
