@@ -5,6 +5,125 @@ use crate::color::Color;
 use crate::selection::{PlacementGeometry, SelectionBuffer, compute_placement_geometry};
 use crate::tools::{StrokeStyle, Tool};
 
+/// Smallest supported brush or shape outline diameter in pixels.
+pub const MIN_BRUSH_SIZE: u32 = 1;
+/// Largest supported brush or shape outline diameter in pixels.
+pub const MAX_BRUSH_SIZE: u32 = 64;
+/// Maximum number of points allowed in a single stroke operation.
+pub const MAX_STROKE_POINTS: usize = 10_000;
+/// Smallest supported undo/redo step count per request.
+pub const MIN_HISTORY_STEPS: u32 = 1;
+/// Largest supported undo/redo step count per request.
+pub const MAX_HISTORY_STEPS: u32 = 100;
+/// Minimum supported viewport zoom factor.
+pub const MIN_ZOOM: f32 = 0.25;
+/// Maximum supported viewport zoom factor.
+pub const MAX_ZOOM: f32 = 16.0;
+
+/// Color palette slot targeted by eyedropper sampling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ColorSlot {
+    /// Primary/foreground color slot.
+    #[default]
+    Primary,
+    /// Secondary/background color slot.
+    Secondary,
+}
+
+impl ColorSlot {
+    /// All supported color slots in canonical wire order.
+    pub const ALL: [Self; 2] = [Self::Primary, Self::Secondary];
+
+    /// Returns the lowercase wire name (`"primary"` or `"secondary"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Secondary => "secondary",
+        }
+    }
+
+    /// Parses a lowercase wire name into a [`ColorSlot`].
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|slot| slot.as_str() == raw)
+    }
+}
+
+/// Target surface for geometric or pixel transformations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TransformTarget {
+    /// Transform active selection if present, otherwise the whole canvas.
+    #[default]
+    Auto,
+    /// Require and transform the active selection.
+    Selection,
+    /// Transform the whole canvas (committing or dropping selection as defined by the surface).
+    Canvas,
+}
+
+impl TransformTarget {
+    /// All supported transform targets in canonical wire order.
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Selection, Self::Canvas];
+
+    /// Returns the lowercase wire name (`"auto"`, `"selection"`, or `"canvas"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Selection => "selection",
+            Self::Canvas => "canvas",
+        }
+    }
+
+    /// Parses a lowercase wire name into a [`TransformTarget`].
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|target| target.as_str() == raw)
+    }
+}
+
+/// Discrete viewport zoom adjustment step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ZoomStep {
+    /// Zoom in one discrete step.
+    In,
+    /// Zoom out one discrete step.
+    Out,
+    /// Reset zoom to default 1:1 / preset scale.
+    Reset,
+}
+
+impl ZoomStep {
+    /// All supported discrete zoom steps in canonical wire order.
+    pub const ALL: [Self; 3] = [Self::In, Self::Out, Self::Reset];
+
+    /// Returns the lowercase wire name (`"in"`, `"out"`, or `"reset"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::In => "in",
+            Self::Out => "out",
+            Self::Reset => "reset",
+        }
+    }
+
+    /// Parses a lowercase wire name into a [`ZoomStep`].
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|step| step.as_str() == raw)
+    }
+}
+
+/// Viewport zoom adjustment requested via either an explicit factor or a discrete step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ZoomAction {
+    /// Explicit zoom multiplier in [`MIN_ZOOM`]..=[`MAX_ZOOM`].
+    Factor(f64),
+    /// Discrete zoom step.
+    Step(ZoomStep),
+}
+
 /// Freehand stroke tool vocabulary shared across CLI, HTTP API, MCP, and core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum StrokeTool {
