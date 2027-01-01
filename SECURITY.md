@@ -1,8 +1,9 @@
 # Security Policy
 
-Crust edits drawings locally and keeps network features off by default. This
-policy explains which versions receive security fixes and how to report
-vulnerabilities privately.
+Crust edits drawings locally. Remote telemetry and desktop automatic update
+checks are off by default; the browser build checks same-origin `/version.json`
+for updates. This policy explains which versions receive security fixes and how
+to report vulnerabilities privately.
 
 ## Supported Versions
 
