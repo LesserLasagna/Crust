@@ -48,7 +48,7 @@ def install_termination_handlers():
     signal.signal(signal.SIGHUP, _terminate_process)
 
 
-def run(argv, cwd=None, env=None, timeout=60, budget=None, pass_fds=(), *, separate_stderr=False):
+def run(argv, cwd=None, env=None, timeout=60, budget=None, pass_fds=(), *, separate_stderr=False, stdin_text=None):
     if budget:
         timeout = budget.remaining(timeout)
     # A helper already running inside an owned group keeps its children there,
@@ -58,11 +58,17 @@ def run(argv, cwd=None, env=None, timeout=60, budget=None, pass_fds=(), *, separ
     with contextlib.ExitStack() as stack:
         output = stack.enter_context(tempfile.TemporaryFile())
         err_output = stack.enter_context(tempfile.TemporaryFile()) if separate_stderr else None
+        stdin_handle = subprocess.DEVNULL
+        if stdin_text is not None:
+            stdin_file = stack.enter_context(tempfile.TemporaryFile())
+            stdin_file.write(stdin_text.encode("utf-8"))
+            stdin_file.seek(0)
+            stdin_handle = stdin_file
         child = subprocess.Popen(
             argv,
             cwd=cwd,
             env=env,
-            stdin=subprocess.DEVNULL,
+            stdin=stdin_handle,
             stdout=output,
             stderr=err_output if err_output is not None else subprocess.STDOUT,
             start_new_session=not nested,

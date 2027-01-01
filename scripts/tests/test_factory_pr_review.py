@@ -891,12 +891,16 @@ class SharedForgeHelpersTests(unittest.TestCase):
         self.assertEqual(dependabot_rebase_state(reb_comments, HEAD_A, "f" * 40), (False, 2))
 
         conf_comments = [trusted_comment(format_conflict_notice_comment(HEAD_A, BASE_A))]
-        self.assertTrue(has_conflict_notice(conf_comments, HEAD_A, BASE_A))
-        self.assertTrue(has_conflict_notice(conf_comments, HEAD_A, BASE_B))
+        self.assertTrue(has_conflict_notice(conf_comments, HEAD_A))
+        self.assertFalse(has_conflict_notice(conf_comments, BASE_B))
 
         lean_comments = [
             trusted_comment(
                 f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=findings -->\n"
+                "## Lean Review (`opus`)\n\n"
+                f"- **Head commit**: `{HEAD_A}`\n"
+                f"- **Base commit**: `{BASE_A}`\n"
+                "- **Status**: `findings`\n\n"
                 "- **F1**: Fix boundary check\x07\n"
                 "- **F2**: Add regression test\n"
                 "Verdict: FINDINGS"
@@ -904,6 +908,22 @@ class SharedForgeHelpersTests(unittest.TestCase):
         ]
         findings = extract_lean_review_findings(lean_comments, HEAD_A, BASE_A)
         self.assertEqual(findings, ["**F1**: Fix boundary check", "**F2**: Add regression test"])
+        # Prose-only findings after real pr-lean-review envelope must be preserved (Droid #3)
+        prose_comments = [
+            trusted_comment(
+                f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_A} status=findings -->\n"
+                "## Lean Review (`opus`)\n\n"
+                f"- **Head commit**: `{HEAD_A}`\n"
+                f"- **Base commit**: `{BASE_A}`\n"
+                "- **Status**: `findings`\n\n"
+                "Null check missing in parser.py line 42 before indexing.\n"
+                "Verdict: FINDINGS"
+            )
+        ]
+        self.assertEqual(
+            extract_lean_review_findings(prose_comments, HEAD_A, BASE_A),
+            ["Null check missing in parser.py line 42 before indexing."],
+        )
         self.assertEqual(
             extract_lean_review_findings(
                 lean_comments + [trusted_comment(f"<!-- crust-review-addressed:v1 head={HEAD_A} -->")],

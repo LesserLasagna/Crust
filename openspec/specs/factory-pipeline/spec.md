@@ -193,7 +193,7 @@ Behavioral work items SHALL follow the 7-step order by default: Spec-first, Core
 - THEN every referenced repository path, relative link, and command passes with zero findings and the full gate prints `gate: PASSED, every step ran`
 
 ### Requirement: Automated In Review Pull Request Processing
-`scripts/process-in-review` (`feature-pipeline process-in-review`, `just process-in-review`) SHALL discover open same-repo `In Review` PRs on Project `#4` (failing closed on truncation), verify maintainer access, run Opus `/lean-review` (optional unless `--require-lean-review`), defer `crust-factory-delivery:v1` PRs, re-check CI/review/comments/TOCTOU before `--match-head-commit` squash-merge, sync Project `#4` `Done` with readback, and prune PR-owned worktrees and orphaned Docker volumes.
+`scripts/process-in-review` (`feature-pipeline process-in-review`, `just process-in-review`) SHALL discover same-repo `In Review` PRs (incl. `MERGED` recovery) on Project `#4` (fail-closed on truncation), verify maintainer access, run optional Opus `/lean-review`, defer `crust-factory-delivery:v1` PRs, re-check CI/provenance/comments/TOCTOU before `--match-head-commit` squash-merge, sync `Done` with readback, and prune marked worktrees and orphaned Docker volumes.
 
 #### Scenario: Clean In Review PR is merged, synced to Done, and cleaned up
 - GIVEN an open non-draft PR targeting `main` in Project `#4` `In Review` without a `crust-factory-delivery:v1` marker, with green required CI, completed Droid or Claude fallback review, `check-pr-comments` passing (plus `--require-lean-review` when set), zero unresolved threads, and clean mergeability

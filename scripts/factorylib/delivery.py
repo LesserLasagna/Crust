@@ -51,6 +51,18 @@ REVISION_REASONS = {
 }
 
 
+def _merge_review_findings(lean_findings, droid_findings, *, max_total=16):
+    """Balance lean-review and Droid findings jointly so neither source crowds out the other."""
+    lean = list(lean_findings)
+    droid = list(droid_findings)
+    if not droid:
+        return lean[:max_total]
+    half = max_total // 2
+    taken_lean = lean[: max(half, max_total - len(droid))]
+    taken_droid = droid[: max_total - len(taken_lean)]
+    return taken_lean + taken_droid
+
+
 CLOSING = re.compile(
     r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b\s*:?\s*"
     r"(?:https://github\.com/[\w.-]+/[\w.-]+/issues/\d+|(?:[\w.-]+/[\w.-]+)?#\d+)")
@@ -756,7 +768,9 @@ class Delivery:
                         or pr_view.get("isDraft") is not False
                         or pr_view.get("baseRefName") != "main"):
                     raise ValueError("PR target, head, or draft state changed while verifying review state")
-                current_revision = self.open_review_revision(pr_view, expected_source=source)
+                current_revision = self.open_review_revision(
+                    pr_view, expected_source=source, fail_on_source_drift=False,
+                )
                 if current_revision is None:
                     return False
                 revision = current_revision
@@ -788,7 +802,9 @@ class Delivery:
                             or pr_final.get("baseRefName") != "main"
                             or pr_final.get("headRefOid") != c.state["head"]):
                         raise ValueError("PR target, head, or draft state changed while verifying review state")
-                    final_revision = self.open_review_revision(pr_final, expected_source=source)
+                    final_revision = self.open_review_revision(
+                        pr_final, expected_source=source, fail_on_source_drift=False,
+                    )
                     if final_revision is None:
                         restore()
                         return False
@@ -897,7 +913,7 @@ class Delivery:
                             review_state,
                             is_resolved,
                         )
-                        findings.extend(open_review_findings(review_state))
+                        findings = _merge_review_findings(findings, open_review_findings(review_state))
                     elif bot_threads:
                         raise ValueError("review threads are unresolved or exceed bounded readback")
                 return ("revise", ReviewRevisionNeeded(findings, source="lean-review", deadline=deadline))
@@ -937,9 +953,9 @@ class Delivery:
 
     def open_droid_review_revision(self, pr, *, deadline=None):
         """Return ReviewRevisionNeeded when an open implementation PR already has actionable Droid findings."""
-        return self.open_review_revision(pr, expected_source="droid-review", deadline=deadline)
+        return self.open_review_revision(pr, expected_source="droid-review", deadline=deadline, fail_on_source_drift=True)
 
-    def open_review_revision(self, pr, *, expected_source=None, deadline=None):
+    def open_review_revision(self, pr, *, expected_source=None, deadline=None, fail_on_source_drift=False):
         """Return ReviewRevisionNeeded for current-head Droid or lean-review findings on an implementation PR."""
         c = self.c
         head = c.state["head"]
@@ -959,7 +975,7 @@ class Delivery:
             if outcome and outcome[0] == "revise":
                 rev_source = outcome[1].source
                 if expected_source is not None and rev_source != expected_source:
-                    if expected_source == "droid-review" and rev_source == "lean-review":
+                    if fail_on_source_drift and expected_source == "droid-review" and rev_source == "lean-review":
                         raise ValueError(
                             "unaddressed Claude lean-review findings on current head; fix or answer before merging"
                         )
@@ -986,13 +1002,17 @@ class Delivery:
                         pr["number"], expected_head=head, expected_base=base_oid,
                         expected_draft=False,
                     )
+                    comments_final = c.forge.fetch_issue_comments(pr["number"])
+                    if not unaddressed_lean_review(comments_final, head, base_oid):
+                        return None
+                    fresh_findings = extract_lean_review_findings(comments_final, head, base_oid)
                     if fresh_state is None:
                         if final_ids:
                             raise ValueError("review threads are unresolved or exceed bounded readback")
                     else:
                         self._verify_bot_thread_eligibility(final_ids, fresh_state, fresh_resolved)
                         if not fresh_resolved:
-                            fresh_findings.extend(open_review_findings(fresh_state))
+                            fresh_findings = _merge_review_findings(fresh_findings, open_review_findings(fresh_state))
                     return ReviewRevisionNeeded(fresh_findings, source="lean-review", deadline=deadline)
                 # Re-verify the trusted summary/session after refreshing live PR state so a superseding
                 # clean or pending same-head review arriving during Actions lookups never returns stale findings.

@@ -14,48 +14,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from factorylib.forge import Forge  # noqa: E402
 from factorylib.pr_review import (  # noqa: E402
-    FALLBACK_COMMIT_RE,
-    FALLBACK_HEAD_RE,
+    PR_THREADS_GRAPHQL_QUERY as PR_THREADS_QUERY,
     default_repo,
-    has_blocking_fallback_findings,
-    is_trusted_fallback_author,
+    fetch_pr_threads as shared_fetch_pr_threads,
     is_unaddressed,
+    latest_fallback_review,
     latest_lean_and_addressed,
     normalize_pr,
-    parse_fallback_marker,
     validate_repo,
 )
-from factorylib.protection import validated_connection  # noqa: E402
-
-PR_THREADS_QUERY = """
-query($owner: String!, $repo: String!, $number: Int!) {
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $number) {
-      state
-      headRefOid
-      baseRefOid
-      reviewDecision
-      reviewThreads(first: 100) {
-        pageInfo { hasNextPage }
-        nodes {
-          id
-          isResolved
-          isOutdated
-          path
-          line
-          comments(first: 1) {
-            nodes {
-              author { login }
-              url
-              body
-            }
-          }
-        }
-      }
-    }
-  }
-}
-"""
 
 
 def evaluate_pr_comments(
@@ -91,25 +58,7 @@ def evaluate_pr_comments(
 
     exact_lean, latest_lean, latest_addressed_idx = latest_lean_and_addressed(issue_comments, head_sha, base_sha)
     latest_lean_status = exact_lean[1] if exact_lean is not None else None
-    latest_fallback: tuple[int, bool, str] | None = None
-
-    for idx, comment in enumerate(issue_comments):
-        if not is_trusted_fallback_author(comment):
-            continue
-        body = str(comment.get("body") or "")
-        url = str(comment.get("html_url") or "")
-        marker = parse_fallback_marker(comment)
-        if marker is not None:
-            if marker[0] != head_sha:
-                continue
-            latest_fallback = (idx, marker[1] != "clean" or has_blocking_fallback_findings(body), url)
-            continue
-        if not FALLBACK_HEAD_RE.search(body):
-            continue
-        commit_match = FALLBACK_COMMIT_RE.search(body)
-        if not commit_match or commit_match.group(1) != head_sha:
-            continue
-        latest_fallback = (idx, has_blocking_fallback_findings(body), url)
+    latest_fallback = latest_fallback_review(issue_comments, head_sha)
 
     unaddressed_comments: list[dict[str, object]] = []
     if require_lean_review and exact_lean is None:
@@ -151,33 +100,13 @@ def evaluate_pr_comments(
 
 
 def fetch_pr_threads(gh_bin: str, owner: str, repo: str, pr_number: int) -> tuple[dict[str, object], list[dict[str, object]]]:
-    proc = subprocess.run(
-        [
-            gh_bin,
-            "api",
-            "graphql",
-            "-f",
-            f"query={PR_THREADS_QUERY}",
-            "-f",
-            f"owner={owner}",
-            "-f",
-            f"repo={repo}",
-            "-F",
-            f"number={pr_number}",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    data = json.loads(proc.stdout)
-    if data.get("errors"):
-        raise RuntimeError(json.dumps(data["errors"]))
-    pr_data = data["data"]["repository"]["pullRequest"]
-    if not isinstance(pr_data, dict):
-        raise ValueError(f"PR #{pr_number} not found in {owner}/{repo}")
-    threads = validated_connection(pr_data.get("reviewThreads"), "review threads")
-    return pr_data, threads
+    def _exec(argv, timeout=30):
+        proc = subprocess.run(argv, check=True, capture_output=True, text=True, timeout=timeout)
+        return proc.returncode, proc.stdout
+
+    forge = Forge(f"{owner}/{repo}", execute=_exec)
+    forge.binary = gh_bin
+    return shared_fetch_pr_threads(forge, pr_number)
 
 
 def format_report(result: dict[str, object]) -> str:

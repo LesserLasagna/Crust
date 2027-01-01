@@ -17,33 +17,33 @@ from .forge import (
     Forge,
     ReviewEvidenceMissing,
     ReviewEvidencePending,
+    completed_claude_fallback_review,
     completed_review_details,
+    completed_tagged_dependabot_review,
     open_review_findings,
 )
 from .pr_review import (
-    FALLBACK_COMMIT_RE,
-    FALLBACK_HEAD_RE,
     default_repo,
     dependabot_rebase_state,
     extract_lean_review_findings,
+    fetch_pr_threads,
     format_conflict_notice_comment,
     format_dependabot_rebase_comment,
     format_dependabot_review_comment,
-    has_clean_claude_fallback_review,
     has_conflict_notice,
     has_dependabot_review_trigger,
-    has_blocking_fallback_findings,
+    has_unaddressed_fallback_findings,
+    has_write_permission,
     is_dependabot_author,
-    is_trusted_fallback_author,
     is_trusted_marker_author,
-    is_unaddressed,
     latest_lean_and_addressed,
     normalize_pr,
-    parse_fallback_marker,
+    post_pr_comment,
+    pr_lock,
     unaddressed_lean_review,
     validate_repo,
 )
-from .protection import validated_connection
+from .process import run as process_run
 from .quality import remove_orphaned_volumes
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -51,7 +51,7 @@ SHA_RE = re.compile(r"^[a-f0-9]{40}$")
 FACTORY_DELIVERY_MARKER_RE = re.compile(
     r"<!--\s*crust-factory-delivery:v1\s+issue=[0-9]+\s+kind=(?:implementation|metadata)\s*-->"
 )
-TRUSTED_PERMISSIONS = frozenset({"admin", "maintain", "write"})
+REVISION_MARKER_RE = re.compile(r"<!--\s*crust-in-review-revision:v1\s+head=([a-f0-9]{40})\s*-->")
 MAX_DEPENDABOT_REBASES = 3
 MAX_PROJECT_PAGES = 10
 DEFAULT_PROJECT_NUMBER = 4
@@ -61,7 +61,6 @@ PR_VIEW_FIELDS = (
     "mergeStateStatus,reviewDecision,isCrossRepository,author,body,"
     "closingIssuesReferences,statusCheckRollup"
 )
-
 PROJECT_ITEMS_QUERY = """query($owner: String!, $number: Int!, $cursor: String) {
   user(login: $owner) { projectV2(number: $number) {
     id field(name: "Status") { ... on ProjectV2SingleSelectField { id options { id name } } }
@@ -69,28 +68,25 @@ PROJECT_ITEMS_QUERY = """query($owner: String!, $number: Int!, $cursor: String) 
       id fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } }
       content { __typename
         ... on PullRequest { number state isDraft isCrossRepository repository { nameWithOwner } }
-        ... on Issue { number state repository { nameWithOwner } }
+        ... on Issue { number state repository { nameWithOwner }
+          closedByPullRequestsReferences(first: 10) { nodes { number state isCrossRepository repository { nameWithOwner } } }
+        }
       }
     }}
   }}
 }"""
-
 UPDATE_PROJECT_STATUS_MUTATION = """mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
   updateProjectV2ItemFieldValue(input: {projectId: $projectId, itemId: $itemId, fieldId: $fieldId, value: {singleSelectOptionId: $optionId}}) { projectV2Item { id } }
 }"""
 
-PR_THREADS_QUERY = """query($owner: String!, $repo: String!, $number: Int!) {
-  repository(owner: $owner, name: $repo) { pullRequest(number: $number) {
-    state headRefOid baseRefOid reviewDecision
-    reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { id isResolved path line } }
-  }}
-}"""
-
-REVISION_MARKER_RE = re.compile(
-    r"<!--\s*crust-in-review-revision:v1\s+head=([a-f0-9]{40})\s*-->"
-)
-
 RunFn = Callable[..., tuple[int, str]]
+
+
+def _run_cmd(argv: list[str], *, timeout: int = 60, stdin_text: str | None = None) -> tuple[int, str]:
+    try:
+        return process_run(argv, timeout=timeout, separate_stderr=True, stdin_text=stdin_text)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        return 1, str(exc)
 
 
 def _ref_matches_repo(ref: object, repository: str) -> bool:
@@ -115,14 +111,6 @@ def _closing_issue_numbers(pr: dict[str, object], repository: str) -> list[int]:
     return [int(r["number"]) for r in refs if _ref_matches_repo(r, repository)]
 
 
-def _default_run(argv: list[str], *, timeout: int = 60, stdin_text: str | None = None) -> tuple[int, str]:
-    try:
-        proc = subprocess.run(argv, input=stdin_text, capture_output=True, text=True, timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return 1, str(exc)
-    return proc.returncode, proc.stdout
-
-
 def _extract_required_check_names(rules: object) -> list[str]:
     if not isinstance(rules, list):
         raise ValueError("branch rules readback is malformed")
@@ -132,23 +120,19 @@ def _extract_required_check_names(rules: object) -> list[str]:
             raise ValueError("branch rule entry is malformed")
         if rule.get("type") != "required_status_checks":
             continue
-        params = rule.get("parameters") or {}
-        if not isinstance(params, dict):
-            raise ValueError("required_status_checks parameters are malformed")
-        checks = params.get("required_status_checks") or []
+        checks = (rule.get("parameters") or {}).get("required_status_checks") or []
         if not isinstance(checks, list):
             raise ValueError("required_status_checks list is malformed")
         for entry in checks:
             if not isinstance(entry, dict) or not isinstance(entry.get("context"), str):
                 raise ValueError("required_status_checks entry is malformed")
-            context = entry["context"].strip()
-            if context and context not in names:
-                names.append(context)
+            ctx = entry["context"].strip()
+            if ctx and ctx not in names:
+                names.append(ctx)
     return names
 
 
 def _parse_rollup_status(rollup: object) -> tuple[dict[str, str], list[str], list[str]]:
-    """Return (check_state_by_name, failing_names, pending_names) from statusCheckRollup."""
     if rollup is None:
         return {}, [], []
     if not isinstance(rollup, list):
@@ -183,41 +167,14 @@ def evaluate_ci_rollup(rollup: object, required_names: list[str]) -> tuple[bool,
     return True, "green"
 
 
-def has_unaddressed_fallback_findings(comments: list[dict[str, object]], head_sha: str) -> bool:
-    """Return True when the latest trusted Claude fallback review for head_sha has unaddressed findings."""
-    _exact_lean, _latest_lean, latest_addressed_idx = latest_lean_and_addressed(comments, head_sha, "")
-    latest_fallback: tuple[int, bool] | None = None
-    for idx, comment in enumerate(comments):
-        if not is_trusted_fallback_author(comment):
-            continue
-        body = str(comment.get("body") or "")
-        marker = parse_fallback_marker(comment)
-        if marker is not None:
-            if marker[0] != head_sha:
-                continue
-            latest_fallback = (idx, marker[1] != "clean" or has_blocking_fallback_findings(body))
-            continue
-        if not FALLBACK_HEAD_RE.search(body):
-            continue
-        commit_match = FALLBACK_COMMIT_RE.search(body)
-        if not commit_match or commit_match.group(1) != head_sha:
-            continue
-        latest_fallback = (idx, has_blocking_fallback_findings(body))
-    if latest_fallback is None or not latest_fallback[1]:
-        return False
-    return is_unaddressed(latest_fallback[0], latest_addressed_idx)
-
-
 def _revision_dispatch_state(comments: list[dict[str, object]], head_sha: str) -> tuple[int, bool]:
-    """Return (total_trusted_dispatches, already_dispatched_for_head)."""
     total = 0
     for_head = False
     for comment in comments:
         if not is_trusted_marker_author(comment):
             continue
         body = str(comment.get("body") or "").lstrip()
-        first = body.splitlines()[0].strip() if body else ""
-        match = REVISION_MARKER_RE.fullmatch(first)
+        match = REVISION_MARKER_RE.fullmatch(body.splitlines()[0].strip() if body else "")
         if match:
             total += 1
             if match.group(1) == head_sha:
@@ -225,15 +182,12 @@ def _revision_dispatch_state(comments: list[dict[str, object]], head_sha: str) -
     return total, for_head
 
 
-def fetch_project_snapshot(
-    forge: Forge, owner: str, project_number: int
-) -> dict[str, object]:
+def fetch_project_snapshot(forge: Forge, owner: str, project_number: int) -> dict[str, object]:
     """Query ProjectV2 metadata and paginated items (up to 1000), failing closed on truncation."""
     cursor: str | None = None
     all_nodes: list[dict[str, object]] = []
     project_id = field_id = ""
     option_map: dict[str, str] = {}
-    total_count = 0
     for _page in range(MAX_PROJECT_PAGES):
         args = ["api", "graphql", "-f", f"query={PROJECT_ITEMS_QUERY}", "-f", f"owner={owner}", "-F", f"number={project_number}"]
         if cursor:
@@ -245,88 +199,67 @@ def fetch_project_snapshot(
         project = user_data.get("projectV2") if isinstance(user_data, dict) else None
         if not isinstance(project, dict):
             raise ValueError(f"project #{project_number} not found for owner {owner}")
-        pid = project.get("id")
-        status_field = project.get("field")
-        items = project.get("items")
+        pid, status_field, items = project.get("id"), project.get("field"), project.get("items")
         if not isinstance(pid, str) or not isinstance(status_field, dict) or not isinstance(items, dict):
             raise ValueError(f"project #{project_number} payload is malformed")
-        fid = status_field.get("id")
-        options = status_field.get("options")
+        fid, options = status_field.get("id"), status_field.get("options")
         if not isinstance(fid, str) or not isinstance(options, list):
             raise ValueError(f"project #{project_number} Status field is malformed")
-        project_id = pid
-        field_id = fid
-        option_map = {
-            str(o["name"]): str(o["id"])
-            for o in options
-            if isinstance(o, dict) and isinstance(o.get("name"), str) and isinstance(o.get("id"), str)
-        }
-        page_info = items.get("pageInfo")
-        nodes = items.get("nodes")
-        tc = items.get("totalCount")
+        project_id, field_id = pid, fid
+        option_map = {str(o["name"]): str(o["id"]) for o in options if isinstance(o, dict) and isinstance(o.get("name"), str) and isinstance(o.get("id"), str)}
+        page_info, nodes, tc = items.get("pageInfo"), items.get("nodes"), items.get("totalCount")
         if not isinstance(page_info, dict) or not isinstance(nodes, list) or not isinstance(tc, int):
             raise ValueError(f"project #{project_number} items connection is malformed")
-        total_count = tc
         all_nodes.extend(n for n in nodes if isinstance(n, dict))
         has_next = page_info.get("hasNextPage")
         if has_next is False:
-            if total_count > len(all_nodes):
-                raise ValueError(f"project #{project_number} items readback is truncated ({len(all_nodes)}/{total_count})")
+            if tc > len(all_nodes):
+                raise ValueError(f"project #{project_number} items readback is truncated ({len(all_nodes)}/{tc})")
             return {"project_id": project_id, "status_field_id": field_id, "options": option_map, "items": all_nodes}
-        if has_next is not True:
-            raise ValueError(f"project #{project_number} items pagination flag is malformed")
         end_cursor = page_info.get("endCursor")
-        if not isinstance(end_cursor, str) or not end_cursor or end_cursor == cursor:
+        if has_next is not True or not isinstance(end_cursor, str) or not end_cursor or end_cursor == cursor:
             raise ValueError(f"project #{project_number} items cursor is missing or stalled")
         cursor = end_cursor
     raise ValueError(f"project #{project_number} items readback is truncated (hasNextPage=true past {MAX_PROJECT_PAGES * 100})")
 
 
-def discover_in_review_prs(
-    forge: Forge,
-    repository: str,
-    owner: str,
-    project_number: int,
-    *,
-    snapshot: dict[str, object] | None = None,
-) -> list[int]:
-    """Return sorted PR numbers for open same-repo PRs in Project Status == 'In Review'."""
-    snap = snapshot if snapshot is not None else fetch_project_snapshot(forge, owner, project_number)
+def discover_in_review_prs(forge: Forge, repository: str, owner: str, project_number: int) -> list[int]:
+    """Return sorted same-repo PR numbers for OPEN/MERGED PRs or issues still in 'In Review'."""
+    snap = fetch_project_snapshot(forge, owner, project_number)
     repo_key = repository.casefold()
     pr_numbers: set[int] = set()
-    in_review_issues: set[int] = set()
+    open_issues: set[int] = set()
     for node in snap["items"]:  # type: ignore[union-attr]
         if not isinstance(node, dict):
             continue
         fv = node.get("fieldValueByName")
-        status_name = str(fv.get("name") or "") if isinstance(fv, dict) else ""
-        if status_name != "In Review":
+        if not isinstance(fv, dict) or fv.get("name") != "In Review":
             continue
         content = node.get("content")
         if not isinstance(content, dict):
             continue
-        content_repo = content.get("repository")
-        name_with_owner = (
-            str(content_repo.get("nameWithOwner") or "").casefold()
-            if isinstance(content_repo, dict)
-            else ""
-        )
-        if name_with_owner != repo_key:
+        crepo = content.get("repository")
+        full = str(crepo.get("nameWithOwner") or "").casefold() if isinstance(crepo, dict) else ""
+        if full != repo_key:
             continue
-        typename = content.get("__typename")
-        number = content.get("number")
-        if not isinstance(number, int) or number < 1:
+        typ, num = content.get("__typename"), content.get("number")
+        if not isinstance(num, int) or num < 1:
             continue
-        if typename == "PullRequest":
-            if (
-                content.get("state") in ("OPEN", "MERGED")
-                and content.get("isDraft") is False
-                and content.get("isCrossRepository") is False
-            ):
-                pr_numbers.add(number)
-        elif typename == "Issue" and content.get("state") == "OPEN":
-            in_review_issues.add(number)
-    if in_review_issues:
+        if typ == "PullRequest":
+            if content.get("state") in ("OPEN", "MERGED") and content.get("isDraft") is False and content.get("isCrossRepository") is False:
+                pr_numbers.add(num)
+        elif typ == "Issue":
+            if content.get("state") == "OPEN":
+                open_issues.add(num)
+            closed_by = (content.get("closedByPullRequestsReferences") or {}).get("nodes") or []
+            for ref in closed_by:
+                if (
+                    _ref_matches_repo(ref, repository)
+                    and ref.get("state") == "MERGED"
+                    and ref.get("isCrossRepository") is False
+                ):
+                    pr_numbers.add(int(ref["number"]))
+    if open_issues:
         open_prs = forge.read(
             "pr", "list", "--repo", repository, "--state", "open", "--limit", "100",
             "--json", "number,isDraft,isCrossRepository,closingIssuesReferences",
@@ -336,51 +269,53 @@ def discover_in_review_prs(
         for pr in open_prs:
             if not isinstance(pr, dict) or pr.get("isDraft") is True or pr.get("isCrossRepository") is True:
                 continue
-            refs = pr.get("closingIssuesReferences") or []
-            if not isinstance(refs, list):
-                continue
-            for ref in refs:
-                if _ref_matches_repo(ref, repository) and ref.get("number") in in_review_issues:
-                    num = pr.get("number")
-                    if isinstance(num, int) and num > 0:
-                        pr_numbers.add(num)
+            for ref in pr.get("closingIssuesReferences") or []:
+                if _ref_matches_repo(ref, repository) and ref.get("number") in open_issues:
+                    pnum = pr.get("number")
+                    if isinstance(pnum, int) and pnum > 0:
+                        pr_numbers.add(pnum)
     return sorted(pr_numbers)
 
 
 def sync_project_done(
     forge: Forge, repository: str, owner: str, project_number: int, pr_number: int, closing_issues: list[int]
 ) -> list[str]:
-    """Set Project Status = Done on both the merged PR and linked closing issue(s), verifying readback."""
+    """Set Project Status = Done on PR and linked closing issue(s), skipping items already Done."""
     snap = fetch_project_snapshot(forge, owner, project_number)
     done_option = snap["options"].get("Done")  # type: ignore[union-attr]
     if not isinstance(done_option, str) or not done_option:
         raise ValueError(f"project #{project_number} has no Done status option")
     repo_key = repository.casefold()
     issue_set = {num for num in closing_issues if isinstance(num, int) and num > 0}
-    targets: list[tuple[str, str]] = []
+    targets: list[tuple[str, str, str]] = []
     for node in snap["items"]:  # type: ignore[union-attr]
         if not isinstance(node, dict):
             continue
         item_id, content = node.get("id"), node.get("content")
         if not isinstance(item_id, str) or not isinstance(content, dict):
             continue
-        content_repo = content.get("repository")
-        full_name = str(content_repo.get("nameWithOwner") or "").casefold() if isinstance(content_repo, dict) else ""
-        if full_name != repo_key:
+        crepo = content.get("repository")
+        full = str(crepo.get("nameWithOwner") or "").casefold() if isinstance(crepo, dict) else ""
+        if full != repo_key:
             continue
-        typename, number = content.get("__typename"), content.get("number")
-        if typename == "PullRequest" and number == pr_number:
-            targets.append((item_id, f"PR #{number}"))
-        elif typename == "Issue" and number in issue_set:
-            targets.append((item_id, f"Issue #{number}"))
+        typ, num = content.get("__typename"), content.get("number")
+        fv = node.get("fieldValueByName")
+        status_now = str(fv.get("name") or "") if isinstance(fv, dict) else ""
+        if typ == "PullRequest" and num == pr_number:
+            targets.append((item_id, f"PR #{num}", status_now))
+        elif typ == "Issue" and num in issue_set:
+            targets.append((item_id, f"Issue #{num}", status_now))
     if not targets:
         return []
-    for item_id, _label in targets:
+    pending = [(iid, label) for iid, label, st in targets if st != "Done"]
+    for item_id, _label in pending:
         forge.read(
             "api", "graphql", "-f", f"query={UPDATE_PROJECT_STATUS_MUTATION}",
             "-f", f"projectId={snap['project_id']}", "-f", f"itemId={item_id}",
             "-f", f"fieldId={snap['status_field_id']}", "-f", f"optionId={done_option}",
         )
+    if not pending:
+        return []
     verified = fetch_project_snapshot(forge, owner, project_number)
     statuses = {
         node["id"]: str((node.get("fieldValueByName") or {}).get("name") or "")
@@ -388,7 +323,7 @@ def sync_project_done(
         if isinstance(node, dict) and isinstance(node.get("id"), str) and isinstance(node.get("fieldValueByName"), dict)
     }
     synced: list[str] = []
-    for item_id, label in targets:
+    for item_id, label, _st in targets:
         if statuses.get(item_id) != "Done":
             raise ValueError(f"project #{project_number} readback failed for {label} (expected Done)")
         synced.append(label)
@@ -406,14 +341,14 @@ def _is_owned_pr_dir(child: Path, pr_number: int) -> bool:
 
 
 def cleanup_owned_worktrees(
-    worktree_root: Path | None, *, pr_number: int | None = None, repo_root: Path | None = None, run_fn: RunFn | None = None
+    worktree_root: Path | None, *, pr_number: int | None = None, run_fn: RunFn | None = None
 ) -> tuple[list[str], list[str]]:
-    """Safely remove only PR-owned non-symlink directories under worktree_root."""
+    """Safely remove only PR-owned non-symlink directories carrying .crust-in-review-pr."""
     if worktree_root is None or pr_number is None or not worktree_root.exists():
         return [], []
     if worktree_root.is_symlink() or not worktree_root.is_dir():
         return [], [f"refused non-directory or symlink worktree_root: {worktree_root}"]
-    runner, removed, warnings = run_fn or _default_run, [], []
+    runner, removed, warnings = run_fn or _run_cmd, [], []
     for child in sorted(worktree_root.iterdir()):
         if child.is_symlink():
             warnings.append(f"skipped symlink worktree entry: {child}")
@@ -422,10 +357,10 @@ def cleanup_owned_worktrees(
             continue
         try:
             marker = child / ".crust-in-review-pr"
-            if (child / ".git").exists() and repo_root is not None:
+            if (child / ".git").exists():
                 marker_text = marker.read_text(encoding="utf-8")
                 marker.unlink()
-                code, out = runner(["git", "-C", str(repo_root), "worktree", "remove", str(child)], timeout=30)
+                code, out = runner(["git", "-C", str(ROOT), "worktree", "remove", str(child)], timeout=30)
                 if code != 0:
                     marker.write_text(marker_text, encoding="utf-8")
                     warnings.append(f"failed to remove git worktree {child}: {out.strip()}")
@@ -440,15 +375,14 @@ def cleanup_owned_worktrees(
 
 
 def _run_cleanup(
-    *, no_cleanup: bool, worktree_root: Path | None, pr_number: int | None, docker_bin: str,
-    remove_volumes_fn: Callable[[str], tuple[list[str], list[str]]], repo_root: Path | None = None, run_fn: RunFn | None = None
+    *, no_cleanup: bool, worktree_root: Path | None, pr_number: int | None, run_fn: RunFn | None = None
 ) -> dict[str, object]:
     if no_cleanup:
         return {"worktrees_removed": [], "volumes_removed": [], "warnings": []}
-    wt_removed, warnings = cleanup_owned_worktrees(worktree_root, pr_number=pr_number, repo_root=repo_root, run_fn=run_fn)
+    wt_removed, warnings = cleanup_owned_worktrees(worktree_root, pr_number=pr_number, run_fn=run_fn)
     vol_removed: list[str] = []
     try:
-        removed, failed = remove_volumes_fn(docker_bin)
+        removed, failed = remove_orphaned_volumes(os.environ.get("FACTORY_DOCKER_BIN", "docker"))
         vol_removed.extend(removed)
         warnings.extend(f"failed to remove orphaned Docker volume: {name}" for name in failed)
     except (OSError, ValueError, RuntimeError) as exc:
@@ -464,43 +398,26 @@ class InReviewProcessor:
         actor: str | None = None, dry_run: bool = False, no_merge: bool = False,
         require_lean_review: bool = False, max_revisions: int = DEFAULT_MAX_REVISIONS,
         no_cleanup: bool = False, worktree_root: Path | None = None, revision_cmd: str | None = None,
-        forge: Forge | None = None, run_fn: RunFn | None = None, gh_bin: str | None = None,
-        docker_bin: str | None = None,
-        remove_volumes_fn: Callable[[str], tuple[list[str], list[str]]] | None = None,
-        lean_review_script: Path | None = None,
+        forge: Forge | None = None, run_fn: RunFn | None = None,
     ) -> None:
         self.owner_repo_owner, self.repo_name = validate_repo(repository)
         self.repository, self.owner = f"{self.owner_repo_owner}/{self.repo_name}", owner or self.owner_repo_owner
         self.project_number, self.actor, self.dry_run, self.no_merge = project_number, actor, dry_run, no_merge
         self.require_lean_review, self.max_revisions, self.no_cleanup = require_lean_review, max_revisions, no_cleanup
         self.worktree_root, self.revision_cmd = worktree_root, revision_cmd
-        self.gh_bin, self.docker_bin = gh_bin or os.environ.get("FACTORY_GH_BIN", "gh"), docker_bin or os.environ.get("FACTORY_DOCKER_BIN", "docker")
         self.forge = forge if forge is not None else Forge(self.repository)
-        self.run_fn: RunFn = run_fn if run_fn is not None else _default_run
-        self.remove_volumes_fn = remove_volumes_fn if remove_volumes_fn is not None else remove_orphaned_volumes
-        self.lean_review_script = lean_review_script or (ROOT / "scripts" / "pr-lean-review")
+        self.run_fn: RunFn = run_fn if run_fn is not None else _run_cmd
 
     def verify_maintainer_authority(self) -> str:
-        """Confirm the acting token login matches --actor (if given) and holds write permission."""
-        code, output = self.run_fn([self.gh_bin, "api", "user", "--jq", ".login"], timeout=30)
+        code, output = self.run_fn([self.forge.binary, "api", "user", "--jq", ".login"], timeout=30)
         resolved = output.strip()
         if code != 0 or not resolved:
             raise ValueError("cannot resolve acting GitHub login; refusing to mutate")
         if self.actor and resolved != self.actor:
-            raise ValueError(
-                f"acting token login '{resolved}' does not match requested --actor '{self.actor}'"
-            )
-        actor = resolved
-        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?", actor):
-            raise ValueError(f"invalid acting GitHub login: {actor!r}")
-        code, perm_out = self.run_fn(
-            [self.gh_bin, "api", f"repos/{self.repository}/collaborators/{actor}/permission", "--jq", ".permission"],
-            timeout=30,
-        )
-        permission = perm_out.strip().lower()
-        if code != 0 or permission not in TRUSTED_PERMISSIONS:
-            raise ValueError(f"actor '{actor}' lacks maintainer write permission on {self.repository} (permission={permission or 'unknown'})")
-        return actor
+            raise ValueError(f"acting token login '{resolved}' does not match requested --actor '{self.actor}'")
+        if not has_write_permission(self.forge, resolved):
+            raise ValueError(f"actor '{resolved}' lacks maintainer write permission on {self.repository}")
+        return resolved
 
     def _fetch_pr_view(self, pr_number: int) -> dict[str, object]:
         data = self.forge.read("pr", "view", str(pr_number), "--repo", self.repository, "--json", PR_VIEW_FIELDS)
@@ -508,30 +425,11 @@ class InReviewProcessor:
             raise ValueError(f"PR #{pr_number} metadata readback is malformed")
         return data
 
-    def _fetch_pr_threads(self, pr_number: int) -> tuple[dict[str, object], list[dict[str, object]]]:
-        payload = self.forge.read(
-            "api", "graphql", "-f", f"query={PR_THREADS_QUERY}",
-            "-f", f"owner={self.owner_repo_owner}", "-f", f"repo={self.repo_name}", "-F", f"number={pr_number}",
-        )
-        if not isinstance(payload, dict) or payload.get("errors"):
-            raise ValueError(f"PR #{pr_number} reviewThreads GraphQL query failed")
-        data = payload.get("data")
-        repo_data = data.get("repository") if isinstance(data, dict) else None
-        pr_data = repo_data.get("pullRequest") if isinstance(repo_data, dict) else None
-        if not isinstance(pr_data, dict):
-            raise ValueError(f"PR #{pr_number} not found in {self.repository}")
-        return pr_data, validated_connection(pr_data.get("reviewThreads"), "review threads")
-
     def _post_comment(self, pr_number: int, body: str) -> None:
-        code, _out = self.run_fn(
-            [self.gh_bin, "api", "--method", "POST", f"repos/{self.repository}/issues/{pr_number}/comments", "-f", f"body={body}"],
-            timeout=30,
-        )
-        if code != 0:
-            raise ValueError(f"failed to post comment on PR #{pr_number}")
+        post_pr_comment(self.forge.binary, self.repository, pr_number, body, run_fn=self.run_fn)
 
     def _run_lean_review(self, pr_number: int) -> tuple[int, str]:
-        argv = [str(self.lean_review_script), str(pr_number), "--repo", self.repository]
+        argv = [str(ROOT / "scripts" / "pr-lean-review"), str(pr_number), "--repo", self.repository]
         if self.require_lean_review:
             argv.append("--require-claude")
         return self.run_fn(argv, timeout=300)
@@ -546,29 +444,50 @@ class InReviewProcessor:
 
     def _merge_pr(self, pr_number: int, head_sha: str) -> None:
         code, _out = self.run_fn(
-            [self.gh_bin, "pr", "merge", str(pr_number), "--repo", self.repository, "--squash", "--delete-branch", "--match-head-commit", head_sha],
+            [self.forge.binary, "pr", "merge", str(pr_number), "--repo", self.repository, "--squash", "--delete-branch", "--match-head-commit", head_sha],
             timeout=60,
         )
         if code != 0:
             raise ValueError(f"failed to squash-merge PR #{pr_number} @ {head_sha[:7]}")
 
+    def _evaluate_review_evidence(self, pr_number: int, head_sha: str, base_sha: str, comments: list[dict[str, object]], *, is_dependabot: bool) -> tuple[str, object, bool]:
+        """Return (droid_status, droid_state, fallback_clean) using authenticated workflow provenance."""
+        droid_state = None
+        droid_status = "missing"
+        try:
+            _rid, droid_state, resolved = completed_review_details(
+                self.forge, comments, head_sha, pr_number, "main", base_sha, require_resolved=False
+            )
+            droid_status = "clean" if resolved else "findings"
+        except ReviewEvidencePending:
+            droid_status = "pending"
+        except ReviewEvidenceMissing:
+            droid_status = "missing"
+        if is_dependabot and droid_status == "missing":
+            droid_status = completed_tagged_dependabot_review(self.forge, comments, head_sha, "main")
+        fallback_clean = completed_claude_fallback_review(
+            self.forge, comments, head_sha, pr_number, "main", base_sha
+        )
+        return droid_status, droid_state, fallback_clean
+
     def process_pr(self, pr_number: int) -> dict[str, object]:
+        with pr_lock("crust-in-review", self.repository, str(pr_number)):
+            return self._process_pr_locked(pr_number)
+
+    def _process_pr_locked(self, pr_number: int) -> dict[str, object]:
         result: dict[str, object] = {"pr": pr_number, "repository": self.repository, "action": "unknown"}
         pr = self._fetch_pr_view(pr_number)
         if pr.get("state") == "MERGED":
             if not self.dry_run and not FACTORY_DELIVERY_MARKER_RE.search(str(pr.get("body") or "")):
-                closing_issues = _closing_issue_numbers(pr, self.repository)
                 try:
                     synced = sync_project_done(
-                        self.forge, self.repository, self.owner, self.project_number, pr_number, closing_issues
+                        self.forge, self.repository, self.owner, self.project_number, pr_number, _closing_issue_numbers(pr, self.repository)
                     )
                     if synced:
-                        result["action"] = "merged_synced"
-                        result["project_synced"] = synced
+                        result["action"], result["project_synced"] = "merged_synced", synced
                         return result
                 except (ValueError, RuntimeError, KeyError, TypeError, OSError) as exc:
-                    result["action"] = "error"
-                    result["project_sync_error"] = str(exc)
+                    result["action"], result["project_sync_error"] = "error", str(exc)
                     return result
             result["action"] = "skipped_closed"
             return result
@@ -584,24 +503,18 @@ class InReviewProcessor:
         if pr.get("isCrossRepository") is not False:
             result["action"] = "skipped_cross_repo"
             return result
-        head_sha = str(pr.get("headRefOid") or "")
-        base_sha = str(pr.get("baseRefOid") or "")
+        head_sha, base_sha = str(pr.get("headRefOid") or ""), str(pr.get("baseRefOid") or "")
         if not SHA_RE.fullmatch(head_sha) or not SHA_RE.fullmatch(base_sha):
             raise ValueError(f"PR #{pr_number} has invalid head/base SHA")
-        result["head_sha"] = head_sha
-        result["base_sha"] = base_sha
-
-        body = str(pr.get("body") or "")
-        if FACTORY_DELIVERY_MARKER_RE.search(body):
+        result["head_sha"], result["base_sha"] = head_sha, base_sha
+        if FACTORY_DELIVERY_MARKER_RE.search(str(pr.get("body") or "")):
             result["action"] = "delegated_factory"
             return result
 
         comments = self.forge.fetch_issue_comments(pr_number)
         is_dependabot = is_dependabot_author(pr.get("author"))
         result["dependabot"] = is_dependabot
-
-        mergeable = str(pr.get("mergeable") or "").upper()
-        merge_state = str(pr.get("mergeStateStatus") or "").upper()
+        mergeable, merge_state = str(pr.get("mergeable") or "").upper(), str(pr.get("mergeStateStatus") or "").upper()
         if mergeable == "CONFLICTING" or merge_state == "DIRTY":
             if is_dependabot:
                 requested_pair, total_rebases = dependabot_rebase_state(comments, head_sha, base_sha)
@@ -609,14 +522,13 @@ class InReviewProcessor:
                     result["action"] = "waiting_rebase"
                     return result
                 if total_rebases >= MAX_DEPENDABOT_REBASES:
-                    result["action"] = "conflict_blocked"
-                    result["reason"] = f"reached Dependabot rebase cap ({MAX_DEPENDABOT_REBASES})"
+                    result["action"], result["reason"] = "conflict_blocked", f"reached Dependabot rebase cap ({MAX_DEPENDABOT_REBASES})"
                     return result
                 if not self.dry_run:
                     self._post_comment(pr_number, format_dependabot_rebase_comment(head_sha, base_sha))
                 result["action"] = "rebase_requested"
                 return result
-            if has_conflict_notice(comments, head_sha, base_sha):
+            if has_conflict_notice(comments, head_sha):
                 result["action"] = "conflict_pending"
                 return result
             if not self.dry_run:
@@ -624,41 +536,39 @@ class InReviewProcessor:
             result["action"] = "conflict_flagged"
             return result
 
-        exact_lean, _latest_lean, _latest_addr = latest_lean_and_addressed(comments, head_sha, base_sha)
+        exact_lean = latest_lean_and_addressed(comments, head_sha, base_sha)[0]
         if exact_lean is None:
             if self.dry_run:
                 result["would_run_lean_review"] = True
             else:
                 code, _out = self._run_lean_review(pr_number)
                 if code != 0:
-                    result["action"] = "lean_review_error"
-                    result["reason"] = f"pr-lean-review exited {code}"
+                    result["action"], result["reason"] = "lean_review_error", f"pr-lean-review exited {code}"
                     return result
                 comments = self.forge.fetch_issue_comments(pr_number)
-                exact_lean, _latest_lean, _latest_addr = latest_lean_and_addressed(comments, head_sha, base_sha)
+                exact_lean = latest_lean_and_addressed(comments, head_sha, base_sha)[0]
 
         required_names = _extract_required_check_names(self.forge.main_rules())
         ci_green, ci_detail = evaluate_ci_rollup(pr.get("statusCheckRollup"), required_names)
         result["ci"] = ci_detail
-
-        droid_state = None
-        droid_resolved = True
-        droid_status = "missing"
-        try:
-            _run_id, droid_state, droid_resolved = completed_review_details(
-                self.forge, comments, head_sha, pr_number, "main", base_sha, require_resolved=False
-            )
-            droid_status = "clean" if droid_resolved else "findings"
-        except ReviewEvidencePending:
-            droid_status = "pending"
-        except ReviewEvidenceMissing:
-            droid_status = "missing"
-        fallback_clean = has_clean_claude_fallback_review(comments, head_sha)
-        result["droid_review"] = droid_status
-        result["claude_fallback_clean"] = fallback_clean
+        droid_status, droid_state, fallback_clean = self._evaluate_review_evidence(
+            pr_number, head_sha, base_sha, comments, is_dependabot=is_dependabot
+        )
+        result["droid_review"], result["claude_fallback_clean"] = droid_status, fallback_clean
 
         if is_dependabot and ci_green and droid_status == "missing" and not fallback_clean:
-            if has_dependabot_review_trigger(comments, head_sha):
+            fresh_pr = self._fetch_pr_view(pr_number)
+            fresh_comments = self.forge.fetch_issue_comments(pr_number)
+            fresh_ci, _ = evaluate_ci_rollup(fresh_pr.get("statusCheckRollup"), required_names)
+            if (
+                fresh_pr.get("state") != "OPEN"
+                or fresh_pr.get("headRefOid") != head_sha
+                or fresh_pr.get("baseRefOid") != base_sha
+                or not fresh_ci
+            ):
+                result["action"] = "toctou_drift" if fresh_ci else "waiting_ci"
+                return result
+            if has_dependabot_review_trigger(fresh_comments, head_sha):
                 result["action"] = "waiting_review"
                 return result
             if not self.dry_run:
@@ -666,7 +576,7 @@ class InReviewProcessor:
             result["action"] = "review_triggered"
             return result
 
-        pr_data, threads = self._fetch_pr_threads(pr_number)
+        pr_data, threads = fetch_pr_threads(self.forge, pr_number)
         unresolved = [t for t in threads if isinstance(t, dict) and t.get("isResolved") is not True]
         changes_requested = pr_data.get("reviewDecision") == "CHANGES_REQUESTED"
         lean_open = unaddressed_lean_review(comments, head_sha, base_sha)
@@ -678,11 +588,14 @@ class InReviewProcessor:
                 actionable.extend(open_review_findings(droid_state))
             if lean_open:
                 actionable.extend(extract_lean_review_findings(comments, head_sha, base_sha))
-            result["unresolved_threads"] = len(unresolved)
-            result["changes_requested"] = changes_requested
-            result["findings_count"] = len(actionable)
+            result["unresolved_threads"], result["changes_requested"], result["findings_count"] = len(unresolved), changes_requested, len(actionable)
             if self.revision_cmd and actionable:
-                dispatched, dispatched_head = _revision_dispatch_state(comments, head_sha)
+                live_rev_pr = self._fetch_pr_view(pr_number)
+                live_rev_comments = self.forge.fetch_issue_comments(pr_number)
+                if live_rev_pr.get("state") != "OPEN" or live_rev_pr.get("headRefOid") != head_sha:
+                    result["action"] = "toctou_drift"
+                    return result
+                dispatched, dispatched_head = _revision_dispatch_state(live_rev_comments, head_sha)
                 if dispatched_head:
                     result["action"] = "revision_pending"
                     return result
@@ -691,11 +604,7 @@ class InReviewProcessor:
                     return result
                 if not self.dry_run:
                     # Reserve attempt before dispatch so crashes/API errors never bypass max_revisions.
-                    self._post_comment(
-                        pr_number,
-                        f"<!-- crust-in-review-revision:v1 head={head_sha} -->\n"
-                        f"Dispatching bounded review revision attempt {dispatched + 1}/{self.max_revisions}.",
-                    )
+                    self._post_comment(pr_number, f"<!-- crust-in-review-revision:v1 head={head_sha} -->\nDispatching bounded review revision attempt {dispatched + 1}/{self.max_revisions}.")
                     code, _out = self._dispatch_revision(pr_number, head_sha, base_sha, actionable)
                     if code != 0:
                         result["action"] = "revision_error"
@@ -715,50 +624,36 @@ class InReviewProcessor:
             result["action"] = "waiting_lean_review"
             return result
         if merge_state not in ("CLEAN", "HAS_HOOKS") or mergeable != "MERGEABLE":
-            result["action"] = "not_mergeable"
-            result["reason"] = f"mergeable={mergeable}, mergeStateStatus={merge_state}"
+            result["action"], result["reason"] = "not_mergeable", f"mergeable={mergeable}, mergeStateStatus={merge_state}"
             return result
-
         if self.dry_run or self.no_merge:
             result["action"] = "ready_to_merge"
             return result
 
-        # Pre-merge live TOCTOU re-check on PR state, marker, CI, review, threads, and comments.
+        # Pre-merge live TOCTOU re-check across PR view, later thread readback, and comments.
         live_pr = self._fetch_pr_view(pr_number)
-        live_data, live_threads = self._fetch_pr_threads(pr_number)
+        live_data, live_threads = fetch_pr_threads(self.forge, pr_number)
         live_comments = self.forge.fetch_issue_comments(pr_number)
         live_unresolved = [t for t in live_threads if isinstance(t, dict) and t.get("isResolved") is not True]
-        live_ci_green, _live_ci_detail = evaluate_ci_rollup(
-            live_pr.get("statusCheckRollup"), required_names
+        live_ci_green, _ = evaluate_ci_rollup(live_pr.get("statusCheckRollup"), required_names)
+        live_droid, _live_state, live_fallback = self._evaluate_review_evidence(
+            pr_number, head_sha, base_sha, live_comments, is_dependabot=is_dependabot
         )
-        live_droid_clean = False
-        live_droid_findings = False
-        live_droid_pending = False
-        try:
-            _lr_id, _lr_state, lr_resolved = completed_review_details(
-                self.forge, live_comments, head_sha, pr_number, "main", base_sha, require_resolved=False
-            )
-            live_droid_clean = bool(lr_resolved)
-            live_droid_findings = not lr_resolved
-        except ReviewEvidencePending:
-            live_droid_pending = True
-        except ReviewEvidenceMissing:
-            live_droid_clean = False
-        live_fallback_clean = has_clean_claude_fallback_review(live_comments, head_sha)
+        live_exact_lean = latest_lean_and_addressed(live_comments, head_sha, base_sha)[0]
         if (
-            live_pr.get("state") != "OPEN"
-            or live_pr.get("isDraft") is not False
+            live_pr.get("state") != "OPEN" or live_data.get("state") != "OPEN"
+            or live_pr.get("isDraft") is not False or live_data.get("isDraft") is not False
             or live_pr.get("isCrossRepository") is not False
-            or live_pr.get("baseRefName") != "main"
-            or live_pr.get("headRefOid") != head_sha
-            or live_pr.get("baseRefOid") != base_sha
+            or live_pr.get("baseRefName") != "main" or live_data.get("baseRefName") != "main"
+            or live_pr.get("headRefOid") != head_sha or live_data.get("headRefOid") != head_sha
+            or live_pr.get("baseRefOid") != base_sha or live_data.get("baseRefOid") != base_sha
             or FACTORY_DELIVERY_MARKER_RE.search(str(live_pr.get("body") or ""))
             or str(live_pr.get("mergeable") or "").upper() != "MERGEABLE"
             or str(live_pr.get("mergeStateStatus") or "").upper() not in ("CLEAN", "HAS_HOOKS")
             or not live_ci_green
-            or live_droid_findings
-            or live_droid_pending
-            or (not live_droid_clean and not live_fallback_clean)
+            or live_droid in ("findings", "pending")
+            or (live_droid != "clean" and not live_fallback)
+            or (self.require_lean_review and live_exact_lean is None)
             or live_data.get("reviewDecision") == "CHANGES_REQUESTED"
             or live_unresolved
             or unaddressed_lean_review(live_comments, head_sha, base_sha)
@@ -774,12 +669,9 @@ class InReviewProcessor:
                 self.forge, self.repository, self.owner, self.project_number, pr_number, _closing_issue_numbers(live_pr, self.repository)
             )
         except (ValueError, RuntimeError, KeyError, TypeError, OSError) as exc:
-            result["project_synced"] = []
-            result["project_sync_error"] = str(exc)
+            result["project_synced"], result["project_sync_error"] = [], str(exc)
         result["cleanup"] = _run_cleanup(
-            no_cleanup=self.no_cleanup, worktree_root=self.worktree_root, pr_number=pr_number,
-            docker_bin=self.docker_bin, remove_volumes_fn=self.remove_volumes_fn,
-            repo_root=ROOT, run_fn=self.run_fn,
+            no_cleanup=self.no_cleanup, worktree_root=self.worktree_root, pr_number=pr_number, run_fn=self.run_fn
         )
         return result
 
@@ -806,13 +698,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def format_results(results: list[dict[str, object]]) -> str:
     if not results:
         return "process-in-review: no matching In Review PRs"
-    lines = []
-    for item in results:
-        head = str(item.get("head_sha") or "")[:7]
-        suffix = f" @ {head}" if head else ""
-        reason = f" ({item['reason']})" if item.get("reason") else ""
-        lines.append(f"process-in-review: PR #{item['pr']}{suffix} -> {item['action']}{reason}")
-    return "\n".join(lines)
+    return "\n".join(
+        f"process-in-review: PR #{item['pr']}"
+        + (f" @ {str(item['head_sha'])[:7]}" if item.get("head_sha") else "")
+        + f" -> {item['action']}"
+        + (f" ({item['reason']})" if item.get("reason") else "")
+        for item in results
+    )
 
 
 def main(argv: list[str]) -> int:
@@ -842,10 +734,9 @@ def main(argv: list[str]) -> int:
     try:
         if not args.dry_run:
             processor.verify_maintainer_authority()
+            fetch_project_snapshot(processor.forge, processor.owner, processor.project_number)
         if args.all:
-            discovered = discover_in_review_prs(
-                processor.forge, processor.repository, processor.owner, processor.project_number
-            )
+            discovered = discover_in_review_prs(processor.forge, processor.repository, processor.owner, processor.project_number)
             pr_numbers = sorted(set(pr_numbers) | set(discovered))
         results: list[dict[str, object]] = []
         for pr in pr_numbers:
@@ -857,12 +748,6 @@ def main(argv: list[str]) -> int:
         print(f"process-in-review: {exc}", file=sys.stderr)
         return 1
 
-    if args.as_json:
-        print(json.dumps({"repository": repo, "results": results}, indent=2))
-    else:
-        print(format_results(results))
+    print(json.dumps({"repository": repo, "results": results}, indent=2) if args.as_json else format_results(results))
     error_actions = {"lean_review_error", "revision_error", "conflict_blocked", "error"}
-    has_error = any(
-        r.get("action") in error_actions or bool(r.get("project_sync_error")) for r in results
-    )
-    return 1 if has_error else 0
+    return 1 if any(r.get("action") in error_actions or bool(r.get("project_sync_error")) for r in results) else 0

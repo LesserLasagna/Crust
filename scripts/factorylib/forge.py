@@ -822,3 +822,115 @@ def completed_review(forge, comments, head, pr_number, base_ref, base_sha, *,
         require_resolved=require_resolved, workflow_ref=workflow_ref,
     )
     return run_id
+
+
+TAGGED_REVIEW_WORKFLOW_PATH = ".github/workflows/droid.yml"
+TAGGED_REVIEW_WORKFLOW_NAME = "droid.yml"
+
+
+def _jobs_have_succeeded_step(jobs, step_name):
+    if not isinstance(jobs, list) or not jobs:
+        return False
+    return any(
+        isinstance(job, dict)
+        and job.get("status") == "completed"
+        and job.get("conclusion") == "success"
+        and any(
+            isinstance(step, dict)
+            and step.get("name") == step_name
+            and step.get("status") == "completed"
+            and step.get("conclusion") == "success"
+            for step in (job.get("steps") or [])
+        )
+        for job in jobs
+    )
+
+
+def completed_claude_fallback_review(forge, comments, head, pr_number, base_ref, base_sha, *, workflow_ref="main"):
+    """Return True only when a clean fallback comment is backed by a trusted droid-review.yml run."""
+    from .pr_review import latest_fallback_review
+
+    latest = latest_fallback_review(comments, head)
+    if latest is None or latest[1]:
+        return False
+    runs = forge.read_paginated(
+        f"repos/{forge.repository}/actions/workflows/{REVIEW_WORKFLOW_NAME}/runs"
+        f"?head_sha={head}&event=pull_request&status=completed"
+    )
+    cache = {}
+    for run in runs:
+        if not isinstance(run, dict) or run.get("conclusion") != "success":
+            continue
+        if not _matches_trusted_review_run(
+            forge, run, head, pr_number, base_ref, base_sha,
+            workflow_match_cache=cache, workflow_ref=workflow_ref,
+        ):
+            continue
+        jobs = _fetch_attempt_jobs(forge, run.get("id"), run.get("run_attempt", 1))
+        if _jobs_have_succeeded_step(jobs, "Run Claude Code Review Fallback"):
+            return True
+    return False
+
+
+def completed_tagged_dependabot_review(forge, comments, head, base_ref):
+    """Verify Dependabot @droid review provenance against default-branch droid.yml runs."""
+    from .pr_review import DEPENDABOT_REVIEW_MARKER_RE, first_line, is_trusted_marker_author
+
+    trigger_idx = None
+    trigger_created = ""
+    for idx, comment in enumerate(comments):
+        if not is_trusted_marker_author(comment):
+            continue
+        match = DEPENDABOT_REVIEW_MARKER_RE.fullmatch(first_line(str(comment.get("body") or "")))
+        if match and match.group(1) == head:
+            trigger_idx = idx
+            trigger_created = str(comment.get("created_at") or "")
+    if trigger_idx is None:
+        return "missing"
+    runs = forge.read_paginated(
+        f"repos/{forge.repository}/actions/workflows/{TAGGED_REVIEW_WORKFLOW_NAME}/runs"
+        "?event=issue_comment&per_page=100"
+    )
+    matching_runs = {}
+    has_pending_run = False
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        if run.get("path") != TAGGED_REVIEW_WORKFLOW_PATH or run.get("head_branch") != base_ref:
+            continue
+        created = str(run.get("created_at") or "")
+        if trigger_created and created and created < trigger_created:
+            continue
+        rid = run.get("id")
+        if isinstance(rid, int):
+            matching_runs[rid] = run
+        if run.get("status") in ("queued", "in_progress", "waiting", "requested", "pending"):
+            has_pending_run = True
+    for comment in reversed(comments[trigger_idx + 1:]):
+        user = comment.get("user")
+        login = str(user.get("login") or "") if isinstance(user, dict) else ""
+        if login not in TRUSTED_REVIEW_BOT_REST_LOGINS:
+            continue
+        top_level = _strip_embedded_summary_blocks(str(comment.get("body") or ""))
+        for active in _standalone_markers(top_level, r"droid-review-active:v1 head=([a-f0-9]{40}) run=([0-9]+)"):
+            if active.group(1) != head:
+                continue
+            run_obj = matching_runs.get(int(active.group(2)))
+            if run_obj and run_obj.get("status") in ("queued", "in_progress", "waiting", "requested", "pending"):
+                return "pending"
+        for done in _standalone_markers(
+            top_level, r"droid-review-completed:v1 head=([a-f0-9]{40}) run=([0-9]+) attempt=([0-9]+)"
+        ):
+            if done.group(1) != head:
+                continue
+            rid, att = int(done.group(2)), int(done.group(3))
+            run_obj = matching_runs.get(rid)
+            if not run_obj or run_obj.get("status") != "completed" or run_obj.get("conclusion") != "success":
+                continue
+            if not _jobs_have_succeeded_step(_fetch_attempt_jobs(forge, rid, att), "Run Droid Exec"):
+                continue
+            state = _parse_single_state_marker(top_level)
+            if not state or state.get("head") != head or not valid_findings(state.get("findings"), require_resolved=False):
+                return "findings"
+            return "clean" if valid_findings(state.get("findings"), require_resolved=True) else "findings"
+    return "pending" if has_pending_run else "missing"

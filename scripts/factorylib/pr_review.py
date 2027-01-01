@@ -2,14 +2,44 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
+import hashlib
 import os
+from pathlib import Path
 import re
+import tempfile
+import time
 
 from .forge import Forge
+from .process import run as process_run
+from .protection import validated_connection
 
 DEFAULT_REPO = "LesserLasagna/Crust"
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+TRUSTED_PERMISSIONS = frozenset({"admin", "maintain", "write"})
 TRUSTED_FALLBACK_BOTS = frozenset({"github-actions[bot]", "factory-droid[bot]"})
+LEAN_FINDING_MAX_ITEMS = 12
+LEAN_FINDING_MAX_CHARS = 400
+LOCK_WAIT_SECONDS = 30.0
+PR_THREADS_GRAPHQL_QUERY = """
+query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      state isDraft baseRefName headRefOid baseRefOid reviewDecision
+      reviewThreads(first: 100) {
+        pageInfo { hasNextPage }
+        nodes {
+          id isResolved isOutdated path line
+          comments(first: 1) { nodes { author { login } url body } }
+        }
+      }
+    }
+  }
+}
+"""
+LEAN_ENVELOPE_HEAD_RE = re.compile(r"(?i)^##\s+Lean Review\b")
+LEAN_ENVELOPE_META_RE = re.compile(r"(?i)^-\s+\*\*(?:Head commit|Base commit|Status)\*\*:\s*`[^`]*`\s*$")
 LEAN_MARKER_LINE_RE = re.compile(
     r"<!--\s*crust-lean-review:v1\s+head=([a-f0-9]{40})(?:\s+base=([a-f0-9]{40}))?\s+status=(clean|findings)\s*-->"
 )
@@ -269,7 +299,7 @@ def format_conflict_notice_comment(head_sha: str, base_sha: str) -> str:
     )
 
 
-def has_conflict_notice(comments: list[dict[str, object]], head_sha: str, _base_sha: str) -> bool:
+def has_conflict_notice(comments: list[dict[str, object]], head_sha: str) -> bool:
     for comment in comments:
         if not is_trusted_marker_author(comment):
             continue
@@ -277,6 +307,81 @@ def has_conflict_notice(comments: list[dict[str, object]], head_sha: str, _base_
         if match and match.group(1) == head_sha:
             return True
     return False
+
+
+def fetch_repo_permission(forge: Forge, login: str) -> str:
+    """Return normalized repository permission string for login, or '' when invalid."""
+    if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\[bot\])?", login):
+        return ""
+    payload = forge.api(f"collaborators/{login}/permission")
+    return str(payload.get("permission") or "").strip().lower() if isinstance(payload, dict) else ""
+
+
+def has_write_permission(forge: Forge, login: str) -> bool:
+    """Return True only when login holds admin, maintain, or write permission on forge.repository."""
+    return fetch_repo_permission(forge, login) in TRUSTED_PERMISSIONS
+
+
+def _private_lock_dir(namespace: str) -> Path:
+    uid = os.getuid()
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    base = Path(xdg) if xdg else None
+    if base is not None and base.is_dir() and not base.is_symlink() and base.stat().st_uid == uid:
+        lock_dir = base / namespace
+    else:
+        lock_dir = Path(tempfile.gettempdir()) / f"{namespace}-{uid}"
+    lock_dir.mkdir(mode=0o700, exist_ok=True)
+    if lock_dir.is_symlink() or not lock_dir.is_dir() or lock_dir.stat().st_uid != uid:
+        raise RuntimeError(f"unsafe {namespace} lock directory")
+    return lock_dir
+
+
+@contextmanager
+def pr_lock(namespace: str, repo: str, key: str, *, timeout: float = LOCK_WAIT_SECONDS):
+    digest = hashlib.sha256(f"{repo.lower()}#{key}".encode()).hexdigest()[:24]
+    lock_path = _private_lock_dir(namespace) / f"{digest}.lock"
+    deadline = time.monotonic() + timeout
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"timed out waiting for {namespace} lock; retry") from None
+                time.sleep(0.1)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def fetch_pr_threads(forge: Forge, pr_number: int) -> tuple[dict[str, object], list[dict[str, object]]]:
+    """Fetch PR identity and bounded reviewThreads using the shared fail-closed validator."""
+    owner, repo = validate_repo(forge.repository)
+    payload = forge.read(
+        "api", "graphql", "-f", f"query={PR_THREADS_GRAPHQL_QUERY}",
+        "-f", f"owner={owner}", "-f", f"repo={repo}", "-F", f"number={pr_number}",
+    )
+    if not isinstance(payload, dict) or payload.get("errors"):
+        raise RuntimeError(str(payload.get("errors")) if isinstance(payload, dict) else "GraphQL query failed")
+    data = payload.get("data")
+    repo_data = data.get("repository") if isinstance(data, dict) else None
+    pr_data = repo_data.get("pullRequest") if isinstance(repo_data, dict) else None
+    if not isinstance(pr_data, dict):
+        raise ValueError(f"PR #{pr_number} not found in {owner}/{repo}")
+    return pr_data, validated_connection(pr_data.get("reviewThreads"), "review threads")
+
+
+def post_pr_comment(gh_bin: str, repo: str, pr_number: int, body: str, *, run_fn=None) -> None:
+    """Post a PR comment via stdin so arbitrary untrusted text never hits argv."""
+    argv = [gh_bin, "pr", "comment", str(pr_number), "--repo", repo, "--body-file", "-"]
+    if run_fn is not None:
+        code, _out = run_fn(argv, timeout=30, stdin_text=body)
+    else:
+        code, _out = process_run(argv, timeout=30, stdin_text=body, separate_stderr=True)
+    if code != 0:
+        raise ValueError(f"failed to post comment on PR #{pr_number}")
 
 
 def _sanitize_untrusted_excerpt(text: str, limit: int) -> str:
@@ -287,60 +392,85 @@ def _sanitize_untrusted_excerpt(text: str, limit: int) -> str:
     return collapsed
 
 
+def _strip_lean_envelope(raw_body: str) -> list[str]:
+    lines = raw_body.splitlines()
+    idx = 0
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    if idx < len(lines) and LEAN_MARKER_LINE_RE.fullmatch(lines[idx].strip()):
+        idx += 1
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+    if idx < len(lines) and LEAN_ENVELOPE_HEAD_RE.match(lines[idx].strip()):
+        idx += 1
+        while idx < len(lines) and (not lines[idx].strip() or LEAN_ENVELOPE_META_RE.match(lines[idx].strip())):
+            idx += 1
+    return lines[idx:]
+
+
 def extract_lean_review_findings(
-    comments: list[dict[str, object]],
-    head_sha: str,
-    base_sha: str,
-    *,
-    max_items: int = 12,
-    max_chars: int = 400,
+    comments: list[dict[str, object]], head_sha: str, base_sha: str
 ) -> list[str]:
     """Extract bounded untrusted finding excerpts from the latest unaddressed lean-review comment."""
     _exact_lean, latest_lean, latest_addressed = latest_lean_and_addressed(comments, head_sha, base_sha)
-    if latest_lean is None or latest_lean[1] != "findings":
+    if latest_lean is None or latest_lean[1] != "findings" or not is_unaddressed(latest_lean[0], latest_addressed):
         return []
-    if not is_unaddressed(latest_lean[0], latest_addressed):
-        return []
-    raw_body = str(comments[latest_lean[0]].get("body") or "")
-    lines = raw_body.splitlines()
-    if lines and LEAN_MARKER_LINE_RE.fullmatch(lines[0].strip()):
-        lines = lines[1:]
-    # Prefer structured bullet/numbered finding lines; fall back to a bounded single excerpt.
+    lines = _strip_lean_envelope(str(comments[latest_lean[0]].get("body") or ""))
     candidates: list[str] = []
     for line in lines:
         stripped = line.strip()
         if not stripped or VERDICT_LINE_RE.fullmatch(stripped):
             continue
         if re.match(r"^(?:[-*+]\s+|\d+[.)]\s+|###+\s+)", stripped):
-            item = _sanitize_untrusted_excerpt(re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+|###+\s+)", "", stripped), max_chars)
+            item = _sanitize_untrusted_excerpt(
+                re.sub(r"^(?:[-*+]\s+|\d+[.)]\s+|###+\s+)", "", stripped), LEAN_FINDING_MAX_CHARS
+            )
             if item and not re.fullmatch(r"(?i)(?:none|n/?a)\.?", item):
                 candidates.append(item)
-        if len(candidates) >= max_items:
+        if len(candidates) >= LEAN_FINDING_MAX_ITEMS:
             break
     if candidates:
         return candidates
     body_text = "\n".join(line for line in lines if not VERDICT_LINE_RE.fullmatch(line.strip()))
-    fallback = _sanitize_untrusted_excerpt(body_text, max_chars)
+    fallback = _sanitize_untrusted_excerpt(body_text, LEAN_FINDING_MAX_CHARS)
     return [fallback or f"Unaddressed Claude lean-review findings on head {head_sha[:7]}"]
 
 
-def has_clean_claude_fallback_review(comments: list[dict[str, object]], head_sha: str) -> bool:
-    """Return True only when the latest trusted Claude fallback review for head_sha is clean."""
-    latest: tuple[bool, str] | None = None
-    for comment in comments:
+def latest_fallback_review(
+    comments: list[dict[str, object]], head_sha: str
+) -> tuple[int, bool, str] | None:
+    """Return (index, has_blocking, html_url) for the latest trusted fallback review on head_sha."""
+    latest: tuple[int, bool, str] | None = None
+    for idx, comment in enumerate(comments):
         if not is_trusted_fallback_author(comment):
             continue
         body = str(comment.get("body") or "")
+        url = str(comment.get("html_url") or "")
         marker = parse_fallback_marker(comment)
         if marker is not None:
             if marker[0] != head_sha:
                 continue
-            latest = (marker[1] == "clean" and not has_blocking_fallback_findings(body), body)
+            latest = (idx, marker[1] != "clean" or has_blocking_fallback_findings(body), url)
             continue
         if not FALLBACK_HEAD_RE.search(body):
             continue
         commit_match = FALLBACK_COMMIT_RE.search(body)
         if not commit_match or commit_match.group(1) != head_sha:
             continue
-        latest = (not has_blocking_fallback_findings(body), body)
-    return latest is not None and latest[0]
+        latest = (idx, has_blocking_fallback_findings(body), url)
+    return latest
+
+
+def has_unaddressed_fallback_findings(comments: list[dict[str, object]], head_sha: str) -> bool:
+    """Return True when the latest trusted fallback review on head_sha has unaddressed blocking findings."""
+    latest = latest_fallback_review(comments, head_sha)
+    if latest is None or not latest[1]:
+        return False
+    _exact, _latest_lean, latest_addressed_idx = latest_lean_and_addressed(comments, head_sha, "")
+    return is_unaddressed(latest[0], latest_addressed_idx)
+
+
+def has_clean_claude_fallback_review(comments: list[dict[str, object]], head_sha: str) -> bool:
+    """Return True only when the latest trusted Claude fallback review for head_sha is clean."""
+    latest = latest_fallback_review(comments, head_sha)
+    return latest is not None and not latest[1]

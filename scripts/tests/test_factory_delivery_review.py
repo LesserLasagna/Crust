@@ -205,6 +205,59 @@ class DeliveryReviewLoopTests(unittest.TestCase):
         self.assertEqual(rev.source, "lean-review")
         self.assertEqual(rev.findings, ["Fix missing validation"])
 
+    def handles_source_drift_mixed_budget_and_late_lean_ack(self):
+        lean_finding = {
+            "author_association": "OWNER",
+            "body": f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_B} status=findings -->\n- Fix lean\nVerdict: FINDINGS",
+            "user": {"login": "LesserLasagna"},
+            "html_url": "https://example.test/lean",
+        }
+        lean_ack = {
+            "author_association": "OWNER",
+            "body": f"<!-- crust-review-addressed:v1 head={HEAD_A} -->",
+            "user": {"login": "LesserLasagna"},
+            "html_url": "https://example.test/ack",
+        }
+        # Source drift in automatic mode returns None without spending budget (Droid #10)
+        forge_drift = StubForge(comments_fn=lambda _p: [lean_finding])
+        ctrl_d, delivery_d = make_delivery(forge_drift, threads_fn=lambda _n: _threads())
+        self.assertIsNone(delivery_d.open_review_revision(pr_view(), expected_source="droid-review", fail_on_source_drift=False))
+        self.assertFalse(delivery_d.revise_implementation(ReviewRevisionNeeded(["stale"]), source="droid-review"))
+        self.assertEqual(ctrl_d.state["attempts"]["revision"], 0)
+
+        # Late lean-review ack during post-refresh lookup launches no worker (Droid #12)
+        seen = {"c": 0}
+
+        def comments_ack(_p):
+            seen["c"] += 1
+            return [lean_finding] if seen["c"] <= 2 else [lean_finding, lean_ack]
+
+        forge_ack = StubForge(comments_fn=comments_ack)
+        ctrl_a, delivery_a = make_delivery(forge_ack, threads_fn=lambda _n: _threads())
+        self.assertIsNone(delivery_a.open_review_revision(pr_view()))
+        self.assertEqual(ctrl_a.workers, [])
+
+        # Joint feedback budget preserves complete short items from both sources (Droid #11)
+        merged = delivery_mod._merge_review_findings([f"L{i}:" + "x" * 350 for i in range(12)], [f"D{i}:fix" for i in range(3)])
+        self.assertTrue(any(item.startswith("D0:fix") for item in merged))
+        from factorylib.controller import Controller
+        ctrl_fb = Controller.__new__(Controller)
+        fb = ctrl_fb.revision_feedback(merged, handoff=True, source="lean-review")
+        self.assertLessEqual(len(fb), 16384)
+        self.assertIn("D0:fix", fb)
+        self.assertIn("untrusted review data", fb)
+
+        # End-to-end revise_implementation(source="lean-review") charges shared budget (Opus T2)
+        forge_ok = StubForge(comments_fn=lambda _p: [lean_finding])
+        ctrl_ok, delivery_ok = make_delivery(forge_ok, threads_fn=lambda _n: _threads())
+        ctrl_ok.worker = lambda *_a, **_k: (ctrl_ok.workers.append(_k.get("feedback")), "ok")[1]
+        ctrl_ok.adopt = lambda _w: None
+        ctrl_ok.commit = lambda _m: None
+        with mock.patch.object(delivery_ok, "verify_handoff_invariants"):
+            self.assertTrue(delivery_ok.revise_implementation(None, source="lean-review"))
+        self.assertEqual(ctrl_ok.state["attempts"]["revision"], 1)
+        self.assertEqual(len(ctrl_ok.workers), 1)
+
     def routes_merge_review_revision_with_original_source(self):
         class FakeQuality:
             def handoff(self):
@@ -245,4 +298,5 @@ def load_tests(_loader, _tests, _pattern):
         "rolls_back_revision_attempt_when_deadline_expires_before_worker_launch",
         "preserves_wait_deadline_when_review_revision_is_noop_in_merge",
         "routes_unaddressed_lean_review_findings_on_implementation_pr_only",
+        "handles_source_drift_mixed_budget_and_late_lean_ack",
         "routes_merge_review_revision_with_original_source"))

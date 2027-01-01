@@ -258,6 +258,16 @@ runner_rc=0
 "$git_root/scripts/check-spec-first" pr-diff --base main --head HEAD >/dev/null 2>"$tmp/runner.err" || runner_rc=$?
 [ "$runner_rc" -eq 1 ] || fail "runner-only change returned $runner_rc, expected 1"
 
+# 9a-2. Governed factorylib implementation module change without spec rejected.
+git -C "$git_root" checkout -q -b feat-in-review-lib main
+mkdir -p "$git_root/scripts/factorylib"
+printf '# in_review\n' >"$git_root/scripts/factorylib/in_review.py"
+git -C "$git_root" add scripts/factorylib/in_review.py
+git -C "$git_root" commit -q -m "feat: touch in_review"
+in_review_rc=0
+"$git_root/scripts/check-spec-first" pr-diff --base main --head HEAD >/dev/null 2>"$tmp/in_review.err" || in_review_rc=$?
+[ "$in_review_rc" -eq 1 ] || fail "in_review.py-only change returned $in_review_rc, expected 1"
+
 # 9b. Outbound rename from governed path to ungoverned path rejected.
 git -C "$git_root" checkout -q -b feat-rename main
 git -C "$git_root" mv crates/crust-app/src/foo.rs docs/foo.rs
