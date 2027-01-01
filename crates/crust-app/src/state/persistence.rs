@@ -1,11 +1,33 @@
 //! File persistence, Open/Save/Save As modals, and guarded quit actions for [`PaintAppState`].
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use crust_core::Canvas;
+use crust_core::{Canvas, CanvasError, Color, IoError, Point};
 
 use super::{ActiveModal, PaintAppState};
 use crate::telemetry::{self, Event};
+
+/// Error returned by [`PaintAppState::place_png_path`].
+#[derive(Debug)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) enum PlaceImageError {
+    /// Failed to read or decode the PNG file.
+    Io(IoError),
+    /// Placement or memory-budget validation rejected the decoded image.
+    Placement(String),
+}
+
+impl std::fmt::Display for PlaceImageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "{err}"),
+            Self::Placement(msg) => f.write_str(msg),
+        }
+    }
+}
 
 /// Deferred document action waiting on unsaved-changes confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -433,30 +455,85 @@ impl PaintAppState {
         }
     }
 
+    /// Creates a new canvas of `(width, height)` filled with `fill` and replaces the document.
+    pub(crate) fn new_canvas(
+        &mut self,
+        width: u32,
+        height: u32,
+        fill: Color,
+    ) -> Result<(), CanvasError> {
+        let canvas = Canvas::new(width, height, fill)?;
+        self.replace_document(canvas, None);
+        Ok(())
+    }
+
+    /// Loads a PNG from `path`, records `Event::Open` telemetry, and replaces the document on success.
+    pub(crate) fn open_png_path(&mut self, path: impl AsRef<Path>) -> Result<(), IoError> {
+        let path = path.as_ref();
+        let started = OpTimer::start();
+        let result = Canvas::load_png(path);
+        telemetry::record(Event::Open, result.is_ok(), started.elapsed());
+        let loaded = result?;
+        self.replace_document(loaded, Some(path.to_path_buf()));
+        Ok(())
+    }
+
+    /// Loads a PNG from `path` and places it onto the canvas as a floating (or committed) layer.
+    pub(crate) fn place_png_path(
+        &mut self,
+        path: impl AsRef<Path>,
+        at: Option<Point>,
+        commit: bool,
+    ) -> Result<(), PlaceImageError> {
+        let path = path.as_ref();
+        let loaded = Canvas::load_png(path).map_err(PlaceImageError::Io)?;
+        let w = loaded.width();
+        let h = loaded.height();
+        self.place_imported_canvas(&loaded, at)
+            .map_err(PlaceImageError::Placement)?;
+        if commit {
+            self.commit_floating_selection();
+            self.status_message = format!("Placed and committed {} ({w}x{h})", path.display());
+        }
+        Ok(())
+    }
+
+    /// Commits pending overlays, writes the canvas as a PNG to `path`, and records `Event::Save`.
+    pub(crate) fn save_png_to_path(&mut self, path: impl AsRef<Path>) -> Result<(), IoError> {
+        let path = path.as_ref();
+        self.confirm_text_entry();
+        self.commit_floating_selection();
+        let started = OpTimer::start();
+        let result = self.canvas.save_png(path);
+        telemetry::record(Event::Save, result.is_ok(), started.elapsed());
+        result?;
+        self.canvas.mark_clean();
+        self.active_path = Some(path.to_path_buf());
+        self.status_message = format!("Saved {}", path.display());
+        Ok(())
+    }
+
     /// Validates and confirms loading a PNG from the path in the Open modal.
     pub(crate) fn confirm_open_path(&mut self) {
-        let ActiveModal::OpenPath { path_text, error } = &mut self.modal else {
-            return;
+        let trimmed = {
+            let ActiveModal::OpenPath { path_text, error } = &mut self.modal else {
+                return;
+            };
+
+            let trimmed = path_text.trim().to_owned();
+            if trimmed.is_empty() {
+                *error = Some("Enter a file path".to_owned());
+                return;
+            }
+            trimmed
         };
 
-        let trimmed = path_text.trim().to_owned();
-        if trimmed.is_empty() {
-            *error = Some("Enter a file path".to_owned());
-            return;
-        }
-
-        let started = OpTimer::start();
-        let result = Canvas::load_png(&trimmed);
-        telemetry::record(Event::Open, result.is_ok(), started.elapsed());
-        match result {
-            Ok(loaded) => {
-                self.replace_document(loaded, Some(PathBuf::from(&trimmed)));
-            }
-            Err(err) => {
-                let msg = err.to_string();
+        if let Err(err) = self.open_png_path(&trimmed) {
+            let msg = err.to_string();
+            if let ActiveModal::OpenPath { error, .. } = &mut self.modal {
                 *error = Some(msg.clone());
-                self.status_message = msg;
             }
+            self.status_message = msg;
         }
     }
 
@@ -496,18 +573,10 @@ impl PaintAppState {
             trimmed
         };
 
-        match Canvas::load_png(&trimmed) {
-            Ok(loaded) => match self.place_imported_canvas(&loaded, None) {
-                Ok(()) => {
-                    self.modal = ActiveModal::None;
-                }
-                Err(msg) => {
-                    if let ActiveModal::PlaceImagePath { error, .. } = &mut self.modal {
-                        *error = Some(msg.clone());
-                    }
-                    self.status_message = msg;
-                }
-            },
+        match self.place_png_path(&trimmed, None, false) {
+            Ok(()) => {
+                self.modal = ActiveModal::None;
+            }
             Err(err) => {
                 let msg = err.to_string();
                 if let ActiveModal::PlaceImagePath { error, .. } = &mut self.modal {
@@ -593,19 +662,8 @@ impl PaintAppState {
             return;
         };
 
-        self.confirm_text_entry();
-        self.commit_floating_selection();
-        let started = OpTimer::start();
-        let result = self.canvas.save_png(&path);
-        telemetry::record(Event::Save, result.is_ok(), started.elapsed());
-        match result {
-            Ok(()) => {
-                self.canvas.mark_clean();
-                self.status_message = format!("Saved {}", path.display());
-            }
-            Err(err) => {
-                self.status_message = err.to_string();
-            }
+        if let Err(err) = self.save_png_to_path(&path) {
+            self.status_message = err.to_string();
         }
     }
 
@@ -646,16 +704,9 @@ impl PaintAppState {
             trimmed
         };
 
-        self.commit_floating_selection();
-        let started = OpTimer::start();
-        let result = self.canvas.save_png(&trimmed);
-        telemetry::record(Event::Save, result.is_ok(), started.elapsed());
-        match result {
+        match self.save_png_to_path(&trimmed) {
             Ok(()) => {
-                self.canvas.mark_clean();
-                self.active_path = Some(PathBuf::from(&trimmed));
                 self.modal = ActiveModal::None;
-                self.status_message = format!("Saved {trimmed}");
                 if let Some(action) = self.pending_after_save.take() {
                     self.execute_pending_action(action);
                 }

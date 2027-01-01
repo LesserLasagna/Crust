@@ -7,14 +7,10 @@ use serde_json::{Map, Value};
 
 use super::http::ApiError;
 
+pub(super) use crust_core::ResizeMode;
+
 pub(super) const MIN_ZOOM: f64 = 0.25;
 pub(super) const MAX_ZOOM: f64 = 16.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ResizeMode {
-    Crop,
-    Stretch,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum EyedropperSlot {

@@ -5,7 +5,34 @@ use crust_core::{
     normalize_font_size, text_extent_styled,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+use crust_core::{DEFAULT_PRIMARY_COLOR, Tool, font_size_for_scale};
+
 use super::{ActiveModal, DragState, PaintAppState, PointerButton};
+
+/// Parameters for one-shot desktop API text rendering.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) struct TextDrawParams<'a> {
+    /// Top-left canvas coordinate of the text block.
+    pub(crate) origin: Point,
+    /// Text string to rasterize.
+    pub(crate) text: &'a str,
+    /// Integer glyph scale factor.
+    pub(crate) scale: u32,
+    /// Optional foreground color (defaults to active primary color).
+    pub(crate) color: Option<Color>,
+    /// Horizontal multi-line alignment.
+    pub(crate) align: TextAlign,
+    /// Outline stroke width in pixels.
+    pub(crate) outline_width: u32,
+    /// Optional outline color (defaults to `DEFAULT_PRIMARY_COLOR`).
+    pub(crate) outline_color: Option<Color>,
+}
 
 /// Uncommitted text being typed with the Text tool.
 #[derive(Debug)]
@@ -139,6 +166,36 @@ impl PaintAppState {
         px >= x && px < x + i64::from(width) && py >= y && py < y + i64::from(height)
     }
 
+    /// Rasterizes `text` at `origin` with `style` as a single undoable edit when it modifies pixels.
+    pub(crate) fn rasterize_text(&mut self, origin: Point, text: &str, style: TextStyle) -> bool {
+        let mut next = self.canvas.clone();
+        if next.draw_text_styled(origin, text, style) && next.as_rgba() != self.canvas.as_rgba() {
+            self.history.push_labeled(&self.canvas, "Text");
+            self.canvas = next;
+            self.texture_dirty = true;
+            "Placed text".clone_into(&mut self.status_message);
+            true
+        } else {
+            "No text placed".clone_into(&mut self.status_message);
+            false
+        }
+    }
+
+    /// Selects the Text tool, updates font size from `scale`, and rasterizes `params`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn apply_text(&mut self, params: TextDrawParams<'_>) {
+        self.set_tool(Tool::Text);
+        self.set_font_size(font_size_for_scale(params.scale));
+        let style = TextStyle {
+            color: params.color.unwrap_or(self.primary_color),
+            font_size: self.font_size,
+            align: params.align,
+            outline_width: params.outline_width,
+            outline_color: params.outline_color.unwrap_or(DEFAULT_PRIMARY_COLOR),
+        };
+        let _ = self.rasterize_text(params.origin, params.text, style);
+    }
+
     /// Rasterizes the open text entry as a single undoable edit. Text that writes no pixel
     /// (empty, blank, or off-canvas) closes the entry without touching the canvas or history.
     pub(crate) fn confirm_text_entry(&mut self) {
@@ -150,16 +207,7 @@ impl PaintAppState {
         }
         self.texture_dirty = true;
         let style = self.text_entry_style(&entry);
-        let mut next = self.canvas.clone();
-        if next.draw_text_styled(entry.origin, &entry.text, style)
-            && next.as_rgba() != self.canvas.as_rgba()
-        {
-            self.history.push_labeled(&self.canvas, "Text");
-            self.canvas = next;
-            "Placed text".clone_into(&mut self.status_message);
-        } else {
-            "No text placed".clone_into(&mut self.status_message);
-        }
+        let _ = self.rasterize_text(entry.origin, &entry.text, style);
     }
 
     /// Discards the open text entry without mutating the canvas or history.

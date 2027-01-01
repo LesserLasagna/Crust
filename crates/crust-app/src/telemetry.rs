@@ -167,7 +167,7 @@ impl Config {
 }
 
 /// Closed vocabulary prevents paths, drawing content, or arbitrary text in events.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     /// Saving a PNG document.
     Save,
@@ -350,9 +350,25 @@ pub fn run<T>(operation: impl FnOnce() -> T) -> T {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+std::thread_local! {
+    static TEST_EVENTS: std::cell::RefCell<Vec<(Event, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Captures `(Event, success)` calls made through [`record`] on the current thread during tests.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn capture_test_events<T>(operation: impl FnOnce() -> T) -> (T, Vec<(Event, bool)>) {
+    TEST_EVENTS.with(|events| events.borrow_mut().clear());
+    let output = operation();
+    let captured = TEST_EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()));
+    (output, captured)
+}
+
 /// Records an operation in the process session, if initialized.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn record(event: Event, success: bool, elapsed: Duration) {
+    #[cfg(test)]
+    TEST_EVENTS.with(|events| events.borrow_mut().push((event, success)));
     if let Some(telemetry) = GLOBAL.get() {
         telemetry.record(event, success, elapsed);
     }

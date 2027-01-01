@@ -3,17 +3,16 @@
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use crust_core::{
-    Canvas, Color, DEFAULT_PRIMARY_COLOR, FillMode, ImageTransform, IoError, Point, SelectionRect,
-    ShapeKind, ShapeParams, StrokeStyle, StrokeTool, Tool, font_size_for_scale,
-};
+use crust_core::{Color, FillMode, ImageTransform, IoError, Point, ShapeKind, StrokeTool, Tool};
 use serde_json::{Value, json};
 
 use super::http::{ApiError, HttpResponse};
 use super::schema::{
     self, ApiCommand, EyedropperSlot, ResizeMode, TransformTarget, ZoomAction, ZoomStep,
 };
-use crate::state::{ActiveSelection, PaintAppState};
+use crate::state::{
+    CropSelectionError, PaintAppState, PlaceImageError, ShapeDrawParams, TextDrawParams,
+};
 use crate::updates::{AppMetadata, UpdateCheckState, running_version};
 
 /// Embedded `OpenAPI` 3.1 specification served on `GET /openapi.yaml`.
@@ -491,31 +490,15 @@ fn exec_selection_command(
 }
 
 fn exec_selection_crop(state: &mut PaintAppState) -> Result<HttpResponse, ApiError> {
-    let Some((sx, sy, sw, sh)) = state.selection_outline_rect() else {
-        return Err(ApiError::unprocessable(
-            "no_selection",
-            "No active selection",
-        ));
-    };
-    let ex = i32::try_from(sx.saturating_add(i64::from(sw)).saturating_sub(1)).unwrap_or(i32::MAX);
-    let ey = i32::try_from(sy.saturating_add(i64::from(sh)).saturating_sub(1)).unwrap_or(i32::MAX);
-    let intersects = SelectionRect::from_points_clamped(
-        Point::new(
-            i32::try_from(sx).unwrap_or(i32::MIN),
-            i32::try_from(sy).unwrap_or(i32::MIN),
-        ),
-        Point::new(ex, ey),
-        state.canvas.width(),
-        state.canvas.height(),
-    )
-    .is_some();
-    if !intersects {
-        return Err(ApiError::unprocessable(
+    state.try_crop_to_selection().map_err(|err| match err {
+        CropSelectionError::NoSelection => {
+            ApiError::unprocessable("no_selection", "No active selection")
+        }
+        CropSelectionError::OutOfBounds => ApiError::unprocessable(
             "out_of_bounds",
             "Active selection does not intersect the canvas",
-        ));
-    }
-    state.crop_to_selection();
+        ),
+    })?;
     Ok(mutation_ok(state, state.status_message.clone()))
 }
 
@@ -525,25 +508,21 @@ fn exec_canvas_new(
     height: u32,
     fill: Option<Color>,
 ) -> Result<HttpResponse, ApiError> {
-    let canvas = Canvas::new(width, height, fill.unwrap_or(Color::WHITE))
+    state
+        .new_canvas(width, height, fill.unwrap_or(Color::WHITE))
         .map_err(|err| ApiError::unprocessable("invalid_dimensions", err.to_string()))?;
-    state.replace_document(canvas, None);
     Ok(mutation_ok(state, state.status_message.clone()))
 }
 
 fn exec_canvas_open(state: &mut PaintAppState, path: &str) -> Result<HttpResponse, ApiError> {
-    let loaded = match Canvas::load_png(path) {
-        Ok(canvas) => canvas,
-        Err(IoError::Io(err)) if err.kind() == ErrorKind::NotFound => {
-            return Err(ApiError::not_found(
-                "file_not_found",
-                format!("PNG file not found: {path}"),
-            ));
-        }
-        Err(err) => return Err(ApiError::unprocessable("open_failed", err.to_string())),
-    };
-    state.replace_document(loaded, Some(PathBuf::from(path)));
-    Ok(mutation_ok(state, state.status_message.clone()))
+    match state.open_png_path(path) {
+        Ok(()) => Ok(mutation_ok(state, state.status_message.clone())),
+        Err(IoError::Io(err)) if err.kind() == ErrorKind::NotFound => Err(ApiError::not_found(
+            "file_not_found",
+            format!("PNG file not found: {path}"),
+        )),
+        Err(err) => Err(ApiError::unprocessable("open_failed", err.to_string())),
+    }
 }
 
 fn exec_canvas_place(
@@ -552,32 +531,19 @@ fn exec_canvas_place(
     at: Option<Point>,
     commit: bool,
 ) -> Result<HttpResponse, ApiError> {
-    let loaded = match Canvas::load_png(path) {
-        Ok(canvas) => canvas,
-        Err(IoError::Io(err)) if err.kind() == ErrorKind::NotFound => {
-            return Err(ApiError::not_found(
-                "file_not_found",
-                format!("PNG file not found: {path}"),
-            ));
-        }
-        Err(IoError::Io(err))
+    match state.place_png_path(path, at, commit) {
+        Ok(()) => Ok(mutation_ok(state, state.status_message.clone())),
+        Err(PlaceImageError::Io(IoError::Io(err))) if err.kind() == ErrorKind::NotFound => Err(
+            ApiError::not_found("file_not_found", format!("PNG file not found: {path}")),
+        ),
+        Err(PlaceImageError::Io(IoError::Io(err)))
             if err.kind() == ErrorKind::InvalidData
                 && err.to_string().contains("maximum supported size") =>
         {
-            return Err(ApiError::payload_too_large(err.to_string()));
+            Err(ApiError::payload_too_large(err.to_string()))
         }
-        Err(err) => return Err(ApiError::unprocessable("place_failed", err.to_string())),
-    };
-    let w = loaded.width();
-    let h = loaded.height();
-    state
-        .place_imported_canvas(&loaded, at)
-        .map_err(|msg| ApiError::unprocessable("place_failed", msg))?;
-    if commit {
-        state.commit_floating_selection();
-        state.status_message = format!("Placed and committed {path} ({w}x{h})");
+        Err(err) => Err(ApiError::unprocessable("place_failed", err.to_string())),
     }
-    Ok(mutation_ok(state, state.status_message.clone()))
 }
 
 fn exec_canvas_save(
@@ -593,15 +559,9 @@ fn exec_canvas_save(
                 "Canvas has no active path; provide 'path' to save",
             )
         })?;
-    state.confirm_text_entry();
-    state.commit_floating_selection();
     state
-        .canvas
-        .save_png(&target)
+        .save_png_to_path(&target)
         .map_err(|err| ApiError::unprocessable("save_failed", err.to_string()))?;
-    state.canvas.mark_clean();
-    state.active_path = Some(target.clone());
-    state.status_message = format!("Saved {}", target.display());
     Ok(mutation_ok(state, state.status_message.clone()))
 }
 
@@ -612,51 +572,20 @@ fn exec_canvas_resize(
     mode: ResizeMode,
     fill: Option<Color>,
 ) -> Result<HttpResponse, ApiError> {
-    if width == state.canvas.width() && height == state.canvas.height() {
-        return Ok(mutation_ok(state, "Canvas already at requested size"));
-    }
-    Canvas::validate_dimensions(width, height)
+    let resized = state
+        .resize_canvas(width, height, mode, fill)
         .map_err(|err| ApiError::unprocessable("resize_failed", err.to_string()))?;
-    state.confirm_text_entry();
-    state.cancel_stroke();
-    state.commit_floating_selection();
-    state.selection = None;
-    let before = state.canvas.clone();
-    match mode {
-        ResizeMode::Crop => {
-            state
-                .canvas
-                .resize(width, height, fill.unwrap_or(state.secondary_color))
-                .map_err(|err| ApiError::unprocessable("resize_failed", err.to_string()))?;
-        }
-        ResizeMode::Stretch => {
-            state
-                .canvas
-                .resize_stretch(width, height)
-                .map_err(|err| ApiError::unprocessable("resize_failed", err.to_string()))?;
-        }
-    }
-    state.history.push_labeled(&before, "Resize Canvas");
-    state.texture_dirty = true;
-    state.status_message = format!("Resized canvas to {width}x{height}");
-    Ok(mutation_ok(state, state.status_message.clone()))
+    let message = if resized {
+        state.status_message.clone()
+    } else {
+        "Canvas already at requested size".to_owned()
+    };
+    Ok(mutation_ok(state, message))
 }
 
 fn exec_canvas_clear(state: &mut PaintAppState, fill: Option<Color>) -> HttpResponse {
     if let Some(color) = fill {
-        state.cancel_stroke();
-        if let Some(origin) = state
-            .selection
-            .take()
-            .and_then(|s| s.floating)
-            .and_then(|f| f.origin_snapshot)
-        {
-            state.canvas = origin;
-        }
-        state.history.push_labeled(&state.canvas, "Clear Canvas");
-        state.canvas.clear(color);
-        state.texture_dirty = true;
-        "Cleared canvas".clone_into(&mut state.status_message);
+        state.clear_canvas_with_color(color);
     } else {
         state.clear_canvas();
     }
@@ -671,21 +600,7 @@ fn exec_draw_stroke(
     tip: crust_core::BrushTip,
     points: &[Point],
 ) -> HttpResponse {
-    let target_tool = tool.to_tool();
-    state.set_tool(target_tool);
-    state.set_brush_size(size);
-    state.set_brush_tip(tip);
-    let draw_color =
-        color.unwrap_or_else(|| tool.default_color(state.primary_color, state.secondary_color));
-    let style = StrokeStyle::new(size, false).with_tip(tip);
-    // Like a pointer stroke, one that cannot touch the canvas records no history.
-    if state.canvas.stroke_polyline_reaches_canvas(points, style) {
-        state
-            .history
-            .push_labeled(&state.canvas, crate::state::tool_label(target_tool));
-    }
-    state.canvas.draw_stroke(points, draw_color, style);
-    state.texture_dirty = true;
+    state.apply_stroke(tool, color, size, tip, points);
     mutation_ok(state, "Applied stroke")
 }
 
@@ -703,25 +618,15 @@ fn exec_draw_shape(
     fill_color: Option<Color>,
     thickness: u16,
 ) -> HttpResponse {
-    let target_tool = kind.to_tool();
-    state.set_tool(target_tool);
-    state.set_brush_size(thickness);
-    state
-        .history
-        .push_labeled(&state.canvas, crate::state::tool_label(target_tool));
-    let params = ShapeParams::resolve(
+    state.apply_shape(ShapeDrawParams {
         kind,
         from,
         to,
-        thickness,
-        fill_mode,
         color,
+        fill_mode,
         fill_color,
-        state.primary_color,
-        state.secondary_color,
-    );
-    state.canvas.draw_shape(params);
-    state.texture_dirty = true;
+        thickness,
+    });
     mutation_ok(state, "Applied shape")
 }
 
@@ -731,24 +636,9 @@ fn exec_draw_fill(
     y: i32,
     color: Option<Color>,
 ) -> Result<HttpResponse, ApiError> {
-    if !state.canvas.in_bounds(x, y) {
-        return Err(ApiError::unprocessable(
-            "out_of_bounds",
-            format!("Fill point ({x}, {y}) is outside canvas bounds"),
-        ));
-    }
-    state.set_tool(Tool::Fill);
-    let fill_color = color.unwrap_or(state.primary_color);
-    let pt = Point::new(x, y);
-    if state
-        .canvas
-        .get_pixel(x, y)
-        .is_some_and(|c| c != fill_color)
-    {
-        state.history.push_labeled(&state.canvas, "Fill");
-        let _ = state.canvas.flood_fill(pt, fill_color);
-        state.texture_dirty = true;
-    }
+    state
+        .apply_flood_fill(Point::new(x, y), color)
+        .map_err(|msg| ApiError::unprocessable("out_of_bounds", msg))?;
     Ok(mutation_ok(state, "Applied flood fill"))
 }
 
@@ -767,26 +657,15 @@ fn exec_draw_text(
     outline_width: u32,
     outline_color: Option<Color>,
 ) -> HttpResponse {
-    state.set_tool(Tool::Text);
-    state.set_font_size(font_size_for_scale(scale));
-    let style = crust_core::TextStyle {
-        color: color.unwrap_or(state.primary_color),
-        font_size: state.font_size,
+    state.apply_text(TextDrawParams {
+        origin: Point::new(x, y),
+        text,
+        scale,
+        color,
         align,
         outline_width,
-        outline_color: outline_color.unwrap_or(DEFAULT_PRIMARY_COLOR),
-    };
-    let mut next = state.canvas.clone();
-    if next.draw_text_styled(Point::new(x, y), text, style)
-        && next.as_rgba() != state.canvas.as_rgba()
-    {
-        state.history.push_labeled(&state.canvas, "Text");
-        state.canvas = next;
-        state.texture_dirty = true;
-        "Placed text".clone_into(&mut state.status_message);
-    } else {
-        "No text placed".clone_into(&mut state.status_message);
-    }
+        outline_color,
+    });
     mutation_ok(state, state.status_message.clone())
 }
 
@@ -796,23 +675,16 @@ fn exec_eyedropper(
     y: i32,
     slot: EyedropperSlot,
 ) -> Result<HttpResponse, ApiError> {
-    let picked = state.canvas.pick_color(Point::new(x, y)).ok_or_else(|| {
-        ApiError::unprocessable(
-            "out_of_bounds",
-            format!("Eyedropper point ({x}, {y}) is outside canvas bounds"),
-        )
-    })?;
-    state.set_tool(Tool::Eyedropper);
-    let slot_str = match slot {
-        EyedropperSlot::Primary => {
-            state.set_primary_color(picked);
-            "primary"
-        }
-        EyedropperSlot::Secondary => {
-            state.set_secondary_color(picked);
-            "secondary"
-        }
-    };
+    let primary = matches!(slot, EyedropperSlot::Primary);
+    let picked = state
+        .apply_eyedropper(Point::new(x, y), primary)
+        .ok_or_else(|| {
+            ApiError::unprocessable(
+                "out_of_bounds",
+                format!("Eyedropper point ({x}, {y}) is outside canvas bounds"),
+            )
+        })?;
+    let slot_str = if primary { "primary" } else { "secondary" };
     Ok(HttpResponse::ok_json(&json!({
         "ok": true,
         "color": format_rgba_hex(picked),
@@ -828,34 +700,9 @@ fn exec_selection_set(
     width: u32,
     height: u32,
 ) -> Result<HttpResponse, ApiError> {
-    let w_i64 = i64::from(width);
-    let h_i64 = i64::from(height);
-    let end_x =
-        i32::try_from(i64::from(x).saturating_add(w_i64).saturating_sub(1)).unwrap_or(i32::MAX);
-    let end_y =
-        i32::try_from(i64::from(y).saturating_add(h_i64).saturating_sub(1)).unwrap_or(i32::MAX);
-    let bounds = SelectionRect::from_points_clamped(
-        Point::new(x, y),
-        Point::new(end_x, end_y),
-        state.canvas.width(),
-        state.canvas.height(),
-    )
-    .ok_or_else(|| {
-        ApiError::unprocessable(
-            "out_of_bounds",
-            "Selection rectangle does not intersect the canvas",
-        )
-    })?;
-
-    state.confirm_text_entry();
-    state.cancel_stroke();
-    state.commit_floating_selection();
-    state.tool = Tool::Select;
-    state.selection = Some(ActiveSelection {
-        bounds,
-        floating: None,
-    });
-    state.texture_dirty = true;
+    state
+        .set_selection_rect(x, y, width, height)
+        .map_err(|msg| ApiError::unprocessable("out_of_bounds", msg))?;
     Ok(mutation_ok(state, "Set selection"))
 }
 
@@ -867,50 +714,31 @@ fn exec_transform(
     match target {
         TransformTarget::Auto => state.apply_transform(operation),
         TransformTarget::Selection => {
-            if state.selection.is_none() {
-                return Err(ApiError::unprocessable(
-                    "no_selection",
-                    "No active selection",
-                ));
-            }
-            state.apply_transform(operation);
+            state
+                .apply_selection_transform(operation)
+                .map_err(|()| ApiError::unprocessable("no_selection", "No active selection"))?;
         }
-        TransformTarget::Canvas => {
-            state.confirm_text_entry();
-            state.commit_floating_selection();
-            state.selection = None;
-            state.apply_transform(operation);
-        }
+        TransformTarget::Canvas => state.apply_canvas_transform(operation),
     }
     Ok(mutation_ok(state, state.status_message.clone()))
 }
 
 fn exec_undo(state: &mut PaintAppState, steps: usize) -> Result<HttpResponse, ApiError> {
-    if !state.history.can_undo() {
+    if !state.undo_steps(steps) {
         return Err(ApiError::unprocessable(
             "nothing_to_undo",
             "Nothing on the undo stack",
         ));
     }
-    for _ in 0..steps {
-        if !state.undo() {
-            break;
-        }
-    }
     Ok(mutation_ok(state, state.status_message.clone()))
 }
 
 fn exec_redo(state: &mut PaintAppState, steps: usize) -> Result<HttpResponse, ApiError> {
-    if !state.history.can_redo() {
+    if !state.redo_steps(steps) {
         return Err(ApiError::unprocessable(
             "nothing_to_redo",
             "Nothing on the redo stack",
         ));
-    }
-    for _ in 0..steps {
-        if !state.redo() {
-            break;
-        }
     }
     Ok(mutation_ok(state, state.status_message.clone()))
 }

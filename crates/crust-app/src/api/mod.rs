@@ -1,5 +1,7 @@
 //! Embedded loopback `OpenAPI` 3.1 HTTP/JSON server (`crust-api`) for desktop `crust-app`.
 
+#[cfg(test)]
+mod delegation_tests;
 mod handlers;
 mod http;
 mod schema;

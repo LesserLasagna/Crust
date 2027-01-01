@@ -54,4 +54,26 @@ impl PaintAppState {
             | ImageTransform::InvertColors => label.to_owned(),
         };
     }
+
+    /// Applies `transform` to the active selection, returning `Err(())` if no selection exists.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn apply_selection_transform(
+        &mut self,
+        transform: ImageTransform,
+    ) -> Result<(), ()> {
+        if self.selection.is_none() {
+            return Err(());
+        }
+        self.apply_transform(transform);
+        Ok(())
+    }
+
+    /// Commits pending text/selection overlays and applies `transform` to the entire canvas.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn apply_canvas_transform(&mut self, transform: ImageTransform) {
+        self.confirm_text_entry();
+        self.commit_floating_selection();
+        self.selection = None;
+        self.apply_transform(transform);
+    }
 }

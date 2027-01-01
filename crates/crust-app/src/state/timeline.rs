@@ -121,6 +121,34 @@ impl PaintAppState {
         true
     }
 
+    /// Undoes up to `steps` edits, returning `false` without mutating state when undo is empty.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn undo_steps(&mut self, steps: usize) -> bool {
+        if !self.history.can_undo() {
+            return false;
+        }
+        for _ in 0..steps {
+            if !self.undo() {
+                break;
+            }
+        }
+        true
+    }
+
+    /// Redoes up to `steps` edits, returning `false` without mutating state when redo is empty.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn redo_steps(&mut self, steps: usize) -> bool {
+        if !self.history.can_redo() {
+            return false;
+        }
+        for _ in 0..steps {
+            if !self.redo() {
+                break;
+            }
+        }
+        true
+    }
+
     /// Returns the display name of timeline state `index`: the action that
     /// produced it, or `Start` for the oldest retained state.
     pub(crate) fn history_state_title(&self, index: usize) -> &'static str {
