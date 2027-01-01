@@ -1,0 +1,369 @@
+//! Shared whole-operation drawing and placement recipes used by all Crust surfaces.
+
+use crate::canvas::{Canvas, CanvasError, Point};
+use crate::color::Color;
+use crate::selection::{PlacementGeometry, SelectionBuffer, compute_placement_geometry};
+use crate::tools::{StrokeStyle, Tool};
+
+/// Freehand stroke tool vocabulary shared across CLI, HTTP API, MCP, and core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StrokeTool {
+    /// Freehand brush stroke defaulting to the primary color.
+    #[default]
+    Pencil,
+    /// Freehand erase stroke defaulting to the secondary color.
+    Eraser,
+}
+
+impl StrokeTool {
+    /// All [`StrokeTool`] variants in canonical UI/schema order.
+    pub const ALL: [Self; 2] = [Self::Pencil, Self::Eraser];
+
+    /// Returns the canonical wire name (`"pencil"` or `"eraser"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pencil => "pencil",
+            Self::Eraser => "eraser",
+        }
+    }
+
+    /// Parses a canonical wire name into a [`StrokeTool`].
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tool| tool.as_str() == raw)
+    }
+
+    /// Converts this stroke tool to its corresponding [`Tool`] variant.
+    #[must_use]
+    pub const fn to_tool(self) -> Tool {
+        match self {
+            Self::Pencil => Tool::Pencil,
+            Self::Eraser => Tool::Eraser,
+        }
+    }
+
+    /// Resolves the default drawing color from `primary` and `secondary`.
+    #[must_use]
+    pub const fn default_color(self, primary: Color, secondary: Color) -> Color {
+        match self {
+            Self::Pencil => primary,
+            Self::Eraser => secondary,
+        }
+    }
+}
+
+/// Geometric shape kind shared across CLI, HTTP API, MCP, preview, and commit paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShapeKind {
+    /// Straight line segment between two endpoints.
+    Line,
+    /// Axis-aligned rectangle defined by two opposite corners.
+    Rect,
+    /// Axis-aligned ellipse inscribed in a bounding box.
+    Ellipse,
+}
+
+impl ShapeKind {
+    /// All [`ShapeKind`] variants in canonical UI/schema order.
+    pub const ALL: [Self; 3] = [Self::Line, Self::Rect, Self::Ellipse];
+
+    /// Returns the canonical wire name (`"line"`, `"rect"`, or `"ellipse"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Line => "line",
+            Self::Rect => "rect",
+            Self::Ellipse => "ellipse",
+        }
+    }
+
+    /// Parses a canonical wire name into a [`ShapeKind`].
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == raw)
+    }
+
+    /// Converts this shape kind to its corresponding [`Tool`] variant.
+    #[must_use]
+    pub const fn to_tool(self) -> Tool {
+        match self {
+            Self::Line => Tool::Line,
+            Self::Rect => Tool::Rect,
+            Self::Ellipse => Tool::Ellipse,
+        }
+    }
+
+    /// Extracts a [`ShapeKind`] from `tool`, or `None` for non-shape tools.
+    #[must_use]
+    pub const fn from_tool(tool: Tool) -> Option<Self> {
+        match tool {
+            Tool::Line => Some(Self::Line),
+            Tool::Rect => Some(Self::Rect),
+            Tool::Ellipse => Some(Self::Ellipse),
+            Tool::Pencil
+            | Tool::Eraser
+            | Tool::Fill
+            | Tool::Eyedropper
+            | Tool::Select
+            | Tool::Text => None,
+        }
+    }
+}
+
+/// Fill behavior for closed shapes (`Rect` and `Ellipse`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FillMode {
+    /// Draw only the shape outline.
+    #[default]
+    Outline,
+    /// Draw only the filled shape interior.
+    Filled,
+    /// Draw the filled interior first, then stroke the outline on top.
+    Both,
+}
+
+impl FillMode {
+    /// All [`FillMode`] variants in canonical UI/schema order.
+    pub const ALL: [Self; 3] = [Self::Outline, Self::Filled, Self::Both];
+
+    /// Returns the canonical wire name (`"outline"`, `"filled"`, or `"both"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Outline => "outline",
+            Self::Filled => "filled",
+            Self::Both => "both",
+        }
+    }
+
+    /// Parses a canonical wire name into a [`FillMode`].
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_str() == raw)
+    }
+
+    /// Maps a boolean fill toggle to [`FillMode::Filled`] or [`FillMode::Outline`].
+    #[must_use]
+    pub const fn from_filled(filled: bool) -> Self {
+        if filled { Self::Filled } else { Self::Outline }
+    }
+}
+
+/// Fully resolved parameters for [`Canvas::draw_shape`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShapeParams {
+    /// Shape primitive to rasterize.
+    pub kind: ShapeKind,
+    /// Starting corner or line endpoint.
+    pub from: Point,
+    /// Ending corner or line endpoint.
+    pub to: Point,
+    /// Outline stroke thickness in pixels (shapes always use a round tip).
+    pub thickness: u16,
+    /// Fill mode applied to closed shapes (`Line` ignores fill settings).
+    pub fill_mode: FillMode,
+    /// Resolved color used for the outline or line segment.
+    pub outline_color: Color,
+    /// Resolved color used for the filled interior.
+    pub interior_color: Color,
+}
+
+impl ShapeParams {
+    /// Resolves optional caller colors against the surface's `primary` and `secondary` palette.
+    ///
+    /// `Filled` defaults its interior color to the resolved outline color, while `Both` defaults
+    /// its interior color to `secondary` so the outline remains visible over the fill.
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the flat wire parameters shared by CLI and HTTP API shape commands"
+    )]
+    pub const fn resolve(
+        kind: ShapeKind,
+        from: Point,
+        to: Point,
+        thickness: u16,
+        fill_mode: FillMode,
+        color: Option<Color>,
+        fill_color: Option<Color>,
+        primary: Color,
+        secondary: Color,
+    ) -> Self {
+        let outline_color = match color {
+            Some(explicit) => explicit,
+            None => primary,
+        };
+        let interior_color = match fill_color {
+            Some(explicit) => explicit,
+            None => match fill_mode {
+                FillMode::Both => secondary,
+                FillMode::Outline | FillMode::Filled => outline_color,
+            },
+        };
+        Self {
+            kind,
+            from,
+            to,
+            thickness,
+            fill_mode,
+            outline_color,
+            interior_color,
+        }
+    }
+
+    /// Builds single-color shape parameters matching a [`StrokeStyle`] (`filled` toggle + size).
+    #[must_use]
+    pub const fn single_color(
+        kind: ShapeKind,
+        from: Point,
+        to: Point,
+        color: Color,
+        style: StrokeStyle,
+    ) -> Self {
+        Self {
+            kind,
+            from,
+            to,
+            thickness: style.size,
+            fill_mode: FillMode::from_filled(style.filled),
+            outline_color: color,
+            interior_color: color,
+        }
+    }
+}
+
+impl Canvas {
+    /// Returns `true` if any stamp or segment in `points` reaches inside the canvas bounds.
+    #[must_use]
+    pub fn stroke_polyline_reaches_canvas(&self, points: &[Point], style: StrokeStyle) -> bool {
+        let Some(&first) = points.first() else {
+            return false;
+        };
+        if self.stroke_reaches_canvas(first, first, style) {
+            return true;
+        }
+        points
+            .iter()
+            .copied()
+            .zip(points.iter().copied().skip(1))
+            .any(|(from, to)| self.stroke_reaches_canvas(from, to, style))
+    }
+
+    /// Draws a polyline stroke by stamping the first point and then connecting each consecutive
+    /// pair of points with [`Canvas::draw_line`]. Empty slices are a no-op.
+    pub fn draw_stroke(&mut self, points: &[Point], color: Color, style: StrokeStyle) {
+        let Some(&first) = points.first() else {
+            return;
+        };
+        self.draw_brush_stamp_styled(first, color, style);
+        for (from, to) in points.iter().copied().zip(points.iter().copied().skip(1)) {
+            self.draw_line(from, to, color, style);
+        }
+    }
+
+    /// Renders a whole geometric shape with its resolved [`ShapeParams`].
+    ///
+    /// Shapes always use round stroke thickness (`StrokeStyle::new(params.thickness, ...)`). For
+    /// [`FillMode::Both`], the filled interior is rasterized before the outline so the border sits
+    /// cleanly on top.
+    pub fn draw_shape(&mut self, params: ShapeParams) {
+        let outline_style = StrokeStyle::new(params.thickness, false);
+        let filled_style = StrokeStyle::new(params.thickness, true);
+        match params.kind {
+            ShapeKind::Line => {
+                self.draw_line(params.from, params.to, params.outline_color, outline_style);
+            }
+            ShapeKind::Rect => match params.fill_mode {
+                FillMode::Outline => {
+                    self.draw_rect(params.from, params.to, params.outline_color, outline_style);
+                }
+                FillMode::Filled => {
+                    self.draw_rect(params.from, params.to, params.interior_color, filled_style);
+                }
+                FillMode::Both => {
+                    self.draw_rect(params.from, params.to, params.interior_color, filled_style);
+                    self.draw_rect(params.from, params.to, params.outline_color, outline_style);
+                }
+            },
+            ShapeKind::Ellipse => match params.fill_mode {
+                FillMode::Outline => {
+                    self.draw_ellipse(params.from, params.to, params.outline_color, outline_style);
+                }
+                FillMode::Filled => {
+                    self.draw_ellipse(params.from, params.to, params.interior_color, filled_style);
+                }
+                FillMode::Both => {
+                    self.draw_ellipse(params.from, params.to, params.interior_color, filled_style);
+                    self.draw_ellipse(params.from, params.to, params.outline_color, outline_style);
+                }
+            },
+        }
+    }
+
+    /// Expands this canvas to at least `geom`'s projected dimensions using `expand_fill`
+    /// without ever shrinking newer canvas dimensions.
+    ///
+    /// # Errors
+    /// Returns [`CanvasError`] if resizing to the projected dimensions fails.
+    pub fn expand_for_placement(
+        &mut self,
+        geom: PlacementGeometry,
+        expand_fill: Color,
+    ) -> Result<(), CanvasError> {
+        let target_w = self.width().max(geom.projected_width);
+        let target_h = self.height().max(geom.projected_height);
+        if target_w > self.width() || target_h > self.height() {
+            self.resize(target_w, target_h, expand_fill)?;
+        }
+        Ok(())
+    }
+
+    /// Applies `patch` at `origin` using Porter-Duff `source-over` alpha compositing when
+    /// `composite_alpha` is `true`, or opaque replacement blitting otherwise.
+    pub fn apply_placement_patch(
+        &mut self,
+        origin: Point,
+        patch: &SelectionBuffer,
+        composite_alpha: bool,
+    ) {
+        let _ = if composite_alpha {
+            self.composite_region(origin, patch)
+        } else {
+            self.blit_region(origin, patch)
+        };
+    }
+
+    /// Validates placement geometry, expands the canvas with `expand_fill` if needed, and
+    /// alpha-composites `overlay` directly at `origin`.
+    ///
+    /// # Errors
+    /// Returns an error message without mutating `self` if placement geometry is invalid
+    /// (does not intersect projected canvas, overflow, or oversized target dimensions), `overlay`
+    /// cannot be copied into a selection buffer, or canvas expansion fails.
+    pub fn place_canvas(
+        &mut self,
+        overlay: &Self,
+        origin: Point,
+        expand_fill: Color,
+    ) -> Result<(), String> {
+        let geom = compute_placement_geometry(
+            self.width(),
+            self.height(),
+            overlay.width(),
+            overlay.height(),
+            origin,
+        )
+        .map_err(str::to_owned)?;
+        let region = overlay
+            .to_selection_buffer()
+            .ok_or_else(|| "source image dimensions exceed bounds".to_owned())?;
+        self.expand_for_placement(geom, expand_fill)
+            .map_err(|err| err.to_string())?;
+        self.apply_placement_patch(origin, &region, true);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

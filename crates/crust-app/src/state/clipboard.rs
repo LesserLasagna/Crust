@@ -1,6 +1,6 @@
 //! Clipboard orchestration for [`PaintAppState`] across the OS and in-app buffers.
 
-use crust_core::{Point, SelectionBuffer, SelectionRect, Tool};
+use crust_core::{Point, SelectionBuffer, Tool};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::ClipboardSync;
@@ -199,19 +199,8 @@ impl PaintAppState {
         let img_w = imported.width();
         let img_h = imported.height();
         let target = self.preflight_placement(img_w, img_h, at, "Place image")?;
-        let max_x = i32::try_from(img_w.saturating_sub(1))
-            .map_err(|_| "Place image width overflows coordinate bounds".to_owned())?;
-        let max_y = i32::try_from(img_h.saturating_sub(1))
-            .map_err(|_| "Place image height overflows coordinate bounds".to_owned())?;
-        let full = SelectionRect::from_points_clamped(
-            Point::new(0, 0),
-            Point::new(max_x, max_y),
-            img_w,
-            img_h,
-        )
-        .ok_or_else(|| "Place image failed: imported canvas is empty".to_owned())?;
         let patch = imported
-            .copy_region(full)
+            .to_selection_buffer()
             .ok_or_else(|| "Place image failed: unable to copy imported pixels".to_owned())?;
         self.place_floating_patch(
             patch,
@@ -268,11 +257,7 @@ impl PaintAppState {
 
         let origin_snapshot = if geom.needs_expand {
             let before = self.canvas.clone();
-            if let Err(err) = self.canvas.resize(
-                geom.projected_width,
-                geom.projected_height,
-                self.secondary_color,
-            ) {
+            if let Err(err) = self.canvas.expand_for_placement(geom, self.secondary_color) {
                 let msg = format!("{verb} failed: {err}");
                 self.status_message.clone_from(&msg);
                 return Err(msg);
@@ -307,8 +292,7 @@ impl PaintAppState {
             };
             Some((patch, "Copied selection"))
         } else {
-            let full_bounds = SelectionRect::new(0, 0, self.canvas.width(), self.canvas.height())?;
-            let full_canvas = self.canvas.copy_region(full_bounds)?;
+            let full_canvas = self.canvas.to_selection_buffer()?;
             Some((full_canvas, "Copied canvas"))
         }
     }

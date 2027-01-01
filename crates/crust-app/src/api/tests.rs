@@ -1172,3 +1172,168 @@ mod session_dir_privacy {
         let _ = fs::remove_dir_all(&base);
     }
 }
+
+fn build_api_parity_reference(overlay: &Canvas, expand_overlay: &Canvas) -> Canvas {
+    use crust_core::{
+        BrushTip, Color, DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR, FillMode, Point,
+        ShapeKind, ShapeParams, StrokeStyle, StrokeTool, TextAlign, TextStyle, font_size_for_scale,
+    };
+
+    let (primary, secondary) = (DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR);
+    let mut canvas = Canvas::new(32, 24, secondary).unwrap();
+    let diamond = StrokeStyle::new(3, false).with_tip(BrushTip::Diamond);
+    canvas.draw_stroke(
+        &[Point::new(2, 2), Point::new(10, 4), Point::new(10, 12)],
+        StrokeTool::Pencil.default_color(primary, secondary),
+        diamond,
+    );
+    let round = StrokeStyle::new(2, false);
+    canvas.draw_stroke(
+        &[Point::new(8, 4), Point::new(12, 4)],
+        StrokeTool::Eraser.default_color(primary, secondary),
+        round,
+    );
+    for (kind, start, end, thickness, fill_mode, fg, bg) in [
+        (
+            ShapeKind::Line,
+            (1, 18),
+            (20, 22),
+            2,
+            FillMode::Outline,
+            None,
+            None,
+        ),
+        (
+            ShapeKind::Rect,
+            (14, 2),
+            (28, 12),
+            2,
+            FillMode::Outline,
+            Some(Color::RED),
+            None,
+        ),
+        (
+            ShapeKind::Rect,
+            (2, 8),
+            (9, 16),
+            1,
+            FillMode::Filled,
+            Some(Color::GREEN),
+            None,
+        ),
+        (
+            ShapeKind::Rect,
+            (16, 4),
+            (26, 10),
+            1,
+            FillMode::Both,
+            None,
+            None,
+        ),
+        (
+            ShapeKind::Ellipse,
+            (4, 10),
+            (22, 22),
+            2,
+            FillMode::Both,
+            Some(Color::BLUE),
+            Some(Color::YELLOW),
+        ),
+    ] {
+        let from = Point::new(start.0, start.1);
+        let to = Point::new(end.0, end.1);
+        canvas.draw_shape(ShapeParams::resolve(
+            kind, from, to, thickness, fill_mode, fg, bg, primary, secondary,
+        ));
+    }
+    let style = TextStyle {
+        color: primary,
+        font_size: font_size_for_scale(2),
+        align: TextAlign::Center,
+        outline_width: 1,
+        outline_color: primary,
+    };
+    let _ = canvas.draw_text_styled(Point::new(16, 12), "HI\nOK", style);
+    canvas
+        .place_canvas(overlay, Point::new(24, 16), secondary)
+        .unwrap();
+    canvas
+        .place_canvas(expand_overlay, Point::new(2, 2), secondary)
+        .unwrap();
+    canvas
+}
+
+#[test]
+fn live_api_matches_core_and_headless_byte_for_byte() {
+    let dir = temp_dir("core-parity");
+    let overlay_path = dir.join("overlay.png");
+    let expand_path = dir.join("expand.png");
+    let overlay = Canvas::new(12, 10, crust_core::Color::rgba(255, 0, 128, 128)).unwrap();
+    overlay.save_png(&overlay_path).unwrap();
+    let expand_overlay = Canvas::new(36, 28, crust_core::Color::rgba(0, 128, 255, 64)).unwrap();
+    expand_overlay.save_png(&expand_path).unwrap();
+    let reference = build_api_parity_reference(&overlay, &expand_overlay);
+
+    let mut state = PaintAppState::default();
+    let requests = [
+        ("/v1/canvas/new", json!({"width": 32, "height": 24})),
+        (
+            "/v1/draw/stroke",
+            json!({"tool": "pencil", "size": 3, "tip": "diamond", "points": [{"x": 2, "y": 2}, {"x": 10, "y": 4}, {"x": 10, "y": 12}]}),
+        ),
+        (
+            "/v1/draw/stroke",
+            json!({"tool": "eraser", "size": 2, "points": [{"x": 8, "y": 4}, {"x": 12, "y": 4}]}),
+        ),
+        (
+            "/v1/draw/shape",
+            json!({"kind": "line", "from": {"x": 1, "y": 18}, "to": {"x": 20, "y": 22}, "thickness": 2}),
+        ),
+        (
+            "/v1/draw/shape",
+            json!({"kind": "rect", "from": {"x": 14, "y": 2}, "to": {"x": 28, "y": 12}, "color": "#FF0000", "fill_mode": "outline", "thickness": 2}),
+        ),
+        (
+            "/v1/draw/shape",
+            json!({"kind": "rect", "from": {"x": 2, "y": 8}, "to": {"x": 9, "y": 16}, "color": "#00FF00", "fill_mode": "filled"}),
+        ),
+        (
+            "/v1/draw/shape",
+            json!({"kind": "rect", "from": {"x": 16, "y": 4}, "to": {"x": 26, "y": 10}, "fill_mode": "both"}),
+        ),
+        (
+            "/v1/draw/shape",
+            json!({"kind": "ellipse", "from": {"x": 4, "y": 10}, "to": {"x": 22, "y": 22}, "color": "#0000FF", "fill_color": "#FFFF00", "fill_mode": "both", "thickness": 2}),
+        ),
+        (
+            "/v1/draw/text",
+            json!({"x": 16, "y": 12, "text": "HI\nOK", "scale": 2, "align": "center", "outline_width": 1}),
+        ),
+        (
+            "/v1/canvas/place",
+            json!({"path": overlay_path.to_string_lossy(), "at": {"x": 24, "y": 16}, "commit": true}),
+        ),
+        (
+            "/v1/canvas/place",
+            json!({"path": expand_path.to_string_lossy(), "at": {"x": 2, "y": 2}, "commit": true}),
+        ),
+    ];
+
+    for (path, body) in requests {
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let cmd = parse_route("POST", path, &bytes).unwrap();
+        let resp = execute_command(&mut state, cmd);
+        assert_eq!(
+            resp.status,
+            200,
+            "path={path} body={}",
+            String::from_utf8_lossy(&resp.body)
+        );
+    }
+
+    assert_eq!(
+        state.canvas.to_png_bytes().unwrap(),
+        reference.to_png_bytes().unwrap()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

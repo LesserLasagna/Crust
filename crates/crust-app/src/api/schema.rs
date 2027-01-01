@@ -1,6 +1,8 @@
 //! `OpenAPI` 3.1 request parsing and strict schema validation for `crust-api`.
 
-use crust_core::{Color, ImageTransform, MAX_PNG_DIMENSION, Point};
+use crust_core::{
+    Color, FillMode, ImageTransform, MAX_PNG_DIMENSION, Point, ShapeKind, StrokeTool,
+};
 use serde_json::{Map, Value};
 
 use super::http::ApiError;
@@ -12,26 +14,6 @@ pub(super) const MAX_ZOOM: f64 = 16.0;
 pub(super) enum ResizeMode {
     Crop,
     Stretch,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StrokeKind {
-    Pencil,
-    Eraser,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ShapeKind {
-    Line,
-    Rect,
-    Ellipse,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FillMode {
-    Outline,
-    Filled,
-    Both,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +74,7 @@ pub(super) enum ApiCommand {
         fill: Option<Color>,
     },
     DrawStroke {
-        tool: StrokeKind,
+        tool: StrokeTool,
         color: Option<Color>,
         size: u16,
         tip: crust_core::BrushTip,
@@ -368,11 +350,10 @@ pub(super) fn parse_canvas_clear(body: &[u8]) -> Result<ApiCommand, ApiError> {
 pub(super) fn parse_draw_stroke(body: &[u8]) -> Result<ApiCommand, ApiError> {
     let map = parse_required_object(body)?;
     reject_unknown_fields(&map, &["tool", "color", "size", "tip", "points"])?;
-    let tool = match required_field(&map, "tool")?.as_str() {
-        Some("pencil") => StrokeKind::Pencil,
-        Some("eraser") => StrokeKind::Eraser,
-        _ => return Err(invalid_param("'tool' must be 'pencil' or 'eraser'")),
-    };
+    let tool = required_field(&map, "tool")?
+        .as_str()
+        .and_then(StrokeTool::from_wire)
+        .ok_or_else(|| invalid_param("'tool' must be 'pencil' or 'eraser'"))?;
     let color = parse_optional_color(&map, "color")?;
     let size = match map.get("size") {
         None => 1,
@@ -424,27 +405,19 @@ pub(super) fn parse_draw_shape(body: &[u8]) -> Result<ApiCommand, ApiError> {
             "thickness",
         ],
     )?;
-    let kind = match required_field(&map, "kind")?.as_str() {
-        Some("line") => ShapeKind::Line,
-        Some("rect") => ShapeKind::Rect,
-        Some("ellipse") => ShapeKind::Ellipse,
-        _ => return Err(invalid_param("'kind' must be 'line', 'rect', or 'ellipse'")),
-    };
+    let kind = required_field(&map, "kind")?
+        .as_str()
+        .and_then(ShapeKind::from_wire)
+        .ok_or_else(|| invalid_param("'kind' must be 'line', 'rect', or 'ellipse'"))?;
     let from = parse_point_value(required_field(&map, "from")?, "from")?;
     let to = parse_point_value(required_field(&map, "to")?, "to")?;
     let color = parse_optional_color(&map, "color")?;
     let fill_mode = match map.get("fill_mode") {
         None => FillMode::Outline,
-        Some(val) => match val.as_str() {
-            Some("outline") => FillMode::Outline,
-            Some("filled") => FillMode::Filled,
-            Some("both") => FillMode::Both,
-            _ => {
-                return Err(invalid_param(
-                    "'fill_mode' must be 'outline', 'filled', or 'both'",
-                ));
-            }
-        },
+        Some(val) => val
+            .as_str()
+            .and_then(FillMode::from_wire)
+            .ok_or_else(|| invalid_param("'fill_mode' must be 'outline', 'filled', or 'both'"))?,
     };
     let fill_color = parse_optional_color(&map, "fill_color")?;
     let thickness = match map.get("thickness") {

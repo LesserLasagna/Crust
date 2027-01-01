@@ -205,6 +205,13 @@ const FONT_TABLE: [GlyphBitmap; 95] = [
     [0b00000, 0b00000, 0b01000, 0b10101, 0b00010, 0b00000, 0b00000, 0b00000], // '~'
 ];
 
+/// Converts an integer bitmap text scale factor into a pixel font size
+/// (`scale * GLYPH_HEIGHT`) using saturating multiplication.
+#[must_use]
+pub const fn font_size_for_scale(scale: u32) -> u32 {
+    scale.saturating_mul(GLYPH_HEIGHT)
+}
+
 /// Returns the per-pixel scale for `font_size`, clamped to
 /// `MIN_FONT_SIZE..=MAX_FONT_SIZE` and rounded down to a multiple of
 /// [`GLYPH_HEIGHT`].

@@ -3,13 +3,15 @@
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use crust_core::{Canvas, Color, ImageTransform, IoError, Point, SelectionRect, StrokeStyle, Tool};
+use crust_core::{
+    Canvas, Color, DEFAULT_PRIMARY_COLOR, FillMode, ImageTransform, IoError, Point, SelectionRect,
+    ShapeKind, ShapeParams, StrokeStyle, StrokeTool, Tool, font_size_for_scale,
+};
 use serde_json::{Value, json};
 
 use super::http::{ApiError, HttpResponse};
 use super::schema::{
-    self, ApiCommand, EyedropperSlot, FillMode, ResizeMode, ShapeKind, StrokeKind, TransformTarget,
-    ZoomAction, ZoomStep,
+    self, ApiCommand, EyedropperSlot, ResizeMode, TransformTarget, ZoomAction, ZoomStep,
 };
 use crate::state::{ActiveModal, ActiveSelection, PaintAppState};
 use crate::updates::{AppMetadata, UpdateCheckState, running_version};
@@ -685,46 +687,26 @@ fn exec_canvas_clear(state: &mut PaintAppState, fill: Option<Color>) -> HttpResp
 
 fn exec_draw_stroke(
     state: &mut PaintAppState,
-    tool: StrokeKind,
+    tool: StrokeTool,
     color: Option<Color>,
     size: u16,
     tip: crust_core::BrushTip,
     points: &[Point],
 ) -> HttpResponse {
-    let target_tool = match tool {
-        StrokeKind::Pencil => Tool::Pencil,
-        StrokeKind::Eraser => Tool::Eraser,
-    };
+    let target_tool = tool.to_tool();
     state.set_tool(target_tool);
     state.set_brush_size(size);
     state.set_brush_tip(tip);
-    let draw_color = color.unwrap_or(match tool {
-        StrokeKind::Pencil => state.primary_color,
-        StrokeKind::Eraser => state.secondary_color,
-    });
+    let draw_color =
+        color.unwrap_or_else(|| tool.default_color(state.primary_color, state.secondary_color));
     let style = StrokeStyle::new(size, false).with_tip(tip);
     // Like a pointer stroke, one that cannot touch the canvas records no history.
-    let reaches = points.first().is_some_and(|&first| {
-        std::iter::once(first)
-            .chain(points.iter().copied())
-            .zip(points.iter().copied())
-            .any(|(from, to)| crate::state::stroke_reaches_canvas(&state.canvas, style, from, to))
-    });
-    if reaches {
+    if state.canvas.stroke_polyline_reaches_canvas(points, style) {
         state
             .history
             .push_labeled(&state.canvas, crate::state::tool_label(target_tool));
     }
-    if let Some(&first) = points.first() {
-        state
-            .canvas
-            .draw_brush_stamp_styled(first, draw_color, style);
-        let mut prev = first;
-        for &next in points.iter().skip(1) {
-            state.canvas.draw_line(prev, next, draw_color, style);
-            prev = next;
-        }
-    }
+    state.canvas.draw_stroke(points, draw_color, style);
     state.texture_dirty = true;
     mutation_ok(state, "Applied stroke")
 }
@@ -743,61 +725,26 @@ fn exec_draw_shape(
     fill_color: Option<Color>,
     thickness: u16,
 ) -> HttpResponse {
-    let target_tool = match kind {
-        ShapeKind::Line => Tool::Line,
-        ShapeKind::Rect => Tool::Rect,
-        ShapeKind::Ellipse => Tool::Ellipse,
-    };
+    let target_tool = kind.to_tool();
     state.set_tool(target_tool);
     state.set_brush_size(thickness);
-    let outline_color = color.unwrap_or(state.primary_color);
-    let interior_color = fill_color.unwrap_or(match fill_mode {
-        FillMode::Both => state.secondary_color,
-        FillMode::Outline | FillMode::Filled => outline_color,
-    });
     state
         .history
         .push_labeled(&state.canvas, crate::state::tool_label(target_tool));
-    match kind {
-        ShapeKind::Line => {
-            state
-                .canvas
-                .draw_line(from, to, outline_color, StrokeStyle::new(thickness, false));
-        }
-        ShapeKind::Rect => draw_shape_variants(
-            fill_mode,
-            thickness,
-            outline_color,
-            interior_color,
-            |c, style| state.canvas.draw_rect(from, to, c, style),
-        ),
-        ShapeKind::Ellipse => draw_shape_variants(
-            fill_mode,
-            thickness,
-            outline_color,
-            interior_color,
-            |c, style| state.canvas.draw_ellipse(from, to, c, style),
-        ),
-    }
+    let params = ShapeParams::resolve(
+        kind,
+        from,
+        to,
+        thickness,
+        fill_mode,
+        color,
+        fill_color,
+        state.primary_color,
+        state.secondary_color,
+    );
+    state.canvas.draw_shape(params);
     state.texture_dirty = true;
     mutation_ok(state, "Applied shape")
-}
-
-fn draw_shape_variants(
-    fill_mode: FillMode,
-    thickness: u16,
-    outline_color: Color,
-    interior_color: Color,
-    mut draw: impl FnMut(Color, StrokeStyle),
-) {
-    match fill_mode {
-        FillMode::Outline => draw(outline_color, StrokeStyle::new(thickness, false)),
-        FillMode::Filled => draw(interior_color, StrokeStyle::new(thickness, true)),
-        FillMode::Both => {
-            draw(interior_color, StrokeStyle::new(thickness, true));
-            draw(outline_color, StrokeStyle::new(thickness, false));
-        }
-    }
 }
 
 fn exec_draw_fill(
@@ -843,13 +790,13 @@ fn exec_draw_text(
     outline_color: Option<Color>,
 ) -> HttpResponse {
     state.set_tool(Tool::Text);
-    state.set_font_size(scale.saturating_mul(8));
+    state.set_font_size(font_size_for_scale(scale));
     let style = crust_core::TextStyle {
         color: color.unwrap_or(state.primary_color),
         font_size: state.font_size,
         align,
         outline_width,
-        outline_color: outline_color.unwrap_or(Color::BLACK),
+        outline_color: outline_color.unwrap_or(DEFAULT_PRIMARY_COLOR),
     };
     let mut next = state.canvas.clone();
     if next.draw_text_styled(Point::new(x, y), text, style)

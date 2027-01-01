@@ -17,7 +17,7 @@ use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use arboard::{Clipboard, Error as ArboardError, ImageData};
 pub use crust_core::MAX_CANVAS_RGBA_BYTES;
-use crust_core::{Canvas, SelectionBuffer, SelectionRect};
+use crust_core::{Canvas, SelectionBuffer};
 
 /// Maximum width or height accepted from the OS image clipboard (`16,384 px`).
 pub const MAX_CLIPBOARD_DIM: u32 = 16_384;
@@ -223,10 +223,8 @@ pub fn decode_bounded_clipboard_png(bytes: &[u8]) -> Result<SelectionBuffer, Str
     {
         return Err("clipboard PNG dimensions exceed supported bounds".to_owned());
     }
-    let full = SelectionRect::new(0, 0, canvas.width(), canvas.height())
-        .ok_or_else(|| "clipboard PNG has zero dimensions".to_owned())?;
     canvas
-        .copy_region(full)
+        .to_selection_buffer()
         .ok_or_else(|| "clipboard PNG dimensions exceed buffer limits".to_owned())
 }
 

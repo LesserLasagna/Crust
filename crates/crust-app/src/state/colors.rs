@@ -41,7 +41,7 @@ impl PaintAppState {
     /// Resets foreground to black (`#000000`) and background to white (`#FFFFFF`),
     /// syncing any open text entry color and marking the texture dirty if changed.
     pub(crate) const fn reset_colors(&mut self) {
-        self.set_primary_color(Color::BLACK);
-        self.set_secondary_color(Color::WHITE);
+        self.set_primary_color(crust_core::DEFAULT_PRIMARY_COLOR);
+        self.set_secondary_color(crust_core::DEFAULT_SECONDARY_COLOR);
     }
 }

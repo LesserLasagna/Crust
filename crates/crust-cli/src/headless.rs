@@ -3,13 +3,13 @@
 use std::fs;
 use std::path::Path;
 
-use crust_core::{BrushTip, Canvas, Color, ImageTransform, Point, StrokeStyle};
+use crust_core::{
+    BrushTip, Canvas, DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR, ImageTransform, Point,
+    ShapeParams, StrokeStyle, font_size_for_scale,
+};
 use serde_json::{Value, json};
 
-use crate::cli::{
-    Command, FillMode, ResizeMode, ShapeKind, ShapeSpec, StrokeTool, TransformTarget,
-    format_color_hex,
-};
+use crate::cli::{Command, ResizeMode, TransformTarget, format_color_hex};
 use crate::live::{CliOutput, RuntimeError};
 
 fn canvas_state_json(canvas: &Canvas, file: &Path) -> Value {
@@ -56,88 +56,6 @@ fn save_headless_canvas(canvas: &mut Canvas, target: &Path) -> Result<(), Runtim
         .map_err(|err| RuntimeError(format!("Failed saving {}: {err}", target.display())))?;
     canvas.mark_clean();
     Ok(())
-}
-
-fn apply_shape(canvas: &mut Canvas, args: &ShapeSpec) {
-    let outline = args.color.unwrap_or(Color::BLACK);
-    let fill = args.fill_color.unwrap_or(match args.fill_mode {
-        FillMode::Both => Color::WHITE,
-        FillMode::Outline | FillMode::Filled => outline,
-    });
-    match args.kind {
-        ShapeKind::Line => {
-            canvas.draw_line(
-                args.from,
-                args.to,
-                outline,
-                StrokeStyle::new(args.thickness, false),
-            );
-        }
-        ShapeKind::Rect => match args.fill_mode {
-            FillMode::Outline => {
-                canvas.draw_rect(
-                    args.from,
-                    args.to,
-                    outline,
-                    StrokeStyle::new(args.thickness, false),
-                );
-            }
-            FillMode::Filled => {
-                canvas.draw_rect(
-                    args.from,
-                    args.to,
-                    fill,
-                    StrokeStyle::new(args.thickness, true),
-                );
-            }
-            FillMode::Both => {
-                canvas.draw_rect(
-                    args.from,
-                    args.to,
-                    fill,
-                    StrokeStyle::new(args.thickness, true),
-                );
-                canvas.draw_rect(
-                    args.from,
-                    args.to,
-                    outline,
-                    StrokeStyle::new(args.thickness, false),
-                );
-            }
-        },
-        ShapeKind::Ellipse => match args.fill_mode {
-            FillMode::Outline => {
-                canvas.draw_ellipse(
-                    args.from,
-                    args.to,
-                    outline,
-                    StrokeStyle::new(args.thickness, false),
-                );
-            }
-            FillMode::Filled => {
-                canvas.draw_ellipse(
-                    args.from,
-                    args.to,
-                    fill,
-                    StrokeStyle::new(args.thickness, true),
-                );
-            }
-            FillMode::Both => {
-                canvas.draw_ellipse(
-                    args.from,
-                    args.to,
-                    fill,
-                    StrokeStyle::new(args.thickness, true),
-                );
-                canvas.draw_ellipse(
-                    args.from,
-                    args.to,
-                    outline,
-                    StrokeStyle::new(args.thickness, false),
-                );
-            }
-        },
-    }
 }
 
 /// Runs a parsed command offline against `file` using `crust-core`.
@@ -212,26 +130,10 @@ fn execute_headless_canvas_place(
 ) -> Result<CliOutput, RuntimeError> {
     let mut canvas = load_headless_canvas(file)?;
     let overlay = load_headless_canvas(Path::new(path))?;
-    let full = crust_core::SelectionRect::new(0, 0, overlay.width(), overlay.height())
-        .ok_or_else(|| RuntimeError("Placed image has zero dimensions".to_owned()))?;
-    let region = overlay
-        .copy_region(full)
-        .ok_or_else(|| RuntimeError("Placed image exceeds buffer limits".to_owned()))?;
     let origin = at.unwrap_or_else(|| Point::new(0, 0));
-    let geom = crust_core::compute_placement_geometry(
-        canvas.width(),
-        canvas.height(),
-        region.width(),
-        region.height(),
-        origin,
-    )
-    .map_err(|msg| RuntimeError(format!("Placed {msg}")))?;
-    if geom.needs_expand {
-        canvas
-            .resize(geom.projected_width, geom.projected_height, Color::WHITE)
-            .map_err(|err| RuntimeError(err.to_string()))?;
-    }
-    let _ = canvas.composite_region(origin, &region);
+    canvas
+        .place_canvas(&overlay, origin, DEFAULT_SECONDARY_COLOR)
+        .map_err(|msg| RuntimeError(format!("Placed {msg}")))?;
     save_headless_canvas(&mut canvas, file)?;
     Ok(mutation_json(&canvas, file, &format!("Placed {path}")))
 }
@@ -243,9 +145,12 @@ fn execute_headless_canvas(
 ) -> Result<CliOutput, RuntimeError> {
     match cmd {
         Command::CanvasNew(spec) => {
-            let mut canvas =
-                Canvas::new(spec.width, spec.height, spec.fill.unwrap_or(Color::WHITE))
-                    .map_err(|err| RuntimeError(err.to_string()))?;
+            let mut canvas = Canvas::new(
+                spec.width,
+                spec.height,
+                spec.fill.unwrap_or(DEFAULT_SECONDARY_COLOR),
+            )
+            .map_err(|err| RuntimeError(err.to_string()))?;
             save_headless_canvas(&mut canvas, file)?;
             Ok(mutation_json(
                 &canvas,
@@ -287,7 +192,7 @@ fn execute_headless_canvas(
             let mut canvas = load_headless_canvas(file)?;
             match mode {
                 ResizeMode::Crop => canvas
-                    .resize(*width, *height, fill.unwrap_or(Color::WHITE))
+                    .resize(*width, *height, fill.unwrap_or(DEFAULT_SECONDARY_COLOR))
                     .map_err(|err| RuntimeError(err.to_string()))?,
                 ResizeMode::Stretch => canvas
                     .resize_stretch(*width, *height)
@@ -302,7 +207,7 @@ fn execute_headless_canvas(
         }
         Command::CanvasClear(clear_color) => {
             let mut canvas = load_headless_canvas(file)?;
-            canvas.clear(clear_color.unwrap_or(Color::WHITE));
+            canvas.clear(clear_color.unwrap_or(DEFAULT_SECONDARY_COLOR));
             save_headless_canvas(&mut canvas, file)?;
             Ok(mutation_json(&canvas, file, "Cleared canvas"))
         }
@@ -316,25 +221,29 @@ fn execute_headless_draw(cmd: &Command, file: &Path) -> Result<CliOutput, Runtim
     match cmd {
         Command::DrawStroke(spec) => {
             let mut canvas = load_headless_canvas(file)?;
-            let draw_color = spec.color.unwrap_or(match spec.tool {
-                StrokeTool::Pencil => Color::BLACK,
-                StrokeTool::Eraser => Color::WHITE,
+            let draw_color = spec.color.unwrap_or_else(|| {
+                spec.tool
+                    .default_color(DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR)
             });
             let style = StrokeStyle::new(spec.size, false).with_tip(spec.tip);
-            if let Some(&first) = spec.points.first() {
-                canvas.draw_brush_stamp_styled(first, draw_color, style);
-                let mut prev = first;
-                for &next in spec.points.iter().skip(1) {
-                    canvas.draw_line(prev, next, draw_color, style);
-                    prev = next;
-                }
-            }
+            canvas.draw_stroke(&spec.points, draw_color, style);
             save_headless_canvas(&mut canvas, file)?;
             Ok(mutation_json(&canvas, file, "Applied stroke"))
         }
         Command::DrawShape(spec) => {
             let mut canvas = load_headless_canvas(file)?;
-            apply_shape(&mut canvas, spec);
+            let params = ShapeParams::resolve(
+                spec.kind,
+                spec.from,
+                spec.to,
+                spec.thickness,
+                spec.fill_mode,
+                spec.color,
+                spec.fill_color,
+                DEFAULT_PRIMARY_COLOR,
+                DEFAULT_SECONDARY_COLOR,
+            );
+            canvas.draw_shape(params);
             save_headless_canvas(&mut canvas, file)?;
             Ok(mutation_json(&canvas, file, "Applied shape"))
         }
@@ -345,18 +254,18 @@ fn execute_headless_draw(cmd: &Command, file: &Path) -> Result<CliOutput, Runtim
                     "Fill point ({x}, {y}) is outside canvas bounds"
                 )));
             }
-            let _ = canvas.flood_fill(Point::new(*x, *y), color.unwrap_or(Color::BLACK));
+            let _ = canvas.flood_fill(Point::new(*x, *y), color.unwrap_or(DEFAULT_PRIMARY_COLOR));
             save_headless_canvas(&mut canvas, file)?;
             Ok(mutation_json(&canvas, file, "Applied flood fill"))
         }
         Command::DrawText(spec) => {
             let mut canvas = load_headless_canvas(file)?;
             let style = crust_core::TextStyle {
-                color: spec.color.unwrap_or(Color::BLACK),
-                font_size: spec.scale.saturating_mul(8),
+                color: spec.color.unwrap_or(DEFAULT_PRIMARY_COLOR),
+                font_size: font_size_for_scale(spec.scale),
                 align: spec.align,
                 outline_width: spec.outline_width,
-                outline_color: spec.outline_color.unwrap_or(Color::BLACK),
+                outline_color: spec.outline_color.unwrap_or(DEFAULT_PRIMARY_COLOR),
             };
             let _ = canvas.draw_text_styled(Point::new(spec.x, spec.y), &spec.text, style);
             save_headless_canvas(&mut canvas, file)?;

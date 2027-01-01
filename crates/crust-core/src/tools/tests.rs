@@ -560,7 +560,7 @@ fn pick_color_and_preview_helpers_do_not_mutate() {
     assert_eq!(canvas.pick_color(Point::new(8, 0)), None);
 
     let preview_line = canvas.preview_shape(
-        Tool::Line,
+        crate::ops::ShapeKind::Line,
         Point::new(0, 0),
         Point::new(7, 7),
         Color::BLACK,
@@ -572,7 +572,7 @@ fn pick_color_and_preview_helpers_do_not_mutate() {
     assert_eq!(preview_line.get_pixel(7, 7), Some(Color::BLACK));
 
     let preview_ellipse = canvas.preview_shape(
-        Tool::Ellipse,
+        crate::ops::ShapeKind::Ellipse,
         Point::new(1, 1),
         Point::new(6, 6),
         Color::BLUE,
@@ -584,7 +584,7 @@ fn pick_color_and_preview_helpers_do_not_mutate() {
     let mut buf = Vec::new();
     canvas.copy_rgba_with_preview(
         &mut buf,
-        Tool::Rect,
+        crate::ops::ShapeKind::Rect,
         Point::new(1, 1),
         Point::new(3, 3),
         Color::RED,
@@ -597,7 +597,7 @@ fn pick_color_and_preview_helpers_do_not_mutate() {
 
     canvas.copy_rgba_with_preview(
         &mut buf,
-        Tool::Ellipse,
+        crate::ops::ShapeKind::Ellipse,
         Point::new(1, 1),
         Point::new(5, 5),
         Color::GREEN,
@@ -605,34 +605,6 @@ fn pick_color_and_preview_helpers_do_not_mutate() {
     );
     let ellipse_canvas = Canvas::from_rgba(8, 8, buf.clone()).unwrap();
     assert_eq!(ellipse_canvas.get_pixel(3, 1), Some(Color::GREEN));
-
-    // Non-shape tools leave buffer identical to canvas
-    for tool in [
-        Tool::Pencil,
-        Tool::Eraser,
-        Tool::Fill,
-        Tool::Eyedropper,
-        Tool::Text,
-    ] {
-        canvas.copy_rgba_with_preview(
-            &mut buf,
-            tool,
-            Point::new(0, 0),
-            Point::new(7, 7),
-            Color::BLACK,
-            StrokeStyle::new(1, false),
-        );
-        assert_eq!(buf.as_slice(), canvas.as_rgba());
-    }
-
-    let plain_clone = canvas.preview_shape(
-        Tool::Fill,
-        Point::new(0, 0),
-        Point::new(7, 7),
-        Color::BLACK,
-        StrokeStyle::new(1, false),
-    );
-    assert_eq!(plain_clone.as_rgba(), canvas.as_rgba());
 }
 
 #[test]

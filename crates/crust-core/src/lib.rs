@@ -5,6 +5,7 @@ pub mod color;
 pub mod constrain;
 pub mod history;
 pub mod io;
+pub mod ops;
 pub mod selection;
 pub mod text;
 pub mod tools;
@@ -12,18 +13,20 @@ pub mod transforms;
 pub mod version;
 
 pub use canvas::{Canvas, CanvasError, Point, ResizeMode};
-pub use color::{Color, PALETTE_16};
+pub use color::{Color, DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR, PALETTE_16};
 pub use constrain::constrain_shape_end;
 pub use history::{DEFAULT_EDIT_LABEL, DEFAULT_MAX_SNAPSHOTS, History};
 pub use io::{
     IoError, MAX_CANVAS_RGBA_BYTES, MAX_PNG_DIMENSION, MAX_PNG_FILE_BYTES, read_limited_bytes,
 };
+pub use ops::{FillMode, ShapeKind, ShapeParams, StrokeTool};
 pub use selection::{
     PlacementGeometry, SelectionBuffer, SelectionRect, compute_placement_geometry,
 };
 pub use text::{
     DEFAULT_FONT_SIZE, GLYPH_HEIGHT, GLYPH_WIDTH, MAX_FONT_SIZE, MAX_OUTLINE_WIDTH, MIN_FONT_SIZE,
-    TextAlign, TextStyle, font_scale, normalize_font_size, text_extent, text_extent_styled,
+    TextAlign, TextStyle, font_scale, font_size_for_scale, normalize_font_size, text_extent,
+    text_extent_styled,
 };
 pub use tools::{BrushTip, StrokeStyle, Tool, brush_stamp_bounds, for_each_brush_stamp_pixel};
 pub use transforms::ImageTransform;
