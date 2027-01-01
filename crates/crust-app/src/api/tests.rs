@@ -666,9 +666,9 @@ fn openapi_spec_contract_parity_covers_all_routes() {
 
 #[test]
 fn api_resize_budget_rejection_preserves_pending_edits() {
-    use crust_core::{Color, Point, SelectionBuffer, SelectionRect, Tool};
+    use crust_core::{Color, Point, ResizeMode, SelectionBuffer, SelectionRect, Tool};
 
-    use super::schema::{ApiCommand, ResizeMode};
+    use super::schema::ApiCommand;
     use crate::state::{ActiveSelection, FloatingSelection, PointerButton};
 
     let mut state = PaintAppState::with_canvas(Canvas::new(16, 16, Color::WHITE).unwrap());

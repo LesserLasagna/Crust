@@ -1,6 +1,6 @@
 //! Interactive canvas edge/corner resize handles and resize modal state transitions.
 
-use crust_core::{Canvas, MAX_PNG_DIMENSION, ResizeMode};
+use crust_core::{Canvas, CanvasError, Color, MAX_PNG_DIMENSION, ResizeMode};
 
 use super::{ActiveModal, PaintAppState, parse_dimensions};
 
@@ -125,34 +125,58 @@ impl PaintAppState {
         }
     }
 
+    /// Resizes the canvas to `(width, height)` using `mode` and optional fill color.
+    ///
+    /// Returns `Ok(false)` when dimensions are unchanged, and validates dimensions before
+    /// committing or clearing any pending text, stroke, or selection state.
+    pub(crate) fn resize_canvas(
+        &mut self,
+        width: u32,
+        height: u32,
+        mode: ResizeMode,
+        fill: Option<Color>,
+    ) -> Result<bool, CanvasError> {
+        if width == self.canvas.width() && height == self.canvas.height() {
+            return Ok(false);
+        }
+        Canvas::validate_dimensions(width, height)?;
+        self.confirm_text_entry();
+        self.cancel_stroke();
+        self.commit_floating_selection();
+        self.selection = None;
+        let before = self.canvas.clone();
+        match mode {
+            ResizeMode::Crop => {
+                self.canvas
+                    .resize(width, height, fill.unwrap_or(self.secondary_color))?;
+            }
+            ResizeMode::Stretch => {
+                self.canvas.resize_stretch(width, height)?;
+            }
+        }
+        self.history.push_labeled(&before, "Resize Canvas");
+        self.drag = None;
+        self.resize_drag = None;
+        self.selection_resize_drag = None;
+        self.text_entry = None;
+        self.texture_dirty = true;
+        self.status_message = format!("Resized canvas to {width}x{height}");
+        Ok(true)
+    }
+
     /// Commits an active interactive resize drag as a single undoable `Crop / Extend` resize.
     /// Releasing at unchanged dimensions is a clean no-op.
     pub(crate) fn commit_canvas_resize(&mut self) {
         let Some(drag) = self.resize_drag.take() else {
             return;
         };
-        let (new_w, new_h) = (drag.preview_width, drag.preview_height);
-        if new_w == self.canvas.width() && new_h == self.canvas.height() {
-            return;
-        }
-        if let Err(err) = Canvas::validate_dimensions(new_w, new_h) {
+        if let Err(err) = self.resize_canvas(
+            drag.preview_width,
+            drag.preview_height,
+            ResizeMode::Crop,
+            None,
+        ) {
             self.status_message = format!("Resize failed: {err}");
-            return;
-        }
-        self.confirm_text_entry();
-        self.cancel_stroke();
-        self.commit_floating_selection();
-        self.selection = None;
-        let before = self.canvas.clone();
-        match self.canvas.resize(new_w, new_h, self.secondary_color) {
-            Ok(()) => {
-                self.history.push_labeled(&before, "Resize Canvas");
-                self.texture_dirty = true;
-                self.status_message = format!("Resized canvas to {new_w}x{new_h}");
-            }
-            Err(err) => {
-                self.status_message = format!("Resize failed: {err}");
-            }
         }
     }
 
@@ -255,13 +279,7 @@ impl PaintAppState {
                 return;
             };
             match parse_bounded_dimensions(width_text, height_text) {
-                Ok((w, h)) => {
-                    if let Err(err) = Canvas::validate_dimensions(w, h) {
-                        *error = Some(err.to_string());
-                        return;
-                    }
-                    (w, h, *mode)
-                }
+                Ok((w, h)) => (w, h, *mode),
                 Err(msg) => {
                     *error = Some(msg);
                     return;
@@ -269,29 +287,9 @@ impl PaintAppState {
             }
         };
 
-        if new_w == self.canvas.width() && new_h == self.canvas.height() {
-            self.modal = ActiveModal::None;
-            return;
-        }
-
-        self.confirm_text_entry();
-        self.cancel_stroke();
-        self.commit_floating_selection();
-        self.selection = None;
-        let before = self.canvas.clone();
-        let result = match mode {
-            ResizeMode::Crop => self.canvas.resize(new_w, new_h, self.secondary_color),
-            ResizeMode::Stretch => self.canvas.resize_stretch(new_w, new_h),
-        };
-        match result {
-            Ok(()) => {
-                self.history.push_labeled(&before, "Resize Canvas");
-                self.drag = None;
-                self.resize_drag = None;
-                self.text_entry = None;
-                self.texture_dirty = true;
+        match self.resize_canvas(new_w, new_h, mode, None) {
+            Ok(_) => {
                 self.modal = ActiveModal::None;
-                self.status_message = format!("Resized canvas to {new_w}x{new_h}");
             }
             Err(err) => {
                 if let ActiveModal::ResizeCanvas { error, .. } = &mut self.modal {

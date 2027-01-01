@@ -90,3 +90,11 @@ Defines Crust's embedded loopback OpenAPI 3.1 HTTP/JSON server (`crust-api`) ena
 - GIVEN an authenticated `crust-api` session with a clean canvas
 - WHEN `POST /v1/draw/stroke` is sent with `"tip": "star"`
 - THEN the request fails with a validation error (`422`) and leaves the canvas, history, and `brush_tip` unchanged
+
+### Requirement: Shared PaintAppState Mutation Delegation
+Mutating `crust-api` endpoints in `crates/crust-app/src/api/handlers.rs` SHALL validate requests and delegate every canvas, history, selection, transform, and file I/O mutation to `PaintAppState` methods shared with local UI input, without mutating `canvas`, `history`, `texture_dirty`, or `status_message` directly, so open/save telemetry and state transitions stay identical across HTTP and local flows.
+
+#### Scenario: HTTP and local document operations produce identical state and telemetry
+- GIVEN two `PaintAppState` instances initialized identically on desktop
+- WHEN equivalent open, save, resize, clear, draw, text, eyedropper, selection, and transform operations run via `crust-api` HTTP handlers vs local `PaintAppState` methods
+- THEN both instances end with identical canvas pixels, dimensions, dirty flags, active paths, history depth, and `Event::Open`/`Event::Save` telemetry events

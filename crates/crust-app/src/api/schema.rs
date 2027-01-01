@@ -1,20 +1,15 @@
 //! `OpenAPI` 3.1 request parsing and strict schema validation for `crust-api`.
 
 use crust_core::{
-    Color, FillMode, ImageTransform, MAX_PNG_DIMENSION, Point, ShapeKind, StrokeTool,
+    Color, FillMode, ImageTransform, MAX_PNG_DIMENSION, Point, ResizeMode, ShapeKind, StrokeTool,
 };
 use serde_json::{Map, Value};
 
 use super::http::ApiError;
+use crate::state::ShapeDrawParams;
 
 pub(super) const MIN_ZOOM: f64 = 0.25;
 pub(super) const MAX_ZOOM: f64 = 16.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ResizeMode {
-    Crop,
-    Stretch,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum EyedropperSlot {
@@ -80,15 +75,7 @@ pub(super) enum ApiCommand {
         tip: crust_core::BrushTip,
         points: Vec<Point>,
     },
-    DrawShape {
-        kind: ShapeKind,
-        from: Point,
-        to: Point,
-        color: Option<Color>,
-        fill_mode: FillMode,
-        fill_color: Option<Color>,
-        thickness: u16,
-    },
+    DrawShape(ShapeDrawParams),
     DrawFill {
         x: i32,
         y: i32,
@@ -424,7 +411,7 @@ pub(super) fn parse_draw_shape(body: &[u8]) -> Result<ApiCommand, ApiError> {
         None => 1,
         Some(val) => parse_u16_range(val, "thickness", 1, 64)?,
     };
-    Ok(ApiCommand::DrawShape {
+    Ok(ApiCommand::DrawShape(ShapeDrawParams {
         kind,
         from,
         to,
@@ -432,7 +419,7 @@ pub(super) fn parse_draw_shape(body: &[u8]) -> Result<ApiCommand, ApiError> {
         fill_mode,
         fill_color,
         thickness,
-    })
+    }))
 }
 
 pub(super) fn parse_draw_fill(body: &[u8]) -> Result<ApiCommand, ApiError> {

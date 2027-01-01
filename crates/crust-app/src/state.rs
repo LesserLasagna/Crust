@@ -722,40 +722,13 @@ impl PaintAppState {
         let color = self.stroke_color(button);
         match self.tool {
             Tool::Pencil | Tool::Eraser => {
-                let label = tool_label(self.tool);
-                let reaches = stroke_reaches_canvas(&self.canvas, self.style, point, point);
-                if reaches {
-                    self.history.push_labeled(&self.canvas, label);
-                    self.canvas
-                        .draw_brush_stamp_styled(point, color, self.style);
-                    self.texture_dirty = true;
-                }
-                self.drag = Some(DragState::Stroke {
-                    last_point: point,
-                    color,
-                    pending_label: (!reaches).then_some(label),
-                });
+                self.begin_freehand_stroke(point, color);
             }
             Tool::Fill => {
-                if self
-                    .canvas
-                    .get_pixel(point.x, point.y)
-                    .is_some_and(|c| c != color)
-                {
-                    self.history.push_labeled(&self.canvas, "Fill");
-                    let _ = self.canvas.flood_fill(point, color);
-                    self.texture_dirty = true;
-                }
+                self.flood_fill_at(point, color);
             }
             Tool::Eyedropper => {
-                if let Some(picked) = self.canvas.pick_color(point) {
-                    match button {
-                        PointerButton::Primary => self.primary_color = picked,
-                        PointerButton::Secondary => self.secondary_color = picked,
-                    }
-                    self.status_message =
-                        format!("Picked RGB({}, {}, {})", picked.r, picked.g, picked.b);
-                }
+                let _ = self.pick_color_at(point, button == PointerButton::Primary);
             }
             Tool::Line | Tool::Rect | Tool::Ellipse => {
                 if let Some(kind) = ShapeKind::from_tool(self.tool) {
@@ -947,23 +920,11 @@ impl PaintAppState {
 
     /// Continues an active drag interaction to `point`.
     pub(crate) fn continue_stroke(&mut self, point: Point) {
+        if matches!(self.drag, Some(DragState::Stroke { .. })) {
+            self.continue_freehand_stroke(point);
+            return;
+        }
         match &mut self.drag {
-            Some(DragState::Stroke {
-                last_point,
-                color,
-                pending_label,
-            }) => {
-                if *last_point != point {
-                    let from = std::mem::replace(last_point, point);
-                    if stroke_reaches_canvas(&self.canvas, self.style, from, point) {
-                        if let Some(label) = pending_label.take() {
-                            self.history.push_labeled(&self.canvas, label);
-                        }
-                        self.canvas.draw_line(from, point, *color, self.style);
-                        self.texture_dirty = true;
-                    }
-                }
-            }
             Some(DragState::Shape { current, .. } | DragState::SelectMarquee { current, .. })
                 if *current != point =>
             {
@@ -993,7 +954,12 @@ impl PaintAppState {
                     self.texture_dirty = true;
                 }
             }
-            Some(DragState::Shape { .. } | DragState::SelectMarquee { .. }) | None => {}
+            Some(
+                DragState::Stroke { .. }
+                | DragState::Shape { .. }
+                | DragState::SelectMarquee { .. },
+            )
+            | None => {}
         }
     }
 
@@ -1008,38 +974,31 @@ impl PaintAppState {
                 color,
             }) => {
                 let end = self.shape_end(kind.to_tool(), start, current);
-                self.history
-                    .push_labeled(&self.canvas, tool_label(kind.to_tool()));
                 let shape_style = StrokeStyle::new(self.style.size, self.style.filled);
-                self.canvas.draw_shape(ShapeParams::single_color(
+                self.commit_shape(ShapeParams::single_color(
                     kind,
                     start,
                     end,
                     color,
                     shape_style,
                 ));
-                self.texture_dirty = true;
             }
             Some(DragState::SelectMarquee {
                 start,
                 current,
                 had_selection,
             }) => {
-                if had_selection && start == current {
-                    self.selection = None;
-                } else {
-                    self.selection = SelectionRect::from_points_clamped(
-                        start,
-                        current,
-                        self.canvas.width(),
-                        self.canvas.height(),
-                    )
-                    .map(|bounds| ActiveSelection {
-                        bounds,
-                        floating: None,
-                    });
-                }
-                self.texture_dirty = true;
+                let bounds = (!(had_selection && start == current))
+                    .then(|| {
+                        SelectionRect::from_points_clamped(
+                            start,
+                            current,
+                            self.canvas.width(),
+                            self.canvas.height(),
+                        )
+                    })
+                    .flatten();
+                self.install_selection(bounds);
             }
             Some(DragState::MoveText {
                 last_point,
@@ -1284,8 +1243,8 @@ impl PaintAppState {
         }
     }
 
-    /// Clears the entire canvas with `secondary_color` (undoable).
-    pub(crate) fn clear_canvas(&mut self) {
+    /// Clears the entire canvas with `color` (undoable), reverting any lifted selection first.
+    pub(crate) fn clear_canvas_with_color(&mut self, color: Color) {
         self.cancel_stroke();
         if let Some(origin) = self
             .selection
@@ -1296,9 +1255,14 @@ impl PaintAppState {
             self.canvas = origin;
         }
         self.history.push_labeled(&self.canvas, "Clear Canvas");
-        self.canvas.clear(self.secondary_color);
+        self.canvas.clear(color);
         self.texture_dirty = true;
         "Cleared canvas".clone_into(&mut self.status_message);
+    }
+
+    /// Clears the entire canvas with `secondary_color` (undoable).
+    pub(crate) fn clear_canvas(&mut self) {
+        self.clear_canvas_with_color(self.secondary_color);
     }
 
     /// Opens the New Canvas modal initialized with configured default dimensions.
@@ -1337,11 +1301,10 @@ impl PaintAppState {
             }
         };
 
-        match Canvas::new(w, h, self.preferences.default_background_color) {
-            Ok(new_canvas) => self.replace_document(new_canvas, None),
-            Err(err) => {
-                *error = Some(err.to_string());
-            }
+        if let Err(err) = self.new_canvas(w, h, self.preferences.default_background_color)
+            && let ActiveModal::NewCanvas { error, .. } = &mut self.modal
+        {
+            *error = Some(err.to_string());
         }
     }
 
@@ -1412,6 +1375,7 @@ mod clipboard;
 mod colors;
 mod commands;
 mod constrain;
+mod draw;
 mod formatting;
 mod omni_bar;
 mod persistence;
@@ -1427,8 +1391,26 @@ mod transforms;
 mod updates;
 mod web_clipboard;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) use draw::{CropSelectionError, ShapeDrawParams};
+#[cfg(not(target_arch = "wasm32"))]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) use persistence::PlaceImageError;
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
 pub(crate) use selection_resize::SelectionResizeHandle;
+#[cfg(not(target_arch = "wasm32"))]
+#[expect(
+    clippy::redundant_pub_crate,
+    reason = "binary crate enforces rustc unreachable_pub"
+)]
+pub(crate) use text::TextDrawParams;
