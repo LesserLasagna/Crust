@@ -159,6 +159,43 @@ pub enum Tool {
     Text,
 }
 
+impl Tool {
+    /// All supported tools in canonical UI order.
+    pub const ALL: [Self; 9] = [
+        Self::Pencil,
+        Self::Eraser,
+        Self::Fill,
+        Self::Line,
+        Self::Rect,
+        Self::Ellipse,
+        Self::Eyedropper,
+        Self::Select,
+        Self::Text,
+    ];
+
+    /// Returns the lowercase wire name for this tool.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pencil => "pencil",
+            Self::Eraser => "eraser",
+            Self::Fill => "fill",
+            Self::Line => "line",
+            Self::Rect => "rect",
+            Self::Ellipse => "ellipse",
+            Self::Eyedropper => "eyedropper",
+            Self::Select => "select",
+            Self::Text => "text",
+        }
+    }
+
+    /// Parses a lowercase wire name into a [`Tool`].
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tool| tool.as_str() == raw)
+    }
+}
+
 /// Brush stamp shape for freehand rasterization (`Pencil` and `Eraser`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BrushTip {

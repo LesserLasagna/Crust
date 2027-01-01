@@ -744,3 +744,58 @@ fn draw_stroke_tip_schema_and_argv_forwarding() {
         ]
     );
 }
+
+#[test]
+fn mcp_tool_catalog_matches_core_operation_catalogue() {
+    use crust_core::catalog::{FieldType, OPERATIONS};
+
+    let listed = crate::tools::list_tools_json();
+    let tools = listed.as_array().unwrap();
+    let expected: Vec<_> = OPERATIONS
+        .iter()
+        .filter(|spec| spec.mcp_name.is_some())
+        .collect();
+    assert_eq!(tools.len(), expected.len());
+
+    for (tool, spec) in tools.iter().zip(expected.iter()) {
+        assert_eq!(tool["name"], json!(spec.mcp_name.unwrap()));
+        let schema = &tool["inputSchema"];
+        let props = schema["properties"].as_object().unwrap();
+        assert_eq!(props.contains_key("file"), spec.supports_file);
+        for field in spec.fields {
+            let prop = &props[field.name];
+            match field.kind {
+                FieldType::Enum(e) => assert_eq!(prop["enum"], json!(e.wire_values())),
+                FieldType::Integer { min, max } => {
+                    assert_eq!(prop.get("minimum").and_then(Value::as_i64), min);
+                    assert_eq!(prop.get("maximum").and_then(Value::as_i64), max);
+                }
+                FieldType::Number { min, max } => {
+                    assert_eq!(prop.get("minimum").and_then(Value::as_f64), min);
+                    assert_eq!(prop.get("maximum").and_then(Value::as_f64), max);
+                }
+                FieldType::PointArray {
+                    min_items,
+                    max_items,
+                } => {
+                    assert_eq!(prop["minItems"], json!(min_items));
+                    assert_eq!(prop["maxItems"], json!(max_items));
+                }
+                _ => {}
+            }
+        }
+        let req: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let expected_req: Vec<&str> = spec
+            .fields
+            .iter()
+            .filter(|f| f.mcp_required)
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(req, expected_req);
+    }
+}

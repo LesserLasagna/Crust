@@ -652,11 +652,11 @@ fn canvas_place_parses_and_executes_headless_with_alpha_compositing() {
     assert!(parsed.opts.json);
     assert!(matches!(
         parsed.command,
-        Command::CanvasPlace {
+        Command::Op(crust_core::PaintOperation::CanvasPlace {
             at: Some(Point { x: 1, y: 2 }),
             commit: true,
             ..
-        }
+        })
     ));
 
     let (code, out, err) = run_headless_place_cmd(&target_path, &overlay_path, "1,2");

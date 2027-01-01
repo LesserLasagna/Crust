@@ -20,6 +20,51 @@ pub enum ImageTransform {
     InvertColors,
 }
 
+impl ImageTransform {
+    /// All supported transformations in canonical wire/schema order.
+    pub const ALL: [Self; 6] = [
+        Self::FlipHorizontal,
+        Self::FlipVertical,
+        Self::Rotate90Cw,
+        Self::Rotate90Ccw,
+        Self::Rotate180,
+        Self::InvertColors,
+    ];
+
+    /// Returns the canonical `snake_case` wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FlipHorizontal => "flip_horizontal",
+            Self::FlipVertical => "flip_vertical",
+            Self::Rotate90Cw => "rotate_90_cw",
+            Self::Rotate90Ccw => "rotate_90_ccw",
+            Self::Rotate180 => "rotate_180",
+            Self::InvertColors => "invert_colors",
+        }
+    }
+
+    /// Parses a canonical `snake_case` wire transform name.
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|op| op.as_str() == raw)
+    }
+
+    /// Parses a canonical `snake_case` or CLI `kebab-case` transform name.
+    #[must_use]
+    pub fn from_wire_or_kebab(raw: &str) -> Option<Self> {
+        Self::from_wire(raw).or(match raw {
+            "flip-horizontal" => Some(Self::FlipHorizontal),
+            "flip-vertical" => Some(Self::FlipVertical),
+            "rotate-90-cw" => Some(Self::Rotate90Cw),
+            "rotate-90-ccw" => Some(Self::Rotate90Ccw),
+            "rotate-180" => Some(Self::Rotate180),
+            "invert-colors" => Some(Self::InvertColors),
+            _ => None,
+        })
+    }
+}
+
 /// Computes target dimensions `(new_width, new_height)` after applying `transform`.
 const fn transformed_dimensions(width: u32, height: u32, transform: ImageTransform) -> (u32, u32) {
     match transform {

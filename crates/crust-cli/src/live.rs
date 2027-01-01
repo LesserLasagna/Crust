@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crust_core::{BrushTip, ImageTransform, MAX_PNG_FILE_BYTES};
+use crust_core::{BrushTip, MAX_PNG_FILE_BYTES};
 use serde_json::{Value, json};
 
 use crate::cli::{Command, GlobalOpts, format_color_hex};
@@ -443,42 +443,31 @@ fn send_http(
     Ok((status, body))
 }
 
-const fn transform_str(op: ImageTransform) -> &'static str {
-    match op {
-        ImageTransform::FlipHorizontal => "flip_horizontal",
-        ImageTransform::FlipVertical => "flip_vertical",
-        ImageTransform::Rotate90Cw => "rotate_90_cw",
-        ImageTransform::Rotate90Ccw => "rotate_90_ccw",
-        ImageTransform::Rotate180 => "rotate_180",
-        ImageTransform::InvertColors => "invert_colors",
-    }
-}
-
-fn canvas_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Value>)> {
-    match cmd {
-        Command::CanvasPng { .. } => Some(("GET", "/v1/canvas/png", None)),
-        Command::CanvasNew(spec) => {
+fn canvas_request(
+    op: &crust_core::PaintOperation,
+) -> Option<(&'static str, &'static str, Option<Value>)> {
+    use crust_core::PaintOperation as Op;
+    let body = match op {
+        Op::CanvasNew(spec) => {
             let mut obj = json!({"width": spec.width, "height": spec.height});
             if let (Some(c), Some(m)) = (spec.fill, obj.as_object_mut()) {
                 m.insert("fill".to_owned(), Value::String(format_color_hex(c)));
             }
-            Some(("POST", "/v1/canvas/new", Some(obj)))
+            Some(obj)
         }
-        Command::CanvasOpen(path) => Some(("POST", "/v1/canvas/open", Some(json!({"path": path})))),
-        Command::CanvasPlace { path, at, commit } => {
+        Op::CanvasOpen(path) => Some(json!({"path": path})),
+        Op::CanvasPlace { path, at, commit } => {
             let mut obj = json!({"path": path, "commit": commit});
             if let (Some(p), Some(m)) = (at, obj.as_object_mut()) {
                 m.insert("at".to_owned(), json!({"x": p.x, "y": p.y}));
             }
-            Some(("POST", "/v1/canvas/place", Some(obj)))
+            Some(obj)
         }
-        Command::CanvasSave(path) => {
-            let body = path
-                .as_ref()
-                .map_or_else(|| json!({}), |p| json!({"path": p}));
-            Some(("POST", "/v1/canvas/save", Some(body)))
-        }
-        Command::CanvasResize {
+        Op::CanvasSave(path) => Some(
+            path.as_ref()
+                .map_or_else(|| json!({}), |p| json!({"path": p})),
+        ),
+        Op::CanvasResize {
             width,
             height,
             mode,
@@ -488,19 +477,23 @@ fn canvas_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<V
             if let (Some(c), Some(m)) = (fill, obj.as_object_mut()) {
                 m.insert("fill".to_owned(), Value::String(format_color_hex(*c)));
             }
-            Some(("POST", "/v1/canvas/resize", Some(obj)))
+            Some(obj)
         }
-        Command::CanvasClear(fill) => {
-            let body = fill.map_or_else(|| json!({}), |c| json!({"fill": format_color_hex(c)}));
-            Some(("POST", "/v1/canvas/clear", Some(body)))
+        Op::CanvasClear(fill) => {
+            Some(fill.map_or_else(|| json!({}), |c| json!({"fill": format_color_hex(c)})))
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let spec = crust_core::catalog::operation(op.operation_id())?;
+    Some((spec.method.as_str(), spec.path, body))
 }
 
-fn draw_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Value>)> {
-    match cmd {
-        Command::DrawStroke(spec) => {
+fn draw_request(
+    op: &crust_core::PaintOperation,
+) -> Option<(&'static str, &'static str, Option<Value>)> {
+    use crust_core::PaintOperation as Op;
+    let body = match op {
+        Op::DrawStroke(spec) => {
             let pts: Vec<Value> = spec
                 .points
                 .iter()
@@ -518,9 +511,9 @@ fn draw_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Val
                     m.insert("color".to_owned(), Value::String(format_color_hex(c)));
                 }
             }
-            Some(("POST", "/v1/draw/stroke", Some(obj)))
+            Some(obj)
         }
-        Command::DrawShape(spec) => {
+        Op::DrawShape(spec) => {
             let mut obj = json!({
                 "kind": spec.kind.as_str(),
                 "from": {"x": spec.from.x, "y": spec.from.y},
@@ -536,16 +529,16 @@ fn draw_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Val
                     m.insert("fill_color".to_owned(), Value::String(format_color_hex(fc)));
                 }
             }
-            Some(("POST", "/v1/draw/shape", Some(obj)))
+            Some(obj)
         }
-        Command::DrawFill { x, y, color } => {
+        Op::DrawFill { x, y, color } => {
             let mut obj = json!({"x": x, "y": y});
             if let (Some(c), Some(m)) = (color, obj.as_object_mut()) {
                 m.insert("color".to_owned(), Value::String(format_color_hex(*c)));
             }
-            Some(("POST", "/v1/draw/fill", Some(obj)))
+            Some(obj)
         }
-        Command::DrawText(spec) => {
+        Op::DrawText(spec) => {
             let mut obj = json!({"x": spec.x, "y": spec.y, "text": spec.text, "scale": spec.scale});
             if let Some(m) = obj.as_object_mut() {
                 if let Some(c) = spec.color {
@@ -567,39 +560,34 @@ fn draw_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Val
                     );
                 }
             }
-            Some(("POST", "/v1/draw/text", Some(obj)))
+            Some(obj)
         }
-        Command::DrawEyedropper { x, y, slot } => Some((
-            "POST",
-            "/v1/draw/eyedropper",
-            Some(json!({"x": x, "y": y, "slot": slot.as_str()})),
-        )),
-        _ => None,
-    }
+        Op::DrawEyedropper { x, y, slot } => Some(json!({"x": x, "y": y, "slot": slot.as_str()})),
+        _ => return None,
+    };
+    let spec = crust_core::catalog::operation(op.operation_id())?;
+    Some((spec.method.as_str(), spec.path, body))
 }
 
-fn select_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Value>)> {
-    match cmd {
-        Command::SelectSet {
+fn select_request(
+    op: &crust_core::PaintOperation,
+) -> Option<(&'static str, &'static str, Option<Value>)> {
+    use crust_core::PaintOperation as Op;
+    let body = match op {
+        Op::SelectionSet {
             x,
             y,
             width,
             height,
-        } => Some((
-            "POST",
-            "/v1/selection/set",
-            Some(json!({"x": x, "y": y, "width": width, "height": height})),
-        )),
-        Command::SelectMove { dx, dy } => Some((
-            "POST",
-            "/v1/selection/move",
-            Some(json!({"dx": dx, "dy": dy})),
-        )),
-        Command::SelectCommit => Some(("POST", "/v1/selection/commit", None)),
-        Command::SelectCancel => Some(("POST", "/v1/selection/cancel", None)),
-        Command::SelectCut => Some(("POST", "/v1/selection/cut", None)),
-        Command::SelectCopy => Some(("POST", "/v1/selection/copy", None)),
-        Command::SelectPaste {
+        } => Some(json!({"x": x, "y": y, "width": width, "height": height})),
+        Op::SelectionMove { dx, dy } => Some(json!({"dx": dx, "dy": dy})),
+        Op::SelectionCommit
+        | Op::SelectionCancel
+        | Op::SelectionCut
+        | Op::SelectionCopy
+        | Op::SelectionDelete
+        | Op::SelectionCrop => None,
+        Op::SelectionPaste {
             at,
             width,
             height,
@@ -614,50 +602,65 @@ fn select_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<V
                     m.insert("width".to_owned(), json!(w));
                     m.insert("height".to_owned(), json!(h));
                 }
-                if *alpha {
+                if *alpha == Some(true) {
                     m.insert("alpha".to_owned(), json!(true));
                 }
             }
-            Some(("POST", "/v1/selection/paste", Some(body)))
+            Some(body)
         }
-        Command::SelectResize { width, height } => Some((
-            "POST",
-            "/v1/selection/resize",
-            Some(json!({"width": width, "height": height})),
-        )),
-        Command::SelectDelete => Some(("POST", "/v1/selection/delete", None)),
-        Command::SelectCrop => Some(("POST", "/v1/selection/crop", None)),
-        _ => None,
-    }
+        Op::SelectionResize { width, height } => Some(json!({"width": width, "height": height})),
+        _ => return None,
+    };
+    let spec = crust_core::catalog::operation(op.operation_id())?;
+    Some((spec.method.as_str(), spec.path, body))
 }
 
 fn command_to_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Value>)> {
+    use crust_core::catalog::{OperationId, operation};
+    use crust_core::{PaintOperation as Op, ZoomAction};
     match cmd {
-        Command::Health => Some(("GET", "/v1/health", None)),
-        Command::State => Some(("GET", "/v1/state", None)),
-        Command::UpdateCheck => Some(("GET", "/v1/updates/check", None)),
-        Command::Transform { operation, target } => Some((
-            "POST",
-            "/v1/transform",
-            Some(json!({"operation": transform_str(*operation), "target": target.as_str()})),
-        )),
-        Command::HistoryUndo { steps } => {
-            Some(("POST", "/v1/history/undo", Some(json!({"steps": steps}))))
+        Command::UpdateCheck => {
+            let spec = operation(OperationId::UpdatesCheck)?;
+            Some((spec.method.as_str(), spec.path, None))
         }
-        Command::HistoryRedo { steps } => {
-            Some(("POST", "/v1/history/redo", Some(json!({"steps": steps}))))
+        Command::CanvasPng { .. } => {
+            let spec = operation(OperationId::CanvasPng)?;
+            Some((spec.method.as_str(), spec.path, None))
         }
-        Command::ViewZoomFactor { factor } => {
-            Some(("POST", "/v1/view/zoom", Some(json!({"factor": factor}))))
+        Command::Op(op) => {
+            let spec = operation(op.operation_id())?;
+            match op {
+                Op::Health | Op::State => Some((spec.method.as_str(), spec.path, None)),
+                Op::Transform { operation, target } => Some((
+                    spec.method.as_str(),
+                    spec.path,
+                    Some(json!({"operation": operation.as_str(), "target": target.as_str()})),
+                )),
+                Op::HistoryUndo { steps } | Op::HistoryRedo { steps } => Some((
+                    spec.method.as_str(),
+                    spec.path,
+                    Some(json!({"steps": steps})),
+                )),
+                Op::ViewZoom {
+                    action: ZoomAction::Factor(factor),
+                } => Some((
+                    spec.method.as_str(),
+                    spec.path,
+                    Some(json!({"factor": factor})),
+                )),
+                Op::ViewZoom {
+                    action: ZoomAction::Step(step),
+                } => Some((
+                    spec.method.as_str(),
+                    spec.path,
+                    Some(json!({"step": step.as_str()})),
+                )),
+                _ => canvas_request(op)
+                    .or_else(|| draw_request(op))
+                    .or_else(|| select_request(op)),
+            }
         }
-        Command::ViewZoomStep { step } => Some((
-            "POST",
-            "/v1/view/zoom",
-            Some(json!({"step": step.as_str()})),
-        )),
-        _ => canvas_request(cmd)
-            .or_else(|| draw_request(cmd))
-            .or_else(|| select_request(cmd)),
+        _ => None,
     }
 }
 

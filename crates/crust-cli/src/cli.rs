@@ -4,7 +4,11 @@ use std::fmt;
 use std::path::PathBuf;
 
 use crust_core::{
-    Color, FillMode, ImageTransform, MAX_PNG_DIMENSION, Point, ShapeKind, StrokeTool,
+    CanvasSpec, Color, ColorSlot, DEFAULT_TEXT_SCALE, FillMode, ImageTransform, MAX_BRUSH_SIZE,
+    MAX_HISTORY_STEPS, MAX_OUTLINE_WIDTH, MAX_PNG_DIMENSION, MAX_STROKE_POINTS, MAX_TEXT_CHARS,
+    MAX_TEXT_SCALE, MAX_ZOOM, MIN_BRUSH_SIZE, MIN_HISTORY_STEPS, MIN_TEXT_SCALE, MIN_ZOOM,
+    PaintOperation, Point, ResizeMode, ShapeKind, ShapeSpec, StrokeSpec, StrokeTool, TextSpec,
+    TransformTarget, ZoomAction, ZoomStep,
 };
 
 /// Complete usage help text printed by `--help` / `-h`.
@@ -63,141 +67,6 @@ pub(crate) struct GlobalOpts {
     pub(crate) version: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) enum ResizeMode {
-    Crop,
-    Stretch,
-}
-
-impl ResizeMode {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Crop => "crop",
-            Self::Stretch => "stretch",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) enum ColorSlot {
-    Primary,
-    Secondary,
-}
-
-impl ColorSlot {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Primary => "primary",
-            Self::Secondary => "secondary",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) enum TransformTarget {
-    Auto,
-    Selection,
-    Canvas,
-}
-
-impl TransformTarget {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Selection => "selection",
-            Self::Canvas => "canvas",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) enum ZoomStep {
-    In,
-    Out,
-    Reset,
-}
-
-impl ZoomStep {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::In => "in",
-            Self::Out => "out",
-            Self::Reset => "reset",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) struct CanvasSpec {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) fill: Option<Color>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) struct StrokeSpec {
-    pub(crate) tool: StrokeTool,
-    pub(crate) color: Option<Color>,
-    pub(crate) size: u16,
-    pub(crate) tip: crust_core::BrushTip,
-    pub(crate) points: Vec<Point>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) struct ShapeSpec {
-    pub(crate) kind: ShapeKind,
-    pub(crate) from: Point,
-    pub(crate) to: Point,
-    pub(crate) color: Option<Color>,
-    pub(crate) fill_mode: FillMode,
-    pub(crate) fill_color: Option<Color>,
-    pub(crate) thickness: u16,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) struct TextSpec {
-    pub(crate) x: i32,
-    pub(crate) y: i32,
-    pub(crate) text: String,
-    pub(crate) scale: u32,
-    pub(crate) color: Option<Color>,
-    pub(crate) align: crust_core::TextAlign,
-    pub(crate) outline_width: u32,
-    pub(crate) outline_color: Option<Color>,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 #[expect(
     clippy::redundant_pub_crate,
@@ -206,84 +75,11 @@ pub(crate) struct TextSpec {
 pub(crate) enum Command {
     Help,
     VersionFlag,
-    Health,
-    State,
     Version,
-    UpdateCheck,
     OpenApi,
-    CanvasNew(CanvasSpec),
-    CanvasOpen(String),
-    CanvasPlace {
-        path: String,
-        at: Option<Point>,
-        commit: bool,
-    },
-    CanvasSave(Option<String>),
-    CanvasResize {
-        width: u32,
-        height: u32,
-        mode: ResizeMode,
-        fill: Option<Color>,
-    },
-    CanvasClear(Option<Color>),
-    CanvasPng {
-        out: Option<PathBuf>,
-    },
-    DrawStroke(StrokeSpec),
-    DrawShape(ShapeSpec),
-    DrawFill {
-        x: i32,
-        y: i32,
-        color: Option<Color>,
-    },
-    DrawText(TextSpec),
-    DrawEyedropper {
-        x: i32,
-        y: i32,
-        slot: ColorSlot,
-    },
-    SelectSet {
-        x: i32,
-        y: i32,
-        width: u32,
-        height: u32,
-    },
-    SelectMove {
-        dx: i32,
-        dy: i32,
-    },
-    SelectCommit,
-    SelectCancel,
-    SelectCut,
-    SelectCopy,
-    SelectPaste {
-        at: Option<Point>,
-        width: Option<u32>,
-        height: Option<u32>,
-        alpha: bool,
-    },
-    SelectResize {
-        width: u32,
-        height: u32,
-    },
-    SelectDelete,
-    SelectCrop,
-    Transform {
-        operation: ImageTransform,
-        target: TransformTarget,
-    },
-    HistoryUndo {
-        steps: u32,
-    },
-    HistoryRedo {
-        steps: u32,
-    },
-    ViewZoomFactor {
-        factor: f64,
-    },
-    ViewZoomStep {
-        step: ZoomStep,
-    },
+    UpdateCheck,
+    CanvasPng { out: Option<PathBuf> },
+    Op(PaintOperation),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -404,11 +200,11 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ParsedCli, CliUsageError> {
     let command = match first {
         "health" => {
             reject_extra(tail, "health")?;
-            Command::Health
+            Command::Op(PaintOperation::Health)
         }
         "state" => {
             reject_extra(tail, "state")?;
-            Command::State
+            Command::Op(PaintOperation::State)
         }
         "version" => {
             reject_extra(tail, "version")?;
@@ -539,11 +335,11 @@ fn parse_canvas_new(args: &[String]) -> Result<Command, CliUsageError> {
             }
         }
     }
-    Ok(Command::CanvasNew(CanvasSpec {
+    Ok(Command::Op(PaintOperation::CanvasNew(CanvasSpec {
         width: width.ok_or_else(|| usage_err("canvas new requires --width"))?,
         height: height.ok_or_else(|| usage_err("canvas new requires --height"))?,
         fill,
-    }))
+    })))
 }
 
 fn parse_canvas_open(args: &[String]) -> Result<Command, CliUsageError> {
@@ -552,7 +348,7 @@ fn parse_canvas_open(args: &[String]) -> Result<Command, CliUsageError> {
     if resolved.is_empty() {
         return Err(usage_err("canvas open --path must not be empty"));
     }
-    Ok(Command::CanvasOpen(resolved))
+    Ok(Command::Op(PaintOperation::CanvasOpen(resolved)))
 }
 
 fn parse_canvas_place(args: &[String]) -> Result<Command, CliUsageError> {
@@ -583,11 +379,11 @@ fn parse_canvas_place(args: &[String]) -> Result<Command, CliUsageError> {
     if resolved.is_empty() {
         return Err(usage_err("canvas place --path must not be empty"));
     }
-    Ok(Command::CanvasPlace {
+    Ok(Command::Op(PaintOperation::CanvasPlace {
         path: resolved,
         at,
         commit,
-    })
+    }))
 }
 
 fn parse_canvas_save(args: &[String]) -> Result<Command, CliUsageError> {
@@ -595,7 +391,7 @@ fn parse_canvas_save(args: &[String]) -> Result<Command, CliUsageError> {
     if path.as_deref() == Some("") {
         return Err(usage_err("canvas save --path must not be empty"));
     }
-    Ok(Command::CanvasSave(path))
+    Ok(Command::Op(PaintOperation::CanvasSave(path)))
 }
 
 fn parse_canvas_resize(args: &[String]) -> Result<Command, CliUsageError> {
@@ -630,12 +426,12 @@ fn parse_canvas_resize(args: &[String]) -> Result<Command, CliUsageError> {
             }
         }
     }
-    Ok(Command::CanvasResize {
+    Ok(Command::Op(PaintOperation::CanvasResize {
         width: width.ok_or_else(|| usage_err("canvas resize requires --width"))?,
         height: height.ok_or_else(|| usage_err("canvas resize requires --height"))?,
         mode,
         fill,
-    })
+    }))
 }
 
 fn parse_canvas_clear(args: &[String]) -> Result<Command, CliUsageError> {
@@ -657,7 +453,7 @@ fn parse_canvas_clear(args: &[String]) -> Result<Command, CliUsageError> {
             }
         }
     }
-    Ok(Command::CanvasClear(fill))
+    Ok(Command::Op(PaintOperation::CanvasClear(fill)))
 }
 
 fn parse_canvas_png(args: &[String]) -> Result<Command, CliUsageError> {
@@ -764,7 +560,12 @@ fn parse_draw_stroke(args: &[String]) -> Result<Command, CliUsageError> {
                 )?);
             }
             "--size" => {
-                let val = parse_u32_flag(take_value(args, &mut idx, "--size")?, "--size", 1, 64)?;
+                let val = parse_u32_flag(
+                    take_value(args, &mut idx, "--size")?,
+                    "--size",
+                    MIN_BRUSH_SIZE,
+                    MAX_BRUSH_SIZE,
+                )?;
                 size = u16::try_from(val).map_err(|_| usage_err("--size out of bounds"))?;
             }
             "--tip" => {
@@ -789,18 +590,18 @@ fn parse_draw_stroke(args: &[String]) -> Result<Command, CliUsageError> {
             }
         }
     }
-    if points.is_empty() || points.len() > 10_000 {
+    if points.is_empty() || points.len() > MAX_STROKE_POINTS {
         return Err(usage_err(
             "draw stroke requires 1..=10000 points (--point or --points)",
         ));
     }
-    Ok(Command::DrawStroke(StrokeSpec {
+    Ok(Command::Op(PaintOperation::DrawStroke(StrokeSpec {
         tool,
         color,
         size,
         tip,
         points,
-    }))
+    })))
 }
 
 fn parse_draw_shape(args: &[String]) -> Result<Command, CliUsageError> {
@@ -854,8 +655,8 @@ fn parse_draw_shape(args: &[String]) -> Result<Command, CliUsageError> {
                 let val = parse_u32_flag(
                     take_value(args, &mut idx, "--thickness")?,
                     "--thickness",
-                    1,
-                    64,
+                    MIN_BRUSH_SIZE,
+                    MAX_BRUSH_SIZE,
                 )?;
                 thickness =
                     u16::try_from(val).map_err(|_| usage_err("--thickness out of bounds"))?;
@@ -867,7 +668,7 @@ fn parse_draw_shape(args: &[String]) -> Result<Command, CliUsageError> {
             }
         }
     }
-    Ok(Command::DrawShape(ShapeSpec {
+    Ok(Command::Op(PaintOperation::DrawShape(ShapeSpec {
         kind: kind.ok_or_else(|| usage_err("draw shape requires --kind"))?,
         from: from.ok_or_else(|| usage_err("draw shape requires --from <x,y>"))?,
         to: to.ok_or_else(|| usage_err("draw shape requires --to <x,y>"))?,
@@ -875,7 +676,7 @@ fn parse_draw_shape(args: &[String]) -> Result<Command, CliUsageError> {
         fill_mode,
         fill_color,
         thickness,
-    }))
+    })))
 }
 
 fn parse_draw_fill(args: &[String]) -> Result<Command, CliUsageError> {
@@ -895,15 +696,16 @@ fn parse_draw_fill(args: &[String]) -> Result<Command, CliUsageError> {
             other => return Err(usage_err(format!("Unknown option '{other}' for draw fill"))),
         }
     }
-    Ok(Command::DrawFill {
+    Ok(Command::Op(PaintOperation::DrawFill {
         x: x.ok_or_else(|| usage_err("draw fill requires --x"))?,
         y: y.ok_or_else(|| usage_err("draw fill requires --y"))?,
         color,
-    })
+    }))
 }
 
 fn parse_draw_text(args: &[String]) -> Result<Command, CliUsageError> {
-    let (mut x, mut y, mut text, mut scale, mut color) = (None, None, None, 2_u32, None);
+    let (mut x, mut y, mut text, mut scale, mut color) =
+        (None, None, None, DEFAULT_TEXT_SCALE, None);
     let mut align = crust_core::TextAlign::Left;
     let mut outline_width = 0_u32;
     let mut outline_color = None;
@@ -915,7 +717,12 @@ fn parse_draw_text(args: &[String]) -> Result<Command, CliUsageError> {
             "--y" => y = Some(parse_i32_flag(take_value(args, &mut idx, "--y")?, "--y")?),
             "--text" => text = Some(take_value(args, &mut idx, "--text")?.to_owned()),
             "--scale" => {
-                scale = parse_u32_flag(take_value(args, &mut idx, "--scale")?, "--scale", 1, 16)?;
+                scale = parse_u32_flag(
+                    take_value(args, &mut idx, "--scale")?,
+                    "--scale",
+                    MIN_TEXT_SCALE,
+                    MAX_TEXT_SCALE,
+                )?;
             }
             "--color" => {
                 color = Some(parse_color_hex(
@@ -936,7 +743,7 @@ fn parse_draw_text(args: &[String]) -> Result<Command, CliUsageError> {
                     take_value(args, &mut idx, "--outline-width")?,
                     "--outline-width",
                     0,
-                    crust_core::MAX_OUTLINE_WIDTH,
+                    MAX_OUTLINE_WIDTH,
                 )?;
             }
             "--outline-color" => {
@@ -950,10 +757,10 @@ fn parse_draw_text(args: &[String]) -> Result<Command, CliUsageError> {
     }
     let resolved_text = text.ok_or_else(|| usage_err("draw text requires --text"))?;
     let char_count = resolved_text.chars().count();
-    if char_count == 0 || char_count > 4096 {
+    if char_count == 0 || char_count > MAX_TEXT_CHARS {
         return Err(usage_err("--text length must be 1..=4096"));
     }
-    Ok(Command::DrawText(TextSpec {
+    Ok(Command::Op(PaintOperation::DrawText(TextSpec {
         x: x.ok_or_else(|| usage_err("draw text requires --x"))?,
         y: y.ok_or_else(|| usage_err("draw text requires --y"))?,
         text: resolved_text,
@@ -962,7 +769,7 @@ fn parse_draw_text(args: &[String]) -> Result<Command, CliUsageError> {
         align,
         outline_width,
         outline_color,
-    }))
+    })))
 }
 
 fn parse_draw_eyedropper(args: &[String]) -> Result<Command, CliUsageError> {
@@ -991,11 +798,11 @@ fn parse_draw_eyedropper(args: &[String]) -> Result<Command, CliUsageError> {
             }
         }
     }
-    Ok(Command::DrawEyedropper {
+    Ok(Command::Op(PaintOperation::DrawEyedropper {
         x: x.ok_or_else(|| usage_err("draw eyedropper requires --x"))?,
         y: y.ok_or_else(|| usage_err("draw eyedropper requires --y"))?,
         slot,
-    })
+    }))
 }
 
 fn parse_select(args: &[String]) -> Result<Command, CliUsageError> {
@@ -1010,29 +817,29 @@ fn parse_select(args: &[String]) -> Result<Command, CliUsageError> {
         "move" => parse_select_move(rest),
         "commit" => {
             reject_extra(rest, "select commit")?;
-            Ok(Command::SelectCommit)
+            Ok(Command::Op(PaintOperation::SelectionCommit))
         }
         "cancel" => {
             reject_extra(rest, "select cancel")?;
-            Ok(Command::SelectCancel)
+            Ok(Command::Op(PaintOperation::SelectionCancel))
         }
         "cut" => {
             reject_extra(rest, "select cut")?;
-            Ok(Command::SelectCut)
+            Ok(Command::Op(PaintOperation::SelectionCut))
         }
         "copy" => {
             reject_extra(rest, "select copy")?;
-            Ok(Command::SelectCopy)
+            Ok(Command::Op(PaintOperation::SelectionCopy))
         }
         "paste" => parse_select_paste(rest),
         "resize" => parse_select_resize(rest),
         "delete" => {
             reject_extra(rest, "select delete")?;
-            Ok(Command::SelectDelete)
+            Ok(Command::Op(PaintOperation::SelectionDelete))
         }
         "crop" => {
             reject_extra(rest, "select crop")?;
-            Ok(Command::SelectCrop)
+            Ok(Command::Op(PaintOperation::SelectionCrop))
         }
         _ => Err(usage_err(format!("Unknown select subcommand '{sub}'"))),
     }
@@ -1069,12 +876,12 @@ fn parse_select_set(args: &[String]) -> Result<Command, CliUsageError> {
             }
         }
     }
-    Ok(Command::SelectSet {
+    Ok(Command::Op(PaintOperation::SelectionSet {
         x: x.ok_or_else(|| usage_err("select set requires --x"))?,
         y: y.ok_or_else(|| usage_err("select set requires --y"))?,
         width: width.ok_or_else(|| usage_err("select set requires --width"))?,
         height: height.ok_or_else(|| usage_err("select set requires --height"))?,
-    })
+    }))
 }
 
 fn parse_select_move(args: &[String]) -> Result<Command, CliUsageError> {
@@ -1092,10 +899,10 @@ fn parse_select_move(args: &[String]) -> Result<Command, CliUsageError> {
             }
         }
     }
-    Ok(Command::SelectMove {
+    Ok(Command::Op(PaintOperation::SelectionMove {
         dx: dx.ok_or_else(|| usage_err("select move requires --dx"))?,
         dy: dy.ok_or_else(|| usage_err("select move requires --dy"))?,
-    })
+    }))
 }
 
 fn parse_select_paste(args: &[String]) -> Result<Command, CliUsageError> {
@@ -1128,12 +935,12 @@ fn parse_select_paste(args: &[String]) -> Result<Command, CliUsageError> {
             "select paste requires both --width and --height together",
         ));
     }
-    Ok(Command::SelectPaste {
+    Ok(Command::Op(PaintOperation::SelectionPaste {
         at,
         width,
         height,
-        alpha,
-    })
+        alpha: alpha.then_some(true),
+    }))
 }
 
 fn parse_select_resize(args: &[String]) -> Result<Command, CliUsageError> {
@@ -1151,10 +958,10 @@ fn parse_select_resize(args: &[String]) -> Result<Command, CliUsageError> {
             }
         }
     }
-    Ok(Command::SelectResize {
+    Ok(Command::Op(PaintOperation::SelectionResize {
         width: width.ok_or_else(|| usage_err("select resize requires --width"))?,
         height: height.ok_or_else(|| usage_err("select resize requires --height"))?,
-    })
+    }))
 }
 
 fn parse_transform(args: &[String]) -> Result<Command, CliUsageError> {
@@ -1186,10 +993,10 @@ fn parse_transform(args: &[String]) -> Result<Command, CliUsageError> {
             }
         }
     }
-    Ok(Command::Transform {
+    Ok(Command::Op(PaintOperation::Transform {
         operation: op.ok_or_else(|| usage_err("transform requires an operation"))?,
         target,
-    })
+    }))
 }
 
 fn parse_transform_op(raw: &str) -> Result<ImageTransform, CliUsageError> {
@@ -1217,7 +1024,12 @@ fn parse_history(args: &[String]) -> Result<Command, CliUsageError> {
         idx += 1;
         match flag.as_str() {
             "--steps" => {
-                steps = parse_u32_flag(take_value(rest, &mut idx, "--steps")?, "--steps", 1, 100)?;
+                steps = parse_u32_flag(
+                    take_value(rest, &mut idx, "--steps")?,
+                    "--steps",
+                    MIN_HISTORY_STEPS,
+                    MAX_HISTORY_STEPS,
+                )?;
             }
             other => {
                 return Err(usage_err(format!(
@@ -1227,8 +1039,8 @@ fn parse_history(args: &[String]) -> Result<Command, CliUsageError> {
         }
     }
     match sub {
-        "undo" => Ok(Command::HistoryUndo { steps }),
-        "redo" => Ok(Command::HistoryRedo { steps }),
+        "undo" => Ok(Command::Op(PaintOperation::HistoryUndo { steps })),
+        "redo" => Ok(Command::Op(PaintOperation::HistoryRedo { steps })),
         other => Err(usage_err(format!("Unknown history subcommand '{other}'"))),
     }
 }
@@ -1253,7 +1065,9 @@ fn parse_view(args: &[String]) -> Result<Command, CliUsageError> {
                 let parsed = raw
                     .parse::<f64>()
                     .map_err(|_| usage_err("--factor must be a number in 0.25..=16.0"))?;
-                if !parsed.is_finite() || !(0.25..=16.0).contains(&parsed) {
+                if !parsed.is_finite()
+                    || !(f64::from(MIN_ZOOM)..=f64::from(MAX_ZOOM)).contains(&parsed)
+                {
                     return Err(usage_err("--factor must be in 0.25..=16.0"));
                 }
                 factor = Some(parsed);
@@ -1274,8 +1088,12 @@ fn parse_view(args: &[String]) -> Result<Command, CliUsageError> {
         }
     }
     match (factor, step) {
-        (Some(f), None) => Ok(Command::ViewZoomFactor { factor: f }),
-        (None, Some(s)) => Ok(Command::ViewZoomStep { step: s }),
+        (Some(f), None) => Ok(Command::Op(PaintOperation::ViewZoom {
+            action: ZoomAction::Factor(f),
+        })),
+        (None, Some(s)) => Ok(Command::Op(PaintOperation::ViewZoom {
+            action: ZoomAction::Step(s),
+        })),
         _ => Err(usage_err(
             "view zoom requires exactly one of --factor or --step",
         )),

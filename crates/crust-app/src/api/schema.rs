@@ -1,140 +1,23 @@
-//! `OpenAPI` 3.1 request parsing and strict schema validation for `crust-api`.
+//! `OpenAPI` 3.1 request parsing and strict schema validation driven by `crust_core::catalog`.
 
+use crust_core::catalog::{OperationId, operation};
 use crust_core::{
-    Color, FillMode, ImageTransform, MAX_PNG_DIMENSION, Point, ResizeMode, ShapeKind, StrokeTool,
+    BrushTip, CanvasSpec, Color, ColorSlot, DEFAULT_TEXT_SCALE, FillMode, ImageTransform,
+    MAX_BRUSH_SIZE, MAX_HISTORY_STEPS, MAX_OUTLINE_WIDTH, MAX_PNG_DIMENSION, MAX_STROKE_POINTS,
+    MAX_TEXT_CHARS, MAX_TEXT_SCALE, MAX_ZOOM, MIN_BRUSH_SIZE, MIN_HISTORY_STEPS, MIN_TEXT_SCALE,
+    MIN_ZOOM, PaintOperation, Point, ResizeMode, ShapeKind, ShapeSpec, StrokeSpec, StrokeTool,
+    TextAlign, TextSpec, TransformTarget, ZoomAction, ZoomStep,
 };
 use serde_json::{Map, Value};
 
 use super::http::ApiError;
-use crate::state::ShapeDrawParams;
 
-pub(super) const MIN_ZOOM: f64 = 0.25;
-pub(super) const MAX_ZOOM: f64 = 16.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EyedropperSlot {
-    Primary,
-    Secondary,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TransformTarget {
-    Auto,
-    Selection,
-    Canvas,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ZoomStep {
-    In,
-    Out,
-    Reset,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum ZoomAction {
-    Factor(f32),
-    Step(ZoomStep),
-}
-
+/// Parsed command dispatched across the desktop API bridge.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum ApiCommand {
-    Health,
     Meta,
-    GetState,
     GetCanvasPng,
-    CanvasNew {
-        width: u32,
-        height: u32,
-        fill: Option<Color>,
-    },
-    CanvasOpen {
-        path: String,
-    },
-    CanvasPlace {
-        path: String,
-        at: Option<Point>,
-        commit: bool,
-    },
-    CanvasSave {
-        path: Option<String>,
-    },
-    CanvasResize {
-        width: u32,
-        height: u32,
-        mode: ResizeMode,
-        fill: Option<Color>,
-    },
-    CanvasClear {
-        fill: Option<Color>,
-    },
-    DrawStroke {
-        tool: StrokeTool,
-        color: Option<Color>,
-        size: u16,
-        tip: crust_core::BrushTip,
-        points: Vec<Point>,
-    },
-    DrawShape(ShapeDrawParams),
-    DrawFill {
-        x: i32,
-        y: i32,
-        color: Option<Color>,
-    },
-    DrawText {
-        x: i32,
-        y: i32,
-        text: String,
-        scale: u32,
-        color: Option<Color>,
-        align: crust_core::TextAlign,
-        outline_width: u32,
-        outline_color: Option<Color>,
-    },
-    DrawEyedropper {
-        x: i32,
-        y: i32,
-        slot: EyedropperSlot,
-    },
-    SelectionSet {
-        x: i32,
-        y: i32,
-        width: u32,
-        height: u32,
-    },
-    SelectionMove {
-        dx: i32,
-        dy: i32,
-    },
-    SelectionCommit,
-    SelectionCancel,
-    SelectionCut,
-    SelectionCopy,
-    SelectionPaste {
-        at: Option<Point>,
-        width: Option<u32>,
-        height: Option<u32>,
-        alpha: Option<bool>,
-    },
-    SelectionResize {
-        width: u32,
-        height: u32,
-    },
-    SelectionDelete,
-    SelectionCrop,
-    Transform {
-        operation: ImageTransform,
-        target: TransformTarget,
-    },
-    HistoryUndo {
-        steps: usize,
-    },
-    HistoryRedo {
-        steps: usize,
-    },
-    ViewZoom {
-        action: ZoomAction,
-    },
+    Op(PaintOperation),
 }
 
 fn bad_json(message: impl Into<String>) -> ApiError {
@@ -145,7 +28,7 @@ fn invalid_param(message: impl Into<String>) -> ApiError {
     ApiError::unprocessable("validation_error", message)
 }
 
-pub(super) fn parse_required_object(body: &[u8]) -> Result<Map<String, Value>, ApiError> {
+fn parse_required_object(body: &[u8]) -> Result<Map<String, Value>, ApiError> {
     if body.is_empty() {
         return Err(bad_json("Request body must be a JSON object"));
     }
@@ -157,19 +40,27 @@ pub(super) fn parse_required_object(body: &[u8]) -> Result<Map<String, Value>, A
     }
 }
 
-pub(super) fn parse_optional_object(body: &[u8]) -> Result<Map<String, Value>, ApiError> {
+fn parse_optional_object(body: &[u8]) -> Result<Map<String, Value>, ApiError> {
     if body.iter().all(u8::is_ascii_whitespace) {
         return Ok(Map::new());
     }
     parse_required_object(body)
 }
 
-pub(super) fn reject_unknown_fields(
-    map: &Map<String, Value>,
-    allowed: &[&str],
-) -> Result<(), ApiError> {
+fn reject_unknown_fields(map: &Map<String, Value>, allowed: &[&str]) -> Result<(), ApiError> {
     for key in map.keys() {
         if !allowed.contains(&key.as_str()) {
+            return Err(invalid_param(format!("Unknown field '{key}'")));
+        }
+    }
+    Ok(())
+}
+
+fn reject_unknown_op_fields(map: &Map<String, Value>, id: OperationId) -> Result<(), ApiError> {
+    let spec = operation(id)
+        .ok_or_else(|| invalid_param("Unknown operation specification in catalogue"))?;
+    for key in map.keys() {
+        if !spec.has_api_field(key) {
             return Err(invalid_param(format!("Unknown field '{key}'")));
         }
     }
@@ -203,8 +94,8 @@ fn parse_u32_range(value: &Value, name: &str, min: u32, max: u32) -> Result<u32,
     Ok(parsed)
 }
 
-fn parse_u16_range(value: &Value, name: &str, min: u16, max: u16) -> Result<u16, ApiError> {
-    let val = parse_u32_range(value, name, u32::from(min), u32::from(max))?;
+fn parse_u16_range(value: &Value, name: &str, min: u32, max: u32) -> Result<u16, ApiError> {
+    let val = parse_u32_range(value, name, min, max)?;
     u16::try_from(val).map_err(|_| invalid_param(format!("'{name}' must be in {min}..={max}")))
 }
 
@@ -212,7 +103,7 @@ fn parse_dimension(value: &Value, name: &str) -> Result<u32, ApiError> {
     parse_u32_range(value, name, 1, MAX_PNG_DIMENSION)
 }
 
-pub(super) fn parse_rgba_hex(raw: &str, name: &str) -> Result<Color, ApiError> {
+fn parse_rgba_hex(raw: &str, name: &str) -> Result<Color, ApiError> {
     Color::from_hex_rgba(raw)
         .ok_or_else(|| invalid_param(format!("'{name}' must match #RRGGBB or #RRGGBBAA")))
 }
@@ -239,19 +130,6 @@ fn parse_point_value(value: &Value, name: &str) -> Result<Point, ApiError> {
     Ok(Point::new(x, y))
 }
 
-pub(super) fn parse_canvas_new(body: &[u8]) -> Result<ApiCommand, ApiError> {
-    let map = parse_required_object(body)?;
-    reject_unknown_fields(&map, &["width", "height", "fill"])?;
-    let width = parse_dimension(required_field(&map, "width")?, "width")?;
-    let height = parse_dimension(required_field(&map, "height")?, "height")?;
-    let fill = parse_optional_color(&map, "fill")?;
-    Ok(ApiCommand::CanvasNew {
-        width,
-        height,
-        fill,
-    })
-}
-
 fn parse_required_path(map: &Map<String, Value>) -> Result<String, ApiError> {
     let path = required_field(map, "path")?
         .as_str()
@@ -262,17 +140,79 @@ fn parse_required_path(map: &Map<String, Value>) -> Result<String, ApiError> {
     Ok(path.to_owned())
 }
 
-pub(super) fn parse_canvas_open(body: &[u8]) -> Result<ApiCommand, ApiError> {
-    let map = parse_required_object(body)?;
-    reject_unknown_fields(&map, &["path"])?;
-    Ok(ApiCommand::CanvasOpen {
-        path: parse_required_path(&map)?,
-    })
+/// Parses and validates the JSON body for a shared catalogue [`OperationId`].
+pub(super) fn parse_operation(id: OperationId, body: &[u8]) -> Result<PaintOperation, ApiError> {
+    match id {
+        OperationId::Health => Ok(PaintOperation::Health),
+        OperationId::StateGet => Ok(PaintOperation::State),
+        OperationId::CanvasNew => parse_canvas_new(body),
+        OperationId::CanvasOpen => parse_canvas_open(body),
+        OperationId::CanvasPlace => parse_canvas_place(body),
+        OperationId::CanvasSave => parse_canvas_save(body),
+        OperationId::CanvasResize => parse_canvas_resize(body),
+        OperationId::CanvasClear => parse_canvas_clear(body),
+        OperationId::DrawStroke => parse_draw_stroke(body),
+        OperationId::DrawShape => parse_draw_shape(body),
+        OperationId::DrawFill => parse_draw_fill(body),
+        OperationId::DrawText => parse_draw_text(body),
+        OperationId::DrawEyedropper => parse_draw_eyedropper(body),
+        OperationId::SelectionSet => parse_selection_set(body),
+        OperationId::SelectionMove => parse_selection_move(body),
+        OperationId::SelectionCommit => parse_empty_op(id, body, PaintOperation::SelectionCommit),
+        OperationId::SelectionCancel => parse_empty_op(id, body, PaintOperation::SelectionCancel),
+        OperationId::SelectionCut => parse_empty_op(id, body, PaintOperation::SelectionCut),
+        OperationId::SelectionCopy => parse_empty_op(id, body, PaintOperation::SelectionCopy),
+        OperationId::SelectionPaste => parse_selection_paste(body),
+        OperationId::SelectionResize => parse_selection_resize(body),
+        OperationId::SelectionDelete => parse_empty_op(id, body, PaintOperation::SelectionDelete),
+        OperationId::SelectionCrop => parse_empty_op(id, body, PaintOperation::SelectionCrop),
+        OperationId::TransformApply => parse_transform(body),
+        OperationId::HistoryUndo => Ok(PaintOperation::HistoryUndo {
+            steps: parse_history_steps(id, body)?,
+        }),
+        OperationId::HistoryRedo => Ok(PaintOperation::HistoryRedo {
+            steps: parse_history_steps(id, body)?,
+        }),
+        OperationId::ViewZoom => parse_view_zoom(body),
+        OperationId::OpenApiSpec
+        | OperationId::Meta
+        | OperationId::UpdatesCheck
+        | OperationId::CanvasPng => Err(ApiError::bad_request(
+            "invalid_command",
+            "Operation is not dispatched as a PaintOperation",
+        )),
+    }
 }
 
-pub(super) fn parse_canvas_place(body: &[u8]) -> Result<ApiCommand, ApiError> {
+fn parse_empty_op(
+    id: OperationId,
+    body: &[u8],
+    op: PaintOperation,
+) -> Result<PaintOperation, ApiError> {
+    let map = parse_optional_object(body)?;
+    reject_unknown_op_fields(&map, id)?;
+    Ok(op)
+}
+
+fn parse_canvas_new(body: &[u8]) -> Result<PaintOperation, ApiError> {
     let map = parse_required_object(body)?;
-    reject_unknown_fields(&map, &["path", "at", "commit"])?;
+    reject_unknown_op_fields(&map, OperationId::CanvasNew)?;
+    Ok(PaintOperation::CanvasNew(CanvasSpec {
+        width: parse_dimension(required_field(&map, "width")?, "width")?,
+        height: parse_dimension(required_field(&map, "height")?, "height")?,
+        fill: parse_optional_color(&map, "fill")?,
+    }))
+}
+
+fn parse_canvas_open(body: &[u8]) -> Result<PaintOperation, ApiError> {
+    let map = parse_required_object(body)?;
+    reject_unknown_op_fields(&map, OperationId::CanvasOpen)?;
+    Ok(PaintOperation::CanvasOpen(parse_required_path(&map)?))
+}
+
+fn parse_canvas_place(body: &[u8]) -> Result<PaintOperation, ApiError> {
+    let map = parse_required_object(body)?;
+    reject_unknown_op_fields(&map, OperationId::CanvasPlace)?;
     let path = parse_required_path(&map)?;
     let at = match map.get("at") {
         None => None,
@@ -284,12 +224,12 @@ pub(super) fn parse_canvas_place(body: &[u8]) -> Result<ApiCommand, ApiError> {
             .as_bool()
             .ok_or_else(|| invalid_param("'commit' must be a boolean"))?,
     };
-    Ok(ApiCommand::CanvasPlace { path, at, commit })
+    Ok(PaintOperation::CanvasPlace { path, at, commit })
 }
 
-pub(super) fn parse_canvas_save(body: &[u8]) -> Result<ApiCommand, ApiError> {
+fn parse_canvas_save(body: &[u8]) -> Result<PaintOperation, ApiError> {
     let map = parse_optional_object(body)?;
-    reject_unknown_fields(&map, &["path"])?;
+    reject_unknown_op_fields(&map, OperationId::CanvasSave)?;
     let path = match map.get("path") {
         None | Some(Value::Null) => None,
         Some(val) => {
@@ -302,24 +242,23 @@ pub(super) fn parse_canvas_save(body: &[u8]) -> Result<ApiCommand, ApiError> {
             Some(text.to_owned())
         }
     };
-    Ok(ApiCommand::CanvasSave { path })
+    Ok(PaintOperation::CanvasSave(path))
 }
 
-pub(super) fn parse_canvas_resize(body: &[u8]) -> Result<ApiCommand, ApiError> {
+fn parse_canvas_resize(body: &[u8]) -> Result<PaintOperation, ApiError> {
     let map = parse_required_object(body)?;
-    reject_unknown_fields(&map, &["width", "height", "mode", "fill"])?;
+    reject_unknown_op_fields(&map, OperationId::CanvasResize)?;
     let width = parse_dimension(required_field(&map, "width")?, "width")?;
     let height = parse_dimension(required_field(&map, "height")?, "height")?;
     let mode = match map.get("mode") {
         None => ResizeMode::Crop,
-        Some(val) => match val.as_str() {
-            Some("crop") => ResizeMode::Crop,
-            Some("stretch") => ResizeMode::Stretch,
-            _ => return Err(invalid_param("'mode' must be 'crop' or 'stretch'")),
-        },
+        Some(val) => val
+            .as_str()
+            .and_then(ResizeMode::from_wire)
+            .ok_or_else(|| invalid_param("'mode' must be 'crop' or 'stretch'"))?,
     };
     let fill = parse_optional_color(&map, "fill")?;
-    Ok(ApiCommand::CanvasResize {
+    Ok(PaintOperation::CanvasResize {
         width,
         height,
         mode,
@@ -327,16 +266,17 @@ pub(super) fn parse_canvas_resize(body: &[u8]) -> Result<ApiCommand, ApiError> {
     })
 }
 
-pub(super) fn parse_canvas_clear(body: &[u8]) -> Result<ApiCommand, ApiError> {
+fn parse_canvas_clear(body: &[u8]) -> Result<PaintOperation, ApiError> {
     let map = parse_optional_object(body)?;
-    reject_unknown_fields(&map, &["fill"])?;
-    let fill = parse_optional_color(&map, "fill")?;
-    Ok(ApiCommand::CanvasClear { fill })
+    reject_unknown_op_fields(&map, OperationId::CanvasClear)?;
+    Ok(PaintOperation::CanvasClear(parse_optional_color(
+        &map, "fill",
+    )?))
 }
 
-pub(super) fn parse_draw_stroke(body: &[u8]) -> Result<ApiCommand, ApiError> {
+fn parse_draw_stroke(body: &[u8]) -> Result<PaintOperation, ApiError> {
     let map = parse_required_object(body)?;
-    reject_unknown_fields(&map, &["tool", "color", "size", "tip", "points"])?;
+    reject_unknown_op_fields(&map, OperationId::DrawStroke)?;
     let tool = required_field(&map, "tool")?
         .as_str()
         .and_then(StrokeTool::from_wire)
@@ -344,54 +284,38 @@ pub(super) fn parse_draw_stroke(body: &[u8]) -> Result<ApiCommand, ApiError> {
     let color = parse_optional_color(&map, "color")?;
     let size = match map.get("size") {
         None => 1,
-        Some(val) => parse_u16_range(val, "size", 1, 64)?,
+        Some(val) => parse_u16_range(val, "size", MIN_BRUSH_SIZE, MAX_BRUSH_SIZE)?,
     };
     let tip = match map.get("tip") {
-        None => crust_core::BrushTip::Round,
-        Some(val) => val
-            .as_str()
-            .and_then(crust_core::BrushTip::from_wire)
-            .ok_or_else(|| {
-                invalid_param(
-                    "'tip' must be 'round', 'square', 'pixel_1px', 'diamond', or 'dither'",
-                )
-            })?,
+        None => BrushTip::Round,
+        Some(val) => val.as_str().and_then(BrushTip::from_wire).ok_or_else(|| {
+            invalid_param("'tip' must be 'round', 'square', 'pixel_1px', 'diamond', or 'dither'")
+        })?,
     };
     let raw_points = required_field(&map, "points")?
         .as_array()
         .ok_or_else(|| invalid_param("'points' must be a non-empty array"))?;
-    if raw_points.is_empty() || raw_points.len() > 10_000 {
-        return Err(invalid_param(
-            "'points' must contain between 1 and 10000 points",
-        ));
+    if raw_points.is_empty() || raw_points.len() > MAX_STROKE_POINTS {
+        return Err(invalid_param(format!(
+            "'points' must contain between 1 and {MAX_STROKE_POINTS} points"
+        )));
     }
     let mut points = Vec::with_capacity(raw_points.len());
     for (idx, item) in raw_points.iter().enumerate() {
         points.push(parse_point_value(item, &format!("points[{idx}]"))?);
     }
-    Ok(ApiCommand::DrawStroke {
+    Ok(PaintOperation::DrawStroke(StrokeSpec {
         tool,
         color,
         size,
         tip,
         points,
-    })
+    }))
 }
 
-pub(super) fn parse_draw_shape(body: &[u8]) -> Result<ApiCommand, ApiError> {
+fn parse_draw_shape(body: &[u8]) -> Result<PaintOperation, ApiError> {
     let map = parse_required_object(body)?;
-    reject_unknown_fields(
-        &map,
-        &[
-            "kind",
-            "from",
-            "to",
-            "color",
-            "fill_mode",
-            "fill_color",
-            "thickness",
-        ],
-    )?;
+    reject_unknown_op_fields(&map, OperationId::DrawShape)?;
     let kind = required_field(&map, "kind")?
         .as_str()
         .and_then(ShapeKind::from_wire)
@@ -409,9 +333,9 @@ pub(super) fn parse_draw_shape(body: &[u8]) -> Result<ApiCommand, ApiError> {
     let fill_color = parse_optional_color(&map, "fill_color")?;
     let thickness = match map.get("thickness") {
         None => 1,
-        Some(val) => parse_u16_range(val, "thickness", 1, 64)?,
+        Some(val) => parse_u16_range(val, "thickness", MIN_BRUSH_SIZE, MAX_BRUSH_SIZE)?,
     };
-    Ok(ApiCommand::DrawShape(ShapeDrawParams {
+    Ok(PaintOperation::DrawShape(ShapeSpec {
         kind,
         from,
         to,
@@ -422,57 +346,47 @@ pub(super) fn parse_draw_shape(body: &[u8]) -> Result<ApiCommand, ApiError> {
     }))
 }
 
-pub(super) fn parse_draw_fill(body: &[u8]) -> Result<ApiCommand, ApiError> {
+fn parse_draw_fill(body: &[u8]) -> Result<PaintOperation, ApiError> {
     let map = parse_required_object(body)?;
-    reject_unknown_fields(&map, &["x", "y", "color"])?;
+    reject_unknown_op_fields(&map, OperationId::DrawFill)?;
     let x = parse_i32_value(required_field(&map, "x")?, "x")?;
     let y = parse_i32_value(required_field(&map, "y")?, "y")?;
     let color = parse_optional_color(&map, "color")?;
-    Ok(ApiCommand::DrawFill { x, y, color })
+    Ok(PaintOperation::DrawFill { x, y, color })
 }
 
-pub(super) fn parse_draw_text(body: &[u8]) -> Result<ApiCommand, ApiError> {
+fn parse_draw_text(body: &[u8]) -> Result<PaintOperation, ApiError> {
     let map = parse_required_object(body)?;
-    reject_unknown_fields(
-        &map,
-        &[
-            "x",
-            "y",
-            "text",
-            "scale",
-            "color",
-            "align",
-            "outline_width",
-            "outline_color",
-        ],
-    )?;
+    reject_unknown_op_fields(&map, OperationId::DrawText)?;
     let x = parse_i32_value(required_field(&map, "x")?, "x")?;
     let y = parse_i32_value(required_field(&map, "y")?, "y")?;
     let text = required_field(&map, "text")?
         .as_str()
         .ok_or_else(|| invalid_param("'text' must be a string"))?;
     let char_len = text.chars().count();
-    if char_len == 0 || char_len > 4096 {
-        return Err(invalid_param("'text' length must be between 1 and 4096"));
+    if char_len == 0 || char_len > MAX_TEXT_CHARS {
+        return Err(invalid_param(format!(
+            "'text' length must be between 1 and {MAX_TEXT_CHARS}"
+        )));
     }
     let scale = match map.get("scale") {
-        None => 2,
-        Some(val) => parse_u32_range(val, "scale", 1, 16)?,
+        None => DEFAULT_TEXT_SCALE,
+        Some(val) => parse_u32_range(val, "scale", MIN_TEXT_SCALE, MAX_TEXT_SCALE)?,
     };
     let color = parse_optional_color(&map, "color")?;
     let align = match map.get("align") {
-        None => crust_core::TextAlign::Left,
+        None => TextAlign::Left,
         Some(val) => val
             .as_str()
-            .and_then(crust_core::TextAlign::from_wire)
+            .and_then(TextAlign::from_wire)
             .ok_or_else(|| invalid_param("'align' must be 'left', 'center', or 'right'"))?,
     };
     let outline_width = match map.get("outline_width") {
         None => 0,
-        Some(val) => parse_u32_range(val, "outline_width", 0, crust_core::MAX_OUTLINE_WIDTH)?,
+        Some(val) => parse_u32_range(val, "outline_width", 0, MAX_OUTLINE_WIDTH)?,
     };
     let outline_color = parse_optional_color(&map, "outline_color")?;
-    Ok(ApiCommand::DrawText {
+    Ok(PaintOperation::DrawText(TextSpec {
         x,
         y,
         text: text.to_owned(),
@@ -481,51 +395,47 @@ pub(super) fn parse_draw_text(body: &[u8]) -> Result<ApiCommand, ApiError> {
         align,
         outline_width,
         outline_color,
-    })
+    }))
 }
 
-pub(super) fn parse_draw_eyedropper(body: &[u8]) -> Result<ApiCommand, ApiError> {
+fn parse_draw_eyedropper(body: &[u8]) -> Result<PaintOperation, ApiError> {
     let map = parse_required_object(body)?;
-    reject_unknown_fields(&map, &["x", "y", "slot"])?;
+    reject_unknown_op_fields(&map, OperationId::DrawEyedropper)?;
     let x = parse_i32_value(required_field(&map, "x")?, "x")?;
     let y = parse_i32_value(required_field(&map, "y")?, "y")?;
     let slot = match map.get("slot") {
-        None => EyedropperSlot::Primary,
-        Some(val) => match val.as_str() {
-            Some("primary") => EyedropperSlot::Primary,
-            Some("secondary") => EyedropperSlot::Secondary,
-            _ => return Err(invalid_param("'slot' must be 'primary' or 'secondary'")),
-        },
+        None => ColorSlot::Primary,
+        Some(val) => val
+            .as_str()
+            .and_then(ColorSlot::from_wire)
+            .ok_or_else(|| invalid_param("'slot' must be 'primary' or 'secondary'"))?,
     };
-    Ok(ApiCommand::DrawEyedropper { x, y, slot })
+    Ok(PaintOperation::DrawEyedropper { x, y, slot })
 }
 
-pub(super) fn parse_selection_set(body: &[u8]) -> Result<ApiCommand, ApiError> {
+fn parse_selection_set(body: &[u8]) -> Result<PaintOperation, ApiError> {
     let map = parse_required_object(body)?;
-    reject_unknown_fields(&map, &["x", "y", "width", "height"])?;
-    let x = parse_i32_value(required_field(&map, "x")?, "x")?;
-    let y = parse_i32_value(required_field(&map, "y")?, "y")?;
-    let width = parse_u32_range(required_field(&map, "width")?, "width", 1, u32::MAX)?;
-    let height = parse_u32_range(required_field(&map, "height")?, "height", 1, u32::MAX)?;
-    Ok(ApiCommand::SelectionSet {
-        x,
-        y,
-        width,
-        height,
+    reject_unknown_op_fields(&map, OperationId::SelectionSet)?;
+    Ok(PaintOperation::SelectionSet {
+        x: parse_i32_value(required_field(&map, "x")?, "x")?,
+        y: parse_i32_value(required_field(&map, "y")?, "y")?,
+        width: parse_u32_range(required_field(&map, "width")?, "width", 1, u32::MAX)?,
+        height: parse_u32_range(required_field(&map, "height")?, "height", 1, u32::MAX)?,
     })
 }
 
-pub(super) fn parse_selection_move(body: &[u8]) -> Result<ApiCommand, ApiError> {
+fn parse_selection_move(body: &[u8]) -> Result<PaintOperation, ApiError> {
     let map = parse_required_object(body)?;
-    reject_unknown_fields(&map, &["dx", "dy"])?;
-    let dx = parse_i32_value(required_field(&map, "dx")?, "dx")?;
-    let dy = parse_i32_value(required_field(&map, "dy")?, "dy")?;
-    Ok(ApiCommand::SelectionMove { dx, dy })
+    reject_unknown_op_fields(&map, OperationId::SelectionMove)?;
+    Ok(PaintOperation::SelectionMove {
+        dx: parse_i32_value(required_field(&map, "dx")?, "dx")?,
+        dy: parse_i32_value(required_field(&map, "dy")?, "dy")?,
+    })
 }
 
-pub(super) fn parse_selection_paste(body: &[u8]) -> Result<ApiCommand, ApiError> {
+fn parse_selection_paste(body: &[u8]) -> Result<PaintOperation, ApiError> {
     let map = parse_optional_object(body)?;
-    reject_unknown_fields(&map, &["at", "width", "height", "alpha"])?;
+    reject_unknown_op_fields(&map, OperationId::SelectionPaste)?;
     let at = match map.get("at") {
         None => None,
         Some(val) => Some(parse_point_value(val, "at")?),
@@ -551,7 +461,7 @@ pub(super) fn parse_selection_paste(body: &[u8]) -> Result<ApiCommand, ApiError>
                 .ok_or_else(|| invalid_param("'alpha' must be a boolean"))?,
         ),
     };
-    Ok(ApiCommand::SelectionPaste {
+    Ok(PaintOperation::SelectionPaste {
         at,
         width,
         height,
@@ -559,86 +469,74 @@ pub(super) fn parse_selection_paste(body: &[u8]) -> Result<ApiCommand, ApiError>
     })
 }
 
-pub(super) fn parse_selection_resize(body: &[u8]) -> Result<ApiCommand, ApiError> {
+fn parse_selection_resize(body: &[u8]) -> Result<PaintOperation, ApiError> {
     let map = parse_required_object(body)?;
-    reject_unknown_fields(&map, &["width", "height"])?;
-    let width = parse_dimension(required_field(&map, "width")?, "width")?;
-    let height = parse_dimension(required_field(&map, "height")?, "height")?;
-    Ok(ApiCommand::SelectionResize { width, height })
+    reject_unknown_op_fields(&map, OperationId::SelectionResize)?;
+    Ok(PaintOperation::SelectionResize {
+        width: parse_dimension(required_field(&map, "width")?, "width")?,
+        height: parse_dimension(required_field(&map, "height")?, "height")?,
+    })
 }
 
-pub(super) fn parse_transform(body: &[u8]) -> Result<ApiCommand, ApiError> {
+fn parse_transform(body: &[u8]) -> Result<PaintOperation, ApiError> {
     let map = parse_required_object(body)?;
-    reject_unknown_fields(&map, &["operation", "target"])?;
-    let operation = match required_field(&map, "operation")?.as_str() {
-        Some("flip_horizontal") => ImageTransform::FlipHorizontal,
-        Some("flip_vertical") => ImageTransform::FlipVertical,
-        Some("rotate_90_cw") => ImageTransform::Rotate90Cw,
-        Some("rotate_90_ccw") => ImageTransform::Rotate90Ccw,
-        Some("rotate_180") => ImageTransform::Rotate180,
-        Some("invert_colors") => ImageTransform::InvertColors,
-        _ => {
-            return Err(invalid_param(
+    reject_unknown_op_fields(&map, OperationId::TransformApply)?;
+    let operation = required_field(&map, "operation")?
+        .as_str()
+        .and_then(ImageTransform::from_wire)
+        .ok_or_else(|| {
+            invalid_param(
                 "'operation' must be one of flip_horizontal, flip_vertical, rotate_90_cw, rotate_90_ccw, rotate_180, invert_colors",
-            ));
-        }
-    };
+            )
+        })?;
     let target = match map.get("target") {
         None => TransformTarget::Auto,
-        Some(val) => match val.as_str() {
-            Some("auto") => TransformTarget::Auto,
-            Some("selection") => TransformTarget::Selection,
-            Some("canvas") => TransformTarget::Canvas,
-            _ => {
-                return Err(invalid_param(
-                    "'target' must be 'auto', 'selection', or 'canvas'",
-                ));
-            }
-        },
+        Some(val) => val
+            .as_str()
+            .and_then(TransformTarget::from_wire)
+            .ok_or_else(|| invalid_param("'target' must be 'auto', 'selection', or 'canvas'"))?,
     };
-    Ok(ApiCommand::Transform { operation, target })
+    Ok(PaintOperation::Transform { operation, target })
 }
 
-pub(super) fn parse_history_steps(body: &[u8]) -> Result<usize, ApiError> {
+fn parse_history_steps(id: OperationId, body: &[u8]) -> Result<u32, ApiError> {
     let map = parse_optional_object(body)?;
-    reject_unknown_fields(&map, &["steps"])?;
-    let steps = match map.get("steps") {
-        None => 1,
-        Some(val) => parse_u32_range(val, "steps", 1, 100)?,
-    };
-    usize::try_from(steps).map_err(|_| invalid_param("'steps' must be in 1..=100"))
+    reject_unknown_op_fields(&map, id)?;
+    map.get("steps").map_or(Ok(1), |val| {
+        parse_u32_range(val, "steps", MIN_HISTORY_STEPS, MAX_HISTORY_STEPS)
+    })
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "factor is range-checked inside [0.25, 16.0] before casting from f64 to f32"
-)]
-pub(super) fn parse_view_zoom(body: &[u8]) -> Result<ApiCommand, ApiError> {
+fn parse_view_zoom(body: &[u8]) -> Result<PaintOperation, ApiError> {
     let map = parse_required_object(body)?;
     let has_factor = map.contains_key("factor");
     let has_step = map.contains_key("step");
+    let min_zoom = f64::from(MIN_ZOOM);
+    let max_zoom = f64::from(MAX_ZOOM);
     match (has_factor, has_step) {
         (true, false) => {
             reject_unknown_fields(&map, &["factor"])?;
-            let factor = required_field(&map, "factor")?
-                .as_f64()
-                .ok_or_else(|| invalid_param("'factor' must be a number in 0.25..=16.0"))?;
-            if !factor.is_finite() || !(MIN_ZOOM..=MAX_ZOOM).contains(&factor) {
-                return Err(invalid_param("'factor' must be in 0.25..=16.0"));
+            let factor = required_field(&map, "factor")?.as_f64().ok_or_else(|| {
+                invalid_param(format!(
+                    "'factor' must be a number in {MIN_ZOOM}..={MAX_ZOOM}"
+                ))
+            })?;
+            if !factor.is_finite() || !(min_zoom..=max_zoom).contains(&factor) {
+                return Err(invalid_param(format!(
+                    "'factor' must be in {MIN_ZOOM}..={MAX_ZOOM}"
+                )));
             }
-            Ok(ApiCommand::ViewZoom {
-                action: ZoomAction::Factor(factor as f32),
+            Ok(PaintOperation::ViewZoom {
+                action: ZoomAction::Factor(factor),
             })
         }
         (false, true) => {
             reject_unknown_fields(&map, &["step"])?;
-            let step = match required_field(&map, "step")?.as_str() {
-                Some("in") => ZoomStep::In,
-                Some("out") => ZoomStep::Out,
-                Some("reset") => ZoomStep::Reset,
-                _ => return Err(invalid_param("'step' must be 'in', 'out', or 'reset'")),
-            };
-            Ok(ApiCommand::ViewZoom {
+            let step = required_field(&map, "step")?
+                .as_str()
+                .and_then(ZoomStep::from_wire)
+                .ok_or_else(|| invalid_param("'step' must be 'in', 'out', or 'reset'"))?;
+            Ok(PaintOperation::ViewZoom {
                 action: ZoomAction::Step(step),
             })
         }

@@ -29,31 +29,40 @@ pub(crate) const DEFAULT_CANVAS_HEIGHT: u32 = 600;
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) const MIN_ZOOM: f32 = 0.25;
+pub(crate) const MIN_ZOOM: f32 = crust_core::MIN_ZOOM;
 /// Maximum supported viewport zoom factor (`1600%`).
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) const MAX_ZOOM: f32 = 16.0;
+pub(crate) const MAX_ZOOM: f32 = crust_core::MAX_ZOOM;
 /// Default viewport zoom factor (`100%`).
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
 pub(crate) const DEFAULT_ZOOM: f32 = 1.0;
+const _: () = assert!(crust_core::MAX_BRUSH_SIZE <= 0xffff);
 /// Minimum brush/stroke diameter in pixels.
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) const MIN_BRUSH_SIZE: u16 = 1;
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "guarded by const assert <= 0xffff"
+)]
+pub(crate) const MIN_BRUSH_SIZE: u16 = crust_core::MIN_BRUSH_SIZE as u16;
 /// Maximum brush/stroke diameter in pixels.
 #[expect(
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) const MAX_BRUSH_SIZE: u16 = 64;
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "guarded by const assert <= 0xffff"
+)]
+pub(crate) const MAX_BRUSH_SIZE: u16 = crust_core::MAX_BRUSH_SIZE as u16;
 /// Quick-select brush diameter presets.
 #[expect(
     clippy::redundant_pub_crate,
