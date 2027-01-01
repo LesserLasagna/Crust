@@ -292,7 +292,7 @@ class DeliveryReviewLoopTests(unittest.TestCase):
 
         def comments_late_ack(_p):
             ack_calls["comments"] += 1
-            return [lean_finding] if ack_calls["comments"] <= 3 else [lean_finding, lean_ack]
+            return [lean_finding] if ack_calls["comments"] <= 2 else [lean_finding, lean_ack]
 
         ctrl_ack, delivery_ack = make_delivery(StubForge(comments_fn=comments_late_ack), threads_fn=lambda _n: _threads())
         self.assertIsNone(delivery_ack.open_review_revision(pr_view()))
@@ -313,13 +313,13 @@ class DeliveryReviewLoopTests(unittest.TestCase):
             delivery_v.open_review_revision(pr_view())
         self.assertEqual(ctrl_v.workers, [])
 
-        # Comment drift during final admission confirm read defers revision instead of launching (Droid 2879af4 #3)
+        # Comment drift between authenticated snapshot and confirm read defers revision (Droid 2879af4 #3 / 8d56141 #2)
         drift_calls = {"comments": 0}
         extra_note = {"author_association": "OWNER", "body": "Note", "user": {"login": "LesserLasagna"}, "html_url": "https://example.test/n"}
 
         def comments_drift(_p):
             drift_calls["comments"] += 1
-            return [lean_finding] if drift_calls["comments"] <= 3 else [lean_finding, extra_note]
+            return [lean_finding] if drift_calls["comments"] <= 2 else [lean_finding, extra_note]
 
         ctrl_dr, delivery_dr = make_delivery(StubForge(comments_fn=comments_drift), threads_fn=lambda _n: _threads())
         with self.assertRaisesRegex(ValueError, "comments changed"):

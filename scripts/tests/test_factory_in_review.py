@@ -357,6 +357,15 @@ class ProvenanceTests(unittest.TestCase):
             "actions/runs/202/attempts/1/jobs?per_page=100": jobs_obj,
         })
         self.assertEqual(completed_tagged_dependabot_review(forge_att1_sec_att2_fail, [trig, done_finding], HEAD_A, "main")[0], "findings")
+        # Wrong-head historical attempt blocks without returning wrong-head payload (Droid 8d56141 #3)
+        wrong_head_finding = {
+            "user": {"login": "github-actions[bot]"},
+            "body": (
+                f"<!-- droid-review-state:v1 {json.dumps({'head': BASE_B, 'findings': [dep_finding_open]})} -->\n"
+                f"<!-- droid-review-completed:v1 head={HEAD_A} run=202 attempt=1 -->"
+            ),
+        }
+        self.assertEqual(completed_tagged_dependabot_review(forge_att1_sec_att2_fail, [trig, wrong_head_finding], HEAD_A, "main"), ("findings", None))
         # Empty runs returns missing even if another PR has a pending run (Opus subset2 F1)
         other_pending = {"id": 303, "run_attempt": 1, "path": ".github/workflows/droid.yml", "head_branch": "main", "status": "in_progress", "conclusion": None, "created_at": "2027-01-01T00:02:00Z"}
         forge_other = FakeForge(api_map={runs_path: {"workflow_runs": [other_pending], "total_count": 1}})
@@ -744,6 +753,8 @@ class InReviewProcessorTests(unittest.TestCase):
         ]
         self.assertFalse(evaluate_ci_rollup(status_rollup, req, check_runs=[], commit_statuses=fail_newest_statuses, head_sha=HEAD_A, resolve_app_id=fail_first_resolver)[0])
         self.assertEqual(eval_calls["n"], 1)
+        # Unresolved failing status cannot be hidden by a passing check run (Droid 8d56141 #4)
+        self.assertFalse(evaluate_ci_rollup(status_rollup, req, check_runs=right_runs, commit_statuses=fail_newest_statuses, head_sha=HEAD_A, resolve_app_id=lambda _s: None)[0])
         # End-to-end Dependabot does not trigger review when wrong app reports same-name check
         dep = {"is_bot": True, "login": "app/dependabot"}
         forge = FakeForge(

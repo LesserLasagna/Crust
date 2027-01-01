@@ -197,6 +197,7 @@ def _source_bound_check_ok(
                 return False
     if commit_statuses is not None and resolve_app_id is not None:
         matching_statuses: list[tuple[tuple[str, int, int], dict[str, object]]] = []
+        unknown_by_slug: dict[str, list[tuple[tuple[str, int, int], dict[str, object]]]] = {}
         for idx, status in enumerate(commit_statuses):
             if not isinstance(status, dict) or status.get("context") != ctx:
                 continue
@@ -206,8 +207,16 @@ def _source_bound_check_ok(
             login_match = _BOT_LOGIN_RE.fullmatch(str(creator.get("login") or ""))
             if not login_match:
                 continue
-            if resolve_app_id(login_match.group(1)) == integration_id:
+            slug = login_match.group(1)
+            resolved_id = resolve_app_id(slug)
+            if resolved_id == integration_id:
                 matching_statuses.append((_status_order_key(status, idx), status))
+            elif resolved_id is None:
+                unknown_by_slug.setdefault(slug, []).append((_status_order_key(status, idx), status))
+        for entries in unknown_by_slug.values():
+            entries.sort(key=lambda pair: pair[0], reverse=True)
+            if str(entries[0][1].get("state") or "").lower() != "success":
+                return False
         if matching_statuses:
             saw_source = True
             matching_statuses.sort(key=lambda pair: pair[0], reverse=True)

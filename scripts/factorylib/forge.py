@@ -1105,7 +1105,11 @@ def completed_tagged_dependabot_review(forge, comments, head, base_ref):
                     if _jobs_have_succeeded_step(_fetch_attempt_jobs(forge, rid, att), "Run Droid Exec"):
                         state = _parse_single_state_marker(top_level)
                         if not state or state.get("head") != head or not valid_findings(state.get("findings"), require_resolved=True):
-                            unresolved_history.append((att_order, "findings", state))
+                            payload = state if (
+                                state and state.get("head") == head
+                                and valid_findings(state.get("findings"), require_resolved=False)
+                            ) else None
+                            unresolved_history.append((att_order, "findings", payload))
                 continue
             session_order = _session_order_key(run_obj, rid, att)
             if run_obj.get("status") in PENDING_RUN_STATUSES and run_obj.get("conclusion") is None:
