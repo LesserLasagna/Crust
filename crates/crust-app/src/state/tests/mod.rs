@@ -8,6 +8,7 @@ mod commands;
 mod constrain;
 mod omni_bar;
 mod pixel_grid;
+mod replace_document;
 mod resize;
 mod selection_resize;
 mod settings;

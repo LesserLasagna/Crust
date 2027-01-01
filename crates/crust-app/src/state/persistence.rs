@@ -388,20 +388,29 @@ impl PaintAppState {
         }
     }
 
-    fn install_loaded_canvas(&mut self, loaded: Canvas, path: PathBuf) {
-        let w = loaded.width();
-        let h = loaded.height();
-        let label = path.display().to_string();
-        self.canvas = loaded;
-        self.document_generation = self.document_generation.wrapping_add(1);
-        self.history.clear();
-        self.active_path = Some(path);
-        self.drag = None;
+    /// Replaces the active document, bumping generation and clearing all transient interactions.
+    pub(crate) fn replace_document(&mut self, canvas: Canvas, path: Option<PathBuf>) {
+        let w = canvas.width();
+        let h = canvas.height();
+        let status_message = path.as_ref().map_or_else(
+            || format!("Created {w}x{h} canvas"),
+            |p| format!("Opened {} ({w}x{h})", p.display()),
+        );
+        self.cancel_drag_previews();
         self.selection = None;
         self.text_entry = None;
+        self.history_flash = None;
+        self.pending_after_save = None;
+        self.pending_dropped_file = None;
+        self.canvas = canvas;
+        self.document_generation = self.document_generation.wrapping_add(1);
+        self.startup_canvas_pending_limit_check = false;
+        self.history.clear();
+        self.active_path = path;
         self.texture_dirty = true;
         self.modal = ActiveModal::None;
-        self.status_message = format!("Opened {label} ({w}x{h})");
+        self.pending_web_intent = Some(WebFileIntent::ClearRetainedHandle);
+        self.status_message = status_message;
     }
 
     /// Decodes raw PNG bytes into the canvas, resetting history and marking a clean state.
@@ -412,9 +421,7 @@ impl PaintAppState {
         telemetry::record(Event::Open, result.is_ok(), started.elapsed());
         match result {
             Ok(loaded) => {
-                self.install_loaded_canvas(loaded, PathBuf::from(&display_name));
-                self.pending_dropped_file = None;
-                self.pending_web_intent = Some(WebFileIntent::ClearRetainedHandle);
+                self.replace_document(loaded, Some(PathBuf::from(&display_name)));
                 Ok(())
             }
             Err(err) => {
@@ -443,7 +450,7 @@ impl PaintAppState {
         telemetry::record(Event::Open, result.is_ok(), started.elapsed());
         match result {
             Ok(loaded) => {
-                self.install_loaded_canvas(loaded, PathBuf::from(&trimmed));
+                self.replace_document(loaded, Some(PathBuf::from(&trimmed)));
             }
             Err(err) => {
                 let msg = err.to_string();
