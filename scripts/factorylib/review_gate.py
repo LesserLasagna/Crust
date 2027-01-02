@@ -62,6 +62,15 @@ class GateIntent(str, Enum):
     PREPARE_WORKER = "prepare_worker"
     VERIFY_EXACT_HEAD = "verify_exact_head"
     VERIFY_POST_PUSH = "verify_post_push"
+    VERIFY_REVIEW_REVISION = "verify_review_revision"
+
+
+def _blocks_unaddressed_lean(intent: GateIntent) -> bool:
+    return intent in (
+        GateIntent.PREPARE_WORKER,
+        GateIntent.VERIFY_EXACT_HEAD,
+        GateIntent.VERIFY_POST_PUSH,
+    )
 
 
 @dataclass(frozen=True)
@@ -322,13 +331,30 @@ class ReviewGate:
                     refreshed.bot_thread_ids, review_state, is_resolved
                 )
 
-    def _admit_pre_push_pending(
-        self, snap, expected_head, pre_push_verified_bot_ids, *, check_lean=False
-    ):
-        if pre_push_verified_bot_ids is not None:
+    def _snapshot_after_lean_check(self, intent, snap) -> PrLiveSnapshot:
+        """Re-read bounded comments for late lean findings before the trailing live snapshot."""
+        if _blocks_unaddressed_lean(intent):
             comments_after = self.delivery.c.forge.fetch_issue_comments(snap.pr_number)
             if unaddressed_lean_review(comments_after, snap.head_oid, snap.base_oid):
                 raise ValueError(LEAN_UNADDRESSED_MSG)
+        return self.snapshot_pr_state(
+            snap.pr_number,
+            expected_head=snap.head_oid,
+            expected_base=snap.base_oid,
+            expected_draft=snap.is_draft,
+        )
+
+    def _finalize_completed(self, intent, snap, review_state, is_resolved) -> AdmissibilityResult:
+        """Shared completed-review finalizer: lean check -> live snapshot -> thread verification."""
+        refreshed = self._snapshot_after_lean_check(intent, snap)
+        verified = verify_bot_thread_eligibility(
+            refreshed.bot_thread_ids, review_state, is_resolved
+        )
+        return AdmissibilityResult(verified)
+
+    def _admit_pre_push_pending(self, intent, snap, pre_push_verified_bot_ids) -> AdmissibilityResult:
+        if pre_push_verified_bot_ids is not None:
+            comments_after = self.delivery.c.forge.fetch_issue_comments(snap.pr_number)
             try:
                 _, review_state_after, is_resolved_after = completed_review_details(
                     self.delivery.c.forge,
@@ -344,41 +370,21 @@ class ReviewGate:
             except (ReviewEvidenceMissing, ReviewEvidencePending):
                 pass
             else:
-                comments_final = self.delivery.c.forge.fetch_issue_comments(snap.pr_number)
-                if unaddressed_lean_review(comments_final, snap.head_oid, snap.base_oid):
-                    raise ValueError(LEAN_UNADDRESSED_MSG)
-                refreshed = self.snapshot_pr_state(
-                    snap.pr_number,
-                    expected_head=snap.head_oid,
-                    expected_base=snap.base_oid,
-                    expected_draft=snap.is_draft,
+                return self._finalize_completed(
+                    intent, snap, review_state_after, is_resolved_after
                 )
-                verified = verify_bot_thread_eligibility(
-                    refreshed.bot_thread_ids, review_state_after, is_resolved_after
-                )
-                return AdmissibilityResult(verified)
-        elif check_lean:
-            comments_after = self.delivery.c.forge.fetch_issue_comments(snap.pr_number)
-            if unaddressed_lean_review(comments_after, snap.head_oid, snap.base_oid):
-                raise ValueError(LEAN_UNADDRESSED_MSG)
-        refreshed = self.snapshot_pr_state(
-            snap.pr_number,
-            expected_head=snap.head_oid,
-            expected_base=snap.base_oid,
-            expected_draft=snap.is_draft,
-        )
+        refreshed = self._snapshot_after_lean_check(intent, snap)
         if not refreshed.bot_thread_ids:
             return AdmissibilityResult(frozenset())
         if (
             pre_push_verified_bot_ids is not None
-            and snap.head_oid == expected_head
             and refreshed.bot_thread_ids <= pre_push_verified_bot_ids
         ):
             return AdmissibilityResult(refreshed.bot_thread_ids)
         raise ValueError(THREADS_BLOCKING_MSG)
 
     def _handle_missing_evidence(
-        self, intent, snap, comments, *, expected_head, pre_push_verified_bot_ids, refresh_kind
+        self, intent, snap, comments, *, pre_push_verified_bot_ids, refresh_kind
     ) -> AdmissibilityResult:
         d = self.delivery
         if intent is GateIntent.PREPARE_WORKER and snap.is_draft and snap.bot_thread_ids:
@@ -389,7 +395,9 @@ class ReviewGate:
                 expected_draft=True,
             )
             if not refreshed.bot_thread_ids:
-                return AdmissibilityResult(frozenset())
+                refreshed = self._snapshot_after_lean_check(intent, snap)
+                if not refreshed.bot_thread_ids:
+                    return AdmissibilityResult(frozenset())
             try:
                 verified = self.await_review_evidence(
                     snap.pr_number, snap.head_oid, promote=True, expected_base=snap.base_oid
@@ -434,12 +442,13 @@ class ReviewGate:
                         snap.pr_number, snap.head_oid, stale_base, refresh_kind=refresh_kind
                     )
                     return AdmissibilityResult(refreshed_ids)
+                if _blocks_unaddressed_lean(intent):
+                    refreshed = self._snapshot_after_lean_check(intent, snap)
+                    verified = verify_bot_thread_eligibility(
+                        refreshed.bot_thread_ids, stale_state, stale_resolved
+                    )
                 return AdmissibilityResult(verified)
 
-        if intent is GateIntent.PREPARE_WORKER:
-            comments_after = d.c.forge.fetch_issue_comments(snap.pr_number)
-            if unaddressed_lean_review(comments_after, snap.head_oid, snap.base_oid):
-                raise ValueError(LEAN_UNADDRESSED_MSG)
         refreshed = self.snapshot_pr_state(
             snap.pr_number,
             expected_head=snap.head_oid,
@@ -447,15 +456,16 @@ class ReviewGate:
             expected_draft=snap.is_draft,
         )
         if not refreshed.bot_thread_ids:
-            return AdmissibilityResult(frozenset())
+            refreshed = self._snapshot_after_lean_check(intent, snap)
+            if not refreshed.bot_thread_ids:
+                return AdmissibilityResult(frozenset())
         if intent is GateIntent.ADOPT_EXISTING_PR and snap.is_draft:
             return AdmissibilityResult(refreshed.bot_thread_ids)
         if (
             intent is GateIntent.VERIFY_POST_PUSH
-            and snap.head_oid == expected_head
             and refreshed.bot_thread_ids <= pre_push_verified_bot_ids
         ):
-            return self._admit_pre_push_pending(snap, expected_head, pre_push_verified_bot_ids)
+            return self._admit_pre_push_pending(intent, snap, pre_push_verified_bot_ids)
         raise ValueError(THREADS_BLOCKING_MSG)
 
     def check_admissibility(
@@ -499,32 +509,16 @@ class ReviewGate:
                 fallback = (
                     pre_push_verified_bot_ids if intent is GateIntent.VERIFY_POST_PUSH else None
                 )
-                return self._admit_pre_push_pending(
-                    snap, expected_head, fallback, check_lean=(intent is GateIntent.PREPARE_WORKER)
-                )
+                return self._admit_pre_push_pending(intent, snap, fallback)
             except ReviewEvidenceMissing:
                 return self._handle_missing_evidence(
                     intent,
                     snap,
                     comments,
-                    expected_head=expected_head,
                     pre_push_verified_bot_ids=pre_push_verified_bot_ids,
                     refresh_kind=refresh_kind,
                 )
-            if intent in (GateIntent.PREPARE_WORKER, GateIntent.VERIFY_POST_PUSH):
-                comments_after = d.c.forge.fetch_issue_comments(snap.pr_number)
-                if unaddressed_lean_review(comments_after, snap.head_oid, snap.base_oid):
-                    raise ValueError(LEAN_UNADDRESSED_MSG)
-            refreshed = self.snapshot_pr_state(
-                snap.pr_number,
-                expected_head=snap.head_oid,
-                expected_base=snap.base_oid,
-                expected_draft=snap.is_draft,
-            )
-            verified = verify_bot_thread_eligibility(
-                refreshed.bot_thread_ids, review_state, is_resolved
-            )
-            return AdmissibilityResult(verified)
+            return self._finalize_completed(intent, snap, review_state, is_resolved)
 
     def evaluate_review_state(
         self, pr, bot_threads, blocking_threads, *, kind, pending_on_missing, deadline=None

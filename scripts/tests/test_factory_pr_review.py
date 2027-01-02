@@ -20,7 +20,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 LEAN_SCRIPT = REPO_ROOT / "scripts" / "pr-lean-review"
 CHECK_SCRIPT = REPO_ROOT / "scripts" / "check-pr-comments"
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
-from factorylib.delivery import Delivery, unaddressed_lean_review  # noqa: E402
+from factorylib.delivery import Delivery  # noqa: E402
+from factorylib.pr_review import unaddressed_lean_review  # noqa: E402
 from factorylib.forge import Forge  # noqa: E402
 from factorylib.process import LIMIT  # noqa: E402
 from factorylib.quality import SECRETS  # noqa: E402

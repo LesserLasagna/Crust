@@ -73,14 +73,14 @@ class DeliveryRaceTests(unittest.TestCase):
         self.assertGreaterEqual(seen["n"], 2)
 
         _, dp = make_delivery(forge_p, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
-        res = dp.check_pr_admissibility(
+        res = dp.review_gate().check_admissibility(
             GateIntent.VERIFY_POST_PUSH,
             expected_head=HEAD_A,
             pre_push_verified_bot_ids=frozenset({"f-1"}),
         )
         self.assertEqual(res.verified_bot_ids, frozenset({"f-1"}))
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
-            dp.check_pr_admissibility(GateIntent.VERIFY_EXACT_HEAD, expected_head=HEAD_A)
+            dp.review_gate().check_admissibility(GateIntent.VERIFY_EXACT_HEAD, expected_head=HEAD_A)
 
     def rejects_human_veto_arriving_during_promoted_draft_review_verification(self):
         for veto, expected in (("human-thread", "review threads are unresolved"),
@@ -135,7 +135,7 @@ class DeliveryRaceTests(unittest.TestCase):
                 _, delivery = make_delivery(forge, threads_fn=read_t)
                 with self.assertRaisesRegex(ValueError, expected):
                     intent = GateIntent.VERIFY_POST_PUSH if mode.startswith("prepush") else GateIntent.VERIFY_EXACT_HEAD
-                    delivery.check_pr_admissibility(
+                    delivery.review_gate().check_admissibility(
                         intent,
                         expected_head=HEAD_A,
                         pre_push_verified_bot_ids=frozenset({"f-1"}) if mode.startswith("prepush") else None,
@@ -153,25 +153,25 @@ class DeliveryRaceTests(unittest.TestCase):
                     completed_review_details(forge_f, [comment], HEAD_A, 42, "main", BASE_B, require_resolved=False)
                 self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
         _, delivery = make_delivery(forge_q, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
-        res = delivery.check_pr_admissibility(
+        res = delivery.review_gate().check_admissibility(
             GateIntent.VERIFY_POST_PUSH,
             expected_head=HEAD_A,
             pre_push_verified_bot_ids=frozenset({"f-1"}),
         )
         self.assertEqual(res.verified_bot_ids, frozenset({"f-1"}))
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
-            delivery.check_pr_admissibility(GateIntent.VERIFY_EXACT_HEAD, expected_head=HEAD_A)
+            delivery.review_gate().check_admissibility(GateIntent.VERIFY_EXACT_HEAD, expected_head=HEAD_A)
 
     def adopts_ready_pr_with_verified_stale_base_bot_threads_for_main_refresh_without_authorizing_worker(self):
         forge = StubForge(comments_fn=lambda _p: [_open(800, base=OLD_BASE)], runs={800: review_run(42, base=OLD_BASE)})
         ctrl, delivery = make_delivery(forge, base=NEW_BASE, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
         _ancestry_ok(ctrl)
-        result = delivery.check_pr_admissibility(GateIntent.ADOPT_EXISTING_PR)
+        result = delivery.review_gate().check_admissibility(GateIntent.ADOPT_EXISTING_PR)
         self.assertEqual(result.verified_bot_ids, frozenset({"f-1"}))
         self.assertEqual(result.admitted_stale_base, OLD_BASE)
         self.assertFalse(hasattr(delivery, "_admitted_stale_base"))
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
-            delivery.check_pr_admissibility(GateIntent.VERIFY_EXACT_HEAD)
+            delivery.review_gate().check_admissibility(GateIntent.VERIFY_EXACT_HEAD)
 
     def rejects_draft_promotion_when_maintainer_veto_arrives_during_evidence_lookup(self):
         calls = {"n": 0}
@@ -185,7 +185,7 @@ class DeliveryRaceTests(unittest.TestCase):
         promoted = []
         delivery.forge = lambda *a: promoted.append(a)
         with self.assertRaisesRegex(ValueError, "PR has requested changes"):
-            delivery.check_pr_admissibility(GateIntent.PREPARE_WORKER)
+            delivery.review_gate().check_admissibility(GateIntent.PREPARE_WORKER)
         self.assertEqual(promoted, [])
 
     def enforces_promoted_draft_wait_deadline_transport_timeout_and_main_movement(self):
@@ -234,7 +234,7 @@ class DeliveryRaceTests(unittest.TestCase):
         forge = StubForge(comments_fn=comments_fn, runs={820: review_run(42)})
         _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
-            delivery.check_pr_admissibility(
+            delivery.review_gate().check_admissibility(
                 GateIntent.VERIFY_POST_PUSH,
                 expected_head=HEAD_A,
                 pre_push_verified_bot_ids=frozenset({"f-1"}),
@@ -252,7 +252,7 @@ class DeliveryRaceTests(unittest.TestCase):
                 _ancestry_ok(ctrl)
                 delivery.review_gate().await_review_evidence = mock.Mock(side_effect=StaleBaseDuringReviewWait(OLD_BASE, promoted=True))
                 delivery.refresh_stale_base_pr = lambda br, num, sb, **kw: (captured.append((kw.get("kind"), kw.get("checkpoint_stage"), kw.get("promote"))), frozenset())[1]
-                delivery.check_pr_admissibility(GateIntent.PREPARE_WORKER, refresh_kind=refresh_kind)
+                delivery.review_gate().check_admissibility(GateIntent.PREPARE_WORKER, refresh_kind=refresh_kind)
                 self.assertEqual(captured, [(refresh_kind, expected_stage, False)])
 
     def preserves_stale_base_retry_signal_when_main_advances_during_final_review_read(self):
@@ -301,7 +301,7 @@ class DeliveryRaceTests(unittest.TestCase):
         forge = StubForge(comments_fn=lambda _p: [], runs={})
         _, delivery = make_delivery(forge, threads_fn=read_t)
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
-            delivery.check_pr_admissibility(
+            delivery.review_gate().check_admissibility(
                 GateIntent.VERIFY_POST_PUSH,
                 expected_head=HEAD_A,
                 pre_push_verified_bot_ids=frozenset({"f-1"}),
@@ -322,7 +322,7 @@ class DeliveryRaceTests(unittest.TestCase):
         ctrl_e, delivery_e = make_delivery(forge_e, base=NEW_BASE, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
         _ancestry_ok(ctrl_e)
         with self.assertRaisesRegex(ValueError, "Actions API 500 error"):
-            delivery_e.check_pr_admissibility(GateIntent.ADOPT_EXISTING_PR)
+            delivery_e.review_gate().check_admissibility(GateIntent.ADOPT_EXISTING_PR)
 
     def preserves_draft_promotion_and_rescores_after_main_refresh_without_revision(self):
         class FakeQuality:

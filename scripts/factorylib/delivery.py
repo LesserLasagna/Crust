@@ -13,8 +13,7 @@ import uuid
 from .contract import STAGES
 from .forge import (Forge, TRUSTED_REVIEW_BOT_LOGINS, TRUSTED_REVIEW_BOT_REST_LOGINS,
                     fetch_head_check_runs, select_latest_check_run)
-from .pr_review import unaddressed_lean_review
-from .review_gate import (AdmissibilityResult, GateIntent, Pending, ReviewGate,
+from .review_gate import (GateIntent, Pending, ReviewGate,
                           ReviewRevisionNeeded, StaleBaseDuringReviewWait)
 from .quality import RevisionNeeded, SECRETS, remove_owned_containers
 from .protection import (approval_requirements, classic_protection_selection,
@@ -422,10 +421,6 @@ class Delivery:
     def review_gate(self) -> ReviewGate:
         return self._review_gate
 
-    def check_pr_admissibility(self, intent: GateIntent, **kwargs) -> AdmissibilityResult:
-        """Verify PR head admissibility under an explicit caller intent."""
-        return self.review_gate().check_admissibility(intent, **kwargs)
-
     def _refresh_promoted_draft_after_main_move(
         self, pr_number, promoted_head, stale_base, *, refresh_kind=None, promote=False,
     ):
@@ -468,8 +463,8 @@ class Delivery:
                 if original_pr_number != expected_pr_number:
                     raise ValueError("PR target, head, or draft state changed while verifying review state")
                 original_pr_number = expected_pr_number
-            pre_intent = GateIntent.PREPARE_WORKER if source == "scorers" else GateIntent.VERIFY_EXACT_HEAD
-            verified_bot_ids = self.check_pr_admissibility(
+            pre_intent = GateIntent.PREPARE_WORKER if source == "scorers" else GateIntent.VERIFY_REVIEW_REVISION
+            verified_bot_ids = self.review_gate().check_admissibility(
                 pre_intent,
                 existing=initial_prs,
                 expected_head=c.state["head"] if source in ("droid-review", "lean-review") else None,
@@ -507,8 +502,17 @@ class Delivery:
                     self.push(branch, kind="implementation")
                 else:
                     c.publish()
-                self.check_pr_admissibility(
-                    GateIntent.VERIFY_POST_PUSH if pushed else GateIntent.VERIFY_EXACT_HEAD,
+                post_intent = (
+                    GateIntent.VERIFY_POST_PUSH
+                    if pushed
+                    else (
+                        GateIntent.VERIFY_EXACT_HEAD
+                        if source == "scorers"
+                        else GateIntent.VERIFY_REVIEW_REVISION
+                    )
+                )
+                self.review_gate().check_admissibility(
+                    post_intent,
                     expected_head=c.state["head"],
                     pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
                     expected_pr_number=original_pr_number,
@@ -1183,7 +1187,7 @@ class Delivery:
                 # For a draft PR whose pushed head has no completed review yet (Droid skips drafts),
                 # allow safe adoption toward ready-for-review while still rejecting completed-review
                 # dismissed/unknown bot threads and still blocking revision workers on unverified threads.
-                admitted_stale_base = self.check_pr_admissibility(
+                admitted_stale_base = self.review_gate().check_admissibility(
                     GateIntent.ADOPT_EXISTING_PR,
                     existing=existing,
                 ).admitted_stale_base

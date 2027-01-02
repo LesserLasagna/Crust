@@ -563,7 +563,7 @@ class Controller:
             self.intake()
             from .delivery import Delivery
             from .review_gate import GateIntent
-            Delivery(self, issue).check_pr_admissibility(
+            Delivery(self, issue).review_gate().check_admissibility(
                 GateIntent.PREPARE_WORKER,
                 expected_head=self.state["head"],
                 refresh_kind="active_change",
@@ -591,7 +591,7 @@ class Controller:
                         initial_prs[0]["number"]
                         if initial_prs and initial_prs[0].get("state") == "OPEN" else None
                     )
-                    verified_bot_ids = delivery.check_pr_admissibility(
+                    verified_bot_ids = delivery.review_gate().check_admissibility(
                         GateIntent.PREPARE_WORKER,
                         existing=initial_prs,
                         refresh_kind="active_change",
@@ -606,7 +606,7 @@ class Controller:
                         if pushed:
                             self.push_checkpoint()
                         self.publish()
-                        delivery.check_pr_admissibility(
+                        delivery.review_gate().check_admissibility(
                             GateIntent.VERIFY_POST_PUSH if pushed else GateIntent.VERIFY_EXACT_HEAD,
                             expected_head=self.state["head"],
                             pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
@@ -706,7 +706,7 @@ class Controller:
                     if initial_prs and initial_prs[0].get("state") == "OPEN" else None
                 )
                 from .review_gate import GateIntent
-                verified_bot_ids = delivery.check_pr_admissibility(
+                verified_bot_ids = delivery.review_gate().check_admissibility(
                     GateIntent.PREPARE_WORKER,
                     existing=initial_prs,
                     refresh_kind="partial_handoff",
@@ -725,7 +725,7 @@ class Controller:
                 try:
                     self.push_checkpoint()
                     self.publish(checkpoint_stage="score")
-                    delivery.check_pr_admissibility(
+                    delivery.review_gate().check_admissibility(
                         GateIntent.VERIFY_POST_PUSH if pushed else GateIntent.VERIFY_EXACT_HEAD,
                         expected_head=self.state["head"],
                         pre_push_verified_bot_ids=verified_bot_ids if pushed else None,

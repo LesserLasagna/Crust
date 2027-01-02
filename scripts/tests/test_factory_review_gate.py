@@ -60,13 +60,13 @@ class ReviewGateTests(unittest.TestCase):
             runs={901: review_run(42, status="queued", conclusion=None)},
         )
         _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
-        res = delivery.check_pr_admissibility(
+        res = delivery.review_gate().check_admissibility(
             GateIntent.VERIFY_POST_PUSH,
             expected_head=HEAD_A,
             pre_push_verified_bot_ids=frozenset({"f-1"}),
         )
         self.assertEqual(res.verified_bot_ids, frozenset({"f-1"}))
-        self.assertEqual(reads["c"], 2)
+        self.assertEqual(reads["c"], 3)
 
         # An unverified new bot thread appearing during pending review MUST still fail closed.
         thread_calls = {"n": 0}
@@ -81,7 +81,7 @@ class ReviewGateTests(unittest.TestCase):
         reads["c"] = 0
         _, d_new = make_delivery(forge, threads_fn=expanding_threads)
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
-            d_new.check_pr_admissibility(
+            d_new.review_gate().check_admissibility(
                 GateIntent.VERIFY_POST_PUSH,
                 expected_head=HEAD_A,
                 pre_push_verified_bot_ids=frozenset({"f-1"}),
@@ -90,15 +90,15 @@ class ReviewGateTests(unittest.TestCase):
     def validates_intent_and_argument_combinations(self):
         _, delivery = make_delivery(StubForge(), threads_fn=lambda _n: _threads())
         with self.assertRaisesRegex(ValueError, "unsupported gate intent"):
-            delivery.check_pr_admissibility("invalid")
+            delivery.review_gate().check_admissibility("invalid")
         with self.assertRaisesRegex(ValueError, "expected checkpoint head"):
-            delivery.check_pr_admissibility(
+            delivery.review_gate().check_admissibility(
                 GateIntent.VERIFY_POST_PUSH, pre_push_verified_bot_ids=frozenset()
             )
         with self.assertRaisesRegex(ValueError, "requires pre_push_verified_bot_ids"):
-            delivery.check_pr_admissibility(GateIntent.VERIFY_POST_PUSH, expected_head=HEAD_A)
+            delivery.review_gate().check_admissibility(GateIntent.VERIFY_POST_PUSH, expected_head=HEAD_A)
         with self.assertRaisesRegex(ValueError, "only valid with GateIntent.VERIFY_POST_PUSH"):
-            delivery.check_pr_admissibility(
+            delivery.review_gate().check_admissibility(
                 GateIntent.VERIFY_EXACT_HEAD,
                 expected_head=HEAD_A,
                 pre_push_verified_bot_ids=frozenset(),
@@ -136,7 +136,7 @@ class ReviewGateTests(unittest.TestCase):
         )
         _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
         with self.assertRaisesRegex(ValueError, "unaddressed Claude lean-review findings"):
-            delivery.check_pr_admissibility(
+            delivery.review_gate().check_admissibility(
                 GateIntent.VERIFY_POST_PUSH,
                 expected_head=HEAD_A,
                 pre_push_verified_bot_ids=frozenset({"f-1"}),
@@ -179,7 +179,7 @@ class ReviewGateTests(unittest.TestCase):
         )
         _, d_veto = make_delivery(forge_veto, threads_fn=threads_after_veto)
         with self.assertRaisesRegex(ValueError, "PR has requested changes"):
-            d_veto.check_pr_admissibility(
+            d_veto.review_gate().check_admissibility(
                 GateIntent.VERIFY_POST_PUSH,
                 expected_head=HEAD_A,
                 pre_push_verified_bot_ids=frozenset({"f-1"}),
@@ -213,7 +213,7 @@ class ReviewGateTests(unittest.TestCase):
         forge = StubForge(comments_fn=comments_fn, runs={903: run_fn})
         _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
-            delivery.check_pr_admissibility(
+            delivery.review_gate().check_admissibility(
                 GateIntent.VERIFY_POST_PUSH,
                 expected_head=HEAD_A,
                 pre_push_verified_bot_ids=frozenset({"f-1"}),
@@ -231,11 +231,59 @@ class ReviewGateTests(unittest.TestCase):
         forge = StubForge(comments_fn=comments_fn, runs={904: review_run(42)})
         _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads())
         with self.assertRaisesRegex(ValueError, "unaddressed Claude lean-review findings"):
-            delivery.check_pr_admissibility(
+            delivery.review_gate().check_admissibility(
                 GateIntent.PREPARE_WORKER,
                 expected_head=HEAD_A,
                 refresh_kind="active_change",
             )
+
+    def blocks_late_lean_finding_after_second_pending_lookup_and_exact_head(self):
+        reads = {"c": 0}
+        pending = active_comment(905)
+        lean = _lean_findings_comment()
+
+        def comments_fn(_p):
+            reads["c"] += 1
+            # Read 1 (initial) and Read 2 (retry) see only pending Droid marker;
+            # Read 3 (post-Actions lean check) sees a late lean-review finding.
+            return [pending] if reads["c"] <= 2 else [pending, lean]
+
+        forge = StubForge(
+            comments_fn=comments_fn,
+            runs={905: review_run(42, status="queued", conclusion=None)},
+        )
+        _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
+        with self.assertRaisesRegex(ValueError, "unaddressed Claude lean-review findings"):
+            delivery.review_gate().check_admissibility(
+                GateIntent.VERIFY_POST_PUSH,
+                expected_head=HEAD_A,
+                pre_push_verified_bot_ids=frozenset({"f-1"}),
+            )
+
+        # Ordinary same-head VERIFY_EXACT_HEAD must also reject late lean findings.
+        reads["c"] = 0
+        summary = summary_comment(906, [], head=HEAD_A, base=BASE_B)
+
+        def exact_comments(_p):
+            reads["c"] += 1
+            return [summary] if reads["c"] == 1 else [summary, lean]
+
+        forge_exact = StubForge(comments_fn=exact_comments, runs={906: review_run(42)})
+        _, d_exact = make_delivery(forge_exact, threads_fn=lambda _n: _threads())
+        with self.assertRaisesRegex(ValueError, "unaddressed Claude lean-review findings"):
+            d_exact.review_gate().check_admissibility(
+                GateIntent.VERIFY_EXACT_HEAD,
+                expected_head=HEAD_A,
+            )
+
+        # Dedicated VERIFY_REVIEW_REVISION flow stays unblocked even with lean findings.
+        _, d_rev = make_delivery(forge_exact, threads_fn=lambda _n: _threads())
+        reads["c"] = 0
+        res = d_rev.review_gate().check_admissibility(
+            GateIntent.VERIFY_REVIEW_REVISION,
+            expected_head=HEAD_A,
+        )
+        self.assertEqual(res.verified_bot_ids, frozenset())
 
     def readiness_scan_skips_truncated_comments_and_reports_stale_workflow(self):
         class FakeReadinessForge:
@@ -309,6 +357,7 @@ def load_tests(_loader, _tests, _pattern):
             "blocks_post_push_pending_admission_when_lean_review_finding_arrives",
             "rejects_post_push_fallback_when_droid_completes_with_dismissed_finding",
             "blocks_completed_prepare_worker_when_late_lean_review_arrives",
+            "blocks_late_lean_finding_after_second_pending_lookup_and_exact_head",
             "readiness_scan_skips_truncated_comments_and_reports_stale_workflow",
         )
     )

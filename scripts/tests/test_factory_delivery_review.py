@@ -59,7 +59,7 @@ class DeliveryReviewLoopTests(unittest.TestCase):
                           runs={779: review_run(42, conclusion="failure")})
         _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads())
         with self.assertRaisesRegex(ValueError, "failed verification"):
-            delivery.check_pr_admissibility(GateIntent.VERIFY_EXACT_HEAD, expected_head=HEAD_A)
+            delivery.review_gate().check_admissibility(GateIntent.VERIFY_EXACT_HEAD, expected_head=HEAD_A)
 
     def skips_droid_review_revision_without_charging_budget_when_findings_cleared_on_same_head(self):
         forge = StubForge(comments_fn=lambda _p: [_clean(830)], runs={830: review_run(42)})
