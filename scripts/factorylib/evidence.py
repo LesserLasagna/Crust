@@ -10,6 +10,7 @@ from .contract import fields, STAGES, unique_object
 
 IDENTITY = {"version", "repository", "issue", "slug", "head", "stage"}
 RESULT_BYTES = 65536
+SHA_RE = re.compile(r"[a-f0-9]{40}")
 
 
 def load_result(path):
@@ -40,7 +41,7 @@ def text(value, name, limit=200):
 
 
 def sha(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{40}", value):
+    if not isinstance(value, str) or not SHA_RE.fullmatch(value):
         reject("invalid commit SHA")
 
 
@@ -92,11 +93,16 @@ def validate_result(kind, value, expected, require_approve=False):
 
 def validate_checkpoint(value, expected):
     # Checkpoints published before transition/verified records existed omit the optional fields.
-    optional = set(value) & {"reason", "transition", "verified"} if isinstance(value, dict) else set()
+    optional = set(value) & {"reason", "transition", "verified", "revision_findings"} if isinstance(value, dict) else set()
     fields(value, IDENTITY | optional | {"actor", "work_item", "base", "branch", "delivery_pr",
                                          "metadata_pr", "attempts", "evidence", "blocker", "revision"})
     if value.get("reason") is not None:
         text(value["reason"], "reason", 2048)
+    rf = value.get("revision_findings")
+    if rf is not None:
+        fields(rf, {"head", "items"})
+        sha(rf["head"])
+        strings(rf["items"], "revision_findings")
     transition = value.get("transition")
     if transition is not None:
         fields(transition, {"from", "to", "head", "reason"})

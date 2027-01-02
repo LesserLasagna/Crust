@@ -11,7 +11,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import factorylib.delivery as delivery_mod  # noqa: E402
+import factorylib.review_gate as review_gate_mod  # noqa: E402
 from factorylib.delivery import ReviewRevisionNeeded  # noqa: E402
+from factorylib.review_gate import GateIntent  # noqa: E402
 from factorylib.process import BudgetExhausted, Cancelled  # noqa: E402
 from factory_delivery_helpers import (  # noqa: E402
     BASE_B, HEAD_A, StubForge, droid_jobs, make_delivery, pr_view, review_run, summary_comment,
@@ -48,7 +50,7 @@ class DeliveryReviewLoopTests(unittest.TestCase):
         for exc_cls in (Cancelled, BudgetExhausted):
             with self.subTest(exc=exc_cls.__name__):
                 _, delivery = make_delivery(StubForge(), threads_fn=lambda _n: ({}, {}, [], []))
-                with mock.patch.object(delivery_mod, "completed_review_details", side_effect=exc_cls("stop")):
+                with mock.patch.object(review_gate_mod, "completed_review_details", side_effect=exc_cls("stop")):
                     with self.assertRaises(exc_cls):
                         delivery.open_review_revision(pr_view())
 
@@ -57,7 +59,7 @@ class DeliveryReviewLoopTests(unittest.TestCase):
                           runs={779: review_run(42, conclusion="failure")})
         _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads())
         with self.assertRaisesRegex(ValueError, "failed verification"):
-            delivery.ensure_no_blocking_pr_review_state(expected_head=HEAD_A)
+            delivery.review_gate().check_admissibility(GateIntent.VERIFY_EXACT_HEAD, expected_head=HEAD_A)
 
     def skips_droid_review_revision_without_charging_budget_when_findings_cleared_on_same_head(self):
         forge = StubForge(comments_fn=lambda _p: [_clean(830)], runs={830: review_run(42)})
@@ -236,7 +238,7 @@ class DeliveryReviewLoopTests(unittest.TestCase):
         self.assertEqual(ctrl_a.workers, [])
 
         # Joint feedback budget preserves complete short items from both sources (Droid #11)
-        merged = delivery_mod._merge_review_findings([f"L{i}:" + "x" * 350 for i in range(12)], [f"D{i}:fix" for i in range(3)])
+        merged = review_gate_mod.merge_review_findings([f"L{i}:" + "x" * 350 for i in range(12)], [f"D{i}:fix" for i in range(3)])
         self.assertTrue(any(item.startswith("D0:fix") for item in merged))
         from factorylib.controller import Controller
         ctrl_fb = Controller.__new__(Controller)
@@ -313,9 +315,9 @@ class DeliveryReviewLoopTests(unittest.TestCase):
             delivery_v.open_review_revision(pr_view())
         self.assertEqual(ctrl_v.workers, [])
 
-        # Comment drift between authenticated snapshot and confirm read defers revision (Droid 2879af4 #3 / 8d56141 #2)
+        # Review-evidence drift between authenticated snapshot and confirm read defers revision (Droid 2879af4 #3 / 8d56141 #2 / #5)
         drift_calls = {"comments": 0}
-        extra_note = {"author_association": "OWNER", "body": "Note", "user": {"login": "LesserLasagna"}, "html_url": "https://example.test/n"}
+        extra_note = {"author_association": "OWNER", "body": f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_B} status=findings -->\n- Extra\nVerdict: FINDINGS", "user": {"login": "LesserLasagna"}, "html_url": "https://example.test/n"}
 
         def comments_drift(_p):
             drift_calls["comments"] += 1

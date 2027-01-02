@@ -10,10 +10,11 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import factorylib.delivery as delivery_mod  # noqa: E402
+import factorylib.review_gate as review_gate_mod  # noqa: E402
 from factorylib.delivery import (  # noqa: E402
     Pending, ReviewRevisionNeeded, RevisionNeeded, StaleBaseDuringReviewWait,
 )
+from factorylib.review_gate import GateIntent  # noqa: E402
 from factorylib.forge import (  # noqa: E402
     ReviewEvidenceMissing, ReviewEvidencePending, completed_review_details,
 )
@@ -48,7 +49,7 @@ def _ancestry_ok(ctrl, *, head_has_main=False):
 
 
 class DeliveryRaceTests(unittest.TestCase):
-    def waits_through_in_progress_review_run_on_promoted_draft_and_rejects_prepush_fallback(self):
+    def waits_through_in_progress_review_run_on_promoted_draft_and_admits_postpush_pending(self):
         statuses = iter(["in_progress", "in_progress", "completed"])
         seen = {"n": 0}
 
@@ -65,15 +66,17 @@ class DeliveryRaceTests(unittest.TestCase):
         forge_w = StubForge(comments_fn=lambda _p: [_open(777)], runs={777: run_fn})
         ctrl, delivery = make_delivery(forge_w, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
         delivery.forge = lambda *a: ready.append(a)
-        with mock.patch.object(delivery_mod.time, "sleep", lambda _s: None):
-            verified = delivery._await_review_evidence(42, HEAD_A, promote=True, expected_base=BASE_B)
+        with mock.patch.object(review_gate_mod.time, "sleep", lambda _s: None):
+            verified = delivery.review_gate().await_review_evidence(42, HEAD_A, promote=True, expected_base=BASE_B)
         self.assertEqual(ready, [("pr", "ready", "42")])
         self.assertEqual(verified, frozenset({"f-1"}))
         self.assertGreaterEqual(seen["n"], 2)
 
         _, dp = make_delivery(forge_p, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
+        res = dp.review_gate().check_admissibility(GateIntent.VERIFY_POST_PUSH, expected_head=HEAD_A, pre_push_verified_bot_ids=frozenset({"f-1"}))
+        self.assertEqual(res.verified_bot_ids, frozenset({"f-1"}))
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
-            dp.ensure_no_blocking_pr_review_state(expected_head=HEAD_A, pre_push_verified_bot_ids=frozenset({"f-1"}))
+            dp.review_gate().check_admissibility(GateIntent.VERIFY_EXACT_HEAD, expected_head=HEAD_A)
 
     def rejects_human_veto_arriving_during_promoted_draft_review_verification(self):
         for veto, expected in (("human-thread", "review threads are unresolved"),
@@ -91,22 +94,23 @@ class DeliveryRaceTests(unittest.TestCase):
                 _, delivery = make_delivery(forge, threads_fn=read_t)
                 delivery.forge = lambda *_a: None
                 with self.assertRaisesRegex(ValueError, expected):
-                    delivery._await_review_evidence(42, HEAD_A, promote=True, expected_base=BASE_B)
+                    delivery.review_gate().await_review_evidence(42, HEAD_A, promote=True, expected_base=BASE_B)
 
     def rejects_promoted_draft_review_evidence_completed_after_wait_deadline(self):
         forge = StubForge(comments_fn=lambda _p: [_open(780)], runs={780: review_run(42)})
         _, delivery = make_delivery(forge, wait_seconds=10, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
         delivery.forge = lambda *_a: None
         ticks = iter([100.0, 100.0, 100.0, 100.0, 111.0, 111.0])
-        with mock.patch.object(delivery_mod.time, "monotonic", side_effect=lambda: next(ticks, 111.0)):
+        with mock.patch.object(review_gate_mod.time, "monotonic", side_effect=lambda: next(ticks, 111.0)):
             with self.assertRaisesRegex(ValueError, "completed after wait deadline"):
-                delivery._await_review_evidence(42, HEAD_A, promote=True, expected_base=BASE_B)
+                delivery.review_gate().await_review_evidence(42, HEAD_A, promote=True, expected_base=BASE_B)
 
     def rejects_maintainer_veto_arriving_during_completed_review_evidence_lookup(self):
         for mode, veto, expected in (
             ("direct", "human-thread", "review threads are unresolved"),
             ("direct", "changes-requested", "PR has requested changes"),
             ("prepush-fallback", "human-thread", "review threads are unresolved"),
+            ("prepush-pending", "changes-requested", "PR has requested changes"),
         ):
             with self.subTest(mode=mode, veto=veto):
                 calls = {"n": 0}
@@ -117,15 +121,19 @@ class DeliveryRaceTests(unittest.TestCase):
                         return _threads(blocking=[{"id": "PRRT_h"}]) if veto == "human-thread" else _threads([{"finding_id": "f-1"}], decision="CHANGES_REQUESTED")
                     return _threads([{"finding_id": "f-1"}])
 
-                comments = (lambda _p: []) if mode == "prepush-fallback" else (lambda _p: [_open(781)])
-                forge = StubForge(comments_fn=comments, runs={781: review_run(42)})
+                if mode == "prepush-pending":
+                    comments = lambda _p: [active_comment(782)]
+                    runs = {782: review_run(42, status="queued", conclusion=None)}
+                else:
+                    comments = (lambda _p: []) if mode == "prepush-fallback" else (lambda _p: [_open(781)])
+                    runs = {781: review_run(42)}
+                forge = StubForge(comments_fn=comments, runs=runs)
                 _, delivery = make_delivery(forge, threads_fn=read_t)
                 with self.assertRaisesRegex(ValueError, expected):
-                    delivery.ensure_no_blocking_pr_review_state(
-                        expected_head=HEAD_A,
-                        pre_push_verified_bot_ids=frozenset({"f-1"}) if mode == "prepush-fallback" else None)
+                    intent = GateIntent.VERIFY_POST_PUSH if mode.startswith("prepush") else GateIntent.VERIFY_EXACT_HEAD
+                    delivery.review_gate().check_admissibility(intent, expected_head=HEAD_A, pre_push_verified_bot_ids=frozenset({"f-1"}) if mode.startswith("prepush") else None)
 
-    def classifies_active_droid_review_marker_as_pending_and_blocks_prepush_fallback(self):
+    def classifies_active_droid_review_marker_as_pending_and_admits_postpush_verified_threads(self):
         comment = active_comment(790)
         forge_q = StubForge(comments_fn=lambda _p: [comment], runs={790: review_run(42, status="queued", conclusion=None)})
         with self.assertRaises(ReviewEvidencePending):
@@ -137,17 +145,21 @@ class DeliveryRaceTests(unittest.TestCase):
                     completed_review_details(forge_f, [comment], HEAD_A, 42, "main", BASE_B, require_resolved=False)
                 self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
         _, delivery = make_delivery(forge_q, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
+        res = delivery.review_gate().check_admissibility(GateIntent.VERIFY_POST_PUSH, expected_head=HEAD_A, pre_push_verified_bot_ids=frozenset({"f-1"}))
+        self.assertEqual(res.verified_bot_ids, frozenset({"f-1"}))
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
-            delivery.ensure_no_blocking_pr_review_state(expected_head=HEAD_A, pre_push_verified_bot_ids=frozenset({"f-1"}))
+            delivery.review_gate().check_admissibility(GateIntent.VERIFY_EXACT_HEAD, expected_head=HEAD_A)
 
     def adopts_ready_pr_with_verified_stale_base_bot_threads_for_main_refresh_without_authorizing_worker(self):
         forge = StubForge(comments_fn=lambda _p: [_open(800, base=OLD_BASE)], runs={800: review_run(42, base=OLD_BASE)})
         ctrl, delivery = make_delivery(forge, base=NEW_BASE, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
         _ancestry_ok(ctrl)
-        self.assertEqual(delivery.ensure_no_blocking_pr_review_state(allow_stale_base_bot_threads=True), frozenset({"f-1"}))
-        self.assertEqual(delivery._admitted_stale_base, OLD_BASE)
+        result = delivery.review_gate().check_admissibility(GateIntent.ADOPT_EXISTING_PR)
+        self.assertEqual(result.verified_bot_ids, frozenset({"f-1"}))
+        self.assertEqual(result.admitted_stale_base, OLD_BASE)
+        self.assertFalse(hasattr(delivery, "_admitted_stale_base"))
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
-            delivery.ensure_no_blocking_pr_review_state()
+            delivery.review_gate().check_admissibility(GateIntent.VERIFY_EXACT_HEAD)
 
     def rejects_draft_promotion_when_maintainer_veto_arrives_during_evidence_lookup(self):
         calls = {"n": 0}
@@ -161,7 +173,7 @@ class DeliveryRaceTests(unittest.TestCase):
         promoted = []
         delivery.forge = lambda *a: promoted.append(a)
         with self.assertRaisesRegex(ValueError, "PR has requested changes"):
-            delivery.ensure_no_blocking_pr_review_state(promote_pending_draft=True)
+            delivery.review_gate().check_admissibility(GateIntent.PREPARE_WORKER)
         self.assertEqual(promoted, [])
 
     def enforces_promoted_draft_wait_deadline_transport_timeout_and_main_movement(self):
@@ -179,14 +191,14 @@ class DeliveryRaceTests(unittest.TestCase):
 
         ctrl.git = git_spy
         ticks = iter([100.0, 100.0, 100.0, 106.0])
-        with mock.patch.object(delivery_mod.time, "monotonic", side_effect=lambda: next(ticks, 106.0)):
+        with mock.patch.object(review_gate_mod.time, "monotonic", side_effect=lambda: next(ticks, 106.0)):
             with self.assertRaisesRegex(ValueError, "external wait budget exhausted"):
-                delivery._await_review_evidence(42, HEAD_A, promote=True, expected_base=BASE_B)
+                delivery.review_gate().await_review_evidence(42, HEAD_A, promote=True, expected_base=BASE_B)
         self.assertTrue(any(t is not None and t <= 30 for t in seen_timeouts))
 
         ctrl.git = lambda *a, **kw: f"{NEW_BASE}\trefs/heads/main" if a[:2] == ("ls-remote", "origin") else orig_git(*a)
         with self.assertRaises(StaleBaseDuringReviewWait) as moved:
-            delivery._await_review_evidence(42, HEAD_A, promote=True, expected_base=BASE_B)
+            delivery.review_gate().await_review_evidence(42, HEAD_A, promote=True, expected_base=BASE_B)
         self.assertFalse(moved.exception.promoted)
 
     def refreshes_stale_base_pr_with_bot_findings_before_scorer_revision_and_delivers(self):
@@ -210,9 +222,8 @@ class DeliveryRaceTests(unittest.TestCase):
         forge = StubForge(comments_fn=comments_fn, runs={820: review_run(42)})
         _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
-            delivery.ensure_no_blocking_pr_review_state(
-                expected_head=HEAD_A, pre_push_verified_bot_ids=frozenset({"f-1"}))
-        self.assertEqual(reads["c"], 2)
+            delivery.review_gate().check_admissibility(GateIntent.VERIFY_POST_PUSH, expected_head=HEAD_A, pre_push_verified_bot_ids=frozenset({"f-1"}))
+        self.assertEqual(reads["c"], 3)
 
     def recovers_promoted_draft_after_main_movement_in_scorer_and_partial_handoff(self):
         for refresh_kind, expected_stage in (("active_change", None), ("partial_handoff", "score")):
@@ -223,9 +234,9 @@ class DeliveryRaceTests(unittest.TestCase):
                     forge, view_fn=lambda n: pr_view(n, is_draft=True),
                     threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
                 _ancestry_ok(ctrl)
-                delivery._await_review_evidence = mock.Mock(side_effect=StaleBaseDuringReviewWait(OLD_BASE, promoted=True))
+                delivery.review_gate().await_review_evidence = mock.Mock(side_effect=StaleBaseDuringReviewWait(OLD_BASE, promoted=True))
                 delivery.refresh_stale_base_pr = lambda br, num, sb, **kw: (captured.append((kw.get("kind"), kw.get("checkpoint_stage"), kw.get("promote"))), frozenset())[1]
-                delivery.ensure_no_blocking_pr_review_state(promote_pending_draft=True, refresh_kind=refresh_kind)
+                delivery.review_gate().check_admissibility(GateIntent.PREPARE_WORKER, refresh_kind=refresh_kind)
                 self.assertEqual(captured, [(refresh_kind, expected_stage, False)])
 
     def preserves_stale_base_retry_signal_when_main_advances_during_final_review_read(self):
@@ -239,7 +250,7 @@ class DeliveryRaceTests(unittest.TestCase):
         _, delivery = make_delivery(forge, base=OLD_BASE, view_fn=view_fn, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
         delivery.forge = lambda *_a: None
         with self.assertRaises(StaleBaseDuringReviewWait) as exc:
-            delivery._await_review_evidence(42, HEAD_A, promote=True, expected_base=OLD_BASE)
+            delivery.review_gate().await_review_evidence(42, HEAD_A, promote=True, expected_base=OLD_BASE)
         self.assertEqual(exc.exception.stale_base, OLD_BASE)
 
     def propagates_terminal_review_verification_and_actions_errors_through_revision_and_wait(self):
@@ -260,9 +271,9 @@ class DeliveryRaceTests(unittest.TestCase):
             delivery.evaluate_review_state(pr_view(), [{"finding_id": "f-1"}], [], kind="implementation", pending_on_missing=True)
         self.assertNotIsInstance(ctx.exception, Pending)
         with self.assertRaises(TypeError):
-            delivery._await_review_evidence(42, HEAD_A, promote=False)
+            delivery.review_gate().await_review_evidence(42, HEAD_A, promote=False)
         with self.assertRaisesRegex(ValueError, "pinned expected base SHA"):
-            delivery._await_review_evidence(42, HEAD_A, promote=False, expected_base="not-a-sha")
+            delivery.review_gate().await_review_evidence(42, HEAD_A, promote=False, expected_base="not-a-sha")
 
     def enforces_final_prepush_fallback_veto_and_propagates_stale_base_errors(self):
         reads = {"c": 0}
@@ -274,7 +285,7 @@ class DeliveryRaceTests(unittest.TestCase):
         forge = StubForge(comments_fn=lambda _p: [], runs={})
         _, delivery = make_delivery(forge, threads_fn=read_t)
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
-            delivery.ensure_no_blocking_pr_review_state(expected_head=HEAD_A, pre_push_verified_bot_ids=frozenset({"f-1"}))
+            delivery.review_gate().check_admissibility(GateIntent.VERIFY_POST_PUSH, expected_head=HEAD_A, pre_push_verified_bot_ids=frozenset({"f-1"}))
 
         run_calls = {"n": 0}
         forge_e = StubForge(comments_fn=lambda _p: [_open(850, base=OLD_BASE)], runs={850: review_run(42, base=OLD_BASE)})
@@ -291,7 +302,7 @@ class DeliveryRaceTests(unittest.TestCase):
         ctrl_e, delivery_e = make_delivery(forge_e, base=NEW_BASE, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
         _ancestry_ok(ctrl_e)
         with self.assertRaisesRegex(ValueError, "Actions API 500 error"):
-            delivery_e.ensure_no_blocking_pr_review_state(allow_stale_base_bot_threads=True)
+            delivery_e.review_gate().check_admissibility(GateIntent.ADOPT_EXISTING_PR)
 
     def preserves_draft_promotion_and_rescores_after_main_refresh_without_revision(self):
         class FakeQuality:
@@ -328,7 +339,7 @@ class DeliveryRaceTests(unittest.TestCase):
         delivery._apply_main_refresh = lambda stale_base=None, kind=None, *, checkpoint_stage=None: (
             events.append(f"refresh:{stale_base}"), ctrl.state.__setitem__("head", HEAD_2), pr_state.__setitem__("base", NEW_BASE), NEW_BASE)[3]
         delivery.push = lambda _b, kind=None, *, checkpoint_stage=None: None
-        real_await = delivery._await_review_evidence
+        real_await = delivery.review_gate().await_review_evidence
 
         def spy_await(pr_num, expected_head, *, promote, expected_base):
             events.append(f"await:promote={promote}:head={expected_head}:base={expected_base}")
@@ -338,7 +349,7 @@ class DeliveryRaceTests(unittest.TestCase):
                 pr_state["isDraft"] = False
             return frozenset({"f-1"})
 
-        delivery._await_review_evidence = spy_await
+        delivery.review_gate().await_review_evidence = spy_await
         self.assertTrue(delivery.quality(branch=ctrl.state["branch"], kind="implementation"))
         self.assertEqual(ctrl.workers, [])
         self.assertEqual(ctrl.state["attempts"]["revision"], 0)
@@ -369,7 +380,7 @@ class DeliveryRaceTests(unittest.TestCase):
         delivery._verify_refresh_invariants = lambda kind, _cd, _hc: verified_invariants.append(kind)
         pushes = []
         delivery.push = lambda br, kind=None, *, checkpoint_stage=None: pushes.append((br, kind))
-        delivery._await_review_evidence = mock.Mock(return_value=frozenset())
+        delivery.review_gate().await_review_evidence = mock.Mock(return_value=frozenset())
 
         # Without pending_refresh_head, the shortcut must NOT skip _apply_main_refresh.
         delivery._apply_main_refresh = mock.Mock(return_value=NEW_BASE)
@@ -389,11 +400,11 @@ class DeliveryRaceTests(unittest.TestCase):
 
 def load_tests(_loader, _tests, _pattern):
     return unittest.TestSuite(DeliveryRaceTests(name) for name in (
-        "waits_through_in_progress_review_run_on_promoted_draft_and_rejects_prepush_fallback",
+        "waits_through_in_progress_review_run_on_promoted_draft_and_admits_postpush_pending",
         "rejects_human_veto_arriving_during_promoted_draft_review_verification",
         "rejects_promoted_draft_review_evidence_completed_after_wait_deadline",
         "rejects_maintainer_veto_arriving_during_completed_review_evidence_lookup",
-        "classifies_active_droid_review_marker_as_pending_and_blocks_prepush_fallback",
+        "classifies_active_droid_review_marker_as_pending_and_admits_postpush_verified_threads",
         "adopts_ready_pr_with_verified_stale_base_bot_threads_for_main_refresh_without_authorizing_worker",
         "rejects_draft_promotion_when_maintainer_veto_arrives_during_evidence_lookup",
         "enforces_promoted_draft_wait_deadline_transport_timeout_and_main_movement",
