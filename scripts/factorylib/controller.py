@@ -639,11 +639,16 @@ class Controller:
                     except Exception:
                         self.state["revision_findings"] = None
                         self._restore_revision_attempt(previous_attempts, previous_reason)
-                        self.advance(
-                            "score",
-                            previous_reason or "Review objection arrived before revision worker launch",
-                            push=False,
-                        )
+                        try:
+                            self.advance(
+                                "score",
+                                previous_reason or "Review objection arrived before revision worker launch",
+                                push=False,
+                            )
+                        except (Cancelled, BudgetExhausted):
+                            raise
+                        except Exception:
+                            pass
                         raise
                     feedback = self.revision_feedback(revision.findings)
                     self.adopt(self.worker(issue, "implement", feedback=feedback))

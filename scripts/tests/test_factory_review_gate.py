@@ -37,6 +37,9 @@ def _summary(rid, state="open", base=BASE_B, finding=None, line="Security review
     item = {"id": "f-1", "sev": "P2", "state": state, **({"finding": finding} if finding else {})}
     return summary_comment(rid, [item], head=HEAD_A, base=base, security_line=line)
 
+def _sc(rid, base=BASE_B): return summary_comment(rid, [], head=HEAD_A, base=base)
+def _r42(**k): return review_run(42, **k)
+
 
 def _lean():
     return {"body": f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_B} status=findings -->\n- fix\n", "author_association": "OWNER", "user": {"login": "LesserLasagna"}, "html_url": "https://example.test/c1"}
@@ -121,50 +124,49 @@ class ReviewGateTests(unittest.TestCase):
             _admit_pp(d)
 
     def blocks_completed_prepare_worker_when_late_lean_review_arrives(self):
-        s = summary_comment(904, [], head=HEAD_A, base=BASE_B)
-        _, d = _mk(_seq([[s], [s, _lean()]])[0], 904, review_run(42), _t_ok)
-        with self._err(LEAN_MSG):
-            g_chk(d, GateIntent.PREPARE_WORKER, expected_head=HEAD_A, refresh_kind="active_change")
-        op, dm = _summary(904, "open"), _summary(904, "dismissed")
-        _, d2 = _mk(_seq([[op], [dm]])[0], 904, review_run(42))
-        with self._err(DRIFT_MSG):
-            g_chk(d2, GateIntent.PREPARE_WORKER, expected_head=HEAD_A, refresh_kind="active_change")
+        s = _sc(904)
+        _, d = _mk(_seq([[s], [s, _lean()]])[0], 904, _r42(), _t_ok)
+        with self._err(LEAN_MSG): g_chk(d, GateIntent.PREPARE_WORKER, expected_head=HEAD_A, refresh_kind="active_change")
+        _, d2 = _mk(_seq([[_summary(904)], [_summary(904, "dismissed")]])[0], 904, _r42())
+        with self._err(DRIFT_MSG): g_chk(d2, GateIntent.PREPARE_WORKER, expected_head=HEAD_A, refresh_kind="active_change")
 
     def blocks_late_lean_finding_after_second_pending_lookup_and_exact_head(self):
         p, lean = active_comment(905), _lean()
         _, d = _mk(_seq([[p], [p], [p, lean]])[0], 905)
-        with self._err(LEAN_MSG):
-            _admit_pp(d)
-        s = summary_comment(906, [], head=HEAD_A, base=BASE_B)
-        _, dex = _mk(_seq([[s], [s, lean]])[0], 906, review_run(42), _t_ok)
-        with self._err(LEAN_MSG):
-            g_chk(dex, GateIntent.VERIFY_EXACT_HEAD, expected_head=HEAD_A)
-        _, drev = _mk(_seq([[s], [s, lean]])[0], 906, review_run(42), _t_ok)
+        with self._err(LEAN_MSG): _admit_pp(d)
+        s = _sc(906)
+        _, dex = _mk(_seq([[s], [s, lean]])[0], 906, _r42(), _t_ok)
+        with self._err(LEAN_MSG): g_chk(dex, GateIntent.VERIFY_EXACT_HEAD, expected_head=HEAD_A)
+        _, drev = _mk(_seq([[s], [s, lean]])[0], 906, _r42(), _t_ok)
         self.assertEqual(g_chk(drev, GateIntent.VERIFY_REVIEW_REVISION, expected_head=HEAD_A).verified_bot_ids, frozenset())
 
     def blocks_stale_base_thread_appearing_after_lean_check_on_prepare_worker(self):
-        stale, tc = _summary(907, "open", base=OLD_BASE), {"n": 0}
+        stale, tc = _summary(907, base=OLD_BASE), {"n": 0}
         def tfn(_n): tc["n"] += 1; return _threads() if tc["n"] == 2 else _threads(BOT_F1)
-        ctrl, d = _mk(lambda _p: [stale], 907, review_run(42, base=OLD_BASE), tfn)
+        ctrl, d = _mk(lambda _p: [stale], 907, _r42(base=OLD_BASE), tfn)
         d._is_main_ancestor = lambda _a, _d: True
-        with self._err(THREADS_MSG):
-            g_chk(d, GateIntent.PREPARE_WORKER, expected_head=HEAD_A, refresh_kind="active_change")
+        with self._err(THREADS_MSG): g_chk(d, GateIntent.PREPARE_WORKER, expected_head=HEAD_A, refresh_kind="active_change")
         self.assertEqual(ctrl.workers, [])
 
     def blocks_late_lean_finding_in_await_review_evidence_and_droid_revision(self):
-        s, lean = summary_comment(908, [], head=HEAD_A, base=BASE_B), _lean()
-        _, daw = _mk(_seq([[s], [s, lean]])[0], 908, review_run(42), _t_ok)
-        with self._err(LEAN_MSG):
-            daw.review_gate().await_review_evidence(42, HEAD_A, promote=False, expected_base=BASE_B)
+        s, lean, ur = _sc(908), _lean(), "unresolved findings"
+        _, daw = _mk(_seq([[s], [s, lean]])[0], 908, _r42(), _t_ok)
+        with self._err(LEAN_MSG): daw.review_gate().await_review_evidence(42, HEAD_A, promote=False, expected_base=BASE_B)
         f = {"id": "f-1", "title": "Fix", "severity": "P2", "path": "README.md", "line": 1, "body": "Fix.", "state": "open"}
-        od = _summary(909, "open", finding=f, line="Security review: 1 finding.")
+        od = _summary(909, finding=f, line="Security review: 1 finding.")
         pr = {"number": 42, "state": "OPEN", "isDraft": False, "baseRefName": "main", "baseRefOid": BASE_B, "headRefOid": HEAD_A}
-        _, dr = _mk(_seq([[od], [od], [od, lean]])[0], 909, review_run(42))
-        with self._err(LEAN_MSG):
-            dr.review_gate().open_review_revision(pr, expected_source="droid-review")
-        _, dd = _mk(_seq([[od], [od], [summary_comment(909, [], head=HEAD_A, base=BASE_B)]])[0], 909, review_run(42))
-        with self._err(DRIFT_MSG):
-            dd.review_gate().open_review_revision(pr, expected_source="droid-review")
+        _, dr = _mk(_seq([[od], [od], [od, lean]])[0], 909, _r42())
+        with self._err(LEAN_MSG): dr.review_gate().open_review_revision(pr, expected_source="droid-review")
+        _, dd = _mk(_seq([[od], [od], [_sc(909)]])[0], 909, _r42())
+        with self._err(DRIFT_MSG): dd.review_gate().open_review_revision(pr, expected_source="droid-review")
+        c, dp = _mk(lambda _p: [active_comment(911)], 911)
+        c.budget.remaining = lambda n: 0 if n == 5 else 1
+        with self._err("external wait budget exhausted"): dp.review_gate().await_review_evidence(42, HEAD_A, promote=False, expected_base=BASE_B)
+        _, du = _mk(lambda _p: [od], 909, _r42(), _t_ok)
+        with self._err(ur): du.review_gate().evaluate_review_state(pr, [], [], kind="delivery", pending_on_missing=False)
+        _, de = _mk(lambda _p: [_summary(909, line="Security review: 1 finding.")], 909, _r42())
+        for fn in (lambda: de.review_gate().evaluate_review_state(pr, list(BOT_F1), [], kind="implementation", pending_on_missing=False), lambda: de.review_gate().open_review_revision(pr, expected_source="droid-review")):
+            with self._err(ur): fn()
 
     def rejects_post_push_pending_when_final_comments_change_to_completed_summary(self):
         p = active_comment(910)
@@ -195,19 +197,13 @@ class ReviewGateTests(unittest.TestCase):
         with mock.patch("factorylib.controller.offline"), mock.patch("factorylib.controller.Report") as rep, mock.patch("factorylib.delivery.Delivery", return_value=fd):
             rep.return_value.result.return_value = {"ready": True}
             with self._err("veto"): c.run()
-        self.assertEqual((ran, calls, c.state["revision_findings"]), ([], [("adv", "implement", True), ("restore", 0, "scored"), ("adv", "score", False)], None))
-        calls.clear(); c.state["attempts"]["revision"] = 0
-        g.check_admissibility.side_effect = [mock.Mock(verified_bot_ids=F1), mock.Mock(verified_bot_ids=F1), Cancelled("stop")]
-        with mock.patch("factorylib.controller.offline"), mock.patch("factorylib.controller.Report") as rep, mock.patch("factorylib.delivery.Delivery", return_value=fd):
-            rep.return_value.result.return_value = {"ready": True}
+            self.assertEqual((ran, calls, c.state["revision_findings"]), ([], [("adv", "implement", True), ("restore", 0, "scored"), ("adv", "score", False)], None))
+            calls.clear(); c.state["attempts"]["revision"] = 0
+            g.check_admissibility.side_effect = [mock.Mock(verified_bot_ids=F1), mock.Mock(verified_bot_ids=F1), Cancelled("stop")]
             with self.assertRaises(Cancelled): c.run()
-        self.assertEqual((calls, c.state["revision_findings"]), ([("adv", "implement", True)], ["fix"]))
-        c.state["stage"], c.intake, c.adopt, c.commit = "implement", (lambda: None), (lambda _w: None), (lambda _m: None)
-        c.resume_transition = lambda _s: ("implement", True)
-        c.quality = lambda: mock.Mock(score=mock.Mock(return_value=None))
-        g.check_admissibility.side_effect = None
-        with mock.patch("factorylib.controller.offline"), mock.patch("factorylib.controller.Report") as rep, mock.patch("factorylib.delivery.Delivery", return_value=fd):
-            rep.return_value.result.return_value = {"ready": True}
+            self.assertEqual((calls, c.state["revision_findings"]), ([("adv", "implement", True)], ["fix"]))
+            c.state["stage"], c.intake, c.adopt, c.commit = "implement", (lambda: None), (lambda _w: None), (lambda _m: None)
+            c.resume_transition, c.quality, g.check_admissibility.side_effect = (lambda _s: ("implement", True)), (lambda: mock.Mock(score=mock.Mock(return_value=None))), None
             c.run()
         self.assertIn("fix", ran[0])
 
@@ -216,7 +212,7 @@ class ReviewGateTests(unittest.TestCase):
             repository = "LesserLasagna/Crust"
             def fetch_issue_comments(self, n):
                 if n == 1: raise ValueError("review comment readback exceeds its bound")
-                return [summary_comment(700, [], head=HEAD_A, base=OLD_BASE)]
+                return [_sc(700, OLD_BASE)]
             def api(self, ep):
                 return {"total_count": 0, "workflow_runs": []} if ep.startswith("actions/workflows/") else (droid_jobs() if "/jobs" in ep else review_run(2, base=OLD_BASE))
             def read(self, *args):

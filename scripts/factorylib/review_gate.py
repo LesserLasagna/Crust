@@ -15,6 +15,9 @@ THREADS_BLOCKING_MSG = "review threads are unresolved or exceed bounded readback
 CHANGES_REQUESTED_MSG = "PR has requested changes; resolve before merging"
 STATE_CHANGED_MSG = "PR target, head, or draft state changed while verifying review state"
 LEAN_UNADDRESSED_MSG = ("unaddressed Claude lean-review findings on current head; fix or answer before merging")
+WAIT_PENDING_MSG = "external wait budget exhausted: trusted current-head code/security review is pending after promoting draft PR; resume this PR"
+UNRESOLVED_MSG = "trusted current-head code/security review has unresolved findings"
+AWAIT_CHANGED_MSG = "PR target, head, or draft state changed while awaiting review"
 
 
 class Pending(ValueError):
@@ -248,7 +251,7 @@ class ReviewGate:
         with d.c.forge.bounded(deadline):
             while True:
                 if time.monotonic() >= deadline:
-                    raise ValueError("external wait budget exhausted: trusted current-head code/security review " "is pending after promoting draft PR; resume this PR")
+                    raise ValueError(WAIT_PENDING_MSG)
                 d.c.budget.remaining(1)
                 self.snapshot_pr_state(
                     pr_number,
@@ -256,9 +259,9 @@ class ReviewGate:
                     expected_base=expected_base,
                     expected_draft=False,
                     stale_base_on_move=True,
-                    head_mismatch_error="PR target, head, or draft state changed while awaiting review",
-                    target_not_main_error="PR target, head, or draft state changed while awaiting review",
-                    state_changed_error="PR target, head, or draft state changed while awaiting review",
+                    head_mismatch_error=AWAIT_CHANGED_MSG,
+                    target_not_main_error=AWAIT_CHANGED_MSG,
+                    state_changed_error=AWAIT_CHANGED_MSG,
                 )
                 if initial_remote_main is not None and d._bounded_remote_main(deadline) != initial_remote_main:
                     raise StaleBaseDuringReviewWait(expected_base)
@@ -272,7 +275,7 @@ class ReviewGate:
                         raise StaleBaseDuringReviewWait(expected_base) from None
                     remaining = min(deadline - time.monotonic(), d.c.budget.remaining(5))
                     if remaining <= 0:
-                        raise ValueError(WAIT_PENDING_MSG ) from None
+                        raise ValueError(WAIT_PENDING_MSG) from None
                     time.sleep(min(0.2, remaining))
                     continue
                 comments_final = d.c.forge.fetch_issue_comments(pr_number)
