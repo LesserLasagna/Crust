@@ -194,7 +194,9 @@ pub(super) fn parse_operation(id: OperationId, body: &[u8]) -> Result<PaintOpera
     }
     let (spec, map) = parse_op_object(id, body)?;
     let op = decode_post_operation(spec, &map)?;
-    check_missing_dependency(spec, &map)?;
+    if spec.id != OperationId::SelectionPaste {
+        check_missing_dependency(spec, &map)?;
+    }
     Ok(op)
 }
 
