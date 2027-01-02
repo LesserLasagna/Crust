@@ -313,6 +313,89 @@ class ReviewGateTests(unittest.TestCase):
             )
         self.assertEqual(ctrl.workers, [])
 
+    def blocks_late_lean_finding_in_await_review_evidence_and_droid_revision(self):
+        summary = summary_comment(908, [], head=HEAD_A, base=BASE_B)
+        lean = _lean_findings_comment()
+        reads = {"c": 0}
+
+        def await_comments(_p):
+            reads["c"] += 1
+            return [summary] if reads["c"] == 1 else [summary, lean]
+
+        forge_await = StubForge(comments_fn=await_comments, runs={908: review_run(42)})
+        _, d_await = make_delivery(forge_await, threads_fn=lambda _n: _threads())
+        with self.assertRaisesRegex(ValueError, "unaddressed Claude lean-review findings"):
+            d_await.review_gate().await_review_evidence(
+                42, HEAD_A, promote=False, expected_base=BASE_B
+            )
+
+        open_droid = summary_comment(
+            909,
+            [
+                {
+                    "id": "f-1",
+                    "sev": "P2",
+                    "state": "open",
+                    "finding": {
+                        "id": "f-1",
+                        "title": "Fix README",
+                        "severity": "P2",
+                        "path": "README.md",
+                        "line": 1,
+                        "body": "Fix it.",
+                        "state": "open",
+                    },
+                }
+            ],
+            head=HEAD_A,
+            base=BASE_B,
+            security_line="Security review: 1 finding.",
+        )
+        reads["c"] = 0
+
+        def rev_comments(_p):
+            reads["c"] += 1
+            return [open_droid] if reads["c"] <= 2 else [open_droid, lean]
+
+        forge_rev = StubForge(comments_fn=rev_comments, runs={909: review_run(42)})
+        _, d_rev = make_delivery(forge_rev, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
+        pr = {
+            "number": 42,
+            "state": "OPEN",
+            "isDraft": False,
+            "baseRefName": "main",
+            "baseRefOid": BASE_B,
+            "headRefOid": HEAD_A,
+        }
+        with self.assertRaisesRegex(ValueError, "unaddressed Claude lean-review findings"):
+            d_rev.review_gate().open_review_revision(pr, expected_source="droid-review")
+
+    def rejects_post_push_pending_when_final_comments_change_to_completed_summary(self):
+        reads = {"c": 0}
+        pending = active_comment(910)
+        dismissed = summary_comment(
+            910,
+            [{"id": "f-1", "sev": "P2", "state": "dismissed"}],
+            head=HEAD_A,
+            base=BASE_B,
+        )
+
+        def comments_fn(_p):
+            reads["c"] += 1
+            return [pending] if reads["c"] <= 2 else [dismissed]
+
+        forge = StubForge(
+            comments_fn=comments_fn,
+            runs={910: review_run(42, status="queued", conclusion=None)},
+        )
+        _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
+        with self.assertRaisesRegex(ValueError, "PR comments changed during final review admission"):
+            delivery.review_gate().check_admissibility(
+                GateIntent.VERIFY_POST_PUSH,
+                expected_head=HEAD_A,
+                pre_push_verified_bot_ids=frozenset({"f-1"}),
+            )
+
     def readiness_scan_skips_truncated_comments_and_reports_stale_workflow(self):
         class FakeReadinessForge:
             repository = "LesserLasagna/Crust"
@@ -387,6 +470,8 @@ def load_tests(_loader, _tests, _pattern):
             "blocks_completed_prepare_worker_when_late_lean_review_arrives",
             "blocks_late_lean_finding_after_second_pending_lookup_and_exact_head",
             "blocks_stale_base_thread_appearing_after_lean_check_on_prepare_worker",
+            "blocks_late_lean_finding_in_await_review_evidence_and_droid_revision",
+            "rejects_post_push_pending_when_final_comments_change_to_completed_summary",
             "readiness_scan_skips_truncated_comments_and_reports_stale_workflow",
         )
     )

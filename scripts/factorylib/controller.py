@@ -602,12 +602,15 @@ class Controller:
                     previous_attempts = self.state["attempts"]["revision"]
                     previous_reason = self.state.get("reason")
                     self.consume_revision_attempt()
+                    post_intent = (
+                        GateIntent.VERIFY_POST_PUSH if pushed else GateIntent.VERIFY_EXACT_HEAD
+                    )
                     try:
                         if pushed:
                             self.push_checkpoint()
                         self.publish()
                         delivery.review_gate().check_admissibility(
-                            GateIntent.VERIFY_POST_PUSH if pushed else GateIntent.VERIFY_EXACT_HEAD,
+                            post_intent,
                             expected_head=self.state["head"],
                             pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
                             expected_pr_number=original_pr_number,
@@ -618,6 +621,12 @@ class Controller:
                         self._restore_revision_attempt(previous_attempts, previous_reason)
                         raise
                     self.advance("implement", "Independent scorers require a bounded revision")
+                    delivery.review_gate().check_admissibility(
+                        post_intent,
+                        expected_head=self.state["head"],
+                        pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
+                        expected_pr_number=original_pr_number,
+                    )
                     feedback = self.revision_feedback(revision.findings)
                     self.adopt(self.worker(issue, "implement", feedback=feedback))
                     self.commit(f"fix(factory): revise issue-{self.issue_number}")
