@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -140,6 +141,21 @@ class ReviewGateTests(unittest.TestCase):
                 expected_head=HEAD_A,
                 pre_push_verified_bot_ids=frozenset({"f-1"}),
             )
+
+        # Dedicated lean-review revision flow (VERIFY_EXACT_HEAD, no pre-push fallback)
+        # MUST still be allowed to launch its worker while Droid review is pending.
+        forge_rev = StubForge(
+            comments_fn=lambda _p: [pending, lean],
+            runs={902: review_run(42, status="queued", conclusion=None)},
+        )
+        ctrl_rev, delivery_rev = make_delivery(forge_rev, threads_fn=lambda _n: _threads())
+        ctrl_rev.worker = lambda *_a, **_k: (ctrl_rev.workers.append(_k.get("feedback")), "ok")[1]
+        ctrl_rev.adopt = lambda _w: None
+        ctrl_rev.commit = lambda _m: None
+        with mock.patch.object(delivery_rev, "verify_handoff_invariants"):
+            self.assertTrue(delivery_rev.revise_implementation(None, source="lean-review"))
+        self.assertEqual(ctrl_rev.state["attempts"]["revision"], 1)
+        self.assertEqual(len(ctrl_rev.workers), 1)
 
     def readiness_scan_skips_truncated_comments_and_reports_stale_workflow(self):
         class FakeReadinessForge:

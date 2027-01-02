@@ -324,9 +324,10 @@ class ReviewGate:
             expected_base=snap.base_oid,
             expected_draft=snap.is_draft,
         )
-        comments_after = self.delivery.c.forge.fetch_issue_comments(snap.pr_number)
-        if unaddressed_lean_review(comments_after, snap.head_oid, snap.base_oid):
-            raise ValueError(LEAN_UNADDRESSED_MSG)
+        if pre_push_verified_bot_ids is not None:
+            comments_after = self.delivery.c.forge.fetch_issue_comments(snap.pr_number)
+            if unaddressed_lean_review(comments_after, snap.head_oid, snap.base_oid):
+                raise ValueError(LEAN_UNADDRESSED_MSG)
         if not refreshed.bot_thread_ids:
             return AdmissibilityResult(frozenset())
         if (
