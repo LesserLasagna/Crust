@@ -393,10 +393,7 @@ impl StrokeTool {
     /// Returns the canonical wire name (`"pencil"` or `"eraser"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pencil => "pencil",
-            Self::Eraser => "eraser",
-        }
+        self.to_tool().as_str()
     }
 
     /// Parses a canonical wire name into a [`StrokeTool`].
@@ -442,11 +439,7 @@ impl ShapeKind {
     /// Returns the canonical wire name (`"line"`, `"rect"`, or `"ellipse"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Line => "line",
-            Self::Rect => "rect",
-            Self::Ellipse => "ellipse",
-        }
+        self.to_tool().as_str()
     }
 
     /// Parses a canonical wire name into a [`ShapeKind`].

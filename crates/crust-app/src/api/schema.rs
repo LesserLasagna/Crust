@@ -79,8 +79,37 @@ fn parse_op_object(id: OperationId, body: &[u8]) -> Result<Map<String, Value>, A
                 )));
             }
         }
+    } else {
+        let present = spec
+            .one_of_required
+            .iter()
+            .filter(|name| map.contains_key(**name))
+            .count();
+        if present != 1 {
+            return Err(invalid_param(format!(
+                "Request must provide exactly one of '{}'",
+                spec.one_of_required.join("' or '")
+            )));
+        }
     }
     Ok(map)
+}
+
+fn check_op_dependencies(id: OperationId, map: &Map<String, Value>) -> Result<(), ApiError> {
+    let spec = operation(id)
+        .ok_or_else(|| invalid_param("Unknown operation specification in catalogue"))?;
+    for (trigger, companions) in spec.dependent_required {
+        if map.contains_key(*trigger) && companions.iter().any(|c| !map.contains_key(*c)) {
+            return Err(ApiError::bad_request(
+                "invalid_params",
+                format!(
+                    "Both '{trigger}' and '{}' must be provided together",
+                    companions.join("', '")
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn required_field<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a Value, ApiError> {
@@ -453,12 +482,7 @@ fn parse_selection_paste(body: &[u8]) -> Result<PaintOperation, ApiError> {
         None => None,
         Some(val) => Some(parse_dimension(val, "height")?),
     };
-    if width.is_some() != height.is_some() {
-        return Err(ApiError::bad_request(
-            "invalid_params",
-            "Both 'width' and 'height' must be provided together",
-        ));
-    }
+    check_op_dependencies(OperationId::SelectionPaste, &map)?;
     let alpha = match map.get("alpha") {
         None => None,
         Some(val) => Some(
@@ -511,39 +535,28 @@ fn parse_history_steps(id: OperationId, body: &[u8]) -> Result<u32, ApiError> {
 
 fn parse_view_zoom(body: &[u8]) -> Result<PaintOperation, ApiError> {
     let map = parse_op_object(OperationId::ViewZoom, body)?;
-    let has_factor = map.contains_key("factor");
-    let has_step = map.contains_key("step");
     let min_zoom = f64::from(MIN_ZOOM);
     let max_zoom = f64::from(MAX_ZOOM);
-    match (has_factor, has_step) {
-        (true, false) => {
-            reject_unknown_fields(&map, &["factor"])?;
-            let factor = required_field(&map, "factor")?.as_f64().ok_or_else(|| {
-                invalid_param(format!(
-                    "'factor' must be a number in {MIN_ZOOM}..={MAX_ZOOM}"
-                ))
-            })?;
-            if !factor.is_finite() || !(min_zoom..=max_zoom).contains(&factor) {
-                return Err(invalid_param(format!(
-                    "'factor' must be in {MIN_ZOOM}..={MAX_ZOOM}"
-                )));
-            }
-            Ok(PaintOperation::ViewZoom {
-                action: ZoomAction::Factor(factor),
-            })
+    if let Some(val) = map.get("factor") {
+        let factor = val.as_f64().ok_or_else(|| {
+            invalid_param(format!(
+                "'factor' must be a number in {MIN_ZOOM}..={MAX_ZOOM}"
+            ))
+        })?;
+        if !factor.is_finite() || !(min_zoom..=max_zoom).contains(&factor) {
+            return Err(invalid_param(format!(
+                "'factor' must be in {MIN_ZOOM}..={MAX_ZOOM}"
+            )));
         }
-        (false, true) => {
-            reject_unknown_fields(&map, &["step"])?;
-            let step = required_field(&map, "step")?
-                .as_str()
-                .and_then(ZoomStep::from_wire)
-                .ok_or_else(|| invalid_param("'step' must be 'in', 'out', or 'reset'"))?;
-            Ok(PaintOperation::ViewZoom {
-                action: ZoomAction::Step(step),
-            })
-        }
-        _ => Err(invalid_param(
-            "Request must provide exactly one of 'factor' or 'step'",
-        )),
+        return Ok(PaintOperation::ViewZoom {
+            action: ZoomAction::Factor(factor),
+        });
     }
+    let step = required_field(&map, "step")?
+        .as_str()
+        .and_then(ZoomStep::from_wire)
+        .ok_or_else(|| invalid_param("'step' must be 'in', 'out', or 'reset'"))?;
+    Ok(PaintOperation::ViewZoom {
+        action: ZoomAction::Step(step),
+    })
 }

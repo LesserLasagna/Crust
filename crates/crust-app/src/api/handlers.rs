@@ -12,9 +12,7 @@ use serde_json::{Value, json};
 
 use super::http::{ApiError, HttpResponse};
 use super::schema::{self, ApiCommand};
-use crate::state::{
-    CropSelectionError, PaintAppState, PlaceImageError, ShapeDrawParams, TextDrawParams,
-};
+use crate::state::{CropSelectionError, PaintAppState, PlaceImageError, TextDrawParams};
 use crate::updates::{AppMetadata, UpdateCheckState, running_version};
 
 /// Embedded `OpenAPI` 3.1 specification served on `GET /openapi.yaml`.
@@ -252,15 +250,7 @@ fn exec_draw_command(
             &spec.points,
         )),
         PaintOperation::DrawShape(spec) => {
-            state.apply_shape(ShapeDrawParams {
-                kind: spec.kind,
-                from: spec.from,
-                to: spec.to,
-                color: spec.color,
-                fill_mode: spec.fill_mode,
-                fill_color: spec.fill_color,
-                thickness: spec.thickness,
-            });
+            state.apply_shape(spec);
             Ok(mutation_ok(state, "Applied shape"))
         }
         PaintOperation::DrawFill(spec) => exec_draw_fill(state, spec.x, spec.y, spec.color),
