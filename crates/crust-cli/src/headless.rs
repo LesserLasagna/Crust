@@ -4,12 +4,13 @@ use std::fs;
 use std::path::Path;
 
 use crust_core::{
-    BrushTip, Canvas, DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR, ImageTransform, Point,
-    ShapeParams, StrokeStyle, font_size_for_scale,
+    BrushTip, Canvas, DEFAULT_PRIMARY_COLOR, DEFAULT_SECONDARY_COLOR, ImageTransform,
+    OperationGroup, PaintOperation, Point, ResizeMode, ShapeParams, StrokeStyle, TransformTarget,
+    font_size_for_scale,
 };
 use serde_json::{Value, json};
 
-use crate::cli::{Command, ResizeMode, TransformTarget, format_color_hex};
+use crate::cli::{Command, format_color_hex};
 use crate::live::{CliOutput, RuntimeError};
 
 fn canvas_state_json(canvas: &Canvas, file: &Path) -> Value {
@@ -69,23 +70,36 @@ pub(crate) fn execute_headless(
     json_mode: bool,
 ) -> Result<CliOutput, RuntimeError> {
     match cmd {
-        Command::State => {
+        Command::CanvasPng { out } => {
+            let canvas = load_headless_canvas(file)?;
+            let bytes = canvas
+                .to_png_bytes()
+                .map_err(|err| RuntimeError(format!("PNG encode failed: {err}")))?;
+            crate::live::format_png_output(bytes, out.as_deref(), json_mode)
+        }
+        Command::Op(op) => execute_headless_op(op, file),
+        Command::Help
+        | Command::VersionFlag
+        | Command::Version
+        | Command::UpdateCheck
+        | Command::OpenApi => Err(RuntimeError(
+            "Internal dispatch error: global command reached headless runner".to_owned(),
+        )),
+    }
+}
+
+fn execute_headless_op(op: &PaintOperation, file: &Path) -> Result<CliOutput, RuntimeError> {
+    match op.group() {
+        OperationGroup::State => {
             let canvas = load_headless_canvas(file)?;
             Ok(CliOutput::Json(canvas_state_json(&canvas, file)))
         }
-        Command::CanvasNew(_)
-        | Command::CanvasOpen(_)
-        | Command::CanvasPlace { .. }
-        | Command::CanvasSave(_)
-        | Command::CanvasPng { .. }
-        | Command::CanvasResize { .. }
-        | Command::CanvasClear(_) => execute_headless_canvas(cmd, file, json_mode),
-        Command::DrawStroke(_)
-        | Command::DrawShape(_)
-        | Command::DrawFill { .. }
-        | Command::DrawText(_)
-        | Command::DrawEyedropper { .. } => execute_headless_draw(cmd, file),
-        Command::Transform { operation, target } => {
+        OperationGroup::Canvas => execute_headless_canvas(op, file),
+        OperationGroup::Draw => execute_headless_draw(op, file),
+        OperationGroup::Transform => {
+            let PaintOperation::Transform { operation, target } = op else {
+                return Err(RuntimeError("Invalid transform operation".to_owned()));
+            };
             if matches!(target, TransformTarget::Selection) {
                 return Err(RuntimeError(
                     "Selection transform requires a live session".to_owned(),
@@ -96,29 +110,11 @@ pub(crate) fn execute_headless(
             save_headless_canvas(&mut canvas, file)?;
             Ok(mutation_json(&canvas, file, transform_summary(*operation)))
         }
-        Command::Health
-        | Command::SelectSet { .. }
-        | Command::SelectMove { .. }
-        | Command::SelectCommit
-        | Command::SelectCancel
-        | Command::SelectCut
-        | Command::SelectCopy
-        | Command::SelectPaste { .. }
-        | Command::SelectResize { .. }
-        | Command::SelectDelete
-        | Command::SelectCrop
-        | Command::HistoryUndo { .. }
-        | Command::HistoryRedo { .. }
-        | Command::ViewZoomFactor { .. }
-        | Command::ViewZoomStep { .. } => Err(RuntimeError(
+        OperationGroup::Health
+        | OperationGroup::Selection
+        | OperationGroup::History
+        | OperationGroup::View => Err(RuntimeError(
             "Command requires a live crust GUI session (omit --file)".to_owned(),
-        )),
-        Command::Help
-        | Command::VersionFlag
-        | Command::Version
-        | Command::UpdateCheck
-        | Command::OpenApi => Err(RuntimeError(
-            "Internal dispatch error: global command reached headless runner".to_owned(),
         )),
     }
 }
@@ -138,13 +134,9 @@ fn execute_headless_canvas_place(
     Ok(mutation_json(&canvas, file, &format!("Placed {path}")))
 }
 
-fn execute_headless_canvas(
-    cmd: &Command,
-    file: &Path,
-    json_mode: bool,
-) -> Result<CliOutput, RuntimeError> {
-    match cmd {
-        Command::CanvasNew(spec) => {
+fn execute_headless_canvas(op: &PaintOperation, file: &Path) -> Result<CliOutput, RuntimeError> {
+    match op {
+        PaintOperation::CanvasNew(spec) => {
             let mut canvas = Canvas::new(
                 spec.width,
                 spec.height,
@@ -158,15 +150,17 @@ fn execute_headless_canvas(
                 &format!("Created {}x{} canvas", spec.width, spec.height),
             ))
         }
-        Command::CanvasOpen(path) => {
+        PaintOperation::CanvasOpen(path) => {
             let mut canvas = load_headless_canvas(Path::new(path))?;
             if Path::new(path) != file {
                 save_headless_canvas(&mut canvas, file)?;
             }
             Ok(mutation_json(&canvas, file, &format!("Opened {path}")))
         }
-        Command::CanvasPlace { path, at, .. } => execute_headless_canvas_place(path, *at, file),
-        Command::CanvasSave(path) => {
+        PaintOperation::CanvasPlace(spec) => {
+            execute_headless_canvas_place(&spec.path, spec.at, file)
+        }
+        PaintOperation::CanvasSave(path) => {
             let mut canvas = load_headless_canvas(file)?;
             let dest = path.as_deref().map_or(file, Path::new);
             save_headless_canvas(&mut canvas, dest)?;
@@ -176,36 +170,28 @@ fn execute_headless_canvas(
                 &format!("Saved {}", dest.display()),
             ))
         }
-        Command::CanvasPng { out } => {
-            let canvas = load_headless_canvas(file)?;
-            let bytes = canvas
-                .to_png_bytes()
-                .map_err(|err| RuntimeError(format!("PNG encode failed: {err}")))?;
-            crate::live::format_png_output(bytes, out.as_deref(), json_mode)
-        }
-        Command::CanvasResize {
-            width,
-            height,
-            mode,
-            fill,
-        } => {
+        PaintOperation::CanvasResize(spec) => {
             let mut canvas = load_headless_canvas(file)?;
-            match mode {
+            match spec.mode {
                 ResizeMode::Crop => canvas
-                    .resize(*width, *height, fill.unwrap_or(DEFAULT_SECONDARY_COLOR))
+                    .resize(
+                        spec.width,
+                        spec.height,
+                        spec.fill.unwrap_or(DEFAULT_SECONDARY_COLOR),
+                    )
                     .map_err(|err| RuntimeError(err.to_string()))?,
                 ResizeMode::Stretch => canvas
-                    .resize_stretch(*width, *height)
+                    .resize_stretch(spec.width, spec.height)
                     .map_err(|err| RuntimeError(err.to_string()))?,
             }
             save_headless_canvas(&mut canvas, file)?;
             Ok(mutation_json(
                 &canvas,
                 file,
-                &format!("Resized canvas to {width}x{height}"),
+                &format!("Resized canvas to {}x{}", spec.width, spec.height),
             ))
         }
-        Command::CanvasClear(clear_color) => {
+        PaintOperation::CanvasClear(clear_color) => {
             let mut canvas = load_headless_canvas(file)?;
             canvas.clear(clear_color.unwrap_or(DEFAULT_SECONDARY_COLOR));
             save_headless_canvas(&mut canvas, file)?;
@@ -217,9 +203,9 @@ fn execute_headless_canvas(
     }
 }
 
-fn execute_headless_draw(cmd: &Command, file: &Path) -> Result<CliOutput, RuntimeError> {
-    match cmd {
-        Command::DrawStroke(spec) => {
+fn execute_headless_draw(op: &PaintOperation, file: &Path) -> Result<CliOutput, RuntimeError> {
+    match op {
+        PaintOperation::DrawStroke(spec) => {
             let mut canvas = load_headless_canvas(file)?;
             let draw_color = spec.color.unwrap_or_else(|| {
                 spec.tool
@@ -230,7 +216,7 @@ fn execute_headless_draw(cmd: &Command, file: &Path) -> Result<CliOutput, Runtim
             save_headless_canvas(&mut canvas, file)?;
             Ok(mutation_json(&canvas, file, "Applied stroke"))
         }
-        Command::DrawShape(spec) => {
+        PaintOperation::DrawShape(spec) => {
             let mut canvas = load_headless_canvas(file)?;
             let params = ShapeParams::resolve(
                 spec.kind,
@@ -247,18 +233,22 @@ fn execute_headless_draw(cmd: &Command, file: &Path) -> Result<CliOutput, Runtim
             save_headless_canvas(&mut canvas, file)?;
             Ok(mutation_json(&canvas, file, "Applied shape"))
         }
-        Command::DrawFill { x, y, color } => {
+        PaintOperation::DrawFill(spec) => {
             let mut canvas = load_headless_canvas(file)?;
-            if !canvas.in_bounds(*x, *y) {
+            if !canvas.in_bounds(spec.x, spec.y) {
                 return Err(RuntimeError(format!(
-                    "Fill point ({x}, {y}) is outside canvas bounds"
+                    "Fill point ({}, {}) is outside canvas bounds",
+                    spec.x, spec.y
                 )));
             }
-            let _ = canvas.flood_fill(Point::new(*x, *y), color.unwrap_or(DEFAULT_PRIMARY_COLOR));
+            let _ = canvas.flood_fill(
+                Point::new(spec.x, spec.y),
+                spec.color.unwrap_or(DEFAULT_PRIMARY_COLOR),
+            );
             save_headless_canvas(&mut canvas, file)?;
             Ok(mutation_json(&canvas, file, "Applied flood fill"))
         }
-        Command::DrawText(spec) => {
+        PaintOperation::DrawText(spec) => {
             let mut canvas = load_headless_canvas(file)?;
             let style = crust_core::TextStyle {
                 color: spec.color.unwrap_or(DEFAULT_PRIMARY_COLOR),
@@ -271,17 +261,20 @@ fn execute_headless_draw(cmd: &Command, file: &Path) -> Result<CliOutput, Runtim
             save_headless_canvas(&mut canvas, file)?;
             Ok(mutation_json(&canvas, file, "Placed text"))
         }
-        Command::DrawEyedropper { x, y, slot } => {
+        PaintOperation::DrawEyedropper(spec) => {
             let canvas = load_headless_canvas(file)?;
-            let picked = canvas.pick_color(Point::new(*x, *y)).ok_or_else(|| {
-                RuntimeError(format!(
-                    "Eyedropper point ({x}, {y}) is outside canvas bounds"
-                ))
-            })?;
+            let picked = canvas
+                .pick_color(Point::new(spec.x, spec.y))
+                .ok_or_else(|| {
+                    RuntimeError(format!(
+                        "Eyedropper point ({}, {}) is outside canvas bounds",
+                        spec.x, spec.y
+                    ))
+                })?;
             Ok(CliOutput::Json(json!({
                 "ok": true,
                 "color": format_color_hex(picked),
-                "slot": slot.as_str(),
+                "slot": spec.slot.as_str(),
                 "state": canvas_state_json(&canvas, file),
             })))
         }

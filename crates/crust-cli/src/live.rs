@@ -6,7 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crust_core::{BrushTip, ImageTransform, MAX_PNG_FILE_BYTES};
+use crust_core::catalog::{OperationId, operation as catalog_operation};
+use crust_core::{BrushTip, MAX_PNG_FILE_BYTES, PaintOperation, ZoomAction};
 use serde_json::{Value, json};
 
 use crate::cli::{Command, GlobalOpts, format_color_hex};
@@ -443,64 +444,57 @@ fn send_http(
     Ok((status, body))
 }
 
-const fn transform_str(op: ImageTransform) -> &'static str {
-    match op {
-        ImageTransform::FlipHorizontal => "flip_horizontal",
-        ImageTransform::FlipVertical => "flip_vertical",
-        ImageTransform::Rotate90Cw => "rotate_90_cw",
-        ImageTransform::Rotate90Ccw => "rotate_90_ccw",
-        ImageTransform::Rotate180 => "rotate_180",
-        ImageTransform::InvertColors => "invert_colors",
-    }
+fn op_request(
+    id: OperationId,
+    body: Option<Value>,
+) -> Option<(&'static str, &'static str, Option<Value>)> {
+    let spec = catalog_operation(id)?;
+    Some((spec.method.as_str(), spec.path, body))
 }
 
-fn canvas_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Value>)> {
-    match cmd {
-        Command::CanvasPng { .. } => Some(("GET", "/v1/canvas/png", None)),
-        Command::CanvasNew(spec) => {
+fn canvas_request(op: &PaintOperation) -> Option<(&'static str, &'static str, Option<Value>)> {
+    let body = match op {
+        PaintOperation::CanvasNew(spec) => {
             let mut obj = json!({"width": spec.width, "height": spec.height});
             if let (Some(c), Some(m)) = (spec.fill, obj.as_object_mut()) {
                 m.insert("fill".to_owned(), Value::String(format_color_hex(c)));
             }
-            Some(("POST", "/v1/canvas/new", Some(obj)))
+            Some(obj)
         }
-        Command::CanvasOpen(path) => Some(("POST", "/v1/canvas/open", Some(json!({"path": path})))),
-        Command::CanvasPlace { path, at, commit } => {
-            let mut obj = json!({"path": path, "commit": commit});
-            if let (Some(p), Some(m)) = (at, obj.as_object_mut()) {
+        PaintOperation::CanvasOpen(path) => Some(json!({"path": path})),
+        PaintOperation::CanvasPlace(spec) => {
+            let mut obj = json!({"path": spec.path, "commit": spec.commit});
+            if let (Some(p), Some(m)) = (spec.at, obj.as_object_mut()) {
                 m.insert("at".to_owned(), json!({"x": p.x, "y": p.y}));
             }
-            Some(("POST", "/v1/canvas/place", Some(obj)))
+            Some(obj)
         }
-        Command::CanvasSave(path) => {
-            let body = path
-                .as_ref()
-                .map_or_else(|| json!({}), |p| json!({"path": p}));
-            Some(("POST", "/v1/canvas/save", Some(body)))
-        }
-        Command::CanvasResize {
-            width,
-            height,
-            mode,
-            fill,
-        } => {
-            let mut obj = json!({"width": width, "height": height, "mode": mode.as_str()});
-            if let (Some(c), Some(m)) = (fill, obj.as_object_mut()) {
-                m.insert("fill".to_owned(), Value::String(format_color_hex(*c)));
+        PaintOperation::CanvasSave(path) => Some(
+            path.as_ref()
+                .map_or_else(|| json!({}), |p| json!({"path": p})),
+        ),
+        PaintOperation::CanvasResize(spec) => {
+            let mut obj = json!({
+                "width": spec.width,
+                "height": spec.height,
+                "mode": spec.mode.as_str(),
+            });
+            if let (Some(c), Some(m)) = (spec.fill, obj.as_object_mut()) {
+                m.insert("fill".to_owned(), Value::String(format_color_hex(c)));
             }
-            Some(("POST", "/v1/canvas/resize", Some(obj)))
+            Some(obj)
         }
-        Command::CanvasClear(fill) => {
-            let body = fill.map_or_else(|| json!({}), |c| json!({"fill": format_color_hex(c)}));
-            Some(("POST", "/v1/canvas/clear", Some(body)))
+        PaintOperation::CanvasClear(fill) => {
+            Some(fill.map_or_else(|| json!({}), |c| json!({"fill": format_color_hex(c)})))
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    op_request(op.operation_id(), body)
 }
 
-fn draw_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Value>)> {
-    match cmd {
-        Command::DrawStroke(spec) => {
+fn draw_request(op: &PaintOperation) -> Option<(&'static str, &'static str, Option<Value>)> {
+    let body = match op {
+        PaintOperation::DrawStroke(spec) => {
             let pts: Vec<Value> = spec
                 .points
                 .iter()
@@ -518,9 +512,9 @@ fn draw_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Val
                     m.insert("color".to_owned(), Value::String(format_color_hex(c)));
                 }
             }
-            Some(("POST", "/v1/draw/stroke", Some(obj)))
+            Some(obj)
         }
-        Command::DrawShape(spec) => {
+        PaintOperation::DrawShape(spec) => {
             let mut obj = json!({
                 "kind": spec.kind.as_str(),
                 "from": {"x": spec.from.x, "y": spec.from.y},
@@ -536,16 +530,16 @@ fn draw_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Val
                     m.insert("fill_color".to_owned(), Value::String(format_color_hex(fc)));
                 }
             }
-            Some(("POST", "/v1/draw/shape", Some(obj)))
+            Some(obj)
         }
-        Command::DrawFill { x, y, color } => {
-            let mut obj = json!({"x": x, "y": y});
-            if let (Some(c), Some(m)) = (color, obj.as_object_mut()) {
-                m.insert("color".to_owned(), Value::String(format_color_hex(*c)));
+        PaintOperation::DrawFill(spec) => {
+            let mut obj = json!({"x": spec.x, "y": spec.y});
+            if let (Some(c), Some(m)) = (spec.color, obj.as_object_mut()) {
+                m.insert("color".to_owned(), Value::String(format_color_hex(c)));
             }
-            Some(("POST", "/v1/draw/fill", Some(obj)))
+            Some(obj)
         }
-        Command::DrawText(spec) => {
+        PaintOperation::DrawText(spec) => {
             let mut obj = json!({"x": spec.x, "y": spec.y, "text": spec.text, "scale": spec.scale});
             if let Some(m) = obj.as_object_mut() {
                 if let Some(c) = spec.color {
@@ -567,97 +561,79 @@ fn draw_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Val
                     );
                 }
             }
-            Some(("POST", "/v1/draw/text", Some(obj)))
+            Some(obj)
         }
-        Command::DrawEyedropper { x, y, slot } => Some((
-            "POST",
-            "/v1/draw/eyedropper",
-            Some(json!({"x": x, "y": y, "slot": slot.as_str()})),
-        )),
-        _ => None,
-    }
+        PaintOperation::DrawEyedropper(spec) => {
+            Some(json!({"x": spec.x, "y": spec.y, "slot": spec.slot.as_str()}))
+        }
+        _ => return None,
+    };
+    op_request(op.operation_id(), body)
 }
 
-fn select_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Value>)> {
-    match cmd {
-        Command::SelectSet {
+fn select_request(op: &PaintOperation) -> Option<(&'static str, &'static str, Option<Value>)> {
+    let body = match op {
+        PaintOperation::SelectionSet {
             x,
             y,
             width,
             height,
-        } => Some((
-            "POST",
-            "/v1/selection/set",
-            Some(json!({"x": x, "y": y, "width": width, "height": height})),
-        )),
-        Command::SelectMove { dx, dy } => Some((
-            "POST",
-            "/v1/selection/move",
-            Some(json!({"dx": dx, "dy": dy})),
-        )),
-        Command::SelectCommit => Some(("POST", "/v1/selection/commit", None)),
-        Command::SelectCancel => Some(("POST", "/v1/selection/cancel", None)),
-        Command::SelectCut => Some(("POST", "/v1/selection/cut", None)),
-        Command::SelectCopy => Some(("POST", "/v1/selection/copy", None)),
-        Command::SelectPaste {
-            at,
-            width,
-            height,
-            alpha,
-        } => {
+        } => Some(json!({"x": x, "y": y, "width": width, "height": height})),
+        PaintOperation::SelectionMove { dx, dy } => Some(json!({"dx": dx, "dy": dy})),
+        PaintOperation::SelectionCommit
+        | PaintOperation::SelectionCancel
+        | PaintOperation::SelectionCut
+        | PaintOperation::SelectionCopy
+        | PaintOperation::SelectionDelete
+        | PaintOperation::SelectionCrop => None,
+        PaintOperation::SelectionPaste { at, size, alpha } => {
             let mut body = json!({});
             if let Some(m) = body.as_object_mut() {
                 if let Some(p) = at {
                     m.insert("at".to_owned(), json!({"x": p.x, "y": p.y}));
                 }
-                if let (Some(w), Some(h)) = (width, height) {
+                if let Some((w, h)) = size {
                     m.insert("width".to_owned(), json!(w));
                     m.insert("height".to_owned(), json!(h));
                 }
-                if *alpha {
+                if *alpha == Some(true) {
                     m.insert("alpha".to_owned(), json!(true));
                 }
             }
-            Some(("POST", "/v1/selection/paste", Some(body)))
+            Some(body)
         }
-        Command::SelectResize { width, height } => Some((
-            "POST",
-            "/v1/selection/resize",
-            Some(json!({"width": width, "height": height})),
-        )),
-        Command::SelectDelete => Some(("POST", "/v1/selection/delete", None)),
-        Command::SelectCrop => Some(("POST", "/v1/selection/crop", None)),
-        _ => None,
-    }
+        PaintOperation::SelectionResize { width, height } => {
+            Some(json!({"width": width, "height": height}))
+        }
+        _ => return None,
+    };
+    op_request(op.operation_id(), body)
 }
 
 fn command_to_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Value>)> {
     match cmd {
-        Command::Health => Some(("GET", "/v1/health", None)),
-        Command::State => Some(("GET", "/v1/state", None)),
-        Command::UpdateCheck => Some(("GET", "/v1/updates/check", None)),
-        Command::Transform { operation, target } => Some((
-            "POST",
-            "/v1/transform",
-            Some(json!({"operation": transform_str(*operation), "target": target.as_str()})),
-        )),
-        Command::HistoryUndo { steps } => {
-            Some(("POST", "/v1/history/undo", Some(json!({"steps": steps}))))
-        }
-        Command::HistoryRedo { steps } => {
-            Some(("POST", "/v1/history/redo", Some(json!({"steps": steps}))))
-        }
-        Command::ViewZoomFactor { factor } => {
-            Some(("POST", "/v1/view/zoom", Some(json!({"factor": factor}))))
-        }
-        Command::ViewZoomStep { step } => Some((
-            "POST",
-            "/v1/view/zoom",
-            Some(json!({"step": step.as_str()})),
-        )),
-        _ => canvas_request(cmd)
-            .or_else(|| draw_request(cmd))
-            .or_else(|| select_request(cmd)),
+        Command::UpdateCheck => op_request(OperationId::UpdatesCheck, None),
+        Command::CanvasPng { .. } => op_request(OperationId::CanvasPng, None),
+        Command::Op(op) => match op {
+            PaintOperation::Health | PaintOperation::State => op_request(op.operation_id(), None),
+            PaintOperation::Transform { operation, target } => op_request(
+                op.operation_id(),
+                Some(json!({"operation": operation.as_str(), "target": target.as_str()})),
+            ),
+            PaintOperation::HistoryUndo { steps } | PaintOperation::HistoryRedo { steps } => {
+                op_request(op.operation_id(), Some(json!({"steps": steps})))
+            }
+            PaintOperation::ViewZoom {
+                action: ZoomAction::Factor(factor),
+            } => op_request(op.operation_id(), Some(json!({"factor": factor}))),
+            PaintOperation::ViewZoom {
+                action: ZoomAction::Step(step),
+            } => op_request(op.operation_id(), Some(json!({"step": step.as_str()}))),
+            _ => canvas_request(op)
+                .or_else(|| draw_request(op))
+                .or_else(|| select_request(op)),
+        },
+        _ => None,
     }
 }
 
@@ -713,7 +689,8 @@ pub(crate) fn execute_update_check(opts: &GlobalOpts) -> Result<CliOutput, Runti
         None
     };
     if let Some(creds) = session
-        && let Ok((200, body)) = send_http(&creds, "GET", "/v1/updates/check", None)
+        && let Some((method, path, payload)) = command_to_request(&Command::UpdateCheck)
+        && let Ok((200, body)) = send_http(&creds, method, path, payload.as_ref())
         && let Ok(val) = serde_json::from_slice::<Value>(&body)
     {
         return Ok(CliOutput::Json(val));

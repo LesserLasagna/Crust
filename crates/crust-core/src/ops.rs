@@ -1,6 +1,7 @@
 //! Shared whole-operation drawing and placement recipes used by all Crust surfaces.
 
 use crate::canvas::{Canvas, CanvasError, Point, ResizeMode};
+use crate::catalog::OperationId;
 use crate::color::Color;
 use crate::selection::{PlacementGeometry, SelectionBuffer, compute_placement_geometry};
 use crate::text::TextAlign;
@@ -238,7 +239,28 @@ pub struct EyedropperSpec {
     pub slot: ColorSlot,
 }
 
-/// Unified typed operation decoded by the `crust-api` server from `crust_core::catalog`.
+/// Coarse functional family for a [`PaintOperation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OperationGroup {
+    /// Server readiness check.
+    Health,
+    /// Document/canvas metadata snapshot.
+    State,
+    /// Canvas lifecycle and geometry operations.
+    Canvas,
+    /// Drawing and color-sampling operations.
+    Draw,
+    /// Active selection and clipboard operations.
+    Selection,
+    /// Whole-image or selection pixel transforms.
+    Transform,
+    /// History undo/redo operations.
+    History,
+    /// Viewport zoom adjustments.
+    View,
+}
+
+/// Unified typed operation shared by `crust-cli` and the `crust-api` server decoder.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PaintOperation {
     /// Authenticated API server health probe.
@@ -335,6 +357,75 @@ pub enum PaintOperation {
         /// Requested zoom action.
         action: ZoomAction,
     },
+}
+
+impl PaintOperation {
+    /// Returns the canonical catalogue [`OperationId`] for this operation.
+    #[must_use]
+    pub const fn operation_id(&self) -> OperationId {
+        match self {
+            Self::Health => OperationId::Health,
+            Self::State => OperationId::StateGet,
+            Self::CanvasNew(_) => OperationId::CanvasNew,
+            Self::CanvasOpen(_) => OperationId::CanvasOpen,
+            Self::CanvasPlace(_) => OperationId::CanvasPlace,
+            Self::CanvasSave(_) => OperationId::CanvasSave,
+            Self::CanvasResize(_) => OperationId::CanvasResize,
+            Self::CanvasClear(_) => OperationId::CanvasClear,
+            Self::DrawStroke(_) => OperationId::DrawStroke,
+            Self::DrawShape(_) => OperationId::DrawShape,
+            Self::DrawFill(_) => OperationId::DrawFill,
+            Self::DrawText(_) => OperationId::DrawText,
+            Self::DrawEyedropper(_) => OperationId::DrawEyedropper,
+            Self::SelectionSet { .. } => OperationId::SelectionSet,
+            Self::SelectionMove { .. } => OperationId::SelectionMove,
+            Self::SelectionCommit => OperationId::SelectionCommit,
+            Self::SelectionCancel => OperationId::SelectionCancel,
+            Self::SelectionCut => OperationId::SelectionCut,
+            Self::SelectionCopy => OperationId::SelectionCopy,
+            Self::SelectionPaste { .. } => OperationId::SelectionPaste,
+            Self::SelectionResize { .. } => OperationId::SelectionResize,
+            Self::SelectionDelete => OperationId::SelectionDelete,
+            Self::SelectionCrop => OperationId::SelectionCrop,
+            Self::Transform { .. } => OperationId::TransformApply,
+            Self::HistoryUndo { .. } => OperationId::HistoryUndo,
+            Self::HistoryRedo { .. } => OperationId::HistoryRedo,
+            Self::ViewZoom { .. } => OperationId::ViewZoom,
+        }
+    }
+
+    /// Returns the coarse [`OperationGroup`] for dispatching this operation.
+    #[must_use]
+    pub const fn group(&self) -> OperationGroup {
+        match self {
+            Self::Health => OperationGroup::Health,
+            Self::State => OperationGroup::State,
+            Self::CanvasNew(_)
+            | Self::CanvasOpen(_)
+            | Self::CanvasPlace(_)
+            | Self::CanvasSave(_)
+            | Self::CanvasResize(_)
+            | Self::CanvasClear(_) => OperationGroup::Canvas,
+            Self::DrawStroke(_)
+            | Self::DrawShape(_)
+            | Self::DrawFill(_)
+            | Self::DrawText(_)
+            | Self::DrawEyedropper(_) => OperationGroup::Draw,
+            Self::SelectionSet { .. }
+            | Self::SelectionMove { .. }
+            | Self::SelectionCommit
+            | Self::SelectionCancel
+            | Self::SelectionCut
+            | Self::SelectionCopy
+            | Self::SelectionPaste { .. }
+            | Self::SelectionResize { .. }
+            | Self::SelectionDelete
+            | Self::SelectionCrop => OperationGroup::Selection,
+            Self::Transform { .. } => OperationGroup::Transform,
+            Self::HistoryUndo { .. } | Self::HistoryRedo { .. } => OperationGroup::History,
+            Self::ViewZoom { .. } => OperationGroup::View,
+        }
+    }
 }
 
 /// Freehand stroke tool vocabulary shared across CLI, HTTP API, MCP, and core.

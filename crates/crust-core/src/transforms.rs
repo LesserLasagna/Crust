@@ -49,6 +49,19 @@ impl ImageTransform {
     pub fn from_wire(raw: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|op| op.as_str() == raw)
     }
+
+    /// Parses a canonical `snake_case` or CLI `kebab-case` transform name.
+    #[must_use]
+    pub fn from_wire_or_kebab(raw: &str) -> Option<Self> {
+        Self::from_wire(raw).or_else(|| {
+            Self::ALL.into_iter().find(|op| {
+                op.as_str()
+                    .bytes()
+                    .map(|byte| if byte == b'_' { b'-' } else { byte })
+                    .eq(raw.bytes())
+            })
+        })
+    }
 }
 
 /// Computes target dimensions `(new_width, new_height)` after applying `transform`.
@@ -375,6 +388,43 @@ mod tests {
         assert_eq!(transform_rgba(0, 2, &[], ImageTransform::Rotate90Cw), None);
         assert_eq!(
             transform_rgba(2, 2, &[0_u8; 8], ImageTransform::InvertColors),
+            None
+        );
+    }
+
+    #[test]
+    fn from_wire_or_kebab_accepts_both_spellings_and_rejects_unknown() {
+        for (snake, kebab, expected) in [
+            (
+                "flip_horizontal",
+                "flip-horizontal",
+                ImageTransform::FlipHorizontal,
+            ),
+            (
+                "flip_vertical",
+                "flip-vertical",
+                ImageTransform::FlipVertical,
+            ),
+            ("rotate_90_cw", "rotate-90-cw", ImageTransform::Rotate90Cw),
+            (
+                "rotate_90_ccw",
+                "rotate-90-ccw",
+                ImageTransform::Rotate90Ccw,
+            ),
+            ("rotate_180", "rotate-180", ImageTransform::Rotate180),
+            (
+                "invert_colors",
+                "invert-colors",
+                ImageTransform::InvertColors,
+            ),
+        ] {
+            assert_eq!(ImageTransform::from_wire_or_kebab(snake), Some(expected));
+            assert_eq!(ImageTransform::from_wire_or_kebab(kebab), Some(expected));
+        }
+        assert_eq!(ImageTransform::from_wire_or_kebab("unknown"), None);
+        assert_eq!(ImageTransform::from_wire_or_kebab("rotate_90-cw"), None);
+        assert_eq!(
+            ImageTransform::from_wire_or_kebab("flip-horizontal_extra"),
             None
         );
     }
