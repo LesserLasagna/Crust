@@ -66,7 +66,7 @@ class ReviewGateTests(unittest.TestCase):
             pre_push_verified_bot_ids=frozenset({"f-1"}),
         )
         self.assertEqual(res.verified_bot_ids, frozenset({"f-1"}))
-        self.assertEqual(reads["c"], 3)
+        self.assertEqual(reads["c"], 2)
 
         # An unverified new bot thread appearing during pending review MUST still fail closed.
         thread_calls = {"n": 0}
@@ -185,6 +185,58 @@ class ReviewGateTests(unittest.TestCase):
                 pre_push_verified_bot_ids=frozenset({"f-1"}),
             )
 
+    def rejects_post_push_fallback_when_droid_completes_with_dismissed_finding(self):
+        reads = {"c": 0}
+        pending = active_comment(903)
+        dismissed = summary_comment(
+            903,
+            [{"id": "f-1", "sev": "P2", "state": "dismissed"}],
+            head=HEAD_A,
+            base=BASE_B,
+        )
+
+        def comments_fn(_p):
+            reads["c"] += 1
+            return [pending] if reads["c"] == 1 else [dismissed]
+
+        # Second call to runs/903 sees completed summary run.
+        run_calls = {"n": 0}
+
+        def run_fn():
+            run_calls["n"] += 1
+            return (
+                review_run(42, status="queued", conclusion=None)
+                if run_calls["n"] == 1
+                else review_run(42, conclusion="success")
+            )
+
+        forge = StubForge(comments_fn=comments_fn, runs={903: run_fn})
+        _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
+        with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
+            delivery.check_pr_admissibility(
+                GateIntent.VERIFY_POST_PUSH,
+                expected_head=HEAD_A,
+                pre_push_verified_bot_ids=frozenset({"f-1"}),
+            )
+
+    def blocks_completed_prepare_worker_when_late_lean_review_arrives(self):
+        reads = {"c": 0}
+        summary = summary_comment(904, [], head=HEAD_A, base=BASE_B)
+        lean = _lean_findings_comment()
+
+        def comments_fn(_p):
+            reads["c"] += 1
+            return [summary] if reads["c"] == 1 else [summary, lean]
+
+        forge = StubForge(comments_fn=comments_fn, runs={904: review_run(42)})
+        _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads())
+        with self.assertRaisesRegex(ValueError, "unaddressed Claude lean-review findings"):
+            delivery.check_pr_admissibility(
+                GateIntent.PREPARE_WORKER,
+                expected_head=HEAD_A,
+                refresh_kind="active_change",
+            )
+
     def readiness_scan_skips_truncated_comments_and_reports_stale_workflow(self):
         class FakeReadinessForge:
             repository = "LesserLasagna/Crust"
@@ -255,6 +307,8 @@ def load_tests(_loader, _tests, _pattern):
             "validates_intent_and_argument_combinations",
             "verify_merge_ready_blocks_lean_findings_bot_threads_and_changes_requested",
             "blocks_post_push_pending_admission_when_lean_review_finding_arrives",
+            "rejects_post_push_fallback_when_droid_completes_with_dismissed_finding",
+            "blocks_completed_prepare_worker_when_late_lean_review_arrives",
             "readiness_scan_skips_truncated_comments_and_reports_stale_workflow",
         )
     )

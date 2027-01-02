@@ -239,7 +239,7 @@ class DeliveryRaceTests(unittest.TestCase):
                 expected_head=HEAD_A,
                 pre_push_verified_bot_ids=frozenset({"f-1"}),
             )
-        self.assertEqual(reads["c"], 2)
+        self.assertEqual(reads["c"], 3)
 
     def recovers_promoted_draft_after_main_movement_in_scorer_and_partial_handoff(self):
         for refresh_kind, expected_stage in (("active_change", None), ("partial_handoff", "score")):

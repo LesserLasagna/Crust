@@ -322,8 +322,42 @@ class ReviewGate:
                     refreshed.bot_thread_ids, review_state, is_resolved
                 )
 
-    def _admit_pre_push_pending(self, snap, expected_head, pre_push_verified_bot_ids):
+    def _admit_pre_push_pending(
+        self, snap, expected_head, pre_push_verified_bot_ids, *, check_lean=False
+    ):
         if pre_push_verified_bot_ids is not None:
+            comments_after = self.delivery.c.forge.fetch_issue_comments(snap.pr_number)
+            if unaddressed_lean_review(comments_after, snap.head_oid, snap.base_oid):
+                raise ValueError(LEAN_UNADDRESSED_MSG)
+            try:
+                _, review_state_after, is_resolved_after = completed_review_details(
+                    self.delivery.c.forge,
+                    comments_after,
+                    snap.head_oid,
+                    snap.pr_number,
+                    "main",
+                    snap.base_oid,
+                    require_resolved=False,
+                )
+            except (Cancelled, BudgetExhausted):
+                raise
+            except (ReviewEvidenceMissing, ReviewEvidencePending):
+                pass
+            else:
+                comments_final = self.delivery.c.forge.fetch_issue_comments(snap.pr_number)
+                if unaddressed_lean_review(comments_final, snap.head_oid, snap.base_oid):
+                    raise ValueError(LEAN_UNADDRESSED_MSG)
+                refreshed = self.snapshot_pr_state(
+                    snap.pr_number,
+                    expected_head=snap.head_oid,
+                    expected_base=snap.base_oid,
+                    expected_draft=snap.is_draft,
+                )
+                verified = verify_bot_thread_eligibility(
+                    refreshed.bot_thread_ids, review_state_after, is_resolved_after
+                )
+                return AdmissibilityResult(verified)
+        elif check_lean:
             comments_after = self.delivery.c.forge.fetch_issue_comments(snap.pr_number)
             if unaddressed_lean_review(comments_after, snap.head_oid, snap.base_oid):
                 raise ValueError(LEAN_UNADDRESSED_MSG)
@@ -402,6 +436,10 @@ class ReviewGate:
                     return AdmissibilityResult(refreshed_ids)
                 return AdmissibilityResult(verified)
 
+        if intent is GateIntent.PREPARE_WORKER:
+            comments_after = d.c.forge.fetch_issue_comments(snap.pr_number)
+            if unaddressed_lean_review(comments_after, snap.head_oid, snap.base_oid):
+                raise ValueError(LEAN_UNADDRESSED_MSG)
         refreshed = self.snapshot_pr_state(
             snap.pr_number,
             expected_head=snap.head_oid,
@@ -417,26 +455,7 @@ class ReviewGate:
             and snap.head_oid == expected_head
             and refreshed.bot_thread_ids <= pre_push_verified_bot_ids
         ):
-            comments_after = d.c.forge.fetch_issue_comments(snap.pr_number)
-            try:
-                _, review_state_after, is_resolved_after = completed_review_details(
-                    d.c.forge, comments_after, snap.head_oid, snap.pr_number, "main", snap.base_oid,
-                    require_resolved=False,
-                )
-            except (Cancelled, BudgetExhausted):
-                raise
-            except (ReviewEvidenceMissing, ReviewEvidencePending):
-                return self._admit_pre_push_pending(snap, expected_head, pre_push_verified_bot_ids)
-            final = self.snapshot_pr_state(
-                snap.pr_number,
-                expected_head=snap.head_oid,
-                expected_base=snap.base_oid,
-                expected_draft=snap.is_draft,
-            )
-            verified = verify_bot_thread_eligibility(
-                final.bot_thread_ids, review_state_after, is_resolved_after
-            )
-            return AdmissibilityResult(verified)
+            return self._admit_pre_push_pending(snap, expected_head, pre_push_verified_bot_ids)
         raise ValueError(THREADS_BLOCKING_MSG)
 
     def check_admissibility(
@@ -480,7 +499,9 @@ class ReviewGate:
                 fallback = (
                     pre_push_verified_bot_ids if intent is GateIntent.VERIFY_POST_PUSH else None
                 )
-                return self._admit_pre_push_pending(snap, expected_head, fallback)
+                return self._admit_pre_push_pending(
+                    snap, expected_head, fallback, check_lean=(intent is GateIntent.PREPARE_WORKER)
+                )
             except ReviewEvidenceMissing:
                 return self._handle_missing_evidence(
                     intent,
@@ -490,6 +511,10 @@ class ReviewGate:
                     pre_push_verified_bot_ids=pre_push_verified_bot_ids,
                     refresh_kind=refresh_kind,
                 )
+            if intent in (GateIntent.PREPARE_WORKER, GateIntent.VERIFY_POST_PUSH):
+                comments_after = d.c.forge.fetch_issue_comments(snap.pr_number)
+                if unaddressed_lean_review(comments_after, snap.head_oid, snap.base_oid):
+                    raise ValueError(LEAN_UNADDRESSED_MSG)
             refreshed = self.snapshot_pr_state(
                 snap.pr_number,
                 expected_head=snap.head_oid,
