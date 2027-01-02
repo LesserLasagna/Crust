@@ -85,6 +85,20 @@ pub enum ResizeMode {
     Stretch,
 }
 
+impl ResizeMode {
+    /// All supported resize modes in canonical wire order.
+    pub const ALL: [Self; 2] = [Self::Crop, Self::Stretch];
+
+    /// Returns the lowercase wire name (`"crop"` or `"stretch"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Crop => "crop",
+            Self::Stretch => "stretch",
+        }
+    }
+}
+
 /// Tightly-packed RGBA8 pixel buffer with dirty tracking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Canvas {

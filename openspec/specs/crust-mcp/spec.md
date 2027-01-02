@@ -66,12 +66,17 @@ Defines Crust's full-fledged Model Context Protocol server (`crust-mcp`) exposin
 - THEN stdout prints `crust-mcp <release_version>` and `initialize` returns `serverInfo.version` equal to `crust_core::version::release_version()`
 
 ### Requirement: Typed CLI-Backed MCP Tool Catalog
-`crust-mcp` SHALL register typed MCP tools across meta/state (`health`, `state_get`, `crust_get_meta`, `crust_check_updates`), `canvas_*` (`new`, `open`, `save`, `resize`, `clear`, `png`), `draw_*` (`stroke`, `shape`, `fill`, `text`, `eyedropper`), `selection_*` (`set`, `move`, `commit`, `cancel`, `cut`, `copy`, `paste`, `delete`, `crop`), `transform_apply`, `history_*` (`undo`, `redo`), and `view_zoom`, delegating via `crust-cli --json` with optional `file` target.
+`crust-mcp` SHALL derive its typed MCP tool schemas and `crust-cli --json` argv mappings from the shared `crust-core` operation catalogue across meta/state (`health`, `state_get`, `crust_get_meta`, `crust_check_updates`), `canvas_*`, `draw_*`, `selection_*`, `transform_apply`, `history_*`, and `view_zoom`, accepting optional `file` on file-capable tools and rejecting explicit `file` on non-file-capable tools with JSON-RPC `-32602` before spawning `crust-cli`.
 
 #### Scenario: MCP tool call validates parameters and spawns bounded crust-cli argv
 - GIVEN an initialized `crust-mcp` stdio session
-- WHEN a client sends `tools/call` for any documented tool with optional `file` target
+- WHEN a client sends `tools/call` for any documented tool (with optional `file` target only on file-capable tools)
 - THEN `crust-mcp` translates the JSON payload into explicit `crust-cli` argv flags plus `--json` with zero shell interpolation and returns structured JSON tool content (or `isError: true` on CLI failure)
+
+#### Scenario: Non-file-capable MCP tool rejects explicit file target before spawning
+- GIVEN an initialized `crust-mcp` stdio session (including with a configured or discovered live session)
+- WHEN a client calls a non-file-capable tool (such as `selection_delete`, `history_undo`, `crust_get_meta`, or `crust_check_updates`) with an explicit `file` argument
+- THEN `crust-mcp` returns JSON-RPC `-32602` naming `file` and spawns zero `crust-cli` processes
 
 ### Requirement: Brush Tip Parameter for Stroke Tool
 `crust-mcp` SHALL expose optional `tip` (`round`, `square`, `pixel_1px`, `diamond`, `dither`) on the `draw_stroke` MCP tool schema and forward `--tip <value>` directly via argv to `crust-cli --json` with zero shell interpolation.

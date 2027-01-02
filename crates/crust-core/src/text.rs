@@ -20,6 +20,12 @@ pub const MAX_FONT_SIZE: u32 = 128;
 pub const DEFAULT_FONT_SIZE: u32 = 16;
 /// Maximum supported text outline width in pixels.
 pub const MAX_OUTLINE_WIDTH: u32 = 8;
+/// Smallest supported integer text scale multiplier (`8px` glyphs).
+pub const MIN_TEXT_SCALE: u32 = 1;
+/// Largest supported integer text scale multiplier (`128px` glyphs).
+pub const MAX_TEXT_SCALE: u32 = MAX_FONT_SIZE / GLYPH_HEIGHT;
+/// Maximum number of characters allowed in a single text draw operation.
+pub const MAX_TEXT_CHARS: usize = 4096;
 
 /// Horizontal line alignment for multi-line text rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +39,9 @@ pub enum TextAlign {
 }
 
 impl TextAlign {
+    /// All supported horizontal alignments in canonical wire order.
+    pub const ALL: [Self; 3] = [Self::Left, Self::Center, Self::Right];
+
     /// Returns the lowercase wire name (`"left"`, `"center"`, or `"right"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {

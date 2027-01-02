@@ -20,6 +20,31 @@ pub enum ImageTransform {
     InvertColors,
 }
 
+impl ImageTransform {
+    /// All supported transformations in canonical wire/schema order.
+    pub const ALL: [Self; 6] = [
+        Self::FlipHorizontal,
+        Self::FlipVertical,
+        Self::Rotate90Cw,
+        Self::Rotate90Ccw,
+        Self::Rotate180,
+        Self::InvertColors,
+    ];
+
+    /// Returns the canonical `snake_case` wire name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FlipHorizontal => "flip_horizontal",
+            Self::FlipVertical => "flip_vertical",
+            Self::Rotate90Cw => "rotate_90_cw",
+            Self::Rotate90Ccw => "rotate_90_ccw",
+            Self::Rotate180 => "rotate_180",
+            Self::InvertColors => "invert_colors",
+        }
+    }
+}
+
 /// Computes target dimensions `(new_width, new_height)` after applying `transform`.
 const fn transformed_dimensions(width: u32, height: u32, transform: ImageTransform) -> (u32, u32) {
     match transform {

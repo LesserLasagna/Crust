@@ -744,3 +744,130 @@ fn draw_stroke_tip_schema_and_argv_forwarding() {
         ]
     );
 }
+
+#[test]
+fn mcp_tool_catalog_matches_core_operation_catalogue() {
+    use crust_core::catalog::{FieldType, OPERATIONS};
+
+    let listed = crate::tools::list_tools_json();
+    let tools = listed.as_array().unwrap();
+    let expected: Vec<_> = OPERATIONS
+        .iter()
+        .filter(|spec| spec.mcp_name.is_some())
+        .collect();
+    assert_eq!(tools.len(), expected.len());
+
+    for (tool, spec) in tools.iter().zip(expected.iter()) {
+        assert_eq!(tool["name"], json!(spec.mcp_name.unwrap()));
+        let schema = &tool["inputSchema"];
+        let props = schema["properties"].as_object().unwrap();
+        assert_eq!(props.contains_key("file"), spec.supports_file);
+        for field in spec.fields {
+            let prop = &props[field.name];
+            match field.kind {
+                FieldType::Enum(e) => assert_eq!(prop["enum"], json!(e.wire_values())),
+                FieldType::Integer { min, max } => {
+                    assert_eq!(prop.get("minimum").and_then(Value::as_i64), min);
+                    assert_eq!(prop.get("maximum").and_then(Value::as_i64), max);
+                }
+                FieldType::Number { min, max } => {
+                    assert_eq!(prop.get("minimum").and_then(Value::as_f64), min);
+                    assert_eq!(prop.get("maximum").and_then(Value::as_f64), max);
+                }
+                FieldType::StrokePoints => {
+                    assert_eq!(prop["minItems"], json!(1));
+                    assert_eq!(prop["maxItems"], json!(crust_core::MAX_STROKE_POINTS));
+                }
+                _ => {}
+            }
+        }
+        let req: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let expected_req: Vec<&str> = spec
+            .fields
+            .iter()
+            .filter(|f| f.mcp_required)
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(req, expected_req);
+    }
+}
+
+#[test]
+fn live_only_tools_reject_explicit_file_before_spawning_even_with_live_session() {
+    let requests = vec![
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"selection_delete","arguments":{"file":"/tmp/other.png"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"history_undo","arguments":{"steps":1,"file":"/tmp/other.png"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"crust_get_meta","arguments":{"file":"/tmp/other.png"}}}),
+    ];
+    let (replies, calls) = roundtrip_lines(&requests, Vec::new());
+    assert!(
+        calls.is_empty(),
+        "expected zero spawned CLI calls, got {calls:?}"
+    );
+    for reply in &replies {
+        assert_eq!(reply["error"]["code"], -32602);
+        let msg = reply["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("file") && !msg.contains("live crust GUI session"),
+            "unexpected error message: {msg}"
+        );
+    }
+}
+
+#[test]
+fn all_catalogued_mcp_tools_translate_minimal_valid_arguments_to_cli_argv() {
+    use crust_core::catalog::{FieldType, OPERATIONS};
+
+    fn sample_value(kind: FieldType) -> Value {
+        match kind {
+            FieldType::Int32 => json!(1),
+            FieldType::Integer { min, .. } => json!(min.unwrap_or(1)),
+            FieldType::Number { min, .. } => json!(min.unwrap_or(1.0)),
+            FieldType::String { .. } | FieldType::NullableString { .. } => json!("sample"),
+            FieldType::RgbaHex => json!("#ff0000"),
+            FieldType::Boolean => json!(true),
+            FieldType::Point => json!({"x": 1, "y": 2}),
+            FieldType::StrokePoints => json!([{"x": 1, "y": 2}]),
+            FieldType::Enum(e) => json!(e.wire_values()[0]),
+        }
+    }
+
+    let mut checked = 0usize;
+    for spec in OPERATIONS {
+        let Some(name) = spec.mcp_name else {
+            continue;
+        };
+        let mut params = serde_json::Map::new();
+        for field in spec.fields {
+            let pick =
+                field.mcp_required || spec.one_of_required.first().copied() == Some(field.name);
+            if pick {
+                params.insert(field.name.to_owned(), sample_value(field.kind));
+            }
+        }
+        let argv = crate::tools::tool_call_to_argv_with_target(name, &Value::Object(params), false)
+            .unwrap_or_else(|err| panic!("tool '{name}' failed minimal argv translation: {err}"));
+        let prefix: Vec<String> = spec.cli_command.iter().map(|s| (*s).to_owned()).collect();
+        assert!(
+            argv.starts_with(&prefix),
+            "tool '{name}' argv {argv:?} did not start with {prefix:?}"
+        );
+        assert_eq!(
+            argv.last().map(String::as_str),
+            Some("--json"),
+            "tool '{name}' argv {argv:?} did not end with --json"
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 30);
+    assert_eq!(
+        crate::tools::tool_call_to_argv_with_target("view_zoom", &json!({"step": "in"}), false)
+            .unwrap(),
+        vec!["view", "zoom", "--step", "in", "--json"]
+    );
+}
