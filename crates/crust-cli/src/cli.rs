@@ -338,8 +338,8 @@ fn parse_point_str(raw: &str, flag: &str) -> Result<Point, CliUsageError> {
 fn parse_optional_path(
     spec: &OperationSpec,
     args: &[String],
-    cmd_name: &str,
 ) -> Result<Option<String>, CliUsageError> {
+    let cmd_name = spec.cli_command.join(" ");
     let mut path = None;
     let mut idx = 0;
     while let Some(arg) = args.get(idx) {
@@ -387,7 +387,7 @@ fn parse_canvas_open(
     spec: &OperationSpec,
     args: &[String],
 ) -> Result<PaintOperation, CliUsageError> {
-    let resolved = parse_optional_path(spec, args, "canvas open")?
+    let resolved = parse_optional_path(spec, args)?
         .ok_or_else(|| usage_err("canvas open requires --path <file.png>"))?;
     if resolved.is_empty() {
         return Err(usage_err("canvas open --path must not be empty"));
@@ -430,7 +430,7 @@ fn parse_canvas_save(
     spec: &OperationSpec,
     args: &[String],
 ) -> Result<PaintOperation, CliUsageError> {
-    let path = parse_optional_path(spec, args, "canvas save")?;
+    let path = parse_optional_path(spec, args)?;
     if path.as_deref() == Some("") {
         return Err(usage_err("canvas save --path must not be empty"));
     }
@@ -928,6 +928,11 @@ fn parse_select_resize(
     })
 }
 
+fn parse_transform_op(raw: &str) -> Result<ImageTransform, CliUsageError> {
+    ImageTransform::from_wire_or_kebab(raw)
+        .ok_or_else(|| usage_err(format!("Unknown transform operation '{raw}'")))
+}
+
 fn parse_transform(spec: &OperationSpec, args: &[String]) -> Result<PaintOperation, CliUsageError> {
     let (mut op, mut target) = (None, TransformTarget::Auto);
     let mut idx = 0;
@@ -935,11 +940,7 @@ fn parse_transform(spec: &OperationSpec, args: &[String]) -> Result<PaintOperati
         idx += 1;
         match field_name(spec, arg) {
             Some("operation") => {
-                let raw = take_value(args, &mut idx, arg)?;
-                op =
-                    Some(ImageTransform::from_wire_or_kebab(raw).ok_or_else(|| {
-                        usage_err(format!("Unknown transform operation '{raw}'"))
-                    })?);
+                op = Some(parse_transform_op(take_value(args, &mut idx, arg)?)?);
             }
             Some("target") => {
                 let raw = take_value(args, &mut idx, arg)?;
@@ -950,10 +951,7 @@ fn parse_transform(spec: &OperationSpec, args: &[String]) -> Result<PaintOperati
                 })?;
             }
             _ if !arg.starts_with('-') && op.is_none() => {
-                op =
-                    Some(ImageTransform::from_wire_or_kebab(arg).ok_or_else(|| {
-                        usage_err(format!("Unknown transform operation '{arg}'"))
-                    })?);
+                op = Some(parse_transform_op(arg)?);
             }
             _ => {
                 return Err(usage_err(format!("Unknown argument '{arg}' for transform")));
@@ -1020,23 +1018,18 @@ fn parse_view_zoom(spec: &OperationSpec, args: &[String]) -> Result<PaintOperati
             _ => return Err(usage_err(format!("Unknown option '{flag}' for view zoom"))),
         }
     }
-    if !spec.satisfies_one_of(|k| match k {
-        "factor" => factor.is_some(),
-        "step" => step.is_some(),
-        _ => false,
-    }) {
-        return Err(usage_err(
-            "view zoom requires exactly one of --factor or --step",
-        ));
-    }
-    let action = match (factor, step) {
-        (Some(f), None) => ZoomAction::Factor(f),
-        (None, Some(s)) => ZoomAction::Step(s),
-        _ => {
-            return Err(usage_err(
-                "view zoom requires exactly one of --factor or --step",
-            ));
-        }
-    };
+    let action = spec
+        .satisfies_one_of(|k| match k {
+            "factor" => factor.is_some(),
+            "step" => step.is_some(),
+            _ => false,
+        })
+        .then(|| {
+            factor
+                .map(ZoomAction::Factor)
+                .or_else(|| step.map(ZoomAction::Step))
+        })
+        .flatten()
+        .ok_or_else(|| usage_err("view zoom requires exactly one of --factor or --step"))?;
     Ok(PaintOperation::ViewZoom { action })
 }

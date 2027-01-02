@@ -445,10 +445,10 @@ fn send_http(
 }
 
 fn op_request(
-    op: &PaintOperation,
+    id: OperationId,
     body: Option<Value>,
 ) -> Option<(&'static str, &'static str, Option<Value>)> {
-    let spec = catalog_operation(op.operation_id())?;
+    let spec = catalog_operation(id)?;
     Some((spec.method.as_str(), spec.path, body))
 }
 
@@ -489,7 +489,7 @@ fn canvas_request(op: &PaintOperation) -> Option<(&'static str, &'static str, Op
         }
         _ => return None,
     };
-    op_request(op, body)
+    op_request(op.operation_id(), body)
 }
 
 fn draw_request(op: &PaintOperation) -> Option<(&'static str, &'static str, Option<Value>)> {
@@ -568,7 +568,7 @@ fn draw_request(op: &PaintOperation) -> Option<(&'static str, &'static str, Opti
         }
         _ => return None,
     };
-    op_request(op, body)
+    op_request(op.operation_id(), body)
 }
 
 fn select_request(op: &PaintOperation) -> Option<(&'static str, &'static str, Option<Value>)> {
@@ -607,34 +607,28 @@ fn select_request(op: &PaintOperation) -> Option<(&'static str, &'static str, Op
         }
         _ => return None,
     };
-    op_request(op, body)
+    op_request(op.operation_id(), body)
 }
 
 fn command_to_request(cmd: &Command) -> Option<(&'static str, &'static str, Option<Value>)> {
     match cmd {
-        Command::UpdateCheck => {
-            let spec = catalog_operation(OperationId::UpdatesCheck)?;
-            Some((spec.method.as_str(), spec.path, None))
-        }
-        Command::CanvasPng { .. } => {
-            let spec = catalog_operation(OperationId::CanvasPng)?;
-            Some((spec.method.as_str(), spec.path, None))
-        }
+        Command::UpdateCheck => op_request(OperationId::UpdatesCheck, None),
+        Command::CanvasPng { .. } => op_request(OperationId::CanvasPng, None),
         Command::Op(op) => match op {
-            PaintOperation::Health | PaintOperation::State => op_request(op, None),
+            PaintOperation::Health | PaintOperation::State => op_request(op.operation_id(), None),
             PaintOperation::Transform { operation, target } => op_request(
-                op,
+                op.operation_id(),
                 Some(json!({"operation": operation.as_str(), "target": target.as_str()})),
             ),
             PaintOperation::HistoryUndo { steps } | PaintOperation::HistoryRedo { steps } => {
-                op_request(op, Some(json!({"steps": steps})))
+                op_request(op.operation_id(), Some(json!({"steps": steps})))
             }
             PaintOperation::ViewZoom {
                 action: ZoomAction::Factor(factor),
-            } => op_request(op, Some(json!({"factor": factor}))),
+            } => op_request(op.operation_id(), Some(json!({"factor": factor}))),
             PaintOperation::ViewZoom {
                 action: ZoomAction::Step(step),
-            } => op_request(op, Some(json!({"step": step.as_str()}))),
+            } => op_request(op.operation_id(), Some(json!({"step": step.as_str()}))),
             _ => canvas_request(op)
                 .or_else(|| draw_request(op))
                 .or_else(|| select_request(op)),
