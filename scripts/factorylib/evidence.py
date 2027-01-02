@@ -10,6 +10,7 @@ from .contract import fields, STAGES, unique_object
 
 IDENTITY = {"version", "repository", "issue", "slug", "head", "stage"}
 RESULT_BYTES = 65536
+SHA_RE = re.compile(r"[a-f0-9]{40}")
 
 
 def load_result(path):
@@ -40,7 +41,7 @@ def text(value, name, limit=200):
 
 
 def sha(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{40}", value):
+    if not isinstance(value, str) or not SHA_RE.fullmatch(value):
         reject("invalid commit SHA")
 
 

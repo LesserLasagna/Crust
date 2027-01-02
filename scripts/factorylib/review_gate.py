@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-import re
 import time
 
+from .evidence import SHA_RE
 from .forge import (
+    REVIEW_WORKFLOW_PATH,
     ReviewEvidenceMissing,
     ReviewEvidencePending,
     completed_review,
@@ -18,7 +19,6 @@ from .forge import (
 from .pr_review import extract_lean_review_findings, unaddressed_lean_review
 from .process import BudgetExhausted, Cancelled
 
-SHA_RE = re.compile(r"[a-f0-9]{40}")
 THREADS_BLOCKING_MSG = "review threads are unresolved or exceed bounded readback"
 CHANGES_REQUESTED_MSG = "PR has requested changes; resolve before merging"
 STATE_CHANGED_MSG = "PR target, head, or draft state changed while verifying review state"
@@ -62,7 +62,6 @@ class GateIntent(str, Enum):
     PREPARE_WORKER = "prepare_worker"
     VERIFY_EXACT_HEAD = "verify_exact_head"
     VERIFY_POST_PUSH = "verify_post_push"
-    FINAL_MERGE_GUARD = "final_merge_guard"
 
 
 @dataclass(frozen=True)
@@ -75,13 +74,12 @@ class AdmissibilityResult:
 
 @dataclass(frozen=True)
 class PrLiveSnapshot:
-    """Validated live PR state and unresolved bot-thread snapshot."""
+    """Validated live PR state and unresolved bot-thread IDs."""
 
     pr_number: int
     head_oid: str
     base_oid: str
     is_draft: bool
-    bot_threads: tuple[dict, ...]
     bot_thread_ids: frozenset[str]
 
 
@@ -117,15 +115,13 @@ def verify_bot_thread_eligibility(thread_ids, review_state, is_resolved):
     return thread_ids
 
 
-def find_readiness_review_evidence(forge, repository, open_reviewable, *, total_prs, workflow):
+def find_readiness_review_evidence(forge, open_reviewable, *, total_prs):
     """Scan open reviewable PRs for current-main review evidence or stale-workflow classification."""
     stale_workflow = None
     main_workflow = None
     for pr in open_reviewable:
         try:
-            comments = forge.api(f"issues/{pr['number']}/comments?per_page=100")
-            if len(comments) >= 100:
-                continue
+            comments = forge.fetch_issue_comments(pr["number"])
             try:
                 run_id = completed_review(
                     forge,
@@ -150,8 +146,8 @@ def find_readiness_review_evidence(forge, repository, open_reviewable, *, total_
                 ):
                     continue
                 if main_workflow is None:
-                    main_workflow = forge.file(workflow)
-                if forge.file(workflow, ref=head_sha) == main_workflow:
+                    main_workflow = forge.file(REVIEW_WORKFLOW_PATH)
+                if forge.file(REVIEW_WORKFLOW_PATH, ref=head_sha) == main_workflow:
                     continue
                 run_id = completed_review(
                     forge,
@@ -163,12 +159,7 @@ def find_readiness_review_evidence(forge, repository, open_reviewable, *, total_
                     require_resolved=False,
                     workflow_ref=base_sha,
                 )
-                comparison = forge.read(
-                    "api",
-                    f"repos/{repository}/compare/{base_sha}...main",
-                    "--jq",
-                    "{status: .status}",
-                )
+                comparison = forge.api(f"compare/{base_sha}...main")
                 if isinstance(comparison, dict) and comparison.get("status") == "ahead":
                     stale_workflow = (pr["number"], run_id)
         except ValueError:
@@ -180,11 +171,19 @@ def find_readiness_review_evidence(forge, repository, open_reviewable, *, total_
     return ReadinessEvidenceResult("missing")
 
 
+def _read_threads_checked(delivery, pr_number, *, allow_bot_threads=True):
+    """Read live review threads and fail closed on blocking threads, bot threads, or veto."""
+    _, pr_data, bot_threads, blocking_threads = delivery.read_pr_threads(pr_number)
+    if blocking_threads or (not allow_bot_threads and bot_threads):
+        raise ValueError(THREADS_BLOCKING_MSG)
+    if pr_data.get("reviewDecision") == "CHANGES_REQUESTED":
+        raise ValueError(CHANGES_REQUESTED_MSG)
+    return frozenset(thread["finding_id"] for thread in bot_threads)
+
+
 def _validate_admissibility_args(intent, expected_head, pre_push_verified_bot_ids):
     if not isinstance(intent, GateIntent):
         raise ValueError(f"unsupported gate intent: {intent!r}")
-    if intent is GateIntent.FINAL_MERGE_GUARD:
-        raise ValueError("use verify_merge_ready for final merge guard checks")
     if intent is GateIntent.VERIFY_POST_PUSH:
         if expected_head is None:
             raise ValueError("pre-push finding fallback requires an exact expected checkpoint head")
@@ -208,7 +207,6 @@ class ReviewGate:
         expected_base=None,
         expected_draft=None,
         stale_base_on_move=False,
-        allow_bot_threads=True,
         head_mismatch_error=STATE_CHANGED_MSG,
         target_not_main_error=STATE_CHANGED_MSG,
         state_changed_error=STATE_CHANGED_MSG,
@@ -217,11 +215,7 @@ class ReviewGate:
         """Read live threads, review decision, and PR view; fail closed on any veto or drift."""
         d = self.delivery
         with d._bounded_forge(deadline):
-            _, pr_data, bot_threads, blocking_threads = d.read_pr_threads(pr_number)
-            if blocking_threads or (not allow_bot_threads and bot_threads):
-                raise ValueError(THREADS_BLOCKING_MSG)
-            if pr_data.get("reviewDecision") == "CHANGES_REQUESTED":
-                raise ValueError(CHANGES_REQUESTED_MSG)
+            bot_thread_ids = _read_threads_checked(d, pr_number, allow_bot_threads=True)
             pr_view = d.view(pr_number)
             head_oid = pr_view.get("headRefOid") or ""
             base_oid = pr_view.get("baseRefOid") or ""
@@ -240,14 +234,12 @@ class ReviewGate:
                 if stale_base_on_move:
                     raise StaleBaseDuringReviewWait(expected_base, promoted=expected_draft is not True)
                 raise ValueError(state_changed_error)
-            bot_tuple = tuple(bot_threads)
             return PrLiveSnapshot(
                 pr_number=pr_number,
                 head_oid=head_oid,
                 base_oid=base_oid,
                 is_draft=is_draft,
-                bot_threads=bot_tuple,
-                bot_thread_ids=frozenset(thread["finding_id"] for thread in bot_tuple),
+                bot_thread_ids=bot_thread_ids,
             )
 
     def await_review_evidence(self, pr_number, expected_head, *, promote, expected_base):
@@ -332,6 +324,9 @@ class ReviewGate:
             expected_base=snap.base_oid,
             expected_draft=snap.is_draft,
         )
+        comments_after = self.delivery.c.forge.fetch_issue_comments(snap.pr_number)
+        if unaddressed_lean_review(comments_after, snap.head_oid, snap.base_oid):
+            raise ValueError(LEAN_UNADDRESSED_MSG)
         if not refreshed.bot_thread_ids:
             return AdmissibilityResult(frozenset())
         if (
@@ -661,15 +656,10 @@ class ReviewGate:
                 fresh_findings, source="droid-review", deadline=deadline
             )
 
-    def verify_merge_ready(self, pr_number, *, expected_head, expected_base, deadline=None):
+    def verify_merge_ready(self, pr_number, *, expected_head, expected_base):
         """Final TOCTOU guard before merge: no lean findings, no unresolved threads, no veto."""
         d = self.delivery
-        with d._bounded_forge(deadline):
-            final_comments = d.c.forge.fetch_issue_comments(pr_number)
-            if unaddressed_lean_review(final_comments, expected_head, expected_base):
-                raise ValueError(LEAN_UNADDRESSED_MSG)
-            _, pr_data, bot_threads, blocking_threads = d.read_pr_threads(pr_number)
-            if blocking_threads or bot_threads:
-                raise ValueError(THREADS_BLOCKING_MSG)
-            if pr_data.get("reviewDecision") == "CHANGES_REQUESTED":
-                raise ValueError(CHANGES_REQUESTED_MSG)
+        final_comments = d.c.forge.fetch_issue_comments(pr_number)
+        if unaddressed_lean_review(final_comments, expected_head, expected_base):
+            raise ValueError(LEAN_UNADDRESSED_MSG)
+        _read_threads_checked(d, pr_number, allow_bot_threads=False)

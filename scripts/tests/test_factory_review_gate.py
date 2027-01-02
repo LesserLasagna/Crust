@@ -65,7 +65,7 @@ class ReviewGateTests(unittest.TestCase):
             pre_push_verified_bot_ids=frozenset({"f-1"}),
         )
         self.assertEqual(res.verified_bot_ids, frozenset({"f-1"}))
-        self.assertEqual(reads["c"], 2)
+        self.assertEqual(reads["c"], 3)
 
         # An unverified new bot thread appearing during pending review MUST still fail closed.
         thread_calls = {"n": 0}
@@ -90,8 +90,6 @@ class ReviewGateTests(unittest.TestCase):
         _, delivery = make_delivery(StubForge(), threads_fn=lambda _n: _threads())
         with self.assertRaisesRegex(ValueError, "unsupported gate intent"):
             delivery.check_pr_admissibility("invalid")
-        with self.assertRaisesRegex(ValueError, "verify_merge_ready"):
-            delivery.check_pr_admissibility(GateIntent.FINAL_MERGE_GUARD)
         with self.assertRaisesRegex(ValueError, "expected checkpoint head"):
             delivery.check_pr_admissibility(
                 GateIntent.VERIFY_POST_PUSH, pre_push_verified_bot_ids=frozenset()
@@ -122,6 +120,27 @@ class ReviewGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PR has requested changes"):
             d_veto.review_gate().verify_merge_ready(42, expected_head=HEAD_A, expected_base=BASE_B)
 
+    def blocks_post_push_pending_admission_when_lean_review_finding_arrives(self):
+        reads = {"c": 0}
+        pending = active_comment(902)
+        lean = _lean_findings_comment()
+
+        def comments_fn(_p):
+            reads["c"] += 1
+            return [pending] if reads["c"] == 1 else [pending, lean]
+
+        forge = StubForge(
+            comments_fn=comments_fn,
+            runs={902: review_run(42, status="queued", conclusion=None)},
+        )
+        _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
+        with self.assertRaisesRegex(ValueError, "unaddressed Claude lean-review findings"):
+            delivery.check_pr_admissibility(
+                GateIntent.VERIFY_POST_PUSH,
+                expected_head=HEAD_A,
+                pre_push_verified_bot_ids=frozenset({"f-1"}),
+            )
+
     def readiness_scan_skips_truncated_comments_and_reports_stale_workflow(self):
         class FakeReadinessForge:
             def __init__(self, comments, files, runs):
@@ -129,11 +148,15 @@ class ReviewGateTests(unittest.TestCase):
                 self._files = files
                 self._runs = runs
 
+            def fetch_issue_comments(self, pr_number):
+                comments = self._comments[pr_number]
+                if len(comments) >= 100:
+                    raise ValueError("review comment readback exceeds its bound")
+                return comments
+
             def api(self, endpoint):
-                if endpoint.startswith("issues/1/comments"):
-                    return self._comments[1]
-                if endpoint.startswith("issues/2/comments"):
-                    return self._comments[2]
+                if endpoint.startswith("compare/"):
+                    return {"status": "ahead"}
                 if endpoint.startswith("actions/workflows/"):
                     return {"total_count": 0, "workflow_runs": []}
                 if "/jobs" in endpoint:
@@ -145,11 +168,6 @@ class ReviewGateTests(unittest.TestCase):
 
             def file(self, path, ref=None):
                 return self._files[(path, ref)]
-
-            def read(self, *args):
-                if "compare/" in args[1]:
-                    return {"status": "ahead"}
-                raise AssertionError(f"unexpected read: {args}")
 
         wf = ".github/workflows/droid-review.yml"
         summary = summary_comment(700, [], head=HEAD_A, base=OLD_BASE)
@@ -170,9 +188,7 @@ class ReviewGateTests(unittest.TestCase):
             {"number": 1, "headRefOid": HEAD_A, "baseRefOid": BASE_B},
             {"number": 2, "headRefOid": HEAD_A, "baseRefOid": OLD_BASE},
         ]
-        result = find_readiness_review_evidence(
-            forge, "LesserLasagna/Crust", prs, total_prs=2, workflow=wf
-        )
+        result = find_readiness_review_evidence(forge, prs, total_prs=2)
         self.assertEqual(result.status, "stale-workflow")
         self.assertEqual((result.pr_number, result.run_id), (2, 700))
 
@@ -184,6 +200,7 @@ def load_tests(_loader, _tests, _pattern):
             "admits_missing_to_pending_transition_after_own_push_while_blocking_new_bot_threads",
             "validates_intent_and_argument_combinations",
             "verify_merge_ready_blocks_lean_findings_bot_threads_and_changes_requested",
+            "blocks_post_push_pending_admission_when_lean_review_finding_arrives",
             "readiness_scan_skips_truncated_comments_and_reports_stale_workflow",
         )
     )

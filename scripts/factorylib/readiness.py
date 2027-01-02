@@ -422,8 +422,7 @@ def online(report, contract):
                 and (pr.get("author") or {}).get("login") not in dependabot
             ]
             scan = find_readiness_review_evidence(
-                forge, contract["repository"], open_reviewable,
-                total_prs=len(prs), workflow=workflow,
+                forge, open_reviewable, total_prs=len(prs),
             )
             if scan.status == "passed":
                 report.add(
