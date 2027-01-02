@@ -159,24 +159,6 @@ pub enum Tool {
     Text,
 }
 
-impl Tool {
-    /// Returns the lowercase wire name for this tool.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pencil => "pencil",
-            Self::Eraser => "eraser",
-            Self::Fill => "fill",
-            Self::Line => "line",
-            Self::Rect => "rect",
-            Self::Ellipse => "ellipse",
-            Self::Eyedropper => "eyedropper",
-            Self::Select => "select",
-            Self::Text => "text",
-        }
-    }
-}
-
 /// Brush stamp shape for freehand rasterization (`Pencil` and `Eraser`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BrushTip {

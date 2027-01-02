@@ -43,26 +43,6 @@ impl ImageTransform {
             Self::InvertColors => "invert_colors",
         }
     }
-
-    /// Parses a canonical `snake_case` wire transform name.
-    #[must_use]
-    pub fn from_wire(raw: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|op| op.as_str() == raw)
-    }
-
-    /// Parses a canonical `snake_case` or CLI `kebab-case` transform name.
-    #[must_use]
-    pub fn from_wire_or_kebab(raw: &str) -> Option<Self> {
-        Self::from_wire(raw).or(match raw {
-            "flip-horizontal" => Some(Self::FlipHorizontal),
-            "flip-vertical" => Some(Self::FlipVertical),
-            "rotate-90-cw" => Some(Self::Rotate90Cw),
-            "rotate-90-ccw" => Some(Self::Rotate90Ccw),
-            "rotate-180" => Some(Self::Rotate180),
-            "invert-colors" => Some(Self::InvertColors),
-            _ => None,
-        })
-    }
 }
 
 /// Computes target dimensions `(new_width, new_height)` after applying `transform`.

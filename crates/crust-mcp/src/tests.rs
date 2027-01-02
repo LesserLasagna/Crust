@@ -820,3 +820,50 @@ fn live_only_tools_reject_explicit_file_before_spawning_even_with_live_session()
         );
     }
 }
+
+#[test]
+fn all_catalogued_mcp_tools_translate_minimal_valid_arguments_to_cli_argv() {
+    use crust_core::catalog::{FieldType, OPERATIONS};
+
+    fn sample_value(kind: FieldType) -> Value {
+        match kind {
+            FieldType::Integer { min, .. } => json!(min.unwrap_or(1)),
+            FieldType::Number { min, .. } => json!(min.unwrap_or(1.0)),
+            FieldType::String { .. } | FieldType::NullableString { .. } => json!("sample"),
+            FieldType::RgbaHex => json!("#ff0000"),
+            FieldType::Boolean => json!(true),
+            FieldType::Point => json!({"x": 1, "y": 2}),
+            FieldType::PointArray { .. } => json!([{"x": 1, "y": 2}]),
+            FieldType::Enum(e) => json!(e.wire_values()[0]),
+        }
+    }
+
+    let mut checked = 0usize;
+    for spec in OPERATIONS {
+        let Some(name) = spec.mcp_name else {
+            continue;
+        };
+        let mut params = serde_json::Map::new();
+        for field in spec.fields {
+            let pick =
+                field.mcp_required || spec.one_of_required.first().copied() == Some(field.name);
+            if pick {
+                params.insert(field.name.to_owned(), sample_value(field.kind));
+            }
+        }
+        let argv = crate::tools::tool_call_to_argv_with_target(name, &Value::Object(params), false)
+            .unwrap_or_else(|err| panic!("tool '{name}' failed minimal argv translation: {err}"));
+        let prefix: Vec<String> = spec.cli_command.iter().map(|s| (*s).to_owned()).collect();
+        assert!(
+            argv.starts_with(&prefix),
+            "tool '{name}' argv {argv:?} did not start with {prefix:?}"
+        );
+        assert_eq!(
+            argv.last().map(String::as_str),
+            Some("--json"),
+            "tool '{name}' argv {argv:?} did not end with --json"
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 30);
+}

@@ -42,12 +42,6 @@ impl ColorSlot {
             Self::Secondary => "secondary",
         }
     }
-
-    /// Parses a lowercase wire name into a [`ColorSlot`].
-    #[must_use]
-    pub fn from_wire(raw: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|slot| slot.as_str() == raw)
-    }
 }
 
 /// Target surface for geometric or pixel transformations.
@@ -75,12 +69,6 @@ impl TransformTarget {
             Self::Canvas => "canvas",
         }
     }
-
-    /// Parses a lowercase wire name into a [`TransformTarget`].
-    #[must_use]
-    pub fn from_wire(raw: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|target| target.as_str() == raw)
-    }
 }
 
 /// Discrete viewport zoom adjustment step.
@@ -107,21 +95,6 @@ impl ZoomStep {
             Self::Reset => "reset",
         }
     }
-
-    /// Parses a lowercase wire name into a [`ZoomStep`].
-    #[must_use]
-    pub fn from_wire(raw: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|step| step.as_str() == raw)
-    }
-}
-
-/// Viewport zoom adjustment requested via either an explicit factor or a discrete step.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ZoomAction {
-    /// Explicit zoom multiplier in [`MIN_ZOOM`]..=[`MAX_ZOOM`].
-    Factor(f64),
-    /// Discrete zoom step.
-    Step(ZoomStep),
 }
 
 /// Freehand stroke tool vocabulary shared across CLI, HTTP API, MCP, and core.

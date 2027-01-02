@@ -1,7 +1,7 @@
 //! Shared operation catalogue defining routes, fields, wire enums, bounds, and surface mappings.
 //!
-//! `crust-cli`, `crust-mcp`, `crust-app`'s HTTP API decoder, and the `OpenAPI` parity tests all
-//! derive from [`OPERATIONS`] so names, wire values, bounds, and dependencies live in one place.
+//! In this slice, `crust-mcp` and the `OpenAPI` parity tests derive directly from [`OPERATIONS`]
+//! so tool schemas, argv mappings, wire values, bounds, and dependencies live in one place.
 
 use crate::canvas::ResizeMode;
 use crate::io::MAX_PNG_DIMENSION;
@@ -261,14 +261,6 @@ pub struct OperationSpec {
     pub one_of_required: &'static [&'static str],
 }
 
-impl OperationSpec {
-    /// Returns `true` when `name` is a documented HTTP API request field for this operation.
-    #[must_use]
-    pub fn has_api_field(&self, name: &str) -> bool {
-        self.fields.iter().any(|f| f.in_api && f.name == name)
-    }
-}
-
 const fn field(
     name: &'static str,
     description: &'static str,
@@ -442,13 +434,13 @@ const FREE_STR: FieldType = FieldType::String {
 
 const WIDTH_DIM_FIELD: FieldSpec = req(
     "width",
-    "Canvas width in pixels (1..=16384; combined width * height * 4 <= 64 MiB)",
+    "Canvas width in pixels (combined width * height * 4 <= 64 MiB)",
     DIM_TYPE,
     CliArgKind::FlagValue("--width"),
 );
 const HEIGHT_DIM_FIELD: FieldSpec = req(
     "height",
-    "Canvas height in pixels (1..=16384; combined width * height * 4 <= 64 MiB)",
+    "Canvas height in pixels (combined width * height * 4 <= 64 MiB)",
     DIM_TYPE,
     CliArgKind::FlagValue("--height"),
 );
@@ -538,7 +530,7 @@ const DRAW_STROKE_FIELDS: &[FieldSpec] = &[
     DRAW_COLOR_FIELD,
     opt(
         "size",
-        "Brush diameter in pixels (1..=64)",
+        "Brush diameter in pixels",
         BRUSH_SIZE_TYPE,
         CliArgKind::FlagValue("--size"),
     ),
@@ -550,7 +542,7 @@ const DRAW_STROKE_FIELDS: &[FieldSpec] = &[
     ),
     req(
         "points",
-        "Ordered {x,y} points (1..=10000)",
+        "Ordered {x,y} points",
         STROKE_POINTS_TYPE,
         CliArgKind::FlagPointsJson("--points"),
     ),
@@ -589,7 +581,7 @@ const DRAW_SHAPE_FIELDS: &[FieldSpec] = &[
     ),
     opt(
         "thickness",
-        "Outline stroke width (1..=64)",
+        "Outline stroke width",
         BRUSH_SIZE_TYPE,
         CliArgKind::FlagValue("--thickness"),
     ),
@@ -600,13 +592,13 @@ const DRAW_TEXT_FIELDS: &[FieldSpec] = &[
     Y_COORD_FIELD,
     req(
         "text",
-        "Text string to render (1..=4096 chars)",
+        "Text string to render",
         TEXT_BODY,
         CliArgKind::FlagValue("--text"),
     ),
     opt(
         "scale",
-        "Bitmap scale factor (1..=16)",
+        "Bitmap scale factor",
         TEXT_SCALE_TYPE,
         CliArgKind::FlagValue("--scale"),
     ),
@@ -619,7 +611,7 @@ const DRAW_TEXT_FIELDS: &[FieldSpec] = &[
     ),
     opt(
         "outline_width",
-        "Outline stroke width in pixels (0..=8)",
+        "Outline stroke width in pixels",
         OUTLINE_WIDTH_TYPE,
         CliArgKind::FlagValue("--outline-width"),
     ),
@@ -689,13 +681,13 @@ const SELECTION_PASTE_FIELDS: &[FieldSpec] = &[
     ),
     opt(
         "width",
-        "Optional scaled width (1..=16384)",
+        "Optional scaled width",
         DIM_TYPE,
         CliArgKind::FlagValue("--width"),
     ),
     opt(
         "height",
-        "Optional scaled height (1..=16384)",
+        "Optional scaled height",
         DIM_TYPE,
         CliArgKind::FlagValue("--height"),
     ),
@@ -710,13 +702,13 @@ const SELECTION_PASTE_DEPS: &[(&str, &[&str])] = &[("width", &["height"]), ("hei
 const SELECTION_RESIZE_FIELDS: &[FieldSpec] = &[
     req(
         "width",
-        "Target width in pixels (1..=16384)",
+        "Target width in pixels",
         DIM_TYPE,
         CliArgKind::FlagValue("--width"),
     ),
     req(
         "height",
-        "Target height in pixels (1..=16384)",
+        "Target height in pixels",
         DIM_TYPE,
         CliArgKind::FlagValue("--height"),
     ),
@@ -737,20 +729,20 @@ const TRANSFORM_FIELDS: &[FieldSpec] = &[
 ];
 const HISTORY_UNDO_FIELDS: &[FieldSpec] = &[opt(
     "steps",
-    "Steps to undo (1..=100)",
+    "Steps to undo",
     HISTORY_STEPS_TYPE,
     CliArgKind::FlagValue("--steps"),
 )];
 const HISTORY_REDO_FIELDS: &[FieldSpec] = &[opt(
     "steps",
-    "Steps to redo (1..=100)",
+    "Steps to redo",
     HISTORY_STEPS_TYPE,
     CliArgKind::FlagValue("--steps"),
 )];
 const VIEW_ZOOM_FIELDS: &[FieldSpec] = &[
     opt(
         "factor",
-        "Zoom factor in 0.25..=16.0",
+        "Zoom factor",
         ZOOM_FACTOR_TYPE,
         CliArgKind::FlagValue("--factor"),
     ),
@@ -764,50 +756,285 @@ const VIEW_ZOOM_FIELDS: &[FieldSpec] = &[
 
 /// Complete canonical operation catalogue across `OpenAPI`, CLI, MCP, and `crust-api`.
 pub const OPERATIONS: &[OperationSpec] = &[
-    get_op(OperationId::OpenApiSpec, "/openapi.yaml", &[], None, "", &[]),
-    get_op(OperationId::Health, "/v1/health", &["health"], Some("health"), "Check live crust-app OpenAPI server health.", &[]),
-    get_op(OperationId::StateGet, "/v1/state", &["state"], Some("state_get"), "Inspect canvas dimensions, dirty flag, active tool, undo depth, and selection.", &[]).with_file(),
-    get_op(OperationId::Meta, "/v1/meta", &["version"], Some("crust_get_meta"), "Return Crust version, license, target, repository, releases, and wiki URLs offline.", &[]),
-    get_op(OperationId::UpdatesCheck, "/v1/updates/check", &["update", "check"], Some("crust_check_updates"), "Explicitly check GitHub Releases for a newer version of Crust.", &[]),
-    post_op(OperationId::CanvasNew, "/v1/canvas/new", &["canvas", "new"], "canvas_new", "Create a blank canvas of size width x height (1..=16384 per side, width * height * 4 <= 64 MiB).", CANVAS_NEW_FIELDS).req_body().with_file(),
-    post_op(OperationId::CanvasOpen, "/v1/canvas/open", &["canvas", "open"], "canvas_open", "Open a PNG file from disk into the active canvas.", CANVAS_OPEN_FIELDS).req_body().with_file(),
-    post_op(OperationId::CanvasPlace, "/v1/canvas/place", &["canvas", "place"], "canvas_place", "Import and place a PNG file onto the active canvas with alpha compositing.", CANVAS_PLACE_FIELDS).req_body().with_file(),
-    post_op(OperationId::CanvasSave, "/v1/canvas/save", &["canvas", "save"], "canvas_save", "Save the active canvas to disk.", CANVAS_SAVE_FIELDS).with_file(),
-    post_op(OperationId::CanvasResize, "/v1/canvas/resize", &["canvas", "resize"], "canvas_resize", "Resize the canvas using crop or nearest-neighbor stretch (1..=16384 per side, width * height * 4 <= 64 MiB).", CANVAS_RESIZE_FIELDS).req_body().with_file(),
-    post_op(OperationId::CanvasClear, "/v1/canvas/clear", &["canvas", "clear"], "canvas_clear", "Clear the canvas to a solid color.", CANVAS_CLEAR_FIELDS).with_file(),
-    get_op(OperationId::CanvasPng, "/v1/canvas/png", &["canvas", "png"], Some("canvas_png"), "Export the canvas as PNG bytes (base64 JSON or written to disk).", CANVAS_PNG_FIELDS).with_file(),
-    post_op(OperationId::DrawStroke, "/v1/draw/stroke", &["draw", "stroke"], "draw_stroke", "Draw a pencil or eraser stroke across ordered integer points.", DRAW_STROKE_FIELDS).req_body().with_file(),
-    post_op(OperationId::DrawShape, "/v1/draw/shape", &["draw", "shape"], "draw_shape", "Draw a line, rectangle, or ellipse between two points.", DRAW_SHAPE_FIELDS).req_body().with_file(),
-    post_op(OperationId::DrawFill, "/v1/draw/fill", &["draw", "fill"], "draw_fill", "Flood-fill contiguous matching pixels starting at (x, y).", DRAW_FILL_FIELDS).req_body().with_file(),
-    post_op(OperationId::DrawText, "/v1/draw/text", &["draw", "text"], "draw_text", "Stamp bitmap text onto the canvas at (x, y).", DRAW_TEXT_FIELDS).req_body().with_file(),
-    post_op(OperationId::DrawEyedropper, "/v1/draw/eyedropper", &["draw", "eyedropper"], "draw_eyedropper", "Sample pixel color at (x, y) into primary or secondary slot.", DRAW_EYEDROPPER_FIELDS).req_body().with_file(),
-    post_op(OperationId::SelectionSet, "/v1/selection/set", &["select", "set"], "selection_set", "Set active rectangular selection on the live desktop canvas.", SELECTION_SET_FIELDS).req_body(),
-    post_op(OperationId::SelectionMove, "/v1/selection/move", &["select", "move"], "selection_move", "Offset the floating selection by (dx, dy) pixels.", SELECTION_MOVE_FIELDS).req_body(),
-    post_op(OperationId::SelectionCommit, "/v1/selection/commit", &["select", "commit"], "selection_commit", "Commit active floating selection.", &[]),
-    post_op(OperationId::SelectionCancel, "/v1/selection/cancel", &["select", "cancel"], "selection_cancel", "Cancel active selection.", &[]),
-    post_op(OperationId::SelectionCut, "/v1/selection/cut", &["select", "cut"], "selection_cut", "Cut selected pixels to clipboard.", &[]),
-    post_op(OperationId::SelectionCopy, "/v1/selection/copy", &["select", "copy"], "selection_copy", "Copy selected pixels to clipboard.", &[]),
-    post_op(OperationId::SelectionPaste, "/v1/selection/paste", &["select", "paste"], "selection_paste", "Paste clipboard image into floating selection.", SELECTION_PASTE_FIELDS).with_deps(SELECTION_PASTE_DEPS),
-    post_op(OperationId::SelectionResize, "/v1/selection/resize", &["select", "resize"], "selection_resize", "Resize active or floating selection using nearest-neighbor resampling.", SELECTION_RESIZE_FIELDS).req_body(),
-    post_op(OperationId::SelectionDelete, "/v1/selection/delete", &["select", "delete"], "selection_delete", "Delete pixels inside active selection.", &[]),
-    post_op(OperationId::SelectionCrop, "/v1/selection/crop", &["select", "crop"], "selection_crop", "Crop canvas to active selection bounds.", &[]),
-    post_op(OperationId::TransformApply, "/v1/transform", &["transform"], "transform_apply", "Flip, rotate, or invert colors of selection or entire canvas.", TRANSFORM_FIELDS).req_body().with_file(),
-    post_op(OperationId::HistoryUndo, "/v1/history/undo", &["history", "undo"], "history_undo", "Undo recent canvas edit steps in the live desktop session.", HISTORY_UNDO_FIELDS),
-    post_op(OperationId::HistoryRedo, "/v1/history/redo", &["history", "redo"], "history_redo", "Redo previously undone canvas edit steps in the live desktop session.", HISTORY_REDO_FIELDS),
-    post_op(OperationId::ViewZoom, "/v1/view/zoom", &["view", "zoom"], "view_zoom", "Set exact zoom factor or step zoom in/out/reset in live desktop session.", VIEW_ZOOM_FIELDS).req_body().with_one_of(&["factor", "step"]),
+    get_op(
+        OperationId::OpenApiSpec,
+        "/openapi.yaml",
+        &[],
+        None,
+        "",
+        &[],
+    ),
+    get_op(
+        OperationId::Health,
+        "/v1/health",
+        &["health"],
+        Some("health"),
+        "Check live crust-app OpenAPI server health.",
+        &[],
+    ),
+    get_op(
+        OperationId::StateGet,
+        "/v1/state",
+        &["state"],
+        Some("state_get"),
+        "Inspect canvas dimensions, dirty flag, active tool, undo depth, and selection.",
+        &[],
+    )
+    .with_file(),
+    get_op(
+        OperationId::Meta,
+        "/v1/meta",
+        &["version"],
+        Some("crust_get_meta"),
+        "Return Crust version, license, target, repository, releases, and wiki URLs offline.",
+        &[],
+    ),
+    get_op(
+        OperationId::UpdatesCheck,
+        "/v1/updates/check",
+        &["update", "check"],
+        Some("crust_check_updates"),
+        "Explicitly check GitHub Releases for a newer version of Crust.",
+        &[],
+    ),
+    post_op(
+        OperationId::CanvasNew,
+        "/v1/canvas/new",
+        &["canvas", "new"],
+        "canvas_new",
+        "Create a blank canvas of size width x height (width * height * 4 <= 64 MiB).",
+        CANVAS_NEW_FIELDS,
+    )
+    .req_body()
+    .with_file(),
+    post_op(
+        OperationId::CanvasOpen,
+        "/v1/canvas/open",
+        &["canvas", "open"],
+        "canvas_open",
+        "Open a PNG file from disk into the active canvas.",
+        CANVAS_OPEN_FIELDS,
+    )
+    .req_body()
+    .with_file(),
+    post_op(
+        OperationId::CanvasPlace,
+        "/v1/canvas/place",
+        &["canvas", "place"],
+        "canvas_place",
+        "Import and place a PNG file onto the active canvas with alpha compositing.",
+        CANVAS_PLACE_FIELDS,
+    )
+    .req_body()
+    .with_file(),
+    post_op(
+        OperationId::CanvasSave,
+        "/v1/canvas/save",
+        &["canvas", "save"],
+        "canvas_save",
+        "Save the active canvas to disk.",
+        CANVAS_SAVE_FIELDS,
+    )
+    .with_file(),
+    post_op(
+        OperationId::CanvasResize,
+        "/v1/canvas/resize",
+        &["canvas", "resize"],
+        "canvas_resize",
+        "Resize the canvas using crop or nearest-neighbor stretch (width * height * 4 <= 64 MiB).",
+        CANVAS_RESIZE_FIELDS,
+    )
+    .req_body()
+    .with_file(),
+    post_op(
+        OperationId::CanvasClear,
+        "/v1/canvas/clear",
+        &["canvas", "clear"],
+        "canvas_clear",
+        "Clear the canvas to a solid color.",
+        CANVAS_CLEAR_FIELDS,
+    )
+    .with_file(),
+    get_op(
+        OperationId::CanvasPng,
+        "/v1/canvas/png",
+        &["canvas", "png"],
+        Some("canvas_png"),
+        "Export the canvas as PNG bytes (base64 JSON or written to disk).",
+        CANVAS_PNG_FIELDS,
+    )
+    .with_file(),
+    post_op(
+        OperationId::DrawStroke,
+        "/v1/draw/stroke",
+        &["draw", "stroke"],
+        "draw_stroke",
+        "Draw a pencil or eraser stroke across ordered integer points.",
+        DRAW_STROKE_FIELDS,
+    )
+    .req_body()
+    .with_file(),
+    post_op(
+        OperationId::DrawShape,
+        "/v1/draw/shape",
+        &["draw", "shape"],
+        "draw_shape",
+        "Draw a line, rectangle, or ellipse between two points.",
+        DRAW_SHAPE_FIELDS,
+    )
+    .req_body()
+    .with_file(),
+    post_op(
+        OperationId::DrawFill,
+        "/v1/draw/fill",
+        &["draw", "fill"],
+        "draw_fill",
+        "Flood-fill contiguous matching pixels starting at (x, y).",
+        DRAW_FILL_FIELDS,
+    )
+    .req_body()
+    .with_file(),
+    post_op(
+        OperationId::DrawText,
+        "/v1/draw/text",
+        &["draw", "text"],
+        "draw_text",
+        "Stamp bitmap text onto the canvas at (x, y).",
+        DRAW_TEXT_FIELDS,
+    )
+    .req_body()
+    .with_file(),
+    post_op(
+        OperationId::DrawEyedropper,
+        "/v1/draw/eyedropper",
+        &["draw", "eyedropper"],
+        "draw_eyedropper",
+        "Sample pixel color at (x, y) into primary or secondary slot.",
+        DRAW_EYEDROPPER_FIELDS,
+    )
+    .req_body()
+    .with_file(),
+    post_op(
+        OperationId::SelectionSet,
+        "/v1/selection/set",
+        &["select", "set"],
+        "selection_set",
+        "Set active rectangular selection on the live desktop canvas.",
+        SELECTION_SET_FIELDS,
+    )
+    .req_body(),
+    post_op(
+        OperationId::SelectionMove,
+        "/v1/selection/move",
+        &["select", "move"],
+        "selection_move",
+        "Offset the floating selection by (dx, dy) pixels.",
+        SELECTION_MOVE_FIELDS,
+    )
+    .req_body(),
+    post_op(
+        OperationId::SelectionCommit,
+        "/v1/selection/commit",
+        &["select", "commit"],
+        "selection_commit",
+        "Commit active floating selection.",
+        &[],
+    ),
+    post_op(
+        OperationId::SelectionCancel,
+        "/v1/selection/cancel",
+        &["select", "cancel"],
+        "selection_cancel",
+        "Cancel active selection.",
+        &[],
+    ),
+    post_op(
+        OperationId::SelectionCut,
+        "/v1/selection/cut",
+        &["select", "cut"],
+        "selection_cut",
+        "Cut selected pixels to clipboard.",
+        &[],
+    ),
+    post_op(
+        OperationId::SelectionCopy,
+        "/v1/selection/copy",
+        &["select", "copy"],
+        "selection_copy",
+        "Copy selected pixels to clipboard.",
+        &[],
+    ),
+    post_op(
+        OperationId::SelectionPaste,
+        "/v1/selection/paste",
+        &["select", "paste"],
+        "selection_paste",
+        "Paste clipboard image into floating selection.",
+        SELECTION_PASTE_FIELDS,
+    )
+    .with_deps(SELECTION_PASTE_DEPS),
+    post_op(
+        OperationId::SelectionResize,
+        "/v1/selection/resize",
+        &["select", "resize"],
+        "selection_resize",
+        "Resize active or floating selection using nearest-neighbor resampling.",
+        SELECTION_RESIZE_FIELDS,
+    )
+    .req_body(),
+    post_op(
+        OperationId::SelectionDelete,
+        "/v1/selection/delete",
+        &["select", "delete"],
+        "selection_delete",
+        "Delete pixels inside active selection.",
+        &[],
+    ),
+    post_op(
+        OperationId::SelectionCrop,
+        "/v1/selection/crop",
+        &["select", "crop"],
+        "selection_crop",
+        "Crop canvas to active selection bounds.",
+        &[],
+    ),
+    post_op(
+        OperationId::TransformApply,
+        "/v1/transform",
+        &["transform"],
+        "transform_apply",
+        "Flip, rotate, or invert colors of selection or entire canvas.",
+        TRANSFORM_FIELDS,
+    )
+    .req_body()
+    .with_file(),
+    post_op(
+        OperationId::HistoryUndo,
+        "/v1/history/undo",
+        &["history", "undo"],
+        "history_undo",
+        "Undo recent canvas edit steps in the live desktop session.",
+        HISTORY_UNDO_FIELDS,
+    ),
+    post_op(
+        OperationId::HistoryRedo,
+        "/v1/history/redo",
+        &["history", "redo"],
+        "history_redo",
+        "Redo previously undone canvas edit steps in the live desktop session.",
+        HISTORY_REDO_FIELDS,
+    ),
+    post_op(
+        OperationId::ViewZoom,
+        "/v1/view/zoom",
+        &["view", "zoom"],
+        "view_zoom",
+        "Set exact zoom factor or step zoom in/out/reset in live desktop session.",
+        VIEW_ZOOM_FIELDS,
+    )
+    .req_body()
+    .with_one_of(&["factor", "step"]),
 ];
-
-/// Looks up the canonical [`OperationSpec`] for `id`.
-#[must_use]
-pub fn operation(id: OperationId) -> Option<&'static OperationSpec> {
-    OPERATIONS.iter().find(|spec| spec.id == id)
-}
-
-/// Looks up the canonical [`OperationSpec`] matching an HTTP `path`.
-#[must_use]
-pub fn find_by_path(path: &str) -> Option<&'static OperationSpec> {
-    OPERATIONS.iter().find(|spec| spec.path == path)
-}
 
 /// Looks up the canonical [`OperationSpec`] matching an MCP tool `name`.
 #[must_use]
@@ -819,7 +1046,7 @@ pub fn find_by_mcp_name(name: &str) -> Option<&'static OperationSpec> {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{OPERATIONS, OperationId, WireEnum, find_by_mcp_name, find_by_path, operation};
+    use super::{OPERATIONS, WireEnum, find_by_mcp_name};
     use crate::canvas::ResizeMode;
     use crate::ops::{ColorSlot, FillMode, ShapeKind, StrokeTool, TransformTarget, ZoomStep};
     use crate::text::TextAlign;
@@ -827,13 +1054,11 @@ mod tests {
     use crate::transforms::ImageTransform;
 
     #[test]
-    fn catalogue_entries_are_unique_and_lookup_helpers_round_trip() {
+    fn catalogue_entries_are_unique_and_mcp_lookup_round_trips() {
         let mut paths = BTreeSet::new();
         let mut mcp_names = BTreeSet::new();
         for spec in OPERATIONS {
             assert!(paths.insert(spec.path), "duplicate path {}", spec.path);
-            assert_eq!(find_by_path(spec.path), Some(spec));
-            assert_eq!(operation(spec.id), Some(spec));
             if let Some(name) = spec.mcp_name {
                 assert!(mcp_names.insert(name), "duplicate mcp name {name}");
                 assert_eq!(find_by_mcp_name(name), Some(spec));
@@ -841,14 +1066,10 @@ mod tests {
         }
         assert_eq!(OPERATIONS.len(), 31);
         assert_eq!(mcp_names.len(), 30);
-        assert_eq!(
-            operation(OperationId::OpenApiSpec).unwrap().path,
-            "/openapi.yaml"
-        );
     }
 
     #[test]
-    fn wire_enum_tables_match_core_all_and_from_wire_round_trips() {
+    fn wire_enum_tables_match_core_all() {
         let check = |w: WireEnum, expected: Vec<&str>| {
             assert_eq!(w.wire_values(), expected);
         };
@@ -904,22 +1125,5 @@ mod tests {
             WireEnum::ZoomStep,
             ZoomStep::ALL.into_iter().map(ZoomStep::as_str).collect(),
         );
-        for v in ImageTransform::ALL {
-            assert_eq!(ImageTransform::from_wire(v.as_str()), Some(v));
-            assert_eq!(
-                ImageTransform::from_wire_or_kebab(&v.as_str().replace('_', "-")),
-                Some(v)
-            );
-        }
-        assert_eq!(ResizeMode::from_wire("crop"), Some(ResizeMode::Crop));
-        assert_eq!(
-            ColorSlot::from_wire("secondary"),
-            Some(ColorSlot::Secondary)
-        );
-        assert_eq!(
-            TransformTarget::from_wire("auto"),
-            Some(TransformTarget::Auto)
-        );
-        assert_eq!(ZoomStep::from_wire("reset"), Some(ZoomStep::Reset));
     }
 }

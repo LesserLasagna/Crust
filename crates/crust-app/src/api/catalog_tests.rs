@@ -1,5 +1,5 @@
 //! Structural parity tests comparing `crust_core::catalog::OPERATIONS` directly against
-//! `openapi/crust-api.yaml` on routes, auth, fields, requiredness, dependencies, enums, and bounds.
+//! `openapi/crust-api.yaml` on routes, fields, requiredness, dependencies, enums, and bounds.
 
 use std::collections::BTreeSet;
 
@@ -35,6 +35,7 @@ fn check_field_matches_yaml(
         }
         FieldType::NullableString { min_len } => {
             if let Some(branches) = resolved.get("oneOf").and_then(Value::as_array) {
+                check_opt_u64(&resolved, "maxLength", None, &fctx)?;
                 let mut saw_string = false;
                 let mut saw_null = false;
                 for branch in branches {
@@ -71,8 +72,12 @@ fn check_field_matches_yaml(
         }
         FieldType::RgbaHex => {
             expect_type(&resolved, "string", &fctx)?;
-            if resolved.get("pattern").and_then(Value::as_str).is_none() {
-                return Err(format!("{fctx}: missing hex color pattern"));
+            let actual = resolved.get("pattern").and_then(Value::as_str);
+            let expected = Some("^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$");
+            if actual != expected {
+                return Err(format!(
+                    "{fctx}: hex color pattern mismatch: yaml={actual:?}, expected={expected:?}"
+                ));
             }
         }
         FieldType::Boolean => expect_type(&resolved, "boolean", &fctx)?,
@@ -132,6 +137,9 @@ fn check_point_schema(schema: &Value, ctx: &str) -> Result<(), String> {
         let cctx = format!("{ctx}.{coord}");
         let coord_schema = &props[coord];
         expect_type(coord_schema, "integer", &cctx)?;
+        if coord_schema.get("format").and_then(Value::as_str) != Some("int32") {
+            return Err(format!("{cctx}: Point coordinate must use format int32"));
+        }
         check_opt_i64(coord_schema, "minimum", None, &cctx)?;
         check_opt_i64(coord_schema, "maximum", None, &cctx)?;
     }
@@ -226,6 +234,7 @@ fn verify_one_of_op(
     let mut seen_fields: BTreeSet<String> = BTreeSet::new();
     for branch in branches {
         let br = resolve_schema(root, branch)?;
+        expect_type(&br, "object", ctx)?;
         if br.get("additionalProperties").and_then(Value::as_bool) != Some(false) {
             return Err(format!(
                 "{ctx}: oneOf branch must set additionalProperties: false"
@@ -275,6 +284,7 @@ fn verify_object_op(
     op: &OperationSpec,
     resolved: &Value,
 ) -> Result<(), String> {
+    expect_type(resolved, "object", ctx)?;
     if resolved
         .get("additionalProperties")
         .and_then(Value::as_bool)
@@ -429,13 +439,19 @@ fn catalogue_parity_catches_route_field_enum_bound_and_dependency_drift() {
     let err = verify_catalog_matches_openapi(&bad_outline).unwrap_err();
     assert!(err.contains("'maximum' mismatch"), "got: {err}");
 
-    let mut bad_deps = base.clone();
+    let mut bad_deps = base;
     bad_deps.root["components"]["schemas"]["SelectionPasteRequest"]
         .as_object_mut()
         .unwrap()
         .remove("dependentRequired");
     let err = verify_catalog_matches_openapi(&bad_deps).unwrap_err();
     assert!(err.contains("missing dependentRequired"), "got: {err}");
+}
+
+#[test]
+fn catalogue_parity_catches_object_type_point_format_nullable_sibling_and_hex_pattern_drift() {
+    let base = parse_openapi_spec(OPENAPI_YAML).unwrap();
+    assert!(verify_catalog_matches_openapi(&base).is_ok());
 
     let mut bad_zoom = base.clone();
     bad_zoom.root["components"]["schemas"]["ViewZoomRequest"]["oneOf"][0]["properties"]
@@ -448,10 +464,18 @@ fn catalogue_parity_catches_route_field_enum_bound_and_dependency_drift() {
         "got: {err}"
     );
 
-    let mut bad_point = base.clone();
-    bad_point.root["components"]["schemas"]["Point"]["properties"]["x"]["minimum"] = json!(0);
-    let err = verify_catalog_matches_openapi(&bad_point).unwrap_err();
+    let mut bad_point_min = base.clone();
+    bad_point_min.root["components"]["schemas"]["Point"]["properties"]["x"]["minimum"] = json!(0);
+    let err = verify_catalog_matches_openapi(&bad_point_min).unwrap_err();
     assert!(err.contains("'minimum' mismatch"), "got: {err}");
+
+    let mut bad_point_fmt = base.clone();
+    bad_point_fmt.root["components"]["schemas"]["Point"]["properties"]["x"]
+        .as_object_mut()
+        .unwrap()
+        .remove("format");
+    let err = verify_catalog_matches_openapi(&bad_point_fmt).unwrap_err();
+    assert!(err.contains("format int32"), "got: {err}");
 
     let mut bad_save = base.clone();
     bad_save.root["components"]["schemas"]["CanvasSaveRequest"]["properties"]["path"]["oneOf"][0]
@@ -459,8 +483,35 @@ fn catalogue_parity_catches_route_field_enum_bound_and_dependency_drift() {
     let err = verify_catalog_matches_openapi(&bad_save).unwrap_err();
     assert!(err.contains("'maxLength' mismatch"), "got: {err}");
 
-    let mut bad_frac = base;
+    let mut bad_save_sibling = base.clone();
+    bad_save_sibling.root["components"]["schemas"]["CanvasSaveRequest"]["properties"]["path"]["maxLength"] =
+        json!(255);
+    let err = verify_catalog_matches_openapi(&bad_save_sibling).unwrap_err();
+    assert!(err.contains("'maxLength' mismatch"), "got: {err}");
+
+    let mut bad_frac = base.clone();
     bad_frac.root["components"]["schemas"]["Rect"]["properties"]["width"]["maximum"] = json!(100.5);
     let err = verify_catalog_matches_openapi(&bad_frac).unwrap_err();
     assert!(err.contains("'maximum' mismatch"), "got: {err}");
+
+    let mut bad_obj_type = base.clone();
+    bad_obj_type.root["components"]["schemas"]["CanvasNewRequest"]
+        .as_object_mut()
+        .unwrap()
+        .remove("type");
+    let err = verify_catalog_matches_openapi(&bad_obj_type).unwrap_err();
+    assert!(err.contains("expected type 'object'"), "got: {err}");
+
+    let mut bad_branch_type = base.clone();
+    bad_branch_type.root["components"]["schemas"]["ViewZoomRequest"]["oneOf"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("type");
+    let err = verify_catalog_matches_openapi(&bad_branch_type).unwrap_err();
+    assert!(err.contains("expected type 'object'"), "got: {err}");
+
+    let mut bad_hex = base;
+    bad_hex.root["components"]["schemas"]["RgbaHex"]["pattern"] = json!("^#.*$");
+    let err = verify_catalog_matches_openapi(&bad_hex).unwrap_err();
+    assert!(err.contains("hex color pattern mismatch"), "got: {err}");
 }

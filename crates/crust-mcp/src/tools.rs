@@ -81,7 +81,8 @@ fn field_schema(field: &FieldSpec) -> Value {
     }
 }
 
-fn spec_to_tool_json(spec: &OperationSpec, name: &str) -> Value {
+fn spec_to_tool_json(spec: &OperationSpec) -> Option<Value> {
+    let name = spec.mcp_name?;
     let mut props = Map::with_capacity(spec.fields.len().saturating_add(1));
     let mut required = Vec::new();
     for field in spec.fields {
@@ -99,7 +100,7 @@ fn spec_to_tool_json(spec: &OperationSpec, name: &str) -> Value {
             }),
         );
     }
-    json!({
+    Some(json!({
         "name": name,
         "description": spec.mcp_description,
         "inputSchema": {
@@ -108,7 +109,7 @@ fn spec_to_tool_json(spec: &OperationSpec, name: &str) -> Value {
             "required": required,
             "additionalProperties": false,
         }
-    })
+    }))
 }
 
 /// Returns the complete MCP `tools/list` payload array.
@@ -117,12 +118,7 @@ fn spec_to_tool_json(spec: &OperationSpec, name: &str) -> Value {
     reason = "crate enforces rustc unreachable_pub"
 )]
 pub(crate) fn list_tools_json() -> Value {
-    Value::Array(
-        OPERATIONS
-            .iter()
-            .filter_map(|spec| spec.mcp_name.map(|name| spec_to_tool_json(spec, name)))
-            .collect(),
-    )
+    Value::Array(OPERATIONS.iter().filter_map(spec_to_tool_json).collect())
 }
 
 /// Validates and translates an MCP `tools/call` invocation into `crust-cli` argv,

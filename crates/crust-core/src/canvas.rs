@@ -97,12 +97,6 @@ impl ResizeMode {
             Self::Stretch => "stretch",
         }
     }
-
-    /// Parses a lowercase wire resize mode (`"crop"` or `"stretch"`).
-    #[must_use]
-    pub fn from_wire(raw: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|mode| mode.as_str() == raw)
-    }
 }
 
 /// Tightly-packed RGBA8 pixel buffer with dirty tracking.
