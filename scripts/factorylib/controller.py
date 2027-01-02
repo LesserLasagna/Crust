@@ -255,7 +255,7 @@ class Controller:
                       "delivery_pr": None, "metadata_pr": None,
                       "attempts": {"revision": 0, "main_refresh": 0},
                       "evidence": [], "blocker": None, "revision": 0,
-                      "reason": None, "transition": None, "verified": {}}
+                      "reason": None, "transition": None, "verified": {}, "revision_findings": None}
         if self.partial_stage == "done":
             self.state["stage"] = "handoff"
         if work_item == "-" and remote:
@@ -292,6 +292,7 @@ class Controller:
             self.state["reason"] = self.recovered.get("reason")
             self.state["transition"] = self.recovered.get("transition")
             self.state["verified"] = dict(self.recovered.get("verified") or {})
+            self.state["revision_findings"] = self.recovered.get("revision_findings")
         if self.partial_stage and self.partial_stage != "done":
             if stage in ("score", "handoff"):
                 self.quality().gate()
@@ -449,6 +450,7 @@ class Controller:
             raise ValueError("implementation commit postcondition failed")
         self.state["head"] = head
         self.state["evidence"] = []
+        self.state["revision_findings"] = None
         self.save()
 
     def advance(self, stage, reason, *, push=True):
@@ -569,7 +571,9 @@ class Controller:
                 expected_head=self.state["head"],
                 refresh_kind="active_change",
             )
-            self.adopt(self.worker(issue, "implement"))
+            pending_findings = self.state.get("revision_findings")
+            feedback = self.revision_feedback(pending_findings) if pending_findings else None
+            self.adopt(self.worker(issue, "implement", feedback=feedback))
             self.commit(f"feat(factory): implement issue-{self.issue_number}")
             self.quality().gate()
             gate_verified = True
@@ -621,6 +625,7 @@ class Controller:
                     except Exception:
                         self._restore_revision_attempt(previous_attempts, previous_reason)
                         raise
+                    self.state["revision_findings"] = list(revision.findings)
                     self.advance("implement", "Independent scorers require a bounded revision")
                     try:
                         delivery.review_gate().check_admissibility(
@@ -632,6 +637,7 @@ class Controller:
                     except (Cancelled, BudgetExhausted):
                         raise
                     except Exception:
+                        self.state["revision_findings"] = None
                         self._restore_revision_attempt(previous_attempts, previous_reason)
                         self.advance(
                             "score",

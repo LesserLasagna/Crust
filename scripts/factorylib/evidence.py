@@ -93,11 +93,13 @@ def validate_result(kind, value, expected, require_approve=False):
 
 def validate_checkpoint(value, expected):
     # Checkpoints published before transition/verified records existed omit the optional fields.
-    optional = set(value) & {"reason", "transition", "verified"} if isinstance(value, dict) else set()
+    optional = set(value) & {"reason", "transition", "verified", "revision_findings"} if isinstance(value, dict) else set()
     fields(value, IDENTITY | optional | {"actor", "work_item", "base", "branch", "delivery_pr",
                                          "metadata_pr", "attempts", "evidence", "blocker", "revision"})
     if value.get("reason") is not None:
         text(value["reason"], "reason", 2048)
+    if value.get("revision_findings") is not None:
+        strings(value["revision_findings"], "revision_findings")
     transition = value.get("transition")
     if transition is not None:
         fields(transition, {"from", "to", "head", "reason"})
