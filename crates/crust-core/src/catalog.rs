@@ -252,6 +252,33 @@ impl OperationSpec {
     pub fn has_api_field(&self, name: &str) -> bool {
         self.fields.iter().any(|f| f.in_api && f.name == name)
     }
+
+    /// Returns `true` when `one_of_required` is empty or exactly one alternative is present.
+    #[must_use]
+    pub fn satisfies_one_of(&self, mut has_key: impl FnMut(&str) -> bool) -> bool {
+        self.one_of_required.is_empty()
+            || self
+                .one_of_required
+                .iter()
+                .filter(|name| has_key(name))
+                .count()
+                == 1
+    }
+
+    /// Returns the first `(trigger, companions)` entry whose trigger is present while any
+    /// required companion is missing.
+    #[must_use]
+    pub fn missing_dependency(
+        &self,
+        mut has_key: impl FnMut(&str) -> bool,
+    ) -> Option<(&'static str, &'static [&'static str])> {
+        self.dependent_required
+            .iter()
+            .copied()
+            .find(|(trigger, companions)| {
+                has_key(trigger) && companions.iter().any(|c| !has_key(c))
+            })
+    }
 }
 
 const fn field(
@@ -982,6 +1009,34 @@ mod tests {
             operation(OperationId::CanvasNew)
                 .unwrap()
                 .has_api_field("width")
+        );
+    }
+
+    #[test]
+    fn combination_predicates_enforce_one_of_and_dependencies() {
+        let zoom = operation(OperationId::ViewZoom).unwrap();
+        assert!(!zoom.satisfies_one_of(|_| false));
+        assert!(zoom.satisfies_one_of(|k| k == "factor"));
+        assert!(zoom.satisfies_one_of(|k| k == "step"));
+        assert!(!zoom.satisfies_one_of(|k| matches!(k, "factor" | "step")));
+
+        let canvas_new = operation(OperationId::CanvasNew).unwrap();
+        assert!(canvas_new.satisfies_one_of(|_| false));
+        assert_eq!(canvas_new.missing_dependency(|k| k == "width"), None);
+
+        let paste = operation(OperationId::SelectionPaste).unwrap();
+        assert_eq!(paste.missing_dependency(|_| false), None);
+        assert_eq!(
+            paste.missing_dependency(|k| k == "width"),
+            Some(("width", ["height"].as_slice()))
+        );
+        assert_eq!(
+            paste.missing_dependency(|k| k == "height"),
+            Some(("height", ["width"].as_slice()))
+        );
+        assert_eq!(
+            paste.missing_dependency(|k| matches!(k, "width" | "height")),
+            None
         );
     }
 

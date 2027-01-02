@@ -70,27 +70,19 @@ fn parse_op_object(id: OperationId, body: &[u8]) -> Result<Map<String, Value>, A
             return Err(invalid_param(format!("Unknown field '{key}'")));
         }
     }
-    if spec.one_of_required.is_empty() {
-        for field in spec.fields {
-            if field.in_api && field.api_required && !map.contains_key(field.name) {
-                return Err(invalid_param(format!(
-                    "Missing required field '{}'",
-                    field.name
-                )));
-            }
-        }
-    } else {
-        let present = spec
-            .one_of_required
-            .iter()
-            .filter(|name| map.contains_key(**name))
-            .count();
-        if present != 1 {
+    for field in spec.fields {
+        if field.in_api && field.api_required && !map.contains_key(field.name) {
             return Err(invalid_param(format!(
-                "Request must provide exactly one of '{}'",
-                spec.one_of_required.join("' or '")
+                "Missing required field '{}'",
+                field.name
             )));
         }
+    }
+    if !spec.satisfies_one_of(|k| map.contains_key(k)) {
+        return Err(invalid_param(format!(
+            "Request must provide exactly one of '{}'",
+            spec.one_of_required.join("' or '")
+        )));
     }
     Ok(map)
 }
@@ -98,16 +90,14 @@ fn parse_op_object(id: OperationId, body: &[u8]) -> Result<Map<String, Value>, A
 fn check_op_dependencies(id: OperationId, map: &Map<String, Value>) -> Result<(), ApiError> {
     let spec = operation(id)
         .ok_or_else(|| invalid_param("Unknown operation specification in catalogue"))?;
-    for (trigger, companions) in spec.dependent_required {
-        if map.contains_key(*trigger) && companions.iter().any(|c| !map.contains_key(*c)) {
-            return Err(ApiError::bad_request(
-                "invalid_params",
-                format!(
-                    "Both '{trigger}' and '{}' must be provided together",
-                    companions.join("', '")
-                ),
-            ));
-        }
+    if let Some((trigger, companions)) = spec.missing_dependency(|k| map.contains_key(k)) {
+        return Err(ApiError::bad_request(
+            "invalid_params",
+            format!(
+                "Both '{trigger}' and '{}' must be provided together",
+                companions.join("', '")
+            ),
+        ));
     }
     Ok(())
 }
@@ -540,12 +530,12 @@ fn parse_view_zoom(body: &[u8]) -> Result<PaintOperation, ApiError> {
     if let Some(val) = map.get("factor") {
         let factor = val.as_f64().ok_or_else(|| {
             invalid_param(format!(
-                "'factor' must be a number in {MIN_ZOOM}..={MAX_ZOOM}"
+                "'factor' must be a number in {MIN_ZOOM}..={MAX_ZOOM:.1}"
             ))
         })?;
         if !factor.is_finite() || !(min_zoom..=max_zoom).contains(&factor) {
             return Err(invalid_param(format!(
-                "'factor' must be in {MIN_ZOOM}..={MAX_ZOOM}"
+                "'factor' must be in {MIN_ZOOM}..={MAX_ZOOM:.1}"
             )));
         }
         return Ok(PaintOperation::ViewZoom {

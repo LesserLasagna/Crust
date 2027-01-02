@@ -326,6 +326,44 @@ fn oversized_body_malformed_json_and_validation_rejections() {
 }
 
 #[test]
+fn zoom_and_empty_body_validation_regressions() {
+    let srv = TestServer::start(None);
+    let (url, token) = (srv.url.as_str(), srv.token.as_str());
+
+    let empty_zoom = http_call(url, "POST", "/v1/view/zoom", Some(token), Some(&json!({})));
+    assert_eq!(empty_zoom.status, 422);
+
+    let zoom_oob = http_call(
+        url,
+        "POST",
+        "/v1/view/zoom",
+        Some(token),
+        Some(&json!({"factor": 99.0})),
+    );
+    assert_eq!(zoom_oob.status, 422);
+    assert!(
+        parse_json_body(&zoom_oob)["message"]
+            .as_str()
+            .unwrap()
+            .contains("0.25..=16.0")
+    );
+
+    let empty_required = http_call(url, "POST", "/v1/draw/stroke", Some(token), None);
+    assert_eq!(empty_required.status, 400);
+
+    let set_sel = http_call(
+        url,
+        "POST",
+        "/v1/selection/set",
+        Some(token),
+        Some(&json!({"x": 0, "y": 0, "width": 4, "height": 4})),
+    );
+    assert_eq!(set_sel.status, 200);
+    let empty_optional = http_call(url, "POST", "/v1/selection/commit", Some(token), None);
+    assert_eq!(empty_optional.status, 200);
+}
+
+#[test]
 fn live_loopback_canvas_and_drawing_roundtrip() {
     let dir = temp_dir("draw-roundtrip");
     let png_path = dir.join("roundtrip.png");
@@ -868,8 +906,15 @@ fn selection_resize_and_paste_scale_alpha_roundtrip() {
     assert_eq!(execute_command(&mut state, copy_cmd).status, 200);
     assert!(state.canvas.set_pixel(5, 5, crust_core::Color::BLUE));
 
-    // Single width without height is rejected
-    assert!(parse_route("POST", "/v1/selection/paste", br#"{"width":2}"#).is_err());
+    // Single width or height without its pair is rejected with 400 invalid_params
+    for body in [br#"{"width":2}"#.as_slice(), br#"{"height":2}"#.as_slice()] {
+        let err = parse_route("POST", "/v1/selection/paste", body)
+            .unwrap_err()
+            .into_response();
+        assert_eq!(err.status, 400);
+        let payload: Value = serde_json::from_slice(&err.body).unwrap();
+        assert_eq!(payload["code"], "invalid_params");
+    }
 
     let paste_cmd = parse_route(
         "POST",
