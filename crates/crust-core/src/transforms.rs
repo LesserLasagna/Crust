@@ -43,6 +43,12 @@ impl ImageTransform {
             Self::InvertColors => "invert_colors",
         }
     }
+
+    /// Parses a canonical `snake_case` wire transform name.
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|op| op.as_str() == raw)
+    }
 }
 
 /// Computes target dimensions `(new_width, new_height)` after applying `transform`.

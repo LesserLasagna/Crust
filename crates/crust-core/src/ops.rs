@@ -1,9 +1,12 @@
 //! Shared whole-operation drawing and placement recipes used by all Crust surfaces.
 
-use crate::canvas::{Canvas, CanvasError, Point};
+use crate::canvas::{Canvas, CanvasError, Point, ResizeMode};
+use crate::catalog::OperationId;
 use crate::color::Color;
 use crate::selection::{PlacementGeometry, SelectionBuffer, compute_placement_geometry};
-use crate::tools::{StrokeStyle, Tool};
+use crate::text::TextAlign;
+use crate::tools::{BrushTip, StrokeStyle, Tool};
+use crate::transforms::ImageTransform;
 
 /// Smallest supported brush or shape outline diameter in pixels.
 pub const MIN_BRUSH_SIZE: u32 = 1;
@@ -42,6 +45,12 @@ impl ColorSlot {
             Self::Secondary => "secondary",
         }
     }
+
+    /// Parses a lowercase wire name into a [`ColorSlot`].
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|slot| slot.as_str() == raw)
+    }
 }
 
 /// Target surface for geometric or pixel transformations.
@@ -69,6 +78,12 @@ impl TransformTarget {
             Self::Canvas => "canvas",
         }
     }
+
+    /// Parses a lowercase wire name into a [`TransformTarget`].
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|target| target.as_str() == raw)
+    }
 }
 
 /// Discrete viewport zoom adjustment step.
@@ -93,6 +108,270 @@ impl ZoomStep {
             Self::In => "in",
             Self::Out => "out",
             Self::Reset => "reset",
+        }
+    }
+
+    /// Parses a lowercase wire name into a [`ZoomStep`].
+    #[must_use]
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|step| step.as_str() == raw)
+    }
+}
+
+/// Viewport zoom adjustment requested via either an explicit factor or a discrete step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ZoomAction {
+    /// Explicit zoom multiplier in [`MIN_ZOOM`]..=[`MAX_ZOOM`].
+    Factor(f64),
+    /// Discrete zoom step.
+    Step(ZoomStep),
+}
+
+/// Shared parameters for creating a blank canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanvasSpec {
+    /// Canvas width in pixels.
+    pub width: u32,
+    /// Canvas height in pixels.
+    pub height: u32,
+    /// Optional fill color (surface defaults to white/background when `None`).
+    pub fill: Option<Color>,
+}
+
+/// Shared parameters for a freehand pencil or eraser stroke.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StrokeSpec {
+    /// Freehand stroke tool (`Pencil` or `Eraser`).
+    pub tool: StrokeTool,
+    /// Optional stroke color override.
+    pub color: Option<Color>,
+    /// Brush diameter in pixels (`MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE`).
+    pub size: u16,
+    /// Brush stamp tip shape.
+    pub tip: BrushTip,
+    /// Ordered polyline vertices (`1..=MAX_STROKE_POINTS`).
+    pub points: Vec<Point>,
+}
+
+/// Shared parameters for drawing a line, rectangle, or ellipse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShapeSpec {
+    /// Shape primitive kind.
+    pub kind: ShapeKind,
+    /// Starting corner or endpoint.
+    pub from: Point,
+    /// Ending corner or endpoint.
+    pub to: Point,
+    /// Optional outline/foreground color override.
+    pub color: Option<Color>,
+    /// Outline/filled/both fill behavior.
+    pub fill_mode: FillMode,
+    /// Optional interior color override when `fill_mode` is `Both`.
+    pub fill_color: Option<Color>,
+    /// Outline thickness in pixels (`MIN_BRUSH_SIZE..=MAX_BRUSH_SIZE`).
+    pub thickness: u16,
+}
+
+/// Shared parameters for rendering bitmap text onto a canvas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextSpec {
+    /// Top-left anchor X coordinate in canvas pixels.
+    pub x: i32,
+    /// Top-left anchor Y coordinate in canvas pixels.
+    pub y: i32,
+    /// Text content (1..=`MAX_TEXT_CHARS`).
+    pub text: String,
+    /// Integer glyph scale multiplier (`MIN_TEXT_SCALE..=MAX_TEXT_SCALE`).
+    pub scale: u32,
+    /// Optional foreground text color override.
+    pub color: Option<Color>,
+    /// Horizontal multi-line text alignment.
+    pub align: TextAlign,
+    /// Outline width in pixels (`0..=MAX_OUTLINE_WIDTH`).
+    pub outline_width: u32,
+    /// Optional outline color override.
+    pub outline_color: Option<Color>,
+}
+
+/// Shared parameters for placing a PNG file onto the active canvas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanvasPlaceSpec {
+    /// Source PNG file path.
+    pub path: String,
+    /// Optional top-left placement coordinate.
+    pub at: Option<Point>,
+    /// Commit immediately instead of creating a floating selection.
+    pub commit: bool,
+}
+
+/// Shared parameters for resizing the active canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanvasResizeSpec {
+    /// Target canvas width in pixels.
+    pub width: u32,
+    /// Target canvas height in pixels.
+    pub height: u32,
+    /// Resize algorithm.
+    pub mode: ResizeMode,
+    /// Optional background fill color for exposed crop pixels.
+    pub fill: Option<Color>,
+}
+
+/// Shared parameters for flood-filling contiguous matching pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawFillSpec {
+    /// Seed pixel X coordinate.
+    pub x: i32,
+    /// Seed pixel Y coordinate.
+    pub y: i32,
+    /// Optional fill color override.
+    pub color: Option<Color>,
+}
+
+/// Shared parameters for sampling a pixel color into a palette slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EyedropperSpec {
+    /// Sample pixel X coordinate.
+    pub x: i32,
+    /// Sample pixel Y coordinate.
+    pub y: i32,
+    /// Target color slot.
+    pub slot: ColorSlot,
+}
+
+/// Unified typed operation shared by `crust-cli` and the `crust-api` server decoder.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PaintOperation {
+    /// Authenticated API server health probe.
+    Health,
+    /// Read current document/canvas state.
+    State,
+    /// Create a blank canvas.
+    CanvasNew(CanvasSpec),
+    /// Open a PNG file from disk into the active canvas.
+    CanvasOpen(String),
+    /// Place a PNG file onto the active canvas with alpha compositing.
+    CanvasPlace(CanvasPlaceSpec),
+    /// Save the active canvas to disk.
+    CanvasSave(Option<String>),
+    /// Resize the active canvas by cropping or stretching.
+    CanvasResize(CanvasResizeSpec),
+    /// Clear the active canvas to a solid color.
+    CanvasClear(Option<Color>),
+    /// Draw a freehand stroke across ordered integer points.
+    DrawStroke(StrokeSpec),
+    /// Draw a line, rectangle, or ellipse.
+    DrawShape(ShapeSpec),
+    /// Flood-fill contiguous matching pixels starting at `(x, y)`.
+    DrawFill(DrawFillSpec),
+    /// Render bitmap text onto the canvas.
+    DrawText(TextSpec),
+    /// Sample a pixel color into a palette slot.
+    DrawEyedropper(EyedropperSpec),
+    /// Set or replace the active rectangular selection.
+    SelectionSet {
+        /// Selection origin X coordinate.
+        x: i32,
+        /// Selection origin Y coordinate.
+        y: i32,
+        /// Selection width in pixels.
+        width: u32,
+        /// Selection height in pixels.
+        height: u32,
+    },
+    /// Translate the active selection by `(dx, dy)`.
+    SelectionMove {
+        /// Horizontal offset in pixels.
+        dx: i32,
+        /// Vertical offset in pixels.
+        dy: i32,
+    },
+    /// Commit the floating selection onto the canvas.
+    SelectionCommit,
+    /// Cancel the active selection.
+    SelectionCancel,
+    /// Cut the active selection into the clipboard.
+    SelectionCut,
+    /// Copy the active selection into the clipboard.
+    SelectionCopy,
+    /// Paste clipboard contents as a floating selection.
+    SelectionPaste {
+        /// Optional top-left destination coordinate.
+        at: Option<Point>,
+        /// Optional target width (must pair with `height`).
+        width: Option<u32>,
+        /// Optional target height (must pair with `width`).
+        height: Option<u32>,
+        /// Optional alpha-blending override (`None` keeps surface default).
+        alpha: Option<bool>,
+    },
+    /// Resize the active selection contents.
+    SelectionResize {
+        /// Target width in pixels.
+        width: u32,
+        /// Target height in pixels.
+        height: u32,
+    },
+    /// Clear pixels inside the active selection.
+    SelectionDelete,
+    /// Crop the canvas to the active selection bounds.
+    SelectionCrop,
+    /// Apply a pixel or geometric transformation.
+    Transform {
+        /// Transformation to apply.
+        operation: ImageTransform,
+        /// Surface target (`Auto`, `Selection`, or `Canvas`).
+        target: TransformTarget,
+    },
+    /// Undo one or more history steps.
+    HistoryUndo {
+        /// Number of steps to undo (`MIN_HISTORY_STEPS..=MAX_HISTORY_STEPS`).
+        steps: u32,
+    },
+    /// Redo one or more history steps.
+    HistoryRedo {
+        /// Number of steps to redo (`MIN_HISTORY_STEPS..=MAX_HISTORY_STEPS`).
+        steps: u32,
+    },
+    /// Adjust viewport zoom by factor or discrete step.
+    ViewZoom {
+        /// Requested zoom action.
+        action: ZoomAction,
+    },
+}
+
+impl PaintOperation {
+    /// Returns the canonical catalogue [`OperationId`] for this operation.
+    #[must_use]
+    pub const fn operation_id(&self) -> OperationId {
+        match self {
+            Self::Health => OperationId::Health,
+            Self::State => OperationId::StateGet,
+            Self::CanvasNew(_) => OperationId::CanvasNew,
+            Self::CanvasOpen(_) => OperationId::CanvasOpen,
+            Self::CanvasPlace(_) => OperationId::CanvasPlace,
+            Self::CanvasSave(_) => OperationId::CanvasSave,
+            Self::CanvasResize(_) => OperationId::CanvasResize,
+            Self::CanvasClear(_) => OperationId::CanvasClear,
+            Self::DrawStroke(_) => OperationId::DrawStroke,
+            Self::DrawShape(_) => OperationId::DrawShape,
+            Self::DrawFill(_) => OperationId::DrawFill,
+            Self::DrawText(_) => OperationId::DrawText,
+            Self::DrawEyedropper(_) => OperationId::DrawEyedropper,
+            Self::SelectionSet { .. } => OperationId::SelectionSet,
+            Self::SelectionMove { .. } => OperationId::SelectionMove,
+            Self::SelectionCommit => OperationId::SelectionCommit,
+            Self::SelectionCancel => OperationId::SelectionCancel,
+            Self::SelectionCut => OperationId::SelectionCut,
+            Self::SelectionCopy => OperationId::SelectionCopy,
+            Self::SelectionPaste { .. } => OperationId::SelectionPaste,
+            Self::SelectionResize { .. } => OperationId::SelectionResize,
+            Self::SelectionDelete => OperationId::SelectionDelete,
+            Self::SelectionCrop => OperationId::SelectionCrop,
+            Self::Transform { .. } => OperationId::TransformApply,
+            Self::HistoryUndo { .. } => OperationId::HistoryUndo,
+            Self::HistoryRedo { .. } => OperationId::HistoryRedo,
+            Self::ViewZoom { .. } => OperationId::ViewZoom,
         }
     }
 }

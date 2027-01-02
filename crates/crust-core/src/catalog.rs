@@ -1,7 +1,8 @@
 //! Shared operation catalogue defining routes, fields, wire enums, bounds, and surface mappings.
 //!
-//! In this slice, `crust-mcp` and the `OpenAPI` parity tests derive directly from [`OPERATIONS`]
-//! so tool schemas, argv mappings, wire values, bounds, and dependencies live in one place.
+//! `crust-mcp`, `crust-app`'s HTTP API decoder, and the `OpenAPI` parity tests derive directly
+//! from [`OPERATIONS`] so tool schemas, route decoding, wire values, bounds, and dependencies
+//! live in one place.
 
 use crate::canvas::ResizeMode;
 use crate::io::MAX_PNG_DIMENSION;
@@ -243,6 +244,14 @@ pub struct OperationSpec {
     pub dependent_required: &'static [(&'static str, &'static [&'static str])],
     /// Mutually exclusive required alternatives (`oneOf` single-key branches).
     pub one_of_required: &'static [&'static str],
+}
+
+impl OperationSpec {
+    /// Returns `true` when `name` is a documented HTTP API request field for this operation.
+    #[must_use]
+    pub fn has_api_field(&self, name: &str) -> bool {
+        self.fields.iter().any(|f| f.in_api && f.name == name)
+    }
 }
 
 const fn field(
@@ -921,6 +930,18 @@ pub const OPERATIONS: &[OperationSpec] = &[
     .with_one_of(&["factor", "step"]),
 ];
 
+/// Looks up the canonical [`OperationSpec`] for `id`.
+#[must_use]
+pub fn operation(id: OperationId) -> Option<&'static OperationSpec> {
+    OPERATIONS.iter().find(|spec| spec.id == id)
+}
+
+/// Looks up the canonical [`OperationSpec`] matching an HTTP `path`.
+#[must_use]
+pub fn find_by_path(path: &str) -> Option<&'static OperationSpec> {
+    OPERATIONS.iter().find(|spec| spec.path == path)
+}
+
 /// Looks up the canonical [`OperationSpec`] matching an MCP tool `name`.
 #[must_use]
 pub fn find_by_mcp_name(name: &str) -> Option<&'static OperationSpec> {
@@ -931,7 +952,7 @@ pub fn find_by_mcp_name(name: &str) -> Option<&'static OperationSpec> {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{OPERATIONS, WireEnum, find_by_mcp_name};
+    use super::{OPERATIONS, OperationId, WireEnum, find_by_mcp_name, find_by_path, operation};
     use crate::canvas::ResizeMode;
     use crate::ops::{ColorSlot, FillMode, ShapeKind, StrokeTool, TransformTarget, ZoomStep};
     use crate::text::TextAlign;
@@ -944,6 +965,8 @@ mod tests {
         let mut mcp_names = BTreeSet::new();
         for spec in OPERATIONS {
             assert!(paths.insert(spec.path), "duplicate path {}", spec.path);
+            assert_eq!(find_by_path(spec.path), Some(spec));
+            assert_eq!(operation(spec.id), Some(spec));
             if let Some(name) = spec.mcp_name {
                 assert!(mcp_names.insert(name), "duplicate mcp name {name}");
                 assert_eq!(find_by_mcp_name(name), Some(spec));
@@ -951,6 +974,15 @@ mod tests {
         }
         assert_eq!(OPERATIONS.len(), 31);
         assert_eq!(mcp_names.len(), 30);
+        assert_eq!(
+            operation(OperationId::OpenApiSpec).unwrap().path,
+            "/openapi.yaml"
+        );
+        assert!(
+            operation(OperationId::CanvasNew)
+                .unwrap()
+                .has_api_field("width")
+        );
     }
 
     #[test]

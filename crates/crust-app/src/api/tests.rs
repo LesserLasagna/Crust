@@ -650,12 +650,14 @@ fn api_resize_budget_rejection_preserves_pending_edits() {
     for mode in [ResizeMode::Crop, ResizeMode::Stretch] {
         let resp = super::handlers::execute_command(
             &mut state,
-            ApiCommand::CanvasResize {
-                width: 4097,
-                height: 4096,
-                mode,
-                fill: None,
-            },
+            ApiCommand::Op(crust_core::PaintOperation::CanvasResize(
+                crust_core::CanvasResizeSpec {
+                    width: 4097,
+                    height: 4096,
+                    mode,
+                    fill: None,
+                },
+            )),
         );
         assert_eq!(resp.status, 422);
         let body: Value = serde_json::from_slice(&resp.body).unwrap();
