@@ -84,12 +84,6 @@ fn parse_op_object(id: OperationId, body: &[u8]) -> Result<Map<String, Value>, A
             spec.one_of_required.join("' or '")
         )));
     }
-    Ok(map)
-}
-
-fn check_op_dependencies(id: OperationId, map: &Map<String, Value>) -> Result<(), ApiError> {
-    let spec = operation(id)
-        .ok_or_else(|| invalid_param("Unknown operation specification in catalogue"))?;
     if let Some((trigger, companions)) = spec.missing_dependency(|k| map.contains_key(k)) {
         return Err(ApiError::bad_request(
             "invalid_params",
@@ -99,7 +93,7 @@ fn check_op_dependencies(id: OperationId, map: &Map<String, Value>) -> Result<()
             ),
         ));
     }
-    Ok(())
+    Ok(map)
 }
 
 fn required_field<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a Value, ApiError> {
@@ -472,7 +466,6 @@ fn parse_selection_paste(body: &[u8]) -> Result<PaintOperation, ApiError> {
         None => None,
         Some(val) => Some(parse_dimension(val, "height")?),
     };
-    check_op_dependencies(OperationId::SelectionPaste, &map)?;
     let alpha = match map.get("alpha") {
         None => None,
         Some(val) => Some(

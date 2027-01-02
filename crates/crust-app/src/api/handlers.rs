@@ -179,10 +179,6 @@ fn execute_command_inner(
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "zoom factor is range-checked inside [MIN_ZOOM, MAX_ZOOM] during schema parsing"
-)]
 fn execute_operation(
     state: &mut PaintAppState,
     op: PaintOperation,
@@ -222,10 +218,22 @@ fn execute_operation(
         | PaintOperation::SelectionDelete
         | PaintOperation::SelectionCrop => exec_selection_command(state, &op),
         PaintOperation::Transform { operation, target } => exec_transform(state, operation, target),
-        PaintOperation::HistoryUndo { steps } => exec_undo(state, steps as usize),
-        PaintOperation::HistoryRedo { steps } => exec_redo(state, steps as usize),
+        PaintOperation::HistoryUndo { steps } => {
+            let count = usize::try_from(steps)
+                .map_err(|_| ApiError::unprocessable("validation_error", "Invalid undo count"))?;
+            exec_undo(state, count)
+        }
+        PaintOperation::HistoryRedo { steps } => {
+            let count = usize::try_from(steps)
+                .map_err(|_| ApiError::unprocessable("validation_error", "Invalid redo count"))?;
+            exec_redo(state, count)
+        }
         PaintOperation::ViewZoom { action } => {
             match action {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "zoom factor is range-checked inside [MIN_ZOOM, MAX_ZOOM] during schema parsing"
+                )]
                 ZoomAction::Factor(factor) => state.set_zoom(factor as f32),
                 ZoomAction::Step(ZoomStep::In) => state.zoom_in(),
                 ZoomAction::Step(ZoomStep::Out) => state.zoom_out(),

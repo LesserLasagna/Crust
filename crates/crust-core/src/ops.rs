@@ -239,7 +239,7 @@ pub struct EyedropperSpec {
     pub slot: ColorSlot,
 }
 
-/// Unified typed operation shared by `crust-cli` and the `crust-api` server decoder.
+/// Unified typed operation decoded by the `crust-api` server from `crust_core::catalog`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PaintOperation {
     /// Authenticated API server health probe.
