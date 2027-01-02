@@ -444,9 +444,8 @@ class ReviewGate:
                     return AdmissibilityResult(refreshed_ids)
                 if _blocks_unaddressed_lean(intent):
                     refreshed = self._snapshot_after_lean_check(intent, snap)
-                    verified = verify_bot_thread_eligibility(
-                        refreshed.bot_thread_ids, stale_state, stale_resolved
-                    )
+                    if refreshed.bot_thread_ids:
+                        raise ValueError(THREADS_BLOCKING_MSG)
                 return AdmissibilityResult(verified)
 
         refreshed = self.snapshot_pr_state(

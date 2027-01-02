@@ -285,6 +285,34 @@ class ReviewGateTests(unittest.TestCase):
         )
         self.assertEqual(res.verified_bot_ids, frozenset())
 
+    def blocks_stale_base_thread_appearing_after_lean_check_on_prepare_worker(self):
+        stale = summary_comment(
+            907,
+            [{"id": "f-1", "sev": "P2", "state": "open"}],
+            head=HEAD_A,
+            base=OLD_BASE,
+        )
+        thread_calls = {"n": 0}
+
+        def threads_fn(_n):
+            thread_calls["n"] += 1
+            # Snapshot 1 sees f-1 (enters stale-base branch); Snapshot 2 sees empty (verified=[]);
+            # Snapshot 3 (inside _snapshot_after_lean_check) sees f-1 reappear -> MUST fail closed.
+            if thread_calls["n"] == 2:
+                return _threads()
+            return _threads([{"finding_id": "f-1"}])
+
+        forge = StubForge(comments_fn=lambda _p: [stale], runs={907: review_run(42, base=OLD_BASE)})
+        ctrl, delivery = make_delivery(forge, threads_fn=threads_fn)
+        delivery._is_main_ancestor = lambda _a, _d: True
+        with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
+            delivery.review_gate().check_admissibility(
+                GateIntent.PREPARE_WORKER,
+                expected_head=HEAD_A,
+                refresh_kind="active_change",
+            )
+        self.assertEqual(ctrl.workers, [])
+
     def readiness_scan_skips_truncated_comments_and_reports_stale_workflow(self):
         class FakeReadinessForge:
             repository = "LesserLasagna/Crust"
@@ -358,6 +386,7 @@ def load_tests(_loader, _tests, _pattern):
             "rejects_post_push_fallback_when_droid_completes_with_dismissed_finding",
             "blocks_completed_prepare_worker_when_late_lean_review_arrives",
             "blocks_late_lean_finding_after_second_pending_lookup_and_exact_head",
+            "blocks_stale_base_thread_appearing_after_lean_check_on_prepare_worker",
             "readiness_scan_skips_truncated_comments_and_reports_stale_workflow",
         )
     )
