@@ -1,0 +1,189 @@
+"""Unit tests for the unified ReviewGate admissibility and readiness helpers."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from factorylib.review_gate import (  # noqa: E402
+    GateIntent,
+    find_readiness_review_evidence,
+)
+from factory_delivery_helpers import (  # noqa: E402
+    BASE_B,
+    HEAD_A,
+    StubForge,
+    active_comment,
+    droid_jobs,
+    make_delivery,
+    review_run,
+    summary_comment,
+)
+
+OLD_BASE = "c" * 40
+
+
+def _threads(bot=(), blocking=(), decision="REVIEW_REQUIRED"):
+    return (HEAD_A, {"reviewDecision": decision}, list(bot), list(blocking))
+
+
+def _lean_findings_comment(head=HEAD_A, base=BASE_B):
+    return {
+        "body": (
+            f"<!-- crust-lean-review:v1 head={head} base={base} status=findings -->\n"
+            "## Lean Review (`opus`)\n\n"
+            "- **Finding**: fix regression.\n"
+        ),
+        "author_association": "OWNER",
+        "user": {"login": "LesserLasagna"},
+        "html_url": "https://github.com/LesserLasagna/Crust/pull/42#issuecomment-1",
+    }
+
+
+class ReviewGateTests(unittest.TestCase):
+    def admits_missing_to_pending_transition_after_own_push_while_blocking_new_bot_threads(self):
+        reads = {"c": 0}
+        pending = active_comment(901)
+
+        def comments_fn(_p):
+            reads["c"] += 1
+            return [] if reads["c"] == 1 else [pending]
+
+        forge = StubForge(
+            comments_fn=comments_fn,
+            runs={901: review_run(42, status="queued", conclusion=None)},
+        )
+        _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
+        res = delivery.check_pr_admissibility(
+            GateIntent.VERIFY_POST_PUSH,
+            expected_head=HEAD_A,
+            pre_push_verified_bot_ids=frozenset({"f-1"}),
+        )
+        self.assertEqual(res.verified_bot_ids, frozenset({"f-1"}))
+        self.assertEqual(reads["c"], 2)
+
+        # An unverified new bot thread appearing during pending review MUST still fail closed.
+        thread_calls = {"n": 0}
+
+        def expanding_threads(_n):
+            thread_calls["n"] += 1
+            ids = [{"finding_id": "f-1"}]
+            if thread_calls["n"] >= 3:
+                ids.append({"finding_id": "f-new"})
+            return _threads(ids)
+
+        reads["c"] = 0
+        _, d_new = make_delivery(forge, threads_fn=expanding_threads)
+        with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
+            d_new.check_pr_admissibility(
+                GateIntent.VERIFY_POST_PUSH,
+                expected_head=HEAD_A,
+                pre_push_verified_bot_ids=frozenset({"f-1"}),
+            )
+
+    def validates_intent_and_argument_combinations(self):
+        _, delivery = make_delivery(StubForge(), threads_fn=lambda _n: _threads())
+        with self.assertRaisesRegex(ValueError, "unsupported gate intent"):
+            delivery.check_pr_admissibility("invalid")
+        with self.assertRaisesRegex(ValueError, "verify_merge_ready"):
+            delivery.check_pr_admissibility(GateIntent.FINAL_MERGE_GUARD)
+        with self.assertRaisesRegex(ValueError, "expected checkpoint head"):
+            delivery.check_pr_admissibility(
+                GateIntent.VERIFY_POST_PUSH, pre_push_verified_bot_ids=frozenset()
+            )
+        with self.assertRaisesRegex(ValueError, "requires pre_push_verified_bot_ids"):
+            delivery.check_pr_admissibility(GateIntent.VERIFY_POST_PUSH, expected_head=HEAD_A)
+        with self.assertRaisesRegex(ValueError, "only valid with GateIntent.VERIFY_POST_PUSH"):
+            delivery.check_pr_admissibility(
+                GateIntent.VERIFY_EXACT_HEAD,
+                expected_head=HEAD_A,
+                pre_push_verified_bot_ids=frozenset(),
+            )
+
+    def verify_merge_ready_blocks_lean_findings_bot_threads_and_changes_requested(self):
+        forge_lean = StubForge(comments_fn=lambda _p: [_lean_findings_comment()])
+        _, d_lean = make_delivery(forge_lean, threads_fn=lambda _n: _threads())
+        with self.assertRaisesRegex(ValueError, "unaddressed Claude lean-review findings"):
+            d_lean.review_gate().verify_merge_ready(42, expected_head=HEAD_A, expected_base=BASE_B)
+
+        forge_clean = StubForge(comments_fn=lambda _p: [])
+        _, d_bot = make_delivery(forge_clean, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
+        with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
+            d_bot.review_gate().verify_merge_ready(42, expected_head=HEAD_A, expected_base=BASE_B)
+
+        _, d_veto = make_delivery(
+            forge_clean, threads_fn=lambda _n: _threads(decision="CHANGES_REQUESTED")
+        )
+        with self.assertRaisesRegex(ValueError, "PR has requested changes"):
+            d_veto.review_gate().verify_merge_ready(42, expected_head=HEAD_A, expected_base=BASE_B)
+
+    def readiness_scan_skips_truncated_comments_and_reports_stale_workflow(self):
+        class FakeReadinessForge:
+            def __init__(self, comments, files, runs):
+                self._comments = comments
+                self._files = files
+                self._runs = runs
+
+            def api(self, endpoint):
+                if endpoint.startswith("issues/1/comments"):
+                    return self._comments[1]
+                if endpoint.startswith("issues/2/comments"):
+                    return self._comments[2]
+                if endpoint.startswith("actions/workflows/"):
+                    return {"total_count": 0, "workflow_runs": []}
+                if "/jobs" in endpoint:
+                    return droid_jobs()
+                if endpoint.startswith("actions/runs/"):
+                    run_id = int(endpoint.split("/")[2])
+                    return self._runs[run_id]
+                raise AssertionError(f"unexpected api call: {endpoint}")
+
+            def file(self, path, ref=None):
+                return self._files[(path, ref)]
+
+            def read(self, *args):
+                if "compare/" in args[1]:
+                    return {"status": "ahead"}
+                raise AssertionError(f"unexpected read: {args}")
+
+        wf = ".github/workflows/droid-review.yml"
+        summary = summary_comment(700, [], head=HEAD_A, base=OLD_BASE)
+        forge = FakeReadinessForge(
+            comments={
+                1: [{}] * 100,
+                2: [summary],
+            },
+            files={
+                (wf, None): "main-workflow",
+                (wf, "main"): "main-workflow",
+                (wf, HEAD_A): "old-workflow",
+                (wf, OLD_BASE): "old-workflow",
+            },
+            runs={700: review_run(2, base=OLD_BASE)},
+        )
+        prs = [
+            {"number": 1, "headRefOid": HEAD_A, "baseRefOid": BASE_B},
+            {"number": 2, "headRefOid": HEAD_A, "baseRefOid": OLD_BASE},
+        ]
+        result = find_readiness_review_evidence(
+            forge, "LesserLasagna/Crust", prs, total_prs=2, workflow=wf
+        )
+        self.assertEqual(result.status, "stale-workflow")
+        self.assertEqual((result.pr_number, result.run_id), (2, 700))
+
+
+def load_tests(_loader, _tests, _pattern):
+    return unittest.TestSuite(
+        ReviewGateTests(name)
+        for name in (
+            "admits_missing_to_pending_transition_after_own_push_while_blocking_new_bot_threads",
+            "validates_intent_and_argument_combinations",
+            "verify_merge_ready_blocks_lean_findings_bot_threads_and_changes_requested",
+            "readiness_scan_skips_truncated_comments_and_reports_stale_workflow",
+        )
+    )

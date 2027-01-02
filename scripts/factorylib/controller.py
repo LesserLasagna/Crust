@@ -562,9 +562,10 @@ class Controller:
         if current == "implement":
             self.intake()
             from .delivery import Delivery
-            Delivery(self, issue).ensure_no_blocking_pr_review_state(
+            from .review_gate import GateIntent
+            Delivery(self, issue).check_pr_admissibility(
+                GateIntent.PREPARE_WORKER,
                 expected_head=self.state["head"],
-                promote_pending_draft=True,
                 refresh_kind="active_change",
             )
             self.adopt(self.worker(issue, "implement"))
@@ -577,6 +578,7 @@ class Controller:
             if not gate_verified:
                 self.quality().gate()
             from .delivery import Delivery
+            from .review_gate import GateIntent
             delivery = Delivery(self, issue)
             while True:
                 evaluated_head = self.state["head"]
@@ -589,11 +591,11 @@ class Controller:
                         initial_prs[0]["number"]
                         if initial_prs and initial_prs[0].get("state") == "OPEN" else None
                     )
-                    verified_bot_ids = delivery.ensure_no_blocking_pr_review_state(
+                    verified_bot_ids = delivery.check_pr_admissibility(
+                        GateIntent.PREPARE_WORKER,
                         existing=initial_prs,
-                        promote_pending_draft=True,
                         refresh_kind="active_change",
-                    )
+                    ).verified_bot_ids
                     if self.state["head"] != evaluated_head:
                         continue
                     pushed = self.head_needs_push()
@@ -604,7 +606,8 @@ class Controller:
                         if pushed:
                             self.push_checkpoint()
                         self.publish()
-                        delivery.ensure_no_blocking_pr_review_state(
+                        delivery.check_pr_admissibility(
+                            GateIntent.VERIFY_POST_PUSH if pushed else GateIntent.VERIFY_EXACT_HEAD,
                             expected_head=self.state["head"],
                             pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
                             expected_pr_number=original_pr_number,
@@ -702,11 +705,12 @@ class Controller:
                     initial_prs[0]["number"]
                     if initial_prs and initial_prs[0].get("state") == "OPEN" else None
                 )
-                verified_bot_ids = delivery.ensure_no_blocking_pr_review_state(
+                from .review_gate import GateIntent
+                verified_bot_ids = delivery.check_pr_admissibility(
+                    GateIntent.PREPARE_WORKER,
                     existing=initial_prs,
-                    promote_pending_draft=True,
                     refresh_kind="partial_handoff",
-                )
+                ).verified_bot_ids
                 if self.state["head"] != evaluated_head:
                     continue
                 change_dir = self.checkout / "openspec/changes" / self.state["slug"]
@@ -721,7 +725,8 @@ class Controller:
                 try:
                     self.push_checkpoint()
                     self.publish(checkpoint_stage="score")
-                    delivery.ensure_no_blocking_pr_review_state(
+                    delivery.check_pr_admissibility(
+                        GateIntent.VERIFY_POST_PUSH if pushed else GateIntent.VERIFY_EXACT_HEAD,
                         expected_head=self.state["head"],
                         pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
                         expected_pr_number=original_pr_number,

@@ -222,3 +222,21 @@ For PRs strictly authored by `dependabot[bot]` (verified Bot identity), `scripts
 - GIVEN an open PR with `mergeable == "CONFLICTING"` or `mergeStateStatus == "DIRTY"`
 - WHEN `scripts/process-in-review` runs
 - THEN a verified `dependabot[bot]` PR receives at most one `<!-- crust-dependabot-rebase:v1 head=<head> base=<base> -->` `@dependabot rebase` comment per pair (capped at 3), while a non-Dependabot PR receives an idempotent `<!-- crust-in-review-conflict:v1 head=<head> base=<base> -->` notice with no force-push
+
+### Requirement: Unified PR Head Admissibility and Review Gate
+`scripts/factorylib/review_gate.py` SHALL be the sole owner of PR head admissibility, live review-state re-reads, stale-base admission, draft promotion waits, and merge-time review checks across `delivery.py`, `controller.py`, and `readiness.py`. Callers MUST pass an explicit `GateIntent` and receive an explicit `AdmissibilityResult` carrying any admitted stale base, admitting pre-push verified bot threads across post-push pending reviews while failing closed on maintainer vetoes.
+
+#### Scenario: Post-push pending review with pre-push verified bot threads is admitted
+- GIVEN a checkpoint push under `GateIntent.VERIFY_POST_PUSH` with `pre_push_verified_bot_ids` whose head triggers a queued/in-progress Droid review run or active review marker
+- WHEN `ReviewGate.check_admissibility` re-reads live PR state and receives `ReviewEvidencePending` (either directly or after `ReviewEvidenceMissing`)
+- THEN it admits `refreshed_ids <= pre_push_verified_bot_ids` while still failing closed on any `CHANGES_REQUESTED`, blocking human thread, head drift, or unverified new bot thread
+
+#### Scenario: Stale-base admission is returned explicitly on PR adoption
+- GIVEN an open ready PR whose bot threads belong to a verified stale-base review whose base is a trusted ancestor of `main`
+- WHEN `ReviewGate.check_admissibility(GateIntent.ADOPT_EXISTING_PR, ...)` runs
+- THEN it returns `AdmissibilityResult(verified_bot_ids=..., admitted_stale_base=<old_base>)` directly with no hidden mutable attribute on `Delivery`
+
+#### Scenario: Pre-worker and pre-merge checks re-read live PR review state after slow lookups
+- GIVEN an open PR undergoing review-evidence verification before worker launch or merge
+- WHEN a maintainer veto (`CHANGES_REQUESTED` or blocking human thread) or unaddressed Claude lean-review finding arrives during Actions lookups
+- THEN the post-lookup live snapshot re-read detects it and fails closed before launching a worker or merging
