@@ -24,6 +24,8 @@ pub const MAX_OUTLINE_WIDTH: u32 = 8;
 pub const MIN_TEXT_SCALE: u32 = 1;
 /// Largest supported integer text scale multiplier (`128px` glyphs).
 pub const MAX_TEXT_SCALE: u32 = MAX_FONT_SIZE / GLYPH_HEIGHT;
+/// Default integer text scale multiplier (`16px` glyphs).
+pub const DEFAULT_TEXT_SCALE: u32 = DEFAULT_FONT_SIZE / GLYPH_HEIGHT;
 /// Maximum number of characters allowed in a single text draw operation.
 pub const MAX_TEXT_CHARS: usize = 4096;
 

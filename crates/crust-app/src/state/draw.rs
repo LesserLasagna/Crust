@@ -3,33 +3,9 @@
 use crust_core::{Color, Point, SelectionRect, ShapeParams};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crust_core::{BrushTip, FillMode, ShapeKind, StrokeTool, Tool};
+use crust_core::{BrushTip, ShapeSpec, StrokeTool, Tool};
 
 use super::{ActiveSelection, DragState, PaintAppState, stroke_reaches_canvas, tool_label};
-
-/// Parameters for one-shot desktop API shape drawing.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) struct ShapeDrawParams {
-    /// Shape primitive to draw.
-    pub(crate) kind: ShapeKind,
-    /// Starting canvas coordinate.
-    pub(crate) from: Point,
-    /// Ending canvas coordinate.
-    pub(crate) to: Point,
-    /// Optional stroke/primary color (defaults to active primary color).
-    pub(crate) color: Option<Color>,
-    /// Outline/fill rendering mode.
-    pub(crate) fill_mode: FillMode,
-    /// Optional fill color (defaults to active secondary color).
-    pub(crate) fill_color: Option<Color>,
-    /// Stroke thickness in pixels.
-    pub(crate) thickness: u16,
-}
 
 /// Error returned by [`PaintAppState::try_crop_to_selection`].
 #[cfg(not(target_arch = "wasm32"))]
@@ -172,7 +148,7 @@ impl PaintAppState {
 
     /// Selects the shape's tool, updates brush size, resolves colors, and commits the shape.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn apply_shape(&mut self, params: ShapeDrawParams) {
+    pub(crate) fn apply_shape(&mut self, params: ShapeSpec) {
         self.set_tool(params.kind.to_tool());
         self.set_brush_size(params.thickness);
         let resolved = ShapeParams::resolve(

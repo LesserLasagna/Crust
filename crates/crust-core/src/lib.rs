@@ -21,17 +21,19 @@ pub use io::{
     IoError, MAX_CANVAS_RGBA_BYTES, MAX_PNG_DIMENSION, MAX_PNG_FILE_BYTES, read_limited_bytes,
 };
 pub use ops::{
-    ColorSlot, FillMode, MAX_BRUSH_SIZE, MAX_HISTORY_STEPS, MAX_STROKE_POINTS, MAX_ZOOM,
-    MIN_BRUSH_SIZE, MIN_HISTORY_STEPS, MIN_ZOOM, ShapeKind, ShapeParams, StrokeTool,
-    TransformTarget, ZoomStep,
+    CanvasPlaceSpec, CanvasResizeSpec, CanvasSpec, ColorSlot, DrawFillSpec, EyedropperSpec,
+    FillMode, MAX_BRUSH_SIZE, MAX_HISTORY_STEPS, MAX_STROKE_POINTS, MAX_ZOOM, MIN_BRUSH_SIZE,
+    MIN_HISTORY_STEPS, MIN_ZOOM, PaintOperation, ShapeKind, ShapeParams, ShapeSpec, StrokeSpec,
+    StrokeTool, TextSpec, TransformTarget, ZoomAction, ZoomStep,
 };
 pub use selection::{
     PlacementGeometry, SelectionBuffer, SelectionRect, compute_placement_geometry,
 };
 pub use text::{
-    DEFAULT_FONT_SIZE, GLYPH_HEIGHT, GLYPH_WIDTH, MAX_FONT_SIZE, MAX_OUTLINE_WIDTH, MAX_TEXT_CHARS,
-    MAX_TEXT_SCALE, MIN_FONT_SIZE, MIN_TEXT_SCALE, TextAlign, TextStyle, font_scale,
-    font_size_for_scale, normalize_font_size, text_extent, text_extent_styled,
+    DEFAULT_FONT_SIZE, DEFAULT_TEXT_SCALE, GLYPH_HEIGHT, GLYPH_WIDTH, MAX_FONT_SIZE,
+    MAX_OUTLINE_WIDTH, MAX_TEXT_CHARS, MAX_TEXT_SCALE, MIN_FONT_SIZE, MIN_TEXT_SCALE, TextAlign,
+    TextStyle, font_scale, font_size_for_scale, normalize_font_size, text_extent,
+    text_extent_styled,
 };
 pub use tools::{BrushTip, StrokeStyle, Tool, brush_stamp_bounds, for_each_brush_stamp_pixel};
 pub use transforms::ImageTransform;

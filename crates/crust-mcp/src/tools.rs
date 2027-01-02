@@ -143,27 +143,18 @@ pub(crate) fn tool_call_to_argv_with_target(
         return Err(format!("Tool '{name}' does not support 'file' targeting"));
     }
 
-    if !spec.one_of_required.is_empty() {
-        let count = spec
-            .one_of_required
-            .iter()
-            .filter(|k| map.contains_key(**k))
-            .count();
-        if count != 1 {
-            return Err(format!(
-                "'{name}' requires exactly one of '{}'",
-                spec.one_of_required.join("' or '")
-            ));
-        }
+    if !spec.satisfies_one_of(|k| map.contains_key(k)) {
+        return Err(format!(
+            "'{name}' requires exactly one of '{}'",
+            spec.one_of_required.join("' or '")
+        ));
     }
 
-    for (trigger, companions) in spec.dependent_required {
-        if map.contains_key(*trigger) && companions.iter().any(|c| !map.contains_key(*c)) {
-            return Err(format!(
-                "Fields '{trigger}' and '{}' must be provided together",
-                companions.join("', '")
-            ));
-        }
+    if let Some((trigger, companions)) = spec.missing_dependency(|k| map.contains_key(k)) {
+        return Err(format!(
+            "Fields '{trigger}' and '{}' must be provided together",
+            companions.join("', '")
+        ));
     }
 
     let mut cli_args: Vec<String> = spec.cli_command.iter().map(|s| (*s).to_owned()).collect();

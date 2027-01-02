@@ -1412,7 +1412,7 @@ mod web_clipboard;
     clippy::redundant_pub_crate,
     reason = "binary crate enforces rustc unreachable_pub"
 )]
-pub(crate) use draw::{CropSelectionError, ShapeDrawParams};
+pub(crate) use draw::CropSelectionError;
 #[cfg(not(target_arch = "wasm32"))]
 #[expect(
     clippy::redundant_pub_crate,
@@ -1424,9 +1424,3 @@ pub(crate) use persistence::PlaceImageError;
     reason = "binary crate enforces rustc unreachable_pub"
 )]
 pub(crate) use selection_resize::SelectionResizeHandle;
-#[cfg(not(target_arch = "wasm32"))]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) use text::TextDrawParams;

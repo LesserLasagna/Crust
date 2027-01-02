@@ -143,60 +143,11 @@ impl ZoomStep {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "crate enforces rustc unreachable_pub"
 )]
-pub(crate) struct CanvasSpec {
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-    pub(crate) fill: Option<Color>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) struct StrokeSpec {
-    pub(crate) tool: StrokeTool,
-    pub(crate) color: Option<Color>,
-    pub(crate) size: u16,
-    pub(crate) tip: crust_core::BrushTip,
-    pub(crate) points: Vec<Point>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) struct ShapeSpec {
-    pub(crate) kind: ShapeKind,
-    pub(crate) from: Point,
-    pub(crate) to: Point,
-    pub(crate) color: Option<Color>,
-    pub(crate) fill_mode: FillMode,
-    pub(crate) fill_color: Option<Color>,
-    pub(crate) thickness: u16,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) struct TextSpec {
-    pub(crate) x: i32,
-    pub(crate) y: i32,
-    pub(crate) text: String,
-    pub(crate) scale: u32,
-    pub(crate) color: Option<Color>,
-    pub(crate) align: crust_core::TextAlign,
-    pub(crate) outline_width: u32,
-    pub(crate) outline_color: Option<Color>,
-}
+pub(crate) use crust_core::{CanvasSpec, ShapeSpec, StrokeSpec, TextSpec};
 
 #[derive(Debug, Clone, PartialEq)]
 #[expect(

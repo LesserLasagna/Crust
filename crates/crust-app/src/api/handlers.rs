@@ -3,12 +3,16 @@
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use crust_core::{Color, ImageTransform, IoError, Point, ResizeMode, StrokeTool, Tool};
+use crust_core::catalog::{OperationId, find_by_path};
+use crust_core::{
+    Color, ColorSlot, ImageTransform, IoError, PaintOperation, Point, ResizeMode, StrokeTool,
+    TransformTarget, ZoomAction, ZoomStep,
+};
 use serde_json::{Value, json};
 
 use super::http::{ApiError, HttpResponse};
-use super::schema::{self, ApiCommand, EyedropperSlot, TransformTarget, ZoomAction, ZoomStep};
-use crate::state::{CropSelectionError, PaintAppState, PlaceImageError, TextDrawParams};
+use super::schema::{self, ApiCommand};
+use crate::state::{CropSelectionError, PaintAppState, PlaceImageError};
 use crate::updates::{AppMetadata, UpdateCheckState, running_version};
 
 /// Embedded `OpenAPI` 3.1 specification served on `GET /openapi.yaml`.
@@ -22,107 +26,36 @@ pub(super) enum RouteDispatch {
     Bridge(ApiCommand),
 }
 
-/// Resolves every `OpenAPI` route through a single dispatcher used by both the HTTP server
+/// Resolves every `OpenAPI` route through `crust_core::catalog`, shared by both the HTTP server
 /// and the contract parity test suite.
 pub(super) fn resolve_route(
     method: &str,
     path: &str,
     body: &[u8],
 ) -> Result<RouteDispatch, ApiError> {
-    match (method, path) {
-        ("GET", "/openapi.yaml") => Ok(RouteDispatch::OpenApiYaml),
-        ("GET", "/v1/updates/check") => Ok(RouteDispatch::UpdatesCheck),
-        _ => parse_route(method, path, body).map(RouteDispatch::Bridge),
+    let Some(spec) = find_by_path(path) else {
+        return Err(ApiError::not_found(
+            "route_not_found",
+            format!("Unknown route: {method} {path}"),
+        ));
+    };
+    if spec.method.as_str() != method {
+        return Err(ApiError::method_not_allowed(spec.method.as_str()));
+    }
+    match spec.id {
+        OperationId::OpenApiSpec => Ok(RouteDispatch::OpenApiYaml),
+        OperationId::UpdatesCheck => Ok(RouteDispatch::UpdatesCheck),
+        OperationId::Meta => Ok(RouteDispatch::Bridge(ApiCommand::Meta)),
+        OperationId::CanvasPng => Ok(RouteDispatch::Bridge(ApiCommand::GetCanvasPng)),
+        id => schema::parse_operation(id, body).map(|op| RouteDispatch::Bridge(ApiCommand::Op(op))),
     }
 }
 
+#[cfg(test)]
 pub(super) fn parse_route(method: &str, path: &str, body: &[u8]) -> Result<ApiCommand, ApiError> {
-    match (method, path) {
-        ("GET", "/v1/health") => Ok(ApiCommand::Health),
-        ("GET", "/v1/meta") => Ok(ApiCommand::Meta),
-        ("GET", "/v1/state") => Ok(ApiCommand::GetState),
-        ("GET", "/v1/canvas/png") => Ok(ApiCommand::GetCanvasPng),
-        ("POST", "/v1/canvas/new") => schema::parse_canvas_new(body),
-        ("POST", "/v1/canvas/open") => schema::parse_canvas_open(body),
-        ("POST", "/v1/canvas/place") => schema::parse_canvas_place(body),
-        ("POST", "/v1/canvas/save") => schema::parse_canvas_save(body),
-        ("POST", "/v1/canvas/resize") => schema::parse_canvas_resize(body),
-        ("POST", "/v1/canvas/clear") => schema::parse_canvas_clear(body),
-        ("POST", "/v1/draw/stroke") => schema::parse_draw_stroke(body),
-        ("POST", "/v1/draw/shape") => schema::parse_draw_shape(body),
-        ("POST", "/v1/draw/fill") => schema::parse_draw_fill(body),
-        ("POST", "/v1/draw/text") => schema::parse_draw_text(body),
-        ("POST", "/v1/draw/eyedropper") => schema::parse_draw_eyedropper(body),
-        ("POST", "/v1/selection/set") => schema::parse_selection_set(body),
-        ("POST", "/v1/selection/move") => schema::parse_selection_move(body),
-        ("POST", "/v1/selection/commit") => {
-            schema::reject_unknown_fields(&schema::parse_optional_object(body)?, &[])?;
-            Ok(ApiCommand::SelectionCommit)
-        }
-        ("POST", "/v1/selection/cancel") => {
-            schema::reject_unknown_fields(&schema::parse_optional_object(body)?, &[])?;
-            Ok(ApiCommand::SelectionCancel)
-        }
-        ("POST", "/v1/selection/cut") => {
-            schema::reject_unknown_fields(&schema::parse_optional_object(body)?, &[])?;
-            Ok(ApiCommand::SelectionCut)
-        }
-        ("POST", "/v1/selection/copy") => {
-            schema::reject_unknown_fields(&schema::parse_optional_object(body)?, &[])?;
-            Ok(ApiCommand::SelectionCopy)
-        }
-        ("POST", "/v1/selection/paste") => schema::parse_selection_paste(body),
-        ("POST", "/v1/selection/resize") => schema::parse_selection_resize(body),
-        ("POST", "/v1/selection/delete") => {
-            schema::reject_unknown_fields(&schema::parse_optional_object(body)?, &[])?;
-            Ok(ApiCommand::SelectionDelete)
-        }
-        ("POST", "/v1/selection/crop") => {
-            schema::reject_unknown_fields(&schema::parse_optional_object(body)?, &[])?;
-            Ok(ApiCommand::SelectionCrop)
-        }
-        ("POST", "/v1/transform") => schema::parse_transform(body),
-        ("POST", "/v1/history/undo") => Ok(ApiCommand::HistoryUndo {
-            steps: schema::parse_history_steps(body)?,
-        }),
-        ("POST", "/v1/history/redo") => Ok(ApiCommand::HistoryRedo {
-            steps: schema::parse_history_steps(body)?,
-        }),
-        ("POST", "/v1/view/zoom") => schema::parse_view_zoom(body),
-        (
-            _,
-            "/openapi.yaml" | "/v1/health" | "/v1/meta" | "/v1/updates/check" | "/v1/state"
-            | "/v1/canvas/png",
-        ) => Err(ApiError::method_not_allowed("GET")),
-        (
-            _,
-            "/v1/canvas/new"
-            | "/v1/canvas/open"
-            | "/v1/canvas/place"
-            | "/v1/canvas/save"
-            | "/v1/canvas/resize"
-            | "/v1/canvas/clear"
-            | "/v1/draw/stroke"
-            | "/v1/draw/shape"
-            | "/v1/draw/fill"
-            | "/v1/draw/text"
-            | "/v1/draw/eyedropper"
-            | "/v1/selection/set"
-            | "/v1/selection/move"
-            | "/v1/selection/commit"
-            | "/v1/selection/cancel"
-            | "/v1/selection/cut"
-            | "/v1/selection/copy"
-            | "/v1/selection/paste"
-            | "/v1/selection/resize"
-            | "/v1/selection/delete"
-            | "/v1/selection/crop"
-            | "/v1/transform"
-            | "/v1/history/undo"
-            | "/v1/history/redo"
-            | "/v1/view/zoom",
-        ) => Err(ApiError::method_not_allowed("POST")),
-        _ => Err(ApiError::not_found(
+    match resolve_route(method, path, body)? {
+        RouteDispatch::Bridge(cmd) => Ok(cmd),
+        RouteDispatch::OpenApiYaml | RouteDispatch::UpdatesCheck => Err(ApiError::not_found(
             "route_not_found",
             format!("Unknown route: {method} {path}"),
         )),
@@ -131,20 +64,6 @@ pub(super) fn parse_route(method: &str, path: &str, body: &[u8]) -> Result<ApiCo
 
 pub(super) fn format_rgba_hex(color: Color) -> String {
     color.to_hex_rgba()
-}
-
-const fn tool_name(tool: Tool) -> &'static str {
-    match tool {
-        Tool::Pencil => "pencil",
-        Tool::Eraser => "eraser",
-        Tool::Fill => "fill",
-        Tool::Line => "line",
-        Tool::Rect => "rect",
-        Tool::Ellipse => "ellipse",
-        Tool::Eyedropper => "eyedropper",
-        Tool::Select => "select",
-        Tool::Text => "text",
-    }
 }
 
 pub(super) fn state_to_json(state: &PaintAppState) -> Value {
@@ -165,7 +84,7 @@ pub(super) fn state_to_json(state: &PaintAppState) -> Value {
         "zoom": f64::from(state.zoom),
         "primary_color": format_rgba_hex(state.primary_color),
         "secondary_color": format_rgba_hex(state.secondary_color),
-        "active_tool": tool_name(state.tool),
+        "active_tool": state.tool.as_str(),
         "brush_tip": state.brush_tip().as_str(),
         "undo_depth": state.history.undo_len(),
         "redo_depth": state.history.redo_len(),
@@ -239,11 +158,6 @@ fn execute_command_inner(
     cmd: ApiCommand,
 ) -> Result<HttpResponse, ApiError> {
     match cmd {
-        ApiCommand::Health => Ok(HttpResponse::ok_json(&json!({
-            "ok": true,
-            "pid": std::process::id(),
-            "version": running_version(),
-        }))),
         ApiCommand::Meta => {
             let meta = AppMetadata::current();
             Ok(HttpResponse::ok_json(&json!({
@@ -255,49 +169,72 @@ fn execute_command_inner(
                 "wiki_url": meta.wiki_url,
             })))
         }
-        ApiCommand::GetState => Ok(HttpResponse::ok_json(&state_to_json(state))),
         ApiCommand::GetCanvasPng => {
             let png = state.canvas.to_png_bytes().map_err(|err| {
                 ApiError::service_unavailable("png_encode_failed", err.to_string())
             })?;
             Ok(HttpResponse::ok_png(png))
         }
-        ApiCommand::CanvasNew {
-            width,
-            height,
-            fill,
-        } => exec_canvas_new(state, width, height, fill),
-        ApiCommand::CanvasOpen { path } => exec_canvas_open(state, &path),
-        ApiCommand::CanvasPlace { path, at, commit } => exec_canvas_place(state, &path, at, commit),
-        ApiCommand::CanvasSave { path } => exec_canvas_save(state, path),
-        ApiCommand::CanvasResize {
-            width,
-            height,
-            mode,
-            fill,
-        } => exec_canvas_resize(state, width, height, mode, fill),
-        ApiCommand::CanvasClear { fill } => Ok(exec_canvas_clear(state, fill)),
-        ApiCommand::DrawStroke { .. }
-        | ApiCommand::DrawShape(..)
-        | ApiCommand::DrawFill { .. }
-        | ApiCommand::DrawText { .. }
-        | ApiCommand::DrawEyedropper { .. } => exec_draw_command(state, cmd),
-        ApiCommand::SelectionSet { .. }
-        | ApiCommand::SelectionMove { .. }
-        | ApiCommand::SelectionCommit
-        | ApiCommand::SelectionCancel
-        | ApiCommand::SelectionCut
-        | ApiCommand::SelectionCopy
-        | ApiCommand::SelectionPaste { .. }
-        | ApiCommand::SelectionResize { .. }
-        | ApiCommand::SelectionDelete
-        | ApiCommand::SelectionCrop => exec_selection_command(state, &cmd),
-        ApiCommand::Transform { operation, target } => exec_transform(state, operation, target),
-        ApiCommand::HistoryUndo { steps } => exec_undo(state, steps),
-        ApiCommand::HistoryRedo { steps } => exec_redo(state, steps),
-        ApiCommand::ViewZoom { action } => {
+        ApiCommand::Op(op) => execute_operation(state, op),
+    }
+}
+
+fn execute_operation(
+    state: &mut PaintAppState,
+    op: PaintOperation,
+) -> Result<HttpResponse, ApiError> {
+    match op {
+        PaintOperation::Health => Ok(HttpResponse::ok_json(&json!({
+            "ok": true,
+            "pid": std::process::id(),
+            "version": running_version(),
+        }))),
+        PaintOperation::State => Ok(HttpResponse::ok_json(&state_to_json(state))),
+        PaintOperation::CanvasNew(spec) => {
+            exec_canvas_new(state, spec.width, spec.height, spec.fill)
+        }
+        PaintOperation::CanvasOpen(path) => exec_canvas_open(state, &path),
+        PaintOperation::CanvasPlace(spec) => {
+            exec_canvas_place(state, &spec.path, spec.at, spec.commit)
+        }
+        PaintOperation::CanvasSave(path) => exec_canvas_save(state, path),
+        PaintOperation::CanvasResize(spec) => {
+            exec_canvas_resize(state, spec.width, spec.height, spec.mode, spec.fill)
+        }
+        PaintOperation::CanvasClear(fill) => Ok(exec_canvas_clear(state, fill)),
+        PaintOperation::DrawStroke(_)
+        | PaintOperation::DrawShape(_)
+        | PaintOperation::DrawFill(_)
+        | PaintOperation::DrawText(_)
+        | PaintOperation::DrawEyedropper(_) => exec_draw_command(state, op),
+        PaintOperation::SelectionSet { .. }
+        | PaintOperation::SelectionMove { .. }
+        | PaintOperation::SelectionCommit
+        | PaintOperation::SelectionCancel
+        | PaintOperation::SelectionCut
+        | PaintOperation::SelectionCopy
+        | PaintOperation::SelectionPaste { .. }
+        | PaintOperation::SelectionResize { .. }
+        | PaintOperation::SelectionDelete
+        | PaintOperation::SelectionCrop => exec_selection_command(state, &op),
+        PaintOperation::Transform { operation, target } => exec_transform(state, operation, target),
+        PaintOperation::HistoryUndo { steps } => {
+            let count = usize::try_from(steps)
+                .map_err(|_| ApiError::unprocessable("validation_error", "Invalid undo count"))?;
+            exec_undo(state, count)
+        }
+        PaintOperation::HistoryRedo { steps } => {
+            let count = usize::try_from(steps)
+                .map_err(|_| ApiError::unprocessable("validation_error", "Invalid redo count"))?;
+            exec_redo(state, count)
+        }
+        PaintOperation::ViewZoom { action } => {
             match action {
-                ZoomAction::Factor(factor) => state.set_zoom(factor),
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "zoom factor is range-checked inside [MIN_ZOOM, MAX_ZOOM] during schema parsing"
+                )]
+                ZoomAction::Factor(factor) => state.set_zoom(factor as f32),
                 ZoomAction::Step(ZoomStep::In) => state.zoom_in(),
                 ZoomAction::Step(ZoomStep::Out) => state.zoom_out(),
                 ZoomAction::Step(ZoomStep::Reset) => state.reset_zoom(),
@@ -307,41 +244,29 @@ fn execute_command_inner(
     }
 }
 
-fn exec_draw_command(state: &mut PaintAppState, cmd: ApiCommand) -> Result<HttpResponse, ApiError> {
-    match cmd {
-        ApiCommand::DrawStroke {
-            tool,
-            color,
-            size,
-            tip,
-            points,
-        } => Ok(exec_draw_stroke(state, tool, color, size, tip, &points)),
-        ApiCommand::DrawShape(params) => {
-            state.apply_shape(params);
+fn exec_draw_command(
+    state: &mut PaintAppState,
+    op: PaintOperation,
+) -> Result<HttpResponse, ApiError> {
+    match op {
+        PaintOperation::DrawStroke(spec) => Ok(exec_draw_stroke(
+            state,
+            spec.tool,
+            spec.color,
+            spec.size,
+            spec.tip,
+            &spec.points,
+        )),
+        PaintOperation::DrawShape(spec) => {
+            state.apply_shape(spec);
             Ok(mutation_ok(state, "Applied shape"))
         }
-        ApiCommand::DrawFill { x, y, color } => exec_draw_fill(state, x, y, color),
-        ApiCommand::DrawText {
-            x,
-            y,
-            text,
-            scale,
-            color,
-            align,
-            outline_width,
-            outline_color,
-        } => Ok(exec_draw_text(
-            state,
-            x,
-            y,
-            &text,
-            scale,
-            color,
-            align,
-            outline_width,
-            outline_color,
-        )),
-        ApiCommand::DrawEyedropper { x, y, slot } => exec_eyedropper(state, x, y, slot),
+        PaintOperation::DrawFill(spec) => exec_draw_fill(state, spec.x, spec.y, spec.color),
+        PaintOperation::DrawText(spec) => {
+            state.apply_text(&spec);
+            Ok(mutation_ok(state, state.status_message.clone()))
+        }
+        PaintOperation::DrawEyedropper(spec) => exec_eyedropper(state, spec.x, spec.y, spec.slot),
         _ => Err(ApiError::bad_request(
             "invalid_command",
             "Unsupported draw command",
@@ -351,16 +276,16 @@ fn exec_draw_command(state: &mut PaintAppState, cmd: ApiCommand) -> Result<HttpR
 
 fn exec_selection_command(
     state: &mut PaintAppState,
-    cmd: &ApiCommand,
+    op: &PaintOperation,
 ) -> Result<HttpResponse, ApiError> {
-    match *cmd {
-        ApiCommand::SelectionSet {
+    match *op {
+        PaintOperation::SelectionSet {
             x,
             y,
             width,
             height,
         } => exec_selection_set(state, x, y, width, height),
-        ApiCommand::SelectionMove { dx, dy } => {
+        PaintOperation::SelectionMove { dx, dy } => {
             if state.selection.is_none() {
                 return Err(ApiError::unprocessable(
                     "no_selection",
@@ -370,7 +295,7 @@ fn exec_selection_command(
             state.move_active_selection_by(dx, dy);
             Ok(mutation_ok(state, "Moved selection"))
         }
-        ApiCommand::SelectionCommit => {
+        PaintOperation::SelectionCommit => {
             if state.selection.is_none() {
                 return Err(ApiError::unprocessable(
                     "no_selection",
@@ -380,7 +305,7 @@ fn exec_selection_command(
             state.commit_floating_selection();
             Ok(mutation_ok(state, "Committed selection"))
         }
-        ApiCommand::SelectionCancel => {
+        PaintOperation::SelectionCancel => {
             if state.selection.is_none() {
                 return Err(ApiError::unprocessable(
                     "no_selection",
@@ -390,7 +315,7 @@ fn exec_selection_command(
             state.cancel_selection_or_drag();
             Ok(mutation_ok(state, "Canceled selection"))
         }
-        ApiCommand::SelectionCut => {
+        PaintOperation::SelectionCut => {
             if state.selection.is_none() {
                 return Err(ApiError::unprocessable(
                     "no_selection",
@@ -400,23 +325,17 @@ fn exec_selection_command(
             state.cut_selection();
             Ok(mutation_ok(state, state.status_message.clone()))
         }
-        ApiCommand::SelectionCopy => {
+        PaintOperation::SelectionCopy => {
             state.copy_selection();
             Ok(mutation_ok(state, state.status_message.clone()))
         }
-        ApiCommand::SelectionPaste {
-            at,
-            width,
-            height,
-            alpha,
-        } => {
-            let target_size = width.zip(height);
+        PaintOperation::SelectionPaste { at, size, alpha } => {
             state
-                .paste_selection_with_options(at, target_size, alpha)
+                .paste_selection_with_options(at, size, alpha)
                 .map_err(|msg| ApiError::unprocessable("paste_failed", msg))?;
             Ok(mutation_ok(state, state.status_message.clone()))
         }
-        ApiCommand::SelectionResize { width, height } => {
+        PaintOperation::SelectionResize { width, height } => {
             if state.selection.is_none() {
                 return Err(ApiError::unprocessable(
                     "no_selection",
@@ -428,7 +347,7 @@ fn exec_selection_command(
                 .map_err(|msg| ApiError::unprocessable("resize_failed", msg))?;
             Ok(mutation_ok(state, state.status_message.clone()))
         }
-        ApiCommand::SelectionDelete => {
+        PaintOperation::SelectionDelete => {
             if state.selection.is_none() {
                 return Err(ApiError::unprocessable(
                     "no_selection",
@@ -438,7 +357,7 @@ fn exec_selection_command(
             state.delete_selection();
             Ok(mutation_ok(state, state.status_message.clone()))
         }
-        ApiCommand::SelectionCrop => exec_selection_crop(state),
+        PaintOperation::SelectionCrop => exec_selection_crop(state),
         _ => Err(ApiError::bad_request(
             "invalid_command",
             "Unsupported selection command",
@@ -573,40 +492,13 @@ fn exec_draw_fill(
     Ok(mutation_ok(state, "Applied flood fill"))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "API handler forwards all DrawTextRequest parameters cleanly"
-)]
-fn exec_draw_text(
-    state: &mut PaintAppState,
-    x: i32,
-    y: i32,
-    text: &str,
-    scale: u32,
-    color: Option<Color>,
-    align: crust_core::TextAlign,
-    outline_width: u32,
-    outline_color: Option<Color>,
-) -> HttpResponse {
-    state.apply_text(TextDrawParams {
-        origin: Point::new(x, y),
-        text,
-        scale,
-        color,
-        align,
-        outline_width,
-        outline_color,
-    });
-    mutation_ok(state, state.status_message.clone())
-}
-
 fn exec_eyedropper(
     state: &mut PaintAppState,
     x: i32,
     y: i32,
-    slot: EyedropperSlot,
+    slot: ColorSlot,
 ) -> Result<HttpResponse, ApiError> {
-    let primary = matches!(slot, EyedropperSlot::Primary);
+    let primary = matches!(slot, ColorSlot::Primary);
     let picked = state
         .apply_eyedropper(Point::new(x, y), primary)
         .ok_or_else(|| {
@@ -615,11 +507,10 @@ fn exec_eyedropper(
                 format!("Eyedropper point ({x}, {y}) is outside canvas bounds"),
             )
         })?;
-    let slot_str = if primary { "primary" } else { "secondary" };
     Ok(HttpResponse::ok_json(&json!({
         "ok": true,
         "color": format_rgba_hex(picked),
-        "slot": slot_str,
+        "slot": slot.as_str(),
         "state": state_to_json(state),
     })))
 }
