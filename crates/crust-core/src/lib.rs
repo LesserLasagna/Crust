@@ -23,8 +23,8 @@ pub use io::{
 pub use ops::{
     CanvasPlaceSpec, CanvasResizeSpec, CanvasSpec, ColorSlot, DrawFillSpec, EyedropperSpec,
     FillMode, MAX_BRUSH_SIZE, MAX_HISTORY_STEPS, MAX_STROKE_POINTS, MAX_ZOOM, MIN_BRUSH_SIZE,
-    MIN_HISTORY_STEPS, MIN_ZOOM, PaintOperation, ShapeKind, ShapeParams, ShapeSpec, StrokeSpec,
-    StrokeTool, TextSpec, TransformTarget, ZoomAction, ZoomStep,
+    MIN_HISTORY_STEPS, MIN_ZOOM, OperationGroup, PaintOperation, ShapeKind, ShapeParams, ShapeSpec,
+    StrokeSpec, StrokeTool, TextSpec, TransformTarget, ZoomAction, ZoomStep,
 };
 pub use selection::{
     PlacementGeometry, SelectionBuffer, SelectionRect, compute_placement_geometry,

@@ -1,10 +1,16 @@
-//! Command-line argument parsing and validation for `crust-cli`.
+//! Command-line argument parsing and validation driven by `crust_core::catalog`.
 
 use std::fmt;
 use std::path::PathBuf;
 
+use crust_core::catalog::{OperationId, OperationSpec, find_by_cli_command};
 use crust_core::{
-    Color, FillMode, ImageTransform, MAX_PNG_DIMENSION, Point, ShapeKind, StrokeTool,
+    BrushTip, CanvasPlaceSpec, CanvasResizeSpec, CanvasSpec, Color, ColorSlot, DEFAULT_TEXT_SCALE,
+    DrawFillSpec, EyedropperSpec, FillMode, ImageTransform, MAX_BRUSH_SIZE, MAX_HISTORY_STEPS,
+    MAX_OUTLINE_WIDTH, MAX_PNG_DIMENSION, MAX_STROKE_POINTS, MAX_TEXT_CHARS, MAX_TEXT_SCALE,
+    MAX_ZOOM, MIN_BRUSH_SIZE, MIN_HISTORY_STEPS, MIN_TEXT_SCALE, MIN_ZOOM, PaintOperation, Point,
+    ResizeMode, ShapeKind, ShapeSpec, StrokeSpec, StrokeTool, TextAlign, TextSpec, TransformTarget,
+    ZoomAction, ZoomStep,
 };
 
 /// Complete usage help text printed by `--help` / `-h`.
@@ -63,92 +69,6 @@ pub(crate) struct GlobalOpts {
     pub(crate) version: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) enum ResizeMode {
-    Crop,
-    Stretch,
-}
-
-impl ResizeMode {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Crop => "crop",
-            Self::Stretch => "stretch",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) enum ColorSlot {
-    Primary,
-    Secondary,
-}
-
-impl ColorSlot {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Primary => "primary",
-            Self::Secondary => "secondary",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) enum TransformTarget {
-    Auto,
-    Selection,
-    Canvas,
-}
-
-impl TransformTarget {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Selection => "selection",
-            Self::Canvas => "canvas",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) enum ZoomStep {
-    In,
-    Out,
-    Reset,
-}
-
-impl ZoomStep {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::In => "in",
-            Self::Out => "out",
-            Self::Reset => "reset",
-        }
-    }
-}
-
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "crate enforces rustc unreachable_pub"
-)]
-pub(crate) use crust_core::{CanvasSpec, ShapeSpec, StrokeSpec, TextSpec};
-
 #[derive(Debug, Clone, PartialEq)]
 #[expect(
     clippy::redundant_pub_crate,
@@ -157,84 +77,11 @@ pub(crate) use crust_core::{CanvasSpec, ShapeSpec, StrokeSpec, TextSpec};
 pub(crate) enum Command {
     Help,
     VersionFlag,
-    Health,
-    State,
     Version,
     UpdateCheck,
     OpenApi,
-    CanvasNew(CanvasSpec),
-    CanvasOpen(String),
-    CanvasPlace {
-        path: String,
-        at: Option<Point>,
-        commit: bool,
-    },
-    CanvasSave(Option<String>),
-    CanvasResize {
-        width: u32,
-        height: u32,
-        mode: ResizeMode,
-        fill: Option<Color>,
-    },
-    CanvasClear(Option<Color>),
-    CanvasPng {
-        out: Option<PathBuf>,
-    },
-    DrawStroke(StrokeSpec),
-    DrawShape(ShapeSpec),
-    DrawFill {
-        x: i32,
-        y: i32,
-        color: Option<Color>,
-    },
-    DrawText(TextSpec),
-    DrawEyedropper {
-        x: i32,
-        y: i32,
-        slot: ColorSlot,
-    },
-    SelectSet {
-        x: i32,
-        y: i32,
-        width: u32,
-        height: u32,
-    },
-    SelectMove {
-        dx: i32,
-        dy: i32,
-    },
-    SelectCommit,
-    SelectCancel,
-    SelectCut,
-    SelectCopy,
-    SelectPaste {
-        at: Option<Point>,
-        width: Option<u32>,
-        height: Option<u32>,
-        alpha: bool,
-    },
-    SelectResize {
-        width: u32,
-        height: u32,
-    },
-    SelectDelete,
-    SelectCrop,
-    Transform {
-        operation: ImageTransform,
-        target: TransformTarget,
-    },
-    HistoryUndo {
-        steps: u32,
-    },
-    HistoryRedo {
-        steps: u32,
-    },
-    ViewZoomFactor {
-        factor: f64,
-    },
-    ViewZoomStep {
-        step: ZoomStep,
-    },
+    CanvasPng { out: Option<PathBuf> },
+    Op(PaintOperation),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -289,6 +136,10 @@ fn take_value<'a>(
     Ok(val.as_str())
 }
 
+fn field_name(spec: &OperationSpec, flag: &str) -> Option<&'static str> {
+    spec.field_by_cli_flag(flag).map(|f| f.name)
+}
+
 fn strip_global_flags(args: &[String]) -> Result<(GlobalOpts, Vec<String>), CliUsageError> {
     let mut opts = GlobalOpts::default();
     let mut rest = Vec::with_capacity(args.len());
@@ -300,22 +151,12 @@ fn strip_global_flags(args: &[String]) -> Result<(GlobalOpts, Vec<String>), CliU
             "-h" | "--help" => opts.help = true,
             "-V" | "--version" if rest.is_empty() => opts.version = true,
             "--json" => opts.json = true,
-            "--file" => {
-                let p = take_value(args, &mut idx, "--file")?;
-                opts.file = Some(PathBuf::from(p));
-            }
+            "--file" => opts.file = Some(PathBuf::from(take_value(args, &mut idx, "--file")?)),
             "--session" => {
-                let p = take_value(args, &mut idx, "--session")?;
-                opts.session = Some(PathBuf::from(p));
+                opts.session = Some(PathBuf::from(take_value(args, &mut idx, "--session")?));
             }
-            "--url" => {
-                let u = take_value(args, &mut idx, "--url")?;
-                opts.url = Some(u.to_owned());
-            }
-            "--token" => {
-                let t = take_value(args, &mut idx, "--token")?;
-                opts.token = Some(t.to_owned());
-            }
+            "--url" => opts.url = Some(take_value(args, &mut idx, "--url")?.to_owned()),
+            "--token" => opts.token = Some(take_value(args, &mut idx, "--token")?.to_owned()),
             _ => rest.push(arg.clone()),
         }
     }
@@ -351,35 +192,101 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ParsedCli, CliUsageError> {
     let Some(first) = rest.first().map(String::as_str) else {
         return Err(usage_err("Missing subcommand (pass --help for usage)"));
     };
-    let tail = rest.get(1..).unwrap_or_default();
-    let command = match first {
-        "health" => {
-            reject_extra(tail, "health")?;
-            Command::Health
-        }
-        "state" => {
-            reject_extra(tail, "state")?;
-            Command::State
-        }
-        "version" => {
-            reject_extra(tail, "version")?;
-            Command::Version
-        }
-        "openapi" => {
-            reject_extra(tail, "openapi")?;
-            Command::OpenApi
-        }
-        "update" => parse_update(tail)?,
-        "canvas" => parse_canvas(tail)?,
-        "draw" => parse_draw(tail)?,
-        "select" => parse_select(tail)?,
-        "transform" => parse_transform(tail)?,
-        "history" => parse_history(tail)?,
-        "view" => parse_view(tail)?,
-        other => return Err(usage_err(format!("Unknown command '{other}'"))),
-    };
-
+    let (spec, tail) = resolve_cli_operation(first, rest.get(1..).unwrap_or_default())?;
+    let command = dispatch_operation(spec, tail)?;
     Ok(ParsedCli { opts, command })
+}
+
+fn resolve_cli_operation<'a>(
+    first: &str,
+    after_first: &'a [String],
+) -> Result<(&'static OperationSpec, &'a [String]), CliUsageError> {
+    if let Some(spec) = find_by_cli_command(&[first]) {
+        return Ok((spec, after_first));
+    }
+    match first {
+        "update" | "canvas" | "draw" | "select" | "history" | "view" => {
+            let Some(sub) = after_first.first().map(String::as_str) else {
+                let usage = match first {
+                    "update" => "Usage: crust-cli update check",
+                    "canvas" => "Usage: crust-cli canvas <new|open|place|save|resize|clear|png>",
+                    "draw" => "Usage: crust-cli draw <stroke|shape|fill|text|eyedropper>",
+                    "select" => {
+                        "Usage: crust-cli select <set|move|commit|cancel|cut|copy|paste|delete|crop>"
+                    }
+                    "history" => "Usage: crust-cli history <undo|redo> [--steps N]",
+                    _ => "Usage: crust-cli view zoom <--factor F | --step in|out|reset>",
+                };
+                return Err(usage_err(usage));
+            };
+            let spec = find_by_cli_command(&[first, sub])
+                .ok_or_else(|| usage_err(format!("Unknown {first} subcommand '{sub}'")))?;
+            Ok((spec, after_first.get(1..).unwrap_or_default()))
+        }
+        other => Err(usage_err(format!("Unknown command '{other}'"))),
+    }
+}
+
+fn dispatch_operation(
+    spec: &'static OperationSpec,
+    args: &[String],
+) -> Result<Command, CliUsageError> {
+    let cmd_name = spec.cli_command.join(" ");
+    match spec.id {
+        OperationId::Health => {
+            reject_extra(args, &cmd_name)?;
+            Ok(Command::Op(PaintOperation::Health))
+        }
+        OperationId::StateGet => {
+            reject_extra(args, &cmd_name)?;
+            Ok(Command::Op(PaintOperation::State))
+        }
+        OperationId::Meta => {
+            reject_extra(args, &cmd_name)?;
+            Ok(Command::Version)
+        }
+        OperationId::OpenApiSpec => {
+            reject_extra(args, &cmd_name)?;
+            Ok(Command::OpenApi)
+        }
+        OperationId::UpdatesCheck => {
+            reject_extra(args, &cmd_name)?;
+            Ok(Command::UpdateCheck)
+        }
+        OperationId::CanvasPng => parse_canvas_png(spec, args),
+        OperationId::CanvasNew => parse_canvas_new(spec, args).map(Command::Op),
+        OperationId::CanvasOpen => parse_canvas_open(spec, args).map(Command::Op),
+        OperationId::CanvasPlace => parse_canvas_place(spec, args).map(Command::Op),
+        OperationId::CanvasSave => parse_canvas_save(spec, args).map(Command::Op),
+        OperationId::CanvasResize => parse_canvas_resize(spec, args).map(Command::Op),
+        OperationId::CanvasClear => parse_canvas_clear(spec, args).map(Command::Op),
+        OperationId::DrawStroke => parse_draw_stroke(spec, args).map(Command::Op),
+        OperationId::DrawShape => parse_draw_shape(spec, args).map(Command::Op),
+        OperationId::DrawFill => parse_draw_fill(spec, args).map(Command::Op),
+        OperationId::DrawText => parse_draw_text(spec, args).map(Command::Op),
+        OperationId::DrawEyedropper => parse_draw_eyedropper(spec, args).map(Command::Op),
+        OperationId::SelectionSet => parse_select_set(spec, args).map(Command::Op),
+        OperationId::SelectionMove => parse_select_move(spec, args).map(Command::Op),
+        OperationId::SelectionCommit => empty_op(args, &cmd_name, PaintOperation::SelectionCommit),
+        OperationId::SelectionCancel => empty_op(args, &cmd_name, PaintOperation::SelectionCancel),
+        OperationId::SelectionCut => empty_op(args, &cmd_name, PaintOperation::SelectionCut),
+        OperationId::SelectionCopy => empty_op(args, &cmd_name, PaintOperation::SelectionCopy),
+        OperationId::SelectionPaste => parse_select_paste(spec, args).map(Command::Op),
+        OperationId::SelectionResize => parse_select_resize(spec, args).map(Command::Op),
+        OperationId::SelectionDelete => empty_op(args, &cmd_name, PaintOperation::SelectionDelete),
+        OperationId::SelectionCrop => empty_op(args, &cmd_name, PaintOperation::SelectionCrop),
+        OperationId::TransformApply => parse_transform(spec, args).map(Command::Op),
+        OperationId::HistoryUndo => parse_history_steps(spec, args)
+            .map(|steps| Command::Op(PaintOperation::HistoryUndo { steps })),
+        OperationId::HistoryRedo => parse_history_steps(spec, args)
+            .map(|steps| Command::Op(PaintOperation::HistoryRedo { steps })),
+        OperationId::ViewZoom => parse_view_zoom(spec, args).map(Command::Op),
+    }
+}
+
+fn empty_op(args: &[String], cmd: &str, op: PaintOperation) -> Result<Command, CliUsageError> {
+    reject_extra(args, cmd)?;
+    Ok(Command::Op(op))
 }
 
 fn reject_extra(tail: &[String], cmd: &str) -> Result<(), CliUsageError> {
@@ -389,17 +296,6 @@ fn reject_extra(tail: &[String], cmd: &str) -> Result<(), CliUsageError> {
         )));
     }
     Ok(())
-}
-
-fn parse_update(args: &[String]) -> Result<Command, CliUsageError> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        return Err(usage_err("Usage: crust-cli update check"));
-    };
-    if sub != "check" {
-        return Err(usage_err(format!("Unknown update subcommand '{sub}'")));
-    }
-    reject_extra(args.get(1..).unwrap_or_default(), "update check")?;
-    Ok(Command::UpdateCheck)
 }
 
 fn parse_u32_flag(raw: &str, flag: &str, min: u32, max: u32) -> Result<u32, CliUsageError> {
@@ -419,6 +315,10 @@ fn parse_i32_flag(raw: &str, flag: &str) -> Result<i32, CliUsageError> {
         .map_err(|_| usage_err(format!("{flag} must be a 32-bit integer")))
 }
 
+fn parse_dim_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<u32, CliUsageError> {
+    parse_u32_flag(take_value(args, idx, flag)?, flag, 1, MAX_PNG_DIMENSION)
+}
+
 fn parse_point_str(raw: &str, flag: &str) -> Result<Point, CliUsageError> {
     let Some((xs, ys)) = raw.split_once(',') else {
         return Err(usage_err(format!("{flag} must be formatted as <x,y>")));
@@ -428,40 +328,21 @@ fn parse_point_str(raw: &str, flag: &str) -> Result<Point, CliUsageError> {
     Ok(Point::new(x, y))
 }
 
-fn parse_canvas(args: &[String]) -> Result<Command, CliUsageError> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        return Err(usage_err(
-            "Usage: crust-cli canvas <new|open|place|save|resize|clear|png>",
-        ));
-    };
-    let rest = args.get(1..).unwrap_or_default();
-    match sub {
-        "new" => parse_canvas_new(rest),
-        "open" => parse_canvas_open(rest),
-        "place" => parse_canvas_place(rest),
-        "save" => parse_canvas_save(rest),
-        "resize" => parse_canvas_resize(rest),
-        "clear" => parse_canvas_clear(rest),
-        "png" => parse_canvas_png(rest),
-        _ => Err(usage_err(format!("Unknown canvas subcommand '{sub}'"))),
-    }
-}
-
-fn parse_dim_flag(args: &[String], idx: &mut usize, flag: &str) -> Result<u32, CliUsageError> {
-    parse_u32_flag(take_value(args, idx, flag)?, flag, 1, MAX_PNG_DIMENSION)
-}
-
-fn parse_optional_path(args: &[String], cmd_name: &str) -> Result<Option<String>, CliUsageError> {
+fn parse_optional_path(
+    spec: &OperationSpec,
+    args: &[String],
+    cmd_name: &str,
+) -> Result<Option<String>, CliUsageError> {
     let mut path = None;
     let mut idx = 0;
     while let Some(arg) = args.get(idx) {
         idx += 1;
-        match arg.as_str() {
-            "--path" => path = Some(take_value(args, &mut idx, "--path")?.to_owned()),
-            other if !other.starts_with('-') && path.is_none() => path = Some(other.to_owned()),
-            other => {
+        match field_name(spec, arg) {
+            Some("path") => path = Some(take_value(args, &mut idx, arg)?.to_owned()),
+            _ if !arg.starts_with('-') && path.is_none() => path = Some(arg.clone()),
+            _ => {
                 return Err(usage_err(format!(
-                    "Unexpected argument '{other}' for {cmd_name}"
+                    "Unexpected argument '{arg}' for {cmd_name}"
                 )));
             }
         }
@@ -469,63 +350,60 @@ fn parse_optional_path(args: &[String], cmd_name: &str) -> Result<Option<String>
     Ok(path)
 }
 
-fn parse_canvas_new(args: &[String]) -> Result<Command, CliUsageError> {
+fn parse_canvas_new(
+    spec: &OperationSpec,
+    args: &[String],
+) -> Result<PaintOperation, CliUsageError> {
     let (mut width, mut height, mut fill) = (None, None, None);
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
         idx += 1;
-        match flag.as_str() {
-            "--width" => width = Some(parse_dim_flag(args, &mut idx, "--width")?),
-            "--height" => height = Some(parse_dim_flag(args, &mut idx, "--height")?),
-            "--fill" => {
-                fill = Some(parse_color_hex(
-                    take_value(args, &mut idx, "--fill")?,
-                    "--fill",
-                )?);
+        match field_name(spec, flag) {
+            Some("width") => width = Some(parse_dim_flag(args, &mut idx, flag)?),
+            Some("height") => height = Some(parse_dim_flag(args, &mut idx, flag)?),
+            Some("fill") => {
+                fill = Some(parse_color_hex(take_value(args, &mut idx, flag)?, flag)?);
             }
-            other => {
-                return Err(usage_err(format!(
-                    "Unknown option '{other}' for canvas new"
-                )));
+            _ => {
+                return Err(usage_err(format!("Unknown option '{flag}' for canvas new")));
             }
         }
     }
-    Ok(Command::CanvasNew(CanvasSpec {
+    Ok(PaintOperation::CanvasNew(CanvasSpec {
         width: width.ok_or_else(|| usage_err("canvas new requires --width"))?,
         height: height.ok_or_else(|| usage_err("canvas new requires --height"))?,
         fill,
     }))
 }
 
-fn parse_canvas_open(args: &[String]) -> Result<Command, CliUsageError> {
-    let resolved = parse_optional_path(args, "canvas open")?
+fn parse_canvas_open(
+    spec: &OperationSpec,
+    args: &[String],
+) -> Result<PaintOperation, CliUsageError> {
+    let resolved = parse_optional_path(spec, args, "canvas open")?
         .ok_or_else(|| usage_err("canvas open requires --path <file.png>"))?;
     if resolved.is_empty() {
         return Err(usage_err("canvas open --path must not be empty"));
     }
-    Ok(Command::CanvasOpen(resolved))
+    Ok(PaintOperation::CanvasOpen(resolved))
 }
 
-fn parse_canvas_place(args: &[String]) -> Result<Command, CliUsageError> {
-    let mut path = None;
-    let mut at = None;
-    let mut commit = false;
+fn parse_canvas_place(
+    spec: &OperationSpec,
+    args: &[String],
+) -> Result<PaintOperation, CliUsageError> {
+    let (mut path, mut at, mut commit) = (None, None, false);
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
         idx += 1;
-        match flag.as_str() {
-            "--path" => path = Some(take_value(args, &mut idx, "--path")?.to_owned()),
-            "--at" => {
-                at = Some(parse_point_str(
-                    take_value(args, &mut idx, "--at")?,
-                    "--at",
-                )?);
-            }
-            "--commit" => commit = true,
-            other if !other.starts_with('-') && path.is_none() => path = Some(other.to_owned()),
-            other => {
+        match field_name(spec, flag) {
+            Some("path") => path = Some(take_value(args, &mut idx, flag)?.to_owned()),
+            Some("at") => at = Some(parse_point_str(take_value(args, &mut idx, flag)?, flag)?),
+            Some("commit") => commit = true,
+            _ if !flag.starts_with('-') && path.is_none() => path = Some(flag.clone()),
+            _ => {
                 return Err(usage_err(format!(
-                    "Unknown option '{other}' for canvas place"
+                    "Unknown option '{flag}' for canvas place"
                 )));
             }
         }
@@ -534,115 +412,94 @@ fn parse_canvas_place(args: &[String]) -> Result<Command, CliUsageError> {
     if resolved.is_empty() {
         return Err(usage_err("canvas place --path must not be empty"));
     }
-    Ok(Command::CanvasPlace {
+    Ok(PaintOperation::CanvasPlace(CanvasPlaceSpec {
         path: resolved,
         at,
         commit,
-    })
+    }))
 }
 
-fn parse_canvas_save(args: &[String]) -> Result<Command, CliUsageError> {
-    let path = parse_optional_path(args, "canvas save")?;
+fn parse_canvas_save(
+    spec: &OperationSpec,
+    args: &[String],
+) -> Result<PaintOperation, CliUsageError> {
+    let path = parse_optional_path(spec, args, "canvas save")?;
     if path.as_deref() == Some("") {
         return Err(usage_err("canvas save --path must not be empty"));
     }
-    Ok(Command::CanvasSave(path))
+    Ok(PaintOperation::CanvasSave(path))
 }
 
-fn parse_canvas_resize(args: &[String]) -> Result<Command, CliUsageError> {
+fn parse_canvas_resize(
+    spec: &OperationSpec,
+    args: &[String],
+) -> Result<PaintOperation, CliUsageError> {
     let (mut width, mut height, mut mode, mut fill) = (None, None, ResizeMode::Crop, None);
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
         idx += 1;
-        match flag.as_str() {
-            "--width" => width = Some(parse_dim_flag(args, &mut idx, "--width")?),
-            "--height" => height = Some(parse_dim_flag(args, &mut idx, "--height")?),
-            "--mode" => {
-                mode = match take_value(args, &mut idx, "--mode")? {
-                    "crop" => ResizeMode::Crop,
-                    "stretch" => ResizeMode::Stretch,
-                    other => {
-                        return Err(usage_err(format!(
-                            "--mode must be crop or stretch, got '{other}'"
-                        )));
-                    }
-                };
+        match field_name(spec, flag) {
+            Some("width") => width = Some(parse_dim_flag(args, &mut idx, flag)?),
+            Some("height") => height = Some(parse_dim_flag(args, &mut idx, flag)?),
+            Some("mode") => {
+                let raw = take_value(args, &mut idx, flag)?;
+                mode = ResizeMode::from_wire(raw).ok_or_else(|| {
+                    usage_err(format!("{flag} must be crop or stretch, got '{raw}'"))
+                })?;
             }
-            "--fill" => {
-                fill = Some(parse_color_hex(
-                    take_value(args, &mut idx, "--fill")?,
-                    "--fill",
-                )?);
+            Some("fill") => {
+                fill = Some(parse_color_hex(take_value(args, &mut idx, flag)?, flag)?);
             }
-            other => {
+            _ => {
                 return Err(usage_err(format!(
-                    "Unknown option '{other}' for canvas resize"
+                    "Unknown option '{flag}' for canvas resize"
                 )));
             }
         }
     }
-    Ok(Command::CanvasResize {
+    Ok(PaintOperation::CanvasResize(CanvasResizeSpec {
         width: width.ok_or_else(|| usage_err("canvas resize requires --width"))?,
         height: height.ok_or_else(|| usage_err("canvas resize requires --height"))?,
         mode,
         fill,
-    })
+    }))
 }
 
-fn parse_canvas_clear(args: &[String]) -> Result<Command, CliUsageError> {
+fn parse_canvas_clear(
+    spec: &OperationSpec,
+    args: &[String],
+) -> Result<PaintOperation, CliUsageError> {
     let mut fill = None;
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
         idx += 1;
-        match flag.as_str() {
-            "--fill" => {
-                fill = Some(parse_color_hex(
-                    take_value(args, &mut idx, "--fill")?,
-                    "--fill",
-                )?);
+        match field_name(spec, flag) {
+            Some("fill") => {
+                fill = Some(parse_color_hex(take_value(args, &mut idx, flag)?, flag)?);
             }
-            other => {
+            _ => {
                 return Err(usage_err(format!(
-                    "Unknown option '{other}' for canvas clear"
+                    "Unknown option '{flag}' for canvas clear"
                 )));
             }
         }
     }
-    Ok(Command::CanvasClear(fill))
+    Ok(PaintOperation::CanvasClear(fill))
 }
 
-fn parse_canvas_png(args: &[String]) -> Result<Command, CliUsageError> {
+fn parse_canvas_png(spec: &OperationSpec, args: &[String]) -> Result<Command, CliUsageError> {
     let mut out = None;
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
         idx += 1;
-        match flag.as_str() {
-            "--out" => out = Some(PathBuf::from(take_value(args, &mut idx, "--out")?)),
-            other => {
-                return Err(usage_err(format!(
-                    "Unknown option '{other}' for canvas png"
-                )));
+        match field_name(spec, flag) {
+            Some("out") => out = Some(PathBuf::from(take_value(args, &mut idx, flag)?)),
+            _ => {
+                return Err(usage_err(format!("Unknown option '{flag}' for canvas png")));
             }
         }
     }
     Ok(Command::CanvasPng { out })
-}
-
-fn parse_draw(args: &[String]) -> Result<Command, CliUsageError> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        return Err(usage_err(
-            "Usage: crust-cli draw <stroke|shape|fill|text|eyedropper>",
-        ));
-    };
-    let rest = args.get(1..).unwrap_or_default();
-    match sub {
-        "stroke" => parse_draw_stroke(rest),
-        "shape" => parse_draw_shape(rest),
-        "fill" => parse_draw_fill(rest),
-        "text" => parse_draw_text(rest),
-        "eyedropper" => parse_draw_eyedropper(rest),
-        _ => Err(usage_err(format!("Unknown draw subcommand '{sub}'"))),
-    }
 }
 
 fn parse_points_spec(raw: &str) -> Result<Vec<Point>, CliUsageError> {
@@ -694,58 +551,62 @@ fn parse_points_spec(raw: &str) -> Result<Vec<Point>, CliUsageError> {
         .collect()
 }
 
-fn parse_draw_stroke(args: &[String]) -> Result<Command, CliUsageError> {
+fn parse_draw_stroke(
+    spec: &OperationSpec,
+    args: &[String],
+) -> Result<PaintOperation, CliUsageError> {
     let (mut tool, mut color, mut size) = (StrokeTool::Pencil, None, 1_u16);
-    let mut tip = crust_core::BrushTip::Round;
+    let mut tip = BrushTip::Round;
     let mut points = Vec::new();
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
         idx += 1;
-        match flag.as_str() {
-            "--tool" => {
-                let raw = take_value(args, &mut idx, "--tool")?;
+        match field_name(spec, flag) {
+            Some("tool") => {
+                let raw = take_value(args, &mut idx, flag)?;
                 tool = StrokeTool::from_wire(raw).ok_or_else(|| {
-                    usage_err(format!("--tool must be pencil or eraser, got '{raw}'"))
+                    usage_err(format!("{flag} must be pencil or eraser, got '{raw}'"))
                 })?;
             }
-            "--color" => {
-                color = Some(parse_color_hex(
-                    take_value(args, &mut idx, "--color")?,
-                    "--color",
-                )?);
+            Some("color") => {
+                color = Some(parse_color_hex(take_value(args, &mut idx, flag)?, flag)?);
             }
-            "--size" => {
-                let val = parse_u32_flag(take_value(args, &mut idx, "--size")?, "--size", 1, 64)?;
+            Some("size") => {
+                let val = parse_u32_flag(
+                    take_value(args, &mut idx, flag)?,
+                    flag,
+                    MIN_BRUSH_SIZE,
+                    MAX_BRUSH_SIZE,
+                )?;
                 size = u16::try_from(val).map_err(|_| usage_err("--size out of bounds"))?;
             }
-            "--tip" => {
-                let raw = take_value(args, &mut idx, "--tip")?;
-                tip = crust_core::BrushTip::from_wire(raw).ok_or_else(|| {
+            Some("tip") => {
+                let raw = take_value(args, &mut idx, flag)?;
+                tip = BrushTip::from_wire(raw).ok_or_else(|| {
                     usage_err(format!(
-                        "--tip must be round, square, pixel_1px, diamond, or dither, got '{raw}'"
+                        "{flag} must be round, square, pixel_1px, diamond, or dither, got '{raw}'"
                     ))
                 })?;
             }
-            "--point" => points.push(parse_point_str(
-                take_value(args, &mut idx, "--point")?,
-                "--point",
-            )?),
-            "--points" => {
-                points.extend(parse_points_spec(take_value(args, &mut idx, "--points")?)?);
+            Some("points") => {
+                points.extend(parse_points_spec(take_value(args, &mut idx, flag)?)?);
             }
-            other => {
+            _ if flag == "--point" => {
+                points.push(parse_point_str(take_value(args, &mut idx, flag)?, flag)?);
+            }
+            _ => {
                 return Err(usage_err(format!(
-                    "Unknown option '{other}' for draw stroke"
+                    "Unknown option '{flag}' for draw stroke"
                 )));
             }
         }
     }
-    if points.is_empty() || points.len() > 10_000 {
-        return Err(usage_err(
-            "draw stroke requires 1..=10000 points (--point or --points)",
-        ));
+    if points.is_empty() || points.len() > MAX_STROKE_POINTS {
+        return Err(usage_err(format!(
+            "draw stroke requires 1..={MAX_STROKE_POINTS} points (--point or --points)"
+        )));
     }
-    Ok(Command::DrawStroke(StrokeSpec {
+    Ok(PaintOperation::DrawStroke(StrokeSpec {
         tool,
         color,
         size,
@@ -754,71 +615,58 @@ fn parse_draw_stroke(args: &[String]) -> Result<Command, CliUsageError> {
     }))
 }
 
-fn parse_draw_shape(args: &[String]) -> Result<Command, CliUsageError> {
+fn parse_draw_shape(
+    spec: &OperationSpec,
+    args: &[String],
+) -> Result<PaintOperation, CliUsageError> {
     let (mut kind, mut from, mut to, mut color) = (None, None, None, None);
     let (mut fill_mode, mut fill_color, mut thickness) = (FillMode::Outline, None, 1_u16);
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
         idx += 1;
-        match flag.as_str() {
-            "--kind" => {
-                let raw = take_value(args, &mut idx, "--kind")?;
+        match field_name(spec, flag) {
+            Some("kind") => {
+                let raw = take_value(args, &mut idx, flag)?;
                 kind = Some(ShapeKind::from_wire(raw).ok_or_else(|| {
                     usage_err(format!(
-                        "--kind must be line, rect, or ellipse, got '{raw}'"
+                        "{flag} must be line, rect, or ellipse, got '{raw}'"
                     ))
                 })?);
             }
-            "--from" => {
-                from = Some(parse_point_str(
-                    take_value(args, &mut idx, "--from")?,
-                    "--from",
-                )?);
+            Some("from") => {
+                from = Some(parse_point_str(take_value(args, &mut idx, flag)?, flag)?);
             }
-            "--to" => {
-                to = Some(parse_point_str(
-                    take_value(args, &mut idx, "--to")?,
-                    "--to",
-                )?);
+            Some("to") => to = Some(parse_point_str(take_value(args, &mut idx, flag)?, flag)?),
+            Some("color") => {
+                color = Some(parse_color_hex(take_value(args, &mut idx, flag)?, flag)?);
             }
-            "--color" => {
-                color = Some(parse_color_hex(
-                    take_value(args, &mut idx, "--color")?,
-                    "--color",
-                )?);
-            }
-            "--fill-mode" => {
-                let raw = take_value(args, &mut idx, "--fill-mode")?;
+            Some("fill_mode") => {
+                let raw = take_value(args, &mut idx, flag)?;
                 fill_mode = FillMode::from_wire(raw).ok_or_else(|| {
                     usage_err(format!(
-                        "--fill-mode must be outline, filled, or both, got '{raw}'"
+                        "{flag} must be outline, filled, or both, got '{raw}'"
                     ))
                 })?;
             }
-            "--fill-color" => {
-                fill_color = Some(parse_color_hex(
-                    take_value(args, &mut idx, "--fill-color")?,
-                    "--fill-color",
-                )?);
+            Some("fill_color") => {
+                fill_color = Some(parse_color_hex(take_value(args, &mut idx, flag)?, flag)?);
             }
-            "--thickness" => {
+            Some("thickness") => {
                 let val = parse_u32_flag(
-                    take_value(args, &mut idx, "--thickness")?,
-                    "--thickness",
-                    1,
-                    64,
+                    take_value(args, &mut idx, flag)?,
+                    flag,
+                    MIN_BRUSH_SIZE,
+                    MAX_BRUSH_SIZE,
                 )?;
                 thickness =
                     u16::try_from(val).map_err(|_| usage_err("--thickness out of bounds"))?;
             }
-            other => {
-                return Err(usage_err(format!(
-                    "Unknown option '{other}' for draw shape"
-                )));
+            _ => {
+                return Err(usage_err(format!("Unknown option '{flag}' for draw shape")));
             }
         }
     }
-    Ok(Command::DrawShape(ShapeSpec {
+    Ok(PaintOperation::DrawShape(ShapeSpec {
         kind: kind.ok_or_else(|| usage_err("draw shape requires --kind"))?,
         from: from.ok_or_else(|| usage_err("draw shape requires --from <x,y>"))?,
         to: to.ok_or_else(|| usage_err("draw shape requires --to <x,y>"))?,
@@ -829,82 +677,81 @@ fn parse_draw_shape(args: &[String]) -> Result<Command, CliUsageError> {
     }))
 }
 
-fn parse_draw_fill(args: &[String]) -> Result<Command, CliUsageError> {
+fn parse_draw_fill(spec: &OperationSpec, args: &[String]) -> Result<PaintOperation, CliUsageError> {
     let (mut x, mut y, mut color) = (None, None, None);
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
         idx += 1;
-        match flag.as_str() {
-            "--x" => x = Some(parse_i32_flag(take_value(args, &mut idx, "--x")?, "--x")?),
-            "--y" => y = Some(parse_i32_flag(take_value(args, &mut idx, "--y")?, "--y")?),
-            "--color" => {
-                color = Some(parse_color_hex(
-                    take_value(args, &mut idx, "--color")?,
-                    "--color",
-                )?);
+        match field_name(spec, flag) {
+            Some("x") => x = Some(parse_i32_flag(take_value(args, &mut idx, flag)?, flag)?),
+            Some("y") => y = Some(parse_i32_flag(take_value(args, &mut idx, flag)?, flag)?),
+            Some("color") => {
+                color = Some(parse_color_hex(take_value(args, &mut idx, flag)?, flag)?);
             }
-            other => return Err(usage_err(format!("Unknown option '{other}' for draw fill"))),
+            _ => return Err(usage_err(format!("Unknown option '{flag}' for draw fill"))),
         }
     }
-    Ok(Command::DrawFill {
+    Ok(PaintOperation::DrawFill(DrawFillSpec {
         x: x.ok_or_else(|| usage_err("draw fill requires --x"))?,
         y: y.ok_or_else(|| usage_err("draw fill requires --y"))?,
         color,
-    })
+    }))
 }
 
-fn parse_draw_text(args: &[String]) -> Result<Command, CliUsageError> {
-    let (mut x, mut y, mut text, mut scale, mut color) = (None, None, None, 2_u32, None);
-    let mut align = crust_core::TextAlign::Left;
+fn parse_draw_text(spec: &OperationSpec, args: &[String]) -> Result<PaintOperation, CliUsageError> {
+    let (mut x, mut y, mut text, mut scale, mut color) =
+        (None, None, None, DEFAULT_TEXT_SCALE, None);
+    let mut align = TextAlign::Left;
     let mut outline_width = 0_u32;
     let mut outline_color = None;
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
         idx += 1;
-        match flag.as_str() {
-            "--x" => x = Some(parse_i32_flag(take_value(args, &mut idx, "--x")?, "--x")?),
-            "--y" => y = Some(parse_i32_flag(take_value(args, &mut idx, "--y")?, "--y")?),
-            "--text" => text = Some(take_value(args, &mut idx, "--text")?.to_owned()),
-            "--scale" => {
-                scale = parse_u32_flag(take_value(args, &mut idx, "--scale")?, "--scale", 1, 16)?;
+        match field_name(spec, flag) {
+            Some("x") => x = Some(parse_i32_flag(take_value(args, &mut idx, flag)?, flag)?),
+            Some("y") => y = Some(parse_i32_flag(take_value(args, &mut idx, flag)?, flag)?),
+            Some("text") => text = Some(take_value(args, &mut idx, flag)?.to_owned()),
+            Some("scale") => {
+                scale = parse_u32_flag(
+                    take_value(args, &mut idx, flag)?,
+                    flag,
+                    MIN_TEXT_SCALE,
+                    MAX_TEXT_SCALE,
+                )?;
             }
-            "--color" => {
-                color = Some(parse_color_hex(
-                    take_value(args, &mut idx, "--color")?,
-                    "--color",
-                )?);
+            Some("color") => {
+                color = Some(parse_color_hex(take_value(args, &mut idx, flag)?, flag)?);
             }
-            "--align" => {
-                let raw = take_value(args, &mut idx, "--align")?;
-                align = crust_core::TextAlign::from_wire(raw).ok_or_else(|| {
+            Some("align") => {
+                let raw = take_value(args, &mut idx, flag)?;
+                align = TextAlign::from_wire(raw).ok_or_else(|| {
                     usage_err(format!(
-                        "Invalid --align '{raw}'; expected left, center, or right"
+                        "Invalid {flag} '{raw}'; expected left, center, or right"
                     ))
                 })?;
             }
-            "--outline-width" => {
+            Some("outline_width") => {
                 outline_width = parse_u32_flag(
-                    take_value(args, &mut idx, "--outline-width")?,
-                    "--outline-width",
+                    take_value(args, &mut idx, flag)?,
+                    flag,
                     0,
-                    crust_core::MAX_OUTLINE_WIDTH,
+                    MAX_OUTLINE_WIDTH,
                 )?;
             }
-            "--outline-color" => {
-                outline_color = Some(parse_color_hex(
-                    take_value(args, &mut idx, "--outline-color")?,
-                    "--outline-color",
-                )?);
+            Some("outline_color") => {
+                outline_color = Some(parse_color_hex(take_value(args, &mut idx, flag)?, flag)?);
             }
-            other => return Err(usage_err(format!("Unknown option '{other}' for draw text"))),
+            _ => return Err(usage_err(format!("Unknown option '{flag}' for draw text"))),
         }
     }
     let resolved_text = text.ok_or_else(|| usage_err("draw text requires --text"))?;
     let char_count = resolved_text.chars().count();
-    if char_count == 0 || char_count > 4096 {
-        return Err(usage_err("--text length must be 1..=4096"));
+    if char_count == 0 || char_count > MAX_TEXT_CHARS {
+        return Err(usage_err(format!(
+            "--text length must be 1..={MAX_TEXT_CHARS}"
+        )));
     }
-    Ok(Command::DrawText(TextSpec {
+    Ok(PaintOperation::DrawText(TextSpec {
         x: x.ok_or_else(|| usage_err("draw text requires --x"))?,
         y: y.ok_or_else(|| usage_err("draw text requires --y"))?,
         text: resolved_text,
@@ -916,111 +763,70 @@ fn parse_draw_text(args: &[String]) -> Result<Command, CliUsageError> {
     }))
 }
 
-fn parse_draw_eyedropper(args: &[String]) -> Result<Command, CliUsageError> {
+fn parse_draw_eyedropper(
+    spec: &OperationSpec,
+    args: &[String],
+) -> Result<PaintOperation, CliUsageError> {
     let (mut x, mut y, mut slot) = (None, None, ColorSlot::Primary);
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
         idx += 1;
-        match flag.as_str() {
-            "--x" => x = Some(parse_i32_flag(take_value(args, &mut idx, "--x")?, "--x")?),
-            "--y" => y = Some(parse_i32_flag(take_value(args, &mut idx, "--y")?, "--y")?),
-            "--slot" => {
-                slot = match take_value(args, &mut idx, "--slot")? {
-                    "primary" => ColorSlot::Primary,
-                    "secondary" => ColorSlot::Secondary,
-                    other => {
-                        return Err(usage_err(format!(
-                            "--slot must be primary or secondary, got '{other}'"
-                        )));
-                    }
-                };
+        match field_name(spec, flag) {
+            Some("x") => x = Some(parse_i32_flag(take_value(args, &mut idx, flag)?, flag)?),
+            Some("y") => y = Some(parse_i32_flag(take_value(args, &mut idx, flag)?, flag)?),
+            Some("slot") => {
+                let raw = take_value(args, &mut idx, flag)?;
+                slot = ColorSlot::from_wire(raw).ok_or_else(|| {
+                    usage_err(format!("{flag} must be primary or secondary, got '{raw}'"))
+                })?;
             }
-            other => {
+            _ => {
                 return Err(usage_err(format!(
-                    "Unknown option '{other}' for draw eyedropper"
+                    "Unknown option '{flag}' for draw eyedropper"
                 )));
             }
         }
     }
-    Ok(Command::DrawEyedropper {
+    Ok(PaintOperation::DrawEyedropper(EyedropperSpec {
         x: x.ok_or_else(|| usage_err("draw eyedropper requires --x"))?,
         y: y.ok_or_else(|| usage_err("draw eyedropper requires --y"))?,
         slot,
-    })
+    }))
 }
 
-fn parse_select(args: &[String]) -> Result<Command, CliUsageError> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        return Err(usage_err(
-            "Usage: crust-cli select <set|move|commit|cancel|cut|copy|paste|delete|crop>",
-        ));
-    };
-    let rest = args.get(1..).unwrap_or_default();
-    match sub {
-        "set" => parse_select_set(rest),
-        "move" => parse_select_move(rest),
-        "commit" => {
-            reject_extra(rest, "select commit")?;
-            Ok(Command::SelectCommit)
-        }
-        "cancel" => {
-            reject_extra(rest, "select cancel")?;
-            Ok(Command::SelectCancel)
-        }
-        "cut" => {
-            reject_extra(rest, "select cut")?;
-            Ok(Command::SelectCut)
-        }
-        "copy" => {
-            reject_extra(rest, "select copy")?;
-            Ok(Command::SelectCopy)
-        }
-        "paste" => parse_select_paste(rest),
-        "resize" => parse_select_resize(rest),
-        "delete" => {
-            reject_extra(rest, "select delete")?;
-            Ok(Command::SelectDelete)
-        }
-        "crop" => {
-            reject_extra(rest, "select crop")?;
-            Ok(Command::SelectCrop)
-        }
-        _ => Err(usage_err(format!("Unknown select subcommand '{sub}'"))),
-    }
-}
-
-fn parse_select_set(args: &[String]) -> Result<Command, CliUsageError> {
+fn parse_select_set(
+    spec: &OperationSpec,
+    args: &[String],
+) -> Result<PaintOperation, CliUsageError> {
     let (mut x, mut y, mut width, mut height) = (None, None, None, None);
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
         idx += 1;
-        match flag.as_str() {
-            "--x" => x = Some(parse_i32_flag(take_value(args, &mut idx, "--x")?, "--x")?),
-            "--y" => y = Some(parse_i32_flag(take_value(args, &mut idx, "--y")?, "--y")?),
-            "--width" => {
+        match field_name(spec, flag) {
+            Some("x") => x = Some(parse_i32_flag(take_value(args, &mut idx, flag)?, flag)?),
+            Some("y") => y = Some(parse_i32_flag(take_value(args, &mut idx, flag)?, flag)?),
+            Some("width") => {
                 width = Some(parse_u32_flag(
-                    take_value(args, &mut idx, "--width")?,
-                    "--width",
+                    take_value(args, &mut idx, flag)?,
+                    flag,
                     1,
                     u32::MAX,
                 )?);
             }
-            "--height" => {
+            Some("height") => {
                 height = Some(parse_u32_flag(
-                    take_value(args, &mut idx, "--height")?,
-                    "--height",
+                    take_value(args, &mut idx, flag)?,
+                    flag,
                     1,
                     u32::MAX,
                 )?);
             }
-            other => {
-                return Err(usage_err(format!(
-                    "Unknown option '{other}' for select set"
-                )));
+            _ => {
+                return Err(usage_err(format!("Unknown option '{flag}' for select set")));
             }
         }
     }
-    Ok(Command::SelectSet {
+    Ok(PaintOperation::SelectionSet {
         x: x.ok_or_else(|| usage_err("select set requires --x"))?,
         y: y.ok_or_else(|| usage_err("select set requires --y"))?,
         width: width.ok_or_else(|| usage_err("select set requires --width"))?,
@@ -1028,207 +834,202 @@ fn parse_select_set(args: &[String]) -> Result<Command, CliUsageError> {
     })
 }
 
-fn parse_select_move(args: &[String]) -> Result<Command, CliUsageError> {
+fn parse_select_move(
+    spec: &OperationSpec,
+    args: &[String],
+) -> Result<PaintOperation, CliUsageError> {
     let (mut dx, mut dy) = (None, None);
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
         idx += 1;
-        match flag.as_str() {
-            "--dx" => dx = Some(parse_i32_flag(take_value(args, &mut idx, "--dx")?, "--dx")?),
-            "--dy" => dy = Some(parse_i32_flag(take_value(args, &mut idx, "--dy")?, "--dy")?),
-            other => {
+        match field_name(spec, flag) {
+            Some("dx") => dx = Some(parse_i32_flag(take_value(args, &mut idx, flag)?, flag)?),
+            Some("dy") => dy = Some(parse_i32_flag(take_value(args, &mut idx, flag)?, flag)?),
+            _ => {
                 return Err(usage_err(format!(
-                    "Unknown option '{other}' for select move"
+                    "Unknown option '{flag}' for select move"
                 )));
             }
         }
     }
-    Ok(Command::SelectMove {
+    Ok(PaintOperation::SelectionMove {
         dx: dx.ok_or_else(|| usage_err("select move requires --dx"))?,
         dy: dy.ok_or_else(|| usage_err("select move requires --dy"))?,
     })
 }
 
-fn parse_select_paste(args: &[String]) -> Result<Command, CliUsageError> {
-    let mut at = None;
-    let mut width = None;
-    let mut height = None;
-    let mut alpha = false;
+fn parse_select_paste(
+    spec: &OperationSpec,
+    args: &[String],
+) -> Result<PaintOperation, CliUsageError> {
+    let (mut at, mut width, mut height, mut alpha) = (None, None, None, None);
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
         idx += 1;
-        match flag.as_str() {
-            "--at" => {
-                at = Some(parse_point_str(
-                    take_value(args, &mut idx, "--at")?,
-                    "--at",
-                )?);
-            }
-            "--width" => width = Some(parse_dim_flag(args, &mut idx, "--width")?),
-            "--height" => height = Some(parse_dim_flag(args, &mut idx, "--height")?),
-            "--alpha" => alpha = true,
-            other => {
+        match field_name(spec, flag) {
+            Some("at") => at = Some(parse_point_str(take_value(args, &mut idx, flag)?, flag)?),
+            Some("width") => width = Some(parse_dim_flag(args, &mut idx, flag)?),
+            Some("height") => height = Some(parse_dim_flag(args, &mut idx, flag)?),
+            Some("alpha") => alpha = Some(true),
+            _ => {
                 return Err(usage_err(format!(
-                    "Unknown option '{other}' for select paste"
+                    "Unknown option '{flag}' for select paste"
                 )));
             }
         }
     }
-    if width.is_some() != height.is_some() {
+    if spec
+        .missing_dependency(|k| match k {
+            "width" => width.is_some(),
+            "height" => height.is_some(),
+            _ => false,
+        })
+        .is_some()
+    {
         return Err(usage_err(
             "select paste requires both --width and --height together",
         ));
     }
-    Ok(Command::SelectPaste {
+    Ok(PaintOperation::SelectionPaste {
         at,
-        width,
-        height,
+        size: width.zip(height),
         alpha,
     })
 }
 
-fn parse_select_resize(args: &[String]) -> Result<Command, CliUsageError> {
+fn parse_select_resize(
+    spec: &OperationSpec,
+    args: &[String],
+) -> Result<PaintOperation, CliUsageError> {
     let (mut width, mut height) = (None, None);
     let mut idx = 0;
     while let Some(flag) = args.get(idx) {
         idx += 1;
-        match flag.as_str() {
-            "--width" => width = Some(parse_dim_flag(args, &mut idx, "--width")?),
-            "--height" => height = Some(parse_dim_flag(args, &mut idx, "--height")?),
-            other => {
+        match field_name(spec, flag) {
+            Some("width") => width = Some(parse_dim_flag(args, &mut idx, flag)?),
+            Some("height") => height = Some(parse_dim_flag(args, &mut idx, flag)?),
+            _ => {
                 return Err(usage_err(format!(
-                    "Unknown option '{other}' for select resize"
+                    "Unknown option '{flag}' for select resize"
                 )));
             }
         }
     }
-    Ok(Command::SelectResize {
+    Ok(PaintOperation::SelectionResize {
         width: width.ok_or_else(|| usage_err("select resize requires --width"))?,
         height: height.ok_or_else(|| usage_err("select resize requires --height"))?,
     })
 }
 
-fn parse_transform(args: &[String]) -> Result<Command, CliUsageError> {
+fn parse_transform(spec: &OperationSpec, args: &[String]) -> Result<PaintOperation, CliUsageError> {
     let (mut op, mut target) = (None, TransformTarget::Auto);
     let mut idx = 0;
     while let Some(arg) = args.get(idx) {
         idx += 1;
-        match arg.as_str() {
-            "--op" => op = Some(parse_transform_op(take_value(args, &mut idx, "--op")?)?),
-            "--target" => {
-                target = match take_value(args, &mut idx, "--target")? {
-                    "auto" => TransformTarget::Auto,
-                    "selection" => TransformTarget::Selection,
-                    "canvas" => TransformTarget::Canvas,
-                    other => {
-                        return Err(usage_err(format!(
-                            "--target must be auto, selection, or canvas, got '{other}'"
-                        )));
-                    }
-                };
+        match field_name(spec, arg) {
+            Some("operation") => {
+                let raw = take_value(args, &mut idx, arg)?;
+                op =
+                    Some(ImageTransform::from_wire_or_kebab(raw).ok_or_else(|| {
+                        usage_err(format!("Unknown transform operation '{raw}'"))
+                    })?);
             }
-            other if !other.starts_with('-') && op.is_none() => {
-                op = Some(parse_transform_op(other)?);
+            Some("target") => {
+                let raw = take_value(args, &mut idx, arg)?;
+                target = TransformTarget::from_wire(raw).ok_or_else(|| {
+                    usage_err(format!(
+                        "{arg} must be auto, selection, or canvas, got '{raw}'"
+                    ))
+                })?;
             }
-            other => {
-                return Err(usage_err(format!(
-                    "Unknown argument '{other}' for transform"
-                )));
+            _ if !arg.starts_with('-') && op.is_none() => {
+                op =
+                    Some(ImageTransform::from_wire_or_kebab(arg).ok_or_else(|| {
+                        usage_err(format!("Unknown transform operation '{arg}'"))
+                    })?);
+            }
+            _ => {
+                return Err(usage_err(format!("Unknown argument '{arg}' for transform")));
             }
         }
     }
-    Ok(Command::Transform {
+    Ok(PaintOperation::Transform {
         operation: op.ok_or_else(|| usage_err("transform requires an operation"))?,
         target,
     })
 }
 
-fn parse_transform_op(raw: &str) -> Result<ImageTransform, CliUsageError> {
-    match raw {
-        "flip_horizontal" | "flip-horizontal" => Ok(ImageTransform::FlipHorizontal),
-        "flip_vertical" | "flip-vertical" => Ok(ImageTransform::FlipVertical),
-        "rotate_90_cw" | "rotate-90-cw" => Ok(ImageTransform::Rotate90Cw),
-        "rotate_90_ccw" | "rotate-90-ccw" => Ok(ImageTransform::Rotate90Ccw),
-        "rotate_180" | "rotate-180" => Ok(ImageTransform::Rotate180),
-        "invert_colors" | "invert-colors" => Ok(ImageTransform::InvertColors),
-        other => Err(usage_err(format!("Unknown transform operation '{other}'"))),
-    }
-}
-
-fn parse_history(args: &[String]) -> Result<Command, CliUsageError> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        return Err(usage_err(
-            "Usage: crust-cli history <undo|redo> [--steps N]",
-        ));
-    };
-    let rest = args.get(1..).unwrap_or_default();
+fn parse_history_steps(spec: &OperationSpec, args: &[String]) -> Result<u32, CliUsageError> {
+    let cmd_name = spec.cli_command.join(" ");
     let mut steps = 1_u32;
     let mut idx = 0;
-    while let Some(flag) = rest.get(idx) {
+    while let Some(flag) = args.get(idx) {
         idx += 1;
-        match flag.as_str() {
-            "--steps" => {
-                steps = parse_u32_flag(take_value(rest, &mut idx, "--steps")?, "--steps", 1, 100)?;
+        match field_name(spec, flag) {
+            Some("steps") => {
+                steps = parse_u32_flag(
+                    take_value(args, &mut idx, flag)?,
+                    flag,
+                    MIN_HISTORY_STEPS,
+                    MAX_HISTORY_STEPS,
+                )?;
             }
-            other => {
-                return Err(usage_err(format!(
-                    "Unknown option '{other}' for history {sub}"
-                )));
+            _ => {
+                return Err(usage_err(format!("Unknown option '{flag}' for {cmd_name}")));
             }
         }
     }
-    match sub {
-        "undo" => Ok(Command::HistoryUndo { steps }),
-        "redo" => Ok(Command::HistoryRedo { steps }),
-        other => Err(usage_err(format!("Unknown history subcommand '{other}'"))),
-    }
+    Ok(steps)
 }
 
-fn parse_view(args: &[String]) -> Result<Command, CliUsageError> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        return Err(usage_err(
-            "Usage: crust-cli view zoom <--factor F | --step in|out|reset>",
-        ));
-    };
-    if sub != "zoom" {
-        return Err(usage_err(format!("Unknown view subcommand '{sub}'")));
-    }
-    let rest = args.get(1..).unwrap_or_default();
+fn parse_view_zoom(spec: &OperationSpec, args: &[String]) -> Result<PaintOperation, CliUsageError> {
     let (mut factor, mut step) = (None, None);
+    let min_zoom = f64::from(MIN_ZOOM);
+    let max_zoom = f64::from(MAX_ZOOM);
     let mut idx = 0;
-    while let Some(flag) = rest.get(idx) {
+    while let Some(flag) = args.get(idx) {
         idx += 1;
-        match flag.as_str() {
-            "--factor" => {
-                let raw = take_value(rest, &mut idx, "--factor")?;
-                let parsed = raw
-                    .parse::<f64>()
-                    .map_err(|_| usage_err("--factor must be a number in 0.25..=16.0"))?;
-                if !parsed.is_finite() || !(0.25..=16.0).contains(&parsed) {
-                    return Err(usage_err("--factor must be in 0.25..=16.0"));
+        match field_name(spec, flag) {
+            Some("factor") => {
+                let raw = take_value(args, &mut idx, flag)?;
+                let parsed = raw.parse::<f64>().map_err(|_| {
+                    usage_err(format!(
+                        "{flag} must be a number in {MIN_ZOOM}..={MAX_ZOOM:.1}"
+                    ))
+                })?;
+                if !parsed.is_finite() || !(min_zoom..=max_zoom).contains(&parsed) {
+                    return Err(usage_err(format!(
+                        "{flag} must be in {MIN_ZOOM}..={MAX_ZOOM:.1}"
+                    )));
                 }
                 factor = Some(parsed);
             }
-            "--step" => {
-                step = Some(match take_value(rest, &mut idx, "--step")? {
-                    "in" => ZoomStep::In,
-                    "out" => ZoomStep::Out,
-                    "reset" => ZoomStep::Reset,
-                    other => {
-                        return Err(usage_err(format!(
-                            "--step must be in, out, or reset, got '{other}'"
-                        )));
-                    }
-                });
+            Some("step") => {
+                let raw = take_value(args, &mut idx, flag)?;
+                step = Some(ZoomStep::from_wire(raw).ok_or_else(|| {
+                    usage_err(format!("{flag} must be in, out, or reset, got '{raw}'"))
+                })?);
             }
-            other => return Err(usage_err(format!("Unknown option '{other}' for view zoom"))),
+            _ => return Err(usage_err(format!("Unknown option '{flag}' for view zoom"))),
         }
     }
-    match (factor, step) {
-        (Some(f), None) => Ok(Command::ViewZoomFactor { factor: f }),
-        (None, Some(s)) => Ok(Command::ViewZoomStep { step: s }),
-        _ => Err(usage_err(
+    if !spec.satisfies_one_of(|k| match k {
+        "factor" => factor.is_some(),
+        "step" => step.is_some(),
+        _ => false,
+    }) {
+        return Err(usage_err(
             "view zoom requires exactly one of --factor or --step",
-        )),
+        ));
     }
+    let action = match (factor, step) {
+        (Some(f), None) => ZoomAction::Factor(f),
+        (None, Some(s)) => ZoomAction::Step(s),
+        _ => {
+            return Err(usage_err(
+                "view zoom requires exactly one of --factor or --step",
+            ));
+        }
+    };
+    Ok(PaintOperation::ViewZoom { action })
 }

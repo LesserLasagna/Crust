@@ -1,8 +1,8 @@
 //! Shared operation catalogue defining routes, fields, wire enums, bounds, and surface mappings.
 //!
-//! `crust-mcp`, `crust-app`'s HTTP API decoder, and the `OpenAPI` parity tests derive directly
-//! from [`OPERATIONS`] so tool schemas, route decoding, wire values, bounds, and dependencies
-//! live in one place.
+//! `crust-cli`, `crust-mcp`, `crust-app`'s HTTP API decoder, and the `OpenAPI` parity tests derive
+//! directly from [`OPERATIONS`] so commands, flags, tool schemas, route decoding, wire values,
+//! bounds, and dependencies live in one place.
 
 use crate::canvas::ResizeMode;
 use crate::io::MAX_PNG_DIMENSION;
@@ -251,6 +251,12 @@ impl OperationSpec {
     #[must_use]
     pub fn has_api_field(&self, name: &str) -> bool {
         self.fields.iter().any(|f| f.in_api && f.name == name)
+    }
+
+    /// Looks up the field descriptor matching a `crust-cli` flag spelling (e.g. `"--op"`).
+    #[must_use]
+    pub fn field_by_cli_flag(&self, flag: &str) -> Option<&'static FieldSpec> {
+        self.fields.iter().find(|f| f.cli_flag == flag)
     }
 
     /// Returns `true` when `one_of_required` is empty or exactly one alternative is present.
@@ -975,11 +981,20 @@ pub fn find_by_mcp_name(name: &str) -> Option<&'static OperationSpec> {
     OPERATIONS.iter().find(|spec| spec.mcp_name == Some(name))
 }
 
+/// Looks up the canonical [`OperationSpec`] matching a `crust-cli` command prefix (e.g. `["draw", "stroke"]`).
+#[must_use]
+pub fn find_by_cli_command(tokens: &[&str]) -> Option<&'static OperationSpec> {
+    OPERATIONS.iter().find(|spec| spec.cli_command == tokens)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{OPERATIONS, OperationId, WireEnum, find_by_mcp_name, find_by_path, operation};
+    use super::{
+        OPERATIONS, OperationId, WireEnum, find_by_cli_command, find_by_mcp_name, find_by_path,
+        operation,
+    };
     use crate::canvas::ResizeMode;
     use crate::ops::{ColorSlot, FillMode, ShapeKind, StrokeTool, TransformTarget, ZoomStep};
     use crate::text::TextAlign;
@@ -1010,6 +1025,17 @@ mod tests {
                 .unwrap()
                 .has_api_field("width")
         );
+        let transform = find_by_cli_command(&["transform"]).unwrap();
+        assert_eq!(transform.id, OperationId::TransformApply);
+        assert_eq!(
+            transform.field_by_cli_flag("--op").map(|f| f.name),
+            Some("operation")
+        );
+        assert_eq!(transform.field_by_cli_flag("--unknown"), None);
+        assert_eq!(find_by_cli_command(&["nope"]), None);
+        for spec in OPERATIONS {
+            assert_eq!(find_by_cli_command(spec.cli_command), Some(spec));
+        }
     }
 
     #[test]
