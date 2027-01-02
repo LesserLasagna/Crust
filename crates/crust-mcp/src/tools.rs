@@ -140,9 +140,7 @@ pub(crate) fn tool_call_to_argv_with_target(
     };
 
     if !spec.supports_file && map.contains_key("file") {
-        return Err(format!(
-            "Tool '{name}' does not support 'file' targeting (requires a live crust GUI session)"
-        ));
+        return Err(format!("Tool '{name}' does not support 'file' targeting"));
     }
 
     if !spec.one_of_required.is_empty() {

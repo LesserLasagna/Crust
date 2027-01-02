@@ -802,6 +802,7 @@ fn live_only_tools_reject_explicit_file_before_spawning_even_with_live_session()
     let requests = vec![
         json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"selection_delete","arguments":{"file":"/tmp/other.png"}}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"history_undo","arguments":{"steps":1,"file":"/tmp/other.png"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"crust_get_meta","arguments":{"file":"/tmp/other.png"}}}),
     ];
     let (replies, calls) = roundtrip_lines(&requests, Vec::new());
     assert!(
@@ -812,8 +813,8 @@ fn live_only_tools_reject_explicit_file_before_spawning_even_with_live_session()
         assert_eq!(reply["error"]["code"], -32602);
         let msg = reply["error"]["message"].as_str().unwrap_or("");
         assert!(
-            msg.contains("file"),
-            "expected error mentioning 'file', got: {msg}"
+            msg.contains("file") && !msg.contains("live crust GUI session"),
+            "unexpected error message: {msg}"
         );
     }
 }
@@ -864,4 +865,9 @@ fn all_catalogued_mcp_tools_translate_minimal_valid_arguments_to_cli_argv() {
         checked += 1;
     }
     assert_eq!(checked, 30);
+    assert_eq!(
+        crate::tools::tool_call_to_argv_with_target("view_zoom", &json!({"step": "in"}), false)
+            .unwrap(),
+        vec!["view", "zoom", "--step", "in", "--json"]
+    );
 }

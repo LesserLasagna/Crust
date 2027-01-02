@@ -39,6 +39,7 @@ fn check_field_matches_yaml(
         }
         FieldType::NullableString { min_len } => {
             if let Some(branches) = resolved.get("oneOf").and_then(Value::as_array) {
+                check_opt_u64(&resolved, "minLength", None, &fctx)?;
                 check_opt_u64(&resolved, "maxLength", None, &fctx)?;
                 validate_value(root, &resolved, &Value::Null, &fctx)?;
                 let mut saw_string = false;
@@ -232,6 +233,11 @@ fn verify_one_of_op(
     op: &OperationSpec,
     resolved: &Value,
 ) -> Result<(), String> {
+    if resolved.get("required").is_some() || resolved.get("dependentRequired").is_some() {
+        return Err(format!(
+            "{ctx}: oneOf schema must not define outer required or dependentRequired"
+        ));
+    }
     let branches = resolved
         .get("oneOf")
         .and_then(Value::as_array)
@@ -504,6 +510,17 @@ fn catalogue_parity_catches_object_type_point_format_nullable_sibling_and_hex_pa
         json!(255);
     let err = verify_catalog_matches_openapi(&bad_save_sibling).unwrap_err();
     assert!(err.contains("'maxLength' mismatch"), "got: {err}");
+
+    let mut bad_save_min_sibling = base.clone();
+    bad_save_min_sibling.root["components"]["schemas"]["CanvasSaveRequest"]["properties"]["path"]
+        ["minLength"] = json!(5);
+    let err = verify_catalog_matches_openapi(&bad_save_min_sibling).unwrap_err();
+    assert!(err.contains("'minLength' mismatch"), "got: {err}");
+
+    let mut bad_zoom_outer = base.clone();
+    bad_zoom_outer.root["components"]["schemas"]["ViewZoomRequest"]["required"] = json!(["factor"]);
+    let err = verify_catalog_matches_openapi(&bad_zoom_outer).unwrap_err();
+    assert!(err.contains("outer required"), "got: {err}");
 
     let mut bad_frac = base.clone();
     bad_frac.root["components"]["schemas"]["Rect"]["properties"]["width"]["maximum"] = json!(100.5);
