@@ -7,7 +7,7 @@ from enum import Enum
 import time
 
 from .evidence import SHA_RE
-from .forge import (TRUSTED_REVIEW_BOT_REST_LOGINS, ReviewEvidenceMissing, ReviewEvidencePending, completed_review_details, open_review_findings, review_finding_states,)
+from .forge import (REVIEW_WORKFLOW_PATH, TRUSTED_REVIEW_BOT_REST_LOGINS, ReviewEvidenceMissing, ReviewEvidencePending, completed_review, completed_review_details, open_review_findings, review_finding_states,)
 from .pr_review import extract_lean_review_findings, parse_addressed_marker, parse_fallback_marker, parse_lean_marker, unaddressed_lean_review
 from .process import BudgetExhausted, Cancelled
 
@@ -80,6 +80,15 @@ class PrLiveSnapshot:
     bot_thread_ids: frozenset[str]
 
 
+@dataclass(frozen=True)
+class ReadinessEvidenceResult:
+    """Non-mutating readiness scan outcome across open reviewable PRs."""
+
+    status: str
+    pr_number: int | None = None
+    run_id: int | None = None
+
+
 def _is_trusted_review_comment(comment):
     body = comment.get("body")
     if not isinstance(body, str):
@@ -127,6 +136,48 @@ def verify_bot_thread_eligibility(thread_ids, review_state, is_resolved):
     if is_resolved or any(finding_states.get(fid) != "open" for fid in thread_ids):
         raise ValueError(THREADS_BLOCKING_MSG)
     return thread_ids
+
+
+def find_readiness_review_evidence(forge, open_reviewable, *, total_prs) -> ReadinessEvidenceResult:
+    """Scan open reviewable PRs for current-main review evidence or stale-workflow classification."""
+    stale_workflow = None
+    main_workflow = None
+    for pr in open_reviewable:
+        try:
+            comments = forge.fetch_issue_comments(pr["number"])
+            try:
+                run_id = completed_review(
+                    forge, comments, pr["headRefOid"], pr["number"],
+                    "main", pr["baseRefOid"], require_resolved=False,
+                )
+                return ReadinessEvidenceResult("passed", pr_number=pr["number"], run_id=run_id)
+            except ValueError:
+                if stale_workflow is not None or total_prs >= 10:
+                    continue
+                head_sha = pr.get("headRefOid")
+                base_sha = pr.get("baseRefOid")
+                if (not isinstance(head_sha, str) or not SHA_RE.fullmatch(head_sha)
+                        or not isinstance(base_sha, str) or not SHA_RE.fullmatch(base_sha)):
+                    continue
+                if main_workflow is None:
+                    main_workflow = forge.file(REVIEW_WORKFLOW_PATH)
+                if forge.file(REVIEW_WORKFLOW_PATH, ref=head_sha) == main_workflow:
+                    continue
+                run_id = completed_review(
+                    forge, comments, head_sha, pr["number"],
+                    "main", base_sha, require_resolved=False, workflow_ref=base_sha,
+                )
+                comparison = forge.read(
+                    "api", f"repos/{forge.repository}/compare/{base_sha}...main",
+                    "--jq", "{status: .status}",
+                )
+                if isinstance(comparison, dict) and comparison.get("status") == "ahead":
+                    stale_workflow = (pr["number"], run_id)
+        except ValueError:
+            continue
+    if stale_workflow is not None and total_prs < 10:
+        return ReadinessEvidenceResult("stale-workflow", pr_number=stale_workflow[0], run_id=stale_workflow[1])
+    return ReadinessEvidenceResult("missing")
 
 
 def _read_threads_checked(delivery, pr_number, *, allow_bot_threads=True):
