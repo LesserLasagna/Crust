@@ -907,7 +907,13 @@ fn selection_resize_and_paste_scale_alpha_roundtrip() {
     assert!(state.canvas.set_pixel(5, 5, crust_core::Color::BLUE));
 
     // Single width or height without its pair is rejected with 400 invalid_params
-    for body in [br#"{"width":2}"#.as_slice(), br#"{"height":2}"#.as_slice()] {
+    // (including when alpha is also invalid).
+    for body in [
+        br#"{"width":2}"#.as_slice(),
+        br#"{"height":2}"#.as_slice(),
+        br#"{"width":2,"alpha":"true"}"#.as_slice(),
+        br#"{"height":2,"alpha":"true"}"#.as_slice(),
+    ] {
         let err = parse_route("POST", "/v1/selection/paste", body)
             .unwrap_err()
             .into_response();

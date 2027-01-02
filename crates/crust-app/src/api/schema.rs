@@ -160,6 +160,22 @@ fn parse_required_path(map: &Map<String, Value>) -> Result<String, ApiError> {
     Ok(path.to_owned())
 }
 
+fn check_missing_dependency(
+    spec: &OperationSpec,
+    map: &Map<String, Value>,
+) -> Result<(), ApiError> {
+    if let Some((trigger, companions)) = spec.missing_dependency(|k| map.contains_key(k)) {
+        return Err(ApiError::bad_request(
+            "invalid_params",
+            format!(
+                "Both '{trigger}' and '{}' must be provided together",
+                companions.join("', '")
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Parses and validates the JSON body for a shared catalogue [`OperationId`].
 pub(super) fn parse_operation(id: OperationId, body: &[u8]) -> Result<PaintOperation, ApiError> {
     match id {
@@ -177,24 +193,16 @@ pub(super) fn parse_operation(id: OperationId, body: &[u8]) -> Result<PaintOpera
         _ => {}
     }
     let (spec, map) = parse_op_object(id, body)?;
-    let op = decode_post_operation(id, &map)?;
-    if let Some((trigger, companions)) = spec.missing_dependency(|k| map.contains_key(k)) {
-        return Err(ApiError::bad_request(
-            "invalid_params",
-            format!(
-                "Both '{trigger}' and '{}' must be provided together",
-                companions.join("', '")
-            ),
-        ));
-    }
+    let op = decode_post_operation(spec, &map)?;
+    check_missing_dependency(spec, &map)?;
     Ok(op)
 }
 
 fn decode_post_operation(
-    id: OperationId,
+    spec: &OperationSpec,
     map: &Map<String, Value>,
 ) -> Result<PaintOperation, ApiError> {
-    match id {
+    match spec.id {
         OperationId::CanvasNew => parse_canvas_new(map),
         OperationId::CanvasOpen => parse_canvas_open(map),
         OperationId::CanvasPlace => parse_canvas_place(map),
@@ -212,7 +220,7 @@ fn decode_post_operation(
         OperationId::SelectionCancel => Ok(PaintOperation::SelectionCancel),
         OperationId::SelectionCut => Ok(PaintOperation::SelectionCut),
         OperationId::SelectionCopy => Ok(PaintOperation::SelectionCopy),
-        OperationId::SelectionPaste => parse_selection_paste(map),
+        OperationId::SelectionPaste => parse_selection_paste(spec, map),
         OperationId::SelectionResize => parse_selection_resize(map),
         OperationId::SelectionDelete => Ok(PaintOperation::SelectionDelete),
         OperationId::SelectionCrop => Ok(PaintOperation::SelectionCrop),
@@ -457,7 +465,10 @@ fn parse_selection_move(map: &Map<String, Value>) -> Result<PaintOperation, ApiE
     })
 }
 
-fn parse_selection_paste(map: &Map<String, Value>) -> Result<PaintOperation, ApiError> {
+fn parse_selection_paste(
+    spec: &OperationSpec,
+    map: &Map<String, Value>,
+) -> Result<PaintOperation, ApiError> {
     let at = match map.get("at") {
         None => None,
         Some(val) => Some(parse_point_value(val, "at")?),
@@ -470,6 +481,7 @@ fn parse_selection_paste(map: &Map<String, Value>) -> Result<PaintOperation, Api
         None => None,
         Some(val) => Some(parse_dimension(val, "height")?),
     };
+    check_missing_dependency(spec, map)?;
     let alpha = match map.get("alpha") {
         None => None,
         Some(val) => Some(
