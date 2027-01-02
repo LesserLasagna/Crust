@@ -157,8 +157,38 @@ class ReviewGateTests(unittest.TestCase):
         self.assertEqual(ctrl_rev.state["attempts"]["revision"], 1)
         self.assertEqual(len(ctrl_rev.workers), 1)
 
+        # A maintainer veto arriving while re-reading comments in _admit_pre_push_pending
+        # MUST be detected by the trailing live snapshot before admitting.
+        veto_state = {"after_comments": False}
+
+        def comments_then_veto(_p):
+            if veto_state["after_comments"]:
+                veto_state["flag"] = True
+            veto_state["after_comments"] = True
+            return [pending]
+
+        def threads_after_veto(_n):
+            return _threads(
+                [{"finding_id": "f-1"}],
+                decision="CHANGES_REQUESTED" if veto_state.get("flag") else "REVIEW_REQUIRED",
+            )
+
+        forge_veto = StubForge(
+            comments_fn=comments_then_veto,
+            runs={902: review_run(42, status="queued", conclusion=None)},
+        )
+        _, d_veto = make_delivery(forge_veto, threads_fn=threads_after_veto)
+        with self.assertRaisesRegex(ValueError, "PR has requested changes"):
+            d_veto.check_pr_admissibility(
+                GateIntent.VERIFY_POST_PUSH,
+                expected_head=HEAD_A,
+                pre_push_verified_bot_ids=frozenset({"f-1"}),
+            )
+
     def readiness_scan_skips_truncated_comments_and_reports_stale_workflow(self):
         class FakeReadinessForge:
+            repository = "LesserLasagna/Crust"
+
             def __init__(self, comments, files, runs):
                 self._comments = comments
                 self._files = files
@@ -171,8 +201,6 @@ class ReviewGateTests(unittest.TestCase):
                 return comments
 
             def api(self, endpoint):
-                if endpoint.startswith("compare/"):
-                    return {"status": "ahead"}
                 if endpoint.startswith("actions/workflows/"):
                     return {"total_count": 0, "workflow_runs": []}
                 if "/jobs" in endpoint:
@@ -181,6 +209,16 @@ class ReviewGateTests(unittest.TestCase):
                     run_id = int(endpoint.split("/")[2])
                     return self._runs[run_id]
                 raise AssertionError(f"unexpected api call: {endpoint}")
+
+            def read(self, *args):
+                if args == (
+                    "api",
+                    f"repos/{self.repository}/compare/{OLD_BASE}...main",
+                    "--jq",
+                    "{status: .status}",
+                ):
+                    return {"status": "ahead"}
+                raise AssertionError(f"unexpected read: {args}")
 
             def file(self, path, ref=None):
                 return self._files[(path, ref)]

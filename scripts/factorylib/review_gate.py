@@ -159,7 +159,12 @@ def find_readiness_review_evidence(forge, open_reviewable, *, total_prs):
                     require_resolved=False,
                     workflow_ref=base_sha,
                 )
-                comparison = forge.api(f"compare/{base_sha}...main")
+                comparison = forge.read(
+                    "api",
+                    f"repos/{forge.repository}/compare/{base_sha}...main",
+                    "--jq",
+                    "{status: .status}",
+                )
                 if isinstance(comparison, dict) and comparison.get("status") == "ahead":
                     stale_workflow = (pr["number"], run_id)
         except ValueError:
@@ -318,16 +323,16 @@ class ReviewGate:
                 )
 
     def _admit_pre_push_pending(self, snap, expected_head, pre_push_verified_bot_ids):
+        if pre_push_verified_bot_ids is not None:
+            comments_after = self.delivery.c.forge.fetch_issue_comments(snap.pr_number)
+            if unaddressed_lean_review(comments_after, snap.head_oid, snap.base_oid):
+                raise ValueError(LEAN_UNADDRESSED_MSG)
         refreshed = self.snapshot_pr_state(
             snap.pr_number,
             expected_head=snap.head_oid,
             expected_base=snap.base_oid,
             expected_draft=snap.is_draft,
         )
-        if pre_push_verified_bot_ids is not None:
-            comments_after = self.delivery.c.forge.fetch_issue_comments(snap.pr_number)
-            if unaddressed_lean_review(comments_after, snap.head_oid, snap.base_oid):
-                raise ValueError(LEAN_UNADDRESSED_MSG)
         if not refreshed.bot_thread_ids:
             return AdmissibilityResult(frozenset())
         if (
