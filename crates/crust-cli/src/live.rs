@@ -695,8 +695,8 @@ pub(crate) fn execute_update_check(opts: &GlobalOpts) -> Result<CliOutput, Runti
         None
     };
     if let Some(creds) = session
-        && let Some(spec) = catalog_operation(OperationId::UpdatesCheck)
-        && let Ok((200, body)) = send_http(&creds, spec.method.as_str(), spec.path, None)
+        && let Some((method, path, payload)) = command_to_request(&Command::UpdateCheck)
+        && let Ok((200, body)) = send_http(&creds, method, path, payload.as_ref())
         && let Ok(val) = serde_json::from_slice::<Value>(&body)
     {
         return Ok(CliOutput::Json(val));

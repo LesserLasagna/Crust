@@ -3,7 +3,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use crust_core::catalog::{OperationId, OperationSpec, find_by_cli_command};
+use crust_core::catalog::{OPERATIONS, OperationId, OperationSpec, find_by_cli_command};
 use crust_core::{
     BrushTip, CanvasPlaceSpec, CanvasResizeSpec, CanvasSpec, Color, ColorSlot, DEFAULT_TEXT_SCALE,
     DrawFillSpec, EyedropperSpec, FillMode, ImageTransform, MAX_BRUSH_SIZE, MAX_HISTORY_STEPS,
@@ -204,27 +204,34 @@ fn resolve_cli_operation<'a>(
     if let Some(spec) = find_by_cli_command(&[first]) {
         return Ok((spec, after_first));
     }
-    match first {
-        "update" | "canvas" | "draw" | "select" | "history" | "view" => {
-            let Some(sub) = after_first.first().map(String::as_str) else {
-                let usage = match first {
-                    "update" => "Usage: crust-cli update check",
-                    "canvas" => "Usage: crust-cli canvas <new|open|place|save|resize|clear|png>",
-                    "draw" => "Usage: crust-cli draw <stroke|shape|fill|text|eyedropper>",
-                    "select" => {
-                        "Usage: crust-cli select <set|move|commit|cancel|cut|copy|paste|delete|crop>"
-                    }
-                    "history" => "Usage: crust-cli history <undo|redo> [--steps N]",
-                    _ => "Usage: crust-cli view zoom <--factor F | --step in|out|reset>",
-                };
-                return Err(usage_err(usage));
-            };
-            let spec = find_by_cli_command(&[first, sub])
-                .ok_or_else(|| usage_err(format!("Unknown {first} subcommand '{sub}'")))?;
-            Ok((spec, after_first.get(1..).unwrap_or_default()))
-        }
-        other => Err(usage_err(format!("Unknown command '{other}'"))),
+    let subs: Vec<&'static str> = OPERATIONS
+        .iter()
+        .filter_map(|spec| match spec.cli_command {
+            [family, sub] if *family == first => Some(*sub),
+            _ => None,
+        })
+        .collect();
+    if subs.is_empty() {
+        return Err(usage_err(format!("Unknown command '{first}'")));
     }
+    let Some(sub) = after_first.first().map(String::as_str) else {
+        let choices = if let [only] = subs.as_slice() {
+            (*only).to_owned()
+        } else {
+            format!("<{}>", subs.join("|"))
+        };
+        let suffix = match first {
+            "history" => " [--steps N]",
+            "view" => " <--factor F | --step in|out|reset>",
+            _ => "",
+        };
+        return Err(usage_err(format!(
+            "Usage: crust-cli {first} {choices}{suffix}"
+        )));
+    };
+    let spec = find_by_cli_command(&[first, sub])
+        .ok_or_else(|| usage_err(format!("Unknown {first} subcommand '{sub}'")))?;
+    Ok((spec, after_first.get(1..).unwrap_or_default()))
 }
 
 fn dispatch_operation(

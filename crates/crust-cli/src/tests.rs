@@ -1149,3 +1149,17 @@ mod discovery_trust {
         let _ = fs::remove_dir_all(&base);
     }
 }
+
+#[test]
+fn bare_select_usage_lists_resize_from_catalogue() {
+    let args = vec!["select".to_owned()];
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run(&args, &mut out, &mut err);
+    assert_eq!(code, 2);
+    let stderr = String::from_utf8_lossy(&err);
+    assert!(
+        stderr.contains("resize"),
+        "expected bare select usage to list resize, got: {stderr}"
+    );
+}
