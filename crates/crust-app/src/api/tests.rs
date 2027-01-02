@@ -916,6 +916,16 @@ fn selection_resize_and_paste_scale_alpha_roundtrip() {
         assert_eq!(payload["code"], "invalid_params");
     }
 
+    // Invalid lone dimensions preserve 422 validation_error precedence
+    for body in [br#"{"width":0}"#.as_slice(), br#"{"height":0}"#.as_slice()] {
+        let err = parse_route("POST", "/v1/selection/paste", body)
+            .unwrap_err()
+            .into_response();
+        assert_eq!(err.status, 422);
+        let payload: Value = serde_json::from_slice(&err.body).unwrap();
+        assert_eq!(payload["code"], "validation_error");
+    }
+
     let paste_cmd = parse_route(
         "POST",
         "/v1/selection/paste",

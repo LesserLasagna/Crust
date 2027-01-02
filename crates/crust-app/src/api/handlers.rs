@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::http::{ApiError, HttpResponse};
 use super::schema::{self, ApiCommand};
-use crate::state::{CropSelectionError, PaintAppState, PlaceImageError, TextDrawParams};
+use crate::state::{CropSelectionError, PaintAppState, PlaceImageError};
 use crate::updates::{AppMetadata, UpdateCheckState, running_version};
 
 /// Embedded `OpenAPI` 3.1 specification served on `GET /openapi.yaml`.
@@ -262,17 +262,10 @@ fn exec_draw_command(
             Ok(mutation_ok(state, "Applied shape"))
         }
         PaintOperation::DrawFill(spec) => exec_draw_fill(state, spec.x, spec.y, spec.color),
-        PaintOperation::DrawText(spec) => Ok(exec_draw_text(
-            state,
-            spec.x,
-            spec.y,
-            &spec.text,
-            spec.scale,
-            spec.color,
-            spec.align,
-            spec.outline_width,
-            spec.outline_color,
-        )),
+        PaintOperation::DrawText(spec) => {
+            state.apply_text(&spec);
+            Ok(mutation_ok(state, state.status_message.clone()))
+        }
         PaintOperation::DrawEyedropper(spec) => exec_eyedropper(state, spec.x, spec.y, spec.slot),
         _ => Err(ApiError::bad_request(
             "invalid_command",
@@ -336,15 +329,9 @@ fn exec_selection_command(
             state.copy_selection();
             Ok(mutation_ok(state, state.status_message.clone()))
         }
-        PaintOperation::SelectionPaste {
-            at,
-            width,
-            height,
-            alpha,
-        } => {
-            let target_size = width.zip(height);
+        PaintOperation::SelectionPaste { at, size, alpha } => {
             state
-                .paste_selection_with_options(at, target_size, alpha)
+                .paste_selection_with_options(at, size, alpha)
                 .map_err(|msg| ApiError::unprocessable("paste_failed", msg))?;
             Ok(mutation_ok(state, state.status_message.clone()))
         }
@@ -503,33 +490,6 @@ fn exec_draw_fill(
         .apply_flood_fill(Point::new(x, y), color)
         .map_err(|msg| ApiError::unprocessable("out_of_bounds", msg))?;
     Ok(mutation_ok(state, "Applied flood fill"))
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "API handler forwards all DrawTextRequest parameters cleanly"
-)]
-fn exec_draw_text(
-    state: &mut PaintAppState,
-    x: i32,
-    y: i32,
-    text: &str,
-    scale: u32,
-    color: Option<Color>,
-    align: crust_core::TextAlign,
-    outline_width: u32,
-    outline_color: Option<Color>,
-) -> HttpResponse {
-    state.apply_text(TextDrawParams {
-        origin: Point::new(x, y),
-        text,
-        scale,
-        color,
-        align,
-        outline_width,
-        outline_color,
-    });
-    mutation_ok(state, state.status_message.clone())
 }
 
 fn exec_eyedropper(

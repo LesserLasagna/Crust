@@ -1,7 +1,6 @@
 //! Shared whole-operation drawing and placement recipes used by all Crust surfaces.
 
 use crate::canvas::{Canvas, CanvasError, Point, ResizeMode};
-use crate::catalog::OperationId;
 use crate::color::Color;
 use crate::selection::{PlacementGeometry, SelectionBuffer, compute_placement_geometry};
 use crate::text::TextAlign;
@@ -298,10 +297,8 @@ pub enum PaintOperation {
     SelectionPaste {
         /// Optional top-left destination coordinate.
         at: Option<Point>,
-        /// Optional target width (must pair with `height`).
-        width: Option<u32>,
-        /// Optional target height (must pair with `width`).
-        height: Option<u32>,
+        /// Optional scaled target `(width, height)` in pixels.
+        size: Option<(u32, u32)>,
         /// Optional alpha-blending override (`None` keeps surface default).
         alpha: Option<bool>,
     },
@@ -338,42 +335,6 @@ pub enum PaintOperation {
         /// Requested zoom action.
         action: ZoomAction,
     },
-}
-
-impl PaintOperation {
-    /// Returns the canonical catalogue [`OperationId`] for this operation.
-    #[must_use]
-    pub const fn operation_id(&self) -> OperationId {
-        match self {
-            Self::Health => OperationId::Health,
-            Self::State => OperationId::StateGet,
-            Self::CanvasNew(_) => OperationId::CanvasNew,
-            Self::CanvasOpen(_) => OperationId::CanvasOpen,
-            Self::CanvasPlace(_) => OperationId::CanvasPlace,
-            Self::CanvasSave(_) => OperationId::CanvasSave,
-            Self::CanvasResize(_) => OperationId::CanvasResize,
-            Self::CanvasClear(_) => OperationId::CanvasClear,
-            Self::DrawStroke(_) => OperationId::DrawStroke,
-            Self::DrawShape(_) => OperationId::DrawShape,
-            Self::DrawFill(_) => OperationId::DrawFill,
-            Self::DrawText(_) => OperationId::DrawText,
-            Self::DrawEyedropper(_) => OperationId::DrawEyedropper,
-            Self::SelectionSet { .. } => OperationId::SelectionSet,
-            Self::SelectionMove { .. } => OperationId::SelectionMove,
-            Self::SelectionCommit => OperationId::SelectionCommit,
-            Self::SelectionCancel => OperationId::SelectionCancel,
-            Self::SelectionCut => OperationId::SelectionCut,
-            Self::SelectionCopy => OperationId::SelectionCopy,
-            Self::SelectionPaste { .. } => OperationId::SelectionPaste,
-            Self::SelectionResize { .. } => OperationId::SelectionResize,
-            Self::SelectionDelete => OperationId::SelectionDelete,
-            Self::SelectionCrop => OperationId::SelectionCrop,
-            Self::Transform { .. } => OperationId::TransformApply,
-            Self::HistoryUndo { .. } => OperationId::HistoryUndo,
-            Self::HistoryRedo { .. } => OperationId::HistoryRedo,
-            Self::ViewZoom { .. } => OperationId::ViewZoom,
-        }
-    }
 }
 
 /// Freehand stroke tool vocabulary shared across CLI, HTTP API, MCP, and core.

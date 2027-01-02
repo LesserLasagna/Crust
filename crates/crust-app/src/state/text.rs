@@ -6,33 +6,9 @@ use crust_core::{
 };
 
 #[cfg(not(target_arch = "wasm32"))]
-use crust_core::{DEFAULT_PRIMARY_COLOR, Tool, font_size_for_scale};
+use crust_core::{DEFAULT_PRIMARY_COLOR, TextSpec, Tool, font_size_for_scale};
 
 use super::{ActiveModal, DragState, PaintAppState, PointerButton};
-
-/// Parameters for one-shot desktop API text rendering.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone, Copy)]
-#[expect(
-    clippy::redundant_pub_crate,
-    reason = "binary crate enforces rustc unreachable_pub"
-)]
-pub(crate) struct TextDrawParams<'a> {
-    /// Top-left canvas coordinate of the text block.
-    pub(crate) origin: Point,
-    /// Text string to rasterize.
-    pub(crate) text: &'a str,
-    /// Integer glyph scale factor.
-    pub(crate) scale: u32,
-    /// Optional foreground color (defaults to active primary color).
-    pub(crate) color: Option<Color>,
-    /// Horizontal multi-line alignment.
-    pub(crate) align: TextAlign,
-    /// Outline stroke width in pixels.
-    pub(crate) outline_width: u32,
-    /// Optional outline color (defaults to `DEFAULT_PRIMARY_COLOR`).
-    pub(crate) outline_color: Option<Color>,
-}
 
 /// Uncommitted text being typed with the Text tool.
 #[derive(Debug)]
@@ -179,19 +155,19 @@ impl PaintAppState {
         }
     }
 
-    /// Selects the Text tool, updates font size from `scale`, and rasterizes `params`.
+    /// Selects the Text tool, updates font size from `scale`, and rasterizes `spec`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn apply_text(&mut self, params: TextDrawParams<'_>) {
+    pub(crate) fn apply_text(&mut self, spec: &TextSpec) {
         self.set_tool(Tool::Text);
-        self.set_font_size(font_size_for_scale(params.scale));
+        self.set_font_size(font_size_for_scale(spec.scale));
         let style = TextStyle {
-            color: params.color.unwrap_or(self.primary_color),
+            color: spec.color.unwrap_or(self.primary_color),
             font_size: self.font_size,
-            align: params.align,
-            outline_width: params.outline_width,
-            outline_color: params.outline_color.unwrap_or(DEFAULT_PRIMARY_COLOR),
+            align: spec.align,
+            outline_width: spec.outline_width,
+            outline_color: spec.outline_color.unwrap_or(DEFAULT_PRIMARY_COLOR),
         };
-        self.rasterize_text(params.origin, params.text, style);
+        self.rasterize_text(Point::new(spec.x, spec.y), &spec.text, style);
     }
 
     /// Rasterizes the open text entry as a single undoable edit. Text that writes no pixel
