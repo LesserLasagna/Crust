@@ -11,9 +11,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from factorylib.review_gate import GateIntent  # noqa: E402
+from factorylib.review_gate import GateIntent, find_readiness_review_evidence  # noqa: E402
 from factory_delivery_helpers import (  # noqa: E402
-    BASE_B, HEAD_A, StubForge, active_comment, make_delivery, review_run, summary_comment,
+    BASE_B, HEAD_A, StubForge, active_comment, droid_jobs, make_delivery, review_run, summary_comment,
 )
 
 OLD_BASE = "c" * 40
@@ -242,6 +242,79 @@ class ReviewGateTests(unittest.TestCase):
             self.assertIsNone(rc.state["revision_findings"])
             self.assertEqual((rc.state["transition"]["from"], rc.state["transition"]["to"], rc.state["transition"]["head"]), ("implement", "score", HEAD_A))
             self.assertEqual((Controller.resume_transition(rc, "implement"), adv), (("score", True), ["score"]))
+
+    def readiness_scan_skips_truncated_comments_and_reports_stale_workflow(self):
+        class FakeForge:
+            repository = "LesserLasagna/Crust"
+
+            def __init__(self, *, mode="stale"):
+                self.mode = mode
+
+            def fetch_issue_comments(self, n):
+                if n == 1:
+                    raise ValueError("review comment readback exceeds its bound")
+                if self.mode == "passed":
+                    return [_sc(701, BASE_B)]
+                if self.mode == "missing":
+                    return []
+                return [_sc(700, OLD_BASE)]
+
+            def api(self, ep):
+                if ep.startswith("actions/workflows/"):
+                    return {"total_count": 0, "workflow_runs": []}
+                if "/jobs" in ep:
+                    return droid_jobs()
+                return review_run(2, base=BASE_B if self.mode == "passed" else OLD_BASE)
+
+            def read(self, *args):
+                assert args == ("api", f"repos/{self.repository}/compare/{OLD_BASE}...main", "--jq", "{status: .status}")
+                return {"status": "ahead"}
+
+            def file(self, path, ref=None):
+                return "main-wf" if (self.mode == "passed" or ref in (None, "main")) else "old-wf"
+
+        prs = [
+            {"number": 1, "headRefOid": HEAD_A, "baseRefOid": BASE_B},
+            {"number": 2, "headRefOid": HEAD_A, "baseRefOid": OLD_BASE},
+        ]
+        stale = find_readiness_review_evidence(FakeForge(mode="stale"), prs, total_prs=2)
+        self.assertEqual((stale.status, stale.pr_number, stale.run_id), ("stale-workflow", 2, 700))
+        passed = find_readiness_review_evidence(
+            FakeForge(mode="passed"),
+            [{"number": 2, "headRefOid": HEAD_A, "baseRefOid": BASE_B}],
+            total_prs=1,
+        )
+        self.assertEqual((passed.status, passed.pr_number, passed.run_id), ("passed", 2, 701))
+        missing = find_readiness_review_evidence(FakeForge(mode="missing"), prs, total_prs=2)
+        self.assertEqual((missing.status, missing.pr_number, missing.run_id), ("missing", None, None))
+
+    def bounded_revision_findings_enforces_long_item_and_json_byte_limits(self):
+        import json
+        from factorylib.controller import Controller
+        from factorylib.evidence import validate_checkpoint
+
+        def _check(items):
+            cp = {
+                "version": 1, "repository": "o/r", "issue": 42, "slug": "demo",
+                "work_item": "WI-1", "actor": "o", "base": OLD_BASE, "head": HEAD_A,
+                "branch": "feat/issue-42-demo", "stage": "implement",
+                "delivery_pr": None, "metadata_pr": None,
+                "attempts": {"revision": 1, "main_refresh": 0},
+                "evidence": [], "blocker": None, "revision": 0,
+                "revision_findings": {"head": HEAD_A, "items": items},
+            }
+            validate_checkpoint(cp, cp)
+
+        few_long = Controller._bounded_revision_findings([f"s: {'x' * 2048}" for _ in range(3)])
+        _check(few_long)
+        self.assertEqual(len(few_long), 3)
+        self.assertTrue(all(len(item) == 2048 for item in few_long))
+
+        non_ascii = Controller._bounded_revision_findings(["é\u2603\x7f\x85" * 2000 for _ in range(5)])
+        _check(non_ascii)
+        self.assertLessEqual(len(json.dumps(non_ascii, allow_nan=False)), 16000)
+        self.assertTrue(all("\x7f" not in s and "\x85" not in s for s in non_ascii))
+
 
 def load_tests(_loader, _tests, _pattern):
     return unittest.TestSuite(ReviewGateTests(k) for k, v in ReviewGateTests.__dict__.items() if callable(v) and not k.startswith("_"))

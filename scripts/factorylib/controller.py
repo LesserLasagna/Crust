@@ -672,14 +672,37 @@ class Controller:
 
     @staticmethod
     def _bounded_revision_findings(findings):
-        items = [" ".join("".join(c for c in str(f) if ord(c) >= 32).split()) for f in findings]
-        items = [s for s in items if s]
+        def _clean(raw):
+            return " ".join(
+                "".join(
+                    c for c in str(raw)
+                    if ord(c) >= 32 and ord(c) != 127 and not (0x80 <= ord(c) <= 0x9f)
+                ).split()
+            )
+
+        def _cap(items, per):
+            out = []
+            for item in items:
+                if len(item) > per:
+                    item = (item[: per - 3].rstrip() + "..." if per > 3 else item[:per]).strip()
+                if item:
+                    out.append(item)
+            return out
+
+        items = [s for s in (_clean(f) for f in findings) if s]
         if len(items) > 100:
             items = items[:99] + [f"... ({len(items) - 99} more findings omitted)"]
         if not items:
             return []
         per = min(2048, max(32, 16000 // len(items)))
-        return [s[: per - 3].rstrip() + "..." if len(s) > per else s for s in items]
+        bounded = _cap(items, per)
+        while bounded and len(json.dumps(bounded, allow_nan=False)) > 16000:
+            if per > 16:
+                per = max(16, int(per * 0.7))
+                bounded = _cap(items, per)
+            else:
+                bounded.pop()
+        return bounded
 
     def revision_feedback(self, findings, *, handoff=False, source="scorers"):
         review_labels = {"droid-review": "Droid review", "lean-review": "Claude lean-review"}

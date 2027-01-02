@@ -224,7 +224,7 @@ For PRs strictly authored by `dependabot[bot]` (verified Bot identity), `scripts
 - THEN a verified `dependabot[bot]` PR receives at most one `<!-- crust-dependabot-rebase:v1 head=<head> base=<base> -->` `@dependabot rebase` comment per pair (capped at 3), while a non-Dependabot PR receives an idempotent `<!-- crust-in-review-conflict:v1 head=<head> base=<base> -->` notice with no force-push
 
 ### Requirement: Unified PR Head Admissibility and Review Gate
-`scripts/factorylib/review_gate.py` SHALL own PR head admissibility, live review-state re-reads, and merge-time checks across `delivery.py` and `controller.py`, coordinating promotion waits and stale-base refresh callbacks with `delivery.py`. Callers MUST pass a `GateIntent` and receive an `AdmissibilityResult` carrying any admitted stale base, admitting pre-push bot threads across pending reviews while failing closed on maintainer vetoes.
+`scripts/factorylib/review_gate.py` SHALL own PR head admissibility, live review-state re-reads, and merge-time checks across `delivery.py`, `controller.py`, and `readiness.py`, coordinating promotion waits and stale-base refresh callbacks with `delivery.py`. Callers MUST pass a `GateIntent` and receive an `AdmissibilityResult` carrying any admitted stale base, admitting pre-push bot threads across pending reviews while failing closed on maintainer vetoes.
 
 #### Scenario: Post-push pending review with pre-push verified bot threads is admitted
 - GIVEN a checkpoint push under `GateIntent.VERIFY_POST_PUSH` with `pre_push_verified_bot_ids` whose head triggers a queued/in-progress Droid review run or active review marker
@@ -241,8 +241,13 @@ For PRs strictly authored by `dependabot[bot]` (verified Bot identity), `scripts
 - WHEN a maintainer veto (`CHANGES_REQUESTED` or blocking human thread) or unaddressed Claude lean-review finding arrives during Actions lookups
 - THEN the post-lookup live snapshot re-read detects it and fails closed before launching a worker or merging
 
+#### Scenario: Readiness review scan delegates through review_gate
+- GIVEN open reviewable PRs scanned during readiness verification
+- WHEN `find_readiness_review_evidence` runs
+- THEN it uses bounded comment readback (`fetch_issue_comments`), `REVIEW_WORKFLOW_PATH`, and `--jq "{status: .status}"` on `/compare/` to classify `passed`, `stale-workflow`, or `missing`
+
 ### Requirement: Head-Bound Revision Feedback Persistence and Rollback
-Before advancing to `implement` for scorer revision, `controller.py` SHALL persist bounded `revision_findings` (`{"head": <sha>, "items": [...]}`, validated by `evidence.py`: ≤100 items, ≤2,048 chars each, 16,000-char cap, no control chars). Recovery SHALL replay them only on the matching head; a pushed descendant at `implement` clears them and transitions to `score`. On post-`advance` veto, roll back to `score` (`push=False`) first, preserving feedback and surfacing rollback errors.
+Before advancing to `implement` for scorer revision, `controller.py` SHALL persist bounded `revision_findings` (`{"head": <sha>, "items": [...]}`, validated by `evidence.py`: ≤100 items, ≤2,048 chars each, 16,000-byte JSON cap, no control chars). Recovery SHALL replay them only on the matching head; a pushed descendant at `implement` clears them and transitions to `score`. On post-`advance` veto, roll back to `score` (`push=False`) first, preserving feedback and surfacing rollback errors.
 
 #### Scenario: Cancelled revision resumes with bounded scorer feedback
 - GIVEN scorers raise `RevisionNeeded` with up to 100+ maximum-length findings and execution is cancelled after `advance("implement")`

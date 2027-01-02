@@ -12,7 +12,8 @@ import uuid
 from .broker import container_sandbox_args, verify_topology
 from .contract import read_contract
 from .process import BudgetExhausted, Cancelled, run
-from .forge import completed_review, Forge
+from .forge import Forge, REVIEW_WORKFLOW_PATH
+from .review_gate import find_readiness_review_evidence
 from .protection import (NON_BLOCKING_PUSH_RULES, classic_blocks_beyond_push_allowlist,
                          classic_blocks_direct_push, classic_protection_selection,
                          main_classic_rules, required_checks, validated_connection)
@@ -404,7 +405,7 @@ def online(report, contract):
 
     def check_review_evidence():
         remediation = "Verify a real current-head code/security completion, not a skipped green job."
-        workflow = ".github/workflows/droid-review.yml"
+        workflow = REVIEW_WORKFLOW_PATH
         try:
             prs = forge.read(
                 "pr", "list", "--repo", contract["repository"], "--state", "open",
@@ -420,47 +421,15 @@ def online(report, contract):
                 and pr.get("isCrossRepository") is not True
                 and (pr.get("author") or {}).get("login") not in dependabot
             ]
-            stale_workflow = None
-            main_workflow = None
-            for pr in open_reviewable:
-                try:
-                    comments = forge.api(f"issues/{pr['number']}/comments?per_page=100")
-                    if len(comments) >= 100:
-                        continue
-                    try:
-                        run_id = completed_review(forge, comments, pr["headRefOid"], pr["number"],
-                                                  "main", pr["baseRefOid"], require_resolved=False)
-                        report.add(
-                            "review-evidence", "passed",
-                            f"Actual trusted code/security review: https://github.com/{contract['repository']}/actions/runs/{run_id}",
-                        )
-                        return
-                    except ValueError:
-                        if stale_workflow is not None or len(prs) >= 10:
-                            continue
-                        head_sha = pr.get("headRefOid")
-                        base_sha = pr.get("baseRefOid")
-                        if (not isinstance(head_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", head_sha)
-                                or not isinstance(base_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", base_sha)):
-                            continue
-                        if main_workflow is None:
-                            main_workflow = forge.file(workflow)
-                        if forge.file(workflow, ref=head_sha) == main_workflow:
-                            continue
-                        run_id = completed_review(
-                            forge, comments, head_sha, pr["number"],
-                            "main", base_sha, require_resolved=False, workflow_ref=base_sha,
-                        )
-                        comparison = forge.read(
-                            "api", f"repos/{contract['repository']}/compare/{base_sha}...main",
-                            "--jq", "{status: .status}",
-                        )
-                        if isinstance(comparison, dict) and comparison.get("status") == "ahead":
-                            stale_workflow = (pr["number"], run_id)
-                except ValueError:
-                    continue
-            if stale_workflow is not None and len(prs) < 10:
-                pr_number, run_id = stale_workflow
+            evidence = find_readiness_review_evidence(forge, open_reviewable, total_prs=len(prs))
+            if evidence.status == "passed":
+                report.add(
+                    "review-evidence", "passed",
+                    f"Actual trusted code/security review: https://github.com/{contract['repository']}/actions/runs/{evidence.run_id}",
+                )
+                return
+            if evidence.status == "stale-workflow":
+                pr_number, run_id = evidence.pr_number, evidence.run_id
                 report.add(
                     "review-evidence", "not-run",
                     f"Open PR #{pr_number} has a verified base-commit review "
