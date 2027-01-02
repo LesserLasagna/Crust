@@ -224,7 +224,7 @@ For PRs strictly authored by `dependabot[bot]` (verified Bot identity), `scripts
 - THEN a verified `dependabot[bot]` PR receives at most one `<!-- crust-dependabot-rebase:v1 head=<head> base=<base> -->` `@dependabot rebase` comment per pair (capped at 3), while a non-Dependabot PR receives an idempotent `<!-- crust-in-review-conflict:v1 head=<head> base=<base> -->` notice with no force-push
 
 ### Requirement: Unified PR Head Admissibility and Review Gate
-`scripts/factorylib/review_gate.py` SHALL be the sole owner of PR head admissibility, live review-state re-reads, stale-base admission, draft promotion waits, and merge-time review checks across `delivery.py`, `controller.py`, and `readiness.py`. Callers MUST pass an explicit `GateIntent` and receive an explicit `AdmissibilityResult` carrying any admitted stale base, admitting pre-push verified bot threads across post-push pending reviews while failing closed on maintainer vetoes.
+`scripts/factorylib/review_gate.py` SHALL be the sole owner of PR head admissibility, live review-state re-reads, stale-base admission, draft promotion waits, and merge-time review checks across `delivery.py` and `controller.py`. Callers MUST pass an explicit `GateIntent` and receive an explicit `AdmissibilityResult` carrying any admitted stale base, admitting pre-push verified bot threads across post-push pending reviews while failing closed on maintainer vetoes.
 
 #### Scenario: Post-push pending review with pre-push verified bot threads is admitted
 - GIVEN a checkpoint push under `GateIntent.VERIFY_POST_PUSH` with `pre_push_verified_bot_ids` whose head triggers a queued/in-progress Droid review run or active review marker

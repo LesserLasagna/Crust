@@ -315,9 +315,9 @@ class DeliveryReviewLoopTests(unittest.TestCase):
             delivery_v.open_review_revision(pr_view())
         self.assertEqual(ctrl_v.workers, [])
 
-        # Comment drift between authenticated snapshot and confirm read defers revision (Droid 2879af4 #3 / 8d56141 #2)
+        # Review-evidence drift between authenticated snapshot and confirm read defers revision (Droid 2879af4 #3 / 8d56141 #2 / #5)
         drift_calls = {"comments": 0}
-        extra_note = {"author_association": "OWNER", "body": "Note", "user": {"login": "LesserLasagna"}, "html_url": "https://example.test/n"}
+        extra_note = {"author_association": "OWNER", "body": f"<!-- crust-lean-review:v1 head={HEAD_A} base={BASE_B} status=findings -->\n- Extra\nVerdict: FINDINGS", "user": {"login": "LesserLasagna"}, "html_url": "https://example.test/n"}
 
         def comments_drift(_p):
             drift_calls["comments"] += 1

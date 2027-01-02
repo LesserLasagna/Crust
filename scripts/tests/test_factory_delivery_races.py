@@ -73,11 +73,7 @@ class DeliveryRaceTests(unittest.TestCase):
         self.assertGreaterEqual(seen["n"], 2)
 
         _, dp = make_delivery(forge_p, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
-        res = dp.review_gate().check_admissibility(
-            GateIntent.VERIFY_POST_PUSH,
-            expected_head=HEAD_A,
-            pre_push_verified_bot_ids=frozenset({"f-1"}),
-        )
+        res = dp.review_gate().check_admissibility(GateIntent.VERIFY_POST_PUSH, expected_head=HEAD_A, pre_push_verified_bot_ids=frozenset({"f-1"}))
         self.assertEqual(res.verified_bot_ids, frozenset({"f-1"}))
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
             dp.review_gate().check_admissibility(GateIntent.VERIFY_EXACT_HEAD, expected_head=HEAD_A)
@@ -135,11 +131,7 @@ class DeliveryRaceTests(unittest.TestCase):
                 _, delivery = make_delivery(forge, threads_fn=read_t)
                 with self.assertRaisesRegex(ValueError, expected):
                     intent = GateIntent.VERIFY_POST_PUSH if mode.startswith("prepush") else GateIntent.VERIFY_EXACT_HEAD
-                    delivery.review_gate().check_admissibility(
-                        intent,
-                        expected_head=HEAD_A,
-                        pre_push_verified_bot_ids=frozenset({"f-1"}) if mode.startswith("prepush") else None,
-                    )
+                    delivery.review_gate().check_admissibility(intent, expected_head=HEAD_A, pre_push_verified_bot_ids=frozenset({"f-1"}) if mode.startswith("prepush") else None)
 
     def classifies_active_droid_review_marker_as_pending_and_admits_postpush_verified_threads(self):
         comment = active_comment(790)
@@ -153,11 +145,7 @@ class DeliveryRaceTests(unittest.TestCase):
                     completed_review_details(forge_f, [comment], HEAD_A, 42, "main", BASE_B, require_resolved=False)
                 self.assertNotIsInstance(ctx.exception, (ReviewEvidenceMissing, ReviewEvidencePending))
         _, delivery = make_delivery(forge_q, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
-        res = delivery.review_gate().check_admissibility(
-            GateIntent.VERIFY_POST_PUSH,
-            expected_head=HEAD_A,
-            pre_push_verified_bot_ids=frozenset({"f-1"}),
-        )
+        res = delivery.review_gate().check_admissibility(GateIntent.VERIFY_POST_PUSH, expected_head=HEAD_A, pre_push_verified_bot_ids=frozenset({"f-1"}))
         self.assertEqual(res.verified_bot_ids, frozenset({"f-1"}))
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
             delivery.review_gate().check_admissibility(GateIntent.VERIFY_EXACT_HEAD, expected_head=HEAD_A)
@@ -234,11 +222,7 @@ class DeliveryRaceTests(unittest.TestCase):
         forge = StubForge(comments_fn=comments_fn, runs={820: review_run(42)})
         _, delivery = make_delivery(forge, threads_fn=lambda _n: _threads([{"finding_id": "f-1"}]))
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
-            delivery.review_gate().check_admissibility(
-                GateIntent.VERIFY_POST_PUSH,
-                expected_head=HEAD_A,
-                pre_push_verified_bot_ids=frozenset({"f-1"}),
-            )
+            delivery.review_gate().check_admissibility(GateIntent.VERIFY_POST_PUSH, expected_head=HEAD_A, pre_push_verified_bot_ids=frozenset({"f-1"}))
         self.assertEqual(reads["c"], 3)
 
     def recovers_promoted_draft_after_main_movement_in_scorer_and_partial_handoff(self):
@@ -301,11 +285,7 @@ class DeliveryRaceTests(unittest.TestCase):
         forge = StubForge(comments_fn=lambda _p: [], runs={})
         _, delivery = make_delivery(forge, threads_fn=read_t)
         with self.assertRaisesRegex(ValueError, "review threads are unresolved"):
-            delivery.review_gate().check_admissibility(
-                GateIntent.VERIFY_POST_PUSH,
-                expected_head=HEAD_A,
-                pre_push_verified_bot_ids=frozenset({"f-1"}),
-            )
+            delivery.review_gate().check_admissibility(GateIntent.VERIFY_POST_PUSH, expected_head=HEAD_A, pre_push_verified_bot_ids=frozenset({"f-1"}))
 
         run_calls = {"n": 0}
         forge_e = StubForge(comments_fn=lambda _p: [_open(850, base=OLD_BASE)], runs={850: review_run(42, base=OLD_BASE)})

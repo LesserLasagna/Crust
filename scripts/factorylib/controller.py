@@ -292,7 +292,15 @@ class Controller:
             self.state["reason"] = self.recovered.get("reason")
             self.state["transition"] = self.recovered.get("transition")
             self.state["verified"] = dict(self.recovered.get("verified") or {})
-            self.state["revision_findings"] = self.recovered.get("revision_findings")
+            rf = self.recovered.get("revision_findings")
+            if isinstance(rf, dict) and rf.get("head") == head:
+                self.state["revision_findings"] = rf
+            else:
+                self.state["revision_findings"] = None
+                if (stage == "implement" and recorded != head and isinstance(rf, dict)
+                        and rf.get("head") == recorded
+                        and (not self.state.get("transition") or self.state["transition"].get("head") != head)):
+                    self.state["transition"] = {"from": "implement", "to": "score", "head": head, "reason": "Controller reverified pushed revision head"}
         if self.partial_stage and self.partial_stage != "done":
             if stage in ("score", "handoff"):
                 self.quality().gate()
@@ -566,12 +574,9 @@ class Controller:
             self.intake()
             from .delivery import Delivery
             from .review_gate import GateIntent
-            Delivery(self, issue).review_gate().check_admissibility(
-                GateIntent.PREPARE_WORKER,
-                expected_head=self.state["head"],
-                refresh_kind="active_change",
-            )
-            pending_findings = self.state.get("revision_findings")
+            Delivery(self, issue).review_gate().check_admissibility(GateIntent.PREPARE_WORKER, expected_head=self.state["head"], refresh_kind="active_change")
+            rf = self.state.get("revision_findings")
+            pending_findings = rf["items"] if isinstance(rf, dict) and rf.get("head") == self.state["head"] else None
             feedback = self.revision_feedback(pending_findings) if pending_findings else None
             self.adopt(self.worker(issue, "implement", feedback=feedback))
             self.commit(f"feat(factory): implement issue-{self.issue_number}")
@@ -596,11 +601,7 @@ class Controller:
                         initial_prs[0]["number"]
                         if initial_prs and initial_prs[0].get("state") == "OPEN" else None
                     )
-                    verified_bot_ids = delivery.review_gate().check_admissibility(
-                        GateIntent.PREPARE_WORKER,
-                        existing=initial_prs,
-                        refresh_kind="active_change",
-                    ).verified_bot_ids
+                    verified_bot_ids = delivery.review_gate().check_admissibility(GateIntent.PREPARE_WORKER, existing=initial_prs, refresh_kind="active_change").verified_bot_ids
                     if self.state["head"] != evaluated_head:
                         continue
                     pushed = self.head_needs_push()
@@ -614,41 +615,27 @@ class Controller:
                         if pushed:
                             self.push_checkpoint()
                         self.publish()
-                        delivery.review_gate().check_admissibility(
-                            post_intent,
-                            expected_head=self.state["head"],
-                            pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
-                            expected_pr_number=original_pr_number,
-                        )
+                        delivery.review_gate().check_admissibility(post_intent, expected_head=self.state["head"], pre_push_verified_bot_ids=verified_bot_ids if pushed else None, expected_pr_number=original_pr_number)
                     except (Cancelled, BudgetExhausted):
                         raise
                     except Exception:
                         self._restore_revision_attempt(previous_attempts, previous_reason)
                         raise
-                    self.state["revision_findings"] = list(revision.findings)
+                    self.state["revision_findings"] = {"head": self.state["head"], "items": self._bounded_revision_findings(revision.findings)}
                     self.advance("implement", "Independent scorers require a bounded revision")
                     try:
-                        delivery.review_gate().check_admissibility(
-                            post_intent,
-                            expected_head=self.state["head"],
-                            pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
-                            expected_pr_number=original_pr_number,
-                        )
+                        delivery.review_gate().check_admissibility(post_intent, expected_head=self.state["head"], pre_push_verified_bot_ids=verified_bot_ids if pushed else None, expected_pr_number=original_pr_number)
                     except (Cancelled, BudgetExhausted):
                         raise
-                    except Exception:
-                        self.state["revision_findings"] = None
-                        self._restore_revision_attempt(previous_attempts, previous_reason)
+                    except Exception as veto:
                         try:
-                            self.advance(
-                                "score",
-                                previous_reason or "Review objection arrived before revision worker launch",
-                                push=False,
-                            )
+                            self.advance("score", previous_reason or "Review objection arrived before revision worker launch", push=False)
+                            self.state["revision_findings"] = None
+                            self._restore_revision_attempt(previous_attempts, previous_reason)
                         except (Cancelled, BudgetExhausted):
                             raise
-                        except Exception:
-                            pass
+                        except Exception as rollback_err:
+                            raise ValueError(f"{veto}; failed to restore stage to score ({rollback_err}); verify remote issue stage and checkpoint") from veto
                         raise
                     feedback = self.revision_feedback(revision.findings)
                     self.adopt(self.worker(issue, "implement", feedback=feedback))
@@ -682,6 +669,17 @@ class Controller:
         self.state["reason"] = previous_reason
         self.save()
         self.publish(checkpoint_stage=checkpoint_stage)
+
+    @staticmethod
+    def _bounded_revision_findings(findings):
+        items = [" ".join("".join(c for c in str(f) if ord(c) >= 32).split()) for f in findings]
+        items = [s for s in items if s]
+        if len(items) > 100:
+            items = items[:99] + [f"... ({len(items) - 99} more findings omitted)"]
+        if not items:
+            return []
+        per = min(2048, max(32, 16000 // len(items)))
+        return [s[: per - 3].rstrip() + "..." if len(s) > per else s for s in items]
 
     def revision_feedback(self, findings, *, handoff=False, source="scorers"):
         review_labels = {"droid-review": "Droid review", "lean-review": "Claude lean-review"}

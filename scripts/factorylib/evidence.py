@@ -98,8 +98,11 @@ def validate_checkpoint(value, expected):
                                          "metadata_pr", "attempts", "evidence", "blocker", "revision"})
     if value.get("reason") is not None:
         text(value["reason"], "reason", 2048)
-    if value.get("revision_findings") is not None:
-        strings(value["revision_findings"], "revision_findings")
+    rf = value.get("revision_findings")
+    if rf is not None:
+        fields(rf, {"head", "items"})
+        sha(rf["head"])
+        strings(rf["items"], "revision_findings")
     transition = value.get("transition")
     if transition is not None:
         fields(transition, {"from", "to", "head", "reason"})

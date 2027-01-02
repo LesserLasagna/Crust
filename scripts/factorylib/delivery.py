@@ -14,7 +14,8 @@ from .contract import STAGES
 from .forge import (Forge, TRUSTED_REVIEW_BOT_LOGINS, TRUSTED_REVIEW_BOT_REST_LOGINS,
                     fetch_head_check_runs, select_latest_check_run)
 from .review_gate import (GateIntent, Pending, ReviewGate,
-                          ReviewRevisionNeeded, StaleBaseDuringReviewWait)
+                          ReviewRevisionNeeded, StaleBaseDuringReviewWait,
+                          UNRESOLVED_MSG, WAIT_PENDING_MSG)
 from .quality import RevisionNeeded, SECRETS, remove_owned_containers
 from .protection import (approval_requirements, classic_protection_selection,
                          main_classic_rules, required_checks, validated_connection)
@@ -412,10 +413,7 @@ class Delivery:
     def _bounded_remote_main(self, deadline):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise ValueError(
-                "external wait budget exhausted: trusted current-head code/security review "
-                "is pending after promoting draft PR; resume this PR"
-            )
+            raise ValueError(WAIT_PENDING_MSG)
         return self.remote_main(timeout=min(30, remaining))
 
     def review_gate(self) -> ReviewGate:
@@ -999,7 +997,7 @@ class Delivery:
                 )
             except ReviewRevisionNeeded as revision:
                 if kind != "implementation":
-                    raise ValueError("trusted current-head code/security review has unresolved findings") from None
+                    raise ValueError(UNRESOLVED_MSG) from None
                 revised = self.apply_review_revision(
                     source=revision.source, expected_pr_number=pr["number"], deadline=revision.deadline,
                 )

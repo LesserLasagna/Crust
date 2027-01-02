@@ -11,9 +11,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from factorylib.review_gate import GateIntent, find_readiness_review_evidence  # noqa: E402
+from factorylib.review_gate import GateIntent  # noqa: E402
 from factory_delivery_helpers import (  # noqa: E402
-    BASE_B, HEAD_A, StubForge, active_comment, droid_jobs, make_delivery, review_run, summary_comment,
+    BASE_B, HEAD_A, StubForge, active_comment, make_delivery, review_run, summary_comment,
 )
 
 OLD_BASE = "c" * 40
@@ -129,6 +129,11 @@ class ReviewGateTests(unittest.TestCase):
         with self._err(LEAN_MSG): g_chk(d, GateIntent.PREPARE_WORKER, expected_head=HEAD_A, refresh_kind="active_change")
         _, d2 = _mk(_seq([[_summary(904)], [_summary(904, "dismissed")]])[0], 904, _r42())
         with self._err(DRIFT_MSG): g_chk(d2, GateIntent.PREPARE_WORKER, expected_head=HEAD_A, refresh_kind="active_change")
+        _, da = _mk(_seq([[_summary(904)], [_summary(904, "dismissed")]])[0], 904, _r42())
+        with self._err(DRIFT_MSG): g_chk(da, GateIntent.ADOPT_EXISTING_PR)
+        m = {"id": 88, "user": {"login": "LesserLasagna"}, "author_association": "OWNER", "body": "note"}
+        _, dm = _mk(_seq([[_summary(904), m], [_summary(904), {**m, "body": "edited"}]])[0], 904, _r42())
+        self.assertEqual(g_chk(dm, GateIntent.PREPARE_WORKER, expected_head=HEAD_A, refresh_kind="active_change").verified_bot_ids, F1)
 
     def blocks_late_lean_finding_after_second_pending_lookup_and_exact_head(self):
         p, lean = active_comment(905), _lean()
@@ -137,7 +142,7 @@ class ReviewGateTests(unittest.TestCase):
         s = _sc(906)
         _, dex = _mk(_seq([[s], [s, lean]])[0], 906, _r42(), _t_ok)
         with self._err(LEAN_MSG): g_chk(dex, GateIntent.VERIFY_EXACT_HEAD, expected_head=HEAD_A)
-        _, drev = _mk(_seq([[s], [s, lean]])[0], 906, _r42(), _t_ok)
+        _, drev = _mk(lambda _p: [s, lean], 906, _r42(), _t_ok)
         self.assertEqual(g_chk(drev, GateIntent.VERIFY_REVIEW_REVISION, expected_head=HEAD_A).verified_bot_ids, frozenset())
 
     def blocks_stale_base_thread_appearing_after_lean_check_on_prepare_worker(self):
@@ -181,10 +186,16 @@ class ReviewGateTests(unittest.TestCase):
 
     def post_advance_veto_restores_attempt_and_score_stage(self):
         from factorylib.controller import Controller
+        from factorylib.evidence import validate_checkpoint
         from factorylib.process import Cancelled
         from factorylib.quality import RevisionNeeded
+        import tempfile
+        items = Controller._bounded_revision_findings([f"s: {'x' * 2048}" for _ in range(105)])
+        self.assertTrue(len(items) == 100 and all(len(x) <= 2048 for x in items))
+        base_cp = {"version": 1, "repository": "o/r", "issue": 42, "slug": "demo", "work_item": "WI-1", "actor": "o", "base": OLD_BASE, "head": HEAD_A, "branch": "feat/issue-42-demo", "stage": "implement", "delivery_pr": None, "metadata_pr": None, "attempts": {"revision": 1, "main_refresh": 0}, "evidence": [], "blocker": None, "revision": 0, "revision_findings": {"head": HEAD_A, "items": items}}
+        validate_checkpoint(base_cp, base_cp)
         c, calls, ran = Controller.__new__(Controller), [], []
-        c.issue_number, c.tree, c.owner, c.budget = 42, ROOT, "o", mock.Mock()
+        c.issue_number, c.tree, c.owner, c.budget, c.repository, c.git_binary = 42, ROOT, "o", mock.Mock(), "o/r", "git"
         c.state = {"stage": "score", "head": HEAD_A, "branch": "feat/issue-42-demo", "attempts": {"revision": 0}, "reason": "scored", "revision_findings": None}
         c.authorize, c.prepare, c.resume_transition = (lambda: "o"), (lambda _a: {"number": 42}), (lambda s: (s, True))
         c.head_needs_push, c.publish, c.worker = (lambda: False), (lambda **_k: None), (lambda *_a, **_k: ran.append(_k.get("feedback")))
@@ -194,48 +205,43 @@ class ReviewGateTests(unittest.TestCase):
         c.quality = lambda: mock.Mock(score=mock.Mock(side_effect=RevisionNeeded("score failed", ["fix"])))
         g = mock.Mock(check_admissibility=mock.Mock(side_effect=[mock.Mock(verified_bot_ids=F1), mock.Mock(verified_bot_ids=F1), ValueError("veto")]))
         fd = mock.Mock(prs=lambda _b: [{"number": 42, "state": "OPEN"}], review_gate=lambda: g)
+        rf_fix = {"head": HEAD_A, "items": ["fix"]}
         with mock.patch("factorylib.controller.offline"), mock.patch("factorylib.controller.Report") as rep, mock.patch("factorylib.delivery.Delivery", return_value=fd):
             rep.return_value.result.return_value = {"ready": True}
             with self._err("veto"): c.run()
-            self.assertEqual((ran, calls, c.state["revision_findings"]), ([], [("adv", "implement", True), ("restore", 0, "scored"), ("adv", "score", False)], None))
+            self.assertEqual((ran, calls, c.state["revision_findings"]), ([], [("adv", "implement", True), ("adv", "score", False), ("restore", 0, "scored")], None))
+            calls.clear(); c.state["attempts"]["revision"] = 0
+            def rb_fail(st, rs, push=True):
+                if st == "score": raise RuntimeError("label fail")
+                calls.append(("adv", st, push))
+            c.advance = rb_fail
+            g.check_admissibility.side_effect = [mock.Mock(verified_bot_ids=F1), mock.Mock(verified_bot_ids=F1), ValueError("veto")]
+            with self._err("veto.*failed to restore stage to score.*label fail"): c.run()
+            self.assertEqual(c.state["revision_findings"], rf_fix)
+            c.advance = lambda st, rs, push=True: calls.append(("adv", st, push))
             calls.clear(); c.state["attempts"]["revision"] = 0
             g.check_admissibility.side_effect = [mock.Mock(verified_bot_ids=F1), mock.Mock(verified_bot_ids=F1), Cancelled("stop")]
             with self.assertRaises(Cancelled): c.run()
-            self.assertEqual((calls, c.state["revision_findings"]), ([("adv", "implement", True)], ["fix"]))
+            self.assertEqual((calls, c.state["revision_findings"]), ([("adv", "implement", True)], rf_fix))
             c.state["stage"], c.intake, c.adopt, c.commit = "implement", (lambda: None), (lambda _w: None), (lambda _m: None)
             c.resume_transition, c.quality, g.check_admissibility.side_effect = (lambda _s: ("implement", True)), (lambda: mock.Mock(score=mock.Mock(return_value=None))), None
             c.run()
         self.assertIn("fix", ran[0])
-
-    def readiness_scan_skips_truncated_comments_and_reports_stale_workflow(self):
-        class FakeForge:
-            repository = "LesserLasagna/Crust"
-            def fetch_issue_comments(self, n):
-                if n == 1: raise ValueError("review comment readback exceeds its bound")
-                return [_sc(700, OLD_BASE)]
-            def api(self, ep):
-                return {"total_count": 0, "workflow_runs": []} if ep.startswith("actions/workflows/") else (droid_jobs() if "/jobs" in ep else review_run(2, base=OLD_BASE))
-            def read(self, *args):
-                assert args == ("api", f"repos/{self.repository}/compare/{OLD_BASE}...main", "--jq", "{status: .status}")
-                return {"status": "ahead"}
-            def file(self, path, ref=None):
-                return "main-wf" if ref in (None, "main") else "old-wf"
-        res = find_readiness_review_evidence(FakeForge(), [{"number": 1, "headRefOid": HEAD_A, "baseRefOid": BASE_B}, {"number": 2, "headRefOid": HEAD_A, "baseRefOid": OLD_BASE}], total_prs=2)
-        self.assertEqual((res.status, res.pr_number, res.run_id), ("stale-workflow", 2, 700))
-
+        with tempfile.TemporaryDirectory() as td:
+            rc = Controller.__new__(Controller)
+            rc.issue_number, rc.tree, rc.repository, rc.git_binary, rc.partial_stage = 42, ROOT, "o/r", "git", None
+            rc.recovered = {**base_cp, "head": OLD_BASE, "revision_findings": {"head": OLD_BASE, "items": ["old"]}}
+            rc.stage, rc.recover_identity, rc.call, rc.clean_env = (lambda: ({"state": "OPEN"}, "implement")), (lambda _s: ("demo", "WI-1")), (lambda *_a, **_k: None), (lambda: {})
+            rc.verify_identity = rc.configure_credentials = rc.save = rc.push_checkpoint = rc.publish = (lambda: None)
+            rc.pipeline, rc.quality = (lambda *_a: None), (lambda: mock.Mock(gate=lambda: None))
+            rc.git = lambda *a: f"{HEAD_A}\trefs/heads/b" if a[:2] == ("ls-remote", "--heads") else (HEAD_A if a == ("rev-parse", "HEAD") else OLD_BASE)
+            adv = []; rc.advance = lambda st, rs, push=True: adv.append(st)
+            with mock.patch("factorylib.controller.tempfile.mkdtemp", return_value=td):
+                Path(td, "checkout/.git/info").mkdir(parents=True)
+                rc.prepare("o")
+            self.assertIsNone(rc.state["revision_findings"])
+            self.assertEqual((rc.state["transition"]["from"], rc.state["transition"]["to"], rc.state["transition"]["head"]), ("implement", "score", HEAD_A))
+            self.assertEqual((Controller.resume_transition(rc, "implement"), adv), (("score", True), ["score"]))
 
 def load_tests(_loader, _tests, _pattern):
-    return unittest.TestSuite(ReviewGateTests(name) for name in (
-        "admits_missing_to_pending_transition_after_own_push_while_blocking_new_bot_threads",
-        "validates_intent_and_argument_combinations",
-        "verify_merge_ready_blocks_lean_findings_bot_threads_and_changes_requested",
-        "blocks_post_push_pending_admission_when_lean_review_finding_arrives",
-        "rejects_post_push_fallback_when_droid_completes_with_dismissed_finding",
-        "blocks_completed_prepare_worker_when_late_lean_review_arrives",
-        "blocks_late_lean_finding_after_second_pending_lookup_and_exact_head",
-        "blocks_stale_base_thread_appearing_after_lean_check_on_prepare_worker",
-        "blocks_late_lean_finding_in_await_review_evidence_and_droid_revision",
-        "rejects_post_push_pending_when_final_comments_change_to_completed_summary",
-        "post_advance_veto_restores_attempt_and_score_stage",
-        "readiness_scan_skips_truncated_comments_and_reports_stale_workflow",
-    ))
+    return unittest.TestSuite(ReviewGateTests(k) for k, v in ReviewGateTests.__dict__.items() if callable(v) and not k.startswith("_"))
