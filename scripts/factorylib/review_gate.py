@@ -101,6 +101,15 @@ class ReadinessEvidenceResult:
     run_id: int | None = None
 
 
+def _review_comment_signature(comments):
+    """Project stable review-relevant comment fields so public reactions cannot cause drift."""
+    return tuple(
+        (c.get("id"), (c.get("user") or {}).get("login"), (c.get("user") or {}).get("type"),
+         c.get("author_association"), c.get("body"))
+        for c in comments
+    )
+
+
 def merge_review_findings(lean_findings, droid_findings):
     """Balance lean-review and Droid findings jointly (cap 16) so neither crowds out the other."""
     max_total = 16
@@ -179,9 +188,7 @@ def find_readiness_review_evidence(forge, open_reviewable, *, total_prs):
         except ValueError:
             continue
     if stale_workflow is not None and total_prs < 10:
-        return ReadinessEvidenceResult(
-            "stale-workflow", pr_number=stale_workflow[0], run_id=stale_workflow[1]
-        )
+        return ReadinessEvidenceResult("stale-workflow", pr_number=stale_workflow[0], run_id=stale_workflow[1])
     return ReadinessEvidenceResult("missing")
 
 
@@ -311,6 +318,8 @@ class ReviewGate:
                 comments_final = d.c.forge.fetch_issue_comments(pr_number)
                 if unaddressed_lean_review(comments_final, expected_head, expected_base):
                     raise ValueError(LEAN_UNADDRESSED_MSG)
+                if _review_comment_signature(comments_final) != _review_comment_signature(comments):
+                    raise ValueError("PR comments changed during final review admission; retry")
                 if time.monotonic() > deadline:
                     raise ValueError(
                         "external wait budget exhausted: trusted current-head code/security review "
@@ -332,30 +341,20 @@ class ReviewGate:
                     refreshed.bot_thread_ids, review_state, is_resolved
                 )
 
-    def _snapshot_after_lean_check(
-        self, intent, snap, *, expected_comments=None
-    ) -> PrLiveSnapshot:
+    def _snapshot_after_lean_check(self, intent, snap, *, expected_comments=None) -> PrLiveSnapshot:
         """Re-read bounded comments for late lean findings before the trailing live snapshot."""
         if _blocks_unaddressed_lean(intent):
             comments_after = self.delivery.c.forge.fetch_issue_comments(snap.pr_number)
             if unaddressed_lean_review(comments_after, snap.head_oid, snap.base_oid):
                 raise ValueError(LEAN_UNADDRESSED_MSG)
-            if expected_comments is not None and comments_after != expected_comments:
+            if expected_comments is not None and _review_comment_signature(comments_after) != _review_comment_signature(expected_comments):
                 raise ValueError("PR comments changed during final review admission; retry")
-        return self.snapshot_pr_state(
-            snap.pr_number,
-            expected_head=snap.head_oid,
-            expected_base=snap.base_oid,
-            expected_draft=snap.is_draft,
-        )
+        return self.snapshot_pr_state(snap.pr_number, expected_head=snap.head_oid, expected_base=snap.base_oid, expected_draft=snap.is_draft)
 
     def _finalize_completed(self, intent, snap, review_state, is_resolved) -> AdmissibilityResult:
         """Shared completed-review finalizer: lean check -> live snapshot -> thread verification."""
         refreshed = self._snapshot_after_lean_check(intent, snap)
-        verified = verify_bot_thread_eligibility(
-            refreshed.bot_thread_ids, review_state, is_resolved
-        )
-        return AdmissibilityResult(verified)
+        return AdmissibilityResult(verify_bot_thread_eligibility(refreshed.bot_thread_ids, review_state, is_resolved))
 
     def _admit_pre_push_pending(self, intent, snap, pre_push_verified_bot_ids) -> AdmissibilityResult:
         comments_classified = None
@@ -363,31 +362,18 @@ class ReviewGate:
             comments_after = self.delivery.c.forge.fetch_issue_comments(snap.pr_number)
             try:
                 _, review_state_after, is_resolved_after = completed_review_details(
-                    self.delivery.c.forge,
-                    comments_after,
-                    snap.head_oid,
-                    snap.pr_number,
-                    "main",
-                    snap.base_oid,
-                    require_resolved=False,
+                    self.delivery.c.forge, comments_after, snap.head_oid, snap.pr_number, "main", snap.base_oid, require_resolved=False,
                 )
             except (Cancelled, BudgetExhausted):
                 raise
             except (ReviewEvidenceMissing, ReviewEvidencePending):
                 comments_classified = comments_after
             else:
-                return self._finalize_completed(
-                    intent, snap, review_state_after, is_resolved_after
-                )
-        refreshed = self._snapshot_after_lean_check(
-            intent, snap, expected_comments=comments_classified
-        )
+                return self._finalize_completed(intent, snap, review_state_after, is_resolved_after)
+        refreshed = self._snapshot_after_lean_check(intent, snap, expected_comments=comments_classified)
         if not refreshed.bot_thread_ids:
             return AdmissibilityResult(frozenset())
-        if (
-            pre_push_verified_bot_ids is not None
-            and refreshed.bot_thread_ids <= pre_push_verified_bot_ids
-        ):
+        if pre_push_verified_bot_ids is not None and refreshed.bot_thread_ids <= pre_push_verified_bot_ids:
             return AdmissibilityResult(refreshed.bot_thread_ids)
         raise ValueError(THREADS_BLOCKING_MSG)
 
@@ -645,7 +631,7 @@ class ReviewGate:
                 )
                 if not unaddressed_lean_review(comments_confirm, head, base_oid):
                     return None
-                if comments_confirm != comments_after:
+                if _review_comment_signature(comments_confirm) != _review_comment_signature(comments_after):
                     raise ValueError("PR comments changed during final review admission; retry")
                 fresh_findings = extract_lean_review_findings(comments_confirm, head, base_oid)
                 if fresh_state is None:
@@ -676,6 +662,8 @@ class ReviewGate:
             comments_confirm = c.forge.fetch_issue_comments(pr["number"])
             if unaddressed_lean_review(comments_confirm, head, base_oid):
                 raise ValueError(LEAN_UNADDRESSED_MSG)
+            if _review_comment_signature(comments_confirm) != _review_comment_signature(comments_after):
+                raise ValueError("PR comments changed during final review admission; retry")
             final = self.snapshot_pr_state(
                 pr["number"], expected_head=head, expected_base=base_oid, expected_draft=False
             )

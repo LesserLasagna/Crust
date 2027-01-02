@@ -451,8 +451,9 @@ class Controller:
         self.state["evidence"] = []
         self.save()
 
-    def advance(self, stage, reason):
-        self.push_checkpoint()
+    def advance(self, stage, reason, *, push=True):
+        if push:
+            self.push_checkpoint()
         # Published before the label write, so an interrupted transition resumes from the
         # pushed, re-verifiable result instead of relaunching its worker.
         self.state["transition"] = {"from": self.state["stage"], "to": stage,
@@ -621,12 +622,23 @@ class Controller:
                         self._restore_revision_attempt(previous_attempts, previous_reason)
                         raise
                     self.advance("implement", "Independent scorers require a bounded revision")
-                    delivery.review_gate().check_admissibility(
-                        post_intent,
-                        expected_head=self.state["head"],
-                        pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
-                        expected_pr_number=original_pr_number,
-                    )
+                    try:
+                        delivery.review_gate().check_admissibility(
+                            post_intent,
+                            expected_head=self.state["head"],
+                            pre_push_verified_bot_ids=verified_bot_ids if pushed else None,
+                            expected_pr_number=original_pr_number,
+                        )
+                    except (Cancelled, BudgetExhausted):
+                        raise
+                    except Exception:
+                        self._restore_revision_attempt(previous_attempts, previous_reason)
+                        self.advance(
+                            "score",
+                            previous_reason or "Review objection arrived before revision worker launch",
+                            push=False,
+                        )
+                        raise
                     feedback = self.revision_feedback(revision.findings)
                     self.adopt(self.worker(issue, "implement", feedback=feedback))
                     self.commit(f"fix(factory): revise issue-{self.issue_number}")
