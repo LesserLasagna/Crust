@@ -6,8 +6,8 @@
 use crate::canvas::ResizeMode;
 use crate::io::MAX_PNG_DIMENSION;
 use crate::ops::{
-    ColorSlot, FillMode, MAX_BRUSH_SIZE, MAX_HISTORY_STEPS, MAX_STROKE_POINTS, MAX_ZOOM,
-    MIN_BRUSH_SIZE, MIN_HISTORY_STEPS, MIN_ZOOM, ShapeKind, StrokeTool, TransformTarget, ZoomStep,
+    ColorSlot, FillMode, MAX_BRUSH_SIZE, MAX_HISTORY_STEPS, MAX_ZOOM, MIN_BRUSH_SIZE,
+    MIN_HISTORY_STEPS, MIN_ZOOM, ShapeKind, StrokeTool, TransformTarget, ZoomStep,
 };
 use crate::text::{MAX_OUTLINE_WIDTH, MAX_TEXT_CHARS, MAX_TEXT_SCALE, MIN_TEXT_SCALE, TextAlign};
 use crate::tools::BrushTip;
@@ -191,28 +191,12 @@ pub enum FieldType {
     Boolean,
     /// Integer `{ x, y }` coordinate object.
     Point,
-    /// Non-empty ordered list of `{ x, y }` coordinates.
-    PointArray {
-        /// Minimum item count.
-        min_items: usize,
-        /// Maximum item count.
-        max_items: usize,
-    },
+    /// Signed 32-bit coordinate or offset integer (`format: int32`).
+    Int32,
+    /// Non-empty ordered stroke polyline (`1..=MAX_STROKE_POINTS` `{ x, y }` points).
+    StrokePoints,
     /// String constrained to a [`WireEnum`]'s canonical values.
     Enum(WireEnum),
-}
-
-/// How an MCP/catalogue field maps to `crust-cli` command-line flags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CliArgKind {
-    /// Scalar value flag (`--flag <val>`).
-    FlagValue(&'static str),
-    /// Presence boolean flag (`--flag` emitted only when `true`).
-    FlagBool(&'static str),
-    /// Coordinate value flag (`--flag x,y`).
-    FlagPoint(&'static str),
-    /// JSON-encoded point array flag (`--flag '[...]'`).
-    FlagPointsJson(&'static str),
 }
 
 /// Descriptor for a single operation field across API, MCP, and CLI.
@@ -230,8 +214,8 @@ pub struct FieldSpec {
     pub api_required: bool,
     /// Whether this field is required in the MCP tool input schema.
     pub mcp_required: bool,
-    /// How `crust-mcp` forwards this field to `crust-cli`.
-    pub cli_arg: CliArgKind,
+    /// `crust-cli` flag spelling used to forward this field (encoding follows `kind`).
+    pub cli_flag: &'static str,
 }
 
 /// Canonical specification for a single operation in the shared catalogue.
@@ -245,7 +229,7 @@ pub struct OperationSpec {
     pub path: &'static str,
     /// Whether `requestBody.required` is `true` in `OpenAPI`.
     pub request_required: bool,
-    /// `crust-cli` subcommand argv prefix (empty for non-CLI server-only routes).
+    /// `crust-cli` subcommand argv prefix.
     pub cli_command: &'static [&'static str],
     /// MCP tool name (`None` for `/openapi.yaml`).
     pub mcp_name: Option<&'static str>,
@@ -265,7 +249,7 @@ const fn field(
     name: &'static str,
     description: &'static str,
     kind: FieldType,
-    cli_arg: CliArgKind,
+    cli_flag: &'static str,
     flags: (bool, bool, bool),
 ) -> FieldSpec {
     FieldSpec {
@@ -275,7 +259,7 @@ const fn field(
         in_api: flags.0,
         api_required: flags.1,
         mcp_required: flags.2,
-        cli_arg,
+        cli_flag,
     }
 }
 
@@ -283,36 +267,36 @@ const fn req(
     name: &'static str,
     desc: &'static str,
     kind: FieldType,
-    cli_arg: CliArgKind,
+    cli_flag: &'static str,
 ) -> FieldSpec {
-    field(name, desc, kind, cli_arg, (true, true, true))
+    field(name, desc, kind, cli_flag, (true, true, true))
 }
 
 const fn opt(
     name: &'static str,
     desc: &'static str,
     kind: FieldType,
-    cli_arg: CliArgKind,
+    cli_flag: &'static str,
 ) -> FieldSpec {
-    field(name, desc, kind, cli_arg, (true, false, false))
+    field(name, desc, kind, cli_flag, (true, false, false))
 }
 
 const fn api_req(
     name: &'static str,
     desc: &'static str,
     kind: FieldType,
-    cli_arg: CliArgKind,
+    cli_flag: &'static str,
 ) -> FieldSpec {
-    field(name, desc, kind, cli_arg, (true, true, false))
+    field(name, desc, kind, cli_flag, (true, true, false))
 }
 
 const fn local_opt(
     name: &'static str,
     desc: &'static str,
     kind: FieldType,
-    cli_arg: CliArgKind,
+    cli_flag: &'static str,
 ) -> FieldSpec {
-    field(name, desc, kind, cli_arg, (false, false, false))
+    field(name, desc, kind, cli_flag, (false, false, false))
 }
 
 const fn get_op(
@@ -387,10 +371,6 @@ const DIM_TYPE: FieldType = FieldType::Integer {
     min: Some(1),
     max: Some(MAX_PNG_DIMENSION as i64),
 };
-const UNBOUNDED_INT: FieldType = FieldType::Integer {
-    min: None,
-    max: None,
-};
 const POSITIVE_INT: FieldType = FieldType::Integer {
     min: Some(1),
     max: None,
@@ -423,10 +403,6 @@ const OUTLINE_WIDTH_TYPE: FieldType = FieldType::Integer {
     min: Some(0),
     max: Some(MAX_OUTLINE_WIDTH as i64),
 };
-const STROKE_POINTS_TYPE: FieldType = FieldType::PointArray {
-    min_items: 1,
-    max_items: MAX_STROKE_POINTS,
-};
 const FREE_STR: FieldType = FieldType::String {
     min_len: None,
     max_len: None,
@@ -436,71 +412,53 @@ const WIDTH_DIM_FIELD: FieldSpec = req(
     "width",
     "Canvas width in pixels (combined width * height * 4 <= 64 MiB)",
     DIM_TYPE,
-    CliArgKind::FlagValue("--width"),
+    "--width",
 );
 const HEIGHT_DIM_FIELD: FieldSpec = req(
     "height",
     "Canvas height in pixels (combined width * height * 4 <= 64 MiB)",
     DIM_TYPE,
-    CliArgKind::FlagValue("--height"),
+    "--height",
 );
 const FILL_COLOR_FIELD: FieldSpec = opt(
     "fill",
     "Optional fill hex color (#RRGGBB or #RRGGBBAA)",
     FieldType::RgbaHex,
-    CliArgKind::FlagValue("--fill"),
+    "--fill",
 );
 const DRAW_COLOR_FIELD: FieldSpec = opt(
     "color",
     "Hex color (#RRGGBB or #RRGGBBAA)",
     FieldType::RgbaHex,
-    CliArgKind::FlagValue("--color"),
+    "--color",
 );
-const X_COORD_FIELD: FieldSpec = req(
-    "x",
-    "X coordinate in pixels",
-    UNBOUNDED_INT,
-    CliArgKind::FlagValue("--x"),
-);
-const Y_COORD_FIELD: FieldSpec = req(
-    "y",
-    "Y coordinate in pixels",
-    UNBOUNDED_INT,
-    CliArgKind::FlagValue("--y"),
-);
+const X_COORD_FIELD: FieldSpec = req("x", "X coordinate in pixels", FieldType::Int32, "--x");
+const Y_COORD_FIELD: FieldSpec = req("y", "Y coordinate in pixels", FieldType::Int32, "--y");
 
 const CANVAS_NEW_FIELDS: &[FieldSpec] = &[WIDTH_DIM_FIELD, HEIGHT_DIM_FIELD, FILL_COLOR_FIELD];
-const CANVAS_OPEN_FIELDS: &[FieldSpec] = &[req(
-    "path",
-    "Source PNG file path",
-    NON_EMPTY_PATH,
-    CliArgKind::FlagValue("--path"),
-)];
+const SOURCE_PNG_PATH_FIELD: FieldSpec =
+    req("path", "Source PNG file path", NON_EMPTY_PATH, "--path");
+const CANVAS_OPEN_FIELDS: &[FieldSpec] = &[SOURCE_PNG_PATH_FIELD];
 const CANVAS_PLACE_FIELDS: &[FieldSpec] = &[
-    req(
-        "path",
-        "Source PNG file path",
-        NON_EMPTY_PATH,
-        CliArgKind::FlagValue("--path"),
-    ),
+    SOURCE_PNG_PATH_FIELD,
     opt(
         "at",
         "Optional top-left placement {x,y} (default 0,0)",
         FieldType::Point,
-        CliArgKind::FlagPoint("--at"),
+        "--at",
     ),
     opt(
         "commit",
         "Live sessions only: commit immediately instead of leaving a floating selection (default false). When file is supplied, placement is always saved immediately and commit=false is rejected.",
         FieldType::Boolean,
-        CliArgKind::FlagBool("--commit"),
+        "--commit",
     ),
 ];
 const CANVAS_SAVE_FIELDS: &[FieldSpec] = &[opt(
     "path",
     "Optional destination PNG path",
     FieldType::NullableString { min_len: Some(1) },
-    CliArgKind::FlagValue("--path"),
+    "--path",
 )];
 const CANVAS_RESIZE_FIELDS: &[FieldSpec] = &[
     WIDTH_DIM_FIELD,
@@ -509,7 +467,7 @@ const CANVAS_RESIZE_FIELDS: &[FieldSpec] = &[
         "mode",
         "Resize algorithm",
         FieldType::Enum(WireEnum::ResizeMode),
-        CliArgKind::FlagValue("--mode"),
+        "--mode",
     ),
     FILL_COLOR_FIELD,
 ];
@@ -518,33 +476,33 @@ const CANVAS_PNG_FIELDS: &[FieldSpec] = &[local_opt(
     "out",
     "Optional output PNG file path",
     FREE_STR,
-    CliArgKind::FlagValue("--out"),
+    "--out",
 )];
 const DRAW_STROKE_FIELDS: &[FieldSpec] = &[
     api_req(
         "tool",
         "Stroke tool",
         FieldType::Enum(WireEnum::StrokeTool),
-        CliArgKind::FlagValue("--tool"),
+        "--tool",
     ),
     DRAW_COLOR_FIELD,
     opt(
         "size",
         "Brush diameter in pixels",
         BRUSH_SIZE_TYPE,
-        CliArgKind::FlagValue("--size"),
+        "--size",
     ),
     opt(
         "tip",
         "Brush tip shape (pixel_1px ignores size and stamps 1x1)",
         FieldType::Enum(WireEnum::BrushTip),
-        CliArgKind::FlagValue("--tip"),
+        "--tip",
     ),
     req(
         "points",
         "Ordered {x,y} points",
-        STROKE_POINTS_TYPE,
-        CliArgKind::FlagPointsJson("--points"),
+        FieldType::StrokePoints,
+        "--points",
     ),
 ];
 const DRAW_SHAPE_FIELDS: &[FieldSpec] = &[
@@ -552,74 +510,64 @@ const DRAW_SHAPE_FIELDS: &[FieldSpec] = &[
         "kind",
         "Shape primitive",
         FieldType::Enum(WireEnum::ShapeKind),
-        CliArgKind::FlagValue("--kind"),
+        "--kind",
     ),
     req(
         "from",
         "Starting pixel corner/endpoint",
         FieldType::Point,
-        CliArgKind::FlagPoint("--from"),
+        "--from",
     ),
     req(
         "to",
         "Ending pixel corner/endpoint",
         FieldType::Point,
-        CliArgKind::FlagPoint("--to"),
+        "--to",
     ),
     DRAW_COLOR_FIELD,
     opt(
         "fill_mode",
         "Fill style",
         FieldType::Enum(WireEnum::FillMode),
-        CliArgKind::FlagValue("--fill-mode"),
+        "--fill-mode",
     ),
     opt(
         "fill_color",
         "Interior hex color when fill_mode is both",
         FieldType::RgbaHex,
-        CliArgKind::FlagValue("--fill-color"),
+        "--fill-color",
     ),
     opt(
         "thickness",
         "Outline stroke width",
         BRUSH_SIZE_TYPE,
-        CliArgKind::FlagValue("--thickness"),
+        "--thickness",
     ),
 ];
 const DRAW_FILL_FIELDS: &[FieldSpec] = &[X_COORD_FIELD, Y_COORD_FIELD, DRAW_COLOR_FIELD];
 const DRAW_TEXT_FIELDS: &[FieldSpec] = &[
     X_COORD_FIELD,
     Y_COORD_FIELD,
-    req(
-        "text",
-        "Text string to render",
-        TEXT_BODY,
-        CliArgKind::FlagValue("--text"),
-    ),
-    opt(
-        "scale",
-        "Bitmap scale factor",
-        TEXT_SCALE_TYPE,
-        CliArgKind::FlagValue("--scale"),
-    ),
+    req("text", "Text string to render", TEXT_BODY, "--text"),
+    opt("scale", "Bitmap scale factor", TEXT_SCALE_TYPE, "--scale"),
     DRAW_COLOR_FIELD,
     opt(
         "align",
         "Horizontal alignment",
         FieldType::Enum(WireEnum::TextAlign),
-        CliArgKind::FlagValue("--align"),
+        "--align",
     ),
     opt(
         "outline_width",
         "Outline stroke width in pixels",
         OUTLINE_WIDTH_TYPE,
-        CliArgKind::FlagValue("--outline-width"),
+        "--outline-width",
     ),
     opt(
         "outline_color",
         "Outline hex color (#RRGGBB or #RRGGBBAA)",
         FieldType::RgbaHex,
-        CliArgKind::FlagValue("--outline-color"),
+        "--outline-color",
     ),
 ];
 const DRAW_EYEDROPPER_FIELDS: &[FieldSpec] = &[
@@ -629,128 +577,65 @@ const DRAW_EYEDROPPER_FIELDS: &[FieldSpec] = &[
         "slot",
         "Palette slot",
         FieldType::Enum(WireEnum::ColorSlot),
-        CliArgKind::FlagValue("--slot"),
+        "--slot",
     ),
 ];
 const SELECTION_SET_FIELDS: &[FieldSpec] = &[
-    req(
-        "x",
-        "Top-left X coordinate",
-        UNBOUNDED_INT,
-        CliArgKind::FlagValue("--x"),
-    ),
-    req(
-        "y",
-        "Top-left Y coordinate",
-        UNBOUNDED_INT,
-        CliArgKind::FlagValue("--y"),
-    ),
-    req(
-        "width",
-        "Selection width (>= 1)",
-        POSITIVE_INT,
-        CliArgKind::FlagValue("--width"),
-    ),
+    req("x", "Top-left X coordinate", FieldType::Int32, "--x"),
+    req("y", "Top-left Y coordinate", FieldType::Int32, "--y"),
+    req("width", "Selection width (>= 1)", POSITIVE_INT, "--width"),
     req(
         "height",
         "Selection height (>= 1)",
         POSITIVE_INT,
-        CliArgKind::FlagValue("--height"),
+        "--height",
     ),
 ];
 const SELECTION_MOVE_FIELDS: &[FieldSpec] = &[
-    req(
-        "dx",
-        "Horizontal offset",
-        UNBOUNDED_INT,
-        CliArgKind::FlagValue("--dx"),
-    ),
-    req(
-        "dy",
-        "Vertical offset",
-        UNBOUNDED_INT,
-        CliArgKind::FlagValue("--dy"),
-    ),
+    req("dx", "Horizontal offset", FieldType::Int32, "--dx"),
+    req("dy", "Vertical offset", FieldType::Int32, "--dy"),
 ];
 const SELECTION_PASTE_FIELDS: &[FieldSpec] = &[
-    opt(
-        "at",
-        "Optional destination {x,y}",
-        FieldType::Point,
-        CliArgKind::FlagPoint("--at"),
-    ),
-    opt(
-        "width",
-        "Optional scaled width",
-        DIM_TYPE,
-        CliArgKind::FlagValue("--width"),
-    ),
-    opt(
-        "height",
-        "Optional scaled height",
-        DIM_TYPE,
-        CliArgKind::FlagValue("--height"),
-    ),
+    opt("at", "Optional destination {x,y}", FieldType::Point, "--at"),
+    opt("width", "Optional scaled width", DIM_TYPE, "--width"),
+    opt("height", "Optional scaled height", DIM_TYPE, "--height"),
     opt(
         "alpha",
         "Use Porter-Duff source-over alpha compositing",
         FieldType::Boolean,
-        CliArgKind::FlagBool("--alpha"),
+        "--alpha",
     ),
 ];
 const SELECTION_PASTE_DEPS: &[(&str, &[&str])] = &[("width", &["height"]), ("height", &["width"])];
 const SELECTION_RESIZE_FIELDS: &[FieldSpec] = &[
-    req(
-        "width",
-        "Target width in pixels",
-        DIM_TYPE,
-        CliArgKind::FlagValue("--width"),
-    ),
-    req(
-        "height",
-        "Target height in pixels",
-        DIM_TYPE,
-        CliArgKind::FlagValue("--height"),
-    ),
+    req("width", "Target width in pixels", DIM_TYPE, "--width"),
+    req("height", "Target height in pixels", DIM_TYPE, "--height"),
 ];
 const TRANSFORM_FIELDS: &[FieldSpec] = &[
     req(
         "operation",
         "Image transform",
         FieldType::Enum(WireEnum::ImageTransform),
-        CliArgKind::FlagValue("--op"),
+        "--op",
     ),
     opt(
         "target",
         "Transform scope",
         FieldType::Enum(WireEnum::TransformTarget),
-        CliArgKind::FlagValue("--target"),
+        "--target",
     ),
 ];
-const HISTORY_UNDO_FIELDS: &[FieldSpec] = &[opt(
-    "steps",
-    "Steps to undo",
-    HISTORY_STEPS_TYPE,
-    CliArgKind::FlagValue("--steps"),
-)];
-const HISTORY_REDO_FIELDS: &[FieldSpec] = &[opt(
-    "steps",
-    "Steps to redo",
-    HISTORY_STEPS_TYPE,
-    CliArgKind::FlagValue("--steps"),
-)];
+const HISTORY_UNDO_FIELDS: &[FieldSpec] =
+    &[opt("steps", "Steps to undo", HISTORY_STEPS_TYPE, "--steps")];
+const HISTORY_REDO_FIELDS: &[FieldSpec] =
+    &[opt("steps", "Steps to redo", HISTORY_STEPS_TYPE, "--steps")];
 const VIEW_ZOOM_FIELDS: &[FieldSpec] = &[
-    opt(
-        "factor",
-        "Zoom factor",
-        ZOOM_FACTOR_TYPE,
-        CliArgKind::FlagValue("--factor"),
-    ),
+    opt("factor", "Zoom factor", ZOOM_FACTOR_TYPE, "--factor"),
     opt(
         "step",
         "Relative zoom step",
         FieldType::Enum(WireEnum::ZoomStep),
-        CliArgKind::FlagValue("--step"),
+        "--step",
     ),
 ];
 
@@ -759,7 +644,7 @@ pub const OPERATIONS: &[OperationSpec] = &[
     get_op(
         OperationId::OpenApiSpec,
         "/openapi.yaml",
-        &[],
+        &["openapi"],
         None,
         "",
         &[],

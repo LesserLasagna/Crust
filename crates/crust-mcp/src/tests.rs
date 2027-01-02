@@ -774,12 +774,9 @@ fn mcp_tool_catalog_matches_core_operation_catalogue() {
                     assert_eq!(prop.get("minimum").and_then(Value::as_f64), min);
                     assert_eq!(prop.get("maximum").and_then(Value::as_f64), max);
                 }
-                FieldType::PointArray {
-                    min_items,
-                    max_items,
-                } => {
-                    assert_eq!(prop["minItems"], json!(min_items));
-                    assert_eq!(prop["maxItems"], json!(max_items));
+                FieldType::StrokePoints => {
+                    assert_eq!(prop["minItems"], json!(1));
+                    assert_eq!(prop["maxItems"], json!(crust_core::MAX_STROKE_POINTS));
                 }
                 _ => {}
             }
@@ -827,13 +824,14 @@ fn all_catalogued_mcp_tools_translate_minimal_valid_arguments_to_cli_argv() {
 
     fn sample_value(kind: FieldType) -> Value {
         match kind {
+            FieldType::Int32 => json!(1),
             FieldType::Integer { min, .. } => json!(min.unwrap_or(1)),
             FieldType::Number { min, .. } => json!(min.unwrap_or(1.0)),
             FieldType::String { .. } | FieldType::NullableString { .. } => json!("sample"),
             FieldType::RgbaHex => json!("#ff0000"),
             FieldType::Boolean => json!(true),
             FieldType::Point => json!({"x": 1, "y": 2}),
-            FieldType::PointArray { .. } => json!([{"x": 1, "y": 2}]),
+            FieldType::StrokePoints => json!([{"x": 1, "y": 2}]),
             FieldType::Enum(e) => json!(e.wire_values()[0]),
         }
     }

@@ -3,11 +3,14 @@
 
 use std::collections::BTreeSet;
 
+use crust_core::MAX_STROKE_POINTS;
 use crust_core::catalog::{FieldSpec, FieldType, OPERATIONS, OperationSpec};
 use serde_json::{Value, json};
 
 use super::handlers::OPENAPI_YAML;
-use super::openapi_validator::{OpenApiSpec, parse_openapi_spec, resolve_schema};
+use super::openapi_validator::{
+    HEX_COLOR_PATTERN, OpenApiSpec, parse_openapi_spec, resolve_schema, validate_value,
+};
 
 fn check_field_matches_yaml(
     root: &Value,
@@ -18,6 +21,7 @@ fn check_field_matches_yaml(
     let resolved = resolve_schema(root, prop_schema)?;
     let fctx = format!("{ctx}.{}", field.name);
     match field.kind {
+        FieldType::Int32 => check_int32_schema(&resolved, &fctx)?,
         FieldType::Integer { min, max } => {
             expect_type(&resolved, "integer", &fctx)?;
             check_opt_i64(&resolved, "minimum", min, &fctx)?;
@@ -36,6 +40,7 @@ fn check_field_matches_yaml(
         FieldType::NullableString { min_len } => {
             if let Some(branches) = resolved.get("oneOf").and_then(Value::as_array) {
                 check_opt_u64(&resolved, "maxLength", None, &fctx)?;
+                validate_value(root, &resolved, &Value::Null, &fctx)?;
                 let mut saw_string = false;
                 let mut saw_null = false;
                 for branch in branches {
@@ -73,7 +78,7 @@ fn check_field_matches_yaml(
         FieldType::RgbaHex => {
             expect_type(&resolved, "string", &fctx)?;
             let actual = resolved.get("pattern").and_then(Value::as_str);
-            let expected = Some("^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$");
+            let expected = Some(HEX_COLOR_PATTERN);
             if actual != expected {
                 return Err(format!(
                     "{fctx}: hex color pattern mismatch: yaml={actual:?}, expected={expected:?}"
@@ -82,13 +87,10 @@ fn check_field_matches_yaml(
         }
         FieldType::Boolean => expect_type(&resolved, "boolean", &fctx)?,
         FieldType::Point => check_point_schema(&resolved, &fctx)?,
-        FieldType::PointArray {
-            min_items,
-            max_items,
-        } => {
+        FieldType::StrokePoints => {
             expect_type(&resolved, "array", &fctx)?;
-            check_opt_u64(&resolved, "minItems", Some(min_items as u64), &fctx)?;
-            check_opt_u64(&resolved, "maxItems", Some(max_items as u64), &fctx)?;
+            check_opt_u64(&resolved, "minItems", Some(1), &fctx)?;
+            check_opt_u64(&resolved, "maxItems", Some(MAX_STROKE_POINTS as u64), &fctx)?;
             let items = resolved
                 .get("items")
                 .ok_or_else(|| format!("{fctx}: array schema missing items"))?;
@@ -115,6 +117,16 @@ fn check_field_matches_yaml(
     Ok(())
 }
 
+fn check_int32_schema(schema: &Value, ctx: &str) -> Result<(), String> {
+    expect_type(schema, "integer", ctx)?;
+    if schema.get("format").and_then(Value::as_str) != Some("int32") {
+        return Err(format!("{ctx}: coordinate must use format int32"));
+    }
+    check_opt_i64(schema, "minimum", None, ctx)?;
+    check_opt_i64(schema, "maximum", None, ctx)?;
+    Ok(())
+}
+
 fn check_point_schema(schema: &Value, ctx: &str) -> Result<(), String> {
     expect_type(schema, "object", ctx)?;
     if schema.get("additionalProperties").and_then(Value::as_bool) != Some(false) {
@@ -134,14 +146,7 @@ fn check_point_schema(schema: &Value, ctx: &str) -> Result<(), String> {
         return Err(format!("{ctx}: Point properties mismatch {keys:?}"));
     }
     for coord in ["x", "y"] {
-        let cctx = format!("{ctx}.{coord}");
-        let coord_schema = &props[coord];
-        expect_type(coord_schema, "integer", &cctx)?;
-        if coord_schema.get("format").and_then(Value::as_str) != Some("int32") {
-            return Err(format!("{cctx}: Point coordinate must use format int32"));
-        }
-        check_opt_i64(coord_schema, "minimum", None, &cctx)?;
-        check_opt_i64(coord_schema, "maximum", None, &cctx)?;
+        check_int32_schema(&props[coord], &format!("{ctx}.{coord}"))?;
     }
     Ok(())
 }
@@ -273,6 +278,17 @@ fn verify_one_of_op(
     if seen_fields != expected {
         return Err(format!(
             "{ctx}: oneOf fields mismatch: yaml={seen_fields:?}, catalog={expected:?}"
+        ));
+    }
+    let api_fields: BTreeSet<String> = op
+        .fields
+        .iter()
+        .filter(|field| field.in_api)
+        .map(|field| field.name.to_owned())
+        .collect();
+    if expected != api_fields {
+        return Err(format!(
+            "{ctx}: oneOf alternatives do not cover API fields: alternatives={expected:?}, api={api_fields:?}"
         ));
     }
     Ok(())
@@ -510,8 +526,21 @@ fn catalogue_parity_catches_object_type_point_format_nullable_sibling_and_hex_pa
     let err = verify_catalog_matches_openapi(&bad_branch_type).unwrap_err();
     assert!(err.contains("expected type 'object'"), "got: {err}");
 
-    let mut bad_hex = base;
+    let mut bad_hex = base.clone();
     bad_hex.root["components"]["schemas"]["RgbaHex"]["pattern"] = json!("^#.*$");
     let err = verify_catalog_matches_openapi(&bad_hex).unwrap_err();
     assert!(err.contains("hex color pattern mismatch"), "got: {err}");
+
+    let mut bad_null_type = base.clone();
+    bad_null_type.root["components"]["schemas"]["CanvasSaveRequest"]["properties"]["path"]["type"] =
+        json!("string");
+    assert!(verify_catalog_matches_openapi(&bad_null_type).is_err());
+
+    let mut bad_scalar_fmt = base;
+    bad_scalar_fmt.root["components"]["schemas"]["DrawFillRequest"]["properties"]["x"]
+        .as_object_mut()
+        .unwrap()
+        .remove("format");
+    let err = verify_catalog_matches_openapi(&bad_scalar_fmt).unwrap_err();
+    assert!(err.contains("format int32"), "got: {err}");
 }

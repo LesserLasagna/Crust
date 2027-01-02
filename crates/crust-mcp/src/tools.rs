@@ -1,8 +1,9 @@
 //! Typed MCP tool schemas and deterministic `crust-cli --json` argv builders derived from
 //! `crust_core::catalog`.
 
+use crust_core::MAX_STROKE_POINTS;
 use crust_core::catalog::{
-    CliArgKind, FieldSpec, FieldType, OPERATIONS, OperationId, OperationSpec, find_by_mcp_name,
+    FieldSpec, FieldType, OPERATIONS, OperationId, OperationSpec, find_by_mcp_name,
 };
 use serde_json::{Map, Value, json};
 
@@ -17,6 +18,7 @@ fn prop_point(desc: &str) -> Value {
 
 fn field_schema(field: &FieldSpec) -> Value {
     match field.kind {
+        FieldType::Int32 => json!({"type": "integer", "description": field.description}),
         FieldType::Integer { min, max } => {
             let mut v = json!({"type": "integer", "description": field.description});
             if let Some(m) = v.as_object_mut() {
@@ -63,14 +65,11 @@ fn field_schema(field: &FieldSpec) -> Value {
         FieldType::RgbaHex => json!({"type": "string", "description": field.description}),
         FieldType::Boolean => json!({"type": "boolean", "description": field.description}),
         FieldType::Point => prop_point(field.description),
-        FieldType::PointArray {
-            min_items,
-            max_items,
-        } => json!({
+        FieldType::StrokePoints => json!({
             "type": "array",
             "description": field.description,
-            "minItems": min_items,
-            "maxItems": max_items,
+            "minItems": 1,
+            "maxItems": MAX_STROKE_POINTS,
             "items": prop_point("Canvas pixel point"),
         }),
         FieldType::Enum(wire_enum) => json!({
@@ -202,37 +201,13 @@ fn append_field_argv(
         }
     }
 
+    let flag = field.cli_flag;
     if spec.id == OperationId::SelectionResize && matches!(field.name, "width" | "height") {
-        let CliArgKind::FlagValue(flag) = field.cli_arg else {
-            return Err(format!("Unexpected flag mapping for '{}'", field.name));
-        };
-        let FieldType::Integer {
-            min: Some(min_dim),
-            max: Some(max_dim),
-        } = field.kind
-        else {
-            return Err(format!(
-                "Expected bounded integer field for '{}'",
-                field.name
-            ));
-        };
-        let dim = map
-            .get(field.name)
-            .and_then(Value::as_i64)
-            .filter(|v| (min_dim..=max_dim).contains(v))
-            .ok_or_else(|| {
-                format!(
-                    "Field '{}' must be an integer in {min_dim}..={max_dim}",
-                    field.name
-                )
-            })?;
-        argv.push(flag.to_owned());
-        argv.push(dim.to_string());
-        return Ok(());
+        return append_resize_dim(argv, field, map, flag);
     }
 
-    match field.cli_arg {
-        CliArgKind::FlagBool(flag) => {
+    match field.kind {
+        FieldType::Boolean => {
             if let Some(val) = map.get(field.name) {
                 let enabled = val
                     .as_bool()
@@ -241,16 +216,18 @@ fn append_field_argv(
                     argv.push(flag.to_owned());
                 }
             }
+            Ok(())
         }
-        CliArgKind::FlagPoint(flag) => {
+        FieldType::Point => {
             if field.mcp_required {
                 push_req_point(argv, map, field.name, flag)?;
             } else if let Some(val) = map.get(field.name) {
                 argv.push(flag.to_owned());
                 argv.push(format_point(val, field.name)?);
             }
+            Ok(())
         }
-        CliArgKind::FlagPointsJson(flag) => {
+        FieldType::StrokePoints => {
             let pts = map
                 .get(field.name)
                 .and_then(Value::as_array)
@@ -259,20 +236,9 @@ fn append_field_argv(
                 .map_err(|err| format!("Failed serializing {}: {err}", field.name))?;
             argv.push(flag.to_owned());
             argv.push(encoded);
+            Ok(())
         }
-        CliArgKind::FlagValue(flag) => append_scalar_flag(argv, field, map, flag)?,
-    }
-    Ok(())
-}
-
-fn append_scalar_flag(
-    argv: &mut Vec<String>,
-    field: &FieldSpec,
-    map: &Map<String, Value>,
-    flag: &str,
-) -> Result<(), String> {
-    match field.kind {
-        FieldType::Integer { .. } => {
+        FieldType::Int32 | FieldType::Integer { .. } => {
             if field.mcp_required {
                 push_req_int(argv, map, field.name, flag)
             } else {
@@ -301,11 +267,38 @@ fn append_scalar_flag(
                 push_opt_str(argv, map, field.name, flag)
             }
         }
-        _ => Err(format!(
-            "Unsupported scalar field type for '{}'",
-            field.name
-        )),
     }
+}
+
+fn append_resize_dim(
+    argv: &mut Vec<String>,
+    field: &FieldSpec,
+    map: &Map<String, Value>,
+    flag: &str,
+) -> Result<(), String> {
+    let FieldType::Integer {
+        min: Some(min_dim),
+        max: Some(max_dim),
+    } = field.kind
+    else {
+        return Err(format!(
+            "Expected bounded integer field for '{}'",
+            field.name
+        ));
+    };
+    let dim = map
+        .get(field.name)
+        .and_then(Value::as_i64)
+        .filter(|v| (min_dim..=max_dim).contains(v))
+        .ok_or_else(|| {
+            format!(
+                "Field '{}' must be an integer in {min_dim}..={max_dim}",
+                field.name
+            )
+        })?;
+    argv.push(flag.to_owned());
+    argv.push(dim.to_string());
+    Ok(())
 }
 
 fn push_req_str(
